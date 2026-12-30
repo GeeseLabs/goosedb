@@ -1170,3 +1170,106 @@ fn typed_exchange_filters_prune_parquet_before_the_join() {
     w1.stop();
     w2.stop();
 }
+
+#[test]
+fn in_process_pages_fit_below_the_full_result_and_cancel_with_carry() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let batches = (0..64)
+        .map(|i| {
+            let values = (i * 1024..(i + 1) * 1024).map(ScalarValue::Int64).collect();
+            make_batch(&schema, vec![values])
+        })
+        .collect();
+    let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    cat.insert(
+        "t".into(),
+        Arc::new(MemoryTableSource::new("t", schema.clone(), batches)),
+    );
+    let plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("t", schema),
+    };
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_morsel_size(1024)
+        .with_memory_limit_bytes(Some(128 << 10))
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 });
+    let coord = Coordinator::default();
+    let cursor = coord
+        .execute_plan_paged(&plan, &cfg, &cat, None, None)
+        .unwrap();
+    assert!(cursor.next_page(0).unwrap().is_empty());
+    let mut ids = Vec::new();
+    loop {
+        let page = cursor.next_page(137).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.iter().map(RowVector::active_rows).sum::<usize>() <= 137);
+        for batch in page {
+            for i in 0..batch.num_rows {
+                let ScalarValue::Int64(id) = batch.get_row(i)[0] else {
+                    panic!("expected id")
+                };
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (0..65536).collect::<Vec<_>>());
+    assert!(cursor.profile().root.is_some());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cursor = coord
+        .execute_plan_paged(&plan, &cfg, &cat, Some(cancel.clone()), None)
+        .unwrap();
+    assert_eq!(cursor.next_page(1).unwrap()[0].active_rows(), 1);
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        cursor.next_page(1).unwrap_err().code,
+        goose_ir::ErrorCode::Cancelled
+    );
+}
+
+#[test]
+fn tcp_root_payloads_obey_both_memory_limits() {
+    let worker = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider(),
+    )
+    .unwrap();
+    let plan = PhysicalPlan::Values {
+        schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+        rows: (0..4096).map(|i| vec![ScalarValue::Int64(i)]).collect(),
+    };
+    let mut coord = Coordinator::default();
+    let pools =
+        goose_exec::test_utils::distributed::cluster::coordinator::observe_pools(&mut coord);
+    let mut cfg = ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: vec![worker.addr()],
+    });
+    for threshold in [None, Some(1 << 20)] {
+        cfg.result_page_inline_threshold_bytes = threshold;
+        for (local, remote, label) in [
+            (None, Some(96 << 10), "Root result encode"),
+            (Some(96 << 10), None, "Root result decode"),
+        ] {
+            cfg.memory_limit_bytes = local;
+            cfg.remote_stage_memory_limit_bytes = remote;
+            let error = coord
+                .execute_plan(&plan, &cfg, &HashMap::new())
+                .unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert!(error.message.contains(label), "{error:?}");
+            assert_eq!(worker.memory_reserved_bytes(), 0);
+            assert_eq!(pools.try_recv().unwrap().reserved_bytes(), 0);
+        }
+        cfg.memory_limit_bytes = None;
+        cfg.remote_stage_memory_limit_bytes = None;
+        let (rows, _) = coord.execute_plan(&plan, &cfg, &HashMap::new()).unwrap();
+        assert_eq!(rows.iter().map(RowVector::active_rows).sum::<usize>(), 4096);
+        assert_eq!(pools.try_recv().unwrap().reserved_bytes(), 0);
+    }
+}

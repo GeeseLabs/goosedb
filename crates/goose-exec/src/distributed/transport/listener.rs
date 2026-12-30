@@ -403,7 +403,7 @@ pub fn start_listener_with_auth(
         auth,
         None,
         None,
-        move |msg, _| respond(msg),
+        move |msg, _| (respond(msg), None),
     )
 }
 
@@ -423,7 +423,7 @@ pub fn start_stage_listener(
         auth,
         scopes,
         None,
-        respond,
+        move |msg, socket| (respond(msg, socket), None),
     )
     .map(|listener| listener.thread)
 }
@@ -435,13 +435,18 @@ pub(crate) fn start_stage_listener_with_data(
     auth: Option<RpcAuthToken>,
     scopes: Option<TransferScopes>,
     data_server: Option<Arc<data_server::DataFetchServer>>,
-    respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
+    respond: impl Fn(WireMessage, Option<TcpStream>) -> (WireMessage, Option<crate::MemoryReservation>)
+    + Send
+    + Sync
+    + 'static,
 ) -> io::Result<ListenerThread> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
     let reactor = Arc::clone(&idle_return);
     let stop = Arc::clone(&shutdown);
-    let respond = Arc::new(respond);
+    let stage_respond = Arc::new(respond);
+    let control = Arc::clone(&stage_respond);
+    let respond = Arc::new(move |msg, socket| control(msg, socket).0);
     let (stage_threads, transfer_threads) = pool_sizes(host_cpus());
     let pool_size = if credit_server {
         credit_pool_size(host_cpus())
@@ -474,7 +479,6 @@ pub(crate) fn start_stage_listener_with_data(
             let ready_queue = Arc::new(ReadyQueue::new(MAX_QUEUED_CONNECTIONS));
             let work_queues = (!credit_server).then(|| {
                 let idle = Arc::clone(&idle_return);
-                let stage_respond = respond.clone();
                 let sh = shutdown.clone();
                 let stage = StageSessions::new(
                     MAX_QUEUED_STAGES,
@@ -491,7 +495,7 @@ pub(crate) fn start_stage_listener_with_data(
                             _ => None,
                         };
                         let streaming = output.is_some();
-                        let reply = stage_respond(msg, output);
+                        let (reply, _charge) = stage_respond(msg, output);
                         let reusable =
                             !streaming || matches!(&reply, WireMessage::StageResult { .. });
                         if timeouts.write_frame(&mut stream, &reply).is_ok()

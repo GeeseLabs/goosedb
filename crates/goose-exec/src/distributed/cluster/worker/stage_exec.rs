@@ -26,7 +26,6 @@ use goose_vector::ShuffleStore;
 use goose_vector::SinkRuntime;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
-use goose_vector::try_encode_row_vector_chunk_compressed;
 use parking_lot::Mutex;
 
 use super::super::exchange_stream::StageStreamParams;
@@ -57,6 +56,7 @@ use crate::engine::ExchangeStreamOverride;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_physical_plan;
 use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 
@@ -321,6 +321,7 @@ pub(super) fn execute_worker_stage(
     mut message: WireMessage,
     socket: Option<ResultChannel>,
     cancelled: Arc<AtomicBool>,
+    reply_charge: &mut Option<MemoryReservation>,
 ) -> Result<WireMessage, DistributedError> {
     let task_clock = message
         .stage_identity()
@@ -481,14 +482,22 @@ pub(super) fn execute_worker_stage(
         let PhysicalPlan::Sink { spec, .. } = &plan else {
             unreachable!("validated staged sink root")
         };
+        // Allocate on receipt so even a repeated delivery of the same request has
+        // distinct writers and cleanup. Only the returned manifest can publish files.
+        let attempt = super::super::next_distributed_job_id();
+        let staging_dir = runtime
+            .staging_dir_for(&spec.target_path, &run_id)
+            .join(format!("w{worker_id}-a{attempt}"));
+        let mut staged = crate::engine::StagedSinkContext::new(run_id);
+        staged.attempt_dir = Some(staging_dir.clone());
         let cleanup = WorkerRemoteStagingCleanup {
-            staging_dir: runtime.staging_dir_for(&spec.target_path, &run_id),
+            staging_dir,
             target_path: spec.target_path.clone(),
             runtime: runtime.clone(),
             worker_id,
         };
         ctx.sink_runtime = Some(runtime);
-        ctx.staged_sink = Some(crate::engine::StagedSinkContext::new(run_id));
+        ctx.staged_sink = Some(staged);
         Some(cleanup)
     } else {
         None
@@ -501,11 +510,11 @@ pub(super) fn execute_worker_stage(
         attempt: outgoing.as_ref().and_then(|out| out.attempt).or(attempt),
     };
     drop(setup_wait);
-    let (batches, profile, peak_memory_bytes, bucket_stats, sealed, partition_table) =
+    let (batches_bytes, profile, peak_memory_bytes, bucket_stats, sealed, partition_table) =
         if let Some(out) = &outgoing {
             let out = execute_worker_shuffle(state, job_id, worker_id, out, &plan, &ctx, &env)?;
             (
-                Vec::new(),
+                goose_vector::RowVectorChunkEncoder::default().finish(),
                 out.profile,
                 env.pool.peak_bytes() as u64,
                 out.bucket_stats,
@@ -549,24 +558,24 @@ pub(super) fn execute_worker_stage(
                     Some(Arc::clone(&state.shutdown)),
                     env.operator_pool.clone(),
                 );
-                let (rows, profile) = crate::engine::execute_to_output(&plan, &ctx, &output)
+                let (_, profile) = crate::engine::execute_to_output(&plan, &ctx, &output)
                     .map_err(|e| DistributedError::from_exec_exn(&e))?;
                 let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
                 let root = profile
                     .root
                     .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
-                (rows, root, peak, Vec::new(), None, None)
-            } else if let Some(threshold) = paged_threshold.filter(|&threshold| {
-                let store_limit = state
-                    .config
-                    .worker_inbox_limit_bytes
-                    .min(env.pool.limit_bytes());
-                cleanup.is_none()
-                    && (threshold == 0
+                (Vec::new(), root, peak, Vec::new(), None, None)
+            } else if cleanup.is_none() {
+                let threshold = paged_threshold.filter(|&threshold| {
+                    let store_limit = state
+                        .config
+                        .worker_inbox_limit_bytes
+                        .min(env.pool.limit_bytes());
+                    threshold == 0
                         || ctx.spill_runtime.is_some()
-                        || (store_limit as u64) >= threshold.saturating_mul(4))
-            }) {
-                let (rows, profile, ptable) = execute_paged_root_stage(
+                        || (store_limit as u64) >= threshold.saturating_mul(4)
+                });
+                let (bytes, profile, ptable) = execute_paged_root_stage(
                     state,
                     PagedRootTask {
                         job_id,
@@ -577,20 +586,21 @@ pub(super) fn execute_worker_stage(
                     &plan,
                     &ctx,
                     &env,
+                    reply_charge,
                 )?;
                 let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
                 let root = profile
                     .root
                     .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
-                (rows, root, peak, Vec::new(), None, ptable)
+                (bytes, root, peak, Vec::new(), None, ptable)
             } else {
-                let (rows, profile) = execute_physical_plan(&plan, &ctx)
+                let (_, profile) = execute_physical_plan(&plan, &ctx)
                     .map_err(|e| DistributedError::from_exec_exn(&e))?;
                 let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
                 let root = profile
                     .root
                     .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
-                (rows, root, peak, Vec::new(), None, None)
+                (Vec::new(), root, peak, Vec::new(), None, None)
             }
         };
     let mut profile = profile;
@@ -636,12 +646,6 @@ pub(super) fn execute_worker_stage(
             peak_memory_bytes,
         });
     }
-    let batches_bytes = if stream_results || (outgoing.is_none() && partition_table.is_some()) {
-        Vec::new()
-    } else {
-        try_encode_row_vector_chunk_compressed(&batches)
-            .map_err(|e| DistributedError::from_vector_exn(&e))?
-    };
     let response = WireMessage::StageResult {
         task_path: finish_task_path(task_clock),
         progress,
@@ -682,7 +686,7 @@ struct PagedRootTask {
     job_id: u64,
     worker_id: usize,
     attempt: Option<u64>,
-    inline_threshold_bytes: u64,
+    inline_threshold_bytes: Option<u64>,
 }
 
 fn execute_paged_root_stage(
@@ -691,9 +695,10 @@ fn execute_paged_root_stage(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     env: &PreparedWorkerStageEnv,
+    reply_charge: &mut Option<MemoryReservation>,
 ) -> Result<
     (
-        Vec<goose_vector::RowVector>,
+        Vec<u8>,
         crate::metrics::ExecutionProfile,
         Option<CompactPartitionTable>,
     ),
@@ -716,7 +721,7 @@ fn execute_paged_root_stage(
         crate::distributed::shuffle::COMMITTED_CHUNK_TARGET_BYTES
     };
     struct PagedSinkState {
-        inline_batches: Vec<goose_vector::RowVector>,
+        charge: MemoryReservation,
         inline_bytes: u64,
         writer: Option<crate::distributed::partition_store::ShuffleAttemptWriter>,
         encoder: goose_vector::RowVectorChunkEncoder,
@@ -728,13 +733,26 @@ fn execute_paged_root_stage(
     }
 
     impl PagedSinkState {
-        fn flush_chunk(&mut self) -> Result<(), DistributedError> {
+        fn finish_chunk(&mut self) -> exn::Result<Vec<u8>, DistributedError> {
+            let encoder = std::mem::take(&mut self.encoder);
+            self.chunk_rows = 0;
+            // Keep the raw buffer live alongside compression scratch and its output.
+            if encoder.should_attempt_outer_lz4()
+                && goose_vector::wire_chunk_compression().is_some()
+            {
+                self.charge
+                    .try_grow(encoder.encoded_bytes().saturating_mul(3))?;
+            }
+            let bytes = encoder.finish_maybe_compressed(true);
+            self.charge.try_resize(bytes.capacity())?;
+            Ok(bytes)
+        }
+
+        fn flush_chunk(&mut self) -> exn::Result<(), DistributedError> {
             if self.chunk_rows == 0 {
                 return Ok(());
             }
-            let encoder = std::mem::take(&mut self.encoder);
-            self.chunk_rows = 0;
-            let bytes = Arc::new(encoder.finish_maybe_compressed(true));
+            let bytes = Arc::new(self.finish_chunk()?);
             if let Some(writer) = &self.writer {
                 let outcome = writer.append_wire_outcome(0, bytes)?;
                 self.spilled_bytes = self.spilled_bytes.saturating_add(outcome.spilled_bytes);
@@ -742,23 +760,30 @@ fn execute_paged_root_stage(
                     self.spill_files = self.spill_files.saturating_add(1);
                 }
             }
-            Ok(())
+            self.charge.try_resize(0)
         }
 
-        fn push_to_writer(
-            &mut self,
-            batch: &goose_vector::RowVector,
-        ) -> Result<(), DistributedError> {
+        fn push(&mut self, batch: &goose_vector::RowVector) -> exn::Result<(), DistributedError> {
             let active = batch.active_rows();
             if active == 0 {
                 return Ok(());
             }
             self.total_rows = self.total_rows.saturating_add(active as u64);
+            let workspace =
+                goose_vector::GooseFrame::encode_workspace_bound(batch).saturating_add(8);
+            // A growing destination can double even for a small appended frame.
+            let capacity = self.encoder.capacity_bytes();
+            let spare = capacity.saturating_sub(self.encoder.encoded_bytes());
+            let growth = if workspace > spare { capacity } else { 0 };
+            self.charge.try_grow(workspace.saturating_add(growth))?;
             self.encoder
                 .try_push(batch)
-                .map_err(|e| DistributedError::from_vector_value(&e))?;
+                .map_err(DistributedError::from_vector)?;
+            self.charge.try_resize(self.encoder.capacity_bytes())?;
             self.chunk_rows += active;
-            if self.chunk_rows >= 16_384 || self.encoder.encoded_bytes() >= self.chunk_target_bytes
+            if self.writer.is_some()
+                && (self.chunk_rows >= 16_384
+                    || self.encoder.encoded_bytes() >= self.chunk_target_bytes)
             {
                 self.flush_chunk()?;
             }
@@ -767,7 +792,7 @@ fn execute_paged_root_stage(
     }
 
     let sink_state = Arc::new(Mutex::new(PagedSinkState {
-        inline_batches: Vec::new(),
+        charge: MemoryReservation::new(Some(env.pool.clone()), "Root result encode"),
         inline_bytes: 0,
         writer: None,
         encoder: goose_vector::RowVectorChunkEncoder::default(),
@@ -786,13 +811,14 @@ fn execute_paged_root_stage(
             return Ok(());
         }
         let mut st = sink_ref.lock();
-        if st.writer.is_none() {
-            let batch_bytes = batch.logical_byte_size() as u64;
-            let next_bytes = st.inline_bytes.saturating_add(batch_bytes);
-            if inline_threshold_bytes > 0 && next_bytes <= inline_threshold_bytes {
-                st.inline_bytes = next_bytes;
-                st.inline_batches.push(batch);
-                return Ok(());
+        if st.writer.is_none()
+            && let Some(threshold) = inline_threshold_bytes
+        {
+            st.inline_bytes = st
+                .inline_bytes
+                .saturating_add(batch.logical_byte_size() as u64);
+            if threshold > 0 && st.inline_bytes <= threshold {
+                return st.push(&batch);
             }
             let attempt = attempt.unwrap_or_else(super::super::next_distributed_job_id);
             let writer = partition_store.begin_attempt(
@@ -804,21 +830,22 @@ fn execute_paged_root_stage(
                 Arc::clone(&cancelled),
             )?;
             st.writer = Some(writer);
-            let prior = std::mem::take(&mut st.inline_batches);
-            for prev in &prior {
-                st.push_to_writer(prev)?;
+            if st.encoder.encoded_bytes() >= st.chunk_target_bytes {
+                st.flush_chunk()?;
             }
         }
-        st.push_to_writer(&batch)?;
-        Ok(())
+        st.push(&batch)
     });
 
     let exec_result = crate::engine::execute_to_output(plan, ctx, &output);
-    let mut st = sink_state.lock();
+    drop(output);
+    let mut st = Arc::into_inner(sink_state)
+        .expect("root drivers joined")
+        .into_inner();
     match exec_result {
         Ok((_, mut profile)) => {
             if st.writer.is_some() {
-                st.flush_chunk()?;
+                st.flush_chunk().map_err(|e| (*e).clone())?;
                 let writer = st.writer.take().expect("checked is_some");
                 writer.add_rows(st.total_rows);
                 let table = writer.seal()?;
@@ -830,7 +857,13 @@ fn execute_paged_root_stage(
                 }
                 Ok((Vec::new(), profile, Some(table)))
             } else {
-                Ok((std::mem::take(&mut st.inline_batches), profile, None))
+                let bytes = st.finish_chunk().map_err(|e| (*e).clone())?;
+                // The payload coexists with its archive and the framed RPC body.
+                st.charge
+                    .try_grow(bytes.len().saturating_mul(2))
+                    .map_err(|e| (*e).clone())?;
+                *reply_charge = Some(st.charge);
+                Ok((bytes, profile, None))
             }
         }
         Err(err) => {

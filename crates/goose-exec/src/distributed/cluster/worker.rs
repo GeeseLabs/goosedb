@@ -456,7 +456,7 @@ impl WorkerNode {
                         Arc::clone(&state.inbox),
                     )),
                     move |msg, socket| {
-                        handle_stage_request(msg, &st, &sh, socket.map(ResultChannel::Tcp))
+                        dispatch::stage_reply(msg, &st, &sh, socket.map(ResultChannel::Tcp))
                     },
                 )
                 .map_err(|e| DistributedError::transport(format!("Worker listen error: {e}")))?;

@@ -79,7 +79,8 @@ impl WorkerTunnelDispatcher {
                         rx,
                     ))
                 });
-                let reply = handle_stage_request(msg, &st_stage, &sh_stage, channel);
+                let (reply, _charge) =
+                    super::dispatch::stage_reply(msg, &st_stage, &sh_stage, channel);
                 streams_stage.lock().remove(&call_id);
                 let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                 let _ = (tx_stage)(frame);

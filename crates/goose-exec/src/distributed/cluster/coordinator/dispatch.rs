@@ -21,7 +21,6 @@ use fastant::Instant;
 use goose_ir::Partitioning;
 use goose_vector::RowVector;
 use goose_vector::SinkRuntime;
-use goose_vector::decode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use super::super::SHARED_EXCHANGE;
@@ -587,6 +586,7 @@ impl Coordinator {
                 )
             };
 
+            let mut decode_charge = None;
             let (batches, mut stats, partition_table, outcome, profile, peak, effective_limit) =
                 match resp {
                     WireMessage::StageResult {
@@ -609,8 +609,12 @@ impl Coordinator {
                             Vec::new()
                         } else {
                             let decode_t0 = outgoing.is_none().then(Instant::now);
-                            let decoded = decode_row_vector_chunk(&batches_bytes)
-                                .map_err(|e| DistributedError::from_vector_value(&e))?;
+                            let (decoded, charge) = crate::distributed::result_stream::decode(
+                                env.stages.coordinator_pool.clone(),
+                                batches_bytes.into(),
+                            )
+                            .map_err(|e| (*e).clone())?;
+                            decode_charge = Some(charge);
                             if let Some(t0) = decode_t0 {
                                 env.stages
                                     .result_collect_ns
@@ -699,7 +703,15 @@ impl Coordinator {
             if let Some(race) = &race {
                 env.roster.host_backups(env, stage_id, race, wid, &actual);
             }
-            Ok((batches, stats, pull_table, outcome, profile, sample))
+            Ok((
+                batches,
+                decode_charge,
+                stats,
+                pull_table,
+                outcome,
+                profile,
+                sample,
+            ))
         };
         let responses = env.run_tasks(
             env.worker_addrs.iter().take(active_workers).enumerate(),
@@ -715,7 +727,7 @@ impl Coordinator {
         let summary = merged_keys.into_inner();
         let composite_summary = merged_composites.into_inner();
         let mut outcomes = Vec::new();
-        for (bs, bstats, ptable, outcome, p, sample) in responses {
+        for (bs, mut charge, bstats, ptable, outcome, p, sample) in responses {
             outcomes.extend(outcome);
             all_bucket_stats.extend(bstats);
             profiles.merge(p, sample);
@@ -731,7 +743,9 @@ impl Coordinator {
                         }
                         Ok(())
                     } else {
-                        all_batches.extend(batches).map_err(|e| (*e).clone())
+                        all_batches
+                            .extend_reserved(batches, charge.as_mut())
+                            .map_err(|e| (*e).clone())
                     }
                 };
                 emit_ordered(bs)?;
@@ -759,7 +773,9 @@ impl Coordinator {
                 }
             } else {
                 pull_tables.extend(ptable);
-                all_batches.extend(bs).map_err(|e| (*e).clone())?;
+                all_batches
+                    .extend_reserved(bs, charge.as_mut())
+                    .map_err(|e| (*e).clone())?;
             }
         }
         if outgoing.is_none() && sink.is_none() && drain_paged_root && !pull_tables.is_empty() {

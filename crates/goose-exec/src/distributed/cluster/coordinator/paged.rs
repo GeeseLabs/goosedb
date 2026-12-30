@@ -16,10 +16,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use exn::Exn;
+use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
@@ -49,6 +52,9 @@ use crate::distributed::transport::DataLaneShuffleFetcher;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
 use crate::distributed::transport::send_rpc;
+use crate::engine::RootOutput;
+use crate::engine::result_worker::ResultProducer;
+use crate::engine::result_worker::ResultWorkers;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfile;
 use crate::planner::PhysicalPlan;
@@ -81,7 +87,79 @@ impl Drop for PagedTcpJobGuard {
     }
 }
 
+// The output callback owns the batch's pool reservation. Release it only
+// when the reader has consumed the last slice or closed the cursor.
+type Delivery = (RowVector, mpsc::Sender<()>);
+
+struct InProcessPages {
+    receiver: Option<mpsc::Receiver<exn::Result<Delivery, ExecError>>>,
+    producer: Option<ResultProducer>,
+    pending: Option<Delivery>,
+    cancel: Option<Arc<AtomicBool>>,
+    deadline: QueryDeadline,
+}
+
+impl InProcessPages {
+    fn close(&mut self) -> Result<Option<Box<ExecutionProfile>>, ExecError> {
+        self.receiver.take();
+        self.pending.take();
+        match self.producer.take() {
+            Some(producer) => producer.finish(),
+            None => Ok(None),
+        }
+    }
+
+    fn next_page(
+        &mut self,
+        max_rows: usize,
+        profile: &OnceLock<Box<ExecutionProfile>>,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        let Some(receiver) = &self.receiver else {
+            return Ok(Vec::new());
+        };
+        let _deadline = self.deadline.enter();
+        let check =
+            || crate::operators::check_cancelled(self.cancel.as_deref(), None, "Job cancelled");
+        let delivery = check().and_then(|()| {
+            let next = match self.pending.take() {
+                Some(batch) => Some(batch),
+                None => receiver.recv().ok().transpose()?,
+            };
+            check()?;
+            Ok(next)
+        });
+        let (batch, credit) = match delivery {
+            Ok(Some(batch)) => batch,
+            done => {
+                if let Some(result) = self.close()? {
+                    profile.get_or_init(|| result);
+                }
+                done?;
+                return Ok(Vec::new());
+            }
+        };
+        let mut carry = Some(batch);
+        let (page, _) = slice_batch_page(&mut carry, max_rows, || Ok(None))?;
+        if let Some(tail) = carry {
+            self.pending = Some((tail, credit));
+        } else {
+            let _ = credit.send(());
+        }
+        Ok(page)
+    }
+}
+
+impl Drop for InProcessPages {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 enum PagedResultInner {
+    InProcess {
+        pages: Mutex<InProcessPages>,
+        completed: OnceLock<Box<ExecutionProfile>>,
+    },
     Local {
         batches: Mutex<std::collections::VecDeque<RowVector>>,
         carry: Mutex<Option<RowVector>>,
@@ -106,8 +184,13 @@ pub struct PagedQueryResult {
 }
 
 impl PagedQueryResult {
-    /// Returns the execution profile recorded when the root stage completed.
+    /// In-process streaming finishes its profile when the reader reaches EOF.
     pub fn profile(&self) -> &ExecutionProfile {
+        if let PagedResultInner::InProcess { completed, .. } = &self.inner
+            && let Some(profile) = completed.get()
+        {
+            return profile;
+        }
         &self.profile
     }
 
@@ -116,7 +199,7 @@ impl PagedQueryResult {
     pub fn pull_stats(&self) -> Option<PullShuffleStats> {
         match &self.inner {
             PagedResultInner::Distributed { pager, .. } => Some(pager.stats()),
-            PagedResultInner::Local { .. } => None,
+            PagedResultInner::Local { .. } | PagedResultInner::InProcess { .. } => None,
         }
     }
 
@@ -137,6 +220,9 @@ impl PagedQueryResult {
             .expect("infallible local page drain")
         }
         match &self.inner {
+            PagedResultInner::InProcess { pages, completed } => {
+                pages.lock().next_page(max_rows, completed)
+            }
             PagedResultInner::Local { batches, carry } => {
                 Ok(drain_local(batches, carry, max_rows).0)
             }
@@ -165,6 +251,63 @@ impl Coordinator {
         cancel: Option<Arc<AtomicBool>>,
         pull_config: Option<PullShuffleConfig>,
     ) -> exn::Result<PagedQueryResult, DistributedError> {
+        if matches!(
+            config.execution_mode,
+            ExecutionMode::DistributedInProcess { .. }
+        ) && !matches!(plan, PhysicalPlan::Sink { .. })
+        {
+            let deadline = config.query_deadline.earliest(QueryDeadline::current());
+            let _deadline = deadline.enter();
+            crate::operators::check_cancelled(cancel.as_deref(), None, "Job cancelled")?;
+            let coordinator = Coordinator {
+                sink_runtime: self.sink_runtime.clone(),
+                ..Default::default()
+            };
+            let (plan, config, catalog) = (plan.clone(), config.clone(), catalog.clone());
+            let (sender, receiver) = mpsc::sync_channel(0);
+            let batches = sender.clone();
+            let output: RootOutput = Arc::new(move |batch| {
+                let (credit, resume) = mpsc::channel();
+                let closed = || ExecError::cancelled("Result cursor closed");
+                batches.send(Ok((batch, credit))).map_err(|_| closed())?;
+                resume.recv().map_err(|_| closed().into())
+            });
+            let parent = cancel.clone();
+            let budget = goose_vector::ScanByteBudget::current();
+            let workers = goose_ir::GlobalContext::current()
+                .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
+            let producer = workers
+                .start(crate::global::with_current(move || {
+                    let _deadline = deadline.enter();
+                    let _budget = budget.enter();
+                    let options = super::ExecuteOptions {
+                        output: Some(&output),
+                        cancel: parent,
+                        ..Default::default()
+                    };
+                    match coordinator.execute_plan_with_options(&plan, &config, &catalog, options) {
+                        Ok((_, profile)) => Some(Box::new(profile)),
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                            None
+                        }
+                    }
+                }))
+                .map_err(|e| ExecError::internal(format!("Could not start result stream: {e}")))?;
+            return Ok(PagedQueryResult {
+                inner: PagedResultInner::InProcess {
+                    pages: Mutex::new(InProcessPages {
+                        receiver: Some(receiver),
+                        producer: Some(producer),
+                        pending: None,
+                        cancel,
+                        deadline,
+                    }),
+                    completed: OnceLock::new(),
+                },
+                profile: ExecutionProfile::default(),
+            });
+        }
         if !matches!(config.execution_mode, ExecutionMode::DistributedTcp { .. })
             || matches!(plan, PhysicalPlan::Sink { .. })
         {

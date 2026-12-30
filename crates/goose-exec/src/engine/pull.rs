@@ -1104,8 +1104,21 @@ impl BoundedBatchCollector {
         &mut self,
         batches: impl IntoIterator<Item = RowVector>,
     ) -> exn::Result<(), ExecError> {
+        self.extend_reserved(batches, None)
+    }
+
+    pub(crate) fn extend_reserved(
+        &mut self,
+        batches: impl IntoIterator<Item = RowVector>,
+        mut donor: Option<&mut MemoryReservation>,
+    ) -> exn::Result<(), ExecError> {
         for batch in batches {
-            let charge = charge_batch(&batch, Some(Arc::clone(&self.pool)), "ResultCollect", None)?;
+            let charge = charge_batch(
+                &batch,
+                Some(Arc::clone(&self.pool)),
+                "ResultCollect",
+                donor.as_deref_mut(),
+            )?;
             self.push_charged((batch, charge));
         }
         Ok(())

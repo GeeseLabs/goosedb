@@ -842,7 +842,11 @@ fn execute_sink_node(
         .as_ref()
         .map(|s| s.run_id.clone())
         .unwrap_or_else(|| runtime.new_run_id());
-    let staging_dir = runtime.staging_dir_for(&spec.target_path, &run_id);
+    let staging_dir = ctx
+        .staged_sink
+        .as_ref()
+        .and_then(|stage| stage.attempt_dir.clone())
+        .unwrap_or_else(|| runtime.staging_dir_for(&spec.target_path, &run_id));
     let _staging_cleanup = (!is_staged).then(|| SinkStagingCleanup {
         runtime: Arc::clone(runtime),
         staging_dir: staging_dir.clone(),

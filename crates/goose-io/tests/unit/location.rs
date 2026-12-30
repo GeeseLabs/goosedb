@@ -17,7 +17,7 @@ use goose_io::test_utils::location::parquet_member;
 #[test]
 fn flat_parquet_ownership_requires_a_complete_generated_part_name() {
     let run = goose_io::new_run_id();
-    for suffix in ["w0-d0-00000", "w12-d34-100000", "00000"] {
+    for suffix in ["w0-d0-00000", "w0-a42-d1-00000", "w12-d34-100000", "00000"] {
         assert!(parquet_member(&format!("part-{run}-{suffix}.parquet")));
     }
     for stem in [
@@ -27,6 +27,8 @@ fn flat_parquet_ownership_requires_a_complete_generated_part_name() {
         "part-custom-w0-d0-00000",
         "part-ff-ff-2-w0-d0-0",
         "part-ff-ff-2-wx-d0-00000",
+        "part-ff-ff-2-w0-a01-d0-00000",
+        "part-ff-ff-2-w0-a-d0-00000",
         "part-ff-ff-2-w0-d0-00000-extra",
         "part-ff-ff-2-00001",
     ] {
