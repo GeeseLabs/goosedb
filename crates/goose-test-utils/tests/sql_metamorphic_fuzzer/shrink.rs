@@ -14,11 +14,20 @@
 
 //! Automatic counterexample shrinker & diagnostic printer for failing fuzzer seeds.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+use goose_ir::ErrorCode;
 
 use crate::fixtures::TableFixture;
 use crate::fixtures::emit_table_ddl_and_inserts;
+
+/// Preserve the second statement and both outcome classes while allowing row values to shrink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedFailure {
+    pub sql: String,
+    pub expected_error: Option<ErrorCode>,
+    pub actual_error: Option<ErrorCode>,
+}
 
 /// Structured failure report produced by a differential oracle arm.
 #[derive(Debug, Clone)]
@@ -27,7 +36,7 @@ pub struct FailureDetail {
     pub seed: u64,
     pub family: &'static str,
     pub sql: String,
-    pub metamorphic_sql: Option<String>,
+    pub pair: Option<PairedFailure>,
     pub expected: String,
     pub actual: String,
     pub details: String,
@@ -35,44 +44,16 @@ pub struct FailureDetail {
 
 /// Result of shrinking a failing `(tables, sql)` pair.
 pub struct ShrunkCounterexample {
-    pub sql: String,
     pub tables: Vec<TableFixture>,
     pub failure: FailureDetail,
     pub sql_steps: usize,
     pub row_steps: usize,
 }
 
-/// Identifies which fixture table names appear as standalone SQL identifiers in `sql`.
-pub fn referenced_fixture_tables<'a>(
-    sql: &str,
-    all_tables: &'a [TableFixture],
-) -> Vec<&'a TableFixture> {
-    let mut found = BTreeSet::new();
-    let bytes = sql.as_bytes();
-    for table in all_tables {
-        let needle = table.name.as_bytes();
-        let mut i = 0;
-        while i + needle.len() <= bytes.len() {
-            if &bytes[i..i + needle.len()] == needle {
-                let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-                let after_ok =
-                    i + needle.len() == bytes.len() || !is_ident_byte(bytes[i + needle.len()]);
-                if before_ok && after_ok {
-                    found.insert(table.name);
-                    break;
-                }
-            }
-            i += 1;
-        }
-    }
-    all_tables
-        .iter()
-        .filter(|t| found.contains(t.name))
-        .collect()
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// Match standalone fixture identifiers, including names used only by the second statement.
+fn references(sql: &str, table: &str) -> bool {
+    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word.eq_ignore_ascii_case(table))
 }
 
 /// Generates simpler SQL candidates from `sql` (stripping clauses, simplifying `WHERE` conjuncts,
@@ -296,27 +277,29 @@ fn split_top_level_op<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
 pub fn shrink_counterexample<F>(
     initial_failure: FailureDetail,
     all_tables: &[TableFixture],
-    mut reproduces: F,
+    mut replay: F,
 ) -> ShrunkCounterexample
 where
     F: FnMut(&str, &[TableFixture]) -> Option<FailureDetail>,
 {
     let mut best_sql = initial_failure.sql.clone();
-    let mut best_failure = initial_failure;
+    let mut reproduces = |sql: &str, tables: &[TableFixture]| {
+        replay(sql, tables)
+            .filter(|f| f.kind == initial_failure.kind && f.pair == initial_failure.pair)
+    };
     let mut sql_steps = 0usize;
 
-    // Phase 1: Bounded SQL shrinking (max 32 probe evaluations).
+    // A one-sided rewrite can invalidate the equivalence relation. Only shrink standalone SQL.
     let mut probes = 0usize;
-    'sql_loop: while probes < 32 {
+    'sql_loop: while initial_failure.pair.is_none() && probes < 32 {
         let candidates = sql_shrink_candidates(&best_sql);
         for cand in candidates {
             if probes >= 32 {
                 break 'sql_loop;
             }
             probes += 1;
-            if let Some(fail) = reproduces(&cand, all_tables) {
+            if reproduces(&cand, all_tables).is_some() {
                 best_sql = cand;
-                best_failure = fail;
                 sql_steps += 1;
                 continue 'sql_loop;
             }
@@ -324,42 +307,39 @@ where
         break;
     }
 
-    // Phase 2: Minimize table rows across referenced tables (preserve full table list for binding,
-    // clear unreferenced tables, and 1-minimize rows in each referenced table).
-    let mut best_tables: Vec<TableFixture> = all_tables.to_vec();
-    let referenced_names: BTreeSet<&str> = referenced_fixture_tables(&best_sql, all_tables)
-        .into_iter()
-        .map(|t| t.name)
+    // Probe exactly the fixture schemas that the diagnostic will emit.
+    let mut best_tables: Vec<_> = all_tables
+        .iter()
+        .filter(|t| {
+            references(&best_sql, t.name)
+                || initial_failure
+                    .pair
+                    .as_ref()
+                    .is_some_and(|p| references(&p.sql, t.name))
+        })
+        .cloned()
         .collect();
-    for table in &mut best_tables {
-        if !referenced_names.contains(table.name) {
-            table.rows.clear();
-        }
-    }
 
     let mut row_steps = 0usize;
     for t_idx in 0..best_tables.len() {
-        if !referenced_names.contains(best_tables[t_idx].name) || best_tables[t_idx].rows.is_empty()
-        {
+        if best_tables[t_idx].rows.is_empty() {
             continue;
         }
         // Try emptying the table in one shot first.
         let mut try_empty = best_tables.clone();
         try_empty[t_idx].rows.clear();
-        if let Some(fail) = reproduces(&best_sql, &try_empty) {
+        if reproduces(&best_sql, &try_empty).is_some() {
             best_tables = try_empty;
-            best_failure = fail;
             row_steps += 1;
             continue;
         }
-        // Otherwise 1-minimize rows (tables are <= 8 rows so linear pass is fast & optimal).
+        // Otherwise try removing individual rows.
         let mut r_idx = 0;
         while r_idx < best_tables[t_idx].rows.len() {
             let mut cand = best_tables.clone();
             cand[t_idx].rows.remove(r_idx);
-            if let Some(fail) = reproduces(&best_sql, &cand) {
+            if reproduces(&best_sql, &cand).is_some() {
                 best_tables = cand;
-                best_failure = fail;
                 row_steps += 1;
             } else {
                 r_idx += 1;
@@ -367,28 +347,30 @@ where
         }
     }
 
-    let minimal_referenced: Vec<TableFixture> = best_tables
-        .into_iter()
-        .filter(|t| referenced_names.contains(t.name))
-        .collect();
-
-    ShrunkCounterexample {
-        sql: best_sql,
-        tables: minimal_referenced,
-        failure: best_failure,
-        sql_steps,
-        row_steps,
+    if let Some(failure) = reproduces(&best_sql, &best_tables) {
+        ShrunkCounterexample {
+            tables: best_tables,
+            failure,
+            sql_steps,
+            row_steps,
+        }
+    } else {
+        ShrunkCounterexample {
+            tables: all_tables.to_vec(),
+            failure: initial_failure,
+            sql_steps: 0,
+            row_steps: 0,
+        }
     }
 }
 
-/// Formats a complete, actionable diagnostic report with replay command, minimal `CREATE TABLE`
-/// DDL + `INSERT` rows, failing SQL, expected vs actual outcomes, and plan dumps.
+/// Print the reproducer and the successful reduction steps.
 pub fn format_diagnostic(original_sql: &str, shrunk: &ShrunkCounterexample) -> String {
     let f = &shrunk.failure;
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{} (seed={}, family={}, shrunk sql_steps={}, row_steps={})",
+        "{} (seed={}, family={}, sql_steps={}, row_steps={})",
         f.kind, f.seed, f.family, shrunk.sql_steps, shrunk.row_steps
     );
     let _ = writeln!(
@@ -396,16 +378,16 @@ pub fn format_diagnostic(original_sql: &str, shrunk: &ShrunkCounterexample) -> S
         "replay=GOOSE_OPT_FUZZ_SEED_BASE={} GOOSE_OPT_FUZZ_SEEDS=1 cargo test --locked --release -p goose-test-utils --test sql_metamorphic_fuzzer sql_metamorphic_differential_gate -- --nocapture",
         f.seed
     );
-    let _ = writeln!(out, "\nMINIMAL DDL & ROWS:");
+    let _ = writeln!(out, "\nFIXTURE DDL & ROWS:");
     for table in &shrunk.tables {
         out.push_str(&emit_table_ddl_and_inserts(table));
     }
-    let _ = writeln!(out, "\nFAILING SQL (minimal):\n{}", shrunk.sql);
-    if shrunk.sql != original_sql {
+    let _ = writeln!(out, "\nFAILING SQL:\n{}", f.sql);
+    if f.sql != original_sql {
         let _ = writeln!(out, "\nORIGINAL SQL:\n{original_sql}");
     }
-    if let Some(meta) = &f.metamorphic_sql {
-        let _ = writeln!(out, "\nMETAMORPHIC SQL:\n{meta}");
+    if let Some(pair) = &f.pair {
+        let _ = writeln!(out, "\nMETAMORPHIC SQL:\n{}", pair.sql);
     }
     let _ = writeln!(out, "\nEXPECTED: {}", f.expected);
     let _ = writeln!(out, "ACTUAL:   {}", f.actual);

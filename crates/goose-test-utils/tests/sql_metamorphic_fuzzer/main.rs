@@ -36,9 +36,9 @@
 //!    `forced_spill` (4-driver, `batch_size = 2`, `morsel_size = 2`, `memory_limit = 256 KiB` with
 //!    disk spill directory) execution on sampled seeds.
 //!
-//! On any mismatch or verifier failure, an automatic counterexample shrinker minimizes the SQL and
-//! table rows and emits standalone `CREATE TEMP TABLE` DDL (preserving `NOT NULL`), `INSERT` rows,
-//! seed replay command, expected outcome, and actual outcome.
+//! On any mismatch or verifier failure, a shrinker reduces fixture rows and single statements,
+//! keeps SQL pairs intact, and emits standalone `CREATE TEMP TABLE` DDL (preserving `NOT NULL`),
+//! `INSERT` rows, seed replay command, expected outcome, and actual outcome.
 //!
 //! Override seed count via `GOOSE_OPT_FUZZ_SEEDS` (default 360 in CI) and starting seed via
 //! `GOOSE_OPT_FUZZ_SEED_BASE` (default 1).
@@ -84,6 +84,8 @@ use goose_test_utils::fixtures::normalize_for_plan;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::sql_fixture::SqlFixture;
 use shrink::FailureDetail;
+use shrink::PairedFailure;
+use shrink::ShrunkCounterexample;
 use shrink::format_diagnostic;
 use shrink::shrink_counterexample;
 
@@ -91,6 +93,15 @@ use shrink::shrink_counterexample;
 enum Outcome {
     Rows(Vec<Vec<String>>),
     Error(ErrorCode),
+}
+
+impl Outcome {
+    fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Rows(_) => None,
+            Self::Error(code) => Some(*code),
+        }
+    }
 }
 
 /// Strict cell formatting for differential comparison: distinguishes `-0.0` vs `+0.0` (exact
@@ -119,29 +130,33 @@ fn normalize_strict(plan: &LogicalPlan, rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<
 fn execute_logical_raw(
     ctx: &SessionContext,
     plan: &LogicalPlan,
-) -> Result<Vec<Vec<ScalarValue>>, ErrorCode> {
+) -> Result<(Vec<Vec<ScalarValue>>, u64), ErrorCode> {
     let catalog = ctx
         .catalog_for_plan_tables(&plan.referenced_tables(), false)
         .map_err(|e| e.code)?;
     let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
     let physical = planner.plan(plan).map_err(|e| e.code)?;
-    let (batches, _) = ctx
+    let (batches, profile) = ctx
         .execute_physical(goose_dataframe::context::StatementPlan::standalone(
             &physical,
         ))
         .map_err(|e| e.code)?;
-    Ok(concat_batches_to_rows(Arc::new(plan.schema()), &batches)
-        .expect("concat_batches_to_rows failed on executed batches"))
+    let rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches)
+        .expect("concat_batches_to_rows failed on executed batches");
+    Ok((rows, profile.aggregate_spilled_bytes()))
 }
 
 fn execute_logical(
     ctx: &SessionContext,
     plan: &LogicalPlan,
     ordered_plan: &LogicalPlan,
-) -> Outcome {
+) -> (Outcome, bool) {
     match execute_logical_raw(ctx, plan) {
-        Ok(rows) => Outcome::Rows(normalize_strict(ordered_plan, rows)),
-        Err(code) => Outcome::Error(code),
+        Ok((rows, bytes)) => (
+            Outcome::Rows(normalize_strict(ordered_plan, rows)),
+            bytes > 0,
+        ),
+        Err(code) => (Outcome::Error(code), false),
     }
 }
 
@@ -279,18 +294,23 @@ fn build_random_subset_optimizer(seed: u64, needs_decorrelation: bool) -> (Strin
     (format!("subset([{}])", names.join(",")), optimizer)
 }
 
+struct Checks {
+    family: QueryFamily,
+    generated_pair: bool,
+    equivalent: bool,
+    four_drivers: bool,
+    spill_config: bool,
+    observed_spill: bool,
+}
+
 #[derive(Default)]
 struct FuzzStats {
-    total: usize,
-    by_family: BTreeMap<&'static str, usize>,
+    checks: Vec<Checks>,
     row_queries: usize,
     error_queries: usize,
     transformed_plans: usize,
     non_fixpoint_plans: usize,
-    metamorphic_checked: usize,
     oracle_checked: usize,
-    multidriver_checked: usize,
-    forced_spill_checked: usize,
 }
 
 struct SessionBundle {
@@ -371,14 +391,24 @@ fn check_seed(
     sessions: &SessionBundle,
     query: &GeneratedQuery,
     stats: &mut FuzzStats,
-    check_metamorphic: bool,
 ) -> Result<(), Box<FailureDetail>> {
     let ctx_1d = &sessions.ctx_1d;
     let ctx_4d = &sessions.ctx_4d;
     let ctx_spill = &sessions.ctx_spill;
 
-    stats.total += 1;
-    *stats.by_family.entry(query.family.as_str()).or_default() += 1;
+    // Each family occurs once per round. Use its absolute round for batch and single-seed
+    // replay, staggering the two parallel modes across families.
+    let families = QueryFamily::ALL.len() as u64;
+    let round = query.seed / families;
+    let slot = query.seed % families;
+    let mut checks = Checks {
+        family: query.family,
+        generated_pair: query.metamorphic_sql.is_some(),
+        equivalent: false,
+        four_drivers: false,
+        spill_config: false,
+        observed_spill: false,
+    };
 
     let fail = |kind: &'static str, expected: String, actual: String, details: String| {
         Box::new(FailureDetail {
@@ -386,7 +416,7 @@ fn check_seed(
             seed: query.seed,
             family: query.family.as_str(),
             sql: query.sql.clone(),
-            metamorphic_sql: query.metamorphic_sql.clone(),
+            pair: None,
             expected,
             actual,
             details,
@@ -429,7 +459,7 @@ fn check_seed(
     } else {
         bound.clone()
     };
-    let unopt_raw = execute_logical_raw(ctx_1d, &unopt_plan);
+    let unopt_raw = execute_logical_raw(ctx_1d, &unopt_plan).map(|(rows, _)| rows);
     let expected = match &unopt_raw {
         Ok(rows) => Outcome::Rows(normalize_strict(&bound, rows.clone())),
         Err(code)
@@ -503,7 +533,7 @@ fn check_seed(
             format!("OPT PLAN:\n{}", full_opt.display_tree()),
         )
     })?;
-    let full_out = execute_logical(ctx_1d, &full_opt, &bound);
+    let (full_out, _) = execute_logical(ctx_1d, &full_opt, &bound);
     if full_out != expected {
         return Err(fail(
             "FULL OPTIMIZER MISMATCH",
@@ -553,7 +583,7 @@ fn check_seed(
                 opt2.display_tree()
             );
         }
-        let opt2_out = execute_logical(ctx_1d, &opt2, &bound);
+        let (opt2_out, _) = execute_logical(ctx_1d, &opt2, &bound);
         if opt2_out != expected {
             return Err(fail(
                 "OPTIMIZE IDEMPOTENCE MISMATCH",
@@ -594,7 +624,7 @@ fn check_seed(
             ),
         )
     })?;
-    let subset_out = execute_logical(ctx_1d, &subset_plan, &bound);
+    let (subset_out, _) = execute_logical(ctx_1d, &subset_plan, &bound);
     if subset_out != expected {
         return Err(fail(
             "SUBSET OPTIMIZER MISMATCH",
@@ -608,16 +638,24 @@ fn check_seed(
     }
 
     // Arm 4: Metamorphic SQL rewrite equivalence (on half of eligible seeds).
-    if check_metamorphic
-        && query.seed.is_multiple_of(2)
+    if round.is_multiple_of(2)
         && let Some(meta_sql) = &query.metamorphic_sql
     {
-        stats.metamorphic_checked += 1;
+        let paired = |kind, actual_error, expected_text, actual, details| {
+            let mut failure = fail(kind, expected_text, actual, details);
+            failure.pair = Some(PairedFailure {
+                sql: meta_sql.clone(),
+                expected_error: expected.error_code(),
+                actual_error,
+            });
+            failure
+        };
         let meta_bound = ctx_1d
             .fixture_query(meta_sql)
             .map_err(|e| {
-                fail(
+                paired(
                     "METAMORPHIC BIND FAILURE",
+                    Some(e.code),
                     "valid metamorphic bound plan".to_owned(),
                     format!("{e:?}"),
                     String::new(),
@@ -629,17 +667,20 @@ fn check_seed(
             .with_verify_each(true)
             .optimize_with_stats(meta_bound, Some(ctx_1d))
             .map_err(|e| {
-                fail(
+                paired(
                     "METAMORPHIC OPT FAILURE",
+                    Some(e.code()),
                     "valid metamorphic optimized plan".to_owned(),
                     format!("{e}"),
                     String::new(),
                 )
             })?;
-        let meta_out = execute_logical(ctx_1d, &meta_opt, &bound);
+        let (meta_out, _) = execute_logical(ctx_1d, &meta_opt, &bound);
+        checks.equivalent = true;
         if meta_out != expected {
-            return Err(fail(
+            return Err(paired(
                 "METAMORPHIC SQL MISMATCH",
+                meta_out.error_code(),
                 format!("{expected:?}"),
                 format!("{meta_out:?}"),
                 format!("META OPT PLAN:\n{}", meta_opt.display_tree()),
@@ -648,9 +689,9 @@ fn check_seed(
     }
 
     // Arm 5: 4-driver parallel parity (`batch_size = 2`) on 1/8th of seeds.
-    if query.seed.is_multiple_of(8) {
-        stats.multidriver_checked += 1;
-        let out_4d = execute_logical(ctx_4d, &full_opt, &bound);
+    if round % 8 == slot % 8 {
+        let (out_4d, _) = execute_logical(ctx_4d, &full_opt, &bound);
+        checks.four_drivers = true;
         if out_4d != expected {
             return Err(fail(
                 "4-DRIVER PARITY MISMATCH",
@@ -662,9 +703,10 @@ fn check_seed(
     }
 
     // Arm 6: Tight-memory `forced_spill` + 4-driver `batch_size = 2` parity on sampled seeds.
-    if query.seed.is_multiple_of(12) {
-        stats.forced_spill_checked += 1;
-        let out_spill = execute_logical(ctx_spill, &full_opt, &bound);
+    if (round + slot).is_multiple_of(12) {
+        let (out_spill, spilled) = execute_logical(ctx_spill, &full_opt, &bound);
+        checks.spill_config = true;
+        checks.observed_spill = spilled;
         if out_spill != expected {
             return Err(fail(
                 "FORCED-SPILL 4-DRIVER MISMATCH",
@@ -675,48 +717,36 @@ fn check_seed(
         }
     }
 
+    stats.checks.push(checks);
     Ok(())
 }
 
-fn shrink_and_format(
+fn shrink_failure(
     query: &GeneratedQuery,
     initial: FailureDetail,
     all_tables: &[TableFixture],
-) -> String {
-    let target_kind = initial.kind;
-    let shrunk = shrink_counterexample(initial, all_tables, |cand_sql, cand_tables| {
-        let (sessions, _data_dir) = SessionBundle::from_tables(cand_tables);
-        let cand_query = GeneratedQuery {
-            seed: query.seed,
-            family: query.family,
-            sql: cand_sql.to_owned(),
-            metamorphic_sql: None,
-            has_fallible_short_circuit: query.has_fallible_short_circuit,
-            may_error: query.may_error,
-        };
-        let mut dummy_stats = FuzzStats::default();
-        match check_seed(&sessions, &cand_query, &mut dummy_stats, false) {
-            Err(fail) if fail.kind == target_kind => Some(*fail),
-            _ => None,
-        }
-    });
-    format_diagnostic(&query.sql, &shrunk)
+) -> ShrunkCounterexample {
+    let mut candidate = query.clone();
+    if initial.pair.is_none() {
+        candidate.metamorphic_sql = None;
+    }
+    shrink_counterexample(initial, all_tables, |sql, tables| {
+        let (sessions, _data_dir) = SessionBundle::from_tables(tables);
+        sql.clone_into(&mut candidate.sql);
+        check_seed(&sessions, &candidate, &mut FuzzStats::default())
+            .err()
+            .map(|failure| *failure)
+    })
 }
 
 impl FuzzStats {
     fn merge(&mut self, other: Self) {
-        self.total += other.total;
-        for (k, v) in other.by_family {
-            *self.by_family.entry(k).or_default() += v;
-        }
+        self.checks.extend(other.checks);
         self.row_queries += other.row_queries;
         self.error_queries += other.error_queries;
         self.transformed_plans += other.transformed_plans;
         self.non_fixpoint_plans += other.non_fixpoint_plans;
-        self.metamorphic_checked += other.metamorphic_checked;
         self.oracle_checked += other.oracle_checked;
-        self.multidriver_checked += other.multidriver_checked;
-        self.forced_spill_checked += other.forced_spill_checked;
     }
 }
 
@@ -726,8 +756,9 @@ fn run_fuzz_slice(fixtures: &FixtureSet, seeds: &[u64]) -> (FuzzStats, Vec<(u64,
     let mut failures = Vec::new();
     for &seed in seeds {
         let q = generate_query(seed);
-        if let Err(detail) = check_seed(&sessions, &q, &mut stats, true) {
-            let formatted = shrink_and_format(&q, *detail, &fixtures.tables);
+        if let Err(detail) = check_seed(&sessions, &q, &mut stats) {
+            let shrunk = shrink_failure(&q, *detail, &fixtures.tables);
+            let formatted = format_diagnostic(&q.sql, &shrunk);
             failures.push((seed, formatted));
             if failures.len() >= 10 {
                 break;
@@ -737,7 +768,7 @@ fn run_fuzz_slice(fixtures: &FixtureSet, seeds: &[u64]) -> (FuzzStats, Vec<(u64,
     (stats, failures)
 }
 
-fn run_fuzz_batch(seed_base: u64, count: usize) {
+fn run_fuzz_batch(seed_base: u64, count: usize) -> Vec<Checks> {
     let fixtures = FixtureSet::build();
     let all_seeds: Vec<u64> = (0..count).map(|o| seed_base + o as u64).collect();
     let workers = if count >= 16 {
@@ -775,41 +806,64 @@ fn run_fuzz_batch(seed_base: u64, count: usize) {
         failure_msgs.is_empty(),
         "SQL metamorphic differential fuzzer found {} failure(s) (checked {} seeds, base={seed_base}):\n\n{}",
         failure_msgs.len(),
-        stats.total,
+        stats.oracle_checked,
         failure_msgs.join("\n\n========================================\n\n")
     );
-    assert_eq!(stats.total, count);
+    assert_eq!(stats.checks.len(), count);
     assert_eq!(stats.oracle_checked, count);
-    if count >= QueryFamily::ALL.len() {
-        for fam in QueryFamily::ALL {
-            assert!(
-                stats.by_family.get(fam.as_str()).copied().unwrap_or(0) > 0,
-                "family {} had zero coverage",
-                fam.as_str()
-            );
-        }
+    if count >= DEFAULT_SEEDS {
+        assert!(stats.transformed_plans > 0, "no plans transformed");
     }
-    assert!(
-        count < 10 || stats.transformed_plans > 0,
-        "expected optimizer to transform at least one plan across {count} seeds"
-    );
     assert_eq!(
         stats.non_fixpoint_plans, 0,
         "expected strict 1-pass fixpoint convergence across all {count} seeds (base={seed_base})"
     );
     eprintln!(
-        "sql_metamorphic_fuzzer passed: seeds={}, rows={}, errs={}, transformed={}, non_fixpoint={}, oracle={}, metamorphic={}, 4d={}, spill={}, families={:?}",
-        stats.total,
+        "sql_metamorphic_fuzzer passed: base={seed_base}, seeds={count}, rows={}, errs={}, transformed={}, oracle={}, pairs={}, equivalent={}, 4d={}, spill_config={}, observed_spill={}",
         stats.row_queries,
         stats.error_queries,
         stats.transformed_plans,
-        stats.non_fixpoint_plans,
         stats.oracle_checked,
-        stats.metamorphic_checked,
-        stats.multidriver_checked,
-        stats.forced_spill_checked,
-        stats.by_family
+        stats.checks.iter().filter(|c| c.generated_pair).count(),
+        stats.checks.iter().filter(|c| c.equivalent).count(),
+        stats.checks.iter().filter(|c| c.four_drivers).count(),
+        stats.checks.iter().filter(|c| c.spill_config).count(),
+        stats.checks.iter().filter(|c| c.observed_spill).count(),
     );
+    stats.checks
+}
+
+const DEFAULT_SEEDS: usize = 360;
+
+fn assert_mode_matrix(base: u64, checks: &[Checks]) {
+    eprintln!(
+        "base={base} family: generated_pairs equivalent four_drivers spill_config observed_spill"
+    );
+    for &family in QueryFamily::ALL {
+        let cases = checks.iter().filter(|c| c.family == family);
+        let generated = cases.clone().filter(|c| c.generated_pair).count();
+        let equivalent = cases.clone().filter(|c| c.equivalent).count();
+        let four = cases.clone().filter(|c| c.four_drivers).count();
+        let spill = cases.clone().filter(|c| c.spill_config).count();
+        let observed = cases.clone().filter(|c| c.observed_spill).count();
+        eprintln!("{family:?}: {generated} {equivalent} {four} {spill} {observed}");
+        assert_eq!(cases.count(), 30, "{family:?}");
+        assert!((3..=4).contains(&four), "{family:?}");
+        assert!((2..=3).contains(&spill), "{family:?}");
+        match family {
+            QueryFamily::WindowQualify
+            | QueryFamily::OrderLimitOffset
+            | QueryFamily::CombinedPipeline => {
+                assert_eq!((generated, equivalent), (0, 0), "{family:?}");
+            }
+            _ => {
+                assert!(equivalent > 0 && equivalent < generated, "{family:?}");
+                if generated == 30 {
+                    assert_eq!(equivalent, 15, "{family:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Verifies that the seeded SQL generator is deterministic, covers every query family, the strict
@@ -859,7 +913,7 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
         sql:
             "SELECT a.id, a.nn_k FROM t0 AS a WHERE (a.nn_k = 1 AND a.v > 0) ORDER BY a.id LIMIT 5"
                 .to_owned(),
-        metamorphic_sql: None,
+        pair: None,
         expected: "Rows([[\"1\"]])".to_owned(),
         actual: "Rows([])".to_owned(),
         details: String::new(),
@@ -876,7 +930,7 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
             seed: 999,
             family: "multi_join",
             sql: sql.to_owned(),
-            metamorphic_sql: None,
+            pair: None,
             expected: "Rows([[\"1\"]])".to_owned(),
             actual: "Rows([])".to_owned(),
             details: String::new(),
@@ -897,6 +951,44 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
     assert!(diag.contains("INSERT INTO t0 VALUES"));
 }
 
+#[test]
+fn paired_mismatch_survives_row_reduction() {
+    let tables = fixtures::default_table_fixtures();
+    // Inject a rows-vs-rows mismatch that requires a nonempty table only the rewrite uses.
+    let query = GeneratedQuery {
+        sql: "SELECT id FROM t0 WHERE id < 0".into(),
+        metamorphic_sql: Some("SELECT id FROM t2".into()),
+        ..generate_query(1)
+    };
+    let replay = |tables: &[TableFixture]| {
+        let (sessions, _dir) = SessionBundle::from_tables(tables);
+        *check_seed(&sessions, &query, &mut FuzzStats::default()).unwrap_err()
+    };
+    let initial = replay(&tables);
+    assert_eq!(initial.kind, "METAMORPHIC SQL MISMATCH");
+    let shrunk = shrink_failure(&query, initial.clone(), &tables);
+    assert_eq!(shrunk.sql_steps, 0);
+    assert!(shrunk.row_steps > 0);
+    assert_eq!(shrunk.tables.len(), 2);
+    assert_eq!(shrunk.tables[0].name, "t0");
+    assert!(shrunk.tables[0].rows.is_empty());
+    assert_eq!(shrunk.tables[1].name, "t2");
+    assert_eq!(shrunk.tables[1].rows.len(), 1);
+    let verified = replay(&shrunk.tables);
+    assert_eq!(verified.kind, initial.kind);
+    assert_eq!(verified.sql, initial.sql);
+    assert_eq!(verified.pair, initial.pair);
+    assert_eq!(shrunk.failure.actual, verified.actual);
+
+    // Losing the second table must not turn a bind error into an accepted reduction.
+    let bind = replay(&shrunk.tables[..1]);
+    assert_eq!(bind.kind, "METAMORPHIC BIND FAILURE");
+    let fallback = shrink_counterexample(initial, &tables, |_, _| Some(bind.clone()));
+    assert_eq!(fallback.row_steps, 0);
+    assert_eq!(fallback.tables.len(), tables.len());
+    assert_eq!(fallback.failure.kind, verified.kind);
+}
+
 /// Fast deterministic CI gate: 360 seeds across all 12 query families (overridable via
 /// `GOOSE_OPT_FUZZ_SEEDS` and `GOOSE_OPT_FUZZ_SEED_BASE`).
 #[test]
@@ -908,8 +1000,16 @@ fn sql_metamorphic_differential_gate() {
     let count = GlobalContext::global()
         .env_var("GOOSE_OPT_FUZZ_SEEDS")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(360);
-    run_fuzz_batch(seed_base, count);
+        .unwrap_or(DEFAULT_SEEDS);
+    let mut checks = run_fuzz_batch(seed_base, count);
+    if (seed_base, count) == (1, DEFAULT_SEEDS) {
+        assert_mode_matrix(1, &checks);
+        // Reuse the overlap in seed order. A non-aligned shift crosses both family and round
+        // boundaries.
+        const SHIFT: usize = 17;
+        checks.extend(run_fuzz_batch(1 + DEFAULT_SEEDS as u64, SHIFT));
+        assert_mode_matrix(1 + SHIFT as u64, &checks[SHIFT..]);
+    }
 }
 
 /// Deep 10,000-seed soak test for thorough local / nightly optimizer fuzzing.
