@@ -153,6 +153,10 @@ See [Functions — Window Functions](./functions.md#window-functions) for suppor
 
 ### `PIVOT` & `UNPIVOT`
 
+`PIVOT` compares each listed value to the key using SQL equality. A listed `NULL` matches null keys.
+
+`UNPIVOT` resolves the value column using the [common type rules](type-rules.md) for `UNION`. Cast mixed exact and floating-point columns explicitly.
+
 `PIVOT` and `UNPIVOT` support both **top-level simplified statements** and **SQL-standard `FROM ... PIVOT (...)` / `UNPIVOT (...)` clauses**. Dynamic `PIVOT` (`IN (ANY)`, or omitting `IN (...)` in top-level `PIVOT`) discovers distinct pivot values at execution time (up to `1,024` generated columns; `dry_run` previews and workspace views require an explicit `IN (...)` value list):
 
 ```sql

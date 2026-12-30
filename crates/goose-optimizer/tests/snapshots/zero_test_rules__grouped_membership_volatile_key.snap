@@ -1,0 +1,41 @@
+---
+source: crates/goose-optimizer/tests/zero_test_rules.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[region, RANDOM() AS draw]], aggr=[[SUM(qty) AS total]]
+│ facts: fallible, unique=[(region, draw)]
+└─ Join (Inner): on=[k = id]
+   │ facts: fallible, not_null=[k, id], equiv=[[k, id]]
+   ├─ TableScan: fact projection=[*]
+   └─ Join (LeftSemi): on=[id = k]
+      │ facts: fallible, not_null=[id]
+      ├─ TableScan: dim projection=[*]
+      └─ Filter: (s > 10)
+         │ facts: fallible, unique=[(k)], not_null=[s], bounds={s: [11, 9223372036854775807]}
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty) AS s]]
+            │ facts: fallible, unique=[(k)]
+            └─ TableScan: fact projection=[*]
+
+== Optimization Passes ==
+[pre-reorder iter 2] GroupedMembership (unchanged) -- why-not: no grouped membership join pattern matched
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[region, RANDOM() AS draw]], aggr=[[SUM(qty) AS total]]
+│ facts: fallible, unique=[(region, draw)]
+└─ Project: [qty, region]
+   │ facts: fallible
+   └─ Join (Inner): on=[id = k]
+      │ facts: fallible, not_null=[id, k], equiv=[[id, k]]
+      ├─ Join (LeftSemi): on=[id = k]
+      │  │ facts: fallible, not_null=[id]
+      │  ├─ TableScan: dim projection=[*]
+      │  └─ Project: [k]
+      │     │ facts: fallible, unique=[(k)]
+      │     └─ Filter: (s > 10)
+      │        │ facts: fallible, unique=[(k)], not_null=[s], bounds={s: [11, 9223372036854775807]}
+      │        └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty) AS s]]
+      │           │ facts: fallible, unique=[(k)]
+      │           └─ TableScan: fact projection=[*]
+      └─ TableScan: fact projection=[*]

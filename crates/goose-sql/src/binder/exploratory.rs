@@ -14,6 +14,8 @@
 
 use std::collections::HashSet;
 
+use goose_function::check::comparison_operands;
+use goose_function::common_type::common_type;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -38,6 +40,7 @@ use super::SqlBinder;
 use super::SqlStatement;
 use super::declared_name;
 use super::query::allocate_cte_id;
+use super::query::type_input;
 use super::scope::BindScope;
 use crate::ExplainOptions;
 use crate::SqlError;
@@ -143,13 +146,14 @@ impl DynamicPivot {
             }
             used.insert(name.clone());
             let is_null = matches!(&value, Expr::Literal(value) if value.is_null());
-            let value = goose_function::check::coerce_to(value, &self.on.get_type());
             let mut expr = self.aggregate.clone();
             if let Expr::Aggregate { filter, .. } = &mut expr {
                 let predicate = if is_null {
                     goose_ir::is_null(self.on.clone())
                 } else {
-                    self.on.clone().eq(value)
+                    let (key, value) = comparison_operands(self.on.clone(), value, BinaryOp::Eq)
+                        .map_err(SqlError::from_function)?;
+                    key.eq(value)
                 };
                 *filter = Some(Box::new(filter.take().map_or(predicate.clone(), |prior| {
                     binary(*prior, BinaryOp::And, predicate)
@@ -446,19 +450,12 @@ impl SqlBinder<'_> {
                 .map_or_else(|| expr.output_name(), declared_name);
             expressions.push((label, expr));
         }
-        let type_inputs: Vec<_> = expressions
+        let inputs = columns
             .iter()
-            .zip(columns)
-            .map(|((_, expr), item)| {
-                goose_function::common_type::TypeInput::expression(
-                    expr,
-                    item.expr.span.map(crate::syntax::from_parser_span),
-                    super::query::is_contextual_literal(&item.expr),
-                )
-            })
-            .collect();
-        let ty = goose_function::common_type::common_type(&type_inputs, "UNPIVOT")
-            .map_err(SqlError::from_function)?;
+            .zip(&expressions)
+            .map(|(item, (_, expr))| type_input(&item.expr, expr))
+            .collect::<Vec<_>>();
+        let ty = common_type(&inputs, "UNPIVOT").map_err(SqlError::from_function)?;
         let mut fields = Self::exploratory_columns(scope, &removed);
         let name = declared_name(&name);
         let value = declared_name(&value);

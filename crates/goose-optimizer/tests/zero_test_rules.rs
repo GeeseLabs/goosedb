@@ -23,6 +23,7 @@ use goose_ir::Field;
 use goose_ir::JoinKind;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
@@ -35,6 +36,7 @@ use goose_ir::next_column_id;
 use goose_ir::sum;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::TraceOptions;
 use goose_optimizer::rules::JoinReductions;
 use goose_optimizer::rules::MergeSameTableAggregates;
 use goose_optimizer::rules::SubqueryDecorrelation;
@@ -45,8 +47,7 @@ fn bind(name: &str, dt: DataType, nullable: bool) -> Field {
     Field::new(name, dt, nullable).with_id(next_column_id())
 }
 
-#[test]
-fn grouped_membership_rewrites_with_distinct_column_ids_and_is_idempotent() {
+fn grouped_membership_plan(volatile: bool) -> LogicalPlan {
     let dim_id = bind("id", DataType::Int32, false);
     let dim_region = bind("region", DataType::Utf8, true);
     let dim_schema = Schema::new(vec![dim_id.clone(), dim_region.clone()]);
@@ -94,32 +95,49 @@ fn grouped_membership_rewrites_with_distinct_column_ids_and_is_idempotent() {
         condition: join_condition(vec![(col_ref(&f1_k), col_ref(&dim_id))], None),
         schema: f1_schema.merge(&dim_schema),
     };
-    let outer = LogicalPlan::Aggregate {
+    let mut group_exprs = vec![col_ref(&dim_region)];
+    let mut fields = vec![dim_region];
+    if volatile {
+        group_exprs.push(goose_ir::scalar_fn(ScalarFunc::Random, vec![]));
+        fields.push(bind("draw", DataType::Float64, false));
+    }
+    fields.push(bind("total", DataType::Int64, true));
+    LogicalPlan::Aggregate {
         default_groups: vec![],
         input: Box::new(inner_join),
-        group_exprs: vec![col_ref(&dim_region)],
+        group_exprs,
         grouping_sets: vec![],
         aggr_exprs: vec![sum(col_ref(&f1_qty))],
-        schema: Schema::new(vec![dim_region, bind("total", DataType::Int64, true)]),
-    };
+        schema: Schema::new(fields),
+    }
+}
 
-    verify_plan(&outer, Phase::Bound).unwrap();
+#[test]
+fn grouped_membership_requires_deterministic_group_keys_and_is_idempotent() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("GroupedMembership");
+    for (name, volatile) in [
+        ("grouped_membership", false),
+        ("grouped_membership_volatile_key", true),
+    ] {
+        let outer = grouped_membership_plan(volatile);
+        verify_plan(&outer, Phase::Bound).unwrap();
+        let mut result = Optimizer::new()
+            .optimize_with_trace_options(outer, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        result.trace.retain(|p| p.rule_name == "GroupedMembership");
+        result.join_trace.clear();
+        assert_eq!(result.trace.iter().any(|p| p.changed), !volatile);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+        verify_plan(&result.plan, Phase::Optimized).unwrap();
 
-    let result = Optimizer::new()
-        .optimize_with_trace_and_stats(outer, None)
-        .unwrap();
-    assert!(
-        result
-            .trace
-            .iter()
-            .any(|e| e.rule_name == "GroupedMembership" && e.changed),
-        "expected GroupedMembership to fire:\n{}",
-        result.plan.display_tree()
-    );
-    verify_plan(&result.plan, Phase::Optimized).unwrap();
-
-    let second = Optimizer::new().optimize(result.plan.clone()).unwrap();
-    assert_eq!(second.display_tree(), result.plan.display_tree());
+        let second = Optimizer::new().optimize(result.plan.clone()).unwrap();
+        assert_eq!(second.display_tree(), result.plan.display_tree());
+    }
 }
 
 #[test]

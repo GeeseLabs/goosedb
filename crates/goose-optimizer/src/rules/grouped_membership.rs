@@ -98,9 +98,9 @@ impl<'a> Component<'a> {
                 ..
             } => {
                 // Moving the membership changes which rows reach the other predicates.
-                if !condition
+                if condition
                     .as_ref()
-                    .is_none_or(|e| e.is_infallible() && e.is_deterministic())
+                    .is_some_and(|c| !c.is_deterministic_scalar() || !c.is_infallible())
                 {
                     return None;
                 }
@@ -328,7 +328,11 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
     }
     let mut component = Component::default();
     component.collect(input)?;
-    if component.relations.len() < 2 {
+    // Each outer key would be evaluated once per joined group instead of once per fact row.
+    if component.relations.len() < 2
+        || component.memberships.is_empty()
+        || !group_exprs.iter().all(Expr::is_deterministic_scalar)
+    {
         return None;
     }
     component
@@ -395,6 +399,7 @@ fn replace_fact<'a>(
         || keys.is_empty()
         || membership.keys.len() != keys.len()
         || grouped.len() != keys.len() + states.len()
+        || !predicate.is_deterministic_scalar()
     {
         return None;
     }

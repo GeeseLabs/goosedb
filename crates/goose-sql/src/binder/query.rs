@@ -269,14 +269,7 @@ impl SqlBinder<'_> {
                 let inputs = rows
                     .iter()
                     .zip(values)
-                    .map(|(row, source)| {
-                        let cell = &source[column];
-                        TypeInput::expression(
-                            &row[column],
-                            cell.span.map(crate::syntax::from_parser_span),
-                            is_contextual_literal(cell),
-                        )
-                    })
+                    .map(|(row, source)| type_input(&source[column], &row[column]))
                     .collect::<Vec<_>>();
                 common_type(&inputs, "VALUES").map_err(SqlError::from_function)
             })
@@ -847,6 +840,14 @@ fn eval_usize_expr(binder: &SqlBinder<'_>, expr: &SqlExpr) -> exn::Result<usize,
         ))),
     }
     .map_err(|err| SqlError::at_span(err, expr.span))
+}
+
+pub(super) fn type_input<'a>(source: &SqlExpr, bound: &'a Expr) -> TypeInput<'a> {
+    TypeInput::expression(
+        bound,
+        source.span.map(crate::syntax::from_parser_span),
+        is_contextual_literal(source),
+    )
 }
 
 pub(super) fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
