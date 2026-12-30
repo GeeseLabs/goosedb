@@ -300,6 +300,32 @@ impl ScalarFuncEntry {
                 | ScalarArguments::Overloads { .. }
         )
     }
+
+    /// Whether evaluation reads host entropy or wall clock rather than pure input columns.
+    #[inline]
+    pub const fn uses_host(&self) -> bool {
+        matches!(
+            self.func,
+            ScalarFunc::Uuid | ScalarFunc::UuidV7 | ScalarFunc::Random
+        )
+    }
+
+    /// Evaluates this scalar entry against an explicit [`goose_ir::GlobalContext`].
+    pub fn eval_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        args: &[&Vector],
+        active: Option<&SelectivityVector>,
+        out: &DataType,
+        len: usize,
+    ) -> exn::Result<Vector, FunctionError> {
+        match self.func {
+            ScalarFunc::Uuid => crate::crypto::eval_uuid_for_host(host, active, len),
+            ScalarFunc::UuidV7 => crate::crypto::eval_uuid_v7_for_host(host, active, len),
+            ScalarFunc::Random => Ok(crate::math::eval_random_for_host(host, active, len)),
+            _ => (self.eval)(args, active, out, len),
+        }
+    }
 }
 
 pub struct BinaryOpEntry {
@@ -493,6 +519,25 @@ impl FuncRegistry {
         out_type: &DataType,
         len: usize,
     ) -> exn::Result<Vector, FunctionError> {
+        self.eval_scalar_for_host(
+            goose_ir::GlobalContext::global(),
+            func,
+            args,
+            active,
+            out_type,
+            len,
+        )
+    }
+
+    pub fn eval_scalar_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        func: ScalarFunc,
+        args: &[&Vector],
+        active: Option<&SelectivityVector>,
+        out_type: &DataType,
+        len: usize,
+    ) -> exn::Result<Vector, FunctionError> {
         let entry = self.scalar(func).ok_or_else(|| {
             FunctionError::invalid_sql(format!("Unregistered scalar function: {func}"))
         })?;
@@ -508,7 +553,7 @@ impl FuncRegistry {
         {
             return Ok(result);
         }
-        let result = (entry.eval)(args, active, out_type, len)?;
+        let result = entry.eval_for_host(host, args, active, out_type, len)?;
         // Specialized scalar kernels may fold a batch to one broadcast value.
         // The registry exposes the same result validity as nonconstant inputs.
         if matches!(&result, Vector::Constant(c) if !c.value().is_null()) {

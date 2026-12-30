@@ -104,7 +104,12 @@ impl std::fmt::Debug for MemoryPool {
 
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
-        Self::with_container(limit_bytes, None, goose_vector::ContainerMemory::current())
+        let host = Self::resolve_host(None);
+        Self::with_container(
+            limit_bytes,
+            None,
+            goose_vector::ContainerMemory::current_for_host(&host),
+        )
     }
 
     /// Creates a pool explicitly bound to `host` so admission, fault injection, and
@@ -126,11 +131,20 @@ impl MemoryPool {
             .unwrap_or_else(crate::pool::active_driver_host)
     }
 
+    pub fn worker_root_for_host(
+        limit_bytes: usize,
+        host: Arc<goose_ir::GlobalContext>,
+    ) -> Arc<Self> {
+        let container = goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes);
+        Self::with_container(limit_bytes, Some(host), container)
+    }
+
     pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
+        let host = Self::resolve_host(None);
         Self::with_container(
             limit_bytes,
             None,
-            goose_vector::ContainerMemory::for_worker(limit_bytes),
+            goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes),
         )
     }
 

@@ -207,6 +207,19 @@ pub struct ReadBudget {
 }
 
 impl ReadBudget {
+    pub fn current_for_host(host: &goose_ir::GlobalContext) -> Self {
+        let query = ACTIVE.with(|slot| slot.borrow().last().map(|s| Arc::clone(&s.tracker)));
+        let host_budget = if query.is_none() {
+            crate::ContainerMemory::current_for_host(host)
+        } else {
+            None
+        };
+        Self {
+            query,
+            host: host_budget,
+        }
+    }
+
     pub fn current() -> Self {
         let query = ACTIVE.with(|slot| slot.borrow().last().map(|s| Arc::clone(&s.tracker)));
         let host = if query.is_none() {

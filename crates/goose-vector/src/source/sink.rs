@@ -145,20 +145,32 @@ impl goose_ir::runtime::Service for WireCodec {
     const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.wire_chunks;
 }
 
-/// Installs the codec in the current context and supplies a process default.
-pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
-    let current = goose_ir::GlobalContext::current();
-    current.extension_or_init(|_| WireCodec(codec.clone()));
+/// Installs `codec` in `host` and supplies a process default when unset.
+pub fn install_wire_chunk_compression_for_host(
+    host: &goose_ir::GlobalContext,
+    codec: Arc<dyn WireChunkCompression>,
+) {
+    host.extension_or_init(|_| WireCodec(codec.clone()));
     goose_ir::GlobalContext::global().extension_or_init(|_| WireCodec(codec));
 }
 
-/// Returns the active context's codec or the process default.
-pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
-    let current = goose_ir::GlobalContext::current();
-    current
-        .extension::<WireCodec>()
+/// Installs the process-default wire chunk compression codec.
+pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
+    install_wire_chunk_compression_for_host(goose_ir::GlobalContext::global(), codec);
+}
+
+/// Returns `host`'s wire chunk codec, or the process default.
+pub fn wire_chunk_compression_for_host(
+    host: &goose_ir::GlobalContext,
+) -> Option<Arc<dyn WireChunkCompression>> {
+    host.extension::<WireCodec>()
         .or_else(|| goose_ir::GlobalContext::global().extension::<WireCodec>())
         .map(|codec| codec.0.clone())
+}
+
+/// Returns the process-default wire chunk compression codec.
+pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
+    wire_chunk_compression_for_host(goose_ir::GlobalContext::global())
 }
 
 /// Column-level lightweight encodings supported inside [`crate::GooseFrame`]

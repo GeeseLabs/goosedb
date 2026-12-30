@@ -644,9 +644,18 @@ fn eval_width_bucket(
     Ok(Vector::Flat(builder.finish()))
 }
 
-fn eval_random(active: Option<&SelectivityVector>, len: usize) -> Vector {
-    let mut rng =
-        crate::crypto::BatchRng::new(goose_ir::runtime::EntropyDomain::Named("sql_random"));
+pub(crate) fn eval_random_for_host(
+    host: &goose_ir::GlobalContext,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> Vector {
+    if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Vector::new_null(DataType::Float64, len);
+    }
+    let mut rng = crate::crypto::BatchRng::for_host(
+        host,
+        goose_ir::runtime::EntropyDomain::Named("sql_random"),
+    );
     let mut builder = <Float64Type as ConcreteType>::Builder::with_capacity(len);
     const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
     for row in 0..len {
@@ -658,6 +667,10 @@ fn eval_random(active: Option<&SelectivityVector>, len: usize) -> Vector {
         }
     }
     Vector::Flat(builder.finish())
+}
+
+fn eval_random(active: Option<&SelectivityVector>, len: usize) -> Vector {
+    eval_random_for_host(goose_ir::GlobalContext::global(), active, len)
 }
 
 pub(crate) fn eval_numeric_func(

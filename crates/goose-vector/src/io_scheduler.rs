@@ -97,7 +97,7 @@ pub fn interruptible() -> bool {
 }
 
 /// A granted notification reserves its slot until the future takes it or is dropped.
-pub struct WeightedIoLimiter(Mutex<State>);
+pub struct WeightedIoLimiter(Mutex<State>, Arc<GlobalContext>);
 /// A point-in-time host resource snapshot. Tenant costs count admitted service in bytes.
 pub struct IoQueueSnapshot {
     pub capacity: usize,
@@ -175,7 +175,6 @@ enum LimiterRef<'a> {
 struct Waiting<'a> {
     limiter: &'a WeightedIoLimiter,
     tenant: &'a TenantTag,
-    host: Arc<GlobalContext>,
     notification: Arc<Signal>,
     queued_micros: i64,
     accepted: bool,
@@ -184,7 +183,8 @@ struct Waiting<'a> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let elapsed = self
-            .host
+            .limiter
+            .1
             .now_unix_micros()
             .saturating_sub(self.queued_micros)
             .max(0) as u64;
@@ -220,15 +220,21 @@ impl WeightedIoLimiter {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).available
     }
     pub fn new(capacity: usize) -> Self {
-        Self(Mutex::new(State {
-            capacity: capacity.max(1),
-            peak: 0,
-            wait_micros: 0,
-            available: capacity.max(1),
-            waiting: BTreeMap::new(),
-            in_flight: BTreeMap::new(),
-            clock: WfqClock::new(1 << 20),
-        }))
+        Self::for_host(Arc::clone(GlobalContext::global()), capacity)
+    }
+    pub fn for_host(host: Arc<GlobalContext>, capacity: usize) -> Self {
+        Self(
+            Mutex::new(State {
+                capacity: capacity.max(1),
+                peak: 0,
+                wait_micros: 0,
+                available: capacity.max(1),
+                waiting: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
+                clock: WfqClock::new(1 << 20),
+            }),
+            host,
+        )
     }
 
     pub fn try_acquire(&self, tenant: &TenantTag, bytes: u64) -> Option<WeightedIoPermit<'_>> {
@@ -267,12 +273,10 @@ impl WeightedIoLimiter {
                         signal: notification.clone(),
                         bytes,
                     });
-                let host = GlobalContext::current();
-                let queued_micros = host.now_unix_micros();
+                let queued_micros = self.1.now_unix_micros();
                 Some(Waiting {
                     limiter: self,
                     tenant,
-                    host,
                     notification,
                     queued_micros,
                     accepted: false,
@@ -590,6 +594,7 @@ pub struct HostIoScheduler {
     pub devices: Arc<DeviceQueues>,
 }
 pub struct DeviceQueues {
+    host: Arc<GlobalContext>,
     disk_capacity: usize,
     disks: Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
     spill_reserves: Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
@@ -632,6 +637,10 @@ impl HostIoScheduler {
     }
 
     pub fn new(objects: usize, disk: usize, network: usize) -> Self {
+        Self::with_host(Arc::clone(GlobalContext::global()), objects, disk, network)
+    }
+
+    fn with_host(host: Arc<GlobalContext>, objects: usize, disk: usize, network: usize) -> Self {
         let objects = objects.max(1);
         let disk = disk.max(1);
         let network = network.max(1);
@@ -639,11 +648,11 @@ impl HostIoScheduler {
             object_capacity: objects,
             #[cfg(feature = "test-utils")]
             network_capacity: network,
-            catalog: WeightedIoLimiter::new(network),
-            objects: Arc::new(WeightedIoLimiter::new(objects)),
-            network: WeightedIoLimiter::new(network),
-            network_receive: WeightedIoLimiter::new(network),
-            devices: Arc::new(DeviceQueues::new(disk)),
+            catalog: WeightedIoLimiter::for_host(Arc::clone(&host), network),
+            objects: Arc::new(WeightedIoLimiter::for_host(Arc::clone(&host), objects)),
+            network: WeightedIoLimiter::for_host(Arc::clone(&host), network),
+            network_receive: WeightedIoLimiter::for_host(Arc::clone(&host), network),
+            devices: Arc::new(DeviceQueues::for_host(host, disk)),
         }
     }
 
@@ -666,11 +675,16 @@ impl HostIoScheduler {
                 || Self::default_object_capacity(cores),
                 |v| v.clamp(1, 1_048_576),
             );
-        Self::new(
+        Self::with_host(
+            host.fork_instance(),
             objects,
             Self::default_disk_capacity(cores),
             Self::default_network_capacity(cores),
         )
+    }
+
+    pub fn host(&self) -> &Arc<GlobalContext> {
+        &self.devices.host
     }
 
     pub fn object_capacity(&self) -> usize {
@@ -697,7 +711,12 @@ impl HostIoScheduler {
 }
 impl DeviceQueues {
     pub fn new(capacity: usize) -> Self {
+        Self::for_host(Arc::clone(GlobalContext::global()), capacity)
+    }
+
+    pub fn for_host(host: Arc<GlobalContext>, capacity: usize) -> Self {
         Self {
+            host,
             disk_capacity: capacity,
             disks: Default::default(),
             spill_reserves: Default::default(),
@@ -705,6 +724,7 @@ impl DeviceQueues {
     }
 
     fn get_or_create_queue(
+        host: &Arc<GlobalContext>,
         queues: &Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
         id: u64,
         capacity: usize,
@@ -714,7 +734,7 @@ impl DeviceQueues {
             return queue;
         }
         map.retain(|_, queue| queue.strong_count() != 0);
-        let queue = Arc::new(WeightedIoLimiter::new(capacity));
+        let queue = Arc::new(WeightedIoLimiter::for_host(Arc::clone(host), capacity));
         map.insert(id, Arc::downgrade(&queue));
         queue
     }
@@ -722,7 +742,12 @@ impl DeviceQueues {
     /// Slots of device `id` that only spill I/O uses, once the shared queue of the device has
     /// no free slot. Cache and scan traffic that saturates the device cannot stall a spill.
     pub fn spill_reserve(&self, id: u64) -> Arc<WeightedIoLimiter> {
-        Self::get_or_create_queue(&self.spill_reserves, id, self.spill_reserve_capacity())
+        Self::get_or_create_queue(
+            &self.host,
+            &self.spill_reserves,
+            id,
+            self.spill_reserve_capacity(),
+        )
     }
 
     /// The number of reserved spill slots per device: a quarter of its capacity, at least two.
@@ -741,11 +766,6 @@ impl DeviceQueues {
     }
 
     pub fn disk(&self, id: u64) -> Arc<WeightedIoLimiter> {
-        Self::get_or_create_queue(&self.disks, id, self.disk_capacity)
-    }
-}
-impl Default for HostIoScheduler {
-    fn default() -> Self {
-        Self::for_host(&GlobalContext::current())
+        Self::get_or_create_queue(&self.host, &self.disks, id, self.disk_capacity)
     }
 }
