@@ -544,11 +544,7 @@ mod tests {
         )
         .unwrap()
         .cardinality();
-        assert!(
-            (card.est_rows - 2_048.0).abs() < 1e-6,
-            "expected 16/256 * 32768 = 2048 rows, got {}",
-            card.est_rows
-        );
+        assert_eq!(card.est_rows, 2_048.0);
         let overlap = Expr::Between {
             expr: Box::new(Expr::Cast {
                 expr: Box::new(col_ref(&day)),
