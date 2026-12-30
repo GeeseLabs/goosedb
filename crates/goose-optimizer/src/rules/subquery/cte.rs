@@ -137,14 +137,12 @@ fn bind_consumers(
         });
     }
     Ok(transform_plan_exprs(node, &mut |expr| {
-        transform_expr_up(expr, &mut |mut e| match &mut e {
-            Expr::ScalarSubquery(q)
-            | Expr::Exists { subquery: q, .. }
-            | Expr::InSubquery { subquery: q, .. } => {
-                **q = bind_consumers(rewrite, q.take(), bound, depth + 1)?;
-                Ok(Transformed::yes(e))
+        transform_expr_up(expr, &mut |mut e| {
+            if let Some(q) = e.subquery_plan_mut() {
+                *q = bind_consumers(rewrite, q.take(), bound, depth + 1)?;
+                return Ok(Transformed::yes(e));
             }
-            _ => Ok(Transformed::no(e)),
+            Ok(Transformed::no(e))
         })
     })?
     .data)

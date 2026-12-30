@@ -29,7 +29,7 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::reduction::CACHED_DIMENSION_ROWS;
 use goose_ir::stats::reduction::JoinReduction;
 use goose_ir::stats::reduction::ReductionInput;
@@ -414,13 +414,13 @@ pub(crate) fn join_with_cost(
         let rs = right.schema();
         let combined = ls.merge(&rs);
         let side = |e: &Expr| goose_ir::properties::column_slot(e, &combined).map(|i| i < ls.len());
-        for predicate in split_conjunction(filter.clone()) {
+        for predicate in split_conjunction_ref(filter) {
             let Expr::BinaryExpr {
                 left,
                 op: goose_ir::BinaryOp::Eq,
                 right,
                 ..
-            } = &predicate
+            } = predicate
             else {
                 return Ok(None);
             };

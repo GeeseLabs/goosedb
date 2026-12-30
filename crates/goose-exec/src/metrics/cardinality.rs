@@ -236,8 +236,8 @@ impl CardinalityProfile {
         if let L::Filter { input, predicate } = p
             && let L::TableScan(scan) = input.as_ref()
             && scans.get(scan.table_name.as_str()) == Some(&1)
-            && goose_ir::split_conjunction(predicate.clone())
-                .iter()
+            && goose_ir::split_conjunction_ref(predicate)
+                .into_iter()
                 .all(|e| scan.filters.contains(e))
         {
             self.pushed_filters.insert(key.clone());

@@ -81,4 +81,49 @@ mod totality_tests {
         assert!(!extract(Variant, column(Utf8)));
         assert!(!extract(Utf8, lit("$.x")));
     }
+
+    #[test]
+    fn subquery_plan_accessors_cover_scalar_exists_and_in_subqueries() {
+        let schema = Schema::new(vec![Field::non_null("k", DataType::Int64)]);
+        let mk_scan =
+            |name: String| LogicalPlan::TableScan(TableScanSpec::new(name, schema.clone()));
+
+        let mut exprs = [
+            Expr::ScalarSubquery(Box::new(mk_scan("s_scalar".to_owned()))),
+            Expr::Exists {
+                subquery: Box::new(mk_scan("s_exists".to_owned())),
+                negated: true,
+            },
+            Expr::InSubquery {
+                comparison: BinaryOp::Eq,
+                expr: Box::new(col("k")),
+                subquery: Box::new(mk_scan("s_in".to_owned())),
+                negated: false,
+            },
+        ];
+        for (i, expr) in exprs.iter_mut().enumerate() {
+            assert!(expr.subquery_plan().is_some());
+            let renamed = format!("renamed_{i}");
+            *expr.subquery_plan_mut().unwrap() = mk_scan(renamed.clone());
+            let LogicalPlan::TableScan(spec) = expr.subquery_plan().unwrap() else {
+                panic!("expected TableScan");
+            };
+            assert_eq!(spec.table_name, renamed);
+        }
+
+        // Non-subquery expressions return None on both accessors.
+        for mut non_sub in [
+            col("k"),
+            lit(1_i64),
+            col("k").eq(lit(1_i64)),
+            Expr::InList {
+                expr: Box::new(col("k")),
+                list: vec![lit(1_i64), lit(2_i64)],
+                negated: false,
+            },
+        ] {
+            assert!(non_sub.subquery_plan().is_none());
+            assert!(non_sub.subquery_plan_mut().is_none());
+        }
+    }
 }

@@ -164,18 +164,16 @@ fn replace_cte_refs_in_expr(
     if inlined.is_empty() {
         return Ok(Transformed::no(expr));
     }
-    transform_expr_up(expr, &mut |mut node| match &mut node {
-        Expr::ScalarSubquery(sub)
-        | Expr::Exists { subquery: sub, .. }
-        | Expr::InSubquery { subquery: sub, .. } => {
+    transform_expr_up(expr, &mut |mut node| {
+        if let Some(sub) = node.subquery_plan_mut() {
             let r = replace_cte_refs(sub.take(), inlined)?;
-            **sub = r.data;
-            Ok(Transformed {
+            *sub = r.data;
+            return Ok(Transformed {
                 data: node,
                 transformed: r.transformed,
-            })
+            });
         }
-        _ => Ok(Transformed::no(node)),
+        Ok(Transformed::no(node))
     })
 }
 

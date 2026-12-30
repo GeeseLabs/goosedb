@@ -23,7 +23,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::expr::Expr;
 use crate::plan::CteDef;
 use crate::plan::LogicalPlan;
 use crate::plan::TableScanSpec;
@@ -314,15 +313,7 @@ fn dependencies_first(recursive: Vec<RecursiveCte>) -> Vec<RecursiveCte> {
 #[stacksafe::stacksafe]
 fn visit_all(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPlan)) {
     visit(plan);
-    plan.any_direct_expr(&mut |expr| {
-        if let Expr::ScalarSubquery(subquery)
-        | Expr::Exists { subquery, .. }
-        | Expr::InSubquery { subquery, .. } = expr
-        {
-            visit_all(subquery, visit);
-        }
-        false
-    });
+    plan.visit_direct_subqueries(&mut |subquery| visit_all(subquery, visit));
     for child in plan.children() {
         visit_all(child, visit);
     }
@@ -336,11 +327,8 @@ fn map_plans(
     transform_plan_up_infallible(plan, &mut |node| {
         let node = transform_plan_exprs_infallible(node, &mut |expr| {
             transform_expr_up_infallible(expr, &mut |mut expr| {
-                if let Expr::ScalarSubquery(subquery)
-                | Expr::Exists { subquery, .. }
-                | Expr::InSubquery { subquery, .. } = &mut expr
-                {
-                    **subquery = map_plans(subquery.take(), rewrite);
+                if let Some(subquery) = expr.subquery_plan_mut() {
+                    *subquery = map_plans(subquery.take(), rewrite);
                 }
                 Transformed::yes(expr)
             })

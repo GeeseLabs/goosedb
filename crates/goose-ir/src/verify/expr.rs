@@ -185,9 +185,8 @@ impl Verifier<'_> {
                 }
                 self.fail(VerifyErrorKind::UnresolvedColumn { column })
             }
-            Expr::ScalarSubquery(subquery)
-            | Expr::Exists { subquery, .. }
-            | Expr::InSubquery { subquery, .. } => {
+            e if e.subquery_plan().is_some() => {
+                let subquery = e.subquery_plan().expect("checked subquery_plan");
                 if matches!(expr, Expr::ScalarSubquery(_)) && subquery.schema().len() != 1 {
                     return self
                         .invalid(IrError::invalid_plan("Scalar subquery requires one column"));
