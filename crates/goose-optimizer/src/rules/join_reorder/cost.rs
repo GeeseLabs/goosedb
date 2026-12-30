@@ -146,8 +146,7 @@ impl Default for JoinCostModel {
     fn default() -> Self {
         Self {
             llc_bytes: 32 * 1024 * 1024,
-            // A 12-byte hash entry and an 8-byte directory slot at 1.5 slots per row.
-            entry_overhead: 24,
+            entry_overhead: goose_ir::stats::HASH_ENTRY_OVERHEAD_BYTES,
             // Budget one probe unit per cache line copied and up to five per random lookup.
             copy_per_byte: 1. / 64.,
             // Network shuffle across workers (serialize + transport + deserialize) is ~8x
@@ -1102,5 +1101,6 @@ pub(crate) fn price_subsets_with_residuals(
 
 /// The local cost ignores delivery, so a single winner per subset suffices.
 pub(crate) fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
-    probe + 2.75 * build + pairs
+    const BUILD_PROBE_UNITS: f64 = 2.75;
+    probe + BUILD_PROBE_UNITS * build + pairs
 }

@@ -48,7 +48,6 @@ use keys::should_flip_local_join;
 use keys::should_flip_semi_join;
 pub(crate) use keys::swap_build_side;
 
-use super::CostProfile;
 use super::PhysicalCost;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
@@ -146,18 +145,15 @@ impl PhysicalPlanner<'_> {
         let mem_limit = self.config.memory_limit_bytes;
         let join_cost = if workers > 1 {
             let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(workers);
-            if r_est.broadcast_bytes <= broadcast_threshold
-                && (r_est.broadcast_bytes <= broadcast_threshold / 8
-                    || l_est.est_bytes >= r_est.broadcast_bytes.saturating_mul(2))
-            {
+            if let Some(bnet) = profile.broadcast_net(
+                r_est.broadcast_bytes,
+                l_est.est_bytes,
+                None,
+                broadcast_threshold,
+                workers,
+            ) {
                 build =
                     OutputLayout::partition(Partitioning::Broadcast, workers, false).enforce(build);
-                let bnet = CostProfile::scale_milli(
-                    r_est
-                        .broadcast_bytes
-                        .saturating_mul(workers.saturating_sub(1) as u64),
-                    profile.broadcast_wire_per_byte_milli,
-                );
                 profile.hash_join_broadcast_cost(
                     bnet,
                     r_est.broadcast_bytes,
@@ -176,10 +172,9 @@ impl PhysicalPlanner<'_> {
             {
                 probe = wrap_single_exchange(probe, workers);
                 build = wrap_single_exchange(build, workers);
-                let single_net = CostProfile::scale_milli(
-                    l_est.est_bytes.saturating_add(r_est.est_bytes),
-                    profile.hash_exchange_per_byte_milli,
-                );
+                let single_net = profile
+                    .exchange_cost(l_est.est_bytes.saturating_add(r_est.est_bytes))
+                    .exchange_bytes;
                 profile.hash_join_repartition_cost(
                     single_net,
                     r_est.est_bytes,
@@ -828,9 +823,9 @@ impl PhysicalPlanner<'_> {
         } else if !matches!(eff_join_type, JoinType::Right | JoinType::Full) {
             if forced == Some(size::Strategy::BroadcastRight) || !can_hash {
                 Some(
-                    r_est
-                        .broadcast_bytes
-                        .saturating_mul(num_workers.saturating_sub(1) as u64),
+                    profile
+                        .exchange_weights()
+                        .broadcast_wire(r_est.broadcast_bytes, num_workers),
                 )
             } else {
                 broadcast_cost_fn(r_est.broadcast_bytes, lbytes)
@@ -853,9 +848,9 @@ impl PhysicalPlanner<'_> {
                         || l_est.broadcast_bytes < r_est.broadcast_bytes))
             {
                 Some(
-                    l_est
-                        .broadcast_bytes
-                        .saturating_mul(num_workers.saturating_sub(1) as u64),
+                    profile
+                        .exchange_weights()
+                        .broadcast_wire(l_est.broadcast_bytes, num_workers),
                 )
             } else if bushy_keep_right_bcast {
                 None
@@ -1094,10 +1089,9 @@ impl PhysicalPlanner<'_> {
                 schema: schema.clone(),
                 output_projection: None,
             };
-            let single_net = CostProfile::scale_milli(
-                lbytes.saturating_add(rbytes),
-                profile.hash_exchange_per_byte_milli,
-            );
+            let single_net = profile
+                .exchange_cost(lbytes.saturating_add(rbytes))
+                .exchange_bytes;
             let cost = lw.cost.saturating_add(rw.cost).saturating_add(
                 profile.hash_join_repartition_cost(single_net, rbytes, lbytes, mem_limit),
             );

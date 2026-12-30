@@ -45,6 +45,28 @@ impl goose_ir::StatisticsProvider for Bounds {
 }
 
 #[test]
+fn projected_scan_width_matches_join_reorder_and_keeps_cold_admission_separate() {
+    let schema = Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, true),
+        Field::new("doc", DataType::Variant, true),
+    ]);
+    let mut scan = TableScanSpec::new("fixture", schema);
+    let catalog = HashMap::new();
+    let sizes = PlanSizer::new_with_stats(&catalog, Some(&Bounds));
+    for (projection, admission) in [(vec![], 1), (vec![0], 8), (vec![2, 0, 1], 1032)] {
+        scan.projection = Some(projection);
+        let size = sizes.scan(&scan, &[]);
+        let width = scan.projected_schema().nominal_row_bytes();
+        assert_eq!(
+            size.est_bytes,
+            goose_ir::stats::estimated_bytes(1000., width)
+        );
+        assert_eq!(size.broadcast_bytes, 1000 * admission);
+    }
+}
+
+#[test]
 fn movement_and_optimizer_agree_on_offset_and_zero_fetch() {
     let key = Schema::new(vec![Field::new("key", DataType::Int64, false)]);
     let input = LogicalPlan::TableScan(TableScanSpec::new("fixture", key));
@@ -143,11 +165,11 @@ fn optional_fanout_prices_the_partial_group_domain() {
 
 #[test]
 fn distributed_hash_scatter_prices_the_hashes_of_locally_owned_rows() {
-    let volume = |broadcast| {
+    let volume = |broadcast: Option<u64>| {
         fanout(vec![ExchangeVolume::Join {
             repartition: 1600,
             hash_rows: 100,
-            broadcast,
+            broadcast: [broadcast.map(|build| (build, 1600 - build)), None],
         }])
     };
     let hash = volume(None);

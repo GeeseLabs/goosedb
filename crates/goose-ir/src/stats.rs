@@ -133,22 +133,123 @@ pub fn single_equality(filters: &[Expr]) -> Option<(&str, &ScalarValue)> {
     }
 }
 
-/// Effective cost of hash-repartitioning one or both join inputs.
-///
-/// Adding a shuffle stage incurs per-worker framing, scatter, and RPC
-/// coordination overhead even when the shuffled payload is tiny. Charging a
-/// small per-worker floor (bounded by `threshold`) keeps tiny dimension tables
-/// on broadcast as cluster width grows, while preserving zero-cost co-located
-/// joins (`hash_bytes == 0`) and `threshold == 0` opt-outs.
-pub fn repartition_exchange_cost(hash_bytes: u64, threshold: u64, workers: usize) -> u64 {
-    if hash_bytes == 0 || workers <= 1 {
-        return hash_bytes;
+/// Decoded volume at a nominal row width, rounded once for the whole estimate.
+pub fn estimated_bytes(rows: f64, row_bytes: usize) -> u64 {
+    (rows * row_bytes as f64).ceil() as u64
+}
+
+/// Admission width for cold scans and newly computed variable-width columns.
+/// Reserve room for long values until decoded column measurements are available.
+pub fn cold_row_bytes(schema: &crate::Schema) -> usize {
+    const UNMEASURED_VARIABLE_BYTES: usize = 512;
+    schema
+        .fields
+        .iter()
+        .map(|field| {
+            if field.data_type.is_variable_width() {
+                UNMEASURED_VARIABLE_BYTES
+            } else {
+                field.data_type.nominal_byte_width()
+            }
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
+/// A 12-byte hash entry and an 8-byte directory slot at 1.5 slots per row.
+pub const HASH_ENTRY_OVERHEAD_BYTES: usize = 24;
+
+/// Retained hash table including the directory and the decoded build payload.
+pub fn hash_table_bytes(payload: u64, rows: u64) -> u64 {
+    payload.saturating_add(rows.saturating_mul(HASH_ENTRY_OVERHEAD_BYTES as u64))
+}
+
+/// Fixed-point denominator for operator and exchange weights.
+pub const COST_SCALE_MILLI: u64 = 1_000;
+
+/// Preserve nonzero work for a positive weight, even on a single byte.
+pub const fn scale_milli(bytes: u64, weight: u32) -> u64 {
+    let scaled = bytes as u128 * weight as u128 / COST_SCALE_MILLI as u128;
+    if scaled > u64::MAX as u128 {
+        u64::MAX
+    } else if scaled == 0 && bytes != 0 && weight != 0 {
+        1
+    } else {
+        scaled as u64
     }
-    let per_worker = (threshold / 256).min(64 * 1024);
-    let overhead = per_worker
-        .saturating_mul(workers.saturating_sub(1) as u64)
-        .min(threshold);
-    hash_bytes.saturating_add(overhead)
+}
+
+/// Exchange prices in equivalent wire bytes. Logical search uses the defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct ExchangeWeights {
+    pub hash_milli: u32,
+    pub wire_milli: u32,
+    pub build_amp_milli: u32,
+    pub overhead_per_worker: u64,
+}
+
+impl Default for ExchangeWeights {
+    fn default() -> Self {
+        Self {
+            hash_milli: 1_000,
+            wire_milli: 1_000,
+            build_amp_milli: 500,
+            overhead_per_worker: 64 * 1024,
+        }
+    }
+}
+
+impl ExchangeWeights {
+    /// Charge framing and coordination only for a nonempty shuffle.
+    pub fn repartition(self, bytes: u64, threshold: u64, workers: usize) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        let overhead = (threshold / 256)
+            .min(self.overhead_per_worker)
+            .saturating_mul(workers.saturating_sub(1) as u64)
+            .min(threshold);
+        scale_milli(bytes, self.hash_milli).saturating_add(overhead)
+    }
+
+    pub fn broadcast_wire(self, bytes: u64, workers: usize) -> u64 {
+        scale_milli(replicated_bytes(bytes, workers), self.wire_milli)
+    }
+
+    /// Completed exchanges can report different wire and retained build sizes.
+    pub fn broadcast(self, wire: u64, build: u64, workers: usize) -> u64 {
+        self.broadcast_wire(wire, workers)
+            .saturating_add(scale_milli(
+                replicated_bytes(build, workers),
+                self.build_amp_milli,
+            ))
+    }
+
+    pub fn broadcast_net(
+        self,
+        build: u64,
+        probe: u64,
+        hash: Option<u64>,
+        threshold: u64,
+        workers: usize,
+    ) -> Option<u64> {
+        let cost = self.broadcast(build, build, workers);
+        let allowed =
+            build <= threshold && (build <= threshold / 8 || probe >= build.saturating_mul(2));
+        let eligible_tie =
+            hash != Some(cost) || (cost > 0 && build <= (threshold / 64).min(256 * 1024));
+        (allowed && eligible_tie).then_some(cost)
+    }
+}
+
+/// Extra copies beyond the worker that owns each input row.
+pub fn replicated_bytes(bytes: u64, workers: usize) -> u64 {
+    bytes.saturating_mul(workers.saturating_sub(1) as u64)
+}
+
+/// Effective cost of hash-repartitioning one or both join inputs.
+pub fn repartition_exchange_cost(hash_bytes: u64, threshold: u64, workers: usize) -> u64 {
+    ExchangeWeights::default().repartition(hash_bytes, threshold, workers)
 }
 
 /// Effective broadcast build threshold bounded by both the worker memory pool
@@ -188,7 +289,7 @@ pub fn effective_broadcast_threshold(
 /// hash-partitioned build (`(workers - 1)` extra copies weighted at half a wire
 /// byte per duplicated build byte).
 pub fn broadcast_build_amplification(build: u64, workers: usize) -> u64 {
-    build.saturating_mul(workers.saturating_sub(1) as u64) / 2
+    ExchangeWeights::default().broadcast(0, build, workers)
 }
 
 /// Estimated total distributed cost of a legal broadcast, combining wire
@@ -203,13 +304,7 @@ pub fn broadcast_exchange_cost(
     threshold: u64,
     workers: usize,
 ) -> Option<u64> {
-    let wire = build.saturating_mul(workers.saturating_sub(1) as u64);
-    let cost = wire.saturating_add(broadcast_build_amplification(build, workers));
-    let allowed =
-        build <= threshold && (build <= threshold / 8 || probe >= build.saturating_mul(2));
-    let eligible_tie =
-        hash != Some(cost) || (cost > 0 && build <= (threshold / 64).min(256 * 1024));
-    (allowed && eligible_tie).then_some(cost)
+    ExchangeWeights::default().broadcast_net(build, probe, hash, threshold, workers)
 }
 
 /// Combine conjunctive predicate selectivities with exponential correlation backoff

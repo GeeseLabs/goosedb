@@ -583,7 +583,10 @@ pub(super) fn estimated_plan_bytes(
     cte_ests: &HashMap<u64, RowEstimate>,
 ) -> u64 {
     let est = cx.estimate(plan, cte_plans, cte_ests);
-    (est.cardinality().est_rows * plan.schema_ref().nominal_row_bytes() as f64).ceil() as u64
+    goose_ir::stats::estimated_bytes(
+        est.cardinality().est_rows,
+        plan.schema_ref().nominal_row_bytes(),
+    )
 }
 
 pub(super) fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> bool {

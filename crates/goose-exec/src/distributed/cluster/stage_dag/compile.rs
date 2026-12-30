@@ -2205,15 +2205,17 @@ impl StageDag {
                     let small = if limit > 0 {
                         let completed = env.stages.completed_exchanges.lock();
                         completed.get(&eid).is_some_and(|ce| {
-                            let build_est = ce
-                                .total_bytes
-                                .saturating_add(ce.total_rows.saturating_mul(20));
+                            let build_est =
+                                goose_ir::stats::hash_table_bytes(ce.total_bytes, ce.total_rows);
                             let probe_bytes = crate::planner::cardinality::estimated_filter_rows(
                                 &plan,
                                 env.stages.catalog,
                             )
                             .map(|rows| {
-                                (rows * plan.schema().nominal_row_bytes() as f64).ceil() as u64
+                                goose_ir::stats::estimated_bytes(
+                                    rows,
+                                    plan.schema().nominal_row_bytes(),
+                                )
                             })
                             .or_else(|| {
                                 let exchange_info: HashMap<
@@ -2247,6 +2249,7 @@ impl StageDag {
                             });
                             build_est <= limit
                                 && aqe_broadcast_worthwhile(
+                                    env.config.cost_profile.exchange_weights(),
                                     ce.total_bytes,
                                     build_est,
                                     limit,

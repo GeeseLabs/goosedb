@@ -24,8 +24,6 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
 const SMALL_TOPN_ROWS: usize = 1_024;
-/// Hash-table per-entry overhead estimate (matches `stage_dag` broadcast build sizing).
-const HASH_ENTRY_OVERHEAD_BYTES: u64 = 20;
 /// Grouped aggregate hash-table per-group overhead estimate.
 const AGG_GROUP_OVERHEAD_BYTES: u64 = 24;
 
@@ -89,10 +87,9 @@ pub fn estimate_plan_memory(
     exchange_info: &HashMap<u64, (StageMemoryEstimate, Partitioning)>,
 ) -> StageMemoryEstimate {
     let w = stage_workers.max(1) as u64;
-    let row_bytes = plan.schema().nominal_row_bytes().max(1) as u64;
-    let rows_to_bytes = |rows: Option<f64>, width: u64| -> Option<u64> {
-        rows.map(|r| (r.max(0.0).ceil() as u64).saturating_mul(width))
-    };
+    let row_bytes = plan.schema().nominal_row_bytes();
+    let rows_to_bytes =
+        |rows: Option<f64>, width: usize| rows.map(|r| goose_ir::stats::estimated_bytes(r, width));
 
     match plan {
         PhysicalPlan::Scan { spec } => {
@@ -193,7 +190,7 @@ pub fn estimate_plan_memory(
                 est.has_stateful_op = true;
                 est.stateful_bytes_per_worker = est
                     .stateful_bytes_per_worker
-                    .saturating_add(heap_rows.saturating_mul(row_bytes));
+                    .saturating_add(heap_rows.saturating_mul(row_bytes as u64));
             }
             est.output_rows = est
                 .output_rows
@@ -241,7 +238,8 @@ pub fn estimate_plan_memory(
             };
             let state_per_worker = grouped_rows.map_or(0, |rows| {
                 let per_w_groups = (rows.max(0.0).ceil() as u64).div_ceil(w);
-                per_w_groups.saturating_mul(row_bytes.saturating_add(AGG_GROUP_OVERHEAD_BYTES))
+                per_w_groups
+                    .saturating_mul((row_bytes as u64).saturating_add(AGG_GROUP_OVERHEAD_BYTES))
             });
             est.has_stateful_op = true;
             est.stateful_bytes_per_worker = est
@@ -267,10 +265,8 @@ pub fn estimate_plan_memory(
             let build_rows = build_est
                 .output_rows
                 .map_or(0, |r| r.max(0.0).ceil() as u64);
-            let build_bytes = build_est
-                .output_bytes
-                .unwrap_or(0)
-                .saturating_add(build_rows.saturating_mul(HASH_ENTRY_OVERHEAD_BYTES));
+            let build_bytes =
+                goose_ir::stats::hash_table_bytes(build_est.output_bytes.unwrap_or(0), build_rows);
             let build_mem_per_worker = if is_broadcast_source(build_plan, exchange_info) {
                 build_bytes
             } else {
