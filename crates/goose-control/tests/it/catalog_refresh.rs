@@ -89,6 +89,15 @@ fn replacing_parquet_and_external_iceberg_commit_refresh_executable_inputs() {
             .rows,
         vec![vec![json!(25)]]
     );
+    plane
+        .execute_sql("OPTIMIZE TABLE ice WITH (FORCE true)", None)
+        .unwrap();
+    plane.execute_sql("INSERT INTO ice SELECT 3", None).unwrap();
+    assert_eq!(plane.execute_sql(sum, Some(1)).unwrap().rows, [[json!(35)]]);
+    let past = plane.catalog.get_table("past").unwrap();
+    assert_eq!(past.pinned_snapshot_id(), Some(pin));
+    let historical = plane.execute_sql("SELECT v FROM past", Some(2)).unwrap();
+    assert_eq!(historical.rows, [[json!(25)]]);
     fs::remove_dir_all(root).unwrap();
 }
 

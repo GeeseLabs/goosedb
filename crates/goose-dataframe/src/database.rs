@@ -15,6 +15,7 @@
 mod placement;
 mod query;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -194,6 +195,7 @@ pub struct CatalogMetadata {
 pub struct Database {
     global: Arc<GlobalContext>,
     baseline: Mutex<SessionContext>,
+    creating: Mutex<HashSet<String>>,
     owns_cache: bool,
 }
 
@@ -368,6 +370,7 @@ impl Database {
         Ok(Arc::new(Self {
             global,
             baseline: Mutex::new(ctx),
+            creating: Mutex::default(),
             owns_cache: cache_dir.is_some(),
         }))
     }
@@ -388,6 +391,7 @@ impl Database {
         let global = ctx.global_context().clone();
         Arc::new(Self {
             baseline: Mutex::new(ctx),
+            creating: Mutex::default(),
             global,
             owns_cache: false,
         })
@@ -744,9 +748,7 @@ impl Session {
                     "Inconsistent table batch"
                 ));
             }
-            batch
-                .validate_schema(&batch.schema)
-                .map_err(|e| DataFrameError::new(e.code, e.message.clone()))?;
+            SessionContext::validate_memory_batch(&batch, &batch.schema)?;
             let batch = batch.into_compact();
             check(&batch).map_err(DataFrameError::from_io)?;
             rows.push(batch);

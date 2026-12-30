@@ -46,6 +46,55 @@ use crate::context::SqlOutput;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
 
+/// Holds a shared name from binding through publication, without locking readers during I/O.
+struct CreateReservation<'a> {
+    db: &'a Database,
+    name: String,
+}
+
+impl Drop for CreateReservation<'_> {
+    fn drop(&mut self) {
+        self.db.creating.lock().remove(&self.name);
+    }
+}
+
+fn new_registration<'a>(ctx: &SessionContext, statement: &'a SqlStatement) -> Option<&'a str> {
+    let spec = match statement {
+        SqlStatement::CreateTable {
+            name,
+            temporary: false,
+            conflict,
+            options,
+            ..
+        }
+        | SqlStatement::CloneTable {
+            name,
+            conflict,
+            options,
+            ..
+        } if *conflict != goose_sql::CreateConflict::Replace
+            && options.iceberg_catalog.is_none()
+            && options.cas_generic_catalog.is_none() =>
+        {
+            return Some(name);
+        }
+        SqlStatement::Sink { spec, .. } => spec,
+        SqlStatement::Explain {
+            sink: Some(spec),
+            options,
+            ..
+        } if options.analyze => spec,
+        _ => return None,
+    };
+    if spec.write_mode == goose_ir::SinkWriteMode::ErrorIfExists
+        && spec.format != goose_ir::SinkFormat::Memory
+    {
+        ctx.sink_registration_name(spec)
+    } else {
+        None
+    }
+}
+
 pub(super) struct QueryState {
     deadline: Mutex<QueryDeadline>,
     pub(super) stream: Mutex<Option<RecordBatchStream>>,
@@ -417,6 +466,22 @@ impl Session {
             }
         }
         let statement = ctx.bound_sql_with_params(sql, sql.contains('$').then_some(params))?;
+        let _reservation = if let Some(name) = new_registration(ctx, &statement)
+            && ctx.runtime_mount_for_table(name) == shared.runtime_mount_for_table(name)
+        {
+            if !self.db.creating.lock().insert(name.to_owned()) {
+                exn::bail!(DataFrameError::new(
+                    ErrorCode::CasConflict,
+                    format!("Table '{name}' is already being created")
+                ));
+            }
+            Some(CreateReservation {
+                db: &self.db,
+                name: name.to_owned(),
+            })
+        } else {
+            None
+        };
         drop(shared);
         if scoped && !matches!(&statement, SqlStatement::Query(_)) {
             exn::bail!(DataFrameError::invalid_sql(

@@ -544,7 +544,10 @@ impl ControlCatalog {
                 .map(Some)
             }
             Registration::Iceberg {
-                pinned,
+                pinned: Some(_), ..
+            } => Ok(None),
+            Registration::Iceberg {
+                pinned: None,
                 metadata,
                 credentials,
             } => {
@@ -561,7 +564,7 @@ impl ControlCatalog {
                 if current_stamp.is_some() && current_stamp == *metadata {
                     return Ok(None);
                 }
-                self.register_iceberg_location(&r.name, &r.location, *pinned, credentials.clone())
+                self.register_iceberg_location(&r.name, &r.location, None, credentials.clone())
                     .map(Some)
             }
         }

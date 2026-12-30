@@ -20,6 +20,7 @@ use goose_io::iceberg::rest_client::CreateTableRequest;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::iceberg::rest_client::RestCatalogAuth;
 use goose_io::iceberg::rest_client::TableIdentifier;
+use goose_io::iceberg::rest_table::RestTable;
 use goose_io::mounts::AuthMode;
 use goose_io::mounts::MountSpec;
 use goose_io::secrets::SecretRegistry;
@@ -681,6 +682,48 @@ async fn only_a_refusal_of_staged_creation_falls_back_to_a_plain_creation() {
             }
             (outcome, _) => panic!("{status} {kind}: {outcome:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn failed_creation_never_drops_by_name() {
+    for (uuid, committed) in [
+        ("original", false),
+        ("original", true),
+        ("replacement", false),
+    ] {
+        let mut loaded = json!({
+            "metadata-location": "s3://lake/orders/metadata/v1.metadata.json",
+            "metadata": {
+                "format-version": 2, "table-uuid": uuid, "location": "s3://lake/orders",
+                "last-updated-ms": 1, "last-column-id": 1, "current-schema-id": 0,
+                "schemas": [{"schema-id": 0, "fields": []}], "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}]
+            }
+        });
+        if committed {
+            loaded["metadata"]["snapshots"] = json!([{
+                "snapshot-id": 1, "timestamp-ms": 2, "manifest-list": "s3://lake/orders/list.avro"
+            }]);
+        }
+        let (client, server) = exchange_server(vec![
+            (format!("GET {TABLES}/orders"), 200, loaded.to_string()),
+            (format!("GET {TABLES}/orders"), 200, loaded.to_string()),
+        ])
+        .await;
+        tokio::task::spawn_blocking(move || {
+            let table = RestTable::new(client, vec!["sales".into(), "eu".into()], "orders");
+            let result = table.created("original".into()).discard();
+            if uuid == "original" && !committed {
+                assert_eq!(result.unwrap_err().code, ErrorCode::CasConflict);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(table.load().unwrap().unwrap().metadata.table_uuid, uuid);
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
     }
 }
 

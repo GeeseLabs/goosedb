@@ -34,8 +34,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::catalog::CatalogRebasePolicy;
+use super::metadata::IcebergSnapshotSelector;
 use super::metadata::IcebergTableMetadata;
 use super::metadata::parse_metadata_filename_version;
+use super::reader::IcebergTableSource;
 use super::rest_client::CommitTableRequest;
 use super::rest_client::CreateTableRequest;
 use super::rest_client::IcebergRestClient;
@@ -56,7 +58,7 @@ use crate::run_io;
 /// Location in the metadata of a new table until its catalog assigns one. It is never sent.
 pub(crate) const UNASSIGNED_LOCATION: &str = "unassigned";
 
-/// Time allowed for removing the table of a failed creation.
+/// Time allowed for checking the outcome of a failed creation.
 const CLEANUP_TIMEOUT_MS: u64 = 15_000;
 
 /// Commits one write sends before it reports a persistent conflict.
@@ -79,6 +81,26 @@ pub struct LoadedRestTable {
     pub credentials: StorageCredentials,
     /// The response verbatim. Requirements quote the identifiers the catalog reported.
     json: Value,
+}
+
+impl LoadedRestTable {
+    /// Open the exact revision returned by the catalog, using the session's scoped grants.
+    pub fn into_source(
+        self,
+        name: &str,
+        resolve: impl FnOnce(&str, StorageCredentials) -> exn::Result<StorageCredentials, IoError>,
+    ) -> exn::Result<IcebergTableSource, IoError> {
+        let credentials = resolve(&self.metadata_location, self.credentials)?;
+        let store = crate::open_store_for_location(&self.metadata_location, credentials.clone())?;
+        IcebergTableSource::open_loaded_metadata_at(
+            name,
+            &self.metadata_location,
+            IcebergSnapshotSelector::Current,
+            store,
+            credentials,
+            self.metadata,
+        )
+    }
 }
 
 /// Location and grants the catalog assigned to a table that does not exist yet.
@@ -122,6 +144,10 @@ impl RestTable {
             Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        self.parse_loaded(response).map(Some)
+    }
+
+    fn parse_loaded(&self, response: LoadTableResponse) -> exn::Result<LoadedRestTable, IoError> {
         let json = response.metadata.clone().ok_or_else(|| {
             IoError::data_corruption(format!(
                 "Iceberg REST table '{}' response is missing its metadata",
@@ -130,12 +156,12 @@ impl RestTable {
         })?;
         let metadata = IcebergTableMetadata::parse_and_validate(&json.to_string(), &self.label())?;
         let (metadata_location, credentials) = self.registration(response)?;
-        Ok(Some(LoadedRestTable {
+        Ok(LoadedRestTable {
             metadata_location,
             metadata,
             credentials,
             json,
-        }))
+        })
     }
 
     fn registration(
@@ -355,6 +381,30 @@ impl RestTable {
         run_io(async move { client.rename_table(&source, &destination).await })
     }
 
+    fn create_empty(&self, next: &Value, located: bool) -> exn::Result<LoadTableResponse, IoError> {
+        let mut request = create_request(&self.name, next);
+        if !located {
+            request.location = None;
+        }
+        let create = || {
+            let (client, namespace) = (self.client.clone(), self.namespace_key());
+            let request = request.clone();
+            run_io(async move { client.create_table(&namespace, &request).await })
+        };
+        match create() {
+            Err(error) if error.code == ErrorCode::TableNotFound => {
+                self.ensure_namespace()?;
+                create()
+            }
+            created => created,
+        }
+    }
+
+    pub(super) fn create_unlocated(&self, bytes: &[u8]) -> exn::Result<LoadedRestTable, IoError> {
+        let response = self.create_empty(&parse_next(bytes)?, false)?;
+        self.parse_loaded(response)
+    }
+
     /// Takes responsibility for a table this session just created empty, until a write to it
     /// commits.
     pub fn created(&self, uuid: String) -> CreatedRestTable {
@@ -364,7 +414,7 @@ impl RestTable {
         }
     }
 
-    /// Drops the table `uuid` if no snapshot was ever committed to it.
+    /// Report an empty table left behind after a failed write.
     fn discard_empty(&self, uuid: &str) -> exn::Result<(), IoError> {
         // The deadline of a failed query has often passed already.
         let _deadline = QueryDeadline::after_ms(Some(CLEANUP_TIMEOUT_MS)).replace();
@@ -374,11 +424,9 @@ impl RestTable {
         if loaded.metadata.table_uuid != uuid || !loaded.metadata.snapshots.is_empty() {
             return Ok(());
         }
-        match self.drop_table(true) {
-            Err(error) if error.code == ErrorCode::InvalidSql => self.drop_table(false),
-            dropped => dropped,
-        }
-        .map(drop)
+        // REST DELETE cannot assert a UUID or snapshot. Even a non-purging drop
+        // could unregister a replacement or a concurrent writer's committed table.
+        Err(IoError::cas_conflict("Cannot conditionally drop an Iceberg REST table").into())
     }
 
     /// Drops the table. Returns false when the catalog has no such table.
@@ -401,7 +449,7 @@ impl RestTable {
 }
 
 /// An empty table created ahead of the query that fills it, for a catalog that does not stage
-/// creations. The table is removed again unless the write commits and calls [`Self::keep`].
+/// creations. Check for a leftover table unless the write commits and calls [`Self::keep`].
 #[derive(Debug)]
 pub struct CreatedRestTable {
     table: RestTable,
@@ -419,8 +467,7 @@ impl CreatedRestTable {
         self.uuid = None;
     }
 
-    /// Removes the table after its first write failed. A table that received a snapshot after
-    /// all stays.
+    /// Reports a leftover empty table without risking a name-based drop.
     pub fn discard(mut self) -> exn::Result<(), IoError> {
         match self.uuid.take() {
             Some(uuid) => self.table.discard_empty(&uuid),
@@ -662,22 +709,7 @@ impl RestCommit {
         let base = match &self.previous {
             // An empty table needs no data files, so the catalog can create it directly.
             None if items(next, "snapshots").next().is_none() => {
-                let mut request = create_request(&name, next);
-                if !self.located {
-                    request.location = None;
-                }
-                let create = || {
-                    let (client, namespace) = (client.clone(), namespace.clone());
-                    let request = request.clone();
-                    run_io(async move { client.create_table(&namespace, &request).await })
-                };
-                let created = match create() {
-                    Err(error) if error.code == ErrorCode::TableNotFound => {
-                        self.table.ensure_namespace()?;
-                        create()?
-                    }
-                    created => created?,
-                };
+                let created = self.table.create_empty(next, self.located)?;
                 return self
                     .table
                     .registration(created)

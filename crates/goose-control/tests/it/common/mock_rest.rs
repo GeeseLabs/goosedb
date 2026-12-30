@@ -126,6 +126,7 @@ struct CatalogState {
     /// `(metadata location, metadata)` by namespace and name, as they appear in paths.
     tables: BTreeMap<(String, String), (String, Value)>,
     faults: VecDeque<CommitFault>,
+    after_create: Option<Box<dyn FnOnce() + Send>>,
     commits: usize,
     sequence: usize,
     /// `METHOD path?query` and body of every request that may change the catalog.
@@ -209,6 +210,11 @@ impl MockRestCatalog {
             (status, body.to_string())
         })
         .await
+    }
+
+    /// Run a rival after publication but before returning the next creation response.
+    pub fn after_create(&self, rival: impl FnOnce() + Send + 'static) {
+        self.state.lock().after_create = Some(Box::new(rival));
     }
 
     /// Queues treatments for the next table commits.
@@ -443,7 +449,12 @@ impl MockRestCatalog {
                 Err(reply) => reply,
             };
         }
-        self.publish(ns, name, &json!([{"type": "assert-create"}]), &updates)
+        let reply = self.publish(ns, name, &json!([{"type": "assert-create"}]), &updates);
+        let rival = self.state.lock().after_create.take();
+        if let Some(rival) = rival {
+            std::thread::spawn(rival).join().unwrap();
+        }
+        reply
     }
 
     fn commit(&self, ns: &str, name: &str, request: &Value) -> Reply {
