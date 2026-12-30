@@ -68,13 +68,13 @@ const QUANTUM_MAX_BYTES: usize = 2 << 20;
 const QUANTUM_POOL_DIVISOR: usize = 256;
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
-#[derive(Debug)]
 pub struct MemoryPool {
     pub(crate) spill_arbiter: Arc<SpillArbiter>,
     /// Executions below this pool arbitrate with its consumers instead of a fresh arbiter,
     /// so a worker job's stages and shuffle decoders can spill each other's state.
     inherit_arbiter: bool,
     limit_bytes: usize,
+    host: Option<Arc<goose_ir::GlobalContext>>,
     container: Option<goose_vector::ContainerMemory>,
     _query_limit_guard: Option<goose_vector::QueryMemoryLimitGuard>,
     parent: Option<Arc<MemoryPool>>,
@@ -89,20 +89,46 @@ pub struct MemoryPool {
     rss_sample: RssSampleState,
 }
 
+impl std::fmt::Debug for MemoryPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryPool")
+            .field("limit_bytes", &self.limit_bytes)
+            .field("has_host", &self.host.is_some())
+            .field("reserved_bytes", &self.reserved_bytes.0)
+            .field("peak_bytes", &self.peak_bytes.0)
+            .field("tracked_slabs", &self.tracked_slabs.0)
+            .field("inherit_arbiter", &self.inherit_arbiter)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
-        Self::with_container(limit_bytes, goose_vector::ContainerMemory::current())
+        Self::with_container(limit_bytes, None, goose_vector::ContainerMemory::current())
+    }
+
+    /// Creates a pool explicitly bound to `host` so admission, fault injection, and
+    /// host-capacity queries read `host` directly without ambient TLS lookups.
+    pub fn for_host(limit_bytes: usize, host: Arc<goose_ir::GlobalContext>) -> Arc<Self> {
+        let container = goose_vector::ContainerMemory::current_for_host(&host);
+        Self::with_container(limit_bytes, Some(host), container)
+    }
+
+    pub(crate) fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
+        self.host.as_ref()
     }
 
     pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
         Self::with_container(
             limit_bytes,
+            None,
             goose_vector::ContainerMemory::for_worker(limit_bytes),
         )
     }
 
     fn with_container(
         limit_bytes: usize,
+        host: Option<Arc<goose_ir::GlobalContext>>,
         container: Option<goose_vector::ContainerMemory>,
     ) -> Arc<Self> {
         let limit_bytes = container
@@ -113,6 +139,7 @@ impl MemoryPool {
             .and_then(|budget| budget.register_query_limit(limit_bytes));
         Arc::new(Self {
             limit_bytes,
+            host,
             container,
             _query_limit_guard: query_limit_guard,
             spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
@@ -174,6 +201,7 @@ impl MemoryPool {
     ) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
+            host: self.host.clone(),
             container: None,
             _query_limit_guard: None,
             spill_arbiter,
@@ -289,7 +317,14 @@ impl MemoryPool {
             return Ok(());
         }
         if bytes > 0 && goose_ir::runtime::simulation_installed() {
-            let context = goose_ir::GlobalContext::current();
+            let ambient;
+            let context = match self.host.as_deref() {
+                Some(host) => host,
+                None => {
+                    ambient = goose_ir::GlobalContext::current();
+                    &ambient
+                }
+            };
             if let Some(runtime) = context.simulation() {
                 // An exhausted event budget ends the run like any other simulation failure.
                 let fired = runtime

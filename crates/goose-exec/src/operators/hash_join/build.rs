@@ -56,12 +56,12 @@ use self::rf::try_build_existence_int_bitset;
 use crate::config::FastPath;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::RF_DEFAULT_SELECTIVITY;
-use crate::operators::hash_join::direct_memory_budget_from_pool;
+use crate::operators::hash_join::direct_memory_budget_for_host;
 use crate::operators::hash_join::filter::IntKeyChunk;
 use crate::operators::hash_join::filter::IntKeySource;
 use crate::operators::hash_join::filter::visit_int_chunk;
 use crate::operators::hash_join::lookup::Lookup;
-use crate::operators::hash_join::rf_memory_budget_from_pool;
+use crate::operators::hash_join::rf_memory_budget_for_host;
 use crate::operators::hash_join::tuple_store::TupleContainer;
 use crate::operators::hash_join::tuple_store::TupleLayout;
 use crate::operators::hash_join::tuple_store::estimate_tuple_container_bytes;
@@ -258,8 +258,12 @@ impl HashJoinTable {
                 "Scalar and mark joins require the subquery join executor",
             )));
         }
-        let rf_memory_budget = rf_memory_budget_from_pool(memory_pool.as_ref());
-        let max_direct_bytes = direct_memory_budget_from_pool(memory_pool.as_ref());
+        let host = memory_pool
+            .as_ref()
+            .and_then(|p| p.host().cloned())
+            .unwrap_or_else(goose_ir::GlobalContext::current);
+        let rf_memory_budget = rf_memory_budget_for_host(memory_pool.as_ref(), &host);
+        let max_direct_bytes = direct_memory_budget_for_host(memory_pool.as_ref(), &host);
         let flow_build_bytes = if crate::flow::is_active() {
             batches
                 .iter()
@@ -281,6 +285,7 @@ impl HashJoinTable {
                     build_key_expr: &build_key_exprs[0],
                     join_type,
                     null_eq: null_equals_null.first().copied().unwrap_or(false),
+                    host: &host,
                 },
                 ExistenceBitsetBudgets {
                     drivers,
@@ -920,6 +925,7 @@ impl HashJoinTable {
                 unmatched_build: (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(n)),
                 drivers,
                 rf_memory_budget,
+                host,
                 fast_paths: fast_paths.clone(),
                 join_type,
                 metrics,
@@ -1057,6 +1063,7 @@ impl HashJoinTable {
             unmatched_build,
             drivers,
             rf_memory_budget,
+            host,
             fast_paths: fast_paths.clone(),
             join_type,
             metrics,

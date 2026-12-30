@@ -94,6 +94,7 @@ impl goose_ir::runtime::Service for crate::engine::result_worker::ResultWorkers 
 /// Instance metrics, admission and explicit overrides of the runtime pools.
 pub struct ExecGlobalContext {
     services: Arc<ExecGlobalServices>,
+    memory_capacity: Option<usize>,
     morsel_pool: OnceLock<Arc<MorselThreadPool>>,
     /// A configured host pool must never run simulated work.
     simulated_pool: OnceLock<Arc<MorselThreadPool>>,
@@ -119,6 +120,7 @@ impl ExecGlobalContext {
     pub fn for_host(host: &GlobalContext) -> Self {
         Self {
             services: host.runtime_service(),
+            memory_capacity: host.memory_capacity_bytes(),
             morsel_pool: OnceLock::new(),
             simulated_pool: OnceLock::new(),
             rpc_pool: OnceLock::new(),
@@ -138,18 +140,26 @@ impl ExecGlobalContext {
     }
 
     pub fn with_morsel_threads(threads: usize) -> Self {
+        Self::with_morsel_threads_for_host(&GlobalContext::current(), threads)
+    }
+
+    pub fn with_morsel_threads_for_host(host: &GlobalContext, threads: usize) -> Self {
         Self {
             morsel_pool: OnceLock::from(Arc::new(MorselThreadPool::new(threads))),
-            ..Self::default()
+            ..Self::for_host(host)
         }
     }
 
     /// Creates an isolated worker-node pool where external caller threads never inline quanta,
     /// so every driver quantum executes strictly on the `threads` pool workers.
     pub fn with_worker_threads(threads: usize) -> Self {
+        Self::with_worker_threads_for_host(&GlobalContext::current(), threads)
+    }
+
+    pub fn with_worker_threads_for_host(host: &GlobalContext, threads: usize) -> Self {
         Self {
             morsel_pool: OnceLock::from(Arc::new(MorselThreadPool::for_worker(threads))),
-            ..Self::default()
+            ..Self::for_host(host)
         }
     }
 
@@ -186,7 +196,17 @@ impl ExecGlobalContext {
 
     /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
     pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
-        let now = GlobalContext::current().monotonic_ns();
+        self.defer_shuffle_cleanup_for_host(&GlobalContext::current(), store, job_id);
+    }
+
+    /// Defers remote shuffle job cleanup using `host`'s monotonic clock.
+    pub fn defer_shuffle_cleanup_for_host(
+        &self,
+        host: &GlobalContext,
+        store: Arc<dyn goose_vector::ShuffleStore>,
+        job_id: u64,
+    ) {
+        let now = host.monotonic_ns();
         let mut q = self.pending_shuffle_cleanups.lock();
         if !q
             .iter()
@@ -216,17 +236,38 @@ impl ExecGlobalContext {
     /// Idempotently retries all deferred remote shuffle job cleanups immediately (ignoring
     /// exponential backoff), used on graceful shutdown and in deterministic tests.
     pub fn reconcile_shuffle_cleanup(&self) -> usize {
-        self.reconcile_shuffle_cleanup_inner(false)
+        self.reconcile_shuffle_cleanup_with_current(false)
+    }
+
+    /// Idempotently retries all deferred remote shuffle job cleanups using `host`'s monotonic
+    /// clock.
+    pub fn reconcile_shuffle_cleanup_for_host(&self, host: &GlobalContext) -> usize {
+        self.reconcile_shuffle_cleanup_inner(host, false)
     }
 
     /// Idempotently retries deferred remote shuffle job cleanups whose exponential backoff has
     /// elapsed, dropping entries that exceed retry/TTL bounds. Single-flight guarded so
     /// concurrent ticks never pile up.
     pub fn reconcile_shuffle_cleanup_due(&self) -> usize {
-        self.reconcile_shuffle_cleanup_inner(true)
+        self.reconcile_shuffle_cleanup_with_current(true)
     }
 
-    fn reconcile_shuffle_cleanup_inner(&self, respect_backoff: bool) -> usize {
+    /// Idempotently retries due deferred remote shuffle job cleanups using `host`'s monotonic
+    /// clock.
+    pub fn reconcile_shuffle_cleanup_due_for_host(&self, host: &GlobalContext) -> usize {
+        self.reconcile_shuffle_cleanup_inner(host, true)
+    }
+
+    fn reconcile_shuffle_cleanup_with_current(&self, respect_backoff: bool) -> usize {
+        let host = GlobalContext::current();
+        self.reconcile_shuffle_cleanup_inner(&host, respect_backoff)
+    }
+
+    fn reconcile_shuffle_cleanup_inner(
+        &self,
+        host: &GlobalContext,
+        respect_backoff: bool,
+    ) -> usize {
         if self
             .reconcile_shuffle_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -242,7 +283,7 @@ impl ExecGlobalContext {
         }
         let _flight = SingleFlightGuard(&self.reconcile_shuffle_in_flight);
 
-        let now = GlobalContext::current().monotonic_ns();
+        let now = host.monotonic_ns();
         let mut due = Vec::new();
         {
             let mut q = self.pending_shuffle_cleanups.lock();
@@ -274,7 +315,7 @@ impl ExecGlobalContext {
                     .fetch_add(1, Ordering::Relaxed);
             } else {
                 item.attempts = item.attempts.saturating_add(1);
-                let retry_now = GlobalContext::current().monotonic_ns();
+                let retry_now = host.monotonic_ns();
                 let expired = item.attempts >= MAX_SHUFFLE_CLEANUP_ATTEMPTS
                     || retry_now.saturating_sub(item.enqueued_ns) >= MAX_SHUFFLE_CLEANUP_TTL_NS;
                 if !expired {
@@ -360,8 +401,8 @@ impl ExecGlobalContext {
             .get_or_init(|| {
                 let min_cap = crate::distributed::transport::MAX_FRAME_BYTES;
                 let max_cap = min_cap.saturating_mul(4);
-                let cap = GlobalContext::current()
-                    .memory_capacity_bytes()
+                let cap = self
+                    .memory_capacity
                     .map_or(min_cap, |bytes| (bytes / 8).clamp(min_cap, max_cap));
                 crate::MemoryPool::new(cap)
             })

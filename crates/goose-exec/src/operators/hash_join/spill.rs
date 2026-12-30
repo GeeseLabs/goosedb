@@ -113,8 +113,8 @@ fn vector_has_null(vec: &Vector) -> bool {
     }
 }
 
-fn unpooled_chunk_bytes() -> usize {
-    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+fn unpooled_chunk_bytes(host: &goose_ir::GlobalContext) -> usize {
+    match host.memory_capacity_bytes() {
         Some(capacity) => (capacity / 64)
             .clamp(8 << 20, 128 << 20)
             .min((capacity / 4).max(1)),
@@ -447,6 +447,28 @@ impl GraceSource {
             .clamp(1, max.max(1))
     }
 
+    fn build_params<'a>(
+        &'a self,
+        ctx: &GracePartitionContext<'a>,
+        drivers: usize,
+    ) -> GraceJoinParams<'a> {
+        let host = ctx
+            .memory_pool
+            .as_ref()
+            .and_then(|p| p.host().cloned())
+            .unwrap_or_else(goose_ir::GlobalContext::current);
+        GraceJoinParams {
+            plan: self,
+            host,
+            batch_size: ctx.batch_size,
+            drivers,
+            memory_pool: ctx.memory_pool.clone(),
+            cancelled: ctx.cancelled,
+            parent_cancelled: ctx.parent_cancelled,
+            fast_paths: ctx.fast_paths,
+        }
+    }
+
     pub(crate) fn push_partition(
         &self,
         (build, probe): JoinPartition,
@@ -454,15 +476,7 @@ impl GraceSource {
         parallel: bool,
         emit: &mut Emit<'_>,
     ) -> exn::Result<Option<JoinPartition>, ExecError> {
-        let params = GraceJoinParams {
-            plan: self,
-            batch_size: ctx.batch_size,
-            drivers: if parallel { 1 } else { ctx.num_drivers },
-            memory_pool: ctx.memory_pool.clone(),
-            cancelled: ctx.cancelled,
-            parent_cancelled: ctx.parent_cancelled,
-            fast_paths: ctx.fast_paths,
-        };
+        let params = self.build_params(ctx, if parallel { 1 } else { ctx.num_drivers });
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         execute_single_partition_with_facts(
             build,
@@ -486,15 +500,7 @@ impl GraceSource {
     ) -> exn::Result<(), ExecError> {
         let effective_facts = facts.or(self.subquery_facts);
         let partitions = std::mem::take(&mut self.partitions);
-        let params = GraceJoinParams {
-            plan: &self,
-            batch_size: ctx.batch_size,
-            drivers: ctx.num_drivers.max(1),
-            memory_pool: ctx.memory_pool.clone(),
-            cancelled: ctx.cancelled,
-            parent_cancelled: ctx.parent_cancelled,
-            fast_paths: ctx.fast_paths,
-        };
+        let params = self.build_params(ctx, ctx.num_drivers.max(1));
         for (build, probe) in partitions {
             check_cancelled(params.cancelled, params.parent_cancelled)?;
             execute_single_partition_with_facts(
@@ -524,6 +530,7 @@ type Emit<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
 
 pub struct GraceJoinParams<'a> {
     pub plan: &'a GraceSource,
+    pub host: Arc<goose_ir::GlobalContext>,
     pub batch_size: usize,
     pub drivers: usize,
     pub memory_pool: Option<Arc<MemoryPool>>,

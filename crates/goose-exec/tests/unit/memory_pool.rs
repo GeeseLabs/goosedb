@@ -995,3 +995,75 @@ fn scan_batch_floor_prevents_high_driver_fragmentation_and_contracts_under_tight
     });
     assert_eq!(zero_rows, 1);
 }
+
+#[test]
+fn explicit_host_memory_pool_and_operator_budgets_bypass_ambient_context() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::runtime::FaultPoint;
+    use goose_ir::runtime::SimConfig;
+    use goose_ir::runtime::SimRuntime;
+
+    let mib = 1024 * 1024;
+    let runtime = SimRuntime::new(SimConfig::new(7).fault(FaultPoint::MemoryReserve, 1_000_000));
+    let host = goose_ir::GlobalContext::isolated()
+        .simulation(runtime)
+        .cgroup_memory_limit_bytes(Some(512 * mib))
+        .open_file_limit(Some(160))
+        .build();
+
+    // Without entering `host`, an explicitly bound pool honors `host`'s cgroup budget,
+    // fault injection, and open-file limit directly instead of leaking the ambient host.
+    let pool = MemoryPool::for_host(usize::MAX, host.clone());
+    let expected_limit = host
+        .default_memory_limit_bytes()
+        .expect("512 MiB cgroup yields default pool limit");
+    assert_eq!(pool.limit_bytes(), expected_limit);
+    assert!(pool.try_reserve(64, "explicit_host").is_err());
+
+    assert_eq!(
+        goose_exec::test_utils::operators::hash_join::rf_memory_budget_from_pool(Some(&pool)),
+        expected_limit / 32
+    );
+    assert_eq!(
+        goose_exec::test_utils::operators::hash_join::direct_memory_budget_from_pool(Some(&pool)),
+        expected_limit / 2
+    );
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let (_, fan_in) =
+        goose_exec::test_utils::operators::sort::merge::merge_layout(&schema, 2048, Some(&pool));
+    assert_eq!(fan_in, 160 / 8);
+
+    // An unbounded isolated host with no cgroup limit stays unbounded and falls back to
+    // its own defaults rather than the ambient process cgroup limit.
+    let unbounded_host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .open_file_limit(Some(256))
+        .build();
+    let unbounded_pool = MemoryPool::for_host(usize::MAX, unbounded_host);
+    assert!(!unbounded_pool.is_bounded());
+    assert_eq!(
+        goose_exec::test_utils::operators::hash_join::direct_memory_budget_from_pool(Some(
+            &unbounded_pool
+        )),
+        goose_exec::test_utils::operators::hash_join::lookup::DEFAULT_MAX_DIRECT_BYTES
+    );
+    let (_, unbounded_fan_in) = goose_exec::test_utils::operators::sort::merge::merge_layout(
+        &schema,
+        2048,
+        Some(&unbounded_pool),
+    );
+    assert_eq!(unbounded_fan_in, 256 / 8);
+
+    // `ExecGlobalContext::for_host` also sizes `receive_pool` from `host` without entering it.
+    let exec = goose_exec::ExecGlobalContext::for_host(&host);
+    let expected_cap = (512 * mib / 8).clamp(
+        goose_exec::test_utils::distributed::transport::MAX_FRAME_BYTES,
+        goose_exec::test_utils::distributed::transport::MAX_FRAME_BYTES * 4,
+    );
+    assert_eq!(
+        goose_exec::test_utils::ext::ReceivePoolTestExt::receive_pool(&exec).limit_bytes(),
+        expected_cap
+    );
+}
