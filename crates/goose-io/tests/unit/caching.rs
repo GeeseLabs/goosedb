@@ -502,7 +502,7 @@ async fn off_owner_scan_reads_owner_hits_without_filling_cold_blocks() {
             .unwrap(),
     );
     install_process_cache(owner.clone()).unwrap();
-    let replay = REPLAY_SOURCE.sync_scope((), || wrap_with_process_cache(inner.clone()));
+    let replay = wrap_stage_cache(inner.clone(), true);
     let key = "s3://fixture/data";
     owner.get_range(key, 0, 1).await.unwrap();
     let both = [ByteRange::new(0, 1), ByteRange::new(block, 1)];

@@ -119,6 +119,10 @@ mod optional_schema_serde {
     }
 }
 
+/// A local driver may borrow the publication lock only during its commit callback.
+#[derive(Clone, Debug)]
+pub struct SinkLockToken(std::sync::Weak<parking_lot::Mutex<lock::SinkTargetLock>>);
+
 /// Configuration for sharded streaming writes and atomic commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkConfig {
@@ -222,6 +226,8 @@ pub struct SinkConfig {
     pub declared_schema: Option<Schema>,
     #[serde(skip)]
     pub format_registry: Option<Arc<crate::FormatRegistry>>,
+    #[serde(skip)]
+    pub publication_lock: Option<SinkLockToken>,
 }
 
 impl SinkConfig {
@@ -253,6 +259,7 @@ impl SinkConfig {
             custom_options: BTreeMap::new(),
             declared_schema: None,
             format_registry: None,
+            publication_lock: None,
         }
     }
 
@@ -1181,7 +1188,7 @@ pub fn commit_sink(
     } else {
         let mut local = config.clone();
         local.target_path = absolute_local_path(&target_loc)?;
-        let _lock = lock::lock_dataset_target(&local)?;
+        let _lock = lock::lock_dataset_target(&local, &outcomes)?;
         commit_sink_inner(&local, &target_loc, schema, outcomes)?
     };
     if remote {
@@ -1249,17 +1256,20 @@ fn commit_custom(
         .resolve_custom_driver()?
         .ok_or_else(|| IoError::internal("Missing custom sink driver"))?;
     validate_partition_columns(config, schema)?;
-    let files =
-        collect_and_validate_staged_files(config, target_location, target_location, outcomes)?;
     let mut config = config.clone();
-    let mut summary = if is_remote_uri(target_location) {
+    let guard;
+    if is_remote_uri(target_location) {
         config.target_path = PathBuf::from(target_location);
-        driver.commit_sink(&config, schema, files)
     } else {
         config.target_path = absolute_local_path(target_location)?;
-        let _lock = lock::lock_dataset_target(&config)?;
-        driver.commit_sink(&config, schema, files)
-    }?;
+        guard = Arc::new(parking_lot::Mutex::new(lock::lock_dataset_target(
+            &config, &outcomes,
+        )?));
+        config.publication_lock = Some(SinkLockToken(Arc::downgrade(&guard)));
+    }
+    let files =
+        collect_and_validate_staged_files(&config, target_location, target_location, outcomes)?;
+    let mut summary = driver.commit_sink(&config, schema, files)?;
     summary.format = config.format;
     Ok(summary)
 }

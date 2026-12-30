@@ -305,9 +305,8 @@ where
     Fut: std::future::Future<Output = exn::Result<T, IoError>> + Send + 'static,
 {
     let planned_bytes = ticket.as_ref().map(|t| t.planned_bytes());
-    let scan_budget = crate::object_store::query_scan();
-    let deadline = crate::object_store::io_deadline();
-    crate::object_store::query_read(&scan_budget, deadline, async move {
+    let request = crate::object_store::IoRequestContext::for_poll().await;
+    crate::object_store::query_read(&request.budget, request.deadline, async move {
         match ticket {
             Some(ticket) => {
                 ticket

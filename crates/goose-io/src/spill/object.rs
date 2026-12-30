@@ -110,8 +110,9 @@ struct OpenDalSpillUpload {
 async fn while_uploading<T>(
     upload: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
-    let scans = crate::object_store::query_scan();
-    let bounded = crate::object_store::before_deadline(crate::object_store::io_deadline(), upload);
+    let request = crate::object_store::IoRequestContext::for_poll().await;
+    let scans = &request.budget;
+    let bounded = crate::object_store::before_deadline(request.deadline, upload);
     let Some(flag) = scans.read_cancellation() else {
         return bounded.await;
     };
@@ -494,7 +495,7 @@ struct UploadPermit {
 }
 
 fn on_io_thread() -> bool {
-    crate::global::is_io_runtime_thread() || crate::object_store::in_async_io_scope()
+    crate::global::is_io_runtime_thread()
 }
 
 // Reserve cleanup capacity before publication. Even a prolonged outage cannot

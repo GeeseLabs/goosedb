@@ -246,6 +246,8 @@ pub struct LocationPolicy {
     pub http: HttpUrlPolicy,
     denied: Option<Box<DeniedLocations>>,
     grants: Option<Box<grant::LocationGrants>>,
+    /// Off-owner replay may read cached ranges but must leave cold blocks unfilled.
+    pub(crate) replay_off_owner: bool,
 }
 
 impl LocationPolicy {
@@ -255,6 +257,7 @@ impl LocationPolicy {
             http,
             denied: None,
             grants: None,
+            replay_off_owner: false,
         }
     }
 
@@ -466,6 +469,7 @@ impl LocationPolicy {
             http: HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback,
             denied: None,
             grants: None,
+            replay_off_owner: false,
         }
     }
 

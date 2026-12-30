@@ -20,6 +20,8 @@ pub use goose_vector::io_scheduler::WeightedIoLimiter;
 pub use goose_vector::io_scheduler::WeightedIoPermit;
 use parking_lot::Mutex;
 
+use crate::object_store::IoRequestContext;
+
 pub(crate) mod test_internal {
     pub enum ObjectIoPermit {
         Host(Option<HostTransfer>),
@@ -54,19 +56,22 @@ impl ObjectIoPermit {
         }
     }
 }
-tokio::task_local! { static ADMITTED_READ: Arc<AdmittedRead>; }
+impl IoRequestContext {
+    pub fn inherited_read(&self, queue: &WeightedIoLimiter) -> Option<Arc<AdmittedRead>> {
+        self.read
+            .as_ref()
+            .filter(|r| std::ptr::eq(r.queue.as_ref(), queue))
+            .cloned()
+    }
 
-pub(crate) fn inherited_read(queue: &WeightedIoLimiter) -> Option<Arc<AdmittedRead>> {
-    ADMITTED_READ
-        .try_with(|r| std::ptr::eq(r.queue.as_ref(), queue).then(|| r.clone()))
-        .ok()
-        .flatten()
-}
-pub(crate) fn owns_read_credit(queue: &WeightedIoLimiter) -> bool {
-    inherited_read(queue).is_some_and(|r| r.credit.lock().is_some())
+    pub fn owns_read_credit(&self, queue: &WeightedIoLimiter) -> bool {
+        self.inherited_read(queue)
+            .is_some_and(|r| r.credit.lock().is_some())
+    }
 }
 
 pub(crate) async fn scope_read<T>(
+    mut request: Arc<IoRequestContext>,
     permit: Option<&mut ObjectIoPermit>,
     queue: &Arc<WeightedIoLimiter>,
     read: impl std::future::Future<Output = T>,
@@ -79,7 +84,8 @@ pub(crate) async fn scope_read<T>(
         credit: Mutex::new(parent.take()),
         children: Arc::new(Semaphore::new(1)),
     });
-    let result = ADMITTED_READ.scope(state.clone(), read).await;
+    Arc::make_mut(&mut request).read = Some(state.clone());
+    let result = request.bind(read).await;
     *parent = state.credit.lock().take();
     result
 }
@@ -145,10 +151,10 @@ pub(crate) async fn acquire_transfer(
     slots: &Arc<Semaphore>,
     tenant: &TenantTag,
     estimate: u64,
-    deadline: goose_vector::QueryDeadline,
+    request: &IoRequestContext,
 ) -> exn::Result<ObjectIoPermit, crate::IoError> {
-    crate::object_store::before_deadline(deadline, async {
-        if let Some(read) = inherited_read(limiter) {
+    crate::object_store::before_deadline(request.deadline, async {
+        if let Some(read) = request.inherited_read(limiter) {
             let slot = read.children.clone().acquire_owned(1).await;
             if read.credit.lock().is_some() {
                 return Ok(ObjectIoPermit::Delegated { _slot: slot });

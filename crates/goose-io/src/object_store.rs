@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -26,6 +28,9 @@ use std::task::Waker;
 
 pub use bytes::Bytes;
 use goose_ir::ErrorCode;
+use goose_vector::QueryDeadline;
+use goose_vector::ScanByteBudget;
+use goose_vector::source::ShuffleRequestObserver;
 use parking_lot::Mutex;
 
 use crate::IoError;
@@ -59,9 +64,15 @@ pub fn io_runtime() -> Arc<crate::IoRuntime> {
 pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
+    spawn_blocking_at(io_deadline(), work)
+}
+
+fn spawn_blocking_at<T: Send + 'static>(
+    deadline: QueryDeadline,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
     let host = goose_ir::GlobalContext::current();
     let tenant = goose_ir::TenantTag::current();
-    let deadline = io_deadline();
     io_runtime().spawn_blocking(move || {
         let _host = host.enter();
         let _tenant = tenant.enter();
@@ -74,50 +85,159 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    io_runtime().spawn(scope_io(io_deadline(), future))
+    Arc::new(IoRequestContext::capture()).spawn_io(future)
 }
 
-tokio::task_local! { static QUERY_SCAN: goose_vector::ScanByteBudget; }
-
-pub(crate) fn query_scan() -> goose_vector::ScanByteBudget {
-    QUERY_SCAN
-        .try_with(Clone::clone)
-        .unwrap_or_else(|_| goose_vector::ScanByteBudget::current())
+/// Owned by the operation. Sibling futures can use distinct requests on one executor task.
+#[derive(Clone, Default)]
+pub(crate) struct IoRequestContext {
+    pub budget: ScanByteBudget,
+    pub deadline: QueryDeadline,
+    pub read: Option<Arc<crate::io_scheduler::AdmittedRead>>,
+    pub observer: Option<ShuffleRequestObserver>,
+    pub upload: Option<Upload>,
+    pub abort: bool,
 }
 
-tokio::task_local! {
-    static IO_DEADLINE: goose_vector::QueryDeadline;
-    static IN_IO_SCOPE: ();
+#[derive(Clone)]
+pub(crate) enum Upload {
+    Staged(Option<Arc<AtomicBool>>),
+    Shuffle(Arc<AtomicBool>),
 }
 
-pub(crate) fn in_async_io_scope() -> bool {
-    IN_IO_SCOPE.try_with(|()| true).unwrap_or(false)
+// ObjectStore decorators accept opaque futures. Pass the request through poll's Context
+// without changing their public signatures. Each binding owns a unique forwarding waker.
+// Only weak references live in the instance, never on the polling thread or Tokio task.
+pub(crate) type RequestBindings =
+    Mutex<HashMap<usize, (Option<tokio::task::Id>, Weak<IoRequestContext>)>>;
+
+struct Forward(Waker);
+
+impl Wake for Forward {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+    }
+}
+
+struct RequestBinding {
+    io: Arc<crate::IoGlobalContext>,
+    parent: Waker,
+    waker: Waker,
+}
+
+impl Drop for RequestBinding {
+    fn drop(&mut self) {
+        self.io
+            .requests
+            .lock()
+            .remove(&(self.waker.data() as usize));
+    }
+}
+
+impl IoRequestContext {
+    pub fn capture() -> Self {
+        Self {
+            budget: query_scan(),
+            deadline: io_deadline(),
+            ..Self::default()
+        }
+    }
+
+    fn from_poll(cx: &Context<'_>) -> Option<Arc<Self>> {
+        crate::IoGlobalContext::current()
+            .requests
+            .lock()
+            .get(&(cx.waker().data() as usize))
+            .and_then(|(_, request)| request.upgrade())
+    }
+
+    pub async fn for_poll() -> Arc<Self> {
+        std::future::poll_fn(|cx| Poll::Ready(Self::from_poll(cx)))
+            .await
+            .unwrap_or_else(|| Arc::new(Self::capture()))
+    }
+
+    pub fn spawn_io<F>(self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        io_runtime().spawn(
+            goose_ir::GlobalContext::current()
+                .scope(goose_ir::TenantTag::current().scope(self.bind(future))),
+        )
+    }
+
+    pub fn run<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        Arc::new(self).bind(future)
+    }
+
+    pub async fn bind<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut binding: Option<RequestBinding> = None;
+        std::future::poll_fn(move |cx| {
+            if binding
+                .as_ref()
+                .is_none_or(|b| !b.parent.will_wake(cx.waker()))
+            {
+                let io = crate::IoGlobalContext::current();
+                let waker = Waker::from(Arc::new(Forward(cx.waker().clone())));
+                io.requests.lock().insert(
+                    waker.data() as usize,
+                    (tokio::task::try_id(), Arc::downgrade(&self)),
+                );
+                binding = Some(RequestBinding {
+                    io,
+                    parent: cx.waker().clone(),
+                    waker,
+                });
+            }
+            let waker = &binding.as_ref().expect("bound request").waker;
+            future.as_mut().poll(&mut Context::from_waker(waker))
+        })
+        .await
+    }
+}
+
+pub(crate) fn query_scan() -> ScanByteBudget {
+    ScanByteBudget::current()
+}
+
+pub(crate) fn io_deadline() -> QueryDeadline {
+    QueryDeadline::current()
 }
 
 pub(crate) fn scope_io<F: Future>(
-    deadline: goose_vector::QueryDeadline,
+    deadline: QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current().scope(
-        goose_ir::TenantTag::current()
-            .scope(IN_IO_SCOPE.scope((), scope_request(query_scan(), deadline, future))),
-    )
+    let captured = IoRequestContext {
+        deadline,
+        ..IoRequestContext::capture()
+    };
+    // A reader built inside run_io inherits its caller's admission and deadline.
+    // A deferred reader constructed on a compute thread owns the captured snapshot.
+    goose_ir::GlobalContext::current().scope(goose_ir::TenantTag::current().scope(async move {
+        let mut request = std::future::poll_fn(|cx| Poll::Ready(IoRequestContext::from_poll(cx)))
+            .await
+            .unwrap_or_else(|| Arc::new(captured));
+        if deadline != QueryDeadline::default() && deadline != request.deadline {
+            Arc::make_mut(&mut request).deadline = deadline;
+        }
+        request.bind(future).await
+    }))
 }
 
-/// Carry the caller's budget and deadline into a long-lived I/O task. The
-/// operation decides where it is safe to interrupt a transfer.
-pub(crate) fn scope_request<F: Future>(
-    budget: goose_vector::ScanByteBudget,
-    deadline: goose_vector::QueryDeadline,
+pub(crate) async fn scope_request<F: Future>(
+    budget: ScanByteBudget,
+    deadline: QueryDeadline,
     future: F,
-) -> impl Future<Output = F::Output> {
-    IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(budget, future))
-}
-
-pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {
-    IO_DEADLINE
-        .try_with(|deadline| *deadline)
-        .unwrap_or_else(|_| goose_vector::QueryDeadline::current())
+) -> F::Output {
+    let mut request = IoRequestContext::for_poll().await;
+    let ctx = Arc::make_mut(&mut request);
+    ctx.budget = budget;
+    ctx.deadline = deadline;
+    request.bind(future).await
 }
 
 pub(crate) async fn wait_for_cancellation(flag: &AtomicBool) {
@@ -132,7 +252,7 @@ pub(crate) async fn query_read<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
-    let future = QUERY_SCAN.scope(budget.clone(), future);
+    let future = scope_request(budget.clone(), deadline, future);
     let Some(flag) = budget.read_cancellation() else {
         return before_deadline(deadline, future).await;
     };
@@ -147,6 +267,7 @@ pub(crate) async fn before_deadline<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
+    let deadline = deadline.earliest(IoRequestContext::for_poll().await.deadline);
     match deadline.remaining_ms() {
         Some(0) => exn::bail!(IoError::new(
             goose_ir::ErrorCode::Cancelled,
@@ -198,13 +319,8 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    // Fast path (`Handle::try_current().is_err()`) verifies pure synchronous threads (such as
-    // `MorselThreadPool`) in a single TLS read; when called from `tokio::task::spawn_blocking`,
-    // `Handle::try_current()` is `Ok`, so we reject `goose-io` worker threads and any future
-    // running inside an async `goose-io` scope.
     assert!(
-        tokio::runtime::Handle::try_current().is_err()
-            || (!crate::global::is_io_runtime_thread() && !in_async_io_scope()),
+        !crate::global::is_io_runtime_thread(),
         "run_io must never be called from an async goose-io runtime thread"
     );
     let (tx, rx) = crate::io_channel::io_oneshot();
@@ -301,7 +417,14 @@ impl ObjectStoreMetrics {
         self.bytes_transferred
             .fetch_add(bytes as u64, Ordering::Relaxed);
         self.io_wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-        query_scan().observe_s3_read(bytes as u64);
+    }
+
+    pub(crate) async fn record_read(&self, bytes: usize, started: fastant::Instant) {
+        self.record_timed_get(bytes, started);
+        IoRequestContext::for_poll()
+            .await
+            .budget
+            .observe_s3_read(bytes as u64);
     }
 
     /// Snapshot the physical store and optional sparse-cache layers together.
@@ -675,6 +798,7 @@ pub(crate) mod test_internal {
         pub(super) wakers: Vec<std::task::Waker>,
         pub(super) ready: std::sync::Arc<super::ReadyQueue>,
         pub(super) remaining: usize,
+        pub(super) started: bool,
     }
 }
 pub(crate) use test_internal::JoinAllResults;
@@ -703,15 +827,27 @@ impl<'a, T: Unpin> JoinAllResults<'a, T> {
             wakers,
             ready,
             remaining: len,
+            started: false,
         }
     }
 }
 
-impl<T: Unpin> Future for JoinAllResults<'_, T> {
+impl<'a, T: Unpin + 'a> Future for JoinAllResults<'a, T> {
     type Output = exn::Result<Vec<T>, IoError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
+        if !this.started {
+            this.started = true;
+            // The join replaces the parent waker with independent slot wakers.
+            if let Some(request) = IoRequestContext::from_poll(cx) {
+                for slot in &mut this.futures {
+                    *slot = slot
+                        .take()
+                        .map(|f| Box::pin(request.clone().bind(f)) as BoxFuture<'_, _>);
+                }
+            }
+        }
         if this.remaining == 0 {
             let out = this
                 .results

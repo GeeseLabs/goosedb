@@ -246,7 +246,8 @@ impl ObjectStore for LocalFileStore {
             let path = self.checked_path(key)?;
             let pread = self.open_pread(&path)?;
             let t0 = fastant::Instant::now();
-            let data = crate::object_store::spawn_blocking_io(move || {
+            let request = super::IoRequestContext::for_poll().await;
+            let data = super::spawn_blocking_at(request.deadline, move || {
                 pread
                     .read_column_chunk(start, len)
                     .map(|slice| slice.data().clone())
@@ -256,7 +257,7 @@ impl ObjectStore for LocalFileStore {
             self.metrics
                 .bytes_requested
                 .fetch_add(len as u64, Ordering::Relaxed);
-            self.metrics.record_timed_get(len, t0);
+            self.metrics.record_read(len, t0).await;
             Ok(data)
         })
     }
@@ -294,8 +295,9 @@ impl ObjectStore for LocalFileStore {
             let reader = pread.clone();
             let count = ranges.len();
             let t0 = fastant::Instant::now();
+            let request = super::IoRequestContext::for_poll().await;
             let result =
-                crate::object_store::spawn_blocking_io(move || -> exn::Result<_, IoError> {
+                super::spawn_blocking_at(request.deadline, move || -> exn::Result<_, IoError> {
                     let mut stripes = vec![Vec::new(); plan.spans.len()];
                     let mut transferred = 0;
                     let requests = plan.requests.len();

@@ -38,7 +38,9 @@ use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;
 use crate::io_channel::io_oneshot;
 use crate::object_store::BoxFuture;
+use crate::object_store::IoRequestContext;
 use crate::object_store::JoinAllResults;
+use crate::object_store::Upload;
 use crate::opendal_store::OpenDalObjectStore;
 
 const MAX_PREFETCH_WINDOW_BYTES: usize = 8 << 20;
@@ -111,21 +113,25 @@ impl OpenDalShuffleStore {
             }
         };
         if let Some(observer) = observer {
-            SHUFFLE_OBSERVER.scope(observer.clone(), run).await
+            let mut request = (*IoRequestContext::for_poll().await).clone();
+            request.observer = Some(observer.clone());
+            request.run(run).await
         } else {
             run.await
+        }
+    }
+
+    fn upload_request(&self) -> IoRequestContext {
+        IoRequestContext {
+            upload: Some(Upload::Shuffle(self.cancelled.clone().unwrap_or_default())),
+            observer: self.observer.clone(),
+            ..IoRequestContext::capture()
         }
     }
 
     fn job_prefix(&self, job_id: u64) -> String {
         format!("{}/job_{job_id}", self.root_uri)
     }
-}
-
-tokio::task_local! {
-    pub(crate) static SHUFFLE_OBSERVER: goose_vector::source::ShuffleRequestObserver;
-    pub(crate) static UPLOAD_CANCEL: Arc<AtomicBool>;
-    pub(crate) static ABORT_DEADLINE: goose_vector::QueryDeadline;
 }
 
 #[derive(Default)]
@@ -169,18 +175,22 @@ pub(crate) async fn abort_segment_writer_once(
     writer: &mut opendal::Writer,
     observer: Option<&goose_vector::source::ShuffleRequestObserver>,
 ) -> bool {
-    let fut = ABORT_DEADLINE.scope(goose_vector::QueryDeadline::after_ms(Some(5_000)), async {
-        match tokio::time::timeout(Duration::from_secs(5), writer.abort()).await {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) if err.kind() == opendal::ErrorKind::NotFound => true,
-            Ok(Err(_)) | Err(_) => false,
-        }
-    });
-    if let Some(observer) = observer {
-        SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
-    } else {
-        fut.await
-    }
+    let deadline = goose_vector::QueryDeadline::after_ms(Some(5_000));
+    let cleanup = IoRequestContext {
+        deadline,
+        abort: true,
+        observer: observer.cloned(),
+        ..Default::default()
+    };
+    cleanup
+        .run(async {
+            match tokio::time::timeout(Duration::from_secs(5), writer.abort()).await {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) if err.kind() == opendal::ErrorKind::NotFound => true,
+                Ok(Err(_)) | Err(_) => false,
+            }
+        })
+        .await
 }
 
 async fn abort_segment_writer_with_retry(
@@ -227,47 +237,39 @@ impl SegmentUpload {
                         }
                         let is_close = data.is_none();
                         let part_len = data.as_ref().map_or(0, Vec::len);
+                        let request = IoRequestContext {
+                            budget: scan_budget,
+                            deadline,
+                            upload: Some(Upload::Shuffle(upload_cancel.clone())),
+                            observer: store.observer.clone(),
+                            ..Default::default()
+                        };
                         let res = tenant
-                            .scope(crate::object_store::scope_request(
-                                scan_budget,
-                                deadline,
-                                UPLOAD_CANCEL.scope(Arc::clone(&upload_cancel), async {
-                                    let _permit = store
-                                        .while_active(
-                                            store.store.admit_segment_part(&data_uri, part_len),
-                                        )
-                                        .await?;
-                                    // OpenDAL's retry layer takes ownership of its inner
-                                    // writer until this call returns. Cancel its HTTP
-                                    // transfer, preserving the upload for abort.
-                                    let outcome = if let Some(observer) = &store.observer {
-                                        SHUFFLE_OBSERVER
-                                            .scope(observer.clone(), async {
-                                                match data {
-                                                    Some(data) => writer.write(data).await,
-                                                    None => writer.close().await.map(|_| ()),
-                                                }
-                                            })
-                                            .await
-                                    } else {
-                                        match data {
-                                            Some(data) => writer.write(data).await,
-                                            None => writer.close().await.map(|_| ()),
-                                        }
-                                    };
-                                    outcome.map_err(|error| {
-                                        // Only a failed writer operation can leave a partial
-                                        // part. An admission timeout leaves the writer untouched.
-                                        let error = crate::opendal_store::map_opendal_error(
-                                            error,
-                                            "write shuffle segment",
-                                            &data_uri,
-                                        );
-                                        failure = Some((*error).clone());
-                                        error
-                                    })
-                                }),
-                            ))
+                            .scope(request.run(async {
+                                let _permit = store
+                                    .while_active(
+                                        store.store.admit_segment_part(&data_uri, part_len),
+                                    )
+                                    .await?;
+                                // OpenDAL's retry layer takes ownership of its inner
+                                // writer until this call returns. Cancel its HTTP
+                                // transfer, preserving the upload for abort.
+                                let outcome = match data {
+                                    Some(data) => writer.write(data).await,
+                                    None => writer.close().await.map(|_| ()),
+                                };
+                                outcome.map_err(|error| {
+                                    // Only a failed writer operation can leave a partial
+                                    // part. An admission timeout leaves the writer untouched.
+                                    let error = crate::opendal_store::map_opendal_error(
+                                        error,
+                                        "write shuffle segment",
+                                        &data_uri,
+                                    );
+                                    failure = Some((*error).clone());
+                                    error
+                                })
+                            }))
                             .await;
                         if is_close && res.is_ok() {
                             open = false;
@@ -353,10 +355,7 @@ impl Drop for SegmentUpload {
         let Some(tx) = self.cmd_tx.take() else {
             return;
         };
-        let can_wait = tokio::runtime::Handle::try_current().is_err()
-            || (!crate::global::is_io_runtime_thread()
-                && !crate::object_store::in_async_io_scope());
-        if can_wait {
+        if !crate::global::is_io_runtime_thread() {
             let (reply_tx, reply_rx) = io_oneshot();
             if tx
                 .send(UploadCmd::Abort {
@@ -648,19 +647,15 @@ impl ShuffleStore for OpenDalShuffleStore {
         let this = self.clone();
         let data_for_open = data.clone();
         let block_bytes = self.segment_block_bytes();
-        let cancel_flag = self.cancelled.clone().unwrap_or_default();
-        let writer = crate::run_io(async move {
-            UPLOAD_CANCEL
-                .scope(
-                    cancel_flag,
-                    this.while_active(this.store.segment_writer(
-                        &data_for_open,
-                        block_bytes,
-                        concurrency.max(1),
-                    )),
-                )
-                .await
-        })?;
+        let request = self.upload_request();
+        let writer = crate::run_io(request.run(async move {
+            this.while_active(this.store.segment_writer(
+                &data_for_open,
+                block_bytes,
+                concurrency.max(1),
+            ))
+            .await
+        }))?;
         Ok(Box::new(SegmentUpload::spawn(self.clone(), data, writer)))
     }
 
@@ -674,14 +669,10 @@ impl ShuffleStore for OpenDalShuffleStore {
         let manifest = opendal::Buffer::from(vec![len, index.into(), completion.into()]);
         let uri = self.segment_uri(id, true);
         let this = self.clone();
-        crate::run_io(async move {
-            UPLOAD_CANCEL
-                .scope(
-                    this.cancelled.clone().unwrap_or_default(),
-                    this.while_active(this.store.publish_shuffle_manifest(&uri, manifest)),
-                )
+        crate::run_io(self.upload_request().run(async move {
+            this.while_active(this.store.publish_shuffle_manifest(&uri, manifest))
                 .await
-        })?;
+        }))?;
         self.io
             .shuffle_metrics
             .sealed_segments

@@ -34,7 +34,6 @@ use super::ResolvedTarget;
 use super::grant_prop;
 use super::is_oss_endpoint;
 use super::normalize_etag;
-use super::transport;
 use super::uri;
 use super::uri::ParsedLocation;
 use super::uri::ParsedScheme;
@@ -241,11 +240,10 @@ impl OpenDalObjectStore {
         exclusive: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<opendal::Writer, IoError> {
-        transport::STAGED_UPLOAD
-            .scope(
-                cancelled,
-                self.sink_writer(key, part_bytes, concurrent, exclusive),
-            )
+        let mut request = (*crate::object_store::IoRequestContext::for_poll().await).clone();
+        request.upload = Some(crate::object_store::Upload::Staged(cancelled));
+        request
+            .run(self.sink_writer(key, part_bytes, concurrent, exclusive))
             .await
     }
 
@@ -338,7 +336,7 @@ impl OpenDalObjectStore {
                             }
                         }
                     }
-                    self.metrics.record_timed_get(out.len(), t0);
+                    self.metrics.record_read(out.len(), t0).await;
                     Ok(Bytes::from(out))
                 }
             }
@@ -1315,7 +1313,7 @@ impl OpenDalObjectStore {
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.metrics.record_timed_get(bytes.len(), t0);
+                    self.metrics.record_read(bytes.len(), t0).await;
                     bytes
                 }
             };

@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use std::ffi::CString;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::marker::PhantomData;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -28,7 +26,6 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -97,31 +94,6 @@ pub(crate) fn validate_staging_dir_location(
             "Sink staging path must be a directory",
         )));
     }
-    // Commit validates each outcome under the target lock, even for empty input.
-    if !is_remote_uri(target_location) && !HELD_LOCKS.with_borrow(BTreeMap::is_empty) {
-        let target = crate::absolute_local_path(target_location)?;
-        let current = HELD_LOCKS.with_borrow(|locks| {
-            locks
-                .values()
-                .filter_map(|lock| lock.overwrite.as_ref())
-                .find(|(path, _)| path == &target)
-                .map(|(_, inventory)| inventory.clone())
-        });
-        if let Some(current) = current
-            && let Some(baseline) = crate::IoGlobalContext::current()
-                .services
-                .baselines
-                .lock()
-                .get(dir)
-                .cloned()
-            && baseline? != current
-        {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Concurrent modification of {} during overwrite",
-                target.display()
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -139,34 +111,17 @@ pub(crate) fn validate_relative_file(path: &Path) -> exn::Result<(), IoError> {
     Ok(())
 }
 
-struct HeldSinkLock {
-    file: File,
-    depth: usize,
-    overwrite: Option<(PathBuf, Arc<Inventory>)>,
-}
-
-thread_local! {
-    static HELD_LOCKS: RefCell<BTreeMap<PathBuf, HeldSinkLock>> = const { RefCell::new(BTreeMap::new()) };
-}
-
 /// Keeps the publication lock held until its directory entry is removed.
 pub struct SinkTargetLock {
     path: PathBuf,
-    thread_bound: PhantomData<Rc<()>>,
+    file: File,
 }
 
 impl Drop for SinkTargetLock {
     fn drop(&mut self) {
-        HELD_LOCKS.with_borrow_mut(|locks| {
-            let lock = locks.get_mut(&self.path).expect("held sink lock");
-            lock.depth -= 1;
-            if lock.depth == 0 {
-                let lock = locks.remove(&self.path).expect("held sink lock");
-                if lock_entry_matches(&lock.file, &self.path).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        });
+        if lock_entry_matches(&self.file, &self.path).unwrap_or(false) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -194,7 +149,10 @@ fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
 }
 
 /// Recheck the resolved destination after acquiring the publication lock.
-pub(super) fn lock_dataset_target(config: &SinkConfig) -> exn::Result<SinkTargetLock, IoError> {
+pub(super) fn lock_dataset_target(
+    config: &SinkConfig,
+    outcomes: &[super::DriverSinkOutcome],
+) -> exn::Result<SinkTargetLock, IoError> {
     let guard = lock_sink_target(&config.target_path)?;
     config.validate_dataset_target(&config.target_location())?;
     if config.write_mode == SinkWriteMode::Overwrite
@@ -202,19 +160,56 @@ pub(super) fn lock_dataset_target(config: &SinkConfig) -> exn::Result<SinkTarget
         && !config.is_single_file_target()
     {
         let current = directory_inventory(&config.target_path)?;
-        HELD_LOCKS.with_borrow_mut(|locks| {
-            locks
-                .get_mut(&guard.path)
-                .expect("held sink lock")
-                .overwrite = Some((config.target_path.clone(), current));
-        });
+        let io = crate::IoGlobalContext::current();
+        let baselines = io.services.baselines.lock();
+        for outcome in outcomes {
+            if let Some(baseline) = baselines.get(&outcome.staging_dir)
+                && baseline.clone()? != current
+            {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Concurrent modification of {} during overwrite",
+                    config.target_path.display()
+                )));
+            }
+        }
     }
     Ok(guard)
 }
 
-pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
-    let target = crate::policy::absolute_write_path(target)?;
-    reject_target_symlink(&target)?;
+// A driver can call a publication helper directly or from inside commit_sink.
+// A cloned config must neither extend ownership nor authorize a different target.
+fn custom_lock(
+    config: &SinkConfig,
+) -> exn::Result<Arc<parking_lot::Mutex<SinkTargetLock>>, IoError> {
+    if let Some(token) = &config.publication_lock {
+        return token
+            .0
+            .upgrade()
+            .ok_or_else(|| IoError::cas_conflict("Sink commit ended").into());
+    }
+    Ok(Arc::new(parking_lot::Mutex::new(lock_sink_target(
+        &config.target_path,
+    )?)))
+}
+
+fn borrow_lock<'a>(
+    lock: &'a parking_lot::Mutex<SinkTargetLock>,
+    config: &SinkConfig,
+) -> exn::Result<parking_lot::MutexGuard<'a, SinkTargetLock>, IoError> {
+    let guard = lock
+        .try_lock()
+        .ok_or_else(|| IoError::cas_conflict("Sink commit in progress"))?;
+    if guard.path != lock_path(&crate::policy::absolute_write_path(&config.target_path)?)?
+        || !lock_entry_matches(&guard.file, &guard.path).unwrap_or(false)
+    {
+        exn::bail!(IoError::cas_conflict("Sink publication lock changed"));
+    }
+    config.validate_dataset_target(&config.target_location())?;
+    Ok(guard)
+}
+
+fn lock_path(target: &Path) -> exn::Result<PathBuf, IoError> {
+    reject_target_symlink(target)?;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -230,18 +225,12 @@ pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
         .canonicalize()
         .map_err(|e| crate::local_access_error(parent, e))?
         .join(lock_name);
-    let reentrant = HELD_LOCKS.with_borrow_mut(|locks| {
-        locks.get_mut(&path).is_some_and(|lock| {
-            lock.depth += 1;
-            true
-        })
-    });
-    if reentrant {
-        return Ok(SinkTargetLock {
-            path,
-            thread_bound: PhantomData,
-        });
-    }
+    Ok(path)
+}
+
+pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
+    let target = crate::policy::absolute_write_path(target)?;
+    let path = lock_path(&target)?;
     #[cfg(windows)]
     let mut delete_pending_retries = 0u32;
     loop {
@@ -271,20 +260,7 @@ pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
         })?;
         match lock_entry_matches(&file, &path) {
             Ok(true) => {
-                HELD_LOCKS.with_borrow_mut(|locks| {
-                    locks.insert(
-                        path.clone(),
-                        HeldSinkLock {
-                            file,
-                            depth: 1,
-                            overwrite: None,
-                        },
-                    );
-                });
-                let guard = SinkTargetLock {
-                    path,
-                    thread_bound: PhantomData,
-                };
+                let guard = SinkTargetLock { path, file };
                 reject_target_symlink(&target)?;
                 return Ok(guard);
             }
@@ -837,7 +813,8 @@ pub fn commit_custom_single_file(
             .credentials
             .location_policy()
             .check_contained_write_path(&owned.target_path)?;
-        let _lock = lock_dataset_target(&owned)?;
+        let lock = custom_lock(&owned)?;
+        let _guard = borrow_lock(&lock, &owned)?;
         return commit_local_single_file(&owned, files, label, |path| {
             let bytes = write_empty()?;
             crate::local_io::AdmittedFile::write_file(path, &bytes)
@@ -931,7 +908,8 @@ pub fn commit_custom_local_directory(
         .credentials
         .location_policy()
         .check_contained_write_path(&local.target_path)?;
-    let _lock = lock_dataset_target(&local)?;
+    let lock = custom_lock(&local)?;
+    let _guard = borrow_lock(&lock, &local)?;
     if local.write_mode == SinkWriteMode::ErrorIfExists && local.target_path.exists() {
         exn::bail!(IoError::cas_conflict("Custom sink target already exists"));
     }

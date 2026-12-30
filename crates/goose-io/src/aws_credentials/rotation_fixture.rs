@@ -183,6 +183,7 @@ impl RotatingStore {
         let mut store = crate::OpenDalObjectStore::new();
         store.slots = slots.clone();
         let operator = store.scheduled_operator(
+            Arc::new(crate::object_store::IoRequestContext::capture()),
             operator.with_context(ctx),
             "s3://fixture",
             None,

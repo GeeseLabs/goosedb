@@ -37,7 +37,8 @@ use crate::io_scheduler::AdmittedRead;
 use crate::io_scheduler::ObjectIoPermit;
 use crate::io_scheduler::WeightedIoLimiter;
 use crate::io_scheduler::acquire_wire;
-use crate::io_scheduler::inherited_read;
+use crate::object_store::IoRequestContext;
+use crate::object_store::Upload;
 
 pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let text = headers
@@ -60,9 +61,6 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
             .unwrap_or_default(),
     )
 }
-
-// Captured when opening a writer for a fresh staging key only.
-tokio::task_local! { pub(super) static STAGED_UPLOAD: Option<Arc<AtomicBool>>; }
 
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
@@ -93,6 +91,7 @@ enum RetryWindow {
 }
 impl ScheduledTransport {
     pub fn new(
+        request: &IoRequestContext,
         inner: HttpTransporter,
         store: &super::OpenDalObjectStore,
         store_scope: &str,
@@ -101,24 +100,26 @@ impl ScheduledTransport {
     ) -> Self {
         Self {
             inner,
-            staged_cancel: STAGED_UPLOAD.try_with(Clone::clone).ok().flatten(),
-            staged_upload: STAGED_UPLOAD.try_with(|_| ()).is_ok(),
-            shuffle_observer: crate::shuffle_store::SHUFFLE_OBSERVER
-                .try_with(Clone::clone)
-                .ok(),
-            deadline: crate::object_store::io_deadline(),
+            staged_cancel: match &request.upload {
+                Some(Upload::Staged(cancel)) => cancel.clone(),
+                _ => None,
+            },
+            staged_upload: matches!(request.upload, Some(Upload::Staged(_))),
+            shuffle_observer: request.observer.clone(),
+            deadline: request.deadline,
             tenant: TenantTag::current(),
             metrics: store.metrics.clone(),
             wire_reads: store.wire_reads.clone(),
-            read_limits: crate::object_store::query_scan().read_limiters(store_scope),
-            inherited: inherited_read(&store.queue),
+            read_limits: request.budget.read_limiters(store_scope),
+            inherited: request.inherited_read(&store.queue),
             queue: store.queue.clone(),
             slots: store.slots.clone(),
             wait: Mutex::new(None),
             cleanup_wait: Mutex::new(None),
-            upload: crate::shuffle_store::UPLOAD_CANCEL
-                .try_with(Clone::clone)
-                .ok(),
+            upload: match &request.upload {
+                Some(Upload::Shuffle(cancel)) => Some(cancel.clone()),
+                _ => None,
+            },
             previous_throttle: Default::default(),
             probe_allowed,
             expiry,
@@ -277,15 +278,10 @@ impl HttpTransport for ScheduledTransport {
             });
         let is_get = req.method() == http::Method::GET;
         let estimated = bounds.and_then(|(lo, hi)| hi?.checked_sub(lo)).unwrap_or(0);
-        let cleanup = (req.method() == http::Method::DELETE)
-            .then(|| crate::shuffle_store::ABORT_DEADLINE.try_with(|d| *d).ok())
-            .flatten();
-        let deadline = cleanup.unwrap_or_else(|| {
-            [self.deadline, crate::object_store::io_deadline()]
-                .into_iter()
-                .min_by_key(|d| d.remaining_ms().unwrap_or(u64::MAX))
-                .unwrap()
-        });
+        let request = IoRequestContext::for_poll().await;
+        let cleanup =
+            (request.abort && req.method() == http::Method::DELETE).then_some(request.deadline);
+        let deadline = cleanup.unwrap_or_else(|| self.deadline.earliest(request.deadline));
         let wait = if cleanup.is_some() {
             &self.cleanup_wait
         } else {
