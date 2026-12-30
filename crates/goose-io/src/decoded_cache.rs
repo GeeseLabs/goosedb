@@ -58,6 +58,7 @@ pub(crate) struct Cache<T> {
     capacity: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct DecodedCaches {
     metadata: Arc<Cache<Arc<ParquetMetaData>>>,
     views: Arc<Cache<Arc<GooseFileView>>>,
@@ -76,26 +77,39 @@ impl DecodedCaches {
             dictionaries: Cache::new(budget / 4),
         }
     }
+
+    pub(crate) fn current() -> Self {
+        crate::IoGlobalContext::current().decoded.clone()
+    }
+
+    pub(crate) fn metadata(&self) -> &Arc<Cache<Arc<ParquetMetaData>>> {
+        &self.metadata
+    }
+
+    pub(crate) fn views(&self) -> &Arc<Cache<Arc<GooseFileView>>> {
+        &self.views
+    }
+
+    pub(crate) fn dictionaries(&self) -> &Arc<Cache<Vector>> {
+        &self.dictionaries
+    }
 }
 
 impl Cache<Arc<ParquetMetaData>> {
     pub(crate) fn current() -> Arc<Self> {
-        crate::IoGlobalContext::current().decoded.metadata.clone()
+        Arc::clone(DecodedCaches::current().metadata())
     }
 }
 
 impl Cache<Arc<GooseFileView>> {
     pub(crate) fn current() -> Arc<Self> {
-        crate::IoGlobalContext::current().decoded.views.clone()
+        Arc::clone(DecodedCaches::current().views())
     }
 }
 
 impl Cache<Vector> {
     pub(crate) fn current() -> Arc<Self> {
-        crate::IoGlobalContext::current()
-            .decoded
-            .dictionaries
-            .clone()
+        Arc::clone(DecodedCaches::current().dictionaries())
     }
 }
 

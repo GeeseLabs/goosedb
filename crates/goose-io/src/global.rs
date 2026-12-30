@@ -296,8 +296,12 @@ impl IoGlobalContext {
 }
 
 impl IoGlobalContext {
+    pub fn of(host: &GlobalContext) -> Arc<Self> {
+        host.service_or_init(Self::for_host)
+    }
+
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().service_or_init(Self::for_host)
+        Self::of(&GlobalContext::current())
     }
 
     /// Live queues for this host, including devices kept alive by open readers or writers.

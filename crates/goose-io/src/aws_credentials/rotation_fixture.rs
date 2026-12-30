@@ -128,9 +128,13 @@ pub struct RotatingStore {
 }
 impl RotatingStore {
     pub fn new(data: Vec<u8>) -> Self {
+        Self::for_host(&goose_ir::GlobalContext::current(), data)
+    }
+
+    pub fn for_host(host: &goose_ir::GlobalContext, data: Vec<u8>) -> Self {
         // reqsign also validates the lease against its signing wall clock.
         let clock = Arc::new(Clock {
-            elapsed: AtomicI64::new(goose_ir::GlobalContext::current().now_unix_millis()),
+            elapsed: AtomicI64::new(host.now_unix_millis()),
             ..Clock::default()
         });
         let ctx = Context::new()

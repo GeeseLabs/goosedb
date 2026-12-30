@@ -26,8 +26,20 @@ pub fn event(name: &str, fields: impl FnOnce() -> Value) {
     write(log::Level::Info, name, fields);
 }
 
+pub fn event_for_host(host: &goose_ir::GlobalContext, name: &str, fields: impl FnOnce() -> Value) {
+    write_for_host(host, log::Level::Info, name, fields);
+}
+
 pub fn warning(name: &str, fields: impl FnOnce() -> Value) {
     write(log::Level::Warn, name, fields);
+}
+
+pub fn warning_for_host(
+    host: &goose_ir::GlobalContext,
+    name: &str,
+    fields: impl FnOnce() -> Value,
+) {
+    write_for_host(host, log::Level::Warn, name, fields);
 }
 
 pub fn warn_message(name: &str, message: &str) {
@@ -38,6 +50,18 @@ fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     if !log::log_enabled!(target: TARGET, level) {
         return;
     }
+    write_for_host(&goose_ir::GlobalContext::current(), level, name, fields);
+}
+
+fn write_for_host(
+    host: &goose_ir::GlobalContext,
+    level: log::Level,
+    name: &str,
+    fields: impl FnOnce() -> Value,
+) {
+    if !log::log_enabled!(target: TARGET, level) {
+        return;
+    }
     let mut record = fields();
     let object = record.as_object_mut().expect("execution event fields");
     object.insert("level".into(), json!(level.as_str()));
@@ -45,8 +69,7 @@ fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     object.insert(
         "timestamp_ms".into(),
         json!(
-            goose_ir::GlobalContext::current()
-                .now_system_time()
+            host.now_system_time()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64

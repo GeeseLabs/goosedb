@@ -211,17 +211,20 @@ fn dataset_extensions(format: &str) -> Vec<String> {
     match format.as_str() {
         "jsonl" | "ndjson" | "json" => vec!["jsonl".into(), "ndjson".into(), "json".into()],
         "parquet" | "goose" | "csv" | "tsv" | "avro" => vec![format],
-        _ => crate::IoGlobalContext::current()
-            .format_registry()
-            .get(&format)
-            .map(|driver| {
-                std::iter::once(driver.sink_file_extension())
-                    .chain(driver.extensions().iter().copied())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![format]),
+        _ => dataset_extensions_from_registry(&crate::IoGlobalContext::current(), &format),
     }
+}
+
+fn dataset_extensions_from_registry(io: &crate::IoGlobalContext, format: &str) -> Vec<String> {
+    io.format_registry()
+        .get(format)
+        .map(|driver| {
+            std::iter::once(driver.sink_file_extension())
+                .chain(driver.extensions().iter().copied())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| vec![format.to_owned()])
 }
 
 fn classify_dataset_member(
@@ -1084,6 +1087,14 @@ pub fn delete_location_directory(
     location: &str,
     credentials: &crate::credentials::StorageCredentials,
 ) -> exn::Result<(), crate::IoError> {
+    delete_location_directory_with(location, credentials, invalidate_local_snapshots)
+}
+
+fn delete_location_directory_with(
+    location: &str,
+    credentials: &crate::credentials::StorageCredentials,
+    invalidate: impl FnOnce(&str),
+) -> exn::Result<(), crate::IoError> {
     if location.is_empty() || location == "memory://" {
         return Ok(());
     }
@@ -1102,13 +1113,21 @@ pub fn delete_location_directory(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(crate::local_access_error(&path, error).into()),
     }
-    invalidate_local_snapshots(location);
+    invalidate(location);
     Ok(())
 }
 
 pub fn delete_location_files(
     paths: &[String],
     credentials: &crate::credentials::StorageCredentials,
+) -> exn::Result<(), crate::IoError> {
+    delete_location_files_with(paths, credentials, invalidate_local_snapshots)
+}
+
+fn delete_location_files_with(
+    paths: &[String],
+    credentials: &crate::credentials::StorageCredentials,
+    mut invalidate: impl FnMut(&str),
 ) -> exn::Result<(), crate::IoError> {
     let mut remote_store: Option<crate::OpenDalObjectStore> = None;
     for loc in paths {
@@ -1141,16 +1160,18 @@ pub fn delete_location_files(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(crate::local_access_error(&path, error).into()),
             }
-            invalidate_local_snapshots(loc);
+            invalidate(loc);
         }
     }
     Ok(())
 }
 
 pub(crate) fn invalidate_local_snapshots(location: &str) {
+    invalidate_local_snapshots_in(&crate::IoGlobalContext::current(), location);
+}
+
+pub(crate) fn invalidate_local_snapshots_in(io: &crate::IoGlobalContext, location: &str) {
     if let Ok(path) = crate::absolute_local_path(location) {
-        crate::IoGlobalContext::current()
-            .parquet_snapshots
-            .invalidate(Some(&path));
+        io.parquet_snapshots.invalidate(Some(&path));
     }
 }

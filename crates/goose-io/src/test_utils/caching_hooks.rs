@@ -36,7 +36,17 @@ pub mod auth {
         jwt: impl Into<std::sync::Arc<str>>,
         expires: u64,
     ) -> crate::auth::CallerIdentity {
+        caller_identity_for_host(goose_ir::GlobalContext::current(), subject, jwt, expires)
+    }
+
+    pub fn caller_identity_for_host(
+        host: std::sync::Arc<goose_ir::GlobalContext>,
+        subject: impl Into<String>,
+        jwt: impl Into<std::sync::Arc<str>>,
+        expires: u64,
+    ) -> crate::auth::CallerIdentity {
         crate::auth::CallerIdentity {
+            host,
             subject: subject.into(),
             jwt: jwt.into(),
             expires,
@@ -89,6 +99,14 @@ pub mod aws_credentials {
         impl SigV4Verifier {
             /// Verifies an HTTP/1.1 request, given as its head, an empty line and its body.
             pub fn verify(&self, request: &str) -> Result<(), &'static str> {
+                self.verify_for_host(&goose_ir::GlobalContext::current(), request)
+            }
+
+            pub fn verify_for_host(
+                &self,
+                host: &goose_ir::GlobalContext,
+                request: &str,
+            ) -> Result<(), &'static str> {
                 let (head, body) = request.split_once("\r\n\r\n").ok_or("no head")?;
                 let mut lines = head.lines();
                 let mut start = lines.next().unwrap_or_default().split(' ');
@@ -112,7 +130,7 @@ pub mod aws_credentials {
                     .ok()
                     .and_then(|time| jiff::tz::TimeZone::UTC.to_timestamp(time).ok())
                     .ok_or("date")?;
-                let now = goose_ir::GlobalContext::current().now_unix_secs();
+                let now = host.now_unix_secs();
                 if (sent.as_second() - now).abs() > 300 {
                     return Err("clock skew");
                 }
@@ -293,6 +311,7 @@ pub mod caching {
 
     pub trait CachingObjectStoreTestExt: Sized {
         fn open_configured(
+            host: std::sync::Arc<goose_ir::GlobalContext>,
             dir: &std::path::Path,
             settings: &crate::caching::CacheSettings,
             configs: (cache2::CacheConfig, cache2::CacheConfig),
@@ -332,12 +351,13 @@ pub mod caching {
 
     impl CachingObjectStoreTestExt for crate::caching::CachingObjectStore {
         fn open_configured(
+            host: std::sync::Arc<goose_ir::GlobalContext>,
             dir: &std::path::Path,
             settings: &crate::caching::CacheSettings,
             configs: (cache2::CacheConfig, cache2::CacheConfig),
             inner: std::sync::Arc<dyn crate::ObjectStore>,
         ) -> exn::Result<Self, crate::IoError> {
-            Self::open_configured(dir, settings, configs, inner)
+            Self::open_configured(host, dir, settings, configs, inner)
         }
         fn lease_key(key: &str, namespace: Option<&str>) -> LeaseKey {
             Self::lease_key(key, namespace)

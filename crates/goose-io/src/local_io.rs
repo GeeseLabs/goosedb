@@ -57,22 +57,34 @@ impl Device {
     }
 
     pub fn for_file(metadata: &Metadata) -> Self {
-        Self {
-            tenant: TenantTag::default(),
-            shared: IoGlobalContext::current().devices.disk(Self::id(metadata)),
-            spill: None,
-        }
+        Self::for_kind(metadata, false)
+    }
+
+    pub fn for_file_in(io: &IoGlobalContext, metadata: &Metadata) -> Self {
+        Self::for_kind_in(io, metadata, false)
     }
 
     /// A spill file's device. Its I/O takes a shared slot when one is free and otherwise
     /// waits for a slot reserved for spill, so other traffic cannot stall it.
     pub fn for_spill_file(metadata: &Metadata) -> Self {
-        let devices = &IoGlobalContext::current().devices;
+        Self::for_kind(metadata, true)
+    }
+
+    pub fn for_spill_file_in(io: &IoGlobalContext, metadata: &Metadata) -> Self {
+        Self::for_kind_in(io, metadata, true)
+    }
+
+    fn for_kind(metadata: &Metadata, spill: bool) -> Self {
+        Self::for_kind_in(&IoGlobalContext::current(), metadata, spill)
+    }
+
+    fn for_kind_in(io: &IoGlobalContext, metadata: &Metadata, spill: bool) -> Self {
+        let devices = &io.devices;
         let id = Self::id(metadata);
         Self {
             tenant: TenantTag::default(),
             shared: devices.disk(id),
-            spill: Some(devices.spill_reserve(id)),
+            spill: spill.then(|| devices.spill_reserve(id)),
         }
     }
 
@@ -291,6 +303,14 @@ impl AdmittedFile {
         )
     }
 
+    pub fn open_in(io: &IoGlobalContext, path: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        Self::new_in(
+            io,
+            File::open(path)
+                .inspect_err(|e| crate::execution_log::resource_error("data_file", "open", e))?,
+        )
+    }
+
     pub(crate) fn set_tenant(&mut self, tenant: &TenantTag) {
         self.device.tenant.clone_from(tenant);
     }
@@ -314,6 +334,11 @@ impl AdmittedFile {
 
     pub(crate) fn new(file: File) -> io::Result<Self> {
         let device = Device::for_file(&file.metadata()?);
+        Ok(Self { file, device })
+    }
+
+    pub(crate) fn new_in(io: &IoGlobalContext, file: File) -> io::Result<Self> {
+        let device = Device::for_file_in(io, &file.metadata()?);
         Ok(Self { file, device })
     }
 

@@ -89,6 +89,8 @@ use crate::object_store::ObjectReadMetadata;
 use crate::object_store::verify_pinned_ranges;
 
 pub struct CachingObjectStore {
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     allow_scan_fill: bool,
     inner: Arc<dyn ObjectStore>,
     origins: Arc<origins::CacheOrigins>,
@@ -115,8 +117,18 @@ impl CachingObjectStore {
         settings: &CacheSettings,
         inner: Arc<dyn ObjectStore>,
     ) -> exn::Result<Self, IoError> {
-        let parallelism = goose_ir::GlobalContext::current().available_parallelism();
+        Self::open_for_host(goose_ir::GlobalContext::current(), dir, settings, inner).await
+    }
+
+    pub async fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        dir: &Path,
+        settings: &CacheSettings,
+        inner: Arc<dyn ObjectStore>,
+    ) -> exn::Result<Self, IoError> {
+        let parallelism = host.available_parallelism();
         Self::open_configured(
+            host,
             dir,
             settings,
             settings.configs_at(Some(dir), parallelism)?,
@@ -127,11 +139,13 @@ impl CachingObjectStore {
     /// Opens the tiers with configurations already derived from `settings`, so tests can
     /// pick the host parallelism that shapes them.
     pub(crate) fn open_configured(
+        host: Arc<goose_ir::GlobalContext>,
         dir: &Path,
         settings: &CacheSettings,
         (meta_config, data_config): (CacheConfig, CacheConfig),
         inner: Arc<dyn ObjectStore>,
     ) -> exn::Result<Self, IoError> {
+        let io = crate::IoGlobalContext::of(&host);
         let refill_bytes = (data_config.runtime().managed_memory_limit_bytes / 4)
             .min(16 << 20)
             .max(settings.cache_block_bytes);
@@ -139,20 +153,31 @@ impl CachingObjectStore {
         origins.attach(&inner);
         let device_id = probe_device_id(dir);
         Ok(Self {
+            circuit_breaker: Arc::new(CacheCircuitBreaker::new(
+                Arc::clone(&host),
+                DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+                DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
+            )),
+            hot: Arc::new(LazyTier::new(
+                Arc::clone(&io),
+                dir.join("metadata.cache"),
+                meta_config,
+            )),
+            scan: Arc::new(LazyTier::new(
+                Arc::clone(&io),
+                dir.join("blocks.cache"),
+                data_config,
+            )),
+            host,
+            io,
             origins,
             allow_scan_fill: true,
             inner,
-            hot: Arc::new(LazyTier::new(dir.join("metadata.cache"), meta_config)),
-            scan: Arc::new(LazyTier::new(dir.join("blocks.cache"), data_config)),
             block: settings.cache_block_bytes,
             flights: Arc::new(Mutex::default()),
             leases: Arc::new(Mutex::default()),
             refill: Arc::new(ScanRefill::new(refill_bytes)),
             bypasses: Arc::new(0.into()),
-            circuit_breaker: Arc::new(CacheCircuitBreaker::new(
-                DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-                DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
-            )),
             fills_suspended: Arc::new(AtomicBool::new(false)),
             cache_device_id: Arc::new(AtomicU64::new(device_id)),
         })
@@ -160,7 +185,11 @@ impl CachingObjectStore {
 
     /// Configures custom disk-error circuit breaker policy for deterministic testing.
     pub fn with_circuit_breaker(mut self, threshold: u32, cooldown: Duration) -> Self {
-        self.circuit_breaker = Arc::new(CacheCircuitBreaker::new(threshold, cooldown));
+        self.circuit_breaker = Arc::new(CacheCircuitBreaker::new(
+            Arc::clone(&self.host),
+            threshold,
+            cooldown,
+        ));
         self
     }
 
@@ -191,6 +220,8 @@ impl CachingObjectStore {
     fn view(&self, inner: Arc<dyn ObjectStore>, allow_scan_fill: bool) -> Arc<Self> {
         self.origins.attach(&inner);
         Arc::new(Self {
+            host: Arc::clone(&self.host),
+            io: Arc::clone(&self.io),
             origins: self.origins.clone(),
             allow_scan_fill,
             inner,
@@ -285,10 +316,9 @@ impl CachingObjectStore {
         bytes: u64,
         read: impl Future<Output = exn::Result<T, IoError>>,
     ) -> exn::Result<T, IoError> {
-        let io = crate::IoGlobalContext::current();
         crate::object_store::before_deadline(
             crate::object_store::io_deadline(),
-            io.read(self.inner.as_ref(), bytes, read),
+            self.io.read(self.inner.as_ref(), bytes, read),
         )
         .await
     }
@@ -1196,11 +1226,15 @@ pub fn process_stats() -> Option<CacheStats> {
     let cache = process_cache()?;
     ObjectStoreMetrics::snapshot_for(cache.as_ref()).1
 }
+pub fn process_stats_in(io: &crate::IoGlobalContext) -> Option<CacheStats> {
+    let cache = process_cache_in(io)?;
+    ObjectStoreMetrics::snapshot_for(cache.as_ref()).1
+}
 pub fn process_cache() -> Option<Arc<CachingObjectStore>> {
-    crate::IoGlobalContext::current()
-        .object_cache
-        .read()
-        .clone()
+    process_cache_in(&crate::IoGlobalContext::current())
+}
+pub fn process_cache_in(io: &crate::IoGlobalContext) -> Option<Arc<CachingObjectStore>> {
+    io.object_cache.read().clone()
 }
 pub(crate) fn invalidate_process_cache_version(key: &str) {
     if let Some(cache) = process_cache() {
@@ -1220,11 +1254,29 @@ pub fn wrap_with_process_cache(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectSto
     wrap_stage_cache(inner, false)
 }
 
+pub fn wrap_with_process_cache_in(
+    io: &crate::IoGlobalContext,
+    inner: Arc<dyn ObjectStore>,
+) -> Arc<dyn ObjectStore> {
+    wrap_stage_cache_in(io, inner, false)
+}
+
 pub fn wrap_stage_cache(
     inner: Arc<dyn ObjectStore>,
     replay_off_owner: bool,
 ) -> Arc<dyn ObjectStore> {
     match process_cache() {
+        Some(cache) => cache.view(inner, cache.allow_scan_fill && !replay_off_owner),
+        None => inner,
+    }
+}
+
+pub fn wrap_stage_cache_in(
+    io: &crate::IoGlobalContext,
+    inner: Arc<dyn ObjectStore>,
+    replay_off_owner: bool,
+) -> Arc<dyn ObjectStore> {
+    match process_cache_in(io) {
         Some(cache) => cache.view(inner, cache.allow_scan_fill && !replay_off_owner),
         None => inner,
     }
@@ -1299,7 +1351,13 @@ impl crate::spill::governor::SpillSpaceReclaimer for WeakCacheReclaimer {
 }
 
 pub fn install_process_cache(cache: Arc<CachingObjectStore>) -> exn::Result<(), IoError> {
-    let context = crate::IoGlobalContext::current();
+    let context = Arc::clone(&cache.io);
+    install_process_cache_in(&context, cache)
+}
+pub fn install_process_cache_in(
+    context: &crate::IoGlobalContext,
+    cache: Arc<CachingObjectStore>,
+) -> exn::Result<(), IoError> {
     let mut slot = context.object_cache.write();
     if slot.is_some() {
         return Err(exn::Exn::new(IoError::transport(
@@ -1314,10 +1372,10 @@ pub fn install_process_cache(cache: Arc<CachingObjectStore>) -> exn::Result<(), 
     Ok(())
 }
 pub async fn close_process_cache() -> exn::Result<(), IoError> {
-    let cache = crate::IoGlobalContext::current()
-        .object_cache
-        .write()
-        .take();
+    close_process_cache_in(&crate::IoGlobalContext::current()).await
+}
+pub async fn close_process_cache_in(context: &crate::IoGlobalContext) -> exn::Result<(), IoError> {
+    let cache = context.object_cache.write().take();
     if let Some(c) = cache {
         c.close_warm().await?
     }
@@ -1329,8 +1387,21 @@ pub fn hot_reader(path: &Path) -> exn::Result<Box<dyn Read>, IoError> {
             .map(|f| Box::new(f) as Box<dyn Read>)
             .map_err(|e| exn::Exn::new(crate::local_access_error(path, e)));
     };
+    let io = Arc::clone(&cache.io);
     let store: Arc<dyn ObjectStore> = cache;
-    hot_reader_from_store(&store, &path.to_string_lossy())
+    hot_reader_from_store_in(io, &store, &path.to_string_lossy())
+}
+pub fn hot_reader_in(
+    io: &Arc<crate::IoGlobalContext>,
+    path: &Path,
+) -> exn::Result<Box<dyn Read>, IoError> {
+    let Some(cache) = process_cache_in(io) else {
+        return crate::local_io::AdmittedFile::open_in(io, path)
+            .map(|f| Box::new(f) as Box<dyn Read>)
+            .map_err(|e| exn::Exn::new(crate::local_access_error(path, e)));
+    };
+    let store: Arc<dyn ObjectStore> = cache;
+    hot_reader_from_store_in(Arc::clone(io), &store, &path.to_string_lossy())
 }
 /// Opens a streaming reader backed by `store` using [`CacheHint::HotMetadata`].
 pub fn hot_reader_from_store(
@@ -1339,6 +1410,21 @@ pub fn hot_reader_from_store(
 ) -> exn::Result<Box<dyn Read>, IoError> {
     let length = crate::object_store::admitted_file_len(store, key)?;
     let reader = crate::CachedObjectReader::new(Arc::clone(store), key.to_owned())
+        .with_cache_hint(CacheHint::HotMetadata)
+        .with_read_options(crate::ReadOptions {
+            stream_buffer_bytes: 128 << 10,
+            ..Default::default()
+        })
+        .without_scan_byte_budget();
+    Ok(Box::new(crate::CachedObjectStream::new(reader, length)))
+}
+pub fn hot_reader_from_store_in(
+    io: Arc<crate::IoGlobalContext>,
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+) -> exn::Result<Box<dyn Read>, IoError> {
+    let length = crate::object_store::admitted_file_len(store, key)?;
+    let reader = crate::CachedObjectReader::new_in(io, Arc::clone(store), key.to_owned())
         .with_cache_hint(CacheHint::HotMetadata)
         .with_read_options(crate::ReadOptions {
             stream_buffer_bytes: 128 << 10,

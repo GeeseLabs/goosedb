@@ -80,6 +80,7 @@ pub enum ScanBudgetMode {
 /// Clones share the logical byte counter and any explicit scan budget.
 #[derive(Clone)]
 pub struct CachedObjectReader {
+    io: Arc<crate::IoGlobalContext>,
     store: Arc<dyn ObjectStore>,
     location: Arc<str>,
     default_hint: CacheHint,
@@ -105,7 +106,16 @@ impl fmt::Debug for CachedObjectReader {
 impl CachedObjectReader {
     /// Constructs a reader without issuing object requests.
     pub fn new(store: Arc<dyn ObjectStore>, location: impl Into<Arc<str>>) -> Self {
+        Self::new_in(crate::IoGlobalContext::current(), store, location)
+    }
+
+    pub fn new_in(
+        io: Arc<crate::IoGlobalContext>,
+        store: Arc<dyn ObjectStore>,
+        location: impl Into<Arc<str>>,
+    ) -> Self {
         Self {
+            io,
             store,
             location: location.into(),
             default_hint: CacheHint::ScanColumn,
@@ -129,6 +139,18 @@ impl CachedObjectReader {
         Ok(Self::new(store, location))
     }
 
+    pub fn open_in(
+        io: Arc<crate::IoGlobalContext>,
+        location: impl Into<Arc<str>>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let location = location.into();
+        let policy = credentials.location_policy();
+        policy.check_read_path(&location)?;
+        let store = crate::opendal_store::open_reader_store(&location, credentials)?;
+        Ok(Self::new_in(io, store, location))
+    }
+
     /// Resolves scoped object credentials while retaining the caller's path and endpoint policies.
     pub fn open_with_secrets(
         location: impl Into<Arc<str>>,
@@ -144,6 +166,23 @@ impl CachedObjectReader {
             .unwrap_or_default()
             .with_location_policy(policy.clone());
         Self::open(location, credentials)
+    }
+
+    pub fn open_with_secrets_in(
+        io: Arc<crate::IoGlobalContext>,
+        location: impl Into<Arc<str>>,
+        secrets: &SecretRegistry,
+        policy: &LocationPolicy,
+        restricted: bool,
+    ) -> exn::Result<Self, IoError> {
+        let location = location.into();
+        let credentials = secrets
+            .for_object_location(&location, restricted)
+            .map(|secret| secret.storage_credentials(&location))
+            .transpose()?
+            .unwrap_or_default()
+            .with_location_policy(policy.clone());
+        Self::open_in(io, location, credentials)
     }
 
     pub fn with_cache_hint(mut self, hint: CacheHint) -> Self {
@@ -442,7 +481,7 @@ impl CachedObjectReader {
                 &filtered
             };
             budget.charge(total)?;
-            let io = crate::IoGlobalContext::current();
+            let io = &self.io;
             let buffers = if let Some(expected) = self.pinned {
                 io.read(
                     self.store.as_ref(),
