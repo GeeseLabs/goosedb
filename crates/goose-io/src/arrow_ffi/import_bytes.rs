@@ -272,10 +272,6 @@ unsafe fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
 ) -> exn::Result<FlatVector, IoError> {
     let label = O::LABEL;
     for i in 0..len {
-        if nulls.is_some_and(|b| !b.is_set(i)) {
-            sink.append_null();
-            continue;
-        }
         // SAFETY: `offset + i + 1 <= array.offset + array.length`.
         let start = unsafe { ptr::read_unaligned(off_ptr.add(offset + i)) };
         let end = unsafe { ptr::read_unaligned(off_ptr.add(offset + i + 1)) };
@@ -295,15 +291,19 @@ unsafe fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
                 "ArrowArray {label} data extent overflow"
             )));
         }
+        if data_ptr.is_null() && end != 0 {
+            exn::bail!(IoError::data_corruption(format!(
+                "ArrowArray {label} data buffer is null for non-empty string"
+            )));
+        }
+        if nulls.is_some_and(|b| !b.is_set(i)) {
+            sink.append_null();
+            continue;
+        }
         let slice_len = end - start;
         let bytes = if slice_len == 0 {
             &[][..]
         } else {
-            if data_ptr.is_null() {
-                exn::bail!(IoError::data_corruption(format!(
-                    "ArrowArray {label} data buffer is null for non-empty string"
-                )));
-            }
             // SAFETY: Offset range is valid within Arrow string data buffer.
             unsafe { std::slice::from_raw_parts(data_ptr.add(start), slice_len) }
         };

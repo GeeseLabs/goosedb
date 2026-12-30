@@ -50,8 +50,10 @@ pub const GOOSE_ABI_VERSION: u32 = 1;
 /// Protects against uninitialized or hostile sizes such as `usize::MAX`.
 const MAX_EXTENSIBLE_STRUCT_SIZE: usize = 4096;
 
+type SessionDiagnostic = Arc<(CString, CString)>;
+
 #[derive(Default)]
-struct SessionErrorSlot(Mutex<Option<(CString, CString)>>);
+struct SessionErrorSlot(Mutex<Option<SessionDiagnostic>>);
 
 impl SessionErrorSlot {
     fn clear(&self) {
@@ -59,15 +61,7 @@ impl SessionErrorSlot {
     }
 
     fn set(&self, pair: (CString, CString)) {
-        *self.0.lock() = Some(pair);
-    }
-
-    fn text(&self) -> Option<CString> {
-        self.0.lock().as_ref().map(|(text, _)| text.clone())
-    }
-
-    fn json(&self) -> Option<CString> {
-        self.0.lock().as_ref().map(|(_, json)| json.clone())
+        *self.0.lock() = Some(Arc::new(pair));
     }
 }
 
@@ -150,9 +144,23 @@ const V1_QUERY_OPTIONS_SIZE: usize = std::mem::size_of::<GooseQueryOptions>();
 const V1_PROGRESS_SIZE: usize = std::mem::size_of::<GooseProgress>();
 const V1_JOB_PROGRESS_SIZE: usize = std::mem::size_of::<GooseJobProgress>();
 
+struct ThreadErrorSlot {
+    global: Option<CString>,
+    session: Option<SessionDiagnostic>,
+}
+
+impl ThreadErrorSlot {
+    const fn new() -> Self {
+        Self {
+            global: None,
+            session: None,
+        }
+    }
+}
+
 thread_local! {
-    static ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
-    static ERROR_JSON: RefCell<Option<CString>> = const { RefCell::new(None) };
+    static ERROR: RefCell<ThreadErrorSlot> = const { RefCell::new(ThreadErrorSlot::new()) };
+    static ERROR_JSON: RefCell<ThreadErrorSlot> = const { RefCell::new(ThreadErrorSlot::new()) };
 }
 
 fn diagnostic(s: &str) -> CString {
@@ -175,20 +183,25 @@ fn format_panic_error(message: &str) -> (CString, CString) {
 }
 
 fn store_thread_cstring(
-    key: &'static LocalKey<RefCell<Option<CString>>>,
+    key: &'static LocalKey<RefCell<ThreadErrorSlot>>,
     value: Option<CString>,
 ) -> *const c_char {
     key.try_with(|cell| {
         let mut slot = cell.borrow_mut();
-        *slot = value;
-        slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
+        slot.global = value;
+        slot.global.as_ref().map_or(ptr::null(), |v| v.as_ptr())
     })
     .unwrap_or(ptr::null())
 }
 
-fn read_thread_cstring(key: &'static LocalKey<RefCell<Option<CString>>>) -> *const c_char {
-    key.try_with(|cell| cell.borrow().as_ref().map_or(ptr::null(), |v| v.as_ptr()))
-        .unwrap_or(ptr::null())
+fn read_thread_cstring(key: &'static LocalKey<RefCell<ThreadErrorSlot>>) -> *const c_char {
+    key.try_with(|cell| {
+        cell.borrow()
+            .global
+            .as_ref()
+            .map_or(ptr::null(), |v| v.as_ptr())
+    })
+    .unwrap_or(ptr::null())
 }
 
 fn record_thread_error((plain, json): (CString, CString)) {
@@ -237,8 +250,8 @@ unsafe fn close_handle<T>(handle: *mut T) {
 /// `session` must be null or a live handle.
 unsafe fn session_error_slot(
     session: *const GooseSession,
-    key: &'static LocalKey<RefCell<Option<CString>>>,
-    slot: impl FnOnce(&GooseSession) -> Option<CString>,
+    key: &'static LocalKey<RefCell<ThreadErrorSlot>>,
+    select: impl FnOnce(&(CString, CString)) -> &CString,
 ) -> *const c_char {
     catch_ffi_panic(
         || {
@@ -246,7 +259,15 @@ unsafe fn session_error_slot(
             let Some(s) = (unsafe { session.as_ref() }) else {
                 return ptr::null();
             };
-            store_thread_cstring(key, slot(s))
+            let snapshot = s.last_error.0.lock().clone();
+            key.try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                slot.session = snapshot;
+                slot.session
+                    .as_deref()
+                    .map_or(ptr::null(), |pair| select(pair).as_ptr())
+            })
+            .unwrap_or(ptr::null())
         },
         |_| ptr::null(),
     )
@@ -525,7 +546,8 @@ unsafe fn import_table_bindings(
         // SAFETY: Caller guarantees live ArrowSchema when non-null.
         let schema_ref = unsafe { binding.schema.as_ref() }
             .ok_or_else(|| DataFrameError::invalid_sql("Missing table binding schema"))?;
-        let mut logical = goose_io::arrow_ffi::import_arrow_schema(schema_ref)
+        // SAFETY: The binding borrows the full schema tree for this call.
+        let mut logical = unsafe { goose_io::arrow_ffi::import_arrow_schema(schema_ref) }
             .map_err(DataFrameError::from_io)?;
         let mut relaxed_schema: Option<Arc<goose_ir::Schema>> = None;
         let mut batches: Vec<RowVector> = Vec::new();
@@ -925,7 +947,7 @@ pub unsafe extern "C" fn goose_session_job_progress(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe { session_error_slot(session, &ERROR, |s| s.last_error.text()) }
+    unsafe { session_error_slot(session, &ERROR, |pair| &pair.0) }
 }
 
 /// # Safety
@@ -935,7 +957,7 @@ pub unsafe extern "C" fn goose_session_last_error_json(
     session: *const GooseSession,
 ) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe { session_error_slot(session, &ERROR_JSON, |s| s.last_error.json()) }
+    unsafe { session_error_slot(session, &ERROR_JSON, |pair| &pair.1) }
 }
 
 /// Returns the thread-local structured JSON error from the last `goose_db_open`,

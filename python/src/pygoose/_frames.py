@@ -37,20 +37,73 @@ def _release_borrowed(ptr):
         return
     node = ptr.contents
     node.release = type(node.release)()
-    _borrowed.pop(node.private_data, None)
+    owner = _borrowed.pop(node.private_data, None)
+    if owner is not None:
+        for child in owner[1]:
+            if child.release:
+                child.release(C.byref(child))
 
 
 _schema_release = _callback(ArrowSchema, "release")(_release_borrowed)
 _array_release = _callback(ArrowArray, "release")(_release_borrowed)
 
 
-def _borrow_node(ptr, capsule, label=None):
-    cls = type(ptr.contents)
-    node = cls.from_buffer_copy(ptr.contents)
-    node.release = _schema_release if cls is ArrowSchema else _array_release
-    if label is not None:
-        node.name = label
-    owner = (capsule, label, node)
+def _metadata_bytes(address):
+    if not address:
+        return None
+    # Metadata contains length-prefixed binary pairs, including embedded NULs.
+    count = C.c_int32.from_address(address).value
+    if not 0 <= count <= 4096:
+        raise GooseError("Invalid Arrow metadata pair count")
+    end = address + 4
+    for _ in range(2 * count):
+        size = C.c_int32.from_address(end).value
+        if size < 0:
+            raise GooseError("Negative Arrow metadata length")
+        end += 4 + size
+    return C.string_at(address, end - address)
+
+
+def _clone_schema(source, depth=0):
+    if depth > 64 or source.n_children < 0 or (source.n_children and not source.children):
+        raise GooseError("Invalid Arrow schema tree")
+    buffers = []
+
+    def copy_bytes(value):
+        if value is None:
+            return None
+        buf = C.create_string_buffer(value)
+        buffers.append(buf)
+        return C.addressof(buf)
+
+    node = ArrowSchema(format=copy_bytes(source.format), name=copy_bytes(source.name),
+                       flags=source.flags, metadata=copy_bytes(_metadata_bytes(source.metadata)),
+                       release=_schema_release)
+    # Every node can be moved and released independently of its parent.
+    children = []
+    owner = (node, children, buffers)
+    node.private_data = id(owner)
+    _borrowed[id(owner)] = owner
+    try:
+        for i in range(source.n_children):
+            children.append(_clone_schema(source.children[i].contents, depth + 1))
+        node.n_children = len(children)
+        if children:
+            node.children = (C.POINTER(ArrowSchema) * len(children))(*(C.pointer(c) for c in children))
+        if source.dictionary:
+            dictionary = _clone_schema(source.dictionary.contents, depth + 1)
+            children.append(dictionary)
+            node.dictionary = C.pointer(dictionary)
+        return node
+    except BaseException:
+        node.release(C.byref(node))
+        raise
+
+
+def _borrow_node(ptr, capsule):
+    node = ArrowArray.from_buffer_copy(ptr.contents)
+    node.release = _array_release
+    owner = (node, (), capsule)
     node.private_data = id(owner)
     _borrowed[id(owner)] = owner
     return node
@@ -71,7 +124,9 @@ class ArrayReader(Reader):
     def get_schema(self, out):
         if self.schema_capsule is None or self.schema_ptr is None or not self.schema_ptr.contents.release:
             raise GooseError("Arrow array reader was already closed")
-        field = _borrow_node(self.schema_ptr, self.schema_capsule, None if self.struct else b"value")
+        field = _clone_schema(self.schema_ptr.contents)
+        if not self.struct:
+            field.name = b"value"
         node = field if self.struct else _export(ArrowSchema(format=b"+s"), [field])
         _copy_out(out, node)
 

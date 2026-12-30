@@ -100,7 +100,8 @@ pub fn fuzz_once(data: &[u8]) {
     let mut input = Input { data, pos: 0 };
     let schema_spec = SchemaSpec::root(&mut input);
     let schema = OwnedSchema::new(&schema_spec);
-    let imported = import_arrow_schema(&schema.raw);
+    // SAFETY: OwnedSchema retains the strings, metadata and child and dictionary trees.
+    let imported = unsafe { import_arrow_schema(&schema.raw) };
     let spec = ArraySpec::generate(&mut input, &schema_spec);
     let array = OwnedArray::new(&spec);
     // SAFETY: This upholds exactly the caller contract in `import_arrow_batch`'s `# Safety`
