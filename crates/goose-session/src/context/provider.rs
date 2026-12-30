@@ -812,6 +812,10 @@ impl SchemaProvider for SessionContext {
         self.is_read_only()
     }
 
+    fn statement_time(&self) -> std::time::SystemTime {
+        self.global_context().now_system_time()
+    }
+
     fn session_timeout_ms(&self) -> Option<u64> {
         let eff = self.sandbox_effective();
         self.sandbox
