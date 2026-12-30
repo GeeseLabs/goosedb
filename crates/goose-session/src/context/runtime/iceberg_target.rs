@@ -57,6 +57,14 @@ impl IcebergTargetMode<'_> {
     }
 }
 
+/// Raw Iceberg storage descriptors projected from `TableStorage::Iceberg` without downcasting.
+struct IcebergStorageInfo<'a> {
+    location: &'a str,
+    metadata_location: Option<&'a str>,
+    active_snapshot_id: Option<i64>,
+    current_snapshot_id: Option<i64>,
+}
+
 /// Converged resolved Iceberg target returned by [`SessionContext::resolve_iceberg_target`].
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedIcebergTarget {
@@ -411,11 +419,11 @@ impl SessionContext {
                     let Some(source) = source else {
                         return Ok(None);
                     };
-                    let iceberg = self.downcast_iceberg_target(name, &source, mode)?;
-                    let table_loc = iceberg.table_location().to_owned();
+                    let iceberg = self.require_iceberg_storage(name, source.as_ref(), mode)?;
+                    let table_loc = iceberg.location.to_owned();
                     let meta_loc = iceberg
-                        .metadata_location()
-                        .unwrap_or(iceberg.table_location())
+                        .metadata_location
+                        .unwrap_or(iceberg.location)
                         .to_owned();
                     if matches!(mode, IcebergTargetMode::ReadClone) {
                         self.check_clone_filter(name, Some(&mount.alias), &meta_loc)?;
@@ -466,7 +474,7 @@ impl SessionContext {
                     else {
                         return Ok(None);
                     };
-                    let _ = self.downcast_iceberg_target(name, &resolved.source, mode)?;
+                    let _ = self.require_iceberg_storage(name, resolved.source.as_ref(), mode)?;
                     return Ok(None);
                 }
             }
@@ -501,7 +509,7 @@ impl SessionContext {
             };
             return Err(unsupported_format_error(name, fmt, mode).into());
         }
-        let iceberg = self.downcast_iceberg_target(name, &source, mode)?;
+        let iceberg = self.require_iceberg_storage(name, source.as_ref(), mode)?;
         if registered && self.registered_target(name).is_none() {
             match mode {
                 IcebergTargetMode::WriteDml {
@@ -520,10 +528,10 @@ impl SessionContext {
                 _ => {}
             }
         }
-        let table_loc = iceberg.table_location().to_owned();
+        let table_loc = iceberg.location.to_owned();
         let meta_loc = iceberg
-            .metadata_location()
-            .unwrap_or(iceberg.table_location())
+            .metadata_location
+            .unwrap_or(iceberg.location)
             .to_owned();
         if matches!(mode, IcebergTargetMode::ReadClone)
             && let Some(filter) = &self.catalog_filter
@@ -597,9 +605,9 @@ impl SessionContext {
         };
         let pinned_snapshot_id = matches!(mode, IcebergTargetMode::ReadClone)
             .then(|| {
-                iceberg.active_snapshot_id().filter(|_| {
-                    iceberg.metadata_location().is_none()
-                        || iceberg.active_snapshot_id() != iceberg.current_snapshot_id()
+                iceberg.active_snapshot_id.filter(|_| {
+                    iceberg.metadata_location.is_none()
+                        || iceberg.active_snapshot_id != iceberg.current_snapshot_id
                 })
             })
             .flatten();
@@ -619,16 +627,28 @@ impl SessionContext {
         }))
     }
 
-    fn downcast_iceberg_target<'a>(
+    fn require_iceberg_storage<'a>(
         &self,
         name: &str,
-        source: &'a Arc<dyn TableSource>,
+        source: &'a dyn TableSource,
         mode: IcebergTargetMode<'_>,
-    ) -> exn::Result<&'a IcebergTableSource, DataFrameError> {
-        if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
-            return Ok(iceberg);
+    ) -> exn::Result<IcebergStorageInfo<'a>, DataFrameError> {
+        if let goose_vector::source::TableStorage::Iceberg {
+            location,
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id,
+            ..
+        } = source.storage()
+        {
+            return Ok(IcebergStorageInfo {
+                location,
+                metadata_location,
+                active_snapshot_id,
+                current_snapshot_id,
+            });
         }
-        let fmt = goose_io::source_format_name(source.as_ref());
+        let fmt = goose_io::source_format_name(source);
         Err(unsupported_format_error(name, fmt, mode).into())
     }
 

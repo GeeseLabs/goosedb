@@ -54,7 +54,6 @@ pub use information_schema::builtin_metadata_schema;
 pub use information_schema::is_builtin_metadata_table;
 pub(crate) use information_schema::is_information_schema_table;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use metadata::describe_fields_batch_for_test;
 pub use metadata::format_ir_data_type;
 pub use optimize::MaintenanceCounts;
@@ -77,7 +76,6 @@ pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
 pub use sandbox::SessionSandbox;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use scan_uri::scan_uri_key_for_test;
 
 use self::ddl::build_ddl_status_batch;
@@ -382,8 +380,15 @@ impl SessionContext {
     }
 
     pub fn with_config(config: ExecutionConfig) -> Self {
+        Self::with_config_for_host(config, goose_ir::GlobalContext::current())
+    }
+
+    /// Creates a session bound to an explicit host [`goose_ir::GlobalContext`].
+    pub fn with_config_for_host(
+        config: ExecutionConfig,
+        global: Arc<goose_ir::GlobalContext>,
+    ) -> Self {
         let optimizer = Self::optimizer_for(&config);
-        let global = goose_ir::GlobalContext::current();
         global.extension_or_init(|_| FLOW_SINK);
         let snapshot = Arc::new(SessionSnapshot {
             catalog_filter: None,
@@ -459,13 +464,13 @@ impl SessionContext {
         cancel: Arc<std::sync::atomic::AtomicBool>,
         scans: goose_vector::ScanByteBudget,
     ) -> QueryExecution {
-        let pool = self.config.memory_limit_bytes.map_or_else(
-            goose_exec::MemoryPool::unbounded,
-            goose_exec::MemoryPool::new,
+        let pool = goose_exec::MemoryPool::for_host(
+            self.config.memory_limit_bytes.unwrap_or(usize::MAX),
+            Arc::clone(&self.global),
         );
         let spill_account =
             (self.spill_dir.is_some() || self.remote_spill_uri.is_some()).then(|| {
-                goose_io::IoGlobalContext::current()
+                goose_io::IoGlobalContext::of(&self.global)
                     .spill_governor()
                     .open_query(Some(cancel.clone()))
             });
@@ -696,8 +701,7 @@ impl SessionContext {
 
     /// An empty catalog for building replacement table readers under the same host and grants.
     pub fn registration_context(&self) -> Self {
-        let mut ctx = Self::with_config(self.config.clone())
-            .with_global_context(self.global.clone())
+        let mut ctx = Self::with_config_for_host(self.config.clone(), Arc::clone(&self.global))
             .with_location_policy(self.location_policy.clone());
         ctx.format_registry = self.format_registry.clone();
         ctx.default_storage_credentials = self.default_storage_credentials.clone();

@@ -347,7 +347,8 @@ impl SessionContext {
         options.data_config.write_origin = self.write_origin.clone();
         let target = self.resolve_optimize_location(kind, target.as_ref())?;
         let mut committed = false;
-        let result = execute_optimize_target_with_cancel(
+        let result = execute_optimize_target_with_cancel_for_host(
+            &self.global,
             &target,
             &options,
             &[],
@@ -427,6 +428,32 @@ pub fn optimize_output(
 }
 
 pub fn execute_optimize_target_with_cancel(
+    target: &OptimizeLocation,
+    options: &OptimizeOptions,
+    worker_addrs: &[String],
+    local_threads: usize,
+    tenant: &goose_ir::TenantTag,
+    cancel: Option<&AtomicBool>,
+    committed: &mut bool,
+) -> exn::Result<MaintenanceCounts, DataFrameError> {
+    execute_optimize_target_with_cancel_for_host(
+        goose_ir::GlobalContext::global(),
+        target,
+        options,
+        worker_addrs,
+        local_threads,
+        tenant,
+        cancel,
+        committed,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit host context threads alongside existing optimize execution inputs"
+)]
+pub fn execute_optimize_target_with_cancel_for_host(
+    global: &goose_ir::GlobalContext,
     target: &OptimizeLocation,
     options: &OptimizeOptions,
     worker_addrs: &[String],
@@ -561,7 +588,7 @@ pub fn execute_optimize_target_with_cancel(
         *committed |= counts.committed;
     }
     let cutoff = options.older_than_secs.map(|seconds| {
-        let epoch_ms = goose_ir::GlobalContext::current()
+        let epoch_ms = global
             .now_system_time()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

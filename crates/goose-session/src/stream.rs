@@ -459,7 +459,6 @@ impl PlannedQuery<'_> {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl RecordBatchStream {
     pub fn distributed_for_test(
         schema: Schema,

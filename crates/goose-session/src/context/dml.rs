@@ -662,15 +662,15 @@ impl SessionContext {
         }
 
         let config = guard.ctx.config();
-        let drivers = config.num_drivers.max(1).min(
-            goose_ir::GlobalContext::current()
-                .available_parallelism()
-                .max(1),
-        );
+        let drivers = config
+            .num_drivers
+            .max(1)
+            .min(guard.ctx.global_context().available_parallelism().max(1));
         let pool = guard.ctx.execution.query_pool.clone().unwrap_or_else(|| {
-            config
-                .memory_limit_bytes
-                .map_or_else(MemoryPool::unbounded, MemoryPool::new)
+            MemoryPool::for_host(
+                config.memory_limit_bytes.unwrap_or(usize::MAX),
+                Arc::clone(guard.ctx.global_context()),
+            )
         });
         let scan_pool = pool.clone();
         let memory = SinkMemoryReservations {

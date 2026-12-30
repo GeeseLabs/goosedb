@@ -568,6 +568,11 @@ pub trait TableSource: Send + Sync {
         Ok(None)
     }
 
+    /// Resident row batches for in-memory table sources.
+    fn memory_batches(&self) -> Option<&[RowVector]> {
+        None
+    }
+
     /// Handle for implementation-specific operations.
     fn as_any(&self) -> &dyn Any;
 
@@ -1048,6 +1053,10 @@ impl TableSource for MemoryTableSource {
         tail.offset += half;
         tail.len -= half;
         Ok(Some((IoMorsel::Memory(head), IoMorsel::Memory(tail))))
+    }
+
+    fn memory_batches(&self) -> Option<&[RowVector]> {
+        Some(&self.batches)
     }
 
     fn as_any(&self) -> &dyn Any {
