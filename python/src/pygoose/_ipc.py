@@ -174,6 +174,20 @@ def _export(node, children, keep=()):
     return node
 
 
+def _export_struct(parent, columns):
+    children = [child for child, _ in columns]
+    try:
+        for child, keep in columns:
+            _export(child, [], keep)
+        return _export(parent, children)
+    except BaseException:
+        # No structure has escaped to a consumer yet.
+        _owners.pop(parent.private_data, None)
+        for child in children:
+            _owners.pop(child.private_data, None)
+        raise
+
+
 def _copy_out(out, node):
     C.memmove(out, C.byref(node), C.sizeof(node))
 
@@ -183,8 +197,8 @@ def _schema(fields):
     for name, fmt, flags, meta in fields:
         buf = C.create_string_buffer(meta)
         child = ArrowSchema(format=fmt.encode(), name=name, flags=flags, metadata=C.addressof(buf))
-        children.append(_export(child, [], buf))
-    return _export(ArrowSchema(format=b"+s", name=b""), children)
+        children.append((child, buf))
+    return _export_struct(ArrowSchema(format=b"+s", name=b""), children)
 
 
 def _check_column(fmt, rows, nulls, parts):
@@ -270,8 +284,8 @@ def _batch(fields, batch, body):
             pointers.append(C.addressof(sizes))
         addresses = (C.c_void_p * len(pointers))(*pointers)
         child = ArrowArray(length=rows, null_count=nulls, n_buffers=len(pointers), buffers=addresses)
-        children.append(_export(child, [], (backing, sizes)))
-    return _export(ArrowArray(length=rows, n_buffers=1, buffers=(C.c_void_p * 1)()), children)
+        children.append((child, (backing, sizes)))
+    return _export_struct(ArrowArray(length=rows, n_buffers=1, buffers=(C.c_void_p * 1)()), children)
 
 
 def _fail(state, exc):

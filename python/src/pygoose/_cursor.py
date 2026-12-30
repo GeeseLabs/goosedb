@@ -19,7 +19,13 @@ from itertools import islice
 
 from ._ffi import GooseError
 from ._params import _ParameterDataValueError, prepare, statements, validate_no_placeholders
-from .dbapi import DataError, ProgrammingError
+from .dbapi import DataError, InterfaceError, ProgrammingError
+
+
+def _type_code(field):
+    if getattr(field, "metadata", {}).get("ARROW:extension:name") == "goose.variant_json":
+        return "VARIANT"
+    return field.format
 
 
 def _validate_operation(connection, operation):
@@ -68,30 +74,35 @@ class Cursor:
         self.rowcount = -1
         self._rows = None
 
-    def __enter__(self):
+    def _check_open(self):
         if self.connection is None:
             raise GooseError("Cursor is closed")
+        if (getattr(self.connection, "_handle", True) is None
+                or getattr(self.connection, "_closed", False) is True
+                or getattr(self.connection, "closed", False) is True):
+            raise InterfaceError("Connection is closed")
+
+    def __enter__(self):
+        self._check_open()
         return self
 
     def __exit__(self, *args):
         self.close()
 
     def execute(self, operation, parameters=None):
-        if self.connection is None:
-            raise GooseError("Cursor is closed")
+        self._check_open()
         self._release()
         self.description = None
         _validate_operation(self.connection, operation)
         _validate_parameters(self.connection, operation, parameters)
         result = self.connection.sql(operation, parameters)
-        self.description = [(f.name, f.format, None, None, None, None, f.nullable)
+        self.description = [(f.name, _type_code(f), None, None, None, None, f.nullable)
                             for f in result.schema] or None
         self._rows = iter(result)
         return self
 
     def executemany(self, operation, seq_of_parameters):
-        if self.connection is None:
-            raise GooseError("Cursor is closed")
+        self._check_open()
         self._release()
         self.description = None
         _validate_operation(self.connection, operation)
@@ -110,8 +121,7 @@ class Cursor:
         return self
 
     def _query(self):
-        if self.connection is None:
-            raise GooseError("Cursor is closed")
+        self._check_open()
         if self._rows is None:
             raise GooseError("Cursor has no current result")
         return self._rows
