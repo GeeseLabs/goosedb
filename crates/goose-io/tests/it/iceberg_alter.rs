@@ -186,6 +186,26 @@ fn name_mappings_follow_column_changes() {
 }
 
 #[test]
+fn identifier_requires_its_enclosing_struct() {
+    let table = Table::new(|metadata| {
+        metadata["last-column-id"] = json!(4);
+        metadata["schemas"][0]["identifier-field-ids"] = json!([4]);
+        metadata["schemas"][0]["fields"][0]["type"] = json!({
+            "type": "struct",
+            "fields": [{"id": 4, "name": "key", "required": true, "type": "int"}]
+        });
+    });
+    table.fails(drop_column("id"), "identifier");
+    table.fails(
+        TableChange::AlterColumn {
+            name: name("id"),
+            change: ColumnChange::DropNotNull,
+        },
+        "identifier",
+    );
+}
+
+#[test]
 fn definitions_other_writers_added_guard_their_columns() {
     let table = Table::new(|metadata| {
         metadata["schemas"][0]["identifier-field-ids"] = json!([1]);

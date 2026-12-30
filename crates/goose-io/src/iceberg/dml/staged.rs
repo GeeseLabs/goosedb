@@ -47,7 +47,8 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::partition::transform_value;
+use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::stored_type::transform_stored_value;
 use crate::iceberg::writer::IcebergStagedFile;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::move_file;
@@ -433,7 +434,7 @@ pub struct StagedDmlWriter<'a> {
     fields: Vec<IcebergField>,
     encoder: AdaptiveEncoderConfig,
     partition: Vec<goose_ir::PartitionConfig>,
-    indices: Vec<usize>,
+    sources: Vec<(usize, Option<StoredType>)>,
     trailing: bool,
 }
 
@@ -545,7 +546,7 @@ fn staging_writer<'a>(
         StagingDirOwner::Local(dir)
     };
     let part_configs = part_configs.unwrap_or_default();
-    let mut source_col_indices = Vec::with_capacity(part_configs.len());
+    let mut sources = Vec::with_capacity(part_configs.len());
     for cfg in &part_configs {
         let idx = schema.index_of(&cfg.source_col).ok_or_else(|| {
             IoError::invalid_sql(format!(
@@ -553,7 +554,7 @@ fn staging_writer<'a>(
                 cfg.source_col
             ))
         })?;
-        source_col_indices.push(idx);
+        sources.push((idx, write_ice_fields[idx].stored_type()));
     }
 
     Ok(StagedDmlWriter {
@@ -569,7 +570,7 @@ fn staging_writer<'a>(
         fields: write_ice_fields,
         encoder: encoder_cfg,
         partition: part_configs,
-        indices: source_col_indices,
+        sources,
         trailing: has_trailing_row_id,
     })
 }
@@ -605,16 +606,15 @@ impl StagedDmlWriter<'_> {
             return self.write(Vec::new(), HashMap::new(), &compacted);
         }
         let part_configs = &self.partition;
-        let source_col_indices = &self.indices;
         let mut partitions: BTreeMap<Vec<u8>, (PartitionValues, Vec<u32>)> = BTreeMap::new();
         let mut key_buf = Vec::new();
         let mut transformed_vals: Vec<Option<ScalarValue>> = Vec::with_capacity(part_configs.len());
         for r in 0..compacted.num_rows {
             key_buf.clear();
             transformed_vals.clear();
-            for (cfg, &col_idx) in part_configs.iter().zip(source_col_indices) {
+            for (cfg, &(col_idx, stored)) in part_configs.iter().zip(&self.sources) {
                 let raw = compacted.columns[col_idx].get_scalar(r);
-                let transformed = transform_value(cfg.transform, raw)?;
+                let transformed = transform_stored_value(stored, cfg.transform, raw)?;
                 let opt = if transformed.is_null() {
                     None
                 } else {

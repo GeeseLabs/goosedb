@@ -463,6 +463,31 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
+    let mut implicit = metadata.clone();
+    implicit.extra.remove("refs");
+    implicit
+        .properties
+        .insert("gc.enabled".into(), "FaLsE".into());
+    std::fs::write(&path, serde_json::to_vec(&implicit).unwrap()).unwrap();
+    for err in [
+        goose_io::expire_snapshots(&dir, 1, None).unwrap_err(),
+        goose_io::remove_orphan_files(&dir, None, false).unwrap_err(),
+    ] {
+        assert!(err.message.contains("gc.enabled"), "{err}");
+    }
+    assert!(orphan.exists());
+    implicit.properties.remove("gc.enabled");
+    implicit
+        .properties
+        .insert("history.expire.min-snapshots-to-keep".into(), "3".into());
+    std::fs::write(&path, serde_json::to_vec(&implicit).unwrap()).unwrap();
+    assert_eq!(
+        goose_io::expire_snapshots(&dir, 1, None)
+            .unwrap()
+            .snapshots_after,
+        3
+    );
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let current = resolve_iceberg_path(
         &dir,
         &metadata

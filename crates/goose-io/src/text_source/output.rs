@@ -29,7 +29,6 @@ use super::column;
 use super::csv;
 use super::csv::CsvCursor;
 use super::csv::CsvRecord;
-use super::document;
 use super::format_csv_error;
 use super::infer;
 use super::jsonl;
@@ -427,10 +426,16 @@ impl<'a> TextOutput<'a> {
     }
 
     pub(super) fn json_records(&mut self, records: &[u8]) -> exn::Result<bool, IoError> {
-        let records = records.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(records);
-        self.json_lines(
-            document::sequence(records, false).map(|raw| (raw.len(), std::str::from_utf8(raw))),
-        )
+        let mut lines = super::jsonl_records(records);
+        // Deferred scans have already consumed the prefix before buffering records.
+        if self.morsel.stripe_idx == 0 && self.morsel.buffered_text.is_none() {
+            for _ in 0..self.morsel.options.skip_leading_records {
+                if !lines.any(|r| !r.trim_ascii().is_empty()) {
+                    return Ok(true);
+                }
+            }
+        }
+        self.json_lines(lines.map(|raw| (raw.len(), std::str::from_utf8(raw))))
     }
 
     pub(super) fn json_lines<'r>(
