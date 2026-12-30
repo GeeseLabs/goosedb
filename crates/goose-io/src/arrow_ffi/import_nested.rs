@@ -14,9 +14,6 @@
 
 //! Nested Arrow struct, list, and map import into Goose `Variant` columns.
 
-use std::ffi::CStr;
-use std::ptr;
-
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantBuilderExt;
@@ -24,15 +21,11 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::VariantVectorBuilder;
 
-use super::ArrowArray;
-use super::ArrowSchema;
-use super::import::arrow_bit_is_set;
-use super::import::check_null_count;
-use super::import::check_offsets_extent;
 use super::import::import_arrow_column;
-use super::import::read_buffer_ptr;
 use super::import_schema::ImportedColKind;
 use super::import_schema::column_kind;
+use super::raw::ArrowArrayView;
+use super::raw::ArrowSchemaView;
 use crate::IoError;
 
 #[derive(Debug, Clone)]
@@ -58,42 +51,30 @@ pub(super) enum Offsets {
 impl Layout {
     pub(super) fn parse(
         fmt: &str,
-        field: &ArrowSchema,
+        field: ArrowSchemaView<'_>,
         depth: usize,
     ) -> exn::Result<Option<Self>, IoError> {
         if !matches!(fmt, "+s" | "+m" | "+l" | "+L") && !fmt.starts_with("+w:") {
             return Ok(None);
         }
-        let count = usize::try_from(field.n_children)
-            .map_err(|_| IoError::data_corruption("Invalid Arrow child count"))?;
-        if count > 0 && field.children.is_null() {
-            exn::bail!(IoError::data_corruption("Missing Arrow schema children"));
-        }
-        let child = |i: usize| {
-            // SAFETY: The schema descriptor provides count live child pointers.
-            unsafe { (*field.children.add(i)).as_ref() }
-                .ok_or_else(|| IoError::data_corruption("Missing nested Arrow field"))
-        };
+        let mut children = field.children();
         if fmt == "+s" {
-            let mut fields = Vec::with_capacity(count);
-            for i in 0..count {
-                let f = child(i)?;
-                if f.name.is_null() {
-                    exn::bail!(IoError::data_corruption("Unnamed Arrow struct field"));
-                }
-                let name = unsafe { CStr::from_ptr(f.name) }
-                    .to_str()
-                    .map_err(|_| IoError::data_corruption("Invalid nested field name"))?;
+            let mut fields = Vec::new();
+            for child in children {
+                let f = child?;
+                let name = f
+                    .name
+                    .ok_or_else(|| IoError::data_corruption("Unnamed Arrow struct field"))?;
                 fields.push((name.to_owned(), column_kind(f, depth + 1)?));
             }
             return Ok(Some(Self::Struct(fields)));
         }
-        if count != 1 {
+        if children.len() != 1 {
             exn::bail!(IoError::data_corruption(
                 "Arrow list or map requires one child"
             ));
         }
-        let item = column_kind(child(0)?, depth + 1)?;
+        let item = column_kind(children.next().unwrap()?, depth + 1)?;
         if fmt == "+m" {
             let ImportedColKind::Nested(Self::Struct(fields)) = item else {
                 exn::bail!(IoError::data_corruption("Expected Arrow map entry struct"));
@@ -129,24 +110,27 @@ impl Layout {
         }))
     }
 
-    pub(super) unsafe fn import(
+    pub(super) fn import(
         &self,
-        array: &ArrowArray,
-        offset: usize,
-        len: usize,
+        array: ArrowArrayView<'_>,
         nulls: Option<&Bitmap>,
     ) -> exn::Result<FlatVector, IoError> {
+        let len = array.len();
         let mut out = VariantVectorBuilder::with_capacity(len);
         let mut builder = VariantBuilder::new();
         let invalid = |e: goose_ir::IrError| IoError::data_corruption(e.to_string());
         match self {
             Self::Struct(fields) => {
+                let children = array.children();
+                if children.len() != fields.len() {
+                    exn::bail!(IoError::data_corruption("Invalid Arrow nested child count"));
+                }
                 let mut columns = Vec::with_capacity(fields.len());
-                for (i, (name, kind)) in fields.iter().enumerate() {
-                    let c = unsafe { child(array, i, fields.len())? };
-                    columns.push((name, unsafe {
-                        import_arrow_column(c, kind, offset, len, nulls)?
-                    }));
+                for (child, (name, kind)) in children.zip(fields) {
+                    columns.push((
+                        name,
+                        import_arrow_column(child?, kind, array.offset(), len, nulls)?,
+                    ));
                 }
                 for row in 0..len {
                     if nulls.is_some_and(|n| !n.is_set(row)) {
@@ -167,18 +151,16 @@ impl Layout {
                 child: kind,
                 offsets,
             } => {
-                let items = unsafe { child(array, 0, 1)? };
-                let bounds = unsafe { offsets.bounds(array, offset, len, items.length)? };
+                let items = array.nested_child(0, 1)?;
+                let bounds = offsets.bounds(array, items.len())?;
                 let valid = child_visibility(&bounds, nulls);
-                let values = unsafe {
-                    import_arrow_column(
-                        items,
-                        kind,
-                        bounds[0],
-                        bounds[len] - bounds[0],
-                        valid.as_ref(),
-                    )?
-                };
+                let values = import_arrow_column(
+                    items,
+                    kind,
+                    bounds[0],
+                    bounds[len] - bounds[0],
+                    valid.as_ref(),
+                )?;
                 for (i, r) in bounds.windows(2).enumerate() {
                     if nulls.is_some_and(|n| !n.is_set(i)) {
                         out.append_null();
@@ -196,39 +178,32 @@ impl Layout {
                 }
             }
             Self::Map { key, value } => {
-                let entries = unsafe { child(array, 0, 1)? };
-                let bounds = unsafe { Offsets::I32.bounds(array, offset, len, entries.length)? };
+                let entries = array.nested_child(0, 1)?;
+                let bounds = Offsets::I32.bounds(array, entries.len())?;
                 let items = bounds[len] - bounds[0];
-                // Entry slots `start..start + items` are addressed in the entries' buffers.
-                let start = usize::try_from(entries.offset)
-                    .ok()
-                    .and_then(|n| n.checked_add(bounds[0]))
-                    .filter(|start| {
-                        start
-                            .checked_add(items)
-                            .is_some_and(|end| end <= isize::MAX as usize)
-                    })
-                    .ok_or_else(|| IoError::data_corruption("Invalid map entry offset"))?;
+                let entries = entries.slice(bounds[0], items)?;
+                let start = entries.offset();
                 let valid = child_visibility(&bounds, nulls);
-                check_null_count(entries)?;
-                if entries.null_count != 0 {
-                    let bitmap = unsafe { read_buffer_ptr(entries, 0)? }.cast::<u8>();
-                    if bitmap.is_null() && entries.null_count > 0
-                        || !bitmap.is_null()
-                            && (0..items).any(|i| {
-                                valid.as_ref().is_none_or(|b| b.is_set(i))
-                                    && !unsafe { arrow_bit_is_set(bitmap, start + i) }
-                            })
-                    {
-                        exn::bail!(IoError::data_corruption("Unexpected null Arrow map entry"));
-                    }
+                if let Some(bitmap) = entries.validity()?
+                    && (0..items)
+                        .any(|i| valid.as_ref().is_none_or(|b| b.is_set(i)) && !bitmap.is_set(i))
+                {
+                    exn::bail!(IoError::data_corruption("Unexpected null Arrow map entry"));
                 }
-                let keys = unsafe {
-                    import_arrow_column(child(entries, 0, 2)?, key, start, items, valid.as_ref())?
-                };
-                let values = unsafe {
-                    import_arrow_column(child(entries, 1, 2)?, value, start, items, valid.as_ref())?
-                };
+                let keys = import_arrow_column(
+                    entries.nested_child(0, 2)?,
+                    key,
+                    start,
+                    items,
+                    valid.as_ref(),
+                )?;
+                let values = import_arrow_column(
+                    entries.nested_child(1, 2)?,
+                    value,
+                    start,
+                    items,
+                    valid.as_ref(),
+                )?;
                 for (i, r) in bounds.windows(2).enumerate() {
                     if nulls.is_some_and(|n| !n.is_set(i)) {
                         out.append_null();
@@ -270,61 +245,39 @@ fn child_visibility(offsets: &[usize], parents: Option<&Bitmap>) -> Option<Bitma
     Some(valid.freeze())
 }
 
-unsafe fn child(
-    array: &ArrowArray,
-    index: usize,
-    expected: usize,
-) -> exn::Result<&ArrowArray, IoError> {
-    if array.n_children != expected as i64 || index >= expected || array.children.is_null() {
-        exn::bail!(IoError::data_corruption("Invalid Arrow nested child count"));
-    }
-    // SAFETY: The Arrow descriptor supplies the checked child pointer.
-    unsafe { (*array.children.add(index)).as_ref() }
-        .ok_or_else(|| IoError::data_corruption("Missing nested Arrow array").into())
-}
-
 impl Offsets {
-    unsafe fn bounds(
+    fn bounds(
         self,
-        array: &ArrowArray,
-        offset: usize,
-        len: usize,
-        child_len: i64,
+        array: ArrowArrayView<'_>,
+        child_len: usize,
     ) -> exn::Result<Vec<usize>, IoError> {
-        let child_len = usize::try_from(child_len)
-            .map_err(|_| IoError::data_corruption("Invalid child length"))?;
-        if len == 0 {
+        if array.len() == 0 {
             return Ok(vec![0]);
         }
-        match self {
-            Self::Fixed(_) => {}
-            Self::I32 => check_offsets_extent::<i32>(offset, len)?,
-            Self::I64 => check_offsets_extent::<i64>(offset, len)?,
-        }
-        let raw = match self {
-            Self::Fixed(_) => ptr::null(),
-            _ => {
-                let raw = unsafe { read_buffer_ptr(array, 1)? };
-                if raw.is_null() {
-                    exn::bail!(IoError::data_corruption("Missing list offsets"));
-                }
-                raw
-            }
-        };
-        let mut bounds = Vec::with_capacity(len + 1);
-        for i in offset..=offset + len {
-            let n = match self {
-                Self::Fixed(width) => i.checked_mul(width),
-                Self::I32 => {
-                    usize::try_from(unsafe { raw.cast::<i32>().add(i).read_unaligned() }).ok()
-                }
-                Self::I64 => {
-                    usize::try_from(unsafe { raw.cast::<i64>().add(i).read_unaligned() }).ok()
-                }
-            }
-            .filter(|&n| n <= child_len && bounds.last().is_none_or(|last| *last <= n))
-            .ok_or_else(|| IoError::data_corruption("Invalid Arrow nested array offsets"))?;
+        let mut bounds = Vec::new();
+        let mut push = |n: Option<usize>| -> exn::Result<(), IoError> {
+            let n = n
+                .filter(|&n| n <= child_len && bounds.last().is_none_or(|last| *last <= n))
+                .ok_or_else(|| IoError::data_corruption("Invalid Arrow nested array offsets"))?;
             bounds.push(n);
+            Ok(())
+        };
+        match self {
+            Self::Fixed(width) => {
+                for i in array.offset()..=array.offset() + array.len() {
+                    push(i.checked_mul(width))?;
+                }
+            }
+            Self::I32 => {
+                for &n in array.offsets::<i32>()?.iter() {
+                    push(usize::try_from(n).ok())?;
+                }
+            }
+            Self::I64 => {
+                for &n in array.offsets::<i64>()?.iter() {
+                    push(usize::try_from(n).ok())?;
+                }
+            }
         }
         Ok(bounds)
     }

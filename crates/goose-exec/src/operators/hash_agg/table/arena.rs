@@ -22,16 +22,13 @@ use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::VariantRef;
 use crate::operators::hash_agg::table::Weak;
-pub const MIN_UTF8_PAGE_BYTES: usize = 64 * 1024;
-pub const MAX_UTF8_PAGE_BYTES: usize = 1024 * 1024;
+pub use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
+pub use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES;
+pub use crate::primitives::tuple_arena::TupleArena;
 
 #[derive(Default)]
 pub struct StringArena {
-    pub buffers: Vec<StringBuffer>,
-    pub tail: Vec<u8>,
-    // Only pages sealed from our tail count toward growth. Adopted slabs can
-    // be shared by every partition before any of them has copied a key.
-    owned_pages: u32,
+    pages: TupleArena<StringBuffer>,
     /// Shared input `Arc<Vec<StringBuffer>>` groups adopted zero-copy from
     /// repeated upstream batches. Holding the `Arc` pins its identity against
     /// allocator ABA reuse while the inner `StringBuffer`s are already retained
@@ -52,6 +49,20 @@ pub struct StringArena {
     has_external_slabs: bool,
 }
 
+impl std::ops::Deref for StringArena {
+    type Target = TupleArena<StringBuffer>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pages
+    }
+}
+
+impl std::ops::DerefMut for StringArena {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pages
+    }
+}
+
 impl StringArena {
     pub fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
         let buckets = if self.slab_index.capacity() == 0 {
@@ -62,8 +73,8 @@ impl StringArena {
                 + 16
         };
         let mut bytes = buckets
-            + self.tail.capacity()
-            + self.buffers.capacity() * size_of::<StringBuffer>()
+            + self.pages.allocated_bytes(slabs)
+            + self.recent_inputs.capacity() * size_of::<(Weak<Vec<StringBuffer>>, usize, usize)>()
             + self.adopted_inputs.capacity() * size_of::<(Arc<Vec<StringBuffer>>, u32)>();
         for input in self
             .adopted_inputs
@@ -80,40 +91,7 @@ impl StringArena {
                 bytes += size;
             }
         }
-        for buffer in &self.buffers {
-            buffer.visit_allocation(&mut |id, size| {
-                if slabs.insert((id, size), size).is_none() {
-                    bytes += size;
-                }
-            });
-        }
         bytes
-    }
-
-    pub fn owned_pages(&self) -> u32 {
-        self.owned_pages
-    }
-
-    /// Share the pool's quarter-budget across concurrently growing arenas.
-    #[inline]
-    pub fn target_page_bytes(&self, headroom: usize, active_partitions: usize) -> usize {
-        let growth = (MIN_UTF8_PAGE_BYTES << self.owned_pages().min(4)).min(MAX_UTF8_PAGE_BYTES);
-        if headroom == usize::MAX {
-            return growth;
-        }
-        let cap =
-            (headroom / active_partitions.max(1)).clamp(MIN_UTF8_PAGE_BYTES, MAX_UTF8_PAGE_BYTES);
-        growth.min(1usize << (usize::BITS - 1 - cap.leading_zeros()))
-    }
-
-    pub fn seal(&mut self) {
-        if !self.tail.is_empty() {
-            self.owned_pages += 1;
-            self.buffers
-                .push(StringBuffer::Owned(Arc::new(std::mem::take(
-                    &mut self.tail,
-                ))));
-        }
     }
 
     /// Adopts `source.buffers` and returns `(base_buf_idx, prev_len_for_rollback)`.
@@ -141,7 +119,7 @@ impl StringArena {
             return None;
         }
         if self.buffers.len() >= 16 && !slice.is_empty() {
-            for (idx, buffer) in self.buffers.iter().enumerate().skip(self.indexed) {
+            for (idx, buffer) in self.pages.buffers.iter().enumerate().skip(self.indexed) {
                 self.slab_index
                     .entry(buffer.identity_key())
                     .or_insert(idx as u32);
@@ -212,8 +190,7 @@ impl StringArena {
                 self.adopted_inputs.push((arc, rebased));
             }
         }
-        other.buffers.clear();
-        other.owned_pages = 0;
+        other.pages.clear();
         other.slab_index.clear();
         other.indexed = 0;
         other.retained_input_bytes = 0;
@@ -330,8 +307,7 @@ impl StringArena {
         if self.tail.capacity() - self.tail.len() > MIN_UTF8_PAGE_BYTES {
             self.tail.shrink_to_fit();
         }
-        self.seal();
-        self.owned_pages = 0;
+        let buffers = self.pages.finish();
         self.adopted_inputs.clear();
         self.retained_input_bytes = 0;
         self.adopt_after = None;
@@ -340,7 +316,7 @@ impl StringArena {
         self.recent_inputs.clear();
         self.active_batch = None;
         self.has_external_slabs = false;
-        Arc::new(std::mem::take(&mut self.buffers))
+        Arc::new(buffers)
     }
 }
 
@@ -414,16 +390,7 @@ pub(in super::super) fn stored_variant<'a>(
 
 #[inline]
 pub fn stored_view_bytes<'a>(view: &'a StringView, arena: &'a StringArena) -> &'a [u8] {
-    if view.is_inline() {
-        return view.as_bytes(&[]);
-    }
-    let (idx, off) = view.out_of_line_loc();
-    let bytes: &[u8] = if idx as usize == arena.buffers.len() {
-        &arena.tail
-    } else {
-        arena.buffers[idx as usize].as_slice()
-    };
-    &bytes[off as usize..off as usize + view.len as usize]
+    arena.view_bytes(view)
 }
 
 #[inline]
@@ -433,7 +400,7 @@ pub fn store_str_view_with_base(
     adopted_base: Option<u32>,
     arena: &mut StringArena,
 ) -> StringView {
-    store_str_view_with_base_paged(input, buffers, adopted_base, arena, 1024 * 1024)
+    store_str_view_with_base_paged(input, buffers, adopted_base, arena, MAX_UTF8_PAGE_BYTES)
 }
 
 #[inline]
@@ -486,7 +453,7 @@ pub fn store_str_view_with_base_paged(
 
 #[inline]
 pub fn store_str_bytes(bytes: &[u8], arena: &mut StringArena) -> StringView {
-    store_str_bytes_paged(bytes, arena, 1024 * 1024)
+    store_str_bytes_paged(bytes, arena, MAX_UTF8_PAGE_BYTES)
 }
 
 #[inline]
@@ -495,27 +462,7 @@ pub fn store_str_bytes_paged(
     arena: &mut StringArena,
     page_bytes: usize,
 ) -> StringView {
-    if bytes.len() <= StringView::INLINE_MAX {
-        return StringView::new_inline(bytes);
-    }
-    if !arena.tail.is_empty() && arena.tail.len().saturating_add(bytes.len()) > page_bytes {
-        arena.seal();
-    }
-    if arena.tail.is_empty() && arena.owned_pages >= 2 {
-        arena.tail.reserve_exact(page_bytes.max(bytes.len()));
-    } else if arena.tail.len().saturating_add(bytes.len()) > arena.tail.capacity()
-        && arena.tail.capacity() >= 16 * 1024
-        && bytes.len() <= page_bytes
-    {
-        let needed = arena.tail.len().saturating_add(bytes.len());
-        let target = needed.next_multiple_of(16 * 1024).min(page_bytes);
-        arena.tail.reserve_exact(target - arena.tail.len());
-    }
-    let view = StringView::new_out_of_line(
-        bytes,
-        u32::try_from(arena.buffers.len()).unwrap(),
-        arena.tail.len() as u32,
-    );
-    arena.tail.extend_from_slice(bytes);
-    view
+    arena
+        .push_view(bytes, page_bytes)
+        .expect("validated group key fits a string view")
 }

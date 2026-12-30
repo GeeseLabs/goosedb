@@ -25,6 +25,7 @@
 //! - [`radix_scatter`]: two-level orthogonal radix partitioning, 64B write-combining index staging,
 //!   and Chao1 skew guard.
 //! - [`scatter_agg`]: SoA POD accumulators with global, scatter, and segmented-run primitives.
+//! - [`tuple_arena`]: paged variable-length storage and row bitmap helpers.
 //! - `pipeline`: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
 //!   seamless fallback to general `HashAggExec`.
 
@@ -40,3 +41,4 @@ pub(crate) mod radix_scatter;
 pub(crate) mod scatter_agg;
 mod scatter_agg_acc;
 pub(crate) mod span;
+pub(crate) mod tuple_arena;

@@ -33,7 +33,8 @@ use super::super::NULL_ROW_SENTINEL;
 use crate::error::ExecError;
 use crate::operators::hash_join::tuple_store::TupleContainer;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
-use crate::operators::row_layout::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::variant_bytes;
 
 /// Row-gather micro-block size: 64 row slots fit in L1d so all K column sweeps hit L1.
 const GATHER_BLOCK_SIZE: usize = 64;
@@ -454,15 +455,7 @@ impl ColOutput {
                     if col_nullable && !is_valid_bit(row, slot) {
                         builder.append_null();
                     } else {
-                        let buf_idx =
-                            u32::from_ne_bytes(row[off..off + 4].try_into().unwrap()) as usize;
-                        let v_off =
-                            u32::from_ne_bytes(row[off + 4..off + 8].try_into().unwrap()) as usize;
-                        let v_len =
-                            u32::from_ne_bytes(row[off + 8..off + 12].try_into().unwrap()) as usize;
-                        builder.try_append_variant_bytes(
-                            &variant_bufs[buf_idx][v_off..v_off + v_len],
-                        )?;
+                        builder.try_append_variant_bytes(variant_bytes(row, off, variant_bufs))?;
                     }
                 }
             }
@@ -586,17 +579,11 @@ impl ColOutput {
                 for &maybe_row in rows {
                     match maybe_row {
                         Some(row) if is_valid_bit(row, slot) => {
-                            let buf_idx =
-                                u32::from_ne_bytes(row[off..off + 4].try_into().unwrap()) as usize;
-                            let v_off =
-                                u32::from_ne_bytes(row[off + 4..off + 8].try_into().unwrap())
-                                    as usize;
-                            let v_len =
-                                u32::from_ne_bytes(row[off + 8..off + 12].try_into().unwrap())
-                                    as usize;
-                            builder.try_append_variant_bytes(
-                                &variant_bufs[buf_idx][v_off..v_off + v_len],
-                            )?;
+                            builder.try_append_variant_bytes(variant_bytes(
+                                row,
+                                off,
+                                variant_bufs,
+                            ))?;
                         }
                         _ => builder.append_null(),
                     }

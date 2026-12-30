@@ -46,15 +46,15 @@ use crate::operators::hash_agg::table::stored_variant;
 use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::operators::row_layout::PagedRowGeometry;
 pub(super) use crate::operators::row_layout::RowColKind as RowKeyKind;
-use crate::operators::row_layout::read_bit as is_null_bit;
 use crate::operators::row_layout::read_fixed_word;
 use crate::operators::row_layout::read_string_view_at as read_view;
-use crate::operators::row_layout::set_bit as set_null_bit;
 use crate::operators::row_layout::write_fixed_word;
 use crate::operators::row_layout::write_string_view_at as write_view;
-
-/// Target companion variable-length arena page size (64 KiB).
-pub(super) const VAR_PAGE_BYTES: usize = 64 * 1024;
+use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES as VAR_PAGE_BYTES;
+use crate::primitives::tuple_arena::bitmap_bytes;
+use crate::primitives::tuple_arena::read_bit as is_null_bit;
+use crate::primitives::tuple_arena::set_bit as set_null_bit;
+use crate::primitives::tuple_arena::write_bit;
 
 #[derive(Clone, Debug)]
 pub(super) struct RowTupleLayout {
@@ -76,7 +76,7 @@ pub(super) struct RowTupleLayout {
 impl RowTupleLayout {
     pub(super) fn new(key_types: &[DataType]) -> Self {
         let num_cols = key_types.len();
-        let null_bytes = num_cols.div_ceil(8);
+        let null_bytes = bitmap_bytes(num_cols);
         let kinds: Vec<RowKeyKind> = key_types.iter().map(RowKeyKind::from_data_type).collect();
         let mut fixed_cols = Vec::with_capacity(num_cols);
         let mut var_cols = Vec::new();
@@ -980,8 +980,9 @@ impl RowTupleStore {
                         has_null,
                         ..
                     } => {
-                        if *has_null && nulls[gid] != 0 {
-                            set_null_bit(slot, col_idx);
+                        let is_null = *has_null && nulls[gid] != 0;
+                        write_bit(slot, col_idx, is_null);
+                        if is_null {
                             self.col_has_null[col_idx] = true;
                         } else {
                             write_view(slot, off, rebase(views[gid], col_bases[col_idx]));
