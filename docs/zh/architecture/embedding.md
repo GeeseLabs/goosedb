@@ -6,7 +6,7 @@ source: /architecture/embedding
 
 # 14. 嵌入面：Rust、C11 ABI 与 Python
 
-嵌入式分析库如果依赖进程级全局单例、跨 FFI 逐行拷贝或随小版本破坏二进制接口，就会让宿主语言苦不堪言。**`goose-dataframe`** 是全工作区唯一同时链接零 I/O 引擎核心与 `goose-io` 的桥接层——Rust API、16 符号 C11 动态库、零依赖 `pygoose` 以及 `goose` CLI 全部构筑在其上。
+嵌入式分析库如果依赖进程级全局单例、跨 FFI 逐行拷贝或随小版本破坏二进制接口，就会让宿主语言苦不堪言。**`goose-session`** 统一承载零 I/O 引擎核心与 `goose-io` 之间的会话与 Catalog 编排，**`goose-dataframe`** 在其上提供嵌入式 `Database`/`Session` Rust API 与 16 符号 C11 动态库（支撑零依赖 `pygoose` 与 `goose` CLI），而 `goose-control` 则直接构建在 `goose-session` 之上、不再依赖 `goose-dataframe`。
 
 ## Rust `Database` 与写时复制 `Session`
 
@@ -26,5 +26,5 @@ source: /architecture/embedding
 
 ## 代码入口与导航
 
-- `crates/goose-dataframe/src/`（`database.rs`、`context.rs`、`stream.rs`、`ffi.rs`）、`crates/goose-dataframe/include/goose.h`、`python/`、`sdks/`
+- `crates/goose-session/src/`（`context.rs`、`stream.rs`）、`crates/goose-dataframe/src/`（`database.rs`、`ffi.rs`）、`crates/goose-dataframe/include/goose.h`、`python/`、`sdks/`
 - **上一章：** [← 13. Coordinator 与 CLI](./coordinator.md) · **下一章：** [15. 安全与多租户隔离 →](./security.md)

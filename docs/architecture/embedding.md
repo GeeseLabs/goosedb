@@ -7,7 +7,7 @@ description: How goose-dataframe bridges the zero-I/O core to goose-io, isolates
 
 Embedding an analytical database inside Python, C, or another Rust service breaks down when the library relies on process-global singletons (so two callers clobber each other's settings or caches), copies every row across FFI into host language objects, or breaks binary compatibility every minor release.
 
-**`goose-dataframe`** is the single bridge crate that wires GooseDB's zero-I/O core (`goose-sql`, `goose-optimizer`, `goose-exec`) to `goose-io`. Every in-process surface—the Rust crate, the C11 shared library (`goose.h`), the zero-dependency Python package (`pygoose`), and even the `goose` CLI itself—sits on top of this exact API.
+**`goose-dataframe`** wraps the shared **`goose-session`** runtime (which wires GooseDB's zero-I/O core—`goose-sql`, `goose-optimizer`, `goose-exec`—to `goose-io`) in an embeddable `Database` / `Session` API and C11 ABI. Every in-process surface—the Rust crate, the C11 shared library (`goose.h`), the zero-dependency Python package (`pygoose`), and the `goose` CLI itself—sits on top of this exact API, while `goose-control` depends directly on `goose-session` without pulling `goose-dataframe`.
 
 User guides: [Rust & C11 ABI](../guide/embed/c-abi-and-rust.md), [Python (`pygoose`)](../guide/embed/python.md), [HTTP, TypeScript & Go SDKs](../guide/embed/sdks.md).
 
@@ -43,7 +43,8 @@ Full symbol contract: [C11 ABI Reference](../reference/clients/c-abi.md).
 
 ## Code Entry Points & Next Steps
 
-- `crates/goose-dataframe/src/database.rs`, `context.rs`, `stream.rs`: Rust `Database`, copy-on-write `Session`, and `QueryStream`.
+- `crates/goose-session/src/context.rs`, `stream.rs`: shared `SessionContext`, catalog/mount runtime, and pull-based `RecordBatchStream`.
+- `crates/goose-dataframe/src/database.rs`: Rust `Database`, copy-on-write `Session`, and `QueryStream`.
 - `crates/goose-dataframe/src/ffi.rs` and `crates/goose-dataframe/include/goose.h`: 16-symbol C11 ABI and `goose_session_last_error_json`.
 - `python/`: zero-dependency `pygoose` bindings and Arrow `PyCapsule` bridge.
 - `sdks/`: TypeScript and Go HTTP clients.
