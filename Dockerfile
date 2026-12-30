@@ -42,25 +42,26 @@ set -eu
 tr '\0' '\n' < /proc/1/cmdline | {
     role=""
     http_addr="${GOOSE_HTTP_ADDR:-}"
-    expect_http=0
-    skip_val=0
+    config="${GOOSE_SERVER_CONFIG:-${GOOSE_CONFIG:-}}"
+    expect=""
     idx=0
     while IFS= read -r arg || [ -n "$arg" ]; do
         idx=$((idx + 1))
         [ "$idx" -eq 1 ] && continue
-        if [ "$expect_http" -eq 1 ]; then
-            http_addr="$arg"
-            expect_http=0
-            continue
-        fi
-        if [ "$skip_val" -eq 1 ]; then
-            skip_val=0
+        if [ -n "$expect" ]; then
+            case "$expect" in
+                http) http_addr="$arg" ;;
+                config) config="$arg" ;;
+            esac
+            expect=""
             continue
         fi
         case "$arg" in
-            --http) expect_http=1 ;;
-            --http=*) http_addr="${arg#--http=}" ;;
-            -w|--workspace|--profile|--log-level|--log-format|--config) skip_val=1 ;;
+            --http|--listen|--bind) expect=http ;;
+            --http=*|--listen=*|--bind=*) http_addr="${arg#*=}" ;;
+            --config) expect=config ;;
+            --config=*) config="${arg#*=}" ;;
+            -w|--workspace|--profile|--log-level|--log-format) expect=skip ;;
             serve|worker) [ -z "$role" ] && role="$arg" ;;
         esac
     done
@@ -69,11 +70,19 @@ tr '\0' '\n' < /proc/1/cmdline | {
         exit 0
     fi
 
-    port="${http_addr##*:}"
-    case "$port" in
-        ""|*[!0-9]*) port="8080" ;;
+    # Match serve's CLI > environment > [server].http > loopback precedence.
+    if [ -z "$http_addr" ] && [ -n "$config" ] && [ -r "$config" ]; then
+        http_addr=$(awk -F "[\"']" '
+            /^[[:space:]]*\[/ { server = /^[[:space:]]*\[[[:space:]]*server[[:space:]]*\]/ }
+            server && /^[[:space:]]*http[[:space:]]*=/ { print $2; exit }
+        ' < "$config")
+    fi
+    http_addr="${http_addr:-127.0.0.1:8080}"
+    case "$http_addr" in
+        0.0.0.0:*) http_addr="127.0.0.1:${http_addr##*:}" ;;
+        '[::]:'*) http_addr="[::1]:${http_addr##*:}" ;;
     esac
-    exec curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null
+    exec curl -gfsS --noproxy '*' "http://${http_addr}/healthz" >/dev/null
 }
 EOF
 RUN chmod 0755 /usr/local/bin/goose-healthcheck
@@ -88,7 +97,8 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/goose-healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/goose"]
-CMD ["serve", "--http", "0.0.0.0:8080"]
+# Use serve's loopback default. Set GOOSE_HTTP_ADDR and auth to publish HTTP.
+CMD ["serve"]
 
 # Release image built from the binaries the release workflow already produced,
 # instead of compiling them again here. The build context must contain

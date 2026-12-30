@@ -31,6 +31,7 @@ Reference JSON and TOML manifests for running a GooseDB coordinator and stateles
 
 ## Networking: Direct TCP vs Outbound Tunnel
 
+- **Direct callbacks** require `GOOSE_ADVERTISE_HOST` to resolve to the active coordinator task's private IP. Use its Cloud Map A record (the example uses `goose-coordinator.goose.local`) or the task IP, without a scheme or port. Allow TCP `1024–65535` from the worker security group to the coordinator security group for scan credits and work leases. An HTTP load balancer cannot route these callbacks.
 - **Direct TCP (default, lowest shuffle latency)**: Keep `--direct-bind 0.0.0.0:9001` and `portMappings` (`9001/tcp`) on the worker task definition. Allow TCP `8080` from the worker security group (and your internal ALB) to the coordinator security group, and allow TCP `9001` between the coordinator and worker security groups (including worker-to-worker self-ingress for direct shuffle). Worker IDs default to the unique per-task hostname.
 - **Outbound Tunnel (no inbound worker ports)**: When workers cannot accept inbound TCP `9001` connections (for example across restricted VPCs or subnets):
   1. In `worker-task-definition.json`, replace `"--direct-bind", "0.0.0.0:9001"` with `"--transport", "tunnel"` and remove the `9001` `portMappings` entry.

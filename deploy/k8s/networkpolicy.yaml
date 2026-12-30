@@ -43,13 +43,15 @@ spec:
         - protocol: TCP
           port: 9001
   egress:
+    # Coordinator HTTP (8080) and ephemeral scan-credit and work-lease callbacks.
     - to:
         - podSelector:
             matchLabels:
               app: goose-coordinator
       ports:
         - protocol: TCP
-          port: 8080
+          port: 1024
+          endPort: 65535
     - to:
         - podSelector:
             matchLabels:
@@ -80,14 +82,15 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Allow worker registration and heartbeat traffic to coordinator HTTP port 8080.
+    # Match worker egress for registration, heartbeats and direct callbacks.
     - from:
         - podSelector:
             matchLabels:
               app: goose-worker
       ports:
         - protocol: TCP
-          port: 8080
+          port: 1024
+          endPort: 65535
     # Client API, Web Console, probes, and Prometheus scrape on port 8080.
     # Narrow `from` to your Ingress controller and Prometheus namespaces in production.
     - ports:

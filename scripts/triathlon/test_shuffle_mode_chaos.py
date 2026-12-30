@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -29,6 +32,7 @@ from scripts.triathlon.shuffle_mode_chaos import (
     FaultInjectingS3Server,
     ResourceMonitor,
     S3FaultConfig,
+    _docker_spill_usage,
     analyze_stage_replays,
     build_docker_worker_cmd,
     build_workload_catalog,
@@ -183,6 +187,24 @@ class ChaosHelpersTest(unittest.TestCase):
         o2 = canonicalize_rows_sha256(r2, ordered=True)
         self.assertNotEqual(o1["sha256"], o2["sha256"])
 
+    @unittest.skipUnless(sys.platform == "linux", "worker image uses GNU find")
+    def test_docker_spill_counts_only_regular_files(self) -> None:
+        run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            def local_exec(cmd, **kwargs):
+                # Run the worker's shell pipeline against a local scratch directory.
+                script = cmd[-1].replace("/worker-scratch/spill", "spill")
+                return run(["sh", "-c", script], cwd=tmp, **kwargs)
+
+            nested = pathlib.Path(tmp) / "spill" / "nested"
+            nested.mkdir(parents=True)
+            with patch("subprocess.run", side_effect=local_exec):
+                self.assertEqual(_docker_spill_usage("worker"), (0, 0))
+                (nested / "empty").touch()
+                (nested / "part").write_bytes(b"abc")
+                (nested / "link").symlink_to("part")
+                self.assertEqual(_docker_spill_usage("worker"), (2, 3))
+
     def test_prometheus_parser_and_zero_leak_assertions(self) -> None:
         prom_clean = """
 # HELP goose_jobs_active active
@@ -195,12 +217,12 @@ goose_spill_governor_reserved_bytes{device="1"} 0
 goose_spill_governor_cleanup_pending_bytes{device="1"} 0
 goose_spill_workspace_used_bytes 0
 goose_spill_workspace_waiters 0
-goose_shuffle_reservoir_hot_bytes 0
-goose_shuffle_reservoir_local_inflight 0
-goose_shuffle_reservoir_s3_inflight 0
+goose_shuffle_reservoir_mem_bytes 0
+goose_shuffle_reservoir_inflight_local_slots 0
+goose_shuffle_reservoir_inflight_s3_slots 0
 goose_shuffle_pending_cleanup_jobs 0
 goose_shuffle_reservoir_gate_opens_total 4
-goose_shuffle_reservoir_s3_overflow_drains_total 2
+goose_shuffle_reservoir_s3_overflow_blocks_total 2
 goose_shuffle_reconciled_cleanups_total 1
 goose_shuffle_pending_gc_objects 0
 """
@@ -213,10 +235,12 @@ goose_shuffle_pending_gc_objects 0
         self.assertTrue(ev_clean["zero_leak_passed"])
         reservoir = snapshot_shuffle_reservoir_metrics(parsed_clean)
         self.assertEqual(reservoir["goose_shuffle_reservoir_gate_opens_total"], 4.0)
-        self.assertEqual(reservoir["goose_shuffle_reservoir_s3_overflow_drains_total"], 2.0)
+        self.assertEqual(reservoir["goose_shuffle_reservoir_s3_overflow_blocks_total"], 2.0)
         self.assertEqual(reservoir["goose_shuffle_reconciled_cleanups_total"], 1.0)
 
-        prom_dirty = prom_clean.replace("goose_shuffle_reservoir_s3_inflight 0", "goose_shuffle_reservoir_s3_inflight 2")
+        prom_dirty = prom_clean.replace(
+            "goose_shuffle_reservoir_mem_bytes 0", "goose_shuffle_reservoir_mem_bytes 2"
+        ).replace("inflight_s3_slots 0", "inflight_s3_slots 1")
         ev_dirty = evaluate_zero_leak_state(
             spill_snapshot={"total_files": 0, "total_bytes": 0},
             s3_snapshot={"active_object_count": 1, "active_object_bytes": 4096, "active_multipart_uploads": 0},
@@ -225,7 +249,10 @@ goose_shuffle_pending_gc_objects 0
         self.assertFalse(ev_dirty["zero_leak_passed"])
         self.assertFalse(ev_dirty["s3_clean"])
         self.assertFalse(ev_dirty["metrics_clean"])
-        self.assertIn("goose_shuffle_reservoir_s3_inflight", ev_dirty["nonzero_gauges"])
+        self.assertEqual(ev_dirty["nonzero_gauges"], {
+            "goose_shuffle_reservoir_mem_bytes": 2,
+            "goose_shuffle_reservoir_inflight_s3_slots": 1,
+        })
 
     def test_replay_analyzer_and_workloads(self) -> None:
         events = [

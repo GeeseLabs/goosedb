@@ -99,6 +99,10 @@ spec:
             - name: auth
               mountPath: /etc/goose-auth
               readOnly: true
+          env:
+            - name: GOOSE_ADVERTISE_HOST
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
           args:
             - "serve"
             - "--workspace"

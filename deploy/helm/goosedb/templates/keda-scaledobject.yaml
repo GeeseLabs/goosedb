@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if .Values.keda.enabled }}
+{{- if and .Values.keda.enabled (gt (int .Values.coordinator.replicas) 0) }}
 {{- $name := include "goosedb.name" . }}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
