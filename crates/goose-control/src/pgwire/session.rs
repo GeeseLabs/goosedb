@@ -636,10 +636,41 @@ impl<'a> Session<'a> {
     }
 
     fn active_schema(&self) -> String {
-        match self.client.settings.explicit("search_path") {
-            Some(explicit) => primary_schema_from_search_path(explicit, &self.client.user),
-            None => self.default_catalog_and_schema().1,
+        let (catalog, default_schema) = self.default_catalog_and_schema();
+        if catalog
+            .as_deref()
+            .is_none_or(|c| c.eq_ignore_ascii_case("memory"))
+        {
+            return default_schema;
         }
+        match self.client.settings.explicit("search_path") {
+            Some(explicit) => primary_schema_from_search_path(explicit, &self.effective_user()),
+            None => default_schema,
+        }
+    }
+
+    fn active_database(&self) -> String {
+        if let Some(catalog) = self.default_catalog_and_schema().0 {
+            return catalog;
+        }
+        if self.session_use.is_some() {
+            return "memory".to_owned();
+        }
+        if let Some(control) = self.plane.as_ref() {
+            let baseline = control.baseline();
+            let session = control.catalog.read_session().runtime_context();
+            let rt = &baseline.runtime;
+            let configured =
+                rt.database().is_some() || rt.namespace().is_some() || rt.workspace().is_some();
+            let rt = if configured { rt } else { &session };
+            if rt
+                .database()
+                .is_some_and(|catalog| !control.may_show_catalog_in(rt, catalog))
+            {
+                return "memory".to_owned();
+            }
+        }
+        self.client.database.clone()
     }
 
     fn setting_value(&self, name: &str) -> String {
@@ -655,15 +686,25 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn effective_user(&self) -> String {
+        if let Some(plane) = self.plane.as_ref()
+            && plane.auth_state().requires_auth()
+            && !plane.principal.subject.is_empty()
+        {
+            return plane.principal.subject.clone();
+        }
+        self.client.user.clone()
+    }
+
     fn probe_value(&self, probe: Probe) -> String {
         match probe {
             Probe::Version => format!(
                 "PostgreSQL {} on goose",
                 self.client.settings.get("server_version")
             ),
-            Probe::Database => self.client.database.clone(),
+            Probe::Database => self.active_database(),
             Probe::Schema => self.active_schema(),
-            Probe::User => self.client.user.clone(),
+            Probe::User => self.effective_user(),
             Probe::Unlock => String::new(),
         }
     }
@@ -803,6 +844,13 @@ impl<'a> Session<'a> {
             .into_iter()
             .chain(self.sandbox.max_recursion_depth)
             .min();
+        let requires_auth = self
+            .plane
+            .as_ref()
+            .is_some_and(|plane| plane.auth_state().requires_auth());
+        if !requires_auth && !self.client.user.is_empty() {
+            request.session_user = Some(self.client.user.clone());
+        }
         if self.session_use.is_some() || self.client.settings.explicit("search_path").is_some() {
             let (catalog, _) = self.default_catalog_and_schema();
             let schema = self.active_schema();

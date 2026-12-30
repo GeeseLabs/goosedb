@@ -1283,6 +1283,11 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         .await;
     assert_eq!(kinds(&named_probes), ['T', 'D', 'C', 'Z']);
     assert_eq!(rows(&named_probes), [["ada", "ada", "ada"]]);
+    // Engine-evaluated SQL shares the same PGWire session user SSOT as fast probes.
+    let general_user = client
+        .query("SELECT current_user, session_user, pg_catalog.current_user WHERE true")
+        .await;
+    assert_eq!(rows(&general_user), [["ada", "ada", "ada"]]);
     let named_desc = &named_probes[0].body;
     assert_eq!(i16::from_be_bytes([named_desc[0], named_desc[1]]), 3);
     assert!(named_desc.windows(13).any(|w| w == b"session_user\0"));
@@ -1798,11 +1803,34 @@ async fn a_denied_default_catalog_stays_hidden_and_metadata_views_stay_open() {
         [("finance".to_owned(), rule)].into(),
     )));
     let server = Server::start(control).await;
-    for (token, catalog, schema, tables) in [
-        ("member", "finance", "payroll", "1"),
-        ("outsider", "memory", "default", "0"),
+    for (token, subject, catalog, schema, tables) in [
+        ("member", "finance", "finance", "payroll", "1"),
+        ("outsider", "sales", "memory", "default", "0"),
     ] {
         let mut client = server.login(token).await;
+        // Authenticated PGWire sessions must report the authenticated token principal rather than
+        // the unverified startup `user` ("ada") in both fast probes and engine-evaluated SQL.
+        for sql in ["SELECT current_user", "SELECT session_user"] {
+            assert_eq!(
+                rows(&client.query(sql).await),
+                [[subject]],
+                "{token}: {sql}"
+            );
+        }
+        assert_eq!(
+            rows(
+                &client
+                    .query("SELECT current_user, session_user, pg_catalog.current_user WHERE true")
+                    .await
+            ),
+            [[subject, subject, subject]],
+            "{token}: authenticated general SQL current_user"
+        );
+        assert_eq!(
+            rows(&client.query("SELECT current_catalog").await),
+            [[catalog]],
+            "{token}: SELECT current_catalog"
+        );
         for sql in ["SHOW search_path", "SELECT current_schema()"] {
             assert_eq!(rows(&client.query(sql).await), [[schema]], "{token}: {sql}");
         }
@@ -2072,6 +2100,15 @@ read_only = false
     assert_eq!(
         rows(&client.query("SELECT current_schema()").await),
         [["default"]]
+    );
+    client.query("SET search_path = \"$user\"").await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT current_schema(), 1").await),
+        [["default", "1"]]
     );
 
     // `DISCARD ALL` restores the server baseline (`lake.analytics`).
