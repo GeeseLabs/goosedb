@@ -470,6 +470,8 @@ impl CasObjectStore for OpenDalCasStore {
 
 /// Local catalog objects use immutable byte snapshots and serialized pointer updates.
 pub struct LocalFsCasStore {
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     root: PathBuf,
     catalog_uri: String,
     credentials: StorageCredentials,
@@ -727,14 +729,13 @@ fn try_cleanup_local_lock_file(data_path: &Path, lock_path: &Path) {
 
 /// Removes the advisory `.{name}.lock` sidecar for a dropped local CAS pointer file once the
 /// pointer itself has been deleted and no table data remains to be rediscovered.
-pub(crate) fn cleanup_local_pointer_lock(path: &Path) {
+pub(crate) fn cleanup_local_pointer_lock(io: &crate::IoGlobalContext, path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    let io = crate::IoGlobalContext::current();
     let _guard = io.services.cas_shards[local_cas_shard(path)].lock();
     let lock_path = parent.join(format!(".{name}.lock"));
     try_cleanup_local_lock_file(path, &lock_path);
@@ -744,6 +745,7 @@ pub(crate) fn cleanup_local_pointer_lock(path: &Path) {
 /// pointer file's current SHA-256 etag (`None` when the pointer file does not exist). Cleans up
 /// the lock file afterward if the pointer file does not exist.
 pub(crate) fn with_local_pointer_lock<T>(
+    io: &crate::IoGlobalContext,
     pointer_path: &Path,
     f: impl FnOnce(Option<&str>) -> exn::Result<T, IoError>,
 ) -> exn::Result<T, IoError> {
@@ -753,7 +755,6 @@ pub(crate) fn with_local_pointer_lock<T>(
     let Some(name) = pointer_path.file_name().and_then(|n| n.to_str()) else {
         return f(None);
     };
-    let io = crate::IoGlobalContext::current();
     let _guard = io.services.cas_shards[local_cas_shard(pointer_path)].lock();
     if !parent.exists() {
         return f(None);
@@ -774,10 +775,22 @@ pub(crate) fn with_local_pointer_lock<T>(
 
 impl LocalFsCasStore {
     pub fn new(root: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        Self::new_with_tracker(root, credentials, PointerWriteTracker::default())
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::new_for_host(host, io, root, credentials)
     }
 
-    pub(crate) fn new_with_tracker(
+    pub fn new_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        root: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::new_with_tracker_for_host(host, io, root, credentials, PointerWriteTracker::default())
+    }
+
+    pub(crate) fn new_with_tracker_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         root: &str,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
@@ -785,9 +798,12 @@ impl LocalFsCasStore {
         let root = LocalPathPolicy::resolve_path(&crate::local_path_from_location(root)?)?;
         let catalog_uri = format!(
             "{}/_catalog/",
-            crate::iceberg::metadata::path_to_file_uri(&root)?.trim_end_matches('/')
+            crate::iceberg::metadata::path_to_file_uri_for_host(&host, &root)?
+                .trim_end_matches('/')
         );
         Ok(Self {
+            host,
+            io,
             root,
             credentials,
             catalog_uri,
@@ -796,12 +812,15 @@ impl LocalFsCasStore {
         })
     }
 
-    pub(crate) fn new_for_maintain_with_tracker(
+    pub(crate) fn new_for_maintain_with_tracker_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         root: &str,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
     ) -> exn::Result<Self, IoError> {
-        let mut store = Self::new_with_tracker(root, credentials, pointer_writes)?;
+        let mut store =
+            Self::new_with_tracker_for_host(host, io, root, credentials, pointer_writes)?;
         store.maintain_only = true;
         Ok(store)
     }
@@ -854,8 +873,7 @@ impl LocalFsCasStore {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| CatalogStoreError::invalid_input("invalid filename"))?;
-        let io = crate::IoGlobalContext::current();
-        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
+        let _guard = self.io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
         let lock = acquire_local_cas_lock(&lock_path)?;
@@ -918,8 +936,7 @@ impl LocalFsCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| CatalogStoreError::invalid_input("missing parent"))?;
-        let io = crate::IoGlobalContext::current();
-        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
+        let _guard = self.io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(bytes)?;
@@ -982,7 +999,8 @@ impl LocalFsCasStore {
         }
         let tombstone = parent.join(format!(".{table}.tombstone"));
         let tombstone_uri =
-            crate::iceberg::metadata::path_to_file_uri(&tombstone).map_err(io_to_store_err)?;
+            crate::iceberg::metadata::path_to_file_uri_for_host(&self.host, &tombstone)
+                .map_err(io_to_store_err)?;
         self.credentials
             .location_policy()
             .check_write_path(&tombstone_uri)
@@ -1028,8 +1046,7 @@ impl LocalFsCasStore {
         } else {
             policy.check_write_path(key).map_err(io_to_store_err)?;
         }
-        let io = crate::IoGlobalContext::current();
-        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
+        let _guard = self.io.services.cas_shards[local_cas_shard(&path)].lock();
         let is_table_pointer = key
             .strip_prefix(&self.catalog_uri)
             .and_then(|tail| tail.strip_prefix("tables/"))

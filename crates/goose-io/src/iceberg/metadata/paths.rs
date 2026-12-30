@@ -24,7 +24,15 @@ use crate::opendal_store::percent_encode_uri_path;
 /// Converts a local filesystem path into a canonical `file:///...` URI suitable for
 /// cross-engine Apache Iceberg metadata, manifest lists, manifests, and Puffin files.
 pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
-    let abs = canonicalize_best_effort(path)?;
+    path_to_file_uri_for_host(&crate::object_store::ambient_host(), path)
+}
+
+/// Converts a local filesystem path into a canonical `file:///...` URI resolved against `host`.
+pub fn path_to_file_uri_for_host(
+    host: &goose_ir::GlobalContext,
+    path: &Path,
+) -> exn::Result<String, IoError> {
+    let abs = canonicalize_best_effort(host, path)?;
     let path_str = abs
         .to_str()
         .ok_or_else(|| IoError::data_corruption("Iceberg table path is not valid UTF-8"))?;
@@ -49,8 +57,11 @@ pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
     }
 }
 
-fn canonicalize_best_effort(path: &Path) -> exn::Result<PathBuf, IoError> {
-    let abs = goose_ir::GlobalContext::current()
+fn canonicalize_best_effort(
+    host: &goose_ir::GlobalContext,
+    path: &Path,
+) -> exn::Result<PathBuf, IoError> {
+    let abs = host
         .absolute_path(path)
         .map_err(|e| crate::local_access_error(path, e))?;
     if let Ok(canon) = abs.canonicalize() {

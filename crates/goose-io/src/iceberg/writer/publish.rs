@@ -204,8 +204,11 @@ pub fn move_file(src: &Path, dst: &Path) -> exn::Result<(), IoError> {
 }
 
 pub(crate) fn current_timestamp_ms() -> i64 {
-    goose_ir::GlobalContext::current()
-        .now_system_time()
+    current_timestamp_ms_for_host(&crate::object_store::ambient_host())
+}
+
+pub(crate) fn current_timestamp_ms_for_host(host: &goose_ir::GlobalContext) -> i64 {
+    host.now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(1_700_000_000_000)
@@ -302,6 +305,26 @@ pub(crate) fn write_remote_metadata_and_hint(
     metadata: &IcebergTableMetadata,
     version: u64,
     prior_meta_log: Option<(i64, String)>,
+    artifacts: Option<&mut RemoteCommitArtifacts>,
+) -> exn::Result<String, IoError> {
+    write_remote_metadata_and_hint_in(
+        &crate::object_store::ambient_io(),
+        store,
+        publish_root,
+        metadata,
+        version,
+        prior_meta_log,
+        artifacts,
+    )
+}
+
+pub(crate) fn write_remote_metadata_and_hint_in(
+    io: &crate::IoGlobalContext,
+    store: &OpenDalObjectStore,
+    publish_root: &str,
+    metadata: &IcebergTableMetadata,
+    version: u64,
+    prior_meta_log: Option<(i64, String)>,
     mut artifacts: Option<&mut RemoteCommitArtifacts>,
 ) -> exn::Result<String, IoError> {
     let meta_bytes = serialize_iceberg_metadata_json(metadata, prior_meta_log)?;
@@ -319,8 +342,7 @@ pub(crate) fn write_remote_metadata_and_hint(
             return Err(error);
         }
         RemoteMetadataPublish::Ambiguous(error) => {
-            crate::IoGlobalContext::current()
-                .retain_uncertain_uploads(keys.iter().flatten().map(String::as_str));
+            io.retain_uncertain_uploads(keys.iter().flatten().map(String::as_str));
             let snapshot_note = metadata
                 .current_snapshot_id
                 .map_or_else(String::new, |id| format!(" for snapshot_id={id}"));

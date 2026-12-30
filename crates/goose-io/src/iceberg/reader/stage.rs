@@ -56,6 +56,18 @@ impl IcebergTableSource {
         scan: crate::stage_scan::IcebergStageScan,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::from_stage_scan_for_host(host, io, name, schema, scan, credentials)
+    }
+
+    pub(crate) fn from_stage_scan_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        name: &str,
+        schema: Schema,
+        scan: crate::stage_scan::IcebergStageScan,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let check_file = |raw: &str| {
             resolve_checked_iceberg_location(
                 Path::new(&scan.table_dir),
@@ -211,6 +223,8 @@ impl IcebergTableSource {
         }
 
         Ok(Self {
+            host,
+            io,
             metadata_location: None,
             statistics: None,
             properties: HashMap::new(),

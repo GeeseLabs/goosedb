@@ -44,7 +44,8 @@ pub(crate) fn compact_sorted(
     keys: &SortSpec<'_>,
     rolling: &mut RollingPartWriter<'_, '_>,
 ) -> exn::Result<(), IoError> {
-    let budget = goose_ir::GlobalContext::current()
+    let budget = src
+        .host
         .memory_capacity_bytes()
         .map_or(64 << 20, |n| n / 32)
         .clamp(1 << 20, 128 << 20);

@@ -29,11 +29,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use commit::cleanup_aborted_remote_sink;
+pub use commit::cleanup_aborted_remote_sink_in;
 use commit::collect_and_validate_staged_files;
 use commit::collect_staged_layouts;
 use commit::commit_custom;
 pub use commit::commit_sink;
+pub use commit::commit_sink_in;
 pub use commit::prepare_remote_sink;
+pub use commit::prepare_remote_sink_in;
 use commit::publish_dataset;
 use commit::sweep_uncommitted_remote_run_objects;
 use commit::validate_partition_columns;
@@ -508,24 +511,32 @@ impl SinkConfig {
         Ok(())
     }
 
-    fn lookup_custom_driver(&self) -> Option<Arc<dyn crate::FormatDriver>> {
+    fn lookup_custom_driver_in(
+        &self,
+        io: &crate::IoGlobalContext,
+    ) -> Option<Arc<dyn crate::FormatDriver>> {
         let name = self.format.custom_driver()?;
         match &self.format_registry {
             Some(registry) => registry.resolve(name),
-            None => crate::IoGlobalContext::current()
-                .format_registry()
-                .get(name),
+            None => io.format_registry().get(name),
         }
     }
 
     pub(crate) fn resolve_custom_driver(
         &self,
     ) -> exn::Result<Option<Arc<dyn crate::FormatDriver>>, IoError> {
+        self.resolve_custom_driver_in(&crate::object_store::ambient_io())
+    }
+
+    pub(crate) fn resolve_custom_driver_in(
+        &self,
+        io: &crate::IoGlobalContext,
+    ) -> exn::Result<Option<Arc<dyn crate::FormatDriver>>, IoError> {
         if !self.is_custom() {
             return Ok(None);
         }
         let driver = self
-            .lookup_custom_driver()
+            .lookup_custom_driver_in(io)
             .ok_or_else(|| IoError::invalid_sql("Custom sink format driver is not registered"))?;
         if !crate::format_spi::legal_extension(driver.sink_file_extension()) {
             exn::bail!(IoError::invalid_sql("Invalid custom sink file extension"));
@@ -547,8 +558,12 @@ impl SinkConfig {
     }
 
     pub fn is_single_file_target(&self) -> bool {
+        self.is_single_file_target_in(&crate::object_store::ambient_io())
+    }
+
+    pub fn is_single_file_target_in(&self, io: &crate::IoGlobalContext) -> bool {
         let loc = self.target_location();
-        if let Some(driver) = self.lookup_custom_driver() {
+        if let Some(driver) = self.lookup_custom_driver_in(io) {
             return driver.is_single_file_sink_target(&loc);
         }
         let ext = std::path::Path::new(loc.trim_end_matches('/'))

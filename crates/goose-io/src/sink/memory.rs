@@ -257,6 +257,7 @@ pub(crate) type IcebergWriteLayouts = Mutex<VecDeque<(IcebergLayoutKey, IcebergL
 /// Resolves the layout for `key` once per sink run. Concurrent drivers of the run wait for the
 /// first resolution, and a failed one is retried by the next driver. A writer without a
 /// shared run ID resolves its own layout.
+#[cfg(feature = "test-utils")]
 pub(crate) fn shared_iceberg_write_layout(
     key: Option<IcebergLayoutKey>,
     resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,

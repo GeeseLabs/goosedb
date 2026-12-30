@@ -404,9 +404,11 @@ fn commit(
     positions: DmlPositions,
     execution: Execution<'_>,
 ) -> exn::Result<IcebergDmlReport, IoError> {
+    let io = crate::object_store::ambient_io();
     if let Some(target) = catalog {
-        let backend = CompactBackend::from_catalog(location, target, credentials)?;
-        return commit_with_backend(&backend, request, credentials, positions, execution);
+        let backend =
+            CompactBackend::from_catalog_in(Arc::clone(&io), location, target, credentials)?;
+        return commit_with_backend(&io, &backend, request, credentials, positions, execution);
     }
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
@@ -419,6 +421,7 @@ fn commit(
         let _lock = lock_sink_target(&local)?;
         validate_maintenance_layout(&local)?;
         return commit_with_backend(
+            &io,
             &CompactBackend::Local(local),
             request,
             credentials,
@@ -427,8 +430,8 @@ fn commit(
         );
     }
     let canonical = crate::canonicalize_remote_uri(location)?;
-    let backend = CompactBackend::from_location(&canonical, credentials)?;
-    commit_with_backend(&backend, request, credentials, positions, execution)
+    let backend = CompactBackend::from_location_in(Arc::clone(&io), &canonical, credentials)?;
+    commit_with_backend(&io, &backend, request, credentials, positions, execution)
 }
 
 /// Atomically commits row-level deletes and optional staged data files to a catalog-managed
@@ -488,6 +491,7 @@ fn manifest_eligible_for_retention(m: &ManifestListEntry, is_v3: bool) -> bool {
 }
 
 fn commit_with_backend(
+    io: &crate::IoGlobalContext,
     backend: &CompactBackend,
     request: IcebergDmlRequest,
     credentials: &StorageCredentials,
@@ -507,8 +511,7 @@ fn commit_with_backend(
         .filter_map(|s| s.remote_uri.clone())
         .collect();
     let retain_worker_uploads = || {
-        crate::IoGlobalContext::current()
-            .retain_uncertain_uploads(worker_remote_uris.iter().map(String::as_str));
+        io.retain_uncertain_uploads(worker_remote_uris.iter().map(String::as_str));
     };
 
     retry_overtaken(|| commit_once(backend, &request, credentials, &mut positions, &execution))
@@ -624,7 +627,8 @@ fn commit_once(
     // unvalidated URIs or overtaken stale replays cannot delete external or already-live objects.
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
+        CompactBackend::Remote { io, store, .. } => ManifestWriteGuard::remote_in(
+            Arc::clone(io),
             Arc::clone(store),
             RemoteCommitArtifacts::new(Arc::clone(store)),
             loaded_table.catalog_base,

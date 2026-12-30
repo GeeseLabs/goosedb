@@ -273,13 +273,30 @@ impl IcebergTableSource {
         kind: IcebergMetadataTable,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        let host = crate::object_store::ambient_host();
+        Self::open_metadata_table_location_for_host(
+            &host,
+            canonical_name,
+            location,
+            kind,
+            credentials,
+        )
+    }
+
+    /// Opens one of the five read-only Apache Iceberg metadata relations resolved against `host`.
+    pub fn open_metadata_table_location_for_host(
+        host: &goose_ir::GlobalContext,
+        canonical_name: &str,
+        location: &str,
+        kind: IcebergMetadataTable,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         let loaded =
             crate::iceberg::reader::open::load_table_metadata_at_location(location, &credentials)?;
         let table_dir = if loaded.table_dir.as_os_str().is_empty() {
             loaded.table_dir
         } else {
-            goose_ir::GlobalContext::current()
-                .absolute_path(&loaded.table_dir)
+            host.absolute_path(&loaded.table_dir)
                 .map_err(|e| crate::local_access_error(&loaded.table_dir, e))?
         };
         open_metadata_table_from_loaded(

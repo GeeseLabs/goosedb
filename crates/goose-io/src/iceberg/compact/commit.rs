@@ -88,6 +88,22 @@ pub fn cleanup_aborted_remote_compaction(
     run_id: &str,
     credentials: &StorageCredentials,
 ) {
+    cleanup_aborted_remote_compaction_in(
+        &crate::object_store::ambient_io(),
+        location,
+        base_snapshot_id,
+        run_id,
+        credentials,
+    );
+}
+
+pub fn cleanup_aborted_remote_compaction_in(
+    io: &crate::IoGlobalContext,
+    location: &str,
+    base_snapshot_id: i64,
+    run_id: &str,
+    credentials: &StorageCredentials,
+) {
     if !is_remote_uri(location) || validate_sink_run_id(run_id).is_err() {
         return;
     }
@@ -107,7 +123,7 @@ pub fn cleanup_aborted_remote_compaction(
         &table_loc,
         &format!("data/compact-{base_snapshot_id}-{run_id}"),
     );
-    if crate::IoGlobalContext::current().take_uncertain_uploads(&prefix) {
+    if io.take_uncertain_uploads(&prefix) {
         return;
     }
     let st = store.clone();
@@ -285,8 +301,9 @@ fn commit_data_compaction_once(
         .filter_map(|file| file.remote_uri.clone())
         .collect();
     let retain_worker_files = || {
-        crate::IoGlobalContext::current()
-            .retain_uncertain_uploads(worker_uris.iter().map(String::as_str));
+        if let CompactBackend::Remote { io, .. } = backend {
+            io.retain_uncertain_uploads(worker_uris.iter().map(String::as_str));
+        }
     };
     let base_moved = loaded_table.metadata.current_snapshot_id != Some(plan.base_snapshot_id)
         || loaded_table.prev_ver != plan.base_metadata_version;
@@ -294,10 +311,10 @@ fn commit_data_compaction_once(
     // owns the manifests and coordinator uploads created by that attempt.
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, .. } => {
+        CompactBackend::Remote { io, store, .. } => {
             let remote_artifacts = RemoteCommitArtifacts::new(Arc::clone(store));
             let base = loaded_table.catalog_base.take();
-            ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts, base)
+            ManifestWriteGuard::remote_in(Arc::clone(io), Arc::clone(store), remote_artifacts, base)
         }
     };
 
@@ -1028,7 +1045,8 @@ fn rewrite_manifests_once(
     let base_uri = metadata.location.clone();
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
+        CompactBackend::Remote { io, store, .. } => ManifestWriteGuard::remote_in(
+            Arc::clone(io),
             Arc::clone(store),
             RemoteCommitArtifacts::new(Arc::clone(store)),
             loaded_table.catalog_base.take(),

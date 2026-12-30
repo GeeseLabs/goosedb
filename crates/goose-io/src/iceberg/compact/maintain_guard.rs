@@ -408,6 +408,7 @@ pub(crate) fn verify_compaction_rowset_equivalence(
             store,
             obj_store,
             catalog,
+            ..
         } => {
             let local_dir = if crate::is_remote_uri(base_uri) {
                 PathBuf::new()
