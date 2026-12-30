@@ -233,14 +233,10 @@ fn binary_operator_pairs_build_the_expected_tree() {
     let levels: &[&[(&str, BinaryOperator)]] = &[
         &[("OR", Or)],
         &[("AND", And)],
+        &[("=", Eq), ("<>", NotEq), ("!=", NotEq)],
+        &[("<", Lt), ("<=", LtEq), (">", Gt), (">=", GtEq)],
         &[
-            ("=", Eq),
-            ("<>", NotEq),
-            ("!=", NotEq),
-            ("<", Lt),
-            ("<=", LtEq),
-            (">", Gt),
-            (">=", GtEq),
+            ("||", StringConcat),
             ("~", PGRegexMatch),
             ("~*", PGRegexIMatch),
             ("!~", PGRegexNotMatch),
@@ -260,7 +256,6 @@ fn binary_operator_pairs_build_the_expected_tree() {
             ("/", Divide),
             ("div", IntegerDivide),
             ("%", Modulo),
-            ("||", StringConcat),
         ],
     ];
     fn operator(expr: &Expr) -> (BinaryOperator, &Expr, &Expr) {
@@ -436,10 +431,32 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
     // The operand's original text checks the binding on both sides of the operator.
     for (input, root_kind, operand) in [
         ("NOT x IS NULL", "unary", "x IS NULL"),
+        (
+            "NOT EXISTS (SELECT 1) IS NULL",
+            "unary",
+            "EXISTS (SELECT 1) IS NULL",
+        ),
+        (
+            "NOT EXISTS (SELECT 1)::BOOL",
+            "unary",
+            "EXISTS (SELECT 1)::BOOL",
+        ),
         ("NOT x AND y", "binary", "NOT x"),
         ("x = y IS NULL", "is-null", "x = y"),
         ("x IS NULL OR y", "binary", "x IS NULL"),
-        ("x = y LIKE z", "like", "x = y"),
+        ("x = y LIKE z", "rhs", "y LIKE z"),
+        (
+            "x NOT ILIKE y ESCAPE z = b",
+            "binary",
+            "x NOT ILIKE y ESCAPE z",
+        ),
+        ("'abc' LIKE 'a%' = TRUE", "binary", "'abc' LIKE 'a%'"),
+        (
+            "FALSE = TRUE IN (TRUE, FALSE)",
+            "rhs",
+            "TRUE IN (TRUE, FALSE)",
+        ),
+        ("x < y NOT BETWEEN a AND b", "rhs", "y NOT BETWEEN a AND b"),
         ("x LIKE y IS NULL", "is-null", "x LIKE y"),
         ("x LIKE y + z", "like-pattern", "y + z"),
         ("x NOT ILIKE y ESCAPE z", "escape", "z"),
@@ -451,6 +468,10 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
         ),
         ("x IN (y,z) = b", "binary", "x IN (y,z)"),
         ("x + y NOT IN (z)", "in", "x + y"),
+        ("2 IN ((SELECT 1) UNION ALL SELECT 2)", "subquery", "2"),
+        ("2 NOT IN ((SELECT 1) INTERSECT SELECT 2)", "subquery", "2"),
+        ("2 IN ((SELECT 1) EXCEPT SELECT 2)", "subquery", "2"),
+        ("2 IN ((SELECT 1), 2)", "list", "2"),
         ("x IS NOT DISTINCT FROM y + z", "distinct-rhs", "y + z"),
         ("-x::INT", "unary", "x::INT"),
         ("(-x)::INT", "cast", "(-x)"),
@@ -472,7 +493,23 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
             ("unary", ExprKind::UnaryOp { expr, .. })
             | ("binary", ExprKind::BinaryOp { left: expr, .. })
             | ("is-null", ExprKind::IsNull(expr))
-            | ("like", ExprKind::Like { expr, .. })
+            | ("rhs", ExprKind::BinaryOp { right: expr, .. })
+            | (
+                "subquery",
+                ExprKind::In {
+                    expr,
+                    target: InTarget::Subquery(_),
+                    ..
+                },
+            )
+            | (
+                "list",
+                ExprKind::In {
+                    expr,
+                    target: InTarget::List(_),
+                    ..
+                },
+            )
             | ("like-pattern", ExprKind::Like { pattern: expr, .. })
             | (
                 "escape",
@@ -497,6 +534,16 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
         };
         let span = child.span.unwrap();
         assert_eq!(&sql[span.start..span.end], operand, "{sql}");
+    }
+}
+
+#[test]
+fn temporal_types_round_trip_explicit_zone_qualifiers() {
+    for ty in ["TIME", "TIMESTAMP(6)"] {
+        for suffix in ["", " WITH TIME ZONE", " WITHOUT TIME ZONE"] {
+            let original = parse_data_type(&format!("{ty}{suffix}")).unwrap();
+            assert_eq!(parse_data_type(&original.to_string()).unwrap(), original);
+        }
     }
 }
 

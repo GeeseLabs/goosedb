@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use goose_ir::ErrorCode;
 use goose_sample::*;
 use goose_vector::QueryDeadline;
@@ -88,6 +91,29 @@ fn zero_scale_serializes_identically_with_either_sign() {
 }
 
 #[test]
+fn sample_stage_preserves_scale_at_a_row_rounding_boundary() {
+    let sf = 0.10000233333333333;
+    let source = SampleTableSource::new("orders", SampleDataset::Tpch, "orders", sf, 1).unwrap();
+    let payload = source.encode_stage_source(&[]).unwrap().unwrap();
+    let worker = decode_stage_source("orders", &payload).unwrap();
+    assert_eq!(source.generated_rows(), 150_004);
+    assert_eq!(worker.estimated_row_count(), source.estimated_row_count());
+    assert_eq!(worker.encode_stage_source(&[]).unwrap().unwrap(), payload);
+}
+
+#[test]
+fn sample_stage_accepts_legacy_numeric_scale() {
+    let json = br#"{"Sample":{"dataset":"tpch","table":"orders","scale_factor":0.5,"seed":1}}"#;
+    let mut body = (json.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(json);
+    let worker = decode_stage_source_body("orders", &body).unwrap();
+    assert_eq!(
+        worker.estimated_row_count().unwrap().costing_value(),
+        750_000
+    );
+}
+
+#[test]
 fn sample_projection_budgets_and_stage_roundtrip() {
     let source = SampleTableSource::new(
         "orders",
@@ -131,6 +157,15 @@ fn sample_projection_budgets_and_stage_roundtrip() {
     }
     {
         let _guard = QueryDeadline::after_ms(Some(0)).enter();
+        assert_eq!(
+            source.read_morsel(&morsels[2], 256).unwrap_err().code,
+            ErrorCode::Timeout
+        );
+    }
+    {
+        let _guard = ScanByteBudget::default()
+            .with_cancellation(Arc::new(AtomicBool::new(true)))
+            .enter();
         assert_eq!(
             source.read_morsel(&morsels[2], 256).unwrap_err().code,
             ErrorCode::Cancelled

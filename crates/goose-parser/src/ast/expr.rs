@@ -137,6 +137,13 @@ impl fmt::Display for DataType {
         if self.unsigned {
             f.write_str(" UNSIGNED")?;
         }
+        if let Some(with_zone) = self.time_zone {
+            f.write_str(if with_zone {
+                " WITH TIME ZONE"
+            } else {
+                " WITHOUT TIME ZONE"
+            })?;
+        }
         Ok(())
     }
 }

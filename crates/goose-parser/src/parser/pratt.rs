@@ -26,12 +26,12 @@ use super::input::comma1;
 use super::input::match_text;
 use super::input::production;
 use super::query;
-use super::query_start;
 use crate::ast::BinaryOperator;
 use crate::ast::CastKind;
 use crate::ast::Expr;
 use crate::ast::ExprKind;
 use crate::ast::InTarget;
+use crate::ast::UnaryOperator;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Precedence {
@@ -39,8 +39,10 @@ pub(super) enum Precedence {
     Or,
     And,
     Is,
-    Like,
+    Equality,
     Comparison,
+    Predicate,
+    Other,
     BitOr,
     BitXor,
     BitAnd,
@@ -72,14 +74,14 @@ fn operator(i: Grammar<'_>) -> Option<(Precedence, Operator, usize)> {
     };
     let len = 1 + usize::from(negated);
     if op.word("BETWEEN") {
-        return Some((Precedence::Comparison, Operator::Between(negated), len));
+        return Some((Precedence::Predicate, Operator::Between(negated), len));
     }
     if op.word("IN") {
-        return Some((Precedence::Comparison, Operator::In(negated), len));
+        return Some((Precedence::Predicate, Operator::In(negated), len));
     }
     if op.word("LIKE") || op.word("ILIKE") {
         return Some((
-            Precedence::Like,
+            Precedence::Predicate,
             Operator::Like {
                 negated,
                 insensitive: op.word("ILIKE"),
@@ -124,12 +126,24 @@ impl Grammar<'_> {
     fn expr_until(&mut self, floor: Precedence, pivot_key: bool) -> Result<Expr> {
         self.nested(|p| {
             let start = p.pos;
-            let mut kind = p.accept(expression::prefix)?;
+            let mut left: Expr = if p.eat("NOT") {
+                let mut operand = p.expr_until(Precedence::And, pivot_key)?;
+                // Fold NOT EXISTS only after tighter operators have bound.
+                if let ExprKind::Exists { negated, .. } = &mut operand.kind {
+                    *negated = !*negated;
+                    operand
+                } else {
+                    ExprKind::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(operand),
+                    }
+                    .into()
+                }
+            } else {
+                p.accept(expression::prefix)?.into()
+            };
             loop {
-                let left = Expr {
-                    kind,
-                    span: Some(p.span_from(start)),
-                };
+                left.span = Some(p.span_from(start));
                 let Some((binding, op, len)) = operator(*p).filter(|(b, _, _)| *b > floor) else {
                     if p.at("->>") {
                         return Err(p.error(
@@ -152,7 +166,7 @@ impl Grammar<'_> {
                     return Ok(left);
                 }
                 p.pos += len;
-                kind = p.apply_operator(left, binding, op, pivot_key)?;
+                left = p.apply_operator(left, binding, op, pivot_key)?.into();
             }
         })
     }
@@ -246,11 +260,14 @@ impl Grammar<'_> {
                 }
             }
             Operator::In(negated) => {
-                let query = query::query;
-                let sub =
-                    rule! {&#query_start ~ ^#query}.map(|(_, q)| InTarget::Subquery(Box::new(q)));
-                let list = comma1(expr, true).map(InTarget::List);
-                let (_, target, _) = self.accept(rule! {"(" ~ ^(#sub | #list) ~ ^")"})?;
+                let target = production(|p| {
+                    if starts_with_query(*p) {
+                        Ok(InTarget::Subquery(Box::new(p.accept(query::query)?)))
+                    } else {
+                        p.accept(comma1(expr, true)).map(InTarget::List)
+                    }
+                });
+                let (_, target, _) = self.accept(rule! {"(" ~ ^#target ~ ^")"})?;
                 ExprKind::In {
                     expr: left,
                     target,
@@ -262,10 +279,7 @@ impl Grammar<'_> {
                 insensitive,
             } => {
                 let pattern = Box::new(self.expr_until(binding, pivot_key)?);
-                let escape = production(|p| {
-                    p.expr_until(Precedence::Comparison, pivot_key)
-                        .map(Box::new)
-                });
+                let escape = production(|p| p.expr_until(binding, pivot_key).map(Box::new));
                 let escape_char = self.accept(rule! {("ESCAPE" ~ ^#escape)?})?.map(|(_, v)| v);
                 if insensitive {
                     ExprKind::ILike {
@@ -291,16 +305,17 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
     Some(match t {
         _ if t.eq_ignore_ascii_case("OR") => (Precedence::Or, BinaryOperator::Or),
         _ if t.eq_ignore_ascii_case("AND") => (Precedence::And, BinaryOperator::And),
-        "=" => (Precedence::Comparison, BinaryOperator::Eq),
-        "<>" | "!=" => (Precedence::Comparison, BinaryOperator::NotEq),
+        "=" => (Precedence::Equality, BinaryOperator::Eq),
+        "<>" | "!=" => (Precedence::Equality, BinaryOperator::NotEq),
         "<" => (Precedence::Comparison, BinaryOperator::Lt),
         "<=" => (Precedence::Comparison, BinaryOperator::LtEq),
         ">" => (Precedence::Comparison, BinaryOperator::Gt),
         ">=" => (Precedence::Comparison, BinaryOperator::GtEq),
-        "~" => (Precedence::Comparison, BinaryOperator::PGRegexMatch),
-        "~*" => (Precedence::Comparison, BinaryOperator::PGRegexIMatch),
-        "!~" => (Precedence::Comparison, BinaryOperator::PGRegexNotMatch),
-        "!~*" => (Precedence::Comparison, BinaryOperator::PGRegexNotIMatch),
+        "~" => (Precedence::Other, BinaryOperator::PGRegexMatch),
+        "~*" => (Precedence::Other, BinaryOperator::PGRegexIMatch),
+        "!~" => (Precedence::Other, BinaryOperator::PGRegexNotMatch),
+        "!~*" => (Precedence::Other, BinaryOperator::PGRegexNotIMatch),
+        "||" => (Precedence::Other, BinaryOperator::StringConcat),
         "|" => (Precedence::BitOr, BinaryOperator::BitwiseOr),
         "^" | "#" => (Precedence::BitXor, BinaryOperator::BitwiseXor),
         "&" => (Precedence::BitAnd, BinaryOperator::BitwiseAnd),
@@ -312,50 +327,59 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
         "/" => (Precedence::Product, BinaryOperator::Divide),
         _ if t.eq_ignore_ascii_case("DIV") => (Precedence::Product, BinaryOperator::IntegerDivide),
         "%" => (Precedence::Product, BinaryOperator::Modulo),
-        "||" => (Precedence::Product, BinaryOperator::StringConcat),
         _ => return None,
     })
 }
 
-fn starts_with_query(mut input: Grammar<'_>) -> bool {
-    while input.tokens.get(input.pos).is_some_and(|t| t.text == "(") {
-        let mut depth = 1usize;
-        let mut close = input.pos + 1;
-        while let Some(tok) = input.tokens.get(close) {
-            if tok.text == "(" {
-                depth += 1;
-            } else if tok.text == ")" {
-                depth -= 1;
-                if depth == 0 {
-                    break;
+pub(super) fn starts_with_query(input: Grammar<'_>) -> bool {
+    let mut pos = input.pos;
+    let mut opens = 0usize;
+    while input.tokens.get(pos).is_some_and(|t| t.text == "(") {
+        opens += 1;
+        pos += 1;
+    }
+    if !input
+        .tokens
+        .get(pos)
+        .is_some_and(|t| t.word("SELECT") || t.word("WITH") || t.word("VALUES") || t.word("FROM"))
+    {
+        return false;
+    }
+    if opens == 0 {
+        return true;
+    }
+    let mut depth = opens;
+    let mut remaining_opens = opens;
+    while let Some(tok) = input.tokens.get(pos) {
+        if tok.text == "(" {
+            depth += 1;
+        } else if tok.text == ")" {
+            depth -= 1;
+            if depth < remaining_opens {
+                let mut suffix = input;
+                suffix.pos = pos + 1;
+                let valid_query_suffix = input.tokens.get(pos + 1).is_some_and(|t| {
+                    t.text == ")"
+                        || t.word("HAVING")
+                        || t.word("QUALIFY")
+                        || t.word("EXTEND")
+                        || t.word("SET")
+                        || t.word("DROP")
+                        || t.word("RENAME")
+                        || t.word("PIVOT")
+                        || t.word("UNPIVOT")
+                        || query::starts_scope_clause(suffix)
+                });
+                if !valid_query_suffix {
+                    return false;
+                }
+                remaining_opens = depth;
+                if remaining_opens == 0 {
+                    return true;
                 }
             }
-            close += 1;
         }
-        if depth != 0 {
-            return false;
-        }
-        let mut suffix = input;
-        suffix.pos = close + 1;
-        let valid_query_suffix = input.tokens.get(close + 1).is_some_and(|t| {
-            t.text == ")"
-                || t.word("HAVING")
-                || t.word("QUALIFY")
-                || t.word("EXTEND")
-                || t.word("SET")
-                || t.word("DROP")
-                || t.word("RENAME")
-                || t.word("PIVOT")
-                || t.word("UNPIVOT")
-                || query::starts_scope_clause(suffix)
-        });
-        if !valid_query_suffix {
-            return false;
-        }
-        input.pos += 1;
+        pos += 1;
     }
-    input
-        .tokens
-        .get(input.pos)
-        .is_some_and(|t| t.word("SELECT") || t.word("WITH") || t.word("VALUES") || t.word("FROM"))
+    false
 }
