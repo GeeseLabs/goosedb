@@ -267,7 +267,6 @@ pub struct ExecutionContext<'a> {
     pub(crate) stage_can_subdivide_scan_ranges: bool,
     /// Shared split enumeration policy for distributed scans.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
     #[cfg(not(feature = "test-utils"))]
     pub(crate) stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
