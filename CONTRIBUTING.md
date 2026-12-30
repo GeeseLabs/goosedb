@@ -117,7 +117,21 @@ GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench
 cargo bench -p goose-exec --features bench-internals --bench operators -- --ignored ds04
 ```
 
-The default operator run measures global aggregates, dictionary grouping and 20 million probe keys. The `global` group replays 64 batches of 4,096 rows per sample. In `nullable`, every non-null boolean is true, so `ANY_VALUE` and `BOOL_OR` can finish early while `BOOL_AND` must inspect all valid values. In `extrema`, `ARG_MIN` and `ARG_MAX` use ascending floating-point keys and integer payloads with different null masks.
+Use the [lane IR benchmarks](crates/goose-exec/benches/operators/lane_ir.rs) to separate compilation from execution.
+
+```sh
+cargo bench -p goose-exec --features bench-internals --bench operators -- lane_ir
+GOOSE_BENCH_STATS=1 cargo bench -p goose-exec --features bench-internals --bench operators -- --test lane_ir
+cargo bench -p goose-exec --features bench-internals --bench operators -- --ignored lane_ir::batch_size
+```
+
+- `lower` turns a prebound expression DAG and optional predicate into one register program. The timer includes schema cloning and program finalization. Type checking and input construction run before timing.
+- `eval_tile_batch` runs that program with reusable registers. It checks selected rows, validity and values against the ordinary evaluator before timing. One iteration processes a 4,096-row input in 64-row tiles. Throughput counts active input rows, including rows rejected by a filter. `Gather` selects every eighth row, so it processes 512 rows. `Dictionary` uses the same logical input as `Dense`.
+- `materialize` and `whole_batch` run the same precompiled projection through the tile interpreter and the whole-column evaluator, respectively. They exercise each backend directly, independent of dispatch in the standalone operator. Both include memory accounting and dropping the result. Throughput counts input rows. `Single` and `Aliases` project one or eight copies of a nullable sum into a single shared buffer. `AllOutputs` returns a non-null sum `s = x + y`, `s * 2` and `s + 3`. `InternalSum` returns only the last two, so the sum can stay in a register.
+
+`GOOSE_BENCH_STATS=1` prints per-case register and instruction counts, result hashes and peak reservations to stderr. Smoke mode uses 65 rows to exercise a partial tile. The opt-in `batch_size` group always uses its ten explicit sizes from 65 to 16,384 rows. It measures `AllOutputs` on each backend to show where whole-column evaluation starts to pay off on your machine. Compare timings only with matching inputs, hashes, compiler settings and thread counts.
+
+The default operator run also measures global aggregates, dictionary grouping and 20 million probe keys. The `global` group replays 64 batches of 4,096 rows per sample. In `nullable`, every non-null boolean is true, so `ANY_VALUE` and `BOOL_OR` can finish early while `BOOL_AND` must inspect all valid values. In `extrema`, `ARG_MIN` and `ARG_MAX` use ascending floating-point keys and integer payloads with different null masks.
 
 In `packed_rows`, block size 0 selects the scalar reference and 32 and 64 select block probes. The smoke command checks every configuration with smaller inputs. Leave `GOOSE_BENCH_SMOKE` unset for measurements.
 

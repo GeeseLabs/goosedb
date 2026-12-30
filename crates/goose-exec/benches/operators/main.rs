@@ -17,6 +17,7 @@
 mod dictionary;
 mod expr_eval;
 mod global;
+mod lane_ir;
 mod probe;
 mod selection;
 
