@@ -165,6 +165,7 @@ pub struct DeferredSegmentAbort {
 
 /// Resources shared by database instances derived from one host.
 pub(crate) struct IoGlobalServices {
+    pub(crate) cores: usize,
     workers: usize,
     io_runtime: OnceLock<Arc<IoRuntime>>,
     spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
@@ -181,6 +182,7 @@ impl GlobalService for IoGlobalServices {
 
     fn new(limits: &RuntimeLimits) -> Self {
         Self {
+            cores: limits.cores.max(1),
             workers: workers_for(limits.cores, limits.memory),
             io_runtime: OnceLock::new(),
             spill_io_pool: OnceLock::new(),
@@ -320,6 +322,10 @@ impl IoGlobalContext {
     }
     pub fn format_registry(&self) -> &Arc<crate::FormatRegistry> {
         &self.format_registry
+    }
+
+    pub(crate) fn available_parallelism(&self) -> usize {
+        self.services.cores
     }
 
     async fn admit_read(
