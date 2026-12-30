@@ -179,7 +179,7 @@ pub(crate) fn sender_for_tenant(
                 let compress = charge
                     .try_grow(encoder.encoded_bytes().saturating_mul(3))
                     .is_ok();
-                let bytes = encoder.finish_maybe_compressed(compress);
+                let bytes = goose_format::finish_wire_chunk(encoder, compress);
                 charge.try_resize(bytes.capacity())?;
                 if count == 1 || bytes.len() <= TARGET_BYTES {
                     break Some(bytes);

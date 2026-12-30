@@ -14,6 +14,9 @@
 
 use std::sync::Arc;
 
+use goose_format::MAX_DECOMPRESSED_CHUNK_BYTES;
+use goose_format::decode_wire_chunk;
+use goose_format::encode_wire_chunk_compressed;
 use goose_io::SinkRuntime;
 use goose_io::WorkerStorageProvider;
 use goose_io::credentials::StorageCredentials;
@@ -27,9 +30,7 @@ use goose_ir::SinkSpec;
 use goose_vector::COMPRESSED_CHUNK_FLAG;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk_compressed;
 
 #[test]
 fn named_iceberg_workers_receive_only_the_table_prefix() {
@@ -295,7 +296,6 @@ fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
 
 #[test]
 fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
-    ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("tag", DataType::Utf8, false),
@@ -320,7 +320,7 @@ fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
     .unwrap();
 
     let raw_wire = encode_row_vector_chunk(std::slice::from_ref(&batch));
-    let comp_wire = encode_row_vector_chunk_compressed(std::slice::from_ref(&batch));
+    let comp_wire = encode_wire_chunk_compressed(std::slice::from_ref(&batch));
     let header = u32::from_le_bytes(comp_wire[0..4].try_into().unwrap());
     assert_ne!(header & COMPRESSED_CHUNK_FLAG, 0);
     assert!(
@@ -329,7 +329,7 @@ fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
         comp_wire.len(),
         raw_wire.len()
     );
-    let decoded = decode_row_vector_chunk(&comp_wire).unwrap();
+    let decoded = decode_wire_chunk(&comp_wire).unwrap();
     assert_eq!(decoded.len(), 1);
     assert_eq!(decoded[0], batch);
 
@@ -338,7 +338,7 @@ fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
     let over_cap = (MAX_DECOMPRESSED_CHUNK_BYTES as u32) + 1;
     zip_bomb[4..8].copy_from_slice(&over_cap.to_le_bytes());
     assert_eq!(
-        decode_row_vector_chunk(&zip_bomb).unwrap_err().code,
+        decode_wire_chunk(&zip_bomb).unwrap_err().code,
         ErrorCode::DataCorruption
     );
 }

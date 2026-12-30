@@ -52,9 +52,7 @@ fn chunk(worker: &WorkerNode) -> ExchangeDirectory {
     for _ in 0..3 {
         encoder.try_push(&batch).unwrap();
     }
-    writer
-        .append_wire(0, Arc::new(encoder.finish_maybe_compressed(false)))
-        .unwrap();
+    writer.append_wire(0, Arc::new(encoder.finish())).unwrap();
     writer.add_rows(192);
     ExchangeDirectory::from_tables(1, 1, vec![(worker.addr(), writer.seal().unwrap())]).unwrap()
 }

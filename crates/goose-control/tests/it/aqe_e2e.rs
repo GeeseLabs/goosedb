@@ -33,7 +33,6 @@ use goose_exec::config::DispatchEvent;
 use goose_exec::config::DispatchObserver;
 use goose_exec::metrics::AqeCounters;
 use goose_exec::metrics::ExecutionProfile;
-use goose_io::ensure_wire_chunk_compression;
 use goose_io::io_storage_provider_with_spill_dir;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -508,7 +507,6 @@ fn write_spill_join_agg_inputs(dir: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn aqe_elides_probe_exchange_and_repeated_queries_keep_the_same_plan() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe");
 
     // Selective build side triggers runtime Dynamic Broadcast Join + probe-shuffle elision.
@@ -602,7 +600,6 @@ fn aqe_elides_probe_exchange_and_repeated_queries_keep_the_same_plan() {
 
 #[test]
 fn aqe_broadcast_promotes_small_build_and_declines_oversized_or_medium_build() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_bcast_matrix");
     let (small_probe, large_probe, med_build) = write_medium_broadcast_inputs(dir.path());
     let tables = vec![
@@ -701,7 +698,6 @@ fn aqe_broadcast_promotes_small_build_and_declines_oversized_or_medium_build() {
 
 #[test]
 fn aqe_broadcast_unknown_probe_cardinality_baseline_regression() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_bcast_unknown_probe");
     let (_, _, med_build) = write_medium_broadcast_inputs(dir.path());
     let csv_probe = dir.path().join("unknown_probe.csv");
@@ -766,7 +762,6 @@ fn aqe_broadcast_unknown_probe_cardinality_baseline_regression() {
 
 #[test]
 fn aqe_swap_build_sides_reverses_misestimated_join_with_nulls_and_duplicate_column_names() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_swap_build");
     let (p_path, b_path) = write_build_swap_inputs(dir.path());
     let tables = vec![("p_side", p_path), ("b_side", b_path)];
@@ -854,7 +849,6 @@ fn aqe_swap_build_sides_reverses_misestimated_join_with_nulls_and_duplicate_colu
 
 #[test]
 fn aqe_bucket_coalescing_releases_idle_workers_across_transports() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_coalesce");
     let (p_path, b_path) = write_aqe_join_inputs(dir.path());
     let shuffle_dir = dir.path().join("obj_shuffle");
@@ -928,7 +922,6 @@ fn aqe_bucket_coalescing_releases_idle_workers_across_transports() {
 
 #[test]
 fn aqe_skew_split_balances_hot_buckets_across_join_types_and_transports() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_skew");
     let (probe_path, build_path, probe_rows) = write_skew_inputs(dir.path());
     let shuffle_dir = dir.path().join("obj_shuffle");
@@ -1031,7 +1024,6 @@ fn aqe_skew_split_balances_hot_buckets_across_join_types_and_transports() {
 
 #[test]
 fn aqe_stacked_skew_split_and_bucket_coalescing_in_multi_stage_query() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_stacked_skew_coalesce");
     let (probe_path, build_path, _) = write_skew_inputs(dir.path());
     let shuffle_dir = dir.path().join("obj_shuffle");
@@ -1095,7 +1087,6 @@ fn aqe_stacked_skew_split_and_bucket_coalescing_in_multi_stage_query() {
 
 #[test]
 fn aqe_stacked_broadcast_promotion_build_swap_and_coalescing() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_stacked_combo");
     let (p_path, b_path) = write_build_swap_inputs(dir.path());
     let dim_path = dir.path().join("tiny_dim.parquet");
@@ -1186,7 +1177,6 @@ fn aqe_stacked_broadcast_promotion_build_swap_and_coalescing() {
 
 #[test]
 fn aqe_small_leaf_collapse_dispatches_single_fragment_with_parity() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_small_leaf");
     let dim_path = dir.path().join("dim.parquet");
     let fact_path = dir.path().join("fact.parquet");
@@ -1277,7 +1267,6 @@ fn aqe_small_leaf_collapse_dispatches_single_fragment_with_parity() {
 
 #[test]
 fn aqe_stage_execution_modes_and_transports_match_single_worker_oracle() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_mode_transport_matrix");
     let (probe_path, build_path) = write_aqe_join_inputs(dir.path());
     let (swap_p, swap_b) = write_build_swap_inputs(dir.path());
@@ -1399,7 +1388,6 @@ fn aqe_stage_execution_modes_and_transports_match_single_worker_oracle() {
 
 #[test]
 fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_tight_spill");
     let (fact_path, dim_path) = write_spill_join_agg_inputs(dir.path());
     let shuffle_dir = dir.path().join("obj_shuffle");
@@ -1490,7 +1478,6 @@ fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
 
 #[test]
 fn aqe_tight_memory_caps_broadcast_promotion_budget() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_mem_cap_bcast");
     let (_, large_probe, med_build) = write_medium_broadcast_inputs(dir.path());
     let tables = vec![("large_probe", large_probe), ("med_build", med_build)];
@@ -1576,7 +1563,6 @@ fn aqe_tight_memory_caps_broadcast_promotion_budget() {
 
 #[test]
 fn aqe_disabled_produces_zero_aqe_counters_and_matches_oracle() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_disabled");
     let (probe_path, build_path) = write_aqe_join_inputs(dir.path());
     let (swap_p, swap_b) = write_build_swap_inputs(dir.path());
@@ -1647,7 +1633,6 @@ fn aqe_disabled_produces_zero_aqe_counters_and_matches_oracle() {
 
 #[test]
 fn aqe_handles_empty_build_empty_probe_and_all_null_keys_with_parity() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_empty_null");
     let (probe_path, build_path) = write_aqe_join_inputs(dir.path());
     let all_null_path = dir.path().join("all_null.parquet");
@@ -1762,7 +1747,6 @@ fn aqe_handles_empty_build_empty_probe_and_all_null_keys_with_parity() {
 
 #[test]
 fn auto_stage_mode_isolates_tight_memory_unlocks_aqe_and_preserves_light_pipelines() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("auto_stage_gate");
     let (fact_path, _) = write_spill_join_agg_inputs(dir.path());
     let (skew_p, skew_b, _) = write_skew_inputs(dir.path());
@@ -2047,7 +2031,6 @@ fn write_nested_zipf_skew_inputs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, Path
 
 #[test]
 fn aqe_skew_split_nested_stages_zipf_parity() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe_nested_skew_zipf");
     let (probe_path, build1_path, build2_path, dim_path) =
         write_nested_zipf_skew_inputs(dir.path());

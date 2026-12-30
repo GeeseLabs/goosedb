@@ -3128,7 +3128,6 @@ fn distributed_rollup_partial_matches_local_with_dictionary_build_keys() {
 
 #[test]
 fn shuffle_wire_compression_policy_toggles_lz4_and_preserves_parity() {
-    goose_io::ensure_wire_chunk_compression();
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("tag", DataType::Utf8, false),

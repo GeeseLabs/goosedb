@@ -16,7 +16,6 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ShuffleMode;
 use goose_exec::StageExecutionMode;
-use goose_io::ensure_wire_chunk_compression;
 use goose_io::io_storage_provider_with_spill_dir;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -39,7 +38,6 @@ use crate::worker_fixture::start_worker;
 
 #[test]
 fn iceberg_join_merges_shared_and_worker_local_file_pruning() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("iceberg-worker-pruning");
     let config = ExecutionConfig {
         num_drivers: 1,
@@ -95,7 +93,6 @@ fn iceberg_join_merges_shared_and_worker_local_file_pruning() {
 
 #[test]
 fn union_branches_complete_default_groups_on_their_own_exchange_owners() {
-    ensure_wire_chunk_compression();
     let config = ExecutionConfig {
         num_drivers: 1,
         aqe_enabled: false,
@@ -146,7 +143,6 @@ fn union_branches_complete_default_groups_on_their_own_exchange_owners() {
 
 #[test]
 fn spillable_shuffle_queue_and_exchange_stream_under_tight_inbox_limit() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("inbox_spill");
     let left_path = dir.path().join("left.parquet");
     let right_path = dir.path().join("right.parquet");
@@ -282,7 +278,6 @@ fn spillable_shuffle_queue_and_exchange_stream_under_tight_inbox_limit() {
 
 #[test]
 fn inter_stage_aqe_dynamic_broadcast_coalescing_and_skew_split() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("aqe");
 
     // 3a: Selective build side triggers runtime Dynamic Broadcast Join + probe-shuffle elision.
@@ -648,7 +643,6 @@ fn inter_stage_aqe_dynamic_broadcast_coalescing_and_skew_split() {
 
 #[test]
 fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("pipeline_overlap");
     let overlap_path = dir.path().join("overlap.parquet");
     let schema = Schema::new(vec![
@@ -895,7 +889,6 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
 
 #[test]
 fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_direct() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("auto_shuffle_offload");
     let shuffle_dir = dir.path().join("shuffle_store");
     let shuffle_uri = format!("file://{}", shuffle_dir.display());
@@ -1160,7 +1153,6 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
 
 #[test]
 fn object_store_two_tier_shuffle_coalescing_4w_e2e_parity_and_cleanup() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("obj_two_tier_coalesce");
     let shuffle_dir = dir.path().join("shuffle_store");
     let shuffle_uri = format!("file://{}", shuffle_dir.display());
@@ -1260,7 +1252,6 @@ fn object_store_two_tier_shuffle_coalescing_4w_e2e_parity_and_cleanup() {
 
 #[test]
 fn streaming_distributed_global_order_by_uses_sampled_range_parallel_sort() {
-    ensure_wire_chunk_compression();
     let dir = TestDir::new("stream_global_sort");
     let path = dir.path().join("unsorted.parquet");
     let schema = Schema::new(vec![

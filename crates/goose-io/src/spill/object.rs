@@ -202,7 +202,6 @@ impl ObjectStoreSpillRuntime {
         policy: SpillUploadPolicy,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
-        crate::storage_provider::ensure_wire_chunk_compression();
         let trimmed = root_uri.trim_end_matches('/');
         let generation = crate::sink::lock::new_run_id_for_host(&host);
         let prefix = format!("{trimmed}/spill/v1/{generation}");

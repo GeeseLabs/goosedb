@@ -25,7 +25,10 @@ use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
+use goose_vector::RowVector;
+use goose_vector::RowVectorChunkEncoder;
 use goose_vector::VectorError;
+use goose_vector::WireChunkCompression;
 use goose_vector::WireColumnCodec;
 use goose_vector::WireColumnEncoding;
 
@@ -340,6 +343,86 @@ fn decode_u64_for_wire(
         values: buf.freeze(),
         nulls,
     })
+}
+
+/// Upper bound (`256 MiB`) on decompressed wire chunk size to reject corrupt or malicious headers.
+pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+/// `lz4_flex`-backed [`WireChunkCompression`] codec shared across execution, distributed
+/// exchange, and storage layers without global runtime registration.
+#[derive(Debug, Default)]
+pub struct Lz4WireChunkCompression;
+
+impl WireChunkCompression for Lz4WireChunkCompression {
+    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        if raw.is_empty() || raw.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+            return None;
+        }
+        Some(lz4_flex::block::compress(raw))
+    }
+
+    fn decompress(&self, src: &[u8], uncompressed_len: usize) -> exn::Result<Vec<u8>, VectorError> {
+        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+            )));
+        }
+        let mut out = vec![0u8; uncompressed_len];
+        self.decompress_into(src, &mut out)?;
+        Ok(out)
+    }
+
+    fn decompress_into(&self, src: &[u8], dst: &mut [u8]) -> exn::Result<(), VectorError> {
+        let uncompressed_len = dst.len();
+        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+            )));
+        }
+        let written = lz4_flex::block::decompress_into(src, dst).map_err(|e| {
+            exn::Exn::new(VectorError::data_corruption(format!(
+                "LZ4 wire chunk decompression failed: {e}"
+            )))
+        })?;
+        if written != uncompressed_len {
+            exn::bail!(VectorError::data_corruption(format!(
+                "LZ4 wire chunk decompressed {written} bytes, expected {uncompressed_len}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Finalizes a [`RowVectorChunkEncoder`], applying outer LZ4 compression via
+/// [`Lz4WireChunkCompression`] when `compress` is `true` and beneficial.
+#[inline]
+pub fn finish_wire_chunk(encoder: RowVectorChunkEncoder, compress: bool) -> Vec<u8> {
+    encoder.finish_with_compression(compress.then_some(&Lz4WireChunkCompression))
+}
+
+/// Decodes a wire `RowVector` chunk using `goose-format`'s static column and LZ4 block codecs.
+pub fn decode_wire_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, VectorError> {
+    goose_vector::decode_row_vector_chunk_with_codecs(
+        data,
+        Some(&FormatWireColumnCodec),
+        Some(&Lz4WireChunkCompression),
+    )
+}
+
+/// Encodes `batches` into a compressed wire `RowVector` chunk using [`Lz4WireChunkCompression`].
+pub fn try_encode_wire_chunk_compressed(
+    batches: &[RowVector],
+) -> exn::Result<Vec<u8>, VectorError> {
+    let mut chunk = RowVectorChunkEncoder::default();
+    for batch in batches {
+        chunk.try_push(batch)?;
+    }
+    Ok(finish_wire_chunk(chunk, true))
+}
+
+/// Encodes `batches` into a compressed wire `RowVector` chunk, panicking on invalid dimensions.
+pub fn encode_wire_chunk_compressed(batches: &[RowVector]) -> Vec<u8> {
+    try_encode_wire_chunk_compressed(batches).expect("validated wire chunk dimensions")
 }
 
 /// [`WireColumnCodec`] backed by `goose-format`'s `ForBitPack`, `DeltaBitPack`,

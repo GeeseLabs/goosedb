@@ -68,18 +68,12 @@ pub use cluster::verify_plan_layouts;
 pub use dispatch::DispatchEvent;
 pub use dispatch::DispatchObserver;
 pub use global::DistributedGlobalContext;
+pub use goose_format::decode_wire_chunk;
+pub use goose_format::encode_wire_chunk_compressed;
+pub use goose_format::finish_wire_chunk;
+pub use goose_format::try_encode_wire_chunk_compressed;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use protocol::key_range_codec as runtime_filter_codec;
-
-/// Decodes a wire `RowVector` chunk using `goose-format`'s static column codec.
-pub fn decode_wire_chunk(
-    data: &[u8],
-) -> exn::Result<Vec<goose_vector::RowVector>, goose_vector::VectorError> {
-    goose_vector::decode_row_vector_chunk_with_codec(
-        data,
-        Some(&goose_format::FormatWireColumnCodec),
-    )
-}
 
 pub(crate) mod job_registry;
 pub(crate) mod packed;

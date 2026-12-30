@@ -23,8 +23,8 @@
 //!   `BloomFilter::block_probe` indexes `hash & (len - 1)` with a length-independent probe mask.
 //! - Oversized exact rings are converted to a bounded Bloom filter (or exact MinMax + 64-bit
 //!   residue mask if the resulting Bloom exceeds 50% bit density).
-//! - Payloads at or above [`RF_COMPRESS_MIN_BYTES`] are compressed via the installed
-//!   `WireChunkCompression` codec (LZ4) whenever compression shrinks the wire image.
+//! - Payloads at or above [`RF_COMPRESS_MIN_BYTES`] are compressed via
+//!   `goose_format::Lz4WireChunkCompression` whenever compression shrinks the wire image.
 //! - Decode pre-charges `MemoryReservation` before allocating word buffers.
 
 use std::borrow::Cow;
@@ -32,7 +32,9 @@ use std::sync::Arc;
 
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::memory_pool::MemoryReservation;
+use goose_format::Lz4WireChunkCompression;
 use goose_ir::ScalarValue;
+use goose_vector::WireChunkCompression;
 
 use crate::DistributedError;
 use crate::protocol::buf::BufReader;
@@ -363,9 +365,8 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         raw.extend_from_slice(&compacted.words[(start + i) & cap_mask].to_le_bytes());
     }
     let compressed = (raw.len() >= RF_COMPRESS_MIN_BYTES)
-        .then(goose_vector::wire_chunk_compression)
+        .then(|| Lz4WireChunkCompression.compress(&raw))
         .flatten()
-        .and_then(|codec| codec.compress(&raw))
         .filter(|buf| buf.len() < raw.len());
 
     if let Some(payload) = compressed {
@@ -434,18 +435,13 @@ pub fn decode_bounded_key_range(
         let payload = r.take(len)?;
 
         let raw_bytes = if is_compressed {
-            let codec = goose_vector::wire_chunk_compression().ok_or_else(|| {
-                DistributedError::internal(
-                    "Received compressed runtime filter without WireChunkCompression installed",
-                )
-            })?;
             // Charge temporary decompression buffer + final word ring.
             let word_bytes = capacity.saturating_mul(8);
             reservation
                 .try_grow(expected_raw_len.saturating_add(word_bytes))
                 .map_err(|e| (*e).clone())?;
             let mut decoded = vec![0u8; expected_raw_len];
-            codec
+            Lz4WireChunkCompression
                 .decompress_into(payload, &mut decoded)
                 .map_err(|e| DistributedError::from_vector_value(&e))?;
             Cow::Owned(decoded)

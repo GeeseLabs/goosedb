@@ -41,7 +41,7 @@ fn compressed_shuffle_chunk_is_spilled_byte_for_byte() {
         )],
     )
     .unwrap();
-    let bytes = goose_vector::encode_row_vector_chunk_compressed(&[batch]);
+    let bytes = goose_format::encode_wire_chunk_compressed(&[batch]);
     assert!(bytes.len() < 1024);
     let mut writer = disk.create_disk_spill_file("inbox").unwrap();
     assert_eq!(writer.write_wire_chunk(&bytes).unwrap(), bytes.len() as u64);

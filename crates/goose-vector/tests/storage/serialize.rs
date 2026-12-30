@@ -65,9 +65,72 @@ fn bounded_chunk_rejection_preserves_previously_accepted_frames() {
     assert_eq!(encoder.encoded_bytes(), 0);
     assert!(encoder.try_push_bounded(&batch, budget).unwrap());
     assert!(!encoder.try_push_bounded(&batch, budget).unwrap());
-    let bytes = encoder.finish_maybe_compressed(true);
+    let bytes = encoder.finish();
     assert!(row_vector_chunk_decode_reservation(&bytes).unwrap() <= budget);
     assert_eq!(decode_row_vector_chunk(&bytes).unwrap().len(), 1);
+}
+
+#[test]
+fn explicit_wire_chunk_compression_codec_roundtrips_without_global_registry() {
+    struct PrefixCodec(u8);
+    impl WireChunkCompression for PrefixCodec {
+        fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(1 + raw.len() / 2);
+            out.push(self.0);
+            // Shrink repetitive runs by storing `(count, byte)` pairs so outer compression wins.
+            let mut i = 0;
+            while i < raw.len() {
+                let b = raw[i];
+                let mut run = 1u8;
+                while i + usize::from(run) < raw.len()
+                    && raw[i + usize::from(run)] == b
+                    && run < u8::MAX
+                {
+                    run += 1;
+                }
+                out.push(run);
+                out.push(b);
+                i += usize::from(run);
+            }
+            Some(out)
+        }
+        fn decompress(
+            &self,
+            src: &[u8],
+            uncompressed_len: usize,
+        ) -> exn::Result<Vec<u8>, VectorError> {
+            let Some((&tag, body)) = src.split_first() else {
+                exn::bail!(VectorError::data_corruption("empty codec stream"));
+            };
+            if tag != self.0 || !body.len().is_multiple_of(2) {
+                exn::bail!(VectorError::data_corruption("corrupt codec stream"));
+            }
+            let mut out = Vec::with_capacity(uncompressed_len);
+            for pair in body.as_chunks::<2>().0 {
+                out.resize(out.len() + usize::from(pair[0]), pair[1]);
+            }
+            Ok(out)
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let batch = RowVector::new(
+        schema,
+        vec![Vector::new_constant(ScalarValue::Utf8("a".repeat(8192)), 1)],
+    )
+    .unwrap();
+    let mut encoder = RowVectorChunkEncoder::default();
+    encoder.try_push(&batch).unwrap();
+    let bytes = encoder.finish_with_compression(Some(&PrefixCodec(0x5A)));
+    let header = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    assert_ne!(header & COMPRESSED_CHUNK_FLAG, 0);
+    assert_eq!(
+        decode_row_vector_chunk(&bytes).unwrap_err().code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+    let decoded =
+        decode_row_vector_chunk_with_codecs(&bytes, None, Some(&PrefixCodec(0x5A))).unwrap();
+    assert_eq!(decoded, vec![batch]);
 }
 
 #[test]
