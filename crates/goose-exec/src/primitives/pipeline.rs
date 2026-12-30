@@ -409,13 +409,14 @@ pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
     Ok(())
 }
 
-pub struct PrimitiveDriverInner {
-    pub mode: PrimitiveMode,
+pub(crate) struct PrimitiveDriverInner {
+    pub mode: Box<PrimitiveMode>,
     regs: TileRegisterFile,
+    register_charge: MemoryReservation,
 }
 
 impl PrimitiveDriverInner {
-    fn new(plan: &FusedAggPlan) -> Self {
+    fn new(plan: &FusedAggPlan, register_charge: MemoryReservation) -> Self {
         let mode = match &plan.key_layout {
             None => {
                 let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
@@ -437,14 +438,30 @@ impl PrimitiveDriverInner {
             },
         };
         Self {
-            mode,
+            mode: Box::new(mode),
             regs: TileRegisterFile::for_program(&plan.program),
+            register_charge,
         }
+    }
+
+    /// Migration and finalization read only the accumulated state. Drop the
+    /// register file and its reservation before admitting any merge buffers.
+    pub(crate) fn into_mode(self) -> Box<PrimitiveMode> {
+        self.mode
+    }
+
+    fn reclaimable_bytes(&self, state: &MemoryReservation) -> usize {
+        if !self.mode.has_groups() {
+            return 0;
+        }
+        state
+            .releasable_charge()
+            .saturating_add(self.register_charge.releasable_charge())
     }
 }
 
 pub(crate) enum DriverStateKind {
-    Primitive(Box<PrimitiveDriverInner>),
+    Primitive(PrimitiveDriverInner),
     Fallback(Box<AggregateSink>),
 }
 
@@ -465,7 +482,7 @@ impl FusedAggDriver {
         pool: Option<Arc<MemoryPool>>,
     ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
-        let initial = match &plan.key_layout {
+        let state_bytes = match &plan.key_layout {
             None => plan.est_acc_bytes_per_group,
             Some(layout) => {
                 let key_bytes = match layout.width() {
@@ -477,6 +494,8 @@ impl FusedAggDriver {
                         * (key_bytes + size_of::<u64>())
             }
         };
+        let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
+        let initial = state_bytes.saturating_add(register_bytes);
         if let Some(pool) = spill.as_ref().and(pool.as_ref()) {
             pool.spill_arbiter.retry(
                 || reservation.try_resize(initial),
@@ -485,11 +504,15 @@ impl FusedAggDriver {
         } else {
             reservation.try_resize(initial)?;
         }
-        let inner = PrimitiveDriverInner::new(&plan);
-        debug_assert_eq!(initial, inner.mode.approx_memory_bytes());
+        // Admit the whole driver atomically. Table growth and shrinkage must
+        // leave the fixed register charge untouched throughout ingestion.
+        let mut register_charge = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
+        register_charge.take_charge(&mut reservation, register_bytes)?;
+        let inner = PrimitiveDriverInner::new(&plan, register_charge);
+        debug_assert_eq!(state_bytes, inner.mode.approx_memory_bytes());
         Ok(Self {
             plan,
-            state: DriverStateKind::Primitive(Box::new(inner)),
+            state: DriverStateKind::Primitive(inner),
             reservation,
             poison: None,
             spill,
@@ -582,7 +605,7 @@ impl FusedAggDriver {
                 {
                     break;
                 }
-                match &mut inner.mode {
+                match inner.mode.as_mut() {
                     PrimitiveMode::Global { accs, has_rows } => {
                         *has_rows = true;
                         global_reduce(accs, &self.plan.agg_arg_regs, &inner.regs, active, tile_len);
@@ -836,6 +859,7 @@ impl FusedAggDriver {
         let DriverStateKind::Primitive(inner) = prev else {
             return Ok(());
         };
+        let mode = inner.into_mode();
         let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
             unreachable!()
         };
@@ -843,7 +867,7 @@ impl FusedAggDriver {
         let mut direct_spill = spill_work.is_some() && spill.is_some();
         let mut hash_buf = Vec::new();
         let migrate_res = (|| -> exn::Result<(), ExecError> {
-            inner.mode.for_each_partial_chunk(&self.plan, |chunk| {
+            mode.for_each_partial_chunk(&self.plan, |chunk| {
                 if direct_spill {
                     let sp = spill.expect("direct_spill requires spill coordinator");
                     return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
@@ -868,7 +892,7 @@ impl FusedAggDriver {
             }
             Ok(())
         })();
-        drop(inner);
+        drop(mode);
         if let Err(err) = migrate_res {
             self.poison = Some((*err).clone());
             return Err(err);
@@ -884,23 +908,18 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
             return 0;
         }
         match &driver.state {
-            DriverStateKind::Primitive(inner) if inner.mode.has_groups() => {
-                driver.reservation.releasable_charge()
-            }
+            DriverStateKind::Primitive(inner) => inner.reclaimable_bytes(&driver.reservation),
             DriverStateKind::Fallback(agg_sink) => agg_sink.reclaimable_bytes(),
-            _ => 0,
         }
     }
 
     fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
-        let mut driver = self.lock();
+        let mut locked = self.lock();
+        let driver = &mut *locked;
         driver.check_poison()?;
         match &mut driver.state {
             DriverStateKind::Primitive(inner) => {
-                if !inner.mode.has_groups() {
-                    return Ok(0);
-                }
-                let freed = driver.reservation.releasable_charge();
+                let freed = inner.reclaimable_bytes(&driver.reservation);
                 if freed == 0 {
                     return Ok(0);
                 }
