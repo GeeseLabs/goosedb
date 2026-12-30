@@ -24,12 +24,12 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 
-use super::error::IoError;
-use super::error::WireGrantEntry;
-use super::scan::IoWakeSignal;
-use super::spill::SpillRuntime;
 use crate::batch::RowVector;
 use crate::error::VectorError;
+use crate::source::error::IoError;
+use crate::source::error::WireGrantEntry;
+use crate::source::scan::IoWakeSignal;
+use crate::source::spill::SpillRuntime;
 
 /// Serde-free summary produced by a [`SinkRuntime`] commit and propagated through `goose-exec`.
 ///

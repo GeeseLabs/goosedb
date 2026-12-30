@@ -16,17 +16,17 @@
 
 use std::collections::BTreeSet;
 
-use super::allowlists::PROCESS_SINGLETON_ALLOWLIST;
-use super::allowlists::Ratchet;
-use super::allowlists::TASK_LOCAL_ALLOWLIST;
-use super::allowlists::THREAD_LOCAL_ALLOWLIST;
-use super::tokens::Imports;
-use super::tokens::Token;
-use super::tokens::after_generics;
-use super::tokens::after_pair;
-use super::tokens::inert_macro_end;
-use super::tokens::is_word;
-use super::tokens::text_at;
+use crate::policy::allowlists::PROCESS_SINGLETON_ALLOWLIST;
+use crate::policy::allowlists::Ratchet;
+use crate::policy::allowlists::TASK_LOCAL_ALLOWLIST;
+use crate::policy::allowlists::THREAD_LOCAL_ALLOWLIST;
+use crate::policy::tokens::Imports;
+use crate::policy::tokens::Token;
+use crate::policy::tokens::after_generics;
+use crate::policy::tokens::after_pair;
+use crate::policy::tokens::inert_macro_end;
+use crate::policy::tokens::is_word;
+use crate::policy::tokens::text_at;
 
 pub const TASK_LOCALS: Ratchet<'_> = Ratchet {
     name: "TASK_LOCAL_ALLOWLIST",
