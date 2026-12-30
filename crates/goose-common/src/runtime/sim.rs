@@ -22,13 +22,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use super::clock::Clock;
-use super::clock::SimClock;
-use super::entropy::EntropyDomain;
-use super::entropy::SplitMix64;
-use super::entropy::fnv1a;
-use super::timer::TimerId;
-use super::timer::TimerWheel;
+use crate::global::simulation::clock::Clock;
+use crate::global::simulation::clock::SimClock;
+use crate::global::simulation::entropy::EntropyDomain;
+use crate::global::simulation::entropy::SplitMix64;
+use crate::global::simulation::entropy::fnv1a;
+use crate::global::simulation::timer::TimerId;
+use crate::global::simulation::timer::TimerWheel;
 
 /// Number of live simulation runtimes in this process. Host paths read it with one
 /// relaxed load and skip every simulation lookup while it is zero.

@@ -15,26 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::NameRole;
-use super::expr;
-use super::expression;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::comma1;
-use super::input::enclosed_list;
-use super::input::match_text;
-use super::input::production;
-use super::input::token_if;
-use super::name;
-use super::name_token;
-use super::pratt::Precedence;
-use super::query::expressions;
-use super::query::modifiers;
-use super::query::order;
-use super::query::query;
-use super::query::set_tail;
-use super::query_start;
 use crate::ast::ExprWithAlias;
 use crate::ast::Ident;
 use crate::ast::Join;
@@ -54,13 +34,33 @@ use crate::ast::TableSampleUnit;
 use crate::ast::TableVersion;
 use crate::ast::TableWithJoins;
 use crate::lexer::Kind;
+use crate::parser::NameRole;
+use crate::parser::expr;
+use crate::parser::expression;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::comma1;
+use crate::parser::input::enclosed_list;
+use crate::parser::input::match_text;
+use crate::parser::input::production;
+use crate::parser::input::token_if;
+use crate::parser::name;
+use crate::parser::name_token;
+use crate::parser::pratt::Precedence;
+use crate::parser::query::expressions;
+use crate::parser::query::modifiers;
+use crate::parser::query::order;
+use crate::parser::query::query;
+use crate::parser::query::set_tail;
+use crate::parser::query_start;
 
 fn alias_columns(i: Grammar<'_>) -> Parsed<'_, Vec<Ident>> {
     rule! {"(" ~ ^#comma1(ident,true) ~ ^")"}
         .map(|(_, v, _)| v)
         .parse(i)
 }
-pub(super) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
+pub(crate) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
     rule! {#ident ~ #alias_columns?}
         .map(|(name, cols)| TableAlias {
             name,
@@ -69,7 +69,7 @@ pub(super) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
         .parse(i)
 }
 fn implicit(i: Grammar<'_>) -> Parsed<'_, ()> {
-    if i.at("SAMPLE") && super::query::is_scope_sample_ahead(i) {
+    if i.at("SAMPLE") && crate::parser::query::is_scope_sample_ahead(i) {
         return Err(nom::Err::Error(i.error("Expected alias")));
     }
     nom::combinator::peek(name_token(NameRole::ImplicitAlias))
@@ -81,7 +81,7 @@ fn opt_alias(i: Grammar<'_>) -> Parsed<'_, Option<TableAlias>> {
         .map(|v| v.map(|(_, a)| a))
         .parse(i)
 }
-pub(super) fn alias_intro(i: Grammar<'_>) -> Parsed<'_, ()> {
+pub(crate) fn alias_intro(i: Grammar<'_>) -> Parsed<'_, ()> {
     let explicit = rule! {"AS"}.map(|_| ());
     rule! {#explicit | #implicit}.parse(i)
 }
@@ -126,7 +126,7 @@ fn lateral_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
 /// `AT (VERSION => v | TIMESTAMP => t | BRANCH => b | TAG => t)`; `=` may replace `=>`.
 /// The retired `[FOR] [SYSTEM_]{VERSION|TIME|TIMESTAMP|BRANCH|TAG} AS OF` spellings fail
 /// with a pointer to the canonical form.
-pub(super) fn table_version(i: Grammar<'_>) -> Parsed<'_, TableVersion> {
+pub(crate) fn table_version(i: Grammar<'_>) -> Parsed<'_, TableVersion> {
     let keyword =
         rule! {"VERSION" | "SYSTEM_VERSION" | "TIMESTAMP" | "SYSTEM_TIME" | "BRANCH" | "TAG"};
     if rule! {"FOR"? ~ #keyword ~ "AS" ~ "OF"}.parse(i).is_ok() {
@@ -182,7 +182,7 @@ fn primary_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     }
     named_relation(i)
 }
-pub(super) fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
+pub(crate) fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
     let method = rule! {"BERNOULLI"|"ROW"|"SYSTEM"|"BLOCK"}.map(|t| {
         if t.word("ROW") || t.word("BERNOULLI") {
             TableSampleMethod::Bernoulli
@@ -220,7 +220,7 @@ fn pivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
     let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(order,true)}.map(|(_, _, v)| v);
     let any = rule! {"ANY" ~ #order?}.map(|(_, o)| PivotValueSource::Any(o.unwrap_or_default()));
     let sub_or_list = production(|p| {
-        if super::pratt::starts_with_query(*p) {
+        if crate::parser::pratt::starts_with_query(*p) {
             Ok(PivotValueSource::Subquery(Box::new(p.accept(query)?)))
         } else {
             p.accept(comma1(aliased_expr, true))
@@ -295,7 +295,7 @@ fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     Ok((rest, ops.into_iter().fold(table, |table, op| op(table))))
 }
 
-pub(super) fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
+pub(crate) fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
     let left = || rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
     let inner = rule! {"INNER"}.map(|_| false);
     let pre = rule! {#left() ~ "ASOF"}.map(|_| Some(true));
@@ -326,7 +326,7 @@ fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
     join_impl(i, false)
 }
 
-pub(super) fn join_with_bare_cross(i: Grammar<'_>) -> Parsed<'_, Join> {
+pub(crate) fn join_with_bare_cross(i: Grammar<'_>) -> Parsed<'_, Join> {
     join_impl(i, true)
 }
 
@@ -387,7 +387,7 @@ fn join_impl(i: Grammar<'_>, allow_bare_cross: bool) -> Parsed<'_, Join> {
         },
     ))
 }
-pub(super) fn single(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+pub(crate) fn single(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
     rule! {#relation}
         .map(|relation| TableWithJoins {
             relation,
@@ -396,13 +396,13 @@ pub(super) fn single(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
         .parse(i)
 }
 
-pub(super) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+pub(crate) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
     rule! {#relation ~ (#asof | #join)*}
         .map(|(relation, joins)| TableWithJoins { relation, joins })
         .parse(i)
 }
 
-pub(super) fn scope_joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+pub(crate) fn scope_joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
     rule! {#relation ~ (#asof | #join_with_bare_cross)*}
         .map(|(relation, joins)| TableWithJoins { relation, joins })
         .parse(i)

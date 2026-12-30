@@ -39,7 +39,7 @@ mod imp {
     use std::sync::atomic::AtomicU8;
     use std::sync::atomic::Ordering;
 
-    use super::SimdKernel;
+    use crate::simd::SimdKernel;
 
     const UNPROBED: u8 = 0;
     const BASELINE: u8 = 1;
@@ -48,7 +48,7 @@ mod imp {
     static TIER_CACHE: AtomicU8 = AtomicU8::new(UNPROBED);
 
     #[inline]
-    pub(super) fn has_x86_v3() -> bool {
+    pub(crate) fn has_x86_v3() -> bool {
         match TIER_CACHE.load(Ordering::Relaxed) {
             X86_64_V3 => true,
             BASELINE => false,
@@ -77,7 +77,7 @@ mod imp {
     }
 
     #[inline]
-    pub(super) fn dispatch<K: SimdKernel>(kernel: K) -> K::Output {
+    pub(crate) fn dispatch<K: SimdKernel>(kernel: K) -> K::Output {
         if has_x86_v3() {
             // SAFETY: `has_x86_v3` verified via `std::is_x86_feature_detected!` that this CPU
             // supports AVX2, FMA, BMI1, BMI2, SSE4.2, and POPCNT before invoking `call_x86_v3`.
@@ -88,7 +88,7 @@ mod imp {
     }
 
     #[inline]
-    pub(super) fn active_tier() -> &'static str {
+    pub(crate) fn active_tier() -> &'static str {
         if has_x86_v3() {
             "x86_64-v3"
         } else {
@@ -99,15 +99,15 @@ mod imp {
 
 #[cfg(not(target_arch = "x86_64"))]
 mod imp {
-    use super::SimdKernel;
+    use crate::simd::SimdKernel;
 
     #[inline]
-    pub(super) fn dispatch<K: SimdKernel>(kernel: K) -> K::Output {
+    pub(crate) fn dispatch<K: SimdKernel>(kernel: K) -> K::Output {
         kernel.run()
     }
 
     #[inline]
-    pub(super) fn active_tier() -> &'static str {
+    pub(crate) fn active_tier() -> &'static str {
         "baseline"
     }
 }

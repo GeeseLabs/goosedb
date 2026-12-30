@@ -16,14 +16,14 @@
 
 use std::fmt;
 
-use super::expr::ColumnDef;
-use super::expr::DataType;
-use super::expr::Ident;
-use super::expr::ObjectName;
-use super::query::OrderByExpr;
-use super::query::Query;
-use super::query::TableVersion;
 use crate::SourceSpan;
+use crate::ast::expr::ColumnDef;
+use crate::ast::expr::DataType;
+use crate::ast::expr::Ident;
+use crate::ast::expr::ObjectName;
+use crate::ast::query::OrderByExpr;
+use crate::ast::query::Query;
+use crate::ast::query::TableVersion;
 use crate::lexer::Kind;
 use crate::lexer::Token;
 

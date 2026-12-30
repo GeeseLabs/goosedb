@@ -23,14 +23,14 @@ use goose_vector::IoError;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::SampleDataset;
-use super::fixed_values;
-use super::random;
-use super::scaled_rows;
-use super::string_flat_vector;
+use crate::SampleDataset;
+use crate::fixed_values;
+use crate::random;
+use crate::scaled_rows;
+use crate::string_flat_vector;
 
-pub(super) const TELEMETRY_TABLES: &[&str] = &["users", "sessions", "events"];
-pub(super) const MARKET_TABLES: &[&str] = &["instruments", "quotes", "trades"];
+pub(crate) const TELEMETRY_TABLES: &[&str] = &["users", "sessions", "events"];
+pub(crate) const MARKET_TABLES: &[&str] = &["instruments", "quotes", "trades"];
 
 const USERS_TAG: u64 = 9;
 const SESSIONS_TAG: u64 = 10;
@@ -106,7 +106,7 @@ const TRADES: &[(&str, DataType)] = &[
     ("side", DataType::Utf8),
 ];
 
-pub(super) fn columns(
+pub(crate) fn columns(
     dataset: SampleDataset,
     table: &str,
 ) -> Option<&'static [(&'static str, DataType)]> {
@@ -121,7 +121,7 @@ pub(super) fn columns(
     }
 }
 
-pub(super) fn row_count(dataset: SampleDataset, table: &str, sf: f64) -> u64 {
+pub(crate) fn row_count(dataset: SampleDataset, table: &str, sf: f64) -> u64 {
     match (dataset, table) {
         (SampleDataset::Telemetry, "users") => scaled_rows(USERS_AT_SCALE_ONE, sf),
         (SampleDataset::Telemetry, "sessions") => scaled_rows(SESSIONS_AT_SCALE_ONE, sf),
@@ -288,7 +288,7 @@ fn prices(rows: Range<u64>, value: impl Fn(u64) -> i128) -> FlatVector {
     }
 }
 
-pub(super) fn column(
+pub(crate) fn column(
     dataset: SampleDataset,
     table: &str,
     index: usize,
@@ -422,7 +422,7 @@ fn trades(index: usize, sf: f64, seed: u64, rows: Range<u64>) -> exn::Result<Fla
     })
 }
 
-pub(super) const TELEMETRY_QUERIES: &[(&str, &str)] = &[
+pub(crate) const TELEMETRY_QUERIES: &[(&str, &str)] = &[
     (
         "Request latency by country and device",
         "SELECT u.country, s.device, COUNT(*) AS requests, MAX(e.latency_ms) AS max_latency_ms
@@ -457,7 +457,7 @@ pub(super) const TELEMETRY_QUERIES: &[(&str, &str)] = &[
     ),
 ];
 
-pub(super) const MARKET_QUERIES: &[(&str, &str)] = &[
+pub(crate) const MARKET_QUERIES: &[(&str, &str)] = &[
     (
         "Trades and the latest preceding bid and ask",
         "SELECT t.trade_ts, t.instrument_id, t.price, q.bid, q.ask

@@ -15,25 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::NameRole;
-use super::alter;
-use super::catalog;
-use super::exploratory;
-use super::expr;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::SyntaxError;
-use super::input::comma1;
-use super::input::match_text;
-use super::input::spanned;
-use super::input::token_if;
-use super::name;
-use super::name_token;
-use super::query::query;
-use super::query_start;
-use super::relation;
-use super::storage;
 use crate::ExplainFormat;
 use crate::ExplainOptions;
 use crate::ast::CreateConflict;
@@ -46,11 +27,30 @@ use crate::ast::ShowStatement;
 use crate::ast::Statement;
 use crate::ast::UpdateAssignment;
 use crate::lexer::Kind;
+use crate::parser::NameRole;
+use crate::parser::alter;
+use crate::parser::catalog;
+use crate::parser::exploratory;
+use crate::parser::expr;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::SyntaxError;
+use crate::parser::input::comma1;
+use crate::parser::input::match_text;
+use crate::parser::input::spanned;
+use crate::parser::input::token_if;
+use crate::parser::name;
+use crate::parser::name_token;
+use crate::parser::query::query;
+use crate::parser::query_start;
+use crate::parser::relation;
+use crate::parser::storage;
 
 const TRANSACTION: &str =
     "Multi-statement transactions are not supported; each statement commits atomically";
 
-pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
     match rule! {#explain | #statement_body}.parse(i) {
         Err(nom::Err::Error(error)) if error.at_start(i) => Err(nom::Err::Error(
             SyntaxError::message(i, "Expected a SQL statement"),

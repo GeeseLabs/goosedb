@@ -15,21 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::expr;
-use super::expression;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::SyntaxError;
-use super::input::comma1;
-use super::input::enclosed_list;
-use super::input::match_text;
-use super::input::spanned;
-use super::input::token_if;
-use super::name;
-use super::query;
-use super::relation;
-use super::word;
 use crate::SourceSpan;
 use crate::ast::ColumnDef;
 use crate::ast::ColumnOverride;
@@ -56,11 +41,26 @@ use crate::ast::Value;
 use crate::ast::ValueWithSpan;
 use crate::lexer::Kind;
 use crate::lexer::Token;
+use crate::parser::expr;
+use crate::parser::expression;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::SyntaxError;
+use crate::parser::input::comma1;
+use crate::parser::input::enclosed_list;
+use crate::parser::input::match_text;
+use crate::parser::input::spanned;
+use crate::parser::input::token_if;
+use crate::parser::name;
+use crate::parser::query;
+use crate::parser::relation;
+use crate::parser::word;
 
 fn number(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
     token_if(|t| t.kind == Kind::Number, "Expected a number")(i)
 }
-pub(super) fn string(i: Grammar<'_>) -> Parsed<'_, String> {
+pub(crate) fn string(i: Grammar<'_>) -> Parsed<'_, String> {
     token_if(Token::is_option_string, "Expected a quoted string")
         .map(|t| t.value())
         .parse(i)
@@ -99,7 +99,7 @@ fn sample_argument(i: Grammar<'_>) -> Parsed<'_, SampleArgument> {
         .map(|((name, value), span)| SampleArgument { name, value, span })
         .parse(i)
 }
-pub(super) fn call(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn call(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let load = rule! {"LOAD_SAMPLE"}.map(|_| SampleProcedure::LoadSample);
     let query = rule! {"SAMPLE_QUERY"}.map(|_| SampleProcedure::SampleQuery);
     let args = spanned(enclosed_list("(", ")", sample_argument, false));
@@ -132,13 +132,13 @@ fn option(i: Grammar<'_>) -> Parsed<'_, SqlOption> {
         })
         .parse(i)
 }
-pub(super) fn options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
+pub(crate) fn options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
     enclosed_list("(", ")", option, true)(i)
 }
 
 /// Optional trailing `WITH (...)` options of `COPY` and `OPTIMIZE`. A bare parenthesized
 /// list is rejected so every statement spells options the same way.
-pub(super) fn with_options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
+pub(crate) fn with_options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
     if i.at("(") {
         return Err(nom::Err::Failure(
             i.error("Specify options with WITH (...)"),
@@ -149,7 +149,7 @@ pub(super) fn with_options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
         .parse(i)
 }
 
-pub(super) fn copy(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn copy(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let query = query::query;
     let subquery = rule! {"(" ~ ^#query ~ ^")"}.map(|(_, q, _)| CopySource::Query(Box::new(q)));
     let table = name.map(CopySource::Table);
@@ -230,7 +230,7 @@ enum StorageClause {
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
 }
 
-pub(super) fn partition_transform(i: Grammar<'_>) -> Parsed<'_, PartitionExpr> {
+pub(crate) fn partition_transform(i: Grammar<'_>) -> Parsed<'_, PartitionExpr> {
     let args = enclosed_list("(", ")", spanned(expr), false);
     let (rest, ((name, args), span)) = spanned(rule! {#word ~ #args}).parse(i)?;
     let error = |at, message| nom::Err::Failure(SyntaxError::at_span(at, message));
@@ -342,7 +342,7 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
     rule! {#order | #opts | #named | #partition}.parse(i)
 }
 
-pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (i, (_, replace, temp, storage, _, if_absent)) = rule! {
         "CREATE" ~ ("OR" ~ ^"REPLACE")? ~ ("TEMP" | "TEMPORARY")? ~ ("ICEBERG" | "EXTERNAL")?
         ~ "TABLE" ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")?

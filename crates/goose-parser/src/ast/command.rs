@@ -16,15 +16,15 @@
 
 use std::fmt;
 
-use super::ddl::OptionValue;
-use super::ddl::SqlOption;
-use super::expr::Expr;
-use super::expr::ExprWithAlias;
-use super::expr::Ident;
-use super::expr::ObjectName;
-use super::query::Query;
-use super::query::QueryModifiers;
 use crate::SourceSpan;
+use crate::ast::ddl::OptionValue;
+use crate::ast::ddl::SqlOption;
+use crate::ast::expr::Expr;
+use crate::ast::expr::ExprWithAlias;
+use crate::ast::expr::Ident;
+use crate::ast::expr::ObjectName;
+use crate::ast::query::Query;
+use crate::ast::query::QueryModifiers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizeKind {

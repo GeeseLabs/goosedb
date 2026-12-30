@@ -17,23 +17,23 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::expression;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::enclosed_list;
-use super::input::match_text;
-use super::input::spanned;
-use super::name;
-use super::storage;
 use crate::ast::AlterAction;
 use crate::ast::ColumnAction;
 use crate::ast::ColumnDef;
 use crate::ast::ParsedAlterTable;
 use crate::ast::PartitionExpr;
 use crate::ast::Statement;
+use crate::parser::expression;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::enclosed_list;
+use crate::parser::input::match_text;
+use crate::parser::input::spanned;
+use crate::parser::name;
+use crate::parser::storage;
 
-pub(super) fn create_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn create_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
     rule! {"CREATE" ~ "SCHEMA" ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name}
         .map(|(_, _, absent, name)| Statement::CreateSchema {
             name,
@@ -42,7 +42,7 @@ pub(super) fn create_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
         .parse(i)
 }
 
-pub(super) fn drop_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn drop_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
     rule! {"DROP" ~ "SCHEMA" ~ ("IF" ~ ^"EXISTS")? ~ ^#name ~ ("RESTRICT" | "CASCADE")?}
         .map(|(_, _, exists, name, behavior)| Statement::DropSchema {
             name,
@@ -52,7 +52,7 @@ pub(super) fn drop_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
         .parse(i)
 }
 
-pub(super) fn alter_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn alter_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
     rule! {"ALTER" ~ ^"TABLE" ~ ^#name ~ ^#action : "ALTER TABLE"}
         .map(|(_, _, table, action)| {
             Statement::AlterTable(Box::new(ParsedAlterTable { table, action }))

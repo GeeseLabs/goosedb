@@ -24,10 +24,10 @@ use goose_vector::FlatVector;
 use goose_vector::IoError;
 use goose_vector::Vector;
 
-use super::fixed_values;
-use super::random;
-use super::scaled_rows;
-use super::string_flat_vector;
+use crate::fixed_values;
+use crate::random;
+use crate::scaled_rows;
+use crate::string_flat_vector;
 
 const REGION: u64 = 1;
 const NATION: u64 = 2;
@@ -38,7 +38,7 @@ const PARTSUPP: u64 = 6;
 const ORDERS: u64 = 7;
 const LINEITEM: u64 = 8;
 
-pub(super) const TABLES: &[&str] = &[
+pub(crate) const TABLES: &[&str] = &[
     "region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem",
 ];
 
@@ -297,7 +297,7 @@ const LINEITEM_COLUMNS: Columns = &[
     ("l_comment", DataType::Utf8),
 ];
 
-pub(super) fn columns(table: &str) -> Option<Columns> {
+pub(crate) fn columns(table: &str) -> Option<Columns> {
     Some(match table {
         "region" => REGION_COLUMNS,
         "nation" => NATION_COLUMNS,
@@ -315,7 +315,7 @@ fn order_rows(sf: f64) -> u64 {
     scaled_rows(1_500_000, sf)
 }
 
-pub(super) fn row_count(table: &str, sf: f64) -> u64 {
+pub(crate) fn row_count(table: &str, sf: f64) -> u64 {
     match table {
         "region" => u64::from(sf != 0.0) * REGIONS.len() as u64,
         "nation" => u64::from(sf != 0.0) * NATIONS.len() as u64,
@@ -594,7 +594,7 @@ impl Generator {
     }
 }
 
-pub(super) fn column(
+pub(crate) fn column(
     table: &str,
     index: usize,
     sf: f64,
@@ -758,7 +758,6 @@ pub(super) fn column(
     Ok(vector)
 }
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub fn order_line_ranges(sf: f64, seed: u64) -> impl Iterator<Item = Range<u64>> {
     let generator = Generator::new(sf, seed);
@@ -766,7 +765,7 @@ pub fn order_line_ranges(sf: f64, seed: u64) -> impl Iterator<Item = Range<u64>>
 }
 
 /// Decision-support queries with fixed validation parameters, in query-number order.
-pub(super) const QUERIES: &[(&str, &str)] = &[
+pub(crate) const QUERIES: &[(&str, &str)] = &[
     ("Pricing summary", include_str!("tpch_sql/q01.sql")),
     ("Lowest-cost suppliers", include_str!("tpch_sql/q02.sql")),
     (

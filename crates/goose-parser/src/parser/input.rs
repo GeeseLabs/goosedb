@@ -20,25 +20,25 @@ use nom::error::ContextError;
 use nom::error::ErrorKind;
 use nom::error::ParseError as NomParseError;
 
-use super::ParseError;
-use super::ParseResult;
-use super::Result;
-use super::SourceSpan;
-use super::Token;
+use crate::ParseError;
+use crate::SourceSpan;
 use crate::diagnostic;
+use crate::lexer::Token;
+use crate::parser::ParseResult;
+use crate::parser::Result;
 
 /// A copy is a checkpoint on the same borrowed token stream. Each production
 /// returns its remaining input, including when parsing a subrange of a script.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Grammar<'a> {
-    pub(super) tokens: &'a [Token<'a>],
-    pub(super) pos: usize,
-    pub(super) depth: usize,
+pub(crate) struct Grammar<'a> {
+    pub(crate) tokens: &'a [Token<'a>],
+    pub(crate) pos: usize,
+    pub(crate) depth: usize,
     end: usize,
     diagnostics: bool,
 }
 
-pub(super) type Parsed<'a, T> = nom::IResult<Grammar<'a>, T, SyntaxError>;
+pub(crate) type Parsed<'a, T> = nom::IResult<Grammar<'a>, T, SyntaxError>;
 
 impl<'a> Input for Grammar<'a> {
     type Item = Token<'a>;
@@ -94,7 +94,7 @@ struct Diagnostic {
 }
 
 #[derive(Debug)]
-pub(super) struct SyntaxError {
+pub(crate) struct SyntaxError {
     span: SourceSpan,
     detail: Option<Box<Diagnostic>>,
     /// A resource limit, not a mismatch: no alternative production may recover from it.
@@ -102,7 +102,7 @@ pub(super) struct SyntaxError {
 }
 
 impl SyntaxError {
-    pub(super) fn at_span(span: SourceSpan, message: &'static str) -> Self {
+    pub(crate) fn at_span(span: SourceSpan, message: &'static str) -> Self {
         Self {
             span,
             detail: Some(Box::new(Diagnostic {
@@ -126,20 +126,20 @@ impl SyntaxError {
             fatal: false,
         }
     }
-    pub(super) fn fatal(i: Grammar<'_>, message: &'static str) -> Self {
+    pub(crate) fn fatal(i: Grammar<'_>, message: &'static str) -> Self {
         Self {
             fatal: true,
             ..Self::message(i, message)
         }
     }
-    pub(super) fn message(i: Grammar<'_>, message: &'static str) -> Self {
+    pub(crate) fn message(i: Grammar<'_>, message: &'static str) -> Self {
         let mut e = Self::new(i);
         if let Some(detail) = e.detail.as_mut() {
             detail.message = Some(message);
         }
         e
     }
-    pub(super) fn at_start(&self, i: Grammar<'_>) -> bool {
+    pub(crate) fn at_start(&self, i: Grammar<'_>) -> bool {
         self.span.start == i.peek().map_or(i.end, |token| token.span.start)
     }
     fn into_error(self, sql: &str) -> ParseError {
@@ -225,7 +225,7 @@ impl ContextError<Grammar<'_>> for SyntaxError {
     }
 }
 
-pub(super) fn match_text<'a>(word: &'static str) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
+pub(crate) fn match_text<'a>(word: &'static str) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
     move |i| match i.peek() {
         Some(t) if i.at(word) => Ok((i.take_from(1), t)),
         _ => {
@@ -239,7 +239,7 @@ pub(super) fn match_text<'a>(word: &'static str) -> impl Fn(Grammar<'a>) -> Pars
 }
 
 /// A lexical terminal. Failing to recognize it leaves the input untouched.
-pub(super) fn token_if<'a>(
+pub(crate) fn token_if<'a>(
     test: impl Fn(Token<'a>) -> bool,
     expected: &'static str,
 ) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
@@ -247,7 +247,7 @@ pub(super) fn token_if<'a>(
 }
 
 /// Map a single lexical token, leaving the input untouched when it does not match.
-pub(super) fn token_map<'a, T>(
+pub(crate) fn token_map<'a, T>(
     convert: impl Fn(Token<'a>) -> Option<T>,
     expected: &'static str,
 ) -> impl Fn(Grammar<'a>) -> Parsed<'a, T> {
@@ -257,7 +257,7 @@ pub(super) fn token_map<'a, T>(
     }
 }
 
-pub(super) fn spanned<'a, T>(
+pub(crate) fn spanned<'a, T>(
     mut parser: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, (T, SourceSpan)> {
     move |i| {
@@ -273,14 +273,14 @@ pub(super) fn spanned<'a, T>(
 }
 
 /// A comma commits the next item. Some SQL lists allow a final comma before the closing delimiter.
-pub(super) fn comma1<'a, T>(
+pub(crate) fn comma1<'a, T>(
     item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
     trailing: bool,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
     comma_list(item, move |i| trailing && (i.at(")") || i.at("]")))
 }
 
-pub(super) fn clause_list<'a, T>(
+pub(crate) fn clause_list<'a, T>(
     item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
     comma_list(item, |i| {
@@ -331,7 +331,7 @@ fn comma_list<'a, T>(
     }
 }
 
-pub(super) fn enclosed_list<'a, T>(
+pub(crate) fn enclosed_list<'a, T>(
     open: &'static str,
     close: &'static str,
     item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
@@ -351,7 +351,7 @@ pub(super) fn enclosed_list<'a, T>(
 
 /// Adapt a cursor-based production as a backtrackable alternative. Cuts within it select
 /// its local error. The enclosing rule owns commitment when this adapter returns.
-pub(super) fn production<'a, T>(
+pub(crate) fn production<'a, T>(
     mut parse: impl FnMut(&mut Grammar<'a>) -> Result<T>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, T> {
     move |mut i| {
@@ -367,7 +367,7 @@ pub(super) fn production<'a, T>(
 }
 
 impl<'a> Grammar<'a> {
-    pub(super) fn accept<T>(
+    pub(crate) fn accept<T>(
         &mut self,
         mut parser: impl Parser<Self, Output = T, Error = SyntaxError>,
     ) -> Result<T> {
@@ -406,7 +406,7 @@ fn diagnose<'a, T>(
         .map_err(|e| e.into_error(sql).into())
 }
 
-pub(super) fn complete<'a, T>(
+pub(crate) fn complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
     parser: fn(Grammar<'a>) -> Parsed<'a, T>,
@@ -418,7 +418,7 @@ pub(super) fn complete<'a, T>(
     })
 }
 
-pub(super) fn optional_complete<'a, T>(
+pub(crate) fn optional_complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
     parser: fn(Grammar<'a>) -> Parsed<'a, T>,

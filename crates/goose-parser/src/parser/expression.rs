@@ -15,22 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::NameRole;
-use super::expr;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::comma1;
-use super::input::enclosed_list;
-use super::input::match_text;
-use super::input::production;
-use super::input::token_if;
-use super::input::token_map;
-use super::name;
-use super::name_token;
-use super::pratt;
-use super::pratt::Precedence;
-use super::query;
 use crate::ast::CaseWhen;
 use crate::ast::CastKind;
 use crate::ast::DataType;
@@ -61,6 +45,22 @@ use crate::ast::WindowSpec;
 use crate::ast::WindowType;
 use crate::lexer::Kind;
 use crate::lexer::Token;
+use crate::parser::NameRole;
+use crate::parser::expr;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::comma1;
+use crate::parser::input::enclosed_list;
+use crate::parser::input::match_text;
+use crate::parser::input::production;
+use crate::parser::input::token_if;
+use crate::parser::input::token_map;
+use crate::parser::name;
+use crate::parser::name_token;
+use crate::parser::pratt;
+use crate::parser::pratt::Precedence;
+use crate::parser::query;
 
 fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let arm = rule! { "WHEN" ~ ^#expr ~ ^"THEN" ~ ^#expr }
@@ -270,7 +270,7 @@ fn function_arguments(i: Grammar<'_>) -> Parsed<'_, FunctionArguments> {
         })
         .parse(i)
 }
-pub(super) fn function_argument(i: Grammar<'_>) -> Parsed<'_, FunctionArg> {
+pub(crate) fn function_argument(i: Grammar<'_>) -> Parsed<'_, FunctionArg> {
     let wildcard = rule! {"*"}.map(|_| FunctionArg::Unnamed(FunctionArgExpr::Wildcard));
     let named = rule! {#ident ~ ("=>"|":=") ~ ^#expr}.map(|(name, op, v)| FunctionArg::Named {
         name,
@@ -359,7 +359,7 @@ fn map_literal(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+pub(crate) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let Some(t) = i.peek() else {
         return Err(nom::Err::Error(i.error("Expected an expression")));
     };
@@ -400,7 +400,7 @@ pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     })
 }
 
-pub(super) fn window(i: Grammar<'_>) -> Parsed<'_, WindowType> {
+pub(crate) fn window(i: Grammar<'_>) -> Parsed<'_, WindowType> {
     let named = ident.map(WindowType::NamedWindow);
     let base = rule! {!("PARTITION"|"ORDER"|"ROWS"|"RANGE"|"GROUPS"|")") ~ #ident}.map(|(_, v)| v);
     let partition = rule! {"PARTITION" ~ ^"BY" ~ ^#comma1(expr,true)}.map(|(_, _, v)| v);
@@ -450,7 +450,7 @@ fn bound(i: Grammar<'_>) -> Parsed<'_, WindowFrameBound> {
     rule! {#current | #by}.parse(i)
 }
 
-pub(super) fn subscript(i: Grammar<'_>) -> Parsed<'_, Subscript> {
+pub(crate) fn subscript(i: Grammar<'_>) -> Parsed<'_, Subscript> {
     let bound = || rule! {!(":"|"]") ~ #boxed}.map(|(_, e)| e);
     let upper = || rule! {":" ~ #bound()?}.map(|(_, e)| e);
     let (rest, (lower, range)) = rule! {#bound()? ~ (#upper() ~ #upper()? )?}.parse(i)?;
@@ -490,7 +490,7 @@ fn date_field(i: Grammar<'_>) -> Parsed<'_, DateTimeField> {
     Ok((rest, field))
 }
 
-pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
+pub(crate) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
     let string = token_if(
         |t| t.kind == Kind::String && t.text.starts_with('\''),
         "Expected a string",
@@ -527,7 +527,7 @@ pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
     rule! {#hex | #scalar}.parse(i)
 }
 
-pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
+pub(crate) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
     let (rest, id) = ident(i)?;
     let mut name = id.value.to_ascii_uppercase();
     let (rest, second) = match name.as_str() {

@@ -50,9 +50,12 @@ fn ambient_seed() -> Option<u64> {
 
 fn process_builder() -> &'static Xxh3_64Builder {
     static BUILDER: LazyLock<Xxh3_64Builder> = LazyLock::new(|| {
-        Xxh3_64Builder::with_seed(
-            crate::GlobalContext::global().entropy_u64(crate::runtime::EntropyDomain::Hash),
-        )
+        let current = crate::GlobalContext::current();
+        let seed = match current.simulation() {
+            Some(runtime) => runtime.hash_seed(),
+            None => current.entropy_u64(crate::runtime::EntropyDomain::Hash),
+        };
+        Xxh3_64Builder::with_seed(seed)
     });
     &BUILDER
 }

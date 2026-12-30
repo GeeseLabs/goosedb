@@ -851,6 +851,5 @@ macro_rules! sample_source {
 sample_source!(SampleTableSource, sample);
 sample_source!(SampleMetadataSource, SampleMetadata);
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub use tpch::order_line_ranges;
