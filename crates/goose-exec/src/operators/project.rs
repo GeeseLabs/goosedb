@@ -63,14 +63,17 @@ impl ProjectOp {
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
         let schema_arc = Arc::new(input_schema.clone());
-        self.compiled = OnceLock::from(
-            ExprCompiler::compile_arc(&self.exprs, Arc::clone(&schema_arc), None).ok(),
-        );
-        self.lane_project = OnceLock::from(LaneProjectEval::try_compile(
-            &self.exprs,
-            schema_arc,
-            &self.output_schema,
-        ));
+        let program = ExprCompiler::compile_arc(&self.exprs, Arc::clone(&schema_arc), None).ok();
+        self.lane_project = OnceLock::from(program.as_ref().and_then(|bound| {
+            LaneProjectEval::try_compile(bound, schema_arc, &self.output_schema)
+        }));
+        self.compiled = OnceLock::from(program);
+    }
+
+    pub(crate) fn compiled_program(&self, input_schema: &Schema) -> Option<&CompiledProgram> {
+        self.compiled
+            .get_or_init(|| ExprCompiler::compile(&self.exprs, input_schema, None).ok())
+            .as_ref()
     }
 
     pub fn process(&self, mut batch: RowVector) -> exn::Result<RowVector, ExecError> {
@@ -86,55 +89,48 @@ impl ProjectOp {
             return Ok(RowVector::empty(Arc::clone(&self.output_schema)));
         }
 
+        let compiled = self.compiled_program(&batch.schema);
         let lane = self.lane_project.get_or_init(|| {
-            LaneProjectEval::try_compile(
-                &self.exprs,
-                Arc::clone(&batch.schema),
-                &self.output_schema,
-            )
+            LaneProjectEval::try_compile(compiled?, Arc::clone(&batch.schema), &self.output_schema)
         });
         let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
             result?
-        } else {
-            let compiled = self.compiled.get_or_init(|| {
-                ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema), None).ok()
-            });
-            let program = compiled.as_ref().filter(|p| p.matches_batch_schema(&batch));
-            if let Some(program) = program {
-                // Pass the lazy selection straight to the compiled evaluator instead of
-                // eagerly compacting (deep-copying all wide pass-through columns). If a
-                // fallible expression fails on a partially selected batch, lazily retry on
-                // the compacted active rows so dead-lane errors never leak.
-                match program.eval_checked_active(&batch, batch.selection.as_ref()) {
-                    Ok(cols) => cols,
-                    Err(err)
-                        if batch.selection.is_some()
-                            && !program.is_infallible()
-                            && !matches!(
-                                err.code,
-                                goose_ir::ErrorCode::Cancelled
-                                    | goose_ir::ErrorCode::MemoryLimitExceeded
-                            ) =>
-                    {
-                        batch = batch.into_compact();
-                        program.eval_checked_active(&batch, None)?
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                if batch.selection.is_some()
-                    && !self
-                        .exprs
-                        .iter()
-                        .all(|e| goose_function::expr_is_infallible(e, Some(&batch.schema)))
+        } else if let Some(program) =
+            compiled.filter(|program| program.matches_batch_schema(&batch))
+        {
+            // Pass the lazy selection straight to the compiled evaluator instead of
+            // eagerly compacting (deep-copying all wide pass-through columns). If a
+            // fallible expression fails on a partially selected batch, lazily retry on
+            // the compacted active rows so dead-lane errors never leak.
+            match program.eval_checked_active(&batch, batch.selection.as_ref()) {
+                Ok(cols) => cols,
+                Err(err)
+                    if batch.selection.is_some()
+                        && !program.is_infallible()
+                        && !matches!(
+                            err.code,
+                            goose_ir::ErrorCode::Cancelled
+                                | goose_ir::ErrorCode::MemoryLimitExceeded
+                        ) =>
                 {
                     batch = batch.into_compact();
+                    program.eval_checked_active(&batch, None)?
                 }
-                self.exprs
-                    .iter()
-                    .map(|e| eval_expr(e, &batch))
-                    .collect::<Result<_, _>>()?
+                Err(err) => return Err(err),
             }
+        } else {
+            if batch.selection.is_some()
+                && !self
+                    .exprs
+                    .iter()
+                    .all(|e| goose_function::expr_is_infallible(e, Some(&batch.schema)))
+            {
+                batch = batch.into_compact();
+            }
+            self.exprs
+                .iter()
+                .map(|e| eval_expr(e, &batch))
+                .collect::<Result<_, _>>()?
         };
 
         let mut out =

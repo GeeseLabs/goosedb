@@ -27,6 +27,7 @@ use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -123,7 +124,7 @@ pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, E
     Ok(match input {
         Vector::Flat(FlatVector::Int64 { values, nulls }) => {
             goose_vector::eval_memory::try_reserve_eval_bytes(
-                values.len().saturating_mul(size_of::<i128>()),
+                MutableBuffer::<i128>::allocation_bytes_for_capacity(values.len()),
             )
             .map_err(ExecError::from_vector)?;
             Vector::Flat(FlatVector::Decimal128 {

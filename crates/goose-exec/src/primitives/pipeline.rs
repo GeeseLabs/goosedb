@@ -29,6 +29,8 @@ use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
+use crate::expr_compile::ExprCompiler;
+use crate::expr_compile::dag::Op;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -48,6 +50,7 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
@@ -92,6 +95,8 @@ pub struct FusedAggPlan {
     pub key_layout: Option<KeyPackLayout>,
     pub key_reg: Option<Reg>,
     pub hash_reg: Option<Reg>,
+    /// Registers whose packed fields omit a NULL tag.
+    non_null_keys: Vec<Reg>,
     pub agg_specs: Vec<PrimitiveAccSpec>,
     pub agg_arg_regs: Vec<Option<Reg>>,
     pub allow_segmented: bool,
@@ -135,75 +140,97 @@ impl FusedAggPlan {
         for step in &steps[tail_start..] {
             match step {
                 StreamStep::Filter { op, .. } => {
-                    lowerer.lower_filter(&op.predicate, cur_schema)?;
+                    lowerer.lower_bound_filter(op.compiled_program(cur_schema)?, cur_schema)?;
                 }
                 StreamStep::Project { op, .. } => {
-                    lowerer.lower_project(&op.exprs, cur_schema)?;
+                    lowerer.lower_bound_project(op.compiled_program(cur_schema)?, cur_schema)?;
                     cur_schema = &op.output_schema;
                 }
                 _ => return None,
             }
         }
 
-        // Lower group keys (if grouped).
-        let (key_layout, key_reg, hash_reg) = if agg_exec.group_exprs.is_empty() {
-            (None, None, None)
+        // Keys and arguments see the same active rows. Bind them together so
+        // their shared arithmetic has one definition and one checked type.
+        let combined;
+        let bound = if agg_exec
+            .agg_specs
+            .iter()
+            .all(|spec| spec.arg_expr.is_none())
+            && let Some(Some(groups)) = agg_exec.compiled_groups.get()
+        {
+            // The ordinary grouping program already covers every input to COUNT(*).
+            groups
         } else {
-            let non_null: Vec<bool> = agg_exec
+            let args = agg_exec
+                .agg_specs
+                .iter()
+                .filter_map(|spec| spec.arg_expr.as_ref());
+            let expressions = agg_exec
                 .group_exprs
                 .iter()
-                .map(|e| match e {
-                    goose_ir::Expr::Column {
-                        id,
-                        qualifier,
-                        name,
-                        ..
-                    } => cur_schema
-                        .resolve_column(*id, qualifier.as_deref(), name)
-                        .is_some_and(|idx| !cur_schema.field(idx).nullable),
+                .chain(args)
+                .cloned()
+                .collect::<Vec<_>>();
+            combined = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
+            &combined
+        };
+        let block = lowerer.bound_block(bound, cur_schema)?;
+        let mut region = LaneRegion::new(block);
+        let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
+        let mut non_null_keys = Vec::new();
+        let (key_layout, key_reg, hash_reg) = if keys.is_empty() {
+            (None, None, None)
+        } else {
+            let non_null = keys
+                .iter()
+                .map(|&id| match block.nodes[id].op.as_ref() {
+                    Op::Column(slot) => !cur_schema.field(*slot).nullable,
                     _ => false,
                 })
-                .collect();
+                .collect::<Vec<_>>();
             let layout = KeyPackLayout::plan(&agg_exec.key_types, &non_null)?;
-            let mut key_vals = Vec::with_capacity(agg_exec.group_exprs.len());
-            for (expr, field) in agg_exec.group_exprs.iter().zip(layout.fields.iter()) {
+            let mut key_vals = Vec::with_capacity(keys.len());
+            for (&id, field) in keys.iter().zip(&layout.fields) {
+                let node = &block.nodes[id];
+                if node.output_type != field.data_type {
+                    return None;
+                }
                 let val = if field.inline_str_max_bytes > 0 {
-                    lowerer.lower_str_key(expr, cur_schema, field.inline_str_max_bytes)?
+                    let Op::Column(slot) = node.op.as_ref() else {
+                        return None;
+                    };
+                    lowerer.lower_str_column(*slot, field.inline_str_max_bytes)?
                 } else {
-                    lowerer.lower_expr(expr, cur_schema)?
+                    lowerer.lower_node(&mut region, id)?
                 };
+                if !field.has_null_bit {
+                    non_null_keys.push(val.reg);
+                }
                 key_vals.push(val);
             }
             let (kr, hr) = lowerer.emit_key_pack_and_hash(&layout, &key_vals)?;
             (Some(layout), Some(kr), Some(hr))
         };
 
-        // Lower aggregate argument expressions (sharing CSE subexpressions across aggs!).
+        let mut arguments = arguments.iter();
         let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
-        for (spec, prim) in agg_exec.agg_specs.iter().zip(prim_specs.iter()) {
-            match &spec.arg_expr {
-                None => agg_arg_regs.push(None),
-                Some(arg_expr) => {
-                    let mut val = lowerer.lower_expr(arg_expr, cur_schema)?;
-                    if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
-                        // Coerce Float32 / UInt64 inputs to F64 for AvgF64.
-                        let cast_expr = goose_ir::Expr::Cast {
-                            expr: Box::new(arg_expr.clone()),
-                            data_type: DataType::Float64,
-                        };
-                        val = lowerer.lower_expr(&cast_expr, cur_schema)?;
-                    }
-                    if let Some(req_ty) = required_arg_lane_type(prim) {
-                        let compatible = val.lane_ty == req_ty
-                            || (matches!(prim, PrimitiveAccSpec::AvgI64)
-                                && val.lane_ty == LaneType::U64);
-                        if !compatible {
-                            return None;
-                        }
-                    }
-                    agg_arg_regs.push(Some(val.reg));
-                }
+        for (spec, prim) in agg_exec.agg_specs.iter().zip(&prim_specs) {
+            if spec.arg_expr.is_none() {
+                agg_arg_regs.push(None);
+                continue;
             }
+            let mut val = lowerer.lower_node(&mut region, *arguments.next()?)?;
+            if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
+                val = lowerer.coerce_val(&val, &DataType::Float64)?;
+            }
+            if let Some(req_ty) = required_arg_lane_type(prim)
+                && val.lane_ty != req_ty
+                && !(matches!(prim, PrimitiveAccSpec::AvgI64) && val.lane_ty == LaneType::U64)
+            {
+                return None;
+            }
+            agg_arg_regs.push(Some(val.reg));
         }
 
         let program = lowerer.finish();
@@ -227,6 +254,7 @@ impl FusedAggPlan {
             key_layout,
             key_reg,
             hash_reg,
+            non_null_keys,
             agg_specs: prim_specs,
             agg_arg_regs,
             allow_segmented,
@@ -487,7 +515,9 @@ impl FusedAggDriver {
             return Ok(());
         }
 
-        if matches!(self.state, DriverStateKind::Fallback(_)) {
+        if matches!(self.state, DriverStateKind::Fallback(_))
+            || !self.plan.program.matches_input(&batch)
+        {
             return self.ingest_fallback(batch, flow_bytes);
         }
 
@@ -541,6 +571,17 @@ impl FusedAggDriver {
             }
             let active = outcome.active_mask;
             if active != 0 {
+                // A later batch may introduce NULLs under the same column ID.
+                // A packed field without a NULL tag would conflate NULL and zero.
+                // Replay the entire uncommitted tile with the ordinary key store.
+                if self
+                    .plan
+                    .non_null_keys
+                    .iter()
+                    .any(|reg| active & !inner.regs.valid[reg.0 as usize] != 0)
+                {
+                    break;
+                }
                 match &mut inner.mode {
                     PrimitiveMode::Global { accs, has_rows } => {
                         *has_rows = true;

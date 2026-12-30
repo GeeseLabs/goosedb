@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 128-bit decimal tile arithmetic, rescaling, and fused `Scale128 + Add128/Sub128` kernels.
+//! 128-bit decimal tile arithmetic, rescaling, and aligned addition and subtraction.
 
 use crate::primitives::lane_ir::KernelErrorKind;
-use crate::primitives::lane_ir::LaneInst;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval::TileStepCtx;
@@ -434,18 +433,11 @@ pub(crate) fn eval_mul128(
 #[inline(always)]
 pub(crate) fn eval_scale128(
     ctx: &mut TileStepCtx<'_>,
-    insts: &[LaneInst],
-    cur_pc: usize,
     dst: Reg,
     src: Reg,
     scales: (i8, i8),
     max_precision: u8,
-) -> Option<usize> {
-    if let Some(fused) = try_match_scaled_add_sub(insts, cur_pc) {
-        let next_pc = fused.next_pc;
-        eval_scaled_add_sub(ctx, fused);
-        return Some(next_pc);
-    }
+) {
     let (from_scale, to_scale) = scales;
     let (d, s) = (dst.0 as usize, src.0 as usize);
     let vmask = ctx.regs.valid[s] & ctx.active_mask;
@@ -481,7 +473,6 @@ pub(crate) fn eval_scale128(
             }
         }
     }
-    None
 }
 
 #[inline(always)]
@@ -514,182 +505,26 @@ pub(crate) fn eval_neg128(ctx: &mut TileStepCtx<'_>, dst: Reg, src: Reg) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FusedScaledAddSub {
-    next_pc: usize,
+pub(crate) fn eval_scaled_add_sub(
+    ctx: &mut TileStepCtx<'_>,
     dst: Reg,
-    lhs: (Reg, i8),
-    op: goose_ir::BinaryOp,
-    rhs: (Reg, i8),
+    (lhs, sx): (Reg, i8),
+    (rhs, sy): (Reg, i8),
+    subtract: bool,
     max_precision: u8,
-    target_scale: i8,
-}
-
-fn inst_reads_reg(inst: &LaneInst, reg: Reg) -> bool {
-    match inst {
-        LaneInst::LoadCol { .. }
-        | LaneInst::LoadStrPack64 { .. }
-        | LaneInst::Const64 { .. }
-        | LaneInst::Const128 { .. }
-        | LaneInst::ConstNull { .. }
-        | LaneInst::PopMask => false,
-        LaneInst::Neg64 { src, .. }
-        | LaneInst::Scale128 { src, .. }
-        | LaneInst::Neg128 { src, .. }
-        | LaneInst::BoolNot { src, .. }
-        | LaneInst::IsNull { src, .. }
-        | LaneInst::Cast64 { src, .. }
-        | LaneInst::Widen64To128 { src, .. }
-        | LaneInst::Narrow128To64 { src, .. }
-        | LaneInst::HashMix64 { src, .. }
-        | LaneInst::EmitMask { src }
-        | LaneInst::PushMask { src, .. } => *src == reg,
-        #[cfg(feature = "test-utils")]
-        LaneInst::StoreCol { src, .. } => *src == reg,
-        LaneInst::Add64 { lhs, rhs, .. }
-        | LaneInst::Sub64 { lhs, rhs, .. }
-        | LaneInst::Mul64 { lhs, rhs, .. }
-        | LaneInst::Div64 { lhs, rhs, .. }
-        | LaneInst::IntegerRatio { lhs, rhs, .. }
-        | LaneInst::Rem64 { lhs, rhs, .. }
-        | LaneInst::Add128 { lhs, rhs, .. }
-        | LaneInst::Sub128 { lhs, rhs, .. }
-        | LaneInst::Mul128 { lhs, rhs, .. }
-        | LaneInst::Cmp64 { lhs, rhs, .. }
-        | LaneInst::Cmp128 { lhs, rhs, .. }
-        | LaneInst::BitAnd { lhs, rhs, .. }
-        | LaneInst::BitOr { lhs, rhs, .. }
-        | LaneInst::BitXor { lhs, rhs, .. }
-        | LaneInst::BoolAnd { lhs, rhs, .. }
-        | LaneInst::BoolOr { lhs, rhs, .. } => *lhs == reg || *rhs == reg,
-        LaneInst::Select {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => *cond == reg || *then_val == reg || *else_val == reg,
-        LaneInst::PackKey64 { parts, count, .. } => {
-            parts[..(*count as usize).min(4)].contains(&reg)
-        }
-        LaneInst::PackKey128 { lo_reg, hi_reg, .. } => *lo_reg == reg || *hi_reg == reg,
-    }
-}
-
-fn match_add_sub_128(inst: &LaneInst) -> Option<(Reg, Reg, goose_ir::BinaryOp, Reg, u8)> {
-    match *inst {
-        LaneInst::Add128 {
-            dst,
-            lhs,
-            rhs,
-            max_precision,
-        } => Some((dst, lhs, goose_ir::BinaryOp::Add, rhs, max_precision)),
-        LaneInst::Sub128 {
-            dst,
-            lhs,
-            rhs,
-            max_precision,
-        } => Some((dst, lhs, goose_ir::BinaryOp::Sub, rhs, max_precision)),
-        _ => None,
-    }
-}
-
-fn try_match_scaled_add_sub(insts: &[LaneInst], pc: usize) -> Option<FusedScaledAddSub> {
-    let LaneInst::Scale128 {
-        dst: d1,
-        src: s1,
-        from_scale: fs1,
-        to_scale,
-        max_precision: 38,
-    } = insts[pc]
-    else {
-        return None;
+    s: i8,
+) {
+    let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
+    let op = if subtract {
+        goose_ir::BinaryOp::Sub
+    } else {
+        goose_ir::BinaryOp::Add
     };
-    if to_scale <= fs1 {
-        return None;
-    }
-    if let Some((dst, lhs, op, rhs, max_precision)) = insts.get(pc + 1).and_then(match_add_sub_128)
-        && !insts[pc + 2..].iter().any(|i| inst_reads_reg(i, d1))
-    {
-        if lhs == d1 && rhs != d1 {
-            return Some(FusedScaledAddSub {
-                next_pc: pc + 2,
-                dst,
-                lhs: (s1, fs1),
-                op,
-                rhs: (rhs, to_scale),
-                max_precision,
-                target_scale: to_scale,
-            });
-        }
-        if rhs == d1 && lhs != d1 {
-            return Some(FusedScaledAddSub {
-                next_pc: pc + 2,
-                dst,
-                lhs: (lhs, to_scale),
-                op,
-                rhs: (s1, fs1),
-                max_precision,
-                target_scale: to_scale,
-            });
-        }
-    }
-    if let Some(&LaneInst::Scale128 {
-        dst: d2,
-        src: s2,
-        from_scale: fs2,
-        to_scale: ts2,
-        max_precision: 38,
-    }) = insts.get(pc + 1)
-        && ts2 == to_scale
-        && d1 != d2
-        && let Some((dst, lhs, op, rhs, max_precision)) =
-            insts.get(pc + 2).and_then(match_add_sub_128)
-        && !insts[pc + 3..]
-            .iter()
-            .any(|i| inst_reads_reg(i, d1) || inst_reads_reg(i, d2))
-    {
-        if lhs == d1 && rhs == d2 {
-            return Some(FusedScaledAddSub {
-                next_pc: pc + 3,
-                dst,
-                lhs: (s1, fs1),
-                op,
-                rhs: (s2, fs2),
-                max_precision,
-                target_scale: to_scale,
-            });
-        }
-        if lhs == d2 && rhs == d1 {
-            return Some(FusedScaledAddSub {
-                next_pc: pc + 3,
-                dst,
-                lhs: (s2, fs2),
-                op,
-                rhs: (s1, fs1),
-                max_precision,
-                target_scale: to_scale,
-            });
-        }
-    }
-    None
-}
-
-fn eval_scaled_add_sub(ctx: &mut TileStepCtx<'_>, fused: FusedScaledAddSub) {
-    let (d, l, r) = (
-        fused.dst.0 as usize,
-        fused.lhs.0.0 as usize,
-        fused.rhs.0.0 as usize,
-    );
-    let (sx, sy, s) = (fused.lhs.1, fused.rhs.1, fused.target_scale);
     let vmask = ctx.regs.valid[l] & ctx.regs.valid[r] & ctx.active_mask;
     ctx.regs.valid[d] = vmask;
-    let p = if fused.max_precision > 0 {
-        fused.max_precision
-    } else {
-        38
-    };
-    let limit = if fused.max_precision > 0 {
-        pow10_u128(fused.max_precision)
+    let p = if max_precision > 0 { max_precision } else { 38 };
+    let limit = if max_precision > 0 {
+        pow10_u128(max_precision)
     } else {
         0
     };
@@ -714,7 +549,7 @@ fn eval_scaled_add_sub(ctx: &mut TileStepCtx<'_>, fused: FusedScaledAddSub) {
         let fast = rescale_i128(x, l_shift)
             .zip(rescale_i128(y, r_shift))
             .and_then(|(xs, ys)| {
-                if fused.op == goose_ir::BinaryOp::Add {
+                if op == goose_ir::BinaryOp::Add {
                     xs.checked_add(ys)
                 } else {
                     xs.checked_sub(ys)
@@ -722,7 +557,7 @@ fn eval_scaled_add_sub(ctx: &mut TileStepCtx<'_>, fused: FusedScaledAddSub) {
             });
         let res = match fast {
             Some(v) => (limit == 0 || v.unsigned_abs() < limit).then_some(v),
-            None => goose_ir::decimal::fixed_arithmetic((x, sx), fused.op, (y, sy), p, s)
+            None => goose_ir::decimal::fixed_arithmetic((x, sx), op, (y, sy), p, s)
                 .ok()
                 .filter(|v| limit == 0 || v.unsigned_abs() < limit),
         };

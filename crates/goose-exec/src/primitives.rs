@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Device- and JIT-ready execution primitives:
+//! Vector execution primitives.
+//!
+//! Start at [`lane_ir::lower`] for binding checked DAG nodes to registers and
+//! [`lane_ir::operators`] for projecting those registers into output columns.
+//! [`fused_filter_project`] and [`pipeline`] connect the same tile evaluator to
+//! physical operators and own replay on unsupported input or errors.
 //!
 //! - [`span`]: `#[repr(C)]` plain-old-data column, batch, error-bitmap, and 128/192-bit fixed-point
 //!   descriptors with contiguous single-slab UTF-8 views.

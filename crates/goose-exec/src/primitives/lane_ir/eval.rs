@@ -46,6 +46,7 @@ use self::decimal128::eval_add128;
 use self::decimal128::eval_mul128;
 use self::decimal128::eval_neg128;
 use self::decimal128::eval_scale128;
+use self::decimal128::eval_scaled_add_sub;
 use self::decimal128::eval_sub128;
 use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneInst;
@@ -210,11 +211,7 @@ pub(crate) unsafe fn eval_tile_masked(
         err_kind: &mut err_kind,
     };
 
-    let mut pc = 0usize;
-    while pc < program.insts.len() {
-        let cur_pc = pc;
-        let inst = &program.insts[cur_pc];
-        pc += 1;
+    for inst in &program.insts {
         match *inst {
             LaneInst::LoadCol { dst, col_idx, ty } => {
                 let d = dst.0 as usize;
@@ -335,6 +332,22 @@ pub(crate) unsafe fn eval_tile_masked(
                 rhs,
                 max_precision,
             } => eval_sub128(&mut ctx, dst, lhs, rhs, max_precision),
+            LaneInst::ScaledAddSub128 {
+                dst,
+                lhs,
+                rhs,
+                subtract,
+                max_precision,
+                target_scale,
+            } => eval_scaled_add_sub(
+                &mut ctx,
+                dst,
+                lhs,
+                rhs,
+                subtract,
+                max_precision,
+                target_scale,
+            ),
             LaneInst::Mul128 {
                 dst,
                 lhs,
@@ -348,19 +361,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 from_scale,
                 to_scale,
                 max_precision,
-            } => {
-                if let Some(next_pc) = eval_scale128(
-                    &mut ctx,
-                    &program.insts,
-                    cur_pc,
-                    dst,
-                    src,
-                    (from_scale, to_scale),
-                    max_precision,
-                ) {
-                    pc = next_pc;
-                }
-            }
+            } => eval_scale128(&mut ctx, dst, src, (from_scale, to_scale), max_precision),
             LaneInst::Neg128 { dst, src } => eval_neg128(&mut ctx, dst, src),
             LaneInst::Cmp64 {
                 dst,

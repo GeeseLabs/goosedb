@@ -101,3 +101,34 @@ fn compiled_membership_guards_division_and_preserves_decimal_errors() {
     let dec_filter = FilterOp::new_compiled(dec_pred, &dec_schema, 0.0, OperatorMetrics::new_arc());
     assert!(dec_filter.process(bad_batch).is_err());
 }
+
+#[test]
+fn decimal_try_cast_checks_the_input_contract_before_reusing_a_register() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Decimal(37, 0),
+        false,
+    )]));
+    let col = Vector::Flat(goose_vector::FlatVector::Decimal128 {
+        values: goose_vector::AlignedBuffer::from_slice(&[10i128.pow(38), 1]),
+        precision: 37,
+        scale: 0,
+        nulls: None,
+    });
+    let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
+    let cast = goose_ir::try_cast(goose_ir::col_ref(schema.field(0)), DataType::Decimal(38, 0));
+    let op = FilterOp::new_compiled(
+        goose_ir::is_null(cast),
+        &schema,
+        0.0,
+        OperatorMetrics::new_arc(),
+    );
+    for enabled in ["0", "1"] {
+        let _guard = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_EXEC_PRIMITIVES", enabled)
+            .build()
+            .enter();
+        let out = op.process(batch.clone()).unwrap().unwrap();
+        assert!(out.active_indices().eq([0]));
+    }
+}

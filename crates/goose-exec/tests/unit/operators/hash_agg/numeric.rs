@@ -23,6 +23,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
+use goose_exec::test_utils::primitives::lane_ir::aggregate_registers;
 use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -824,8 +825,146 @@ fn fused_agg_requires_initial_reservation() {
 }
 
 #[test]
-fn fused_agg_reports_expression_errors_before_charging_for_migration() {
+fn fused_aggregates_share_bound_arguments_across_count_star() {
     let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let plus = |n: i64| goose_ir::col_ref(schema.field(0)) + goose_ir::lit(n);
+    let exprs = [
+        sum(plus(1)),
+        goose_ir::count_star(),
+        max(plus(1)),
+        min(plus(2)),
+    ];
+    let output = Schema::from_fields(
+        exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| Field::nullable(format!("a{i}"), e.get_type())),
+    );
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![],
+            &exprs,
+            &schema,
+            HashAggMode::Single,
+            Arc::new(output),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    );
+    let regs = aggregate_registers(&agg, &schema).expect("fusible aggregate");
+    assert!(matches!(regs.as_slice(), [Some(a), None, Some(b), Some(c)] if a==b && a!=c));
+
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &[vec![ScalarValue::Int64(2); 65]]);
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(1);
+    let tables = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables);
+    let out = agg.fused_merge(vec![batch], &ctx).unwrap();
+    assert_eq!(out[0].get_row(0), [195, 65, 3, 4].map(ScalarValue::Int64));
+}
+
+#[test]
+fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![goose_ir::col_ref(schema.field(0))],
+            &[goose_ir::count_star()],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(
+                schema
+                    .clone()
+                    .with_field(Field::new("n", DataType::Int64, false)),
+            ),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    );
+    // Both groups fit. Migrating and staging every duplicate key would exceed the pool.
+    let pool = goose_exec::MemoryPool::new(4096);
+    let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+    for (input, key, rows) in [(&schema, 0, 1), (&schema.with_qualifier("t"), 1, 4096)] {
+        let column = Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(rows, |_| key),
+            nulls: None,
+        });
+        let batch = RowVector::new(Arc::new(input.clone()), vec![column]).unwrap();
+        sink.ingest(batch, None).unwrap();
+    }
+    drop(sink.finish().unwrap());
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let tables = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables);
+    // Direct and two-word layouts both omit the NULL tag on a non-nullable key.
+    for width in [1, 2] {
+        let schema = Schema::new(
+            (0..width)
+                .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
+                .collect(),
+        )
+        .with_global_ids();
+        let agg = Arc::new(
+            HashAggExec::new(
+                schema.fields.iter().map(goose_ir::col_ref).collect(),
+                &[goose_ir::count_star()],
+                &schema,
+                HashAggMode::Single,
+                Arc::new(
+                    schema
+                        .clone()
+                        .with_field(Field::new("n", DataType::Int64, false)),
+                ),
+                1,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap(),
+        );
+        let initial = goose_test_kit::fixtures::row_batch(&schema, &vec![vec![0i64.into()]; width]);
+        let mut valid = [true; 65];
+        valid[64] = false;
+        let mut zeros = vec![ScalarValue::Int64(0); width];
+        let mut nulls = zeros.clone();
+        nulls[width - 1] = ScalarValue::Null(DataType::Int64);
+        zeros.push(ScalarValue::Int64(65));
+        nulls.push(ScalarValue::Int64(1));
+        let mut expected = [zeros, nulls];
+        expected.sort_unstable();
+        for qualified in [false, true] {
+            let mut input = schema.clone();
+            input.fields[width - 1] = schema.field(width - 1).clone().with_nullable(true);
+            if qualified {
+                input = input.with_qualifier("t");
+            }
+            // The last key is NULL in the second tile. Its payload is zero.
+            let cols = (0..width)
+                .map(|i| {
+                    Vector::Flat(FlatVector::Int64 {
+                        values: AlignedBuffer::from_fn(65, |_| 0),
+                        nulls: (i + 1 == width).then(|| Bitmap::from_bools(&valid)),
+                    })
+                })
+                .collect();
+            let batch = RowVector::new(Arc::new(input), cols).unwrap();
+            let output = agg.fused_merge(vec![initial.clone(), batch], &ctx).unwrap();
+            let mut actual = goose_test_kit::fixtures::batches_to_rows(&output);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "width={width} qualified={qualified}");
+        }
+    }
+}
+
+#[test]
+fn fused_agg_reports_expression_errors_before_charging_for_migration() {
+    let schema =
+        Schema::from_fields(["x", "other"].map(|name| Field::new(name, DataType::Int64, false)))
+            .with_global_ids();
     let arg = goose_ir::binary(
         goose_ir::lit(1_i64),
         goose_ir::BinaryOp::IntDiv,
@@ -836,7 +975,7 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
         &[sum(arg)],
         &schema,
         HashAggMode::Single,
-        Arc::new(schema.clone()),
+        Arc::new(Schema::from_fields([Field::nullable("s", DataType::Int64)])),
         1,
         OperatorMetrics::new_arc(),
     )
@@ -845,17 +984,31 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
         output_type: DataType::Int64,
     }
     .bytes_per_group();
-    let pool = goose_exec::MemoryPool::new(bytes);
-    let mut sink = Arc::new(agg).fused_sink(&schema, pool.clone()).unwrap();
+    let agg = Arc::new(agg);
     let mut values = vec![ScalarValue::Int64(1); 129];
     values[128] = ScalarValue::Int64(0);
-    let batch = goose_test_kit::fixtures::row_batch(&schema, &[values]).with_selection(
-        SelectivityVector::from_sorted_u32_indices(129, &(0..129).step_by(2).collect::<Vec<_>>()),
-    );
-    let error = sink.ingest(batch, None).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::DivisionByZero);
-    drop(sink);
-    assert_eq!(pool.reserved_bytes(), 0);
+    let batch =
+        goose_test_kit::fixtures::row_batch(&schema, &[values, vec![ScalarValue::Int64(1); 129]])
+            .with_selection(SelectivityVector::from_sorted_u32_indices(
+                129,
+                &(0..129).step_by(2).collect::<Vec<_>>(),
+            ));
+    for changed_layout in [false, true] {
+        let pool = goose_exec::MemoryPool::new(bytes);
+        let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+        let input = if changed_layout {
+            // The ID for x moved to slot 1. Reusing slot 0 would hide division by zero.
+            sink.ingest(batch.slice(0, 128), None).unwrap();
+            let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
+            goose_test_kit::fixtures::row_batch(&swapped, &[vec![1i64.into()], vec![0i64.into()]])
+        } else {
+            batch.clone()
+        };
+        let error = sink.ingest(input, None).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DivisionByZero);
+        drop(sink);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
 
 /// The last charge of a merge covers what the merged tables really hold, which exceeds
