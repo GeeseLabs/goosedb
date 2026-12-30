@@ -14,12 +14,10 @@
 
 mod admin;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod jobs;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod jobs;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod query;
 #[cfg(not(feature = "test-utils"))]
 mod query;
@@ -36,7 +34,6 @@ use asyncband::semaphore::Semaphore;
 use asyncband::shutdown::ShutdownWatch;
 use router::request_timeout_ms;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use router::routes_for_test;
 use router::unknown_route;
 use tokio::net::TcpListener;
@@ -459,15 +456,15 @@ async fn handle_http_connection(
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl HttpControlServer {
+    /// Overrides the external connection admission cap in integration tests.
     pub fn set_max_external_connections_for_test(&mut self, max: usize) {
         self.max_external_connections = max;
     }
 }
 
+/// Dispatches a parsed HTTP request against `control` without opening a TCP listener.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub async fn route_request_for_test(
     req: ParsedHttpRequest,
     local: SocketAddr,
@@ -476,8 +473,8 @@ pub async fn route_request_for_test(
     router::route_request_with_peer(req, local, None, control).await
 }
 
+/// Extracts the effective per-request timeout in milliseconds for HTTP deadline tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn request_timeout_ms_for_test(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64> {
     request_timeout_ms(req, body)
 }

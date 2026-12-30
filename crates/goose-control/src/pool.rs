@@ -851,8 +851,8 @@ impl Pool {
         }
     }
 
+    /// Acquires `need` worker slots without locality hints for pool unit tests.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn acquire<'a>(
         &'a self,
         cluster: &'a ClusterState,
@@ -876,8 +876,8 @@ impl Pool {
         )
     }
 
+    /// Acquires worker slots for `req` against `cluster` for pool admission tests.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn acquire_with_demand<'a>(
         &'a self,
         cluster: &'a ClusterState,
@@ -1036,8 +1036,8 @@ impl Pool {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl PoolGuard {
+    /// Exposes the underlying shared worker [`Pool`] for admission unit tests.
     pub fn pool_for_test(&self) -> &Arc<Pool> {
         &self.pool
     }

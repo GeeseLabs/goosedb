@@ -353,8 +353,8 @@ impl<W: Write> Encoder<W> {
     }
 }
 
+/// Encodes `batches` as a bare JSON row array without an outer envelope for format unit tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn encode_json_unwrapped_for_test(
     schema: &goose_ir::Schema,
     batches: &[goose_vector::RowVector],

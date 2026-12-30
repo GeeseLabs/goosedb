@@ -253,8 +253,8 @@ pub type ServerReloader = dyn Fn(
     + Sync;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl QueryExecutionResponse {
+    /// Returns whether the executed statement committed a durable storage or catalog mutation.
     pub fn committed_for_test(&self) -> bool {
         self.committed
     }

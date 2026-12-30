@@ -456,14 +456,14 @@ pub fn estimate_physical_scan_bytes(
     bytes
 }
 
+/// Reads the process-global monotonic clock in nanoseconds for cluster timing tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn monotonic_now_ns_for_test() -> u64 {
     monotonic_now_ns(goose_ir::GlobalContext::global())
 }
 
+/// Converts `duration` to saturating nanoseconds for cluster timing tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn duration_ns_for_test(duration: std::time::Duration) -> u64 {
     duration_ns(duration)
 }

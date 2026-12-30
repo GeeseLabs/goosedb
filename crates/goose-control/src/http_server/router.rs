@@ -117,8 +117,8 @@ impl Route {
     }
 }
 
+/// Lists all registered `(method, path)` HTTP control-plane routes for contract tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn routes_for_test() -> impl Iterator<Item = (&'static str, &'static str)> {
     ROUTES.iter().map(|&(method, path, _)| (method, path))
 }

@@ -646,8 +646,8 @@ impl ClusterState {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ClusterState {
+    /// Overrides the cluster's monotonic worker generation counter in tests.
     pub fn set_worker_generation_for_test(&self, generation: u64) {
         self.worker_generation.store(generation, Ordering::Relaxed);
     }

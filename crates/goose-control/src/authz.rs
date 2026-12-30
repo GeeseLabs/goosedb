@@ -324,8 +324,8 @@ impl ControlPlane {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ControlPlane {
+    /// Returns the active table authorizer configured on this control-plane snapshot.
     pub fn table_policy_for_test(&self) -> Arc<dyn TableAuthorizer> {
         self.table_policy()
     }

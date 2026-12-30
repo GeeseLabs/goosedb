@@ -159,6 +159,6 @@ pub fn is_valid_job_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Crockford Base32 alphabet used when encoding sortable job identifiers.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub const CROCKFORD_FOR_TEST: &[u8; 32] = CROCKFORD;

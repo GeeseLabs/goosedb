@@ -183,8 +183,8 @@ impl AuthState {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl AuthState {
+    /// Checks whether a request header can satisfy authentication for the given listener class.
     pub fn may_authenticate_for_test(&self, internal: bool, header: Option<&str>) -> bool {
         self.may_authenticate(internal, header)
     }

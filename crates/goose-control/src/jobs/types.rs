@@ -929,8 +929,8 @@ impl Default for JobOptions {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl JobRecord {
+    /// Creates an initial queued [`JobRecord`] using the process-global clock for unit tests.
     pub fn new_for_test(id: String, q: &JobRequest) -> Self {
         Self::new(id, q, goose_ir::GlobalContext::global())
     }

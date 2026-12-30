@@ -14,7 +14,6 @@
 
 mod auth;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod format;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod format;
@@ -22,14 +21,12 @@ mod id;
 mod inputs;
 mod lease;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod live;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod live;
 mod params;
 mod pool;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod results;
 #[cfg(not(feature = "test-utils"))]
 mod results;
@@ -932,16 +929,15 @@ impl Drop for PruneReset<'_> {
     }
 }
 
+/// Diagnostic message recorded when a live job output expires without a consumer attaching.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub const UNATTACHED_FOR_TEST: &str = UNATTACHED;
 
+/// Diagnostic message recorded when an asynchronous job is cancelled.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub const CANCELLED_FOR_TEST: &str = CANCELLED;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl JobManager {
     pub fn results_for_test(&self) -> &results::Results {
         &self.results

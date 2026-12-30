@@ -895,8 +895,8 @@ mod task_tails {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl QueryHistory {
+    /// Returns a cursor-paginated slice of recorded queries filtered by optional tenant.
     pub fn page_for_test(
         &self,
         limit: usize,
