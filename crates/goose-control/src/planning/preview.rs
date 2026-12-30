@@ -26,11 +26,11 @@ use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 
-use super::schema_provider::PivotDiscovery;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::TableAccess;
 use crate::catalog::CatalogState;
+use crate::planning::schema_provider::PivotDiscovery;
 
 impl CatalogState {
     /// Applies a table change to this private catalog, so that later statements of a script

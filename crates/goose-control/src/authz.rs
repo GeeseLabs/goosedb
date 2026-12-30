@@ -127,7 +127,7 @@ impl CatalogPolicyAuthorizer {
     }
 }
 
-pub(super) fn matches_location(root: &str, location: &str) -> bool {
+pub(crate) fn matches_location(root: &str, location: &str) -> bool {
     if within(root, location) {
         return true;
     }
@@ -172,7 +172,7 @@ impl TableAuthorizer for CatalogPolicyAuthorizer {
 }
 
 impl ControlPlane {
-    pub(super) fn authorize_write_origin(
+    pub(crate) fn authorize_write_origin(
         &self,
         origin: &goose_ir::WriteOriginWire,
         is_maintenance: bool,
@@ -225,17 +225,17 @@ impl ControlPlane {
         self
     }
 
-    pub(super) fn operator_runtime(&self) -> Arc<RuntimeContext> {
+    pub(crate) fn operator_runtime(&self) -> Arc<RuntimeContext> {
         self.operator_runtime
             .clone()
             .unwrap_or_else(|| self.baseline().runtime.clone())
     }
 
-    pub(super) fn has_table_policy(&self) -> bool {
+    pub(crate) fn has_table_policy(&self) -> bool {
         self.table_authorizer.is_some() || self.access_policy().is_some()
     }
 
-    pub(super) fn table_policy(&self) -> Arc<dyn TableAuthorizer> {
+    pub(crate) fn table_policy(&self) -> Arc<dyn TableAuthorizer> {
         if let Some(policy) = &self.table_authorizer {
             return policy.clone();
         }
@@ -248,7 +248,7 @@ impl ControlPlane {
         }
     }
 
-    pub(super) fn authorize_table(
+    pub(crate) fn authorize_table(
         &self,
         access: TableAccess,
         name: &str,
@@ -284,7 +284,7 @@ impl ControlPlane {
 
     /// Whether the caller may learn the names inside the catalog mounted as `alias` under
     /// `runtime`.
-    pub(super) fn may_show_catalog_in(
+    pub(crate) fn may_show_catalog_in(
         &self,
         runtime: &goose_session::RuntimeContext,
         alias: &str,
@@ -298,7 +298,7 @@ impl ControlPlane {
             .is_ok()
     }
 
-    pub(super) fn authorize_workspace(
+    pub(crate) fn authorize_workspace(
         &self,
         spec: &WorkspaceSpec,
     ) -> exn::Result<(), ControlError> {
@@ -308,7 +308,7 @@ impl ControlPlane {
         self.authorize_workspace_override()
     }
 
-    pub(super) fn authorize_workspace_override(&self) -> exn::Result<(), ControlError> {
+    pub(crate) fn authorize_workspace_override(&self) -> exn::Result<(), ControlError> {
         if self.jobs.options.read_only {
             exn::bail!(ControlError::access_denied(
                 "Server is running in read-only mode; workspace overrides are disabled"

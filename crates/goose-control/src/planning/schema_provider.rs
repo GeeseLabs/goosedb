@@ -29,22 +29,22 @@ use crate::TableAccess;
 use crate::TableKind;
 use crate::catalog::CatalogState;
 
-pub(super) enum PivotDiscovery<'a> {
+pub(crate) enum PivotDiscovery<'a> {
     Execute,
     Reject,
     Defer(&'a std::cell::Cell<bool>),
 }
 
-pub(super) struct ControlSchemaProvider<'a> {
-    pub(super) control: &'a ControlPlane,
-    pub(super) session: &'a SessionContext,
-    pub(super) state: &'a CatalogState,
-    pub(super) warehouse_dir: Option<&'a Path>,
-    pub(super) warehouse_location: Option<&'a str>,
-    pub(super) pivot_discovery: PivotDiscovery<'a>,
-    pub(super) query_read: bool,
+pub(crate) struct ControlSchemaProvider<'a> {
+    pub(crate) control: &'a ControlPlane,
+    pub(crate) session: &'a SessionContext,
+    pub(crate) state: &'a CatalogState,
+    pub(crate) warehouse_dir: Option<&'a Path>,
+    pub(crate) warehouse_location: Option<&'a str>,
+    pub(crate) pivot_discovery: PivotDiscovery<'a>,
+    pub(crate) query_read: bool,
     /// Set for statements about to run. Previews never change a catalog.
-    pub(super) create_namespaces: bool,
+    pub(crate) create_namespaces: bool,
 }
 
 impl ControlSchemaProvider<'_> {
@@ -391,7 +391,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
 }
 
 impl ControlPlane {
-    pub(super) fn schema_provider<'a>(
+    pub(crate) fn schema_provider<'a>(
         &'a self,
         state: &'a CatalogState,
         pivot_discovery: PivotDiscovery<'a>,

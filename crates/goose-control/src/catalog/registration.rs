@@ -22,7 +22,7 @@ use goose_ir::Schema;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
 
-use super::*;
+use crate::catalog::*;
 use crate::catalog_refresh::metadata_stamp;
 use crate::catalog_refresh::metadata_stamp_location;
 use crate::catalog_refresh::parquet_paths;

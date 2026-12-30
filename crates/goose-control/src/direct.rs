@@ -14,8 +14,8 @@
 
 use goose_sql::SchemaProvider as _;
 
-use super::*;
 use crate::cluster::monotonic_now_ns;
+use crate::*;
 
 impl ControlPlane {
     fn execute_context_statement_with_cancel(
@@ -61,7 +61,7 @@ impl ControlPlane {
             .map_err(ControlError::from_dataframe)
     }
 
-    pub(super) fn plan_optimize(
+    pub(crate) fn plan_optimize(
         state: &catalog::CatalogState,
         kind: goose_sql::OptimizeKind,
         target: Option<&goose_sql::ContextTarget>,
@@ -448,7 +448,7 @@ impl ControlPlane {
         result
     }
 
-    pub(super) fn validate_purge(
+    pub(crate) fn validate_purge(
         &self,
         state: &catalog::CatalogState,
         statement: &SqlStatement,
@@ -472,7 +472,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(super) fn execute_direct_statement(
+    pub(crate) fn execute_direct_statement(
         &self,
         query_id: &str,
         stmt: SqlStatement,

@@ -16,9 +16,9 @@ use std::io;
 
 use serde_json::Value;
 
-use super::QueryRecord;
+use crate::history::QueryRecord;
 
-pub(super) fn for_disk(record: &QueryRecord) -> io::Result<Value> {
+pub(crate) fn for_disk(record: &QueryRecord) -> io::Result<Value> {
     // Redaction must never map distinct tenants or cursors to one placeholder.
     if !crate::jobs::is_valid_job_id(&record.query_id)
         || goose_ir::TenantTag::new(&record.tenant_id, record.tenant_weight).is_err()

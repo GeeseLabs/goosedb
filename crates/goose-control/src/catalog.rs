@@ -188,7 +188,7 @@ impl CatalogState {
 }
 
 /// A sink without a location gets one from its catalog, which is never relative.
-pub(super) fn is_relative_local_sink(location: &str) -> bool {
+pub(crate) fn is_relative_local_sink(location: &str) -> bool {
     !location.is_empty()
         && !goose_io::is_remote_uri(location)
         && goose_io::local_path_from_location(location).is_ok_and(|path| path.is_relative())
