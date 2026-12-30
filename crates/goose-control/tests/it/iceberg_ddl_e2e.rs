@@ -245,6 +245,40 @@ async fn blocking(test: impl FnOnce() + Send + 'static) {
     tokio::task::spawn_blocking(test).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_rest_reader_follows_external_commits_and_reused_column_names() {
+    let lake = Lake::rest(true, None).await;
+    blocking(move || {
+        let writer = lake.rival();
+        let write = |sql| writer.execute_sql(sql, None).unwrap();
+        write("CREATE TABLE lake.s.t (x INT)");
+        write("INSERT INTO lake.s.t VALUES (10), (20)");
+        let sql = "SELECT count(*) FROM lake.s.t WHERE x = 10";
+        assert_eq!(lake.ok(sql), [[json!(1)]]);
+        write("ALTER TABLE lake.s.t RENAME COLUMN x TO old_x");
+        write("ALTER TABLE lake.s.t ADD x INT");
+        assert_eq!(lake.ok(sql), [[json!(0)]]);
+        write("INSERT INTO lake.s.t VALUES (30, 10), (10, 20)");
+        for (filter, expected) in [
+            ("x = 10", vec![30]),
+            ("x IS NULL", vec![10, 20]),
+            ("old_x = 10", vec![10, 10]),
+        ] {
+            let rows = lake.ok(&format!(
+                "SELECT old_x FROM lake.s.t WHERE {filter} ORDER BY old_x"
+            ));
+            assert_eq!(
+                rows,
+                expected
+                    .into_iter()
+                    .map(|v| vec![json!(v)])
+                    .collect::<Vec<_>>()
+            );
+        }
+    })
+    .await;
+}
+
 fn check_evolution(lake: &Lake) {
     lake.ok(
         "CREATE TABLE lake.s.t (id INT NOT NULL, price REAL, note VARCHAR, amount DECIMAL(9, 2))",

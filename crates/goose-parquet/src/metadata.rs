@@ -217,12 +217,12 @@ pub fn compressed_leaf_bytes(
 }
 
 pub fn extract_rg_stats(rg: &RowGroupMetaData, schema: &Schema) -> Vec<Option<ColumnStats>> {
-    schema
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(col_idx, field)| extract_rg_col_stats(rg, col_idx, &field.data_type))
-        .collect()
+    root_stats(
+        rg,
+        None,
+        schema,
+        &crate::variant::root_ranges(rg.schema_descr()),
+    )
 }
 
 pub fn extract_rg_stats_with_metadata(
@@ -230,27 +230,38 @@ pub fn extract_rg_stats_with_metadata(
     file_meta: &FileMetaData,
     schema: &Schema,
 ) -> Vec<Option<ColumnStats>> {
+    root_stats(
+        rg,
+        Some(file_meta),
+        schema,
+        &crate::variant::root_ranges(rg.schema_descr()),
+    )
+}
+
+pub(crate) fn root_stats(
+    rg: &RowGroupMetaData,
+    file_meta: Option<&FileMetaData>,
+    schema: &Schema,
+    roots: &[std::ops::Range<usize>],
+) -> Vec<Option<ColumnStats>> {
     schema
         .fields
         .iter()
         .enumerate()
-        .map(|(col_idx, field)| {
+        .map(|(root, field)| {
+            let range = roots.get(root)?;
+            let leaf = range.start;
+            if range.len() != 1 || rg.columns().get(leaf)?.column_descr().max_rep_level() != 0 {
+                return None;
+            }
             extract_rg_col_stats_with_order(
                 rg,
-                col_idx,
+                leaf,
                 &field.data_type,
-                Some(file_meta.column_order(col_idx)),
+                file_meta.map(|meta| meta.column_order(leaf)),
             )
         })
         .collect()
-}
-
-pub(crate) fn extract_rg_col_stats(
-    rg: &RowGroupMetaData,
-    file_col_idx: usize,
-    dt: &DataType,
-) -> Option<ColumnStats> {
-    extract_rg_col_stats_with_order(rg, file_col_idx, dt, None)
 }
 
 pub fn extract_rg_col_stats_with_order(

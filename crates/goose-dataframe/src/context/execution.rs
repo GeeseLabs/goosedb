@@ -217,6 +217,7 @@ impl SessionContext {
         query: &str,
         params: Option<&HashMap<&str, &ScalarValue>>,
     ) -> exn::Result<SqlStatement, DataFrameError> {
+        self.begin_statement();
         if self.is_read_only()
             && let Err(reason) = goose_sql::validate_read_only_sql(query)
         {

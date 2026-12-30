@@ -1163,6 +1163,36 @@ where
     }))
 }
 
+pub(crate) type FileStamps = Arc<[(String, u64, u64)]>;
+
+/// Preserve listing order so each version belongs to the same reader slot.
+pub(crate) fn file_stamps(
+    keys: &[String],
+    store: Option<&Arc<dyn ObjectStore>>,
+) -> exn::Result<Option<FileStamps>, IoError> {
+    let mut stamps = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (len, version) = if crate::is_remote_uri(key) {
+            let Some(store) = store else { return Ok(None) };
+            let uri = key.clone();
+            let Some(stamp) = admitted_transfer(
+                store,
+                0,
+                move |st| async move { st.version(&uri).await },
+                |_| 0,
+            )?
+            else {
+                return Ok(None);
+            };
+            stamp
+        } else {
+            file_version(&crate::local_path_from_location(key)?)?
+        };
+        stamps.push((key.clone(), len, version));
+    }
+    Ok(Some(stamps.into()))
+}
+
 pub(crate) fn admitted_file_len(
     store: &Arc<dyn ObjectStore>,
     key: &str,

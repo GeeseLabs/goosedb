@@ -294,9 +294,14 @@ pub fn top_level_parquet_schema_lenient(
 
 /// Leaf spans for top-level fields, including every leaf of a nested root.
 pub fn root_leaf_ranges(meta: &ParquetMetaData) -> Vec<std::ops::Range<usize>> {
+    root_ranges(meta.file_metadata().schema_descr())
+}
+
+pub(crate) fn root_ranges(
+    schema: &parquet::schema::types::SchemaDescriptor,
+) -> Vec<std::ops::Range<usize>> {
     let mut start = 0;
-    meta.file_metadata()
-        .schema_descr()
+    schema
         .root_schema()
         .get_fields()
         .iter()
@@ -551,46 +556,6 @@ impl<'a> ArrowScan<'a> {
             .min(rows)
             .max(1)
             .min((max_window_bytes / width.max(1)).max(1));
-        let nested_legacy = (0..parquet_schema.num_columns())
-            .filter(|&leaf| {
-                mask.leaf_included(leaf)
-                    && parquet_schema.column(leaf).physical_type() == PhysicalType::INT96
-            })
-            .collect::<Vec<_>>();
-        let legacy = if legacy_leaves.iter().any(Option::is_some) || !nested_legacy.is_empty() {
-            let physical = SerializedFileReader::new(source).map_err(crate::parquet_error_to_io)?;
-            let row_group = physical
-                .get_row_group(morsel.row_group_idx)
-                .map_err(crate::parquet_error_to_io)?;
-            legacy::validate_selected(
-                row_group.as_ref(),
-                builder.schema(),
-                &nested_legacy,
-                morsel.start_row_in_rg,
-                morsel.num_rows,
-            )?;
-            legacy_leaves
-                .iter()
-                .map(|index| {
-                    index
-                        .map(|index| {
-                            let mut reader =
-                                fallback::open_rg_column_reader(row_group.as_ref(), index)?;
-                            fallback::skip_column_records(&mut reader, morsel.start_row_in_rg)?;
-                            Ok((reader, parquet_schema.column(index)))
-                        })
-                        .transpose()
-                })
-                .collect::<exn::Result<Vec<_>, IoError>>()?
-        } else {
-            Vec::new()
-        };
-        let decoded_schema = Arc::new(
-            morsel
-                .full_schema
-                .project(&decoded_indices)
-                .map_err(IoError::from)?,
-        );
         let mut selectors = Vec::new();
         let mut cursor = 0;
         let mut add = |start: usize, len| {
@@ -616,6 +581,45 @@ impl<'a> ArrowScan<'a> {
         } else {
             add(morsel.start_row_in_rg, morsel.num_rows);
         }
+        let nested_legacy = (0..parquet_schema.num_columns())
+            .filter(|&leaf| {
+                mask.leaf_included(leaf)
+                    && parquet_schema.column(leaf).physical_type() == PhysicalType::INT96
+            })
+            .collect::<Vec<_>>();
+        let legacy = if legacy_leaves.iter().any(Option::is_some) || !nested_legacy.is_empty() {
+            let physical = SerializedFileReader::new(source).map_err(crate::parquet_error_to_io)?;
+            let row_group = physical
+                .get_row_group(morsel.row_group_idx)
+                .map_err(crate::parquet_error_to_io)?;
+            legacy::validate_selected(
+                row_group.as_ref(),
+                builder.schema(),
+                &nested_legacy,
+                &selectors,
+            )?;
+            legacy_leaves
+                .iter()
+                .map(|index| {
+                    index
+                        .map(|index| {
+                            let mut reader =
+                                fallback::open_rg_column_reader(row_group.as_ref(), index)?;
+                            fallback::skip_column_records(&mut reader, morsel.start_row_in_rg)?;
+                            Ok((reader, parquet_schema.column(index)))
+                        })
+                        .transpose()
+                })
+                .collect::<exn::Result<Vec<_>, IoError>>()?
+        } else {
+            Vec::new()
+        };
+        let decoded_schema = Arc::new(
+            morsel
+                .full_schema
+                .project(&decoded_indices)
+                .map_err(IoError::from)?,
+        );
         let uuid_leaves: Vec<_> = parquet_schema
             .columns()
             .iter()

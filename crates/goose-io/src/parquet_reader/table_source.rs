@@ -14,6 +14,8 @@
 
 //! [`TableSource`] implementation for [`super::ParquetTableSource`].
 
+use std::sync::Arc;
+
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -52,6 +54,58 @@ use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
 impl TableSource for ParquetTableSource {
+    /// Re-list the declared roots and open exactly the files that were stamped.
+    fn refresh_snapshot(
+        &self,
+        roots: Option<&[String]>,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, IoError> {
+        let Some(roots) = roots else { return Ok(None) };
+        let listing = super::ParquetListing::expand(roots, &self.storage_credentials)?;
+        let keys = listing
+            .files
+            .iter()
+            .map(|f| f.uri.clone())
+            .collect::<Vec<_>>();
+        let revision = crate::object_store::file_stamps(&keys, self.object_store.as_ref())?;
+        if revision.is_some() && revision == self.revision {
+            return Ok(None);
+        }
+        let mut fresh = Self::open_expanded_locations(
+            &self.name,
+            &listing.files,
+            &listing.sizes,
+            self.storage_credentials.clone(),
+            listing.has_glob_or_dir,
+            self.hive_partitioning,
+        )?;
+        if let Some(stamps) = &revision {
+            for (file, (_, len, version)) in fresh.files.eager_slice().iter().zip(stamps.iter()) {
+                if file.file_size != *len
+                    || file
+                        .pread
+                        .as_ref()
+                        .map(|p| p.version())
+                        .transpose()?
+                        .is_some_and(|v| v != (*len, *version))
+                {
+                    exn::bail!(IoError::cas_conflict(
+                        "Parquet file changed while opening the snapshot"
+                    ));
+                }
+            }
+        }
+        if self.visible_schema.is_none() {
+            fresh = fresh.with_filename();
+        }
+        fresh.object_store_opts = self.object_store_opts.clone();
+        fresh.revision = revision;
+        Ok(Some(Arc::new(fresh)))
+    }
+
+    fn snapshot_files(&self) -> Option<&[(String, u64, u64)]> {
+        self.revision.as_deref()
+    }
+
     fn supports_stable_rescan(&self) -> bool {
         true
     }

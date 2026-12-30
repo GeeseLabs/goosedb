@@ -29,6 +29,22 @@ use goose_parquet::filter::test_utils::column_predicate;
 use goose_vector::Vector;
 
 #[test]
+fn mapped_predicates_require_a_unique_column_id() {
+    let field =
+        |name: &str, id| Field::new(name, DataType::Int32, true).with_id(goose_ir::ColumnId(id));
+    let predicate = goose_ir::col_ref(&field("x", 9)).eq(lit(10));
+    for (ids, expected) in [
+        ([7, 9], Some(1)),
+        ([7, 8], None),
+        ([9, 9], None),
+        ([0, 0], Some(0)),
+    ] {
+        let schema = Schema::new(vec![field("x", ids[0]), field("y", ids[1])]);
+        assert_eq!(column_predicate(&schema, &predicate).map(|p| p.0), expected);
+    }
+}
+
+#[test]
 fn not_in_expands_only_small_distinct_sets() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
     let exclude = |list| Expr::InList {

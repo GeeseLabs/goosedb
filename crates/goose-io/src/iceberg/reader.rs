@@ -876,6 +876,10 @@ impl IcebergTableSource {
 }
 
 impl TableSource for IcebergTableSource {
+    fn snapshot_metadata_location(&self) -> Option<&str> {
+        self.metadata_location()
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);

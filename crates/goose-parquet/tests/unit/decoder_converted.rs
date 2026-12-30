@@ -328,6 +328,65 @@ fn fixed_width_bytes_convert_to_floats_and_uuid_text() {
     );
 }
 
+#[test]
+fn nested_int96_validation_and_scalar_stats_follow_selected_rows_and_leaves() {
+    let schema = parse_message_type(
+        "message m {
+        REQUIRED GROUP s { OPTIONAL INT96 t; REQUIRED INT32 other; }
+        REQUIRED INT32 id;
+    }",
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        SerializedFileWriter::new(&mut bytes, Arc::new(schema), Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    let stamps = [int96(0, 0), int96(EPOCH_JULIAN_DAY, 0), int96(0, 0)];
+    column
+        .typed::<Int96Type>()
+        .write_batch(&stamps, Some(&[1, 0, 1, 1]), None)
+        .unwrap();
+    column.close().unwrap();
+    for values in [[42; 4], [0, 1, 2, 3]] {
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&values, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
+    group.close().unwrap();
+    writer.close().unwrap();
+
+    let reader = ParquetReader::from_bytes(Bytes::from(bytes)).unwrap();
+    let meta = reader.metadata();
+    let rg = meta.row_group(0);
+    for stats in [
+        goose_parquet::metadata::extract_rg_stats(rg, reader.schema()),
+        goose_parquet::metadata::extract_rg_stats_with_metadata(
+            rg,
+            meta.file_metadata(),
+            reader.schema(),
+        ),
+    ] {
+        assert!(stats[0].is_none());
+        assert_eq!(stats[1].as_ref().unwrap().min, Some(ScalarValue::Int32(0)));
+    }
+    let read = |id| {
+        reader.read(&ParquetReadOptions {
+            filters: vec![col("id").eq(lit(id))],
+            ..Default::default()
+        })
+    };
+    for id in [1i32, 2] {
+        assert_eq!(read(id).unwrap()[0].active_rows(), 1);
+    }
+    for id in [0, 3] {
+        assert_eq!(read(id).unwrap_err().code, ErrorCode::Overflow);
+    }
+}
+
 /// A nested column sends the row group through the Arrow decoder, which reads INT96 itself.
 #[test]
 fn selected_int96_rows_line_up_with_nested_columns() {

@@ -239,23 +239,12 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
                 continue;
             }
             if !bounds.is_empty() {
-                let stats = roots
-                    .iter()
-                    .enumerate()
-                    .map(|(root, range)| {
-                        if range.len() != 1
-                            || group.column(range.start).column_descr().max_rep_level() != 0
-                        {
-                            return None;
-                        }
-                        metadata::extract_rg_col_stats_with_order(
-                            group,
-                            range.start,
-                            &self.schema.field(root).data_type,
-                            Some(self.metadata.file_metadata().column_order(range.start)),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let stats = metadata::root_stats(
+                    group,
+                    Some(self.metadata.file_metadata()),
+                    &self.schema,
+                    &roots,
+                );
                 if can_prune_with_filters(&bounds, &self.schema, &stats)
                     || sparse.excludes(&stats)
                     || bloom::excludes(

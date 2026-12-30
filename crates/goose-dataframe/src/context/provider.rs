@@ -259,6 +259,7 @@ impl SessionContext {
         if let Some(source) = self.registered_source(name) {
             self.check_registered_source_policy(name, source.as_ref())
                 .map_err(io_to_sql)?;
+            let source = self.statement_reader(name, source).map_err(io_to_sql)?;
             return Ok(Some(schema(source.as_ref()).clone()));
         }
         if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {

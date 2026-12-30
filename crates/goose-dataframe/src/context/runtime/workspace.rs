@@ -284,7 +284,8 @@ impl SessionContext {
 
     pub fn external_locations(&self, name: &str) -> Option<&[String]> {
         let table = self.runtime.bound.as_ref()?.tables.get(name)?;
-        Arc::ptr_eq(&table.source, &self.registered_source(name)?).then_some(&table.locations)
+        Arc::ptr_eq(&table.source, &self.registered_source_direct(name)?)
+            .then_some(&table.locations)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -300,9 +301,14 @@ impl SessionContext {
         };
         #[cfg(unix)]
         let identity = super::local_file_identity(target)?;
-        for table in workspace.tables.values() {
+        for (name, table) in &workspace.tables {
             // Preserve directory roots as well as the concrete files selected by globs.
-            let source = table.source.as_any();
+            let reader = self
+                .file_snapshots
+                .read()
+                .get(name)
+                .map_or_else(|| table.source.clone(), |(_, src)| src.clone());
+            let source = reader.as_any();
             let files = source
                 .downcast_ref::<goose_io::ParquetTableSource>()
                 .map(goose_io::ParquetTableSource::keys)

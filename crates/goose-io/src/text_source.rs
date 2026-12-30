@@ -426,6 +426,8 @@ pub struct TextTableSource {
     pub(crate) stripe_bytes: u64,
     pub(crate) store: Option<Arc<dyn ObjectStore>>,
     storage_credentials: StorageCredentials,
+    dataset_roots: Option<Arc<[String]>>,
+    revision: Option<crate::object_store::FileStamps>,
     pre_pruned_files: usize,
 }
 
@@ -454,14 +456,17 @@ impl TextTableSource {
                 "TextTableSource requires at least one matching CSV/TSV/JSONL file"
             ));
         }
-        Self::open_expanded_with_options(
+        let dataset = expanded.iter().any(|file| file.scan_root.is_some());
+        let mut source = Self::open_expanded_with_options(
             name,
             expanded,
             forced_format,
             options,
             credentials,
             DEFAULT_TEXT_STRIPE_BYTES,
-        )
+        )?;
+        source.dataset_roots = dataset.then(|| locations.into());
+        Ok(source)
     }
 
     /// Opens a text dataset (`csv`, `tsv`, `jsonl`) using an authoritative declared [`Schema`]
@@ -542,6 +547,12 @@ impl TextTableSource {
         full_fields.extend(hive.virtual_hive.fields.iter().cloned());
         let schema = Schema::new(full_fields);
         options.validate_column_types(&schema)?;
+        let dataset = expanded.iter().any(|file| file.scan_root.is_some())
+            || locations.iter().any(|loc| {
+                crate::glob_hive::contains_glob(loc)
+                    || loc.ends_with('/')
+                    || (!is_remote_uri(loc) && std::path::Path::new(loc).is_dir())
+            });
         Ok(Self {
             name: name.into(),
             options: Arc::new(options),
@@ -559,6 +570,8 @@ impl TextTableSource {
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store,
             storage_credentials: credentials,
+            dataset_roots: dataset.then(|| locations.into()),
+            revision: None,
             pre_pruned_files: 0,
         }
         .with_virtual_filename())
@@ -678,6 +691,8 @@ impl TextTableSource {
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store: None,
             storage_credentials: StorageCredentials::default(),
+            dataset_roots: None,
+            revision: None,
             pre_pruned_files: 0,
         }
         .with_virtual_filename())
@@ -846,6 +861,8 @@ impl TextTableSource {
             stripe_bytes: self.stripe_bytes,
             store: self.store.clone(),
             storage_credentials: self.storage_credentials.clone(),
+            dataset_roots: self.dataset_roots.clone(),
+            revision: self.revision.clone(),
             pre_pruned_files: self.pre_pruned_files,
         }
     }
@@ -975,6 +992,8 @@ impl TextTableSource {
             stripe_bytes: stripe_bytes.max(1),
             store,
             storage_credentials: credentials,
+            dataset_roots: None,
+            revision: None,
             pre_pruned_files: 0,
         }
         .with_virtual_filename())
@@ -1470,12 +1489,73 @@ impl TextTableSource {
             stripe_bytes: scan.stripe_bytes.max(1),
             store,
             storage_credentials: credentials,
+            dataset_roots: None,
+            revision: None,
             pre_pruned_files: scan.pre_pruned_files,
         })
     }
 }
 
 impl TableSource for TextTableSource {
+    /// Rebuild file-dependent state together. The schema and parser settings
+    /// belong to the registration, stripe boundaries and lengths to this scan.
+    fn refresh_snapshot(
+        &self,
+        roots: Option<&[String]>,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, IoError> {
+        if self.stdin.is_some() {
+            return Ok(None);
+        }
+        if let Some(roots) = roots.or(self.dataset_roots.as_deref()) {
+            let expanded = expand_locations_with_roots(
+                roots,
+                &self.storage_credentials,
+                Some(|path: &str| TextFormat::from_location(path) == Some(self.format)),
+            )?;
+            if expanded.iter().map(|f| &f.uri).ne(&self.keys) {
+                let mut fresh = Self::open_locations_with_schema(
+                    &self.name,
+                    roots.to_vec(),
+                    Some(self.format),
+                    (*self.options).clone(),
+                    self.physical_schema.clone(),
+                    self.storage_credentials.clone(),
+                )?;
+                fresh.stripe_bytes = self.stripe_bytes;
+                fresh.dataset_roots = Some(roots.into());
+                if self.visible_schema.is_none() {
+                    fresh.visible_schema = None;
+                }
+                if !self.partition_columns.columns.is_empty() {
+                    fresh = fresh.with_declared_partition_columns(&self.partition_columns.columns);
+                }
+                return Ok(Some(Arc::new(fresh)));
+            }
+        }
+        // Keep multi-file scans lazy so Hive pruning can exclude files before I/O.
+        let revision = if self.keys.len() == 1 && self.dataset_roots.is_none() {
+            crate::object_store::file_stamps(&self.keys, self.store.as_ref())?
+        } else {
+            None
+        };
+        if revision.is_some() && revision == self.revision {
+            return Ok(None);
+        }
+        let mut fresh = self.clone_with_declared_partition_columns(&self.partition_columns.columns);
+        for (index, file) in fresh.files.iter_mut().enumerate() {
+            *file = TextFileEntry::new(&file.key, self.format);
+            if let Some(stamps) = &revision {
+                file.file_len = OnceLock::from(stamps[index].1);
+            }
+        }
+        fresh.revision = revision;
+        Ok(Some(Arc::new(fresh)))
+    }
+
+    fn snapshot_files(&self) -> Option<&[(String, u64, u64)]> {
+        self.revision.as_deref()
+    }
+
     fn prefers_cache_affinity(&self) -> bool {
         true
     }

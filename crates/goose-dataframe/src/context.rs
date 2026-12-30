@@ -197,6 +197,7 @@ enum TableStorageOwnership {
 }
 
 type CatalogFilter = dyn Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Send + Sync;
+type FileSnapshotCache = HashMap<String, (u64, Arc<dyn TableSource>)>;
 
 pub struct SessionContext {
     write_origin: goose_ir::WriteOriginWire,
@@ -223,6 +224,8 @@ pub struct SessionContext {
     storage_revision: u64,
     committed_locations: Option<parking_lot::Mutex<Vec<String>>>,
     pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
+    // Statement readers overlay registrations without changing ownership or sink bindings.
+    file_snapshots: parking_lot::RwLock<FileSnapshotCache>,
     adhoc_sources: parking_lot::RwLock<HashMap<String, Arc<dyn TableSource>>>,
     // Statement in which each cached mounted catalog table last matched its catalog pointer.
     adhoc_checked: parking_lot::Mutex<HashMap<String, u64>>,
@@ -310,6 +313,7 @@ impl SessionContext {
             storage_revision: 0,
             committed_locations: None,
             format_registry: Arc::default(),
+            file_snapshots: Default::default(),
             adhoc_sources: parking_lot::RwLock::new(HashMap::new()),
             adhoc_checked: Default::default(),
             statement_epoch: Default::default(),
@@ -474,6 +478,7 @@ impl SessionContext {
             storage_revision: self.storage_revision,
             committed_locations: None,
             format_registry: Arc::clone(&self.format_registry),
+            file_snapshots: Default::default(),
             adhoc_sources: Default::default(),
             adhoc_checked: Default::default(),
             statement_epoch: Default::default(),
@@ -535,6 +540,7 @@ impl SessionContext {
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Self {
         let session = self.fork_for_discovery(cancel);
+        *session.file_snapshots.write() = self.file_snapshots.read().clone();
         *session.adhoc_sources.write() = self.adhoc_sources.read().clone();
         *session.adhoc_checked.lock() = self.adhoc_checked.lock().clone();
         session

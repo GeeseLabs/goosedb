@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -67,6 +68,44 @@ fn replace(path: &Path, amounts: &[i64]) {
     let next = path.with_extension("next");
     std::fs::write(&next, encode_sales_parquet(&ids, amounts)).unwrap();
     std::fs::rename(next, path).unwrap();
+}
+
+#[test]
+fn cache_follows_text_appends_and_workspace_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = cached_control();
+    let csv = dir.path().join("events.csv");
+    std::fs::write(&csv, "amount\n1\n").unwrap();
+    replace(&dir.path().join("first.parquet"), &[1]);
+    let spec = crate::common::workspace(&format!(
+        "[tables.shards]\nuri = {}\nformat = 'parquet'\n",
+        json!(dir.path().join("*.parquet"))
+    ));
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    let control = control.session_overlay();
+    control
+        .catalog
+        .register_text_locations(
+            "events",
+            vec![csv.display().to_string()],
+            Default::default(),
+        )
+        .unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(&csv).unwrap();
+    for (next, expected) in [(1, 1), (2, 3), (3, 6)] {
+        if next > 1 {
+            writeln!(file, "{next}").unwrap();
+            replace(&dir.path().join(format!("{next}.parquet")), &[next]);
+        }
+        for table in ["events", "shards"] {
+            let sql = format!("SELECT SUM(amount) FROM {table}");
+            for hit in [false, true] {
+                let result = control.execute_sql(&sql, Some(10)).unwrap();
+                assert_eq!(result.rows, [[json!(expected)]], "{sql}");
+                assert_eq!(result.result_cache_hit, hit, "{sql}");
+            }
+        }
+    }
 }
 
 #[test]
