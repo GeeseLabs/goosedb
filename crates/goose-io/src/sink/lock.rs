@@ -441,7 +441,7 @@ fn remote_delete_concurrency() -> usize {
 /// Deletes `keys` concurrently, in waves bounded by [`remote_delete_concurrency`], treating a
 /// missing object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
 /// continues past failures. Otherwise the first failure is returned once its batch settles.
-pub(super) fn delete_remote_objects(
+pub(crate) fn delete_remote_objects(
     store: &OpenDalObjectStore,
     keys: &[String],
     cleanup: bool,
@@ -930,7 +930,8 @@ pub fn commit_custom_local_directory(
     if local.write_mode == SinkWriteMode::Overwrite {
         validate_local_dir_overwrite_target(&local)?;
     }
-    commit_local_dir_atomic(&local, files, true, false, |path| {
+    let keep_existing = local.write_mode == SinkWriteMode::Append;
+    commit_local_dir_atomic(&local, files, true, false, keep_existing, |path| {
         let bytes = write_empty()?;
         crate::local_io::AdmittedFile::write_file(path, &bytes)
             .map_err(|error| crate::local_access_error(path, error))?;
@@ -1111,6 +1112,7 @@ pub(super) fn commit_local_dir_atomic(
     staged_files: Vec<StagedDataFile>,
     allow_empty_part_on_empty: bool,
     keep_encode_reports: bool,
+    keep_existing: bool,
     write_empty: impl FnOnce(&Path) -> exn::Result<(u64, Option<ParquetEncodeReport>), IoError>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
     let target = &config.target_path;
@@ -1149,7 +1151,7 @@ pub(super) fn commit_local_dir_atomic(
             let mut encode_reports = Vec::new();
             let mut rows_written = 0u64;
             let mut bytes_written = 0u64;
-            if config.write_mode == SinkWriteMode::Append && target.exists() {
+            if keep_existing && target.exists() {
                 link_existing_tree(target, &commit_tmp)?;
             }
 
@@ -1173,7 +1175,7 @@ pub(super) fn commit_local_dir_atomic(
                     let dest_parent = relative.parent().expect("validated relative sink path");
                     ensure_directories(&commit_tmp, dest_parent)?;
                     let dst = commit_tmp.join(relative);
-                    let mode = if config.write_mode == SinkWriteMode::Append {
+                    let mode = if keep_existing {
                         SinkWriteMode::ErrorIfExists
                     } else {
                         SinkWriteMode::Overwrite
@@ -1298,6 +1300,7 @@ pub(super) struct RemoteDatasetCommit<'a> {
     pub(super) remote_artifacts: RemoteCommitArtifacts,
     pub(super) allow_empty_part_on_empty: bool,
     pub(super) keep_encode_reports: bool,
+    pub(super) keep_existing: bool,
 }
 
 pub(super) fn commit_remote_dataset_files(
@@ -1354,7 +1357,7 @@ pub(super) fn commit_remote_dataset_files(
     }
 
     ctx.remote_artifacts.disarm();
-    if config.write_mode == SinkWriteMode::Overwrite {
+    if config.write_mode == SinkWriteMode::Overwrite && !ctx.keep_existing {
         let new_set: BTreeSet<String> = output_files
             .iter()
             .map(|p| p.to_string_lossy().into_owned())

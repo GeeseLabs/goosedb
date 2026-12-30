@@ -52,10 +52,8 @@ pub(crate) fn validate_driver_name(name: &str) -> exn::Result<(), IoError> {
 }
 
 fn extension(location: &str) -> Option<&str> {
-    location
-        .split(['?', '#'])
-        .next()?
-        .rsplit('/')
+    crate::glob_hive::data_path(location)
+        .rsplit(['/', '\\'])
         .next()?
         .rsplit_once('.')
         .map(|(_, extension)| extension)

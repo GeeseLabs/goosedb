@@ -70,6 +70,14 @@ impl InferredType {
         }
     }
 
+    /// Like [`Self::to_data_type`], but a column without values stays `Null`.
+    pub(super) fn known_type(self) -> DataType {
+        match self {
+            Self::Null => DataType::Null,
+            known => known.to_data_type(),
+        }
+    }
+
     fn to_data_type(self) -> DataType {
         match self {
             Self::Null | Self::Utf8 => DataType::Utf8,

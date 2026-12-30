@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
@@ -117,7 +118,7 @@ impl PartitionLayoutSpec {
 }
 
 /// Validated append plan derived from an existing dataset layout and incoming write schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AppendSchemaDecision {
     /// Effective partition columns that new part files should route under.
     pub effective_partition_by: Vec<String>,
@@ -609,9 +610,28 @@ pub fn encode_cas_partition_columns(columns: &[String]) -> Option<String> {
 
 /// Reads persisted partition column names from a CAS generic table pointer's properties map.
 pub fn decode_cas_partition_columns(properties: &BTreeMap<String, String>) -> Vec<String> {
-    let Some(raw) = properties.get(CAS_PARTITION_COLUMNS_PROPERTY) else {
-        return Vec::new();
-    };
+    properties
+        .get(CAS_PARTITION_COLUMNS_PROPERTY)
+        .map(|raw| parse_partition_columns(raw))
+        .unwrap_or_default()
+}
+
+/// Reads the partition columns of a dataset from the footer of one of its Parquet files.
+pub(crate) fn decode_footer_partition_columns(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+) -> Vec<String> {
+    metadata
+        .file_metadata()
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.key == CAS_PARTITION_COLUMNS_PROPERTY)
+        .and_then(|entry| entry.value.as_deref())
+        .map(parse_partition_columns)
+        .unwrap_or_default()
+}
+
+fn parse_partition_columns(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw)
         .unwrap_or_default()
         .into_iter()
@@ -643,6 +663,47 @@ pub fn detect_partition_encoding(
         (false, true) => PartitionColumnEncoding::PathOnlyHive,
         _ => PartitionColumnEncoding::Mixed,
     })
+}
+
+/// Whether values of `written` can be appended into a text column that sampled as `sampled`
+/// without corrupting later scans. Text does not record a type, so an integer column of any
+/// compatible width samples as `Int64` / `UInt64` / `Decimal(20, 0)`, for example.
+pub(crate) fn text_column_accepts(sampled: &DataType, written: &DataType, is_jsonl: bool) -> bool {
+    use DataType as T;
+    if *sampled == T::Null {
+        return true;
+    }
+    if sampled == written {
+        return !(is_jsonl && *sampled == T::Decimal(20, 0));
+    }
+    if is_jsonl && *sampled == T::Variant {
+        return true;
+    }
+    match written {
+        T::Int8 | T::Int16 | T::Int32 | T::Int64 => {
+            matches!(sampled, T::Int64 | T::Decimal(20, 0))
+        }
+        T::UInt8 | T::UInt16 | T::UInt32 => {
+            matches!(sampled, T::Int64 | T::UInt64 | T::Decimal(20, 0))
+        }
+        T::UInt64 => matches!(sampled, T::UInt64 | T::Decimal(20, 0)),
+        T::Float32 => *sampled == T::Float64,
+        T::Decimal(p, 0) if *p <= 18 => matches!(sampled, T::Int64 | T::Decimal(20, 0)),
+        T::Decimal(p, 0) if *p <= 20 => !is_jsonl && *sampled == T::Decimal(20, 0),
+        T::Decimal(p, s) if *s > 0 => {
+            (*p <= 15 && *sampled == T::Float64)
+                || matches!(
+                    sampled,
+                    T::Decimal(sp, ss)
+                        if sp >= p
+                            && ss >= s
+                            && (i16::from(*sp) - i16::from(*ss)) >= (i16::from(*p) - i16::from(*s))
+                )
+        }
+        T::Binary => *sampled == T::Utf8,
+        T::Variant => !is_jsonl && *sampled == T::Utf8,
+        _ => false,
+    }
 }
 
 /// Projects `schema` to its non-partition physical columns (case-insensitive match against
@@ -714,13 +775,18 @@ pub fn validate_append_schema(
                 )));
             };
             if let Some(ex_idx) = existing_logical.index_of(col) {
-                let expected_ty = &existing_logical.field(ex_idx).data_type;
-                let actual_ty = &incoming.field(inc_idx).data_type;
-                if expected_ty != actual_ty {
+                let expected_field = existing_logical.field(ex_idx);
+                let actual_field = incoming.field(inc_idx);
+                if expected_field.data_type != actual_field.data_type {
                     exn::bail!(IoError::type_mismatch(format!(
                         "{label} APPEND partition column '{col}' type mismatch: expected {}, got {}",
-                        expected_ty.sql_name(),
-                        actual_ty.sql_name()
+                        expected_field.data_type.sql_name(),
+                        actual_field.data_type.sql_name()
+                    )));
+                }
+                if !expected_field.nullable && actual_field.nullable {
+                    exn::bail!(IoError::type_mismatch(format!(
+                        "{label} APPEND partition column '{col}' nullability mismatch: expected NOT NULL, got nullable"
                     )));
                 }
             }

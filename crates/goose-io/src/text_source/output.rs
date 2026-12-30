@@ -37,6 +37,15 @@ use super::wrap_csv_error;
 use crate::IoError;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
+/// A physical column whose value the path of the file also states.
+struct PathColumn<'a> {
+    builder: usize,
+    phys: usize,
+    value: &'a ScalarValue,
+    /// Whether each buffered record leaves the column out. The path then supplies it.
+    omitted: Vec<bool>,
+}
+
 pub(super) struct TextOutput<'a> {
     morsel: &'a TextMorsel,
     schema: Arc<Schema>,
@@ -54,6 +63,7 @@ pub(super) struct TextOutput<'a> {
     json_line: usize,
     variant_fields: Vec<Option<&'a goose_ir::variant::json::FieldProjection>>,
     builders: Vec<column::Column>,
+    path_columns: Vec<PathColumn<'a>>,
     buffered_rows: usize,
     buffered_bytes: usize,
     batch_size: usize,
@@ -193,6 +203,24 @@ impl<'a> TextOutput<'a> {
                     .map(|(_, keys)| keys.as_ref())
             })
             .collect();
+        let path_columns = needed_phys
+            .iter()
+            .enumerate()
+            .filter(|(_, phys)| {
+                morsel
+                    .json_leaves()
+                    .iter()
+                    .all(|leaf| leaf.output != **phys)
+            })
+            .filter_map(|(builder, &phys)| {
+                Some(PathColumn {
+                    builder,
+                    phys,
+                    value: morsel.physical_hive_values.get(&phys)?,
+                    omitted: Vec::new(),
+                })
+            })
+            .collect();
         let json_projection = jsonl::Projection::new(&morsel.physical_schema, &json_fields);
         Ok(Self {
             morsel,
@@ -211,7 +239,7 @@ impl<'a> TextOutput<'a> {
             json_line: 0,
             variant_fields,
             builders,
-
+            path_columns,
             buffered_rows: 0,
             buffered_bytes: 0,
             batch_size: batch_size.max(1),
@@ -288,6 +316,7 @@ impl<'a> TextOutput<'a> {
                     fields,
                     &self.morsel.physical_schema,
                     options.has_header(),
+                    &self.morsel.physical_hive_values,
                 )?);
                 if options.has_header() {
                     continue;
@@ -390,6 +419,10 @@ impl<'a> TextOutput<'a> {
                 return Err(wrap_csv_error(&self.morsel.file_key, row_line, error));
             }
         }
+        for column in &mut self.path_columns {
+            let present = columns.positions[column.phys].is_some_and(|i| i < count);
+            column.omitted.push(!present);
+        }
         self.finish_row(bytes)
     }
 
@@ -477,6 +510,9 @@ impl<'a> TextOutput<'a> {
                     return Err(error);
                 }
             }
+            for column in &mut self.path_columns {
+                column.omitted.push(cells[column.builder].get().is_none());
+            }
             if !self.finish_row(bytes)? {
                 return Ok(false);
             }
@@ -534,7 +570,18 @@ impl<'a> TextOutput<'a> {
             if col_idx < phys_len {
                 let b_idx = phys_pos_map[&col_idx];
                 if built[b_idx].is_none() {
-                    let values = builders[b_idx].take(dt, num_rows.min(4096));
+                    let mut values = builders[b_idx].take(dt, num_rows.min(4096));
+                    if let Some(column) = self.path_columns.iter_mut().find(|c| c.builder == b_idx)
+                    {
+                        let omitted = std::mem::take(&mut column.omitted);
+                        values = with_path_value(
+                            self.morsel,
+                            column.phys,
+                            column.value,
+                            &omitted,
+                            values,
+                        )?;
+                    }
                     if !out_schema.fields[out_idx].nullable
                         && (values
                             .null_bitmap()
@@ -568,4 +615,54 @@ impl<'a> TextOutput<'a> {
         self.buffered_bytes = 0;
         (self.emit)(batch)
     }
+}
+
+/// Fills the records that leave out a partition column from the path of the file. A record that
+/// states another value contradicts its path, which pruning relies on.
+fn with_path_value(
+    morsel: &TextMorsel,
+    phys: usize,
+    value: &ScalarValue,
+    omitted: &[bool],
+    values: Vector,
+) -> exn::Result<Vector, IoError> {
+    if omitted.iter().all(|&omitted| omitted) {
+        return Ok(Vector::Constant(ConstantVector::new(
+            value.clone(),
+            omitted.len(),
+        )));
+    }
+    let field = &morsel.physical_schema.fields[phys];
+    // A Variant keeps the JSON type of the record, which a path cannot express.
+    let comparable =
+        field.data_type != goose_ir::DataType::Variant && !morsel.options.ignore_errors;
+    if comparable
+        && let Some((_, conflict)) = omitted
+            .iter()
+            .enumerate()
+            .filter(|(_, omitted)| !**omitted)
+            .map(|(row, _)| (row, values.get_scalar(row)))
+            .find(|(_, found)| found != value)
+    {
+        exn::bail!(IoError::data_corruption(format!(
+            "Partition value conflict in '{}': path expects '{}' = {value} but a record contains {conflict}",
+            crate::redact_uri(&morsel.file_key),
+            field.name
+        )));
+    }
+    if !omitted.contains(&true) {
+        return Ok(values);
+    }
+    let merged: Vec<ScalarValue> = omitted
+        .iter()
+        .enumerate()
+        .map(|(row, &omitted)| {
+            if omitted {
+                value.clone()
+            } else {
+                values.get_scalar(row)
+            }
+        })
+        .collect();
+    Vector::from_scalars(&field.data_type, &merged).map_err(IoError::from_vector)
 }
