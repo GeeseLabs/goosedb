@@ -614,8 +614,8 @@ impl<'a> Verifier<'a> {
                 let (ls, rs) = (left.schema(), right.schema());
                 let merged = ls.merge(&rs);
                 if let Some(cond) = condition {
-                    for part in crate::split_conjunction(cond.clone()) {
-                        self.predicate(&part, &merged, "condition".into())?;
+                    for part in crate::split_conjunction_ref(cond) {
+                        self.predicate(part, &merged, "condition".into())?;
                     }
                 }
                 let (all_on, _) =

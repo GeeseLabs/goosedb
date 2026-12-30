@@ -1128,27 +1128,47 @@ pub fn is_not_null(expr: Expr) -> Expr {
     Expr::IsNotNull(Box::new(expr))
 }
 
-pub fn split_conjunction(expr: Expr) -> Vec<Expr> {
+/// Flatten AND nodes in evaluation order, leaving all other subtrees intact.
+fn conjuncts<T>(expr: T, split: impl Fn(&mut T) -> Option<(T, T)>) -> Vec<T> {
     let mut out = Vec::new();
-    #[stacksafe::stacksafe]
-    fn go(mut e: Expr, out: &mut Vec<Expr>) {
-        match &mut e {
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::And,
-                right,
-                ..
-            } => {
-                let l = left.take();
-                let r = right.take();
-                go(l, out);
-                go(r, out);
-            }
-            _ => out.push(e),
+    let mut pending = Vec::new();
+    let mut current = expr;
+    loop {
+        while let Some((left, right)) = split(&mut current) {
+            pending.push(right);
+            current = left;
         }
+        out.push(current);
+        let Some(next) = pending.pop() else {
+            return out;
+        };
+        current = next;
     }
-    go(expr, &mut out);
-    out
+}
+
+pub fn split_conjunction(expr: Expr) -> Vec<Expr> {
+    conjuncts(expr, |e| match e {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => Some((left.take(), right.take())),
+        _ => None,
+    })
+}
+
+/// Borrow the terms of a conjunction from left to right without copying subtrees.
+pub fn split_conjunction_ref(expr: &Expr) -> Vec<&Expr> {
+    conjuncts(expr, |e| match *e {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => Some((left.as_ref(), right.as_ref())),
+        _ => None,
+    })
 }
 
 pub fn combine_conjunction(exprs: Vec<Expr>) -> Option<Expr> {

@@ -15,10 +15,14 @@
 //! Interning identity for every operator, recursive CTE detachment, row
 //! estimates and profile layout.
 
+use std::sync::Arc;
+
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
+use goose_ir::properties::LogicalProperties;
 use goose_ir::recursion;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::stats::cardinality::limited_rows;
@@ -269,6 +273,37 @@ fn distinct_operators() -> Vec<LogicalPlan> {
         unnest(None),
         unnest(Some(lit(true))),
     ]
+}
+
+#[test]
+fn memoized_children_preserve_direct_properties() {
+    let mut memo = PlanMemo::new();
+    let child = memo.properties(&values(1), ScopeId::EMPTY);
+    for plan in distinct_operators() {
+        let expected = LogicalProperties::derive(&plan);
+        let actual = memo.properties(&plan, ScopeId::EMPTY);
+        assert_eq!(actual.schema, expected.schema, "{plan:?}");
+        assert_eq!(actual.infallible, expected.infallible);
+        assert_eq!(actual.min_rows, expected.min_rows);
+        assert_eq!(actual.max_rows, expected.max_rows);
+        assert_eq!(actual.constants, expected.constants);
+        assert_eq!(actual.domains, expected.domains);
+        assert_eq!(actual.non_null, expected.non_null);
+        assert_eq!(actual.ordering, expected.ordering);
+        assert_eq!(actual.unique_keys, expected.unique_keys);
+        assert_eq!(actual.equivalences, expected.equivalences);
+        assert_eq!(actual.functional_deps, expected.functional_deps);
+        assert!(Arc::ptr_eq(
+            &actual,
+            &memo.properties(&plan, ScopeId::EMPTY)
+        ));
+    }
+    assert!(Arc::ptr_eq(
+        &child,
+        &memo.properties(&values(1), ScopeId::EMPTY)
+    ));
+    assert_eq!(child.min_rows, 1);
+    assert!(child.ordering.is_empty());
 }
 
 #[test]

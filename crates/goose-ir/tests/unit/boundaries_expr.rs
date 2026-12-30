@@ -671,6 +671,26 @@ fn operator_classification_tables() {
 }
 
 #[test]
+fn borrowed_conjuncts_match_owned_order_and_keep_non_and_subtrees() {
+    let expr = col("a")
+        .and(col("b"))
+        .and(col("c").or(col("d")).and(col("e")));
+    let Expr::BinaryExpr { left, .. } = &expr else {
+        unreachable!()
+    };
+    let Expr::BinaryExpr { left: first, .. } = left.as_ref() else {
+        unreachable!()
+    };
+    let terms = split_conjunction_ref(&expr);
+    assert!(std::ptr::eq(terms[0], first.as_ref()));
+    assert_eq!(terms.len(), 4);
+    assert!(terms.into_iter().eq(split_conjunction(expr.clone()).iter()));
+
+    let deep = (0..8192).fold(col("x"), |tree, _| tree.and(lit(true)));
+    assert_eq!(split_conjunction_ref(&deep).len(), 8193);
+}
+
+#[test]
 fn conjunctions_split_in_order_and_recombine() {
     let (a, b, c) = (col("a"), col("b"), col("c"));
     let joined = combine_conjunction(vec![a.clone(), b.clone(), c.clone()]).expect("terms");

@@ -51,9 +51,13 @@ pub fn with_frequency(
     frequency: impl Fn(&Field, &ScalarValue) -> Option<f64>,
     fallback: impl Fn(&Expr) -> f64,
 ) -> Option<f64> {
-    conjunction_fraction(filters, schema, &column_stats, &frequency, |e| {
-        (fallback(e), Provenance::PredicateDefault)
-    })
+    conjunction_fraction(
+        filters.iter().flat_map(crate::split_conjunction_ref),
+        schema,
+        &column_stats,
+        &frequency,
+        |e| (fallback(e), Provenance::PredicateDefault),
+    )
     .map(|x| x.0)
 }
 
@@ -73,8 +77,8 @@ pub fn disjoint_branch_fraction(
     let mut discriminators = BTreeMap::<usize, HashSet<ScalarValue>>::new();
     for (i, arm) in arms.iter().enumerate() {
         let mut points = BTreeMap::new();
-        for term in crate::split_conjunction((*arm).clone()) {
-            if let Some((i, d)) = ProvenDomain::from_predicate(&term, schema)
+        for term in crate::split_conjunction_ref(arm) {
+            if let Some((i, d)) = ProvenDomain::from_predicate(term, schema)
                 && let Some(value) = d.singleton_literal()
             {
                 points.insert(i, value);
@@ -94,7 +98,7 @@ pub fn disjoint_branch_fraction(
     for arm in arms {
         let mut missing = false;
         let (fraction, origin) = conjunction_fraction(
-            std::slice::from_ref(arm),
+            crate::split_conjunction_ref(arm),
             schema,
             column_stats,
             frequency,
@@ -112,8 +116,8 @@ pub fn disjoint_branch_fraction(
     Some((sum.min(1.0), source?))
 }
 
-pub(super) fn conjunction_fraction(
-    filters: &[Expr],
+pub(super) fn conjunction_fraction<'a>(
+    terms: impl IntoIterator<Item = &'a Expr>,
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
@@ -122,15 +126,15 @@ pub(super) fn conjunction_fraction(
     let mut seen = HashSet::new();
     let mut columns = BTreeMap::<usize, (ColumnDistribution, ProvenDomain)>::new();
     let mut remaining = Vec::new();
-    for term in filters.iter().cloned().flat_map(crate::split_conjunction) {
-        if !seen.insert(term.clone()) {
+    for term in terms {
+        if !seen.insert(term) {
             continue;
         }
         let estimated =
-            ProvenDomain::from_predicate(&term, schema).and_then(|(index, condition)| {
+            ProvenDomain::from_predicate(term, schema).and_then(|(index, condition)| {
                 let field = schema.field(index);
                 let condition = widen_domain(condition, MAX_DOMAIN_RANGES);
-                let literal = super::literal_domain(&term, &field.name).is_some();
+                let literal = super::literal_domain(term, &field.name).is_some();
                 if let Some((dist, previous)) = columns.get_mut(&index) {
                     if !dist.supports(&condition) {
                         return None;
@@ -160,7 +164,7 @@ pub(super) fn conjunction_fraction(
     let mut used_stats = !columns.is_empty();
     let mut factors = Vec::with_capacity(remaining.len() + columns.len());
     let mut source = None;
-    for term in &remaining {
+    for term in remaining {
         let mut refs = HashSet::new();
         term.referenced_ids_in(schema, &mut refs);
         if let Some((fraction, origin)) = refs

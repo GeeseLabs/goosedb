@@ -733,36 +733,30 @@ impl PlanMemo {
                     cur_scope = self.extend_scope(cur_scope, cte.id, def_id, def_scope);
                 }
                 let body_id = *child_slice.last().expect("WithCtes body child");
-                let body_props = self.properties_with_env(body, body_id, cur_scope, env);
-                if body_props.infallible == (body_props.infallible && safe) {
-                    body_props
-                } else {
-                    let mut adjusted = (*body_props).clone();
-                    adjusted.infallible &= safe;
-                    Arc::new(adjusted)
+                let mut body_props = self.properties_with_env(body, body_id, cur_scope, env);
+                if body_props.infallible && !safe {
+                    Arc::make_mut(&mut body_props).infallible = false;
                 }
+                body_props
             }
             _ => {
                 let child_ids = self.entries[id.0 as usize].children.clone();
                 let child_slice = child_ids.as_slice();
                 let mut child_props = Vec::with_capacity(child_slice.len());
-                let mut child_schemas = Vec::with_capacity(child_slice.len());
-                let mut idx = 0usize;
                 let Ok(()) = plan.try_for_each_child(|child| {
-                    let cid = child_slice[idx];
-                    idx += 1;
-                    let cp = self.properties_with_env(child, cid, scope, env);
-                    child_schemas.push(self.schema_of(cid));
-                    child_props.push((*cp).clone());
+                    let cid = child_slice[child_props.len()];
+                    child_props.push(self.properties_with_env(child, cid, scope, env));
                     Ok::<_, std::convert::Infallible>(())
                 });
-                let schema_refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
-                let out_schema = self.schema_of(id);
-                Arc::new(LogicalProperties::from_children_with_output_schema(
+                let schemas: Vec<_> = child_slice
+                    .iter()
+                    .map(|cid| self.entries[cid.0 as usize].schema.as_ref())
+                    .collect();
+                Arc::new(LogicalProperties::from_shared_children(
                     plan,
-                    child_props,
-                    &schema_refs,
-                    out_schema,
+                    &child_props,
+                    &schemas,
+                    self.schema_of(id),
                 ))
             }
         };

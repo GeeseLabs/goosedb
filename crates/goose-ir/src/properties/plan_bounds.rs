@@ -35,7 +35,7 @@ use crate::StatisticsProvider;
 use crate::WindowExpr;
 use crate::WindowFunc;
 use crate::domain::ProvenDomain;
-use crate::split_conjunction;
+use crate::split_conjunction_ref;
 use crate::stats::cardinality::estimate_with_evidence;
 
 #[cfg(feature = "test-utils")]
@@ -424,13 +424,13 @@ fn exact_column_bound(
                 && let Some(expr) = condition
             {
                 let (ls, rs) = (left.schema_ref(), right.schema_ref());
-                for term in split_conjunction(expr.clone()) {
+                for term in split_conjunction_ref(expr) {
                     if let Expr::BinaryExpr {
                         left: l,
                         op: BinaryOp::IsNotDistinctFrom,
                         right: r,
                         ..
-                    } = &term
+                    } = term
                         && let Some((l_idx, r_idx)) =
                             equal_slots(l, r, &ls, &rs).or_else(|| equal_slots(r, l, &ls, &rs))
                         && l_idx == i

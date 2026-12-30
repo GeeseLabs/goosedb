@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
@@ -44,7 +45,7 @@ fn tighter(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
-fn append_side(out: &mut Facts, side: Facts, offset: usize, side_width: usize, nullable: bool) {
+fn append_side(out: &mut Facts, side: &Facts, offset: usize, side_width: usize, nullable: bool) {
     out.functional_deps
         .append_shifted(&side.functional_deps, offset, nullable, |s| {
             side.is_non_null(s)
@@ -75,20 +76,20 @@ fn append_side(out: &mut Facts, side: Facts, offset: usize, side_width: usize, n
                 }
             }
         }
-        for (i, d) in side.domains {
-            out.record_domain(offset + i, nullable_domain(&d));
+        for (&i, d) in &side.domains {
+            out.record_domain(offset + i, nullable_domain(d));
         }
     } else {
         out.non_null
-            .extend(side.non_null.into_iter().map(|i| offset + i));
+            .extend(side.non_null.iter().map(|i| offset + i));
         out.domains
-            .extend(side.domains.into_iter().map(|(i, d)| (offset + i, d)));
+            .extend(side.domains.iter().map(|(i, d)| (offset + i, d.clone())));
         out.constants
-            .extend(side.constants.into_iter().map(|(i, v)| (offset + i, v)));
+            .extend(side.constants.iter().map(|(i, v)| (offset + i, v.clone())));
         out.equivalences.extend(
             side.equivalences
-                .into_iter()
-                .map(|c| c.into_iter().map(|i| offset + i).collect()),
+                .iter()
+                .map(|c| c.iter().map(|i| offset + i).collect()),
         );
     }
 }
@@ -97,7 +98,7 @@ fn null_safe_key_slots(residual: Option<&Expr>, ls: &Schema, rs: &Schema) -> Vec
     let Some(expr) = residual else {
         return Vec::new();
     };
-    crate::split_conjunction(expr.clone())
+    crate::split_conjunction_ref(expr)
         .into_iter()
         .filter_map(|term| {
             let Expr::BinaryExpr {
@@ -105,7 +106,7 @@ fn null_safe_key_slots(residual: Option<&Expr>, ls: &Schema, rs: &Schema) -> Vec
                 op: BinaryOp::IsNotDistinctFrom,
                 right,
                 ..
-            } = &term
+            } = term
             else {
                 return None;
             };
@@ -116,7 +117,7 @@ fn null_safe_key_slots(residual: Option<&Expr>, ls: &Schema, rs: &Schema) -> Vec
 
 fn semi(
     mut out: Facts,
-    other: Facts,
+    other: &Facts,
     schema: &Schema,
     keys: impl Iterator<Item = (usize, usize)>,
     null_safe_keys: impl Iterator<Item = (usize, usize)>,
@@ -154,15 +155,14 @@ pub(super) fn join(
     residual: Option<&Expr>,
     (ls, rs): (&Schema, &Schema),
     schema: &Schema,
-    mut l: Facts,
-    r: Facts,
+    l: Cow<'_, Facts>,
+    r: Cow<'_, Facts>,
 ) -> Facts {
-    l.ordering.clear();
     match kind {
         JoinType::LeftSemi => {
             return semi(
-                l,
-                r,
+                l.into_owned(),
+                &r,
                 ls,
                 equal_key_slots(on, &[], ls, rs),
                 null_safe_key_slots(residual, ls, rs).into_iter(),
@@ -170,8 +170,8 @@ pub(super) fn join(
         }
         JoinType::RightSemi => {
             return semi(
-                r,
-                l,
+                r.into_owned(),
+                &l,
                 rs,
                 equal_key_slots(on, &[], ls, rs).map(|(a, b)| (b, a)),
                 null_safe_key_slots(residual, ls, rs)
@@ -179,12 +179,17 @@ pub(super) fn join(
                     .map(|(a, b)| (b, a)),
             );
         }
-        JoinType::LeftAnti => {
-            l.min_rows = 0;
-            return l;
+        JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn => {
+            let mut out = l.into_owned();
+            out.ordering.clear();
+            if kind == JoinType::LeftAnti {
+                out.min_rows = 0;
+            }
+            return out;
         }
-        JoinType::LeftMark | JoinType::LeftMarkIn => return l,
         JoinType::Single => {
+            let mut l = l.into_owned();
+            l.ordering.clear();
             // A correlated probe may miss even on a nonempty build. Only expose payload
             // slots present in the output schema, excluding hidden correlation keys.
             let nullable = r.min_rows == 0 || !on.is_empty() || residual.is_some();
@@ -206,8 +211,8 @@ pub(super) fn join(
                 min_rows: l.min_rows.max(r.min_rows),
                 ..Facts::default()
             };
-            append_side(&mut out, l, 0, ls.len(), true);
-            append_side(&mut out, r, ls.len(), rs.len(), true);
+            append_side(&mut out, &l, 0, ls.len(), true);
+            append_side(&mut out, &r, ls.len(), rs.len(), true);
             return out;
         }
         _ => {}
@@ -256,8 +261,8 @@ pub(super) fn join(
         max_rows,
         ..Facts::default()
     };
-    append_side(&mut result, l, 0, ls.len(), kind == JoinType::Right);
-    append_side(&mut result, r, ls.len(), rs.len(), kind == JoinType::Left);
+    append_side(&mut result, &l, 0, ls.len(), kind == JoinType::Right);
+    append_side(&mut result, &r, ls.len(), rs.len(), kind == JoinType::Left);
     match kind {
         JoinType::Inner | JoinType::Cross => {
             if one_right && !rs.is_empty() {
@@ -298,6 +303,17 @@ pub(super) fn join(
         _ => {}
     }
     result.set_candidate_keys(keys);
+    let inner = matches!(kind, JoinType::Inner | JoinType::Cross);
+    let keep = |side: Cow<'_, Facts>, preserved: bool| match side {
+        _ if !preserved => Default::default(),
+        Cow::Owned(p) => p.enforced,
+        Cow::Borrowed(p) => p.enforced.clone(),
+    };
+    result.join_enforced(
+        keep(l, inner || kind == JoinType::Left),
+        keep(r, inner || kind == JoinType::Right),
+        ls.len(),
+    );
     result
 }
 
@@ -321,8 +337,7 @@ fn determinant_separates_branches(det: &[usize], live: &[&Facts], schema: &Schem
     true
 }
 
-pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Facts {
-    let inputs: Vec<_> = inputs.collect();
+pub(super) fn union(inputs: &[Cow<'_, Facts>], schema: &Schema) -> Facts {
     let mut min_rows = inputs.first().map_or(0, |p| p.min_rows);
     let mut max_rows = inputs.first().map_or(Some(0), |p| p.max_rows);
     for input in inputs.iter().skip(1) {
@@ -336,7 +351,11 @@ pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Fac
         max_rows,
         ..Facts::default()
     };
-    let live: Vec<&Facts> = inputs.iter().filter(|p| !p.is_contradictory()).collect();
+    let live: Vec<&Facts> = inputs
+        .iter()
+        .map(Cow::as_ref)
+        .filter(|p| !p.is_contradictory())
+        .collect();
     for (i, f) in schema.fields.iter().enumerate() {
         let dt = &f.data_type;
         let domain = union_domains(dt, live.iter().map(|p| p.domain_or_all(i, dt)));
