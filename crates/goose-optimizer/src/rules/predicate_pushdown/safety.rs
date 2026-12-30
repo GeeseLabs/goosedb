@@ -38,17 +38,17 @@ use goose_ir::properties::sum_bound;
 use goose_ir::split_conjunction;
 use goose_ir::variant::VariantRef;
 
-use super::JoinColumns;
-use super::PartitionKeys;
-use super::factor::factor_predicate;
+use crate::rules::predicate_pushdown::JoinColumns;
+use crate::rules::predicate_pushdown::PartitionKeys;
+use crate::rules::predicate_pushdown::factor::factor_predicate;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_MAPPED_PARTS;
+use crate::rules::predicate_pushdown::test_counters::TEST_MAPPED_PARTS;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_PARTITION_KEY_NODES;
+use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_KEY_NODES;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_PARTITION_PROBES;
+use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_PROBES;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_SUBSTITUTED_BYTES;
+use crate::rules::predicate_pushdown::test_counters::TEST_SUBSTITUTED_BYTES;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 use crate::support::bindings::expr_has_subquery_or_outer;
@@ -81,7 +81,7 @@ pub(crate) fn normalize_predicate(
     Ok(norm)
 }
 
-pub(super) fn build_pushdown_map<'a>(
+pub(crate) fn build_pushdown_map<'a>(
     schema: &Schema,
     exprs: &'a [Expr],
     input: &Schema,
@@ -311,7 +311,7 @@ pub(crate) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
 /// Returns slot indices whose `ColumnId` collides with another field (duplicate
 /// `ColumnId`, or an unbound field shadowed by an earlier field of the same name),
 /// in O(W) time.
-pub(super) fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
+pub(crate) fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
     let mut first_key: HashMap<ColumnId, usize> = HashMap::with_capacity(schema.len());
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(schema.len());
     let mut collisions = HashSet::new();
@@ -332,7 +332,7 @@ pub(super) fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
     collisions
 }
 
-pub(super) fn conjuncts_need_new_key_proof(
+pub(crate) fn conjuncts_need_new_key_proof(
     conjuncts: &[Expr],
     schema: &Schema,
     collisions: &HashSet<usize>,
@@ -348,7 +348,7 @@ pub(super) fn conjuncts_need_new_key_proof(
     })
 }
 
-pub(super) fn legacy_key_sets<'a>(
+pub(crate) fn legacy_key_sets<'a>(
     cache: &'a mut Option<(HashSet<ColumnId>, HashSet<ColumnId>)>,
     columns: &JoinColumns,
 ) -> &'a (HashSet<ColumnId>, HashSet<ColumnId>) {
@@ -372,15 +372,15 @@ pub(super) fn legacy_key_sets<'a>(
     })
 }
 
-pub(super) struct MappedConjunctOptions<'a> {
-    pub(super) coarse: Option<&'a [bool]>,
-    pub(super) exact_keys_only: bool,
-    pub(super) existing_nodes: usize,
+pub(crate) struct MappedConjunctOptions<'a> {
+    pub(crate) coarse: Option<&'a [bool]>,
+    pub(crate) exact_keys_only: bool,
+    pub(crate) existing_nodes: usize,
 }
 
 /// Grouping and expansion require an infallible predicate with at least one
 /// input column. Coarse grouping slots also require value equality.
-pub(super) fn split_mapped_conjuncts(
+pub(crate) fn split_mapped_conjuncts(
     conjuncts: Vec<Expr>,
     schema: &Schema,
     child: &LogicalPlan,
@@ -472,7 +472,7 @@ pub(super) fn split_mapped_conjuncts(
     (deduped, keep)
 }
 
-pub(super) fn branch_column(e: &Expr, schema: &Schema, branch: &Schema) -> Option<Expr> {
+pub(crate) fn branch_column(e: &Expr, schema: &Schema, branch: &Schema) -> Option<Expr> {
     let i = slot(e, schema)?;
     let field = branch.fields.get(i)?;
     if field.data_type != schema.field(i).data_type {
@@ -645,7 +645,7 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
 /// evaluates a conjunct only where every earlier one is not FALSE, so a conjunct that
 /// can fail moves only while no earlier conjunct stays behind. Subqueries and outer
 /// references always stay above.
-pub(super) fn split_ordered(
+pub(crate) fn split_ordered(
     conjuncts: Vec<Expr>,
     schema: &goose_ir::Schema,
     mut movable: impl FnMut(&mut Expr) -> bool,
@@ -667,7 +667,7 @@ pub(super) fn split_ordered(
     (push, keep)
 }
 
-pub(super) fn rejected_constants<'a>(
+pub(crate) fn rejected_constants<'a>(
     conjuncts: &'a [Expr],
     schema: &'a Schema,
 ) -> impl Fn(usize, &ScalarValue) -> bool + 'a {
@@ -737,7 +737,7 @@ pub(crate) fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
     }
 }
 
-pub(super) fn window_exprs_are_infallible(windows: &[WindowExpr], schema: &Schema) -> bool {
+pub(crate) fn window_exprs_are_infallible(windows: &[WindowExpr], schema: &Schema) -> bool {
     windows.iter().all(|w| {
         matches!(
             w.func,
@@ -766,7 +766,7 @@ pub(super) fn window_exprs_are_infallible(windows: &[WindowExpr], schema: &Schem
     })
 }
 
-pub(super) fn aggr_exprs_safe_for_pushdown(
+pub(crate) fn aggr_exprs_safe_for_pushdown(
     exprs: &[Expr],
     input: &LogicalPlan,
     schema: &Schema,

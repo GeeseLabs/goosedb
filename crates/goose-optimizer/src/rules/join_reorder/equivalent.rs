@@ -22,9 +22,9 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::stats::CardinalityEstimate;
 
-use super::EquiEdge;
-use super::admission_leaf;
 use crate::algebra::EquivClasses;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::admission_leaf;
 
 type Slot = (usize, usize);
 
@@ -51,7 +51,7 @@ fn classes(schemas: &[Schema], edges: &[EquiEdge]) -> Vec<(Vec<Slot>, BTreeSet<u
     eq.into_classes()
 }
 
-pub(super) fn domain_sizes(
+pub(crate) fn domain_sizes(
     leaves: &[LogicalPlan],
     edges: &[EquiEdge],
     estimates: &[CardinalityEstimate],
@@ -79,7 +79,7 @@ pub(super) fn domain_sizes(
 pub fn bases(leaves: &[LogicalPlan], edges: &mut Vec<EquiEdge>) -> Vec<Vec<EquiEdge>> {
     prepare_bases(leaves, edges, None)
 }
-pub(super) fn prepare_bases(
+pub(crate) fn prepare_bases(
     leaves: &[LogicalPlan],
     edges: &mut Vec<EquiEdge>,
     admission: Option<&[CardinalityEstimate]>,
@@ -183,7 +183,7 @@ pub(super) fn prepare_bases(
     assignments.iter().skip(1).map(|(v, _)| build(v)).collect()
 }
 
-pub(super) fn reachable(set: usize, neighbors: &[usize]) -> bool {
+pub(crate) fn reachable(set: usize, neighbors: &[usize]) -> bool {
     let mut reached = 1 << set.trailing_zeros();
     loop {
         let next = reached | (neighbors[reached] & set);

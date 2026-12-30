@@ -14,11 +14,11 @@
 
 pub(crate) mod cost;
 pub(crate) mod equivalent;
-mod graph;
+pub(crate) mod graph;
 pub(crate) mod hypergraph;
 pub(crate) mod idp;
 pub(crate) mod partitioned;
-mod search;
+pub(crate) mod search;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -76,7 +76,7 @@ use crate::support::bindings::column_id;
 
 /// Chosen distributed exchange strategy for one join step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExchangeStrategy {
+pub(crate) enum ExchangeStrategy {
     Repartition,
     BroadcastRight,
     BroadcastLeft,
@@ -92,7 +92,7 @@ pub struct JoinReorder {
 impl JoinReorder {
     /// Unified distributed exchange cost decision shared by exact DP, hypergraph DP,
     /// and IDP join enumeration under the `goose_ir::stats` exchange cost contract.
-    pub(super) fn choose_exchange(
+    pub(crate) fn choose_exchange(
         self,
         left_bytes: u64,
         right_bytes: u64,
@@ -167,8 +167,8 @@ pub(crate) mod types {
     use goose_ir::stats::Estimate;
     use goose_ir::stats::cardinality::JoinEstimate;
 
-    use super::JoinReorder;
-    use super::JoinTrace;
+    use crate::rules::join_reorder::JoinReorder;
+    use crate::rules::join_reorder::JoinTrace;
 
     #[derive(Clone, Copy)]
     pub struct Context<'a> {
@@ -373,7 +373,7 @@ impl JoinReorder {
         if !shaped.transformed {
             return None;
         }
-        super::projection_pruning::ProjectionPruning
+        crate::rules::projection_pruning::ProjectionPruning
             .optimize(shaped.data)
             .ok()
             .map(|(p, _)| p)
@@ -383,7 +383,7 @@ impl JoinReorder {
 /// Costing a parent walks the joins inside its opaque inputs again. Share
 /// source metadata for one search, including negative answers. The two kinds
 /// of distinct estimates can differ for nullable join keys.
-pub(super) struct PricingStats<'a> {
+pub(crate) struct PricingStats<'a> {
     source: &'a dyn StatisticsProvider,
     tables: HashMap<String, TableEstimates>,
 }
@@ -554,7 +554,7 @@ impl JoinReorder {
     }
 }
 
-pub(super) fn same_typed_bare_slots(
+pub(crate) fn same_typed_bare_slots(
     pairs: &[(Expr, Expr)],
     ls: &Schema,
     rs: &Schema,
@@ -576,7 +576,7 @@ pub(super) fn same_typed_bare_slots(
     Some((left_slots, right_slots))
 }
 
-pub(super) fn estimated_plan_bytes(
+pub(crate) fn estimated_plan_bytes(
     plan: &LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -589,7 +589,7 @@ pub(super) fn estimated_plan_bytes(
     )
 }
 
-pub(super) fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> bool {
+pub(crate) fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> bool {
     if pool.workers <= 1 || pool.broadcast_threshold == 0 {
         return false;
     }
@@ -608,7 +608,7 @@ pub(super) fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinRe
     .is_some_and(|b| b <= repart)
 }
 
-pub(super) fn remap_desired_through_project(
+pub(crate) fn remap_desired_through_project(
     desired: &[ColumnId],
     exprs: &[Expr],
     schema: &Schema,
@@ -627,7 +627,7 @@ pub(super) fn remap_desired_through_project(
         .unwrap_or_default()
 }
 
-pub(super) fn filter_desired_for_schema(desired: &[ColumnId], schema: &Schema) -> Vec<ColumnId> {
+pub(crate) fn filter_desired_for_schema(desired: &[ColumnId], schema: &Schema) -> Vec<ColumnId> {
     if desired.is_empty() {
         return Vec::new();
     }
@@ -775,7 +775,7 @@ pub(crate) fn reorder(
     Ok(reorder_with_id(plan, None, cx, cte_plans, cte_ests, desired)?.0)
 }
 
-pub(super) fn reorder_with_id(
+pub(crate) fn reorder_with_id(
     mut plan: LogicalPlan,
     orig_id: Option<PlanId>,
     cx: Context,

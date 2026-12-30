@@ -14,8 +14,8 @@
 
 //! Deterministic IR normalization pass establishing canonical operator and expression form.
 
-mod expr;
-mod plan;
+pub(crate) mod expr;
+pub(crate) mod plan;
 
 #[cfg(feature = "test-utils")]
 pub(crate) use expr::canonicalize_expr;

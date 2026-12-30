@@ -38,11 +38,11 @@ use goose_ir::properties::column_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_exprs;
 
-use super::expr::SlotIndexRef;
-use super::expr::canonicalize_conjunct_list_lazy;
-use super::expr::canonicalize_expr_with_lazy_index;
-use super::expr::check_expr_canonical;
-use super::expr::compatible_cmp_types;
+use crate::rules::canonicalize::expr::SlotIndexRef;
+use crate::rules::canonicalize::expr::canonicalize_conjunct_list_lazy;
+use crate::rules::canonicalize::expr::canonicalize_expr_with_lazy_index;
+use crate::rules::canonicalize::expr::check_expr_canonical;
+use crate::rules::canonicalize::expr::compatible_cmp_types;
 use crate::support::bindings::memo_node_expr_schema;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::same_physical_expr;
@@ -163,7 +163,7 @@ fn collapse_literal_filter(
     None
 }
 
-pub(super) fn canonicalize_plan_node_lazy(
+pub(crate) fn canonicalize_plan_node_lazy(
     mut node: LogicalPlan,
     node_id: PlanId,
     child_ids: &[PlanId],

@@ -26,19 +26,19 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::stats::RowEstimate;
 
-use super::Candidate;
-use super::Context;
-use super::EquiEdge;
-use super::PlanNodes;
-use super::cost::join_domain;
-use super::reorder;
-use super::reorder_component;
-use super::split_reorder_condition;
+use crate::rules::join_reorder::Candidate;
+use crate::rules::join_reorder::Context;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::PlanNodes;
+use crate::rules::join_reorder::cost::join_domain;
+use crate::rules::join_reorder::reorder;
+use crate::rules::join_reorder::reorder_component;
+use crate::rules::join_reorder::split_reorder_condition;
 use crate::support::bindings::column_id;
 use crate::support::bindings::for_each_conjunct_ref;
 use crate::support::bindings::substitute_by_id;
 
-pub(super) fn trivial_project_map(
+pub(crate) fn trivial_project_map(
     exprs: &[Expr],
     schema: &Schema,
     input_schema: &Schema,
@@ -61,27 +61,27 @@ pub(super) fn trivial_project_map(
     Some(map)
 }
 
-pub(super) fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnId, Expr>) -> Expr {
+pub(crate) fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnId, Expr>) -> Expr {
     substitute_by_id(expr.clone(), remap)
 }
 
-pub(super) struct Residual {
-    pub(super) node: *const LogicalPlan,
-    pub(super) edge_count: usize,
-    pub(super) subtree_leaves: Range<usize>,
-    pub(super) predicate: Expr,
+pub(crate) struct Residual {
+    pub(crate) node: *const LogicalPlan,
+    pub(crate) edge_count: usize,
+    pub(crate) subtree_leaves: Range<usize>,
+    pub(crate) predicate: Expr,
 }
 
 #[derive(Default)]
-pub(super) struct JoinRegion<'a> {
-    pub(super) leaves: Vec<&'a LogicalPlan>,
-    pub(super) on: Vec<(Expr, Expr)>,
-    pub(super) filters: Vec<Residual>,
-    pub(super) aliases: Vec<ColumnId>,
+pub(crate) struct JoinRegion<'a> {
+    pub(crate) leaves: Vec<&'a LogicalPlan>,
+    pub(crate) on: Vec<(Expr, Expr)>,
+    pub(crate) filters: Vec<Residual>,
+    pub(crate) aliases: Vec<ColumnId>,
 }
 
 impl<'a> JoinRegion<'a> {
-    pub(super) fn collect(
+    pub(crate) fn collect(
         &mut self,
         plan: &'a LogicalPlan,
         opaque: &PlanNodes,
@@ -190,13 +190,13 @@ pub(crate) fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec
     result
 }
 
-pub(super) fn covered_by(predicate: &Expr, schema: &Schema) -> bool {
+pub(crate) fn covered_by(predicate: &Expr, schema: &Schema) -> bool {
     !predicate.any_expr(&mut |e| {
         matches!(e, Expr::Column { id, .. } if !id.is_bound() || schema.index_of_id(*id).is_none())
     })
 }
 
-pub(super) fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnId, usize>) -> Option<usize> {
+pub(crate) fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnId, usize>) -> Option<usize> {
     if let Some(key) = column_id(expr) {
         return owners.get(&key).copied();
     }
@@ -208,14 +208,14 @@ pub(super) fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnId, usize>) 
         .then_some(*owner)
 }
 
-pub(super) struct Bridge {
-    pub(super) node: *const LogicalPlan,
-    pub(super) refs: HashSet<ColumnId>,
-    pub(super) subtree_leaves: Range<usize>,
+pub(crate) struct Bridge {
+    pub(crate) node: *const LogicalPlan,
+    pub(crate) refs: HashSet<ColumnId>,
+    pub(crate) subtree_leaves: Range<usize>,
 }
 
 impl Bridge {
-    pub(super) fn delayed(
+    pub(crate) fn delayed(
         &self,
         candidate: &LogicalPlan,
         leaves: &PlanNodes,
@@ -344,12 +344,12 @@ pub(crate) fn select_bridges(
 }
 
 /// None records a visited, unchanged leaf. Its original tree remains available.
-pub(super) type VisitedLeaves = HashMap<*const LogicalPlan, Option<LogicalPlan>>;
+pub(crate) type VisitedLeaves = HashMap<*const LogicalPlan, Option<LogicalPlan>>;
 
 /// A protected join can contain several independently optimized inputs.
 /// Match against the borrowed tree before cloning any of its children.
 #[stacksafe::stacksafe]
-pub(super) fn graft_optimized_leaves(
+pub(crate) fn graft_optimized_leaves(
     plan: &LogicalPlan,
     optimized: &VisitedLeaves,
 ) -> Result<LogicalPlan, goose_ir::IrError> {
@@ -375,7 +375,7 @@ pub(super) fn graft_optimized_leaves(
 /// Check each boxed child before taking it out of its original allocation.
 /// Intermediate joins still get their own search with the same leaf cache.
 #[stacksafe::stacksafe]
-pub(super) fn abandon(
+pub(crate) fn abandon(
     mut plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -414,7 +414,7 @@ pub(super) fn abandon(
     })
 }
 
-pub(super) fn is_narrowing_identity_project(
+pub(crate) fn is_narrowing_identity_project(
     exprs: &[Expr],
     schema: &Schema,
     input_schema: &Schema,
@@ -430,7 +430,7 @@ pub(super) fn is_narrowing_identity_project(
     })
 }
 
-pub(super) fn same_conjunction(a: &Expr, b: &Expr) -> bool {
+pub(crate) fn same_conjunction(a: &Expr, b: &Expr) -> bool {
     if a == b {
         return true;
     }
@@ -455,7 +455,7 @@ pub(super) fn same_conjunction(a: &Expr, b: &Expr) -> bool {
     true
 }
 
-pub(super) fn same_conjunction_opt(a: Option<&Expr>, b: Option<&Expr>) -> bool {
+pub(crate) fn same_conjunction_opt(a: Option<&Expr>, b: Option<&Expr>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(ea), Some(eb)) => same_conjunction(ea, eb),
@@ -464,7 +464,7 @@ pub(super) fn same_conjunction_opt(a: Option<&Expr>, b: Option<&Expr>) -> bool {
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn same_join_structure(
+pub(crate) fn same_join_structure(
     a: &LogicalPlan,
     mut b: &LogicalPlan,
     visited: &VisitedLeaves,
@@ -523,7 +523,7 @@ pub(super) fn same_join_structure(
     }
 }
 
-pub(super) fn same_join_structure_root(
+pub(crate) fn same_join_structure_root(
     candidate: &LogicalPlan,
     original: &LogicalPlan,
     visited: &VisitedLeaves,

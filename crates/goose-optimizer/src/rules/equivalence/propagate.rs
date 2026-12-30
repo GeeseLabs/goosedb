@@ -40,39 +40,39 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 
-use super::DirectConsts;
-use super::classes::Facts;
-use super::classes::literal_comparison;
-use super::classes::predicate_may_have_col_edge;
-use super::classes::transfer_indexed;
-use super::compact;
-use super::constants::ChildOutputs;
-use super::constants::KeyBoundFlags;
-use super::constants::apply_constant_rewrites;
-use super::constants::derive_direct_if_needed;
-use super::constants::derive_post_rewrite_direct;
-use super::constants::drop_redundant_const_join_keys;
-use super::constants::propagate_key_bounds;
-use super::tighten_known;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
 use crate::algebra::derive_node_props_with_output_schema;
 use crate::algebra::node_is_infallible_with_schemas;
 use crate::algebra::plan_is_infallible_memo;
 use crate::algebra::restore_scope;
+use crate::rules::equivalence::DirectConsts;
+use crate::rules::equivalence::classes::Facts;
+use crate::rules::equivalence::classes::literal_comparison;
+use crate::rules::equivalence::classes::predicate_may_have_col_edge;
+use crate::rules::equivalence::classes::transfer_indexed;
+use crate::rules::equivalence::compact;
+use crate::rules::equivalence::constants::ChildOutputs;
+use crate::rules::equivalence::constants::KeyBoundFlags;
+use crate::rules::equivalence::constants::apply_constant_rewrites;
+use crate::rules::equivalence::constants::derive_direct_if_needed;
+use crate::rules::equivalence::constants::derive_post_rewrite_direct;
+use crate::rules::equivalence::constants::drop_redundant_const_join_keys;
+use crate::rules::equivalence::constants::propagate_key_bounds;
+use crate::rules::equivalence::tighten_known;
 use crate::support::bindings::ExprKey;
 
 #[derive(Clone, Copy)]
-pub(super) struct PropagateFlags {
+pub(crate) struct PropagateFlags {
     /// The parent belongs to the same or an adjacent inner-join region.
-    pub(super) in_region: bool,
-    pub(super) allow_ineq: bool,
-    pub(super) need_props: bool,
+    pub(crate) in_region: bool,
+    pub(crate) allow_ineq: bool,
+    pub(crate) need_props: bool,
 }
 
 /// Properties of the inputs to a connected inner-join region. Filters are transparent.
 #[derive(Clone)]
-pub(super) enum Region {
+pub(crate) enum Region {
     Input(Option<Rc<LogicalProperties>>),
     Join(Rc<(Region, Region)>),
 }
@@ -87,7 +87,7 @@ impl Region {
     }
 }
 
-pub(super) fn in_region(p: &LogicalPlan) -> bool {
+pub(crate) fn in_region(p: &LogicalPlan) -> bool {
     matches!(
         p,
         LogicalPlan::Filter { .. }
@@ -98,8 +98,8 @@ pub(super) fn in_region(p: &LogicalPlan) -> bool {
     )
 }
 
-pub(super) struct PropagateOut {
-    pub(super) plan: Transformed<LogicalPlan>,
+pub(crate) struct PropagateOut {
+    pub(crate) plan: Transformed<LogicalPlan>,
     safe: bool,
     props: LogicalProperties,
     schema: Arc<Schema>,
@@ -134,10 +134,10 @@ fn derive_rewritten_props(
     }
 }
 
-pub(super) struct PropagateCtx<'a> {
-    pub(super) scope: &'a mut Scope,
-    pub(super) analysis: &'a CteBlockAnalysis,
-    pub(super) memo: &'a mut PlanMemo,
+pub(crate) struct PropagateCtx<'a> {
+    pub(crate) scope: &'a mut Scope,
+    pub(crate) analysis: &'a CteBlockAnalysis,
+    pub(crate) memo: &'a mut PlanMemo,
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +216,7 @@ impl PropagateCtx<'_> {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn propagate(
+    pub(crate) fn propagate(
         &mut self,
         mut plan: LogicalPlan,
         flags: PropagateFlags,

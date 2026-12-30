@@ -259,7 +259,7 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
     }
     let i = terms
         .iter()
-        .position(super::inline_cte::has_computed_filter_expr)?;
+        .position(crate::rules::inline_cte::has_computed_filter_expr)?;
     let predicate = terms.remove(i);
     let mut scan = scan.clone();
     scan.filters.clear();
@@ -733,7 +733,7 @@ fn optimize_common_subplans(
         })?
         .data
     };
-    let wrapped = super::inline_cte::wrap_or_merge_ctes(body, multi_defs);
+    let wrapped = crate::rules::inline_cte::wrap_or_merge_ctes(body, multi_defs);
     Ok((wrapped, true))
 }
 

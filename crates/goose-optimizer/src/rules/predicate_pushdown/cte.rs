@@ -59,28 +59,28 @@ use goose_ir::properties::widen_domain;
 use goose_ir::split_conjunction;
 use goose_ir::tree::map_expr_children_infallible;
 
-use super::NodeMemoHint;
-use super::PushArgs;
-use super::PushCtx;
-use super::push::reserve_set_copies;
-use super::push_in_scope;
-use super::safety::MAX_PROJECTED_PREDICATE_BYTES;
-use super::safety::existing_filter_nodes;
-use super::safety::expr_is_total_for_filter;
-use super::safety::predicate_bytes;
-use super::safety::schema_has_unique_legacy_keys;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_CTE_COLLECT_NODES;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_CTE_DEDUP_COMPARISONS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_CTE_REBOUND_COLUMNS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_CTE_SITE_INTERVALS;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::join_exprs_safe;
 use crate::algebra::node_is_infallible;
 use crate::rules::equivalence;
+use crate::rules::predicate_pushdown::NodeMemoHint;
+use crate::rules::predicate_pushdown::PushArgs;
+use crate::rules::predicate_pushdown::PushCtx;
+use crate::rules::predicate_pushdown::push::reserve_set_copies;
+use crate::rules::predicate_pushdown::push_in_scope;
+use crate::rules::predicate_pushdown::safety::MAX_PROJECTED_PREDICATE_BYTES;
+use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
+use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
+use crate::rules::predicate_pushdown::safety::predicate_bytes;
+use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_CTE_DEDUP_COMPARISONS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_CTE_REBOUND_COLUMNS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_CTE_SITE_INTERVALS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::Replay;
 use crate::support::bindings::column_id;
@@ -103,10 +103,10 @@ pub(crate) fn expr_node_count(e: &Expr) -> usize {
 }
 
 /// A definition after its own pushdown, with the context needed to push into it again.
-pub(super) struct Definition {
-    pub(super) id: PlanId,
-    pub(super) scope: ScopeId,
-    pub(super) allow_inverse: bool,
+pub(crate) struct Definition {
+    pub(crate) id: PlanId,
+    pub(crate) scope: ScopeId,
+    pub(crate) allow_inverse: bool,
 }
 
 struct Consumer {
@@ -117,7 +117,7 @@ type UseMap = HashMap<u64, Vec<Consumer>>;
 
 /// Restricts each definition of one `WithCtes` to the rows its consumers keep. Later
 /// definitions go first, so a restriction reaches earlier ones through them in one pass.
-pub(super) fn restrict_definitions(
+pub(crate) fn restrict_definitions(
     ctes: &mut [CteDef],
     states: &mut [Definition],
     (body, body_id): (&LogicalPlan, Option<PlanId>),

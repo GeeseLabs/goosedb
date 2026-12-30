@@ -36,18 +36,18 @@ use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
 use goose_ir::stats::extra_key_selectivity;
 
-use super::EquiEdge;
-use super::FactorModel;
-use super::FanoutEdge;
-use super::JoinCost;
-use super::KeyExpansion;
-use super::KeyLookup;
-use super::PairFactor;
-use super::PairPricing;
-use super::PairRisk;
-use super::SubsetSource;
-use super::equivalent;
-use super::split_reorder_condition;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::FactorModel;
+use crate::rules::join_reorder::FanoutEdge;
+use crate::rules::join_reorder::JoinCost;
+use crate::rules::join_reorder::KeyExpansion;
+use crate::rules::join_reorder::KeyLookup;
+use crate::rules::join_reorder::PairFactor;
+use crate::rules::join_reorder::PairPricing;
+use crate::rules::join_reorder::PairRisk;
+use crate::rules::join_reorder::SubsetSource;
+use crate::rules::join_reorder::equivalent;
+use crate::rules::join_reorder::split_reorder_condition;
 use crate::support::bindings::column_id;
 
 /// The price used for one enumerated subset, with independently supported row evidence.
@@ -99,7 +99,7 @@ impl JoinTrace {
     }
 }
 
-pub(super) enum SearchPath {
+pub(crate) enum SearchPath {
     Binary,
     Admission,
     Enumerate,
@@ -107,7 +107,7 @@ pub(super) enum SearchPath {
 }
 
 impl SearchPath {
-    pub(super) fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Binary => "two-table",
             Self::Admission => "admission",
@@ -118,7 +118,7 @@ impl SearchPath {
 }
 
 impl SubsetSource {
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Leaf => "leaf",
             Self::UniformDefaultInputs => "default:max-base-selectivity-with-default-inputs",
@@ -397,7 +397,7 @@ impl std::fmt::Display for FactorModel {
 }
 
 impl PairPricing {
-    pub(super) fn write_risks(&self, out: &mut String, basis: usize) {
+    pub(crate) fn write_risks(&self, out: &mut String, basis: usize) {
         for risk in &self.risks {
             let (mask, e) = (risk.pair, risk.estimate);
             write!(out, "join estimate basis={basis} mask={mask} assumed_domain={} capped_floor={} floor_source={} risk={} risk_source={}", e.assumed_domain, e.capped_floor.costing_value(), e.capped_floor.source(), e.risk, JoinEstimate::RISK_SOURCE).unwrap();
@@ -419,7 +419,7 @@ impl PairPricing {
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
 /// `pf.right_leaf` that constrains both endpoints on columns distinct from the single M:N key
 /// `(ki, kj)` — i.e., a true multi-key join cycle rather than a redundant equivalence triangle.
-pub(super) fn has_independent_cycle(set: u64, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
+pub(crate) fn has_independent_cycle(set: u64, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
     let mut visited = 1u64 << pf.left_leaf;
     let target = 1u64 << pf.right_leaf;
     let mut changed = true;
@@ -514,7 +514,7 @@ pub(crate) fn single_key_factor(
 }
 
 /// Price equality keys using measured factors or an explicit model of the unknown domain.
-pub(super) fn price_join_pairs(
+pub(crate) fn price_join_pairs(
     leaves: &[LogicalPlan],
     estimates: &[CardinalityEstimate],
     sources: &[RowEstimate],
@@ -835,7 +835,7 @@ pub(crate) fn price_subsets(
     price_subsets_with_residuals(ests, edges, pricing, sources, &[])
 }
 
-pub(super) struct SubsetPricingInput<'a> {
+pub(crate) struct SubsetPricingInput<'a> {
     pub ests: &'a [CardinalityEstimate],
     pub edges: &'a [EquiEdge],
     pub pricing: &'a PairPricing,
@@ -844,7 +844,7 @@ pub(super) struct SubsetPricingInput<'a> {
     pub track_priced_keys: bool,
 }
 
-pub(super) struct SubsetRowPrice {
+pub(crate) struct SubsetRowPrice {
     pub rows: f64,
     pub priced_keys: usize,
     pub internal: usize,
@@ -923,7 +923,7 @@ fn bridge_expansion(
     factor
 }
 
-pub(super) fn price_subset_mask_rows(
+pub(crate) fn price_subset_mask_rows(
     set_u64: u64,
     input: &SubsetPricingInput<'_>,
     closed_pairs: &mut Vec<u64>,

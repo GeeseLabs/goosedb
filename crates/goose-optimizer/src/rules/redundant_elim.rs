@@ -505,7 +505,9 @@ fn flatten_union(
                 schema: child_schema,
             } if schemas_type_compatible(child_schema, &schema)
                 && (can_prune
-                    || super::predicate_pushdown::schema_has_unique_legacy_keys(child_schema)) =>
+                    || crate::rules::predicate_pushdown::schema_has_unique_legacy_keys(
+                        child_schema,
+                    )) =>
             {
                 changed = true;
                 pending.extend(std::mem::take(inputs).into_iter().rev());

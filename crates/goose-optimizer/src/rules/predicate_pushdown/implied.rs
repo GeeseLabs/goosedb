@@ -31,22 +31,22 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
 
-use super::JoinColumns;
-use super::JoinSide;
-use super::NodeMemoHint;
-use super::PushArgs;
-use super::PushCtx;
-use super::push_in_scope;
-use super::safety::normalize_predicate;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_IMPLIED_PUSHDOWNS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_JOIN_OUTPUT_LOOKUPS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_PUSH_IMPLIED_CALLS;
 use crate::algebra::CteBlockAnalysis;
 use crate::rules::equivalence;
 use crate::rules::equivalence::Enforced;
+use crate::rules::predicate_pushdown::JoinColumns;
+use crate::rules::predicate_pushdown::JoinSide;
+use crate::rules::predicate_pushdown::NodeMemoHint;
+use crate::rules::predicate_pushdown::PushArgs;
+use crate::rules::predicate_pushdown::PushCtx;
+use crate::rules::predicate_pushdown::push_in_scope;
+use crate::rules::predicate_pushdown::safety::normalize_predicate;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_IMPLIED_PUSHDOWNS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_JOIN_OUTPUT_LOOKUPS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_PUSH_IMPLIED_CALLS;
 use crate::support::bindings::slot;
 
 // Normalize the implied filter through the child before testing for change.
@@ -57,7 +57,7 @@ pub(crate) fn push_implied(child: &mut LogicalPlan, predicate: Expr) -> Result<b
     push_implied_in(child, predicate, None, None)
 }
 
-pub(super) fn push_implied_in(
+pub(crate) fn push_implied_in(
     child: &mut LogicalPlan,
     predicate: Expr,
     outer_analysis: Option<&mut CteBlockAnalysis>,
@@ -311,7 +311,7 @@ impl<'a> JoinColumns<'a> {
     }
 }
 
-pub(super) fn legacy_join_side(
+pub(crate) fn legacy_join_side(
     expr: &Expr,
     left_keys: &HashSet<ColumnId>,
     right_keys: &HashSet<ColumnId>,

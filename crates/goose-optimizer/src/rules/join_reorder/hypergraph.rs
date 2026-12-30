@@ -40,10 +40,10 @@ use goose_ir::stats::combine_conjunctive_selectivities;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
 
-use super::Context;
-use super::JoinCostModel;
-use super::join_domain;
-use super::split_reorder_condition;
+use crate::rules::join_reorder::Context;
+use crate::rules::join_reorder::JoinCostModel;
+use crate::rules::join_reorder::join_domain;
+use crate::rules::join_reorder::split_reorder_condition;
 
 const MAX_HYPERGRAPH_LEAVES: usize = 12;
 
@@ -378,7 +378,7 @@ fn step_exchange_bytes(
     left: ExchangeInput<'_>,
     right: ExchangeInput<'_>,
     kind: HyperOp,
-    pool: super::JoinReorder,
+    pool: crate::rules::join_reorder::JoinReorder,
 ) -> (u64, Vec<ColumnId>) {
     if pool.workers <= 1 {
         return (0, Vec::new());
@@ -400,9 +400,9 @@ fn step_exchange_bytes(
         false,
     );
     let out_keys = match strategy {
-        super::ExchangeStrategy::BroadcastRight => left.hash_keys.to_vec(),
-        super::ExchangeStrategy::BroadcastLeft => right.hash_keys.to_vec(),
-        super::ExchangeStrategy::Repartition => {
+        crate::rules::join_reorder::ExchangeStrategy::BroadcastRight => left.hash_keys.to_vec(),
+        crate::rules::join_reorder::ExchangeStrategy::BroadcastLeft => right.hash_keys.to_vec(),
+        crate::rules::join_reorder::ExchangeStrategy::Repartition => {
             if kind == HyperOp::Inner {
                 let mut keys = left.join_keys.to_vec();
                 for k in right.join_keys {
@@ -870,7 +870,8 @@ pub(crate) fn try_reorder_hypergraph(
         .leaves
         .iter()
         .map(|leaf| {
-            super::reorder((*leaf).clone(), cx, cte_plans, cte_ests, &[]).map(|r| Some(r.data))
+            crate::rules::join_reorder::reorder((*leaf).clone(), cx, cte_plans, cte_ests, &[])
+                .map(|r| Some(r.data))
         })
         .collect::<Result<_, _>>()?;
 

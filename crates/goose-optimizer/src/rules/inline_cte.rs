@@ -41,7 +41,7 @@ pub(crate) fn contains_cte(plan: &LogicalPlan) -> bool {
     ) || plan.children().into_iter().any(contains_cte)
 }
 
-pub(super) fn wrap_or_merge_ctes(mut plan: LogicalPlan, new_defs: Vec<CteDef>) -> LogicalPlan {
+pub(crate) fn wrap_or_merge_ctes(mut plan: LogicalPlan, new_defs: Vec<CteDef>) -> LogicalPlan {
     if let LogicalPlan::WithCtes { ctes, .. } = &mut plan {
         ctes.extend(new_defs);
         *ctes = topo_sort_ctes(std::mem::take(ctes));
@@ -110,7 +110,7 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
 
 /// Both extraction and repeated inlining must agree on which filters pay
 /// for buffering. Simple tests of scan columns can repeat at each consumer.
-pub(super) fn has_computed_filter_expr(expr: &Expr) -> bool {
+pub(crate) fn has_computed_filter_expr(expr: &Expr) -> bool {
     expr.any_expr(&mut |node| match node {
         Expr::Column { .. } | Expr::Literal(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
         Expr::BinaryExpr { op, .. } => {

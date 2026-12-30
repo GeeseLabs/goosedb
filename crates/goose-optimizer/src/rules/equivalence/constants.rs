@@ -31,20 +31,20 @@ use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 
-use super::DirectConsts;
-use super::bound;
-use super::classes::bare_resolves;
-use super::classes::key_constraints;
-use super::classes::rename_constraint;
-use super::classes::transfer_directed_bound;
-use super::compact;
-use super::implied;
-use super::resolved_slot;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_DIRECT_CONST_INTERVALS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_UNION_BRANCH_CHECKS;
 use crate::algebra::join_exprs_safe;
+use crate::rules::equivalence::DirectConsts;
+use crate::rules::equivalence::bound;
+use crate::rules::equivalence::classes::bare_resolves;
+use crate::rules::equivalence::classes::key_constraints;
+use crate::rules::equivalence::classes::rename_constraint;
+use crate::rules::equivalence::classes::transfer_directed_bound;
+use crate::rules::equivalence::compact;
+use crate::rules::equivalence::implied;
+use crate::rules::equivalence::resolved_slot;
+#[cfg(feature = "test-utils")]
+use crate::rules::equivalence::test_counters::TEST_DIRECT_CONST_INTERVALS;
+#[cfg(feature = "test-utils")]
+use crate::rules::equivalence::test_counters::TEST_UNION_BRANCH_CHECKS;
 use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::resolved_col_ref;
@@ -193,7 +193,7 @@ pub(crate) fn derive_direct_consts(
     }
 }
 
-pub(super) fn derive_direct_if_needed(
+pub(crate) fn derive_direct_if_needed(
     plan: &LogicalPlan,
     children: Vec<DirectConsts>,
     allow_ineq: bool,
@@ -205,7 +205,7 @@ pub(super) fn derive_direct_if_needed(
     }
 }
 
-pub(super) fn derive_post_rewrite_direct(
+pub(crate) fn derive_post_rewrite_direct(
     rewritten: &LogicalPlan,
     transformed: bool,
     child_directs: Vec<DirectConsts>,
@@ -226,7 +226,7 @@ pub(super) fn derive_post_rewrite_direct(
     }
 }
 
-pub(super) fn drop_redundant_const_join_keys(
+pub(crate) fn drop_redundant_const_join_keys(
     plan: &mut LogicalPlan,
     ls: &Schema,
     rs: &Schema,
@@ -283,23 +283,23 @@ pub(super) fn drop_redundant_const_join_keys(
     dropped
 }
 
-pub(super) struct ConstRewriteCustom {
-    pub(super) plan: LogicalPlan,
-    pub(super) safe: bool,
-    pub(super) props: LogicalProperties,
-    pub(super) schema: Arc<Schema>,
-    pub(super) direct_consts: DirectConsts,
+pub(crate) struct ConstRewriteCustom {
+    pub(crate) plan: LogicalPlan,
+    pub(crate) safe: bool,
+    pub(crate) props: LogicalProperties,
+    pub(crate) schema: Arc<Schema>,
+    pub(crate) direct_consts: DirectConsts,
 }
 
 #[derive(Default)]
-pub(super) struct ChildOutputs {
-    pub(super) props: Vec<LogicalProperties>,
-    pub(super) schemas: Vec<Arc<Schema>>,
-    pub(super) safes: Vec<bool>,
-    pub(super) directs: Vec<DirectConsts>,
+pub(crate) struct ChildOutputs {
+    pub(crate) props: Vec<LogicalProperties>,
+    pub(crate) schemas: Vec<Arc<Schema>>,
+    pub(crate) safes: Vec<bool>,
+    pub(crate) directs: Vec<DirectConsts>,
 }
 
-pub(super) fn apply_constant_rewrites(
+pub(crate) fn apply_constant_rewrites(
     plan: &mut LogicalPlan,
     allow_ineq: bool,
     orig_safe: bool,
@@ -524,13 +524,13 @@ pub(super) fn apply_constant_rewrites(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct KeyBoundFlags {
-    pub(super) reverse: bool,
-    pub(super) allow_ineq: bool,
-    pub(super) target_infallible: bool,
+pub(crate) struct KeyBoundFlags {
+    pub(crate) reverse: bool,
+    pub(crate) allow_ineq: bool,
+    pub(crate) target_infallible: bool,
 }
 
-pub(super) fn propagate_key_bounds(
+pub(crate) fn propagate_key_bounds(
     (source, source_props): (&LogicalPlan, &LogicalProperties),
     (target, target_props): (&mut LogicalPlan, &mut LogicalProperties),
     condition: Option<&Expr>,

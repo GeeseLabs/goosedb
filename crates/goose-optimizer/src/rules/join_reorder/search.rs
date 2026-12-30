@@ -32,37 +32,37 @@ use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::RowEstimate;
 use goose_ir::stats::estimate_predicate_selectivity;
 
-use super::Candidate;
-use super::Context;
-use super::EquiEdge;
-use super::JoinCostModel;
-use super::JoinTrace;
-use super::JoinTree;
-use super::PlanNodes;
-use super::PricedSubset;
-use super::SubsetSource;
-use super::cost::SearchPath;
-use super::cost::join_plan_cost;
-use super::cost::price_join_pairs;
-use super::cost::price_subsets_with_residuals;
-use super::equivalent;
-use super::estimated_leaf_layout;
-use super::graph::Bridge;
-use super::graph::JoinRegion;
-use super::graph::VisitedLeaves;
-use super::graph::abandon;
-use super::graph::components;
-use super::graph::covered_by;
-use super::graph::graft_optimized_leaves;
-use super::graph::same_join_structure_root;
-use super::graph::select_bridges;
-use super::graph::single_owner_leaf;
-use super::idp;
-use super::partitioned;
-use super::reorder;
+use crate::rules::join_reorder::Candidate;
+use crate::rules::join_reorder::Context;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::JoinCostModel;
+use crate::rules::join_reorder::JoinTrace;
+use crate::rules::join_reorder::JoinTree;
+use crate::rules::join_reorder::PlanNodes;
+use crate::rules::join_reorder::PricedSubset;
+use crate::rules::join_reorder::SubsetSource;
+use crate::rules::join_reorder::cost::SearchPath;
+use crate::rules::join_reorder::cost::join_plan_cost;
+use crate::rules::join_reorder::cost::price_join_pairs;
+use crate::rules::join_reorder::cost::price_subsets_with_residuals;
+use crate::rules::join_reorder::equivalent;
+use crate::rules::join_reorder::estimated_leaf_layout;
+use crate::rules::join_reorder::graph::Bridge;
+use crate::rules::join_reorder::graph::JoinRegion;
+use crate::rules::join_reorder::graph::VisitedLeaves;
+use crate::rules::join_reorder::graph::abandon;
+use crate::rules::join_reorder::graph::components;
+use crate::rules::join_reorder::graph::covered_by;
+use crate::rules::join_reorder::graph::graft_optimized_leaves;
+use crate::rules::join_reorder::graph::same_join_structure_root;
+use crate::rules::join_reorder::graph::select_bridges;
+use crate::rules::join_reorder::graph::single_owner_leaf;
+use crate::rules::join_reorder::idp;
+use crate::rules::join_reorder::partitioned;
+use crate::rules::join_reorder::reorder;
 use crate::support::bindings::column_id;
 
-pub(super) fn reorder_component(
+pub(crate) fn reorder_component(
     orig_plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -873,7 +873,7 @@ impl std::fmt::Display for JoinTree {
 }
 
 impl JoinTree {
-    pub(super) fn join(l: Self, r: Self) -> Self {
+    pub(crate) fn join(l: Self, r: Self) -> Self {
         Self::Join(Box::new(l), Box::new(r))
     }
 
@@ -966,7 +966,7 @@ pub(crate) fn best_connected_tree(neighbors: &[usize], rows: &[f64]) -> Option<J
 }
 
 /// Enumerate oriented connected bipartitions in deterministic submask order.
-pub(super) fn connected_splits(
+pub(crate) fn connected_splits(
     set: usize,
     neighbors: &[usize],
 ) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -979,7 +979,7 @@ pub(super) fn connected_splits(
     })
 }
 
-pub(super) fn admission_leaf(input: &LogicalPlan) -> Option<&str> {
+pub(crate) fn admission_leaf(input: &LogicalPlan) -> Option<&str> {
     scan_leaf(input).map(|(name, _)| name)
 }
 
@@ -1002,7 +1002,7 @@ fn scan_leaf(mut input: &LogicalPlan) -> Option<(&str, &str)> {
     }
 }
 
-pub(super) fn admission_tree(
+pub(crate) fn admission_tree(
     leaves: &[LogicalPlan],
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],

@@ -34,8 +34,8 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::cte_replay_slots;
 
-use super::bounds::BoundsCache;
 use crate::MemoFactTag;
+use crate::algebra::bounds::BoundsCache;
 
 #[cfg(feature = "test-utils")]
 std::thread_local! {

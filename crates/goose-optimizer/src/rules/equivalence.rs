@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! Propagate literal comparisons, ranges and membership tests within an inner-join region.
-mod classes;
-mod constants;
-mod propagate;
+pub(crate) mod classes;
+pub(crate) mod constants;
+pub(crate) mod propagate;
 
 use classes::literal;
 use goose_ir::Expr;
@@ -65,17 +65,17 @@ pub struct EquivalencePropagation;
 // intervals for each exclusion. Exact point exclusions are tracked separately.
 pub(crate) const MAX_PROP_DOMAIN_RANGES: usize = 16;
 
-pub(super) fn compact(d: ProvenDomain) -> ProvenDomain {
+pub(crate) fn compact(d: ProvenDomain) -> ProvenDomain {
     widen_domain(d, MAX_PROP_DOMAIN_RANGES)
 }
 
-pub(super) fn tighten_known(old: &mut ProvenDomain, d: &ProvenDomain) {
+pub(crate) fn tighten_known(old: &mut ProvenDomain, d: &ProvenDomain) {
     #[cfg(feature = "test-utils")]
     TEST_KNOWN_INTERVALS.with(|c| c.set(c.get() + old.ranges().len() + d.ranges().len()));
     *old = compact(old.intersect(d));
 }
 
-pub(super) fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
+pub(crate) fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     let i = slot(e, schema)?;
     let f = schema.fields.get(i)?;
     resolved_col_ref(schema, i)?;
@@ -83,11 +83,11 @@ pub(super) fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (fid.is_bound() && Some(fid) == column_id(e)).then_some(i)
 }
 
-pub(super) fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
+pub(crate) fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
     map_columns(e, |c| resolved_col_ref(s, resolved_slot(c, s)?))
 }
 
-pub(super) fn resolved_slot_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
+pub(crate) fn resolved_slot_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
     let i = index.unique_slot(e)?;
     let f = index.schema().fields.get(i)?;
     index.resolved_col_ref(i)?;
@@ -95,7 +95,7 @@ pub(super) fn resolved_slot_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<
     (fid.is_bound() && Some(fid) == column_id(e)).then_some(i)
 }
 
-pub(super) fn child_slot_in_root_indexed(
+pub(crate) fn child_slot_in_root_indexed(
     child_schema: &Schema,
     i: usize,
     root_index: &SchemaSlotIndex<'_>,
@@ -115,7 +115,7 @@ pub(super) fn child_slot_in_root_indexed(
     Some((output, resolved))
 }
 
-pub(super) fn bound_in_root_from_schema(
+pub(crate) fn bound_in_root_from_schema(
     e: &Expr,
     child_schema: &Schema,
     root_index: &SchemaSlotIndex<'_>,
@@ -139,7 +139,7 @@ pub(super) fn bound_in_root_from_schema(
     })
 }
 
-pub(super) fn bound_in_root_indexed(
+pub(crate) fn bound_in_root_indexed(
     e: &Expr,
     child_index: &SchemaSlotIndex<'_>,
     root_index: &SchemaSlotIndex<'_>,
@@ -151,7 +151,7 @@ pub(super) fn bound_in_root_indexed(
     })
 }
 
-pub(super) fn constrained_column_by(
+pub(crate) fn constrained_column_by(
     e: &Expr,
     key: impl Fn(&Expr) -> Option<usize>,
 ) -> Option<usize> {
@@ -171,7 +171,7 @@ pub(super) fn constrained_column_by(
     }
 }
 
-pub(super) fn constrained_column_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
+pub(crate) fn constrained_column_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
     constrained_column_by(e, |col| resolved_slot_in(col, index))
 }
 
@@ -277,7 +277,7 @@ pub(crate) fn enforced(plan: &LogicalPlan, pred: &Expr, scope: &mut Scope) -> En
 }
 
 /// Filters are stored in canonical form, so try that spelling of `pred` as well.
-pub(super) fn implied(props: &LogicalProperties, pred: &Expr, schema: &Schema) -> bool {
+pub(crate) fn implied(props: &LogicalProperties, pred: &Expr, schema: &Schema) -> bool {
     let index = SchemaSlotIndex::new(schema);
     props.implies(pred, &index)
         || crate::rules::canonicalize::canonicalize_expr_with_index(
@@ -300,8 +300,8 @@ pub(crate) mod types {
 
     #[derive(Default)]
     pub struct DirectConsts {
-        pub(super) entries: HashMap<isize, ScalarValue>,
-        pub(super) shift: isize,
+        pub(crate) entries: HashMap<isize, ScalarValue>,
+        pub(crate) shift: isize,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

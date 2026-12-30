@@ -23,11 +23,12 @@ use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
 use goose_ir::stats::cardinality::estimate_cardinality;
 
-use super::bindings::column_at;
-use super::bindings::column_id;
-use super::bindings::map_columns;
-use super::bindings::slot;
-use super::bindings::total;
+use crate::support::bindings::column_at;
+use crate::support::bindings::column_id;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::slot;
+use crate::support::bindings::split_join_condition_infallible;
+use crate::support::bindings::total;
 
 fn inner_first(
     probe: &LogicalPlan,
@@ -61,7 +62,7 @@ pub fn place(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<
         kind: goose_ir::JoinKind::Regular(ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         ..
     } = p
-        && let (on, None) = super::bindings::split_join_condition_infallible(
+        && let (on, None) = split_join_condition_infallible(
             condition.as_ref(),
             &left.schema_ref(),
             &right.schema_ref(),
@@ -99,16 +100,10 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
         return None;
     };
     let ps = probe.schema_ref();
-    let (outer_on, outer_f) = super::bindings::split_join_condition_infallible(
-        outer_cond.as_ref(),
-        &ps,
-        &outer_r.schema_ref(),
-    );
-    let (inner_on, inner_f) = super::bindings::split_join_condition_infallible(
-        inner_cond.as_ref(),
-        &ps,
-        &inner_r.schema_ref(),
-    );
+    let (outer_on, outer_f) =
+        split_join_condition_infallible(outer_cond.as_ref(), &ps, &outer_r.schema_ref());
+    let (inner_on, inner_f) =
+        split_join_condition_infallible(inner_cond.as_ref(), &ps, &inner_r.schema_ref());
     if outer_on.is_empty()
         || inner_on.is_empty()
         || outer_f.is_none()
@@ -249,7 +244,7 @@ pub fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Optio
     else {
         return None;
     };
-    let (on, None) = super::bindings::split_join_condition_infallible(
+    let (on, None) = split_join_condition_infallible(
         condition.as_ref(),
         &left.schema_ref(),
         &right.schema_ref(),
