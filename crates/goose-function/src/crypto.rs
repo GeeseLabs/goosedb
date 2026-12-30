@@ -619,7 +619,8 @@ pub(crate) fn eval_uuid(
     _out: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    eval_uuid_for_host(GlobalContext::global(), active, len)
+    let host = GlobalContext::builder_from_host().build();
+    eval_uuid_for_host(&host, active, len)
 }
 
 pub(crate) fn eval_uuid_for_host(
@@ -656,7 +657,8 @@ pub(crate) fn eval_uuid_v7(
     _out: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    eval_uuid_v7_for_host(GlobalContext::global(), active, len)
+    let host = GlobalContext::builder_from_host().build();
+    eval_uuid_v7_for_host(&host, active, len)
 }
 
 pub(crate) fn eval_uuid_v7_for_host(

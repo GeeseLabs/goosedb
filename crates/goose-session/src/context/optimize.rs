@@ -446,8 +446,9 @@ pub fn execute_optimize_target_with_cancel(
     cancel: Option<&AtomicBool>,
     committed: &mut bool,
 ) -> exn::Result<MaintenanceCounts, DataFrameError> {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     execute_optimize_target_with_cancel_for_host(
-        goose_ir::GlobalContext::global(),
+        &host,
         target,
         options,
         worker_addrs,
