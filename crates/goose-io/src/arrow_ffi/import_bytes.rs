@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::sync::Arc;
 
-use arrow_buffer::ArrowNativeType;
 use goose_ir::VariantBuilder;
 use goose_ir::variant::parse_json_into;
 use goose_vector::AlignedBuffer;
@@ -34,8 +33,9 @@ use goose_vector::vector::StringViewBuilder;
 use crate::IoError;
 use crate::arrow_ffi::import_schema::ImportedColKind;
 use crate::arrow_ffi::raw::ArrowArrayView;
+use crate::arrow_ffi::raw::FfiScalar;
 
-pub(crate) trait ArrowOffset: ArrowNativeType {
+pub(crate) trait ArrowOffset: FfiScalar {
     const LABEL: &'static str;
     fn into_non_neg_usize(self) -> Option<usize>;
 }
@@ -144,6 +144,10 @@ pub(crate) fn import_views<T: Copy + Default + Send + Sync + 'static>(
     let n = array.n_buffers().saturating_sub(3);
     if n > i32::MAX as usize {
         exn::bail!(IoError::data_corruption("Too many Arrow byte view buffers"));
+    }
+    if len == 0 {
+        array.check_elem_extent(16, 0)?;
+        return Ok((MutableBuffer::new().freeze(), Arc::new(Vec::new())));
     }
     let sizes = if n > 0 {
         let bytes = n
@@ -263,7 +267,9 @@ pub(crate) fn import_arrow_bytes<O: ArrowOffset>(
         ImportedColKind::VariantJsonUtf8 | ImportedColKind::VariantJsonLargeUtf8
     );
     let as_binary = matches!(kind, ImportedColKind::Binary | ImportedColKind::LargeBinary);
+    array.require_buffers(3)?;
     if len == 0 {
+        array.check_elem_extent(size_of::<O>(), 1)?;
         return Ok(if as_variant {
             VariantVectorBuilder::with_capacity(0).finish()
         } else if as_binary {
