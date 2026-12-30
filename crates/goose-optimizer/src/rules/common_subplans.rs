@@ -383,13 +383,17 @@ impl<'a> Candidates<'a> {
                 inside
             }
             LogicalPlan::CteRef { id, .. } => {
-                self.last_id = self.last_id.max(*id);
+                if let Some(raw) = goose_ir::ordinary_cte_id(*id) {
+                    self.last_id = self.last_id.max(raw);
+                }
                 id.hash(&mut hash);
                 inside
             }
             LogicalPlan::WithCtes { ctes, .. } => {
                 for c in ctes {
-                    self.last_id = self.last_id.max(c.id);
+                    if let Some(raw) = goose_ir::ordinary_cte_id(c.id) {
+                        self.last_id = self.last_id.max(raw);
+                    }
                 }
                 // Allow sharing inside the root `WithCtes` (pos == 0), while guarding any
                 // nested `WithCtes` boundary.

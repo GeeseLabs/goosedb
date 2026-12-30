@@ -139,10 +139,49 @@ pub fn next_cte_id() -> u64 {
     NEXT_CTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// High-bit tag identifying optimizer-synthesized 3VL permission-guard CTEs (disjoint from
+/// ordinary user CTEs `< PERMISSION_CTE_ID_BIT` and recursive CTEs `>= RECURSIVE_CTE_ID_BASE`).
+pub const PERMISSION_CTE_ID_BIT: u64 = 1 << 60;
+
+/// Tag a raw CTE identifier as an optimizer-synthesized 3VL permission-guard CTE.
+#[inline]
+pub const fn tag_permission_cte_id(id: u64) -> u64 {
+    id | PERMISSION_CTE_ID_BIT
+}
+
+/// Returns `true` when `id` carries the optimizer-synthesized 3VL permission-guard provenance tag.
+#[inline]
+pub const fn is_permission_cte_id(id: u64) -> bool {
+    (id & PERMISSION_CTE_ID_BIT) != 0 && id < crate::recursion::RECURSIVE_CTE_ID_BASE
+}
+
+/// Strip [`PERMISSION_CTE_ID_BIT`] when present to recover the underlying dense CTE index.
+#[inline]
+pub const fn strip_permission_cte_bit(id: u64) -> u64 {
+    if is_permission_cte_id(id) {
+        id & !PERMISSION_CTE_ID_BIT
+    } else {
+        id
+    }
+}
+
+/// Returns the underlying ordinary CTE ID (`< PERMISSION_CTE_ID_BIT`), stripping
+/// [`PERMISSION_CTE_ID_BIT`] when present and returning `None` for reserved high-bit
+/// namespaces (recursive CTEs and dynamic/workspace views).
+#[inline]
+pub const fn ordinary_cte_id(id: u64) -> Option<u64> {
+    let raw = strip_permission_cte_bit(id);
+    if raw < PERMISSION_CTE_ID_BIT {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
 /// Ensure subsequent [`next_cte_id`] calls return values strictly greater than `max_seen`
-/// (ignoring identifiers in the recursive-CTE namespace `>= RECURSIVE_CTE_ID_BASE`).
+/// (ignoring identifiers in the permission-CTE and recursive-CTE namespaces).
 pub fn advance_cte_id_past(max_seen: u64) {
-    if max_seen < crate::recursion::RECURSIVE_CTE_ID_BASE {
+    if max_seen < PERMISSION_CTE_ID_BIT {
         NEXT_CTE_ID.fetch_max(max_seen + 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
