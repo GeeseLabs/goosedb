@@ -33,6 +33,7 @@ mod unit {
     mod join_reorder;
     mod join_reorder_equivalent;
     mod join_reorder_partitioned;
+    mod length_pushdown;
     mod lib_fixed_point;
     mod limit_pushdown;
     mod membership;

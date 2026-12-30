@@ -108,6 +108,12 @@ pub trait StatisticsProvider: Send + Sync {
     fn sampled_selectivity(&self, _table: &str, _filters: &[Expr]) -> Option<f64> {
         None
     }
+
+    /// Whether scans of `table` can serve virtual length projections without
+    /// materializing the underlying variable-width column.
+    fn supports_length_projections(&self, _table: &str) -> bool {
+        false
+    }
 }
 
 /// The column and literal of `filters` when every entry repeats one equality.

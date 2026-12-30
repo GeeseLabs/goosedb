@@ -883,6 +883,13 @@ pub(crate) fn diagnose_why_not(
                 )
             }
         }
+        Some(BuiltinRuleId::LengthPushdown) => {
+            if !has_stats {
+                "no catalog statistics provided".to_owned()
+            } else {
+                "no length-only scan projection candidate was eligible".to_owned()
+            }
+        }
         Some(BuiltinRuleId::WindowTopNPushdown) => {
             if inv.windows == 0 {
                 "no Window nodes in plan".to_owned()

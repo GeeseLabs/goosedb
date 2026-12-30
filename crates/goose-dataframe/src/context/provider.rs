@@ -862,6 +862,11 @@ impl StatisticsProvider for SessionContext {
         self.filter_samples.lookup(table, &version, filters)
     }
 
+    fn supports_length_projections(&self, table: &str) -> bool {
+        self.resident_source(table)
+            .is_some_and(|source| source.supports_length_projections())
+    }
+
     fn ignored_statistics(&self, name: &str) -> Vec<&'static str> {
         self.resident_source(name)
             .map(|source| source.ignored_statistics().to_vec())

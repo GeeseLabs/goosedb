@@ -64,6 +64,8 @@ pub struct LengthProjection {
     /// Column index in the table schema.
     pub column: usize,
     pub kind: LengthKind,
+    /// Identity of the virtual output field appended to the scan schema.
+    pub id: ColumnId,
 }
 
 /// Pure IR table scan specification independent of any storage or I/O runtime.
@@ -128,7 +130,8 @@ impl TableScanSpec {
                     format!("__goose_len_{i}"),
                     DataType::Int32,
                     src.nullable,
-                ))
+                )
+                .with_id(lp.id))
             })
             .collect()
     }

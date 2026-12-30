@@ -300,6 +300,10 @@ impl TableSource for BloomFilteredTableSource {
         self.inner.supports_unprojected_filters()
     }
 
+    fn supports_length_projections(&self) -> bool {
+        self.inner.supports_length_projections()
+    }
+
     fn split_scan_bytes_from_ranges(&self) -> bool {
         self.inner.split_scan_bytes_from_ranges()
     }

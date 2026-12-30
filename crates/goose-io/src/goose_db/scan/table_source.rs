@@ -325,6 +325,10 @@ impl TableSource for GooseTableSource {
         true
     }
 
+    fn supports_length_projections(&self) -> bool {
+        true
+    }
+
     fn split_scan_bytes_from_ranges(&self) -> bool {
         true
     }

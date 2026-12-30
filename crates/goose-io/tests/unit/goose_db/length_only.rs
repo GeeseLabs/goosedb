@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use goose_ir::ColumnId;
 use goose_ir::LengthKind;
 use goose_vector::LengthProjection;
 
@@ -113,14 +114,17 @@ fn goose_scan_serves_utf8_and_binary_length_projections() {
         LengthProjection {
             column: 1,
             kind: LengthKind::Char,
+            id: ColumnId::UNBOUND,
         },
         LengthProjection {
             column: 1,
             kind: LengthKind::Byte,
+            id: ColumnId::UNBOUND,
         },
         LengthProjection {
             column: 2,
             kind: LengthKind::Byte,
+            id: ColumnId::UNBOUND,
         },
     ];
     let (schema, rows, _) = read_all(&source, Some(&[0]), &lengths, &[]);
@@ -163,6 +167,7 @@ fn goose_scan_handles_pure_length_projection_and_filters() {
     let lengths = [LengthProjection {
         column: 1,
         kind: LengthKind::Char,
+        id: ColumnId::UNBOUND,
     }];
     let source = db.open_table("t");
     let (schema, rows, _) = read_all(&source, Some(&[]), &lengths, &[]);
@@ -214,6 +219,7 @@ fn goose_scan_falls_back_to_raw_decode_without_length_region() {
     let lengths = [LengthProjection {
         column: 1,
         kind: LengthKind::Char,
+        id: ColumnId::UNBOUND,
     }];
     let (_, rows, _) = read_all(&source, Some(&[0]), &lengths, &[]);
     assert_eq!(rows.len(), 20);
@@ -256,6 +262,7 @@ fn goose_scan_length_projection_reads_less_than_raw_string_scan() {
     let lengths = [LengthProjection {
         column: 1,
         kind: LengthKind::Char,
+        id: ColumnId::UNBOUND,
     }];
     let (_, length_rows, length_bytes) = read_all(&length_source, Some(&[0]), &lengths, &[]);
     assert_eq!(length_rows.len(), rows);

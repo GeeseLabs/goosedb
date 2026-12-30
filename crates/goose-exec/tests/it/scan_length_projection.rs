@@ -23,6 +23,7 @@ use goose_io::GooseFile;
 use goose_io::GooseWriteOptions;
 use goose_io::SinkWriteMode;
 use goose_io::credentials::StorageCredentials;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LengthKind;
@@ -75,10 +76,12 @@ fn exec_scan_returns_virtual_length_projections() {
         LengthProjection {
             column: 1,
             kind: LengthKind::Char,
+            id: ColumnId::UNBOUND,
         },
         LengthProjection {
             column: 1,
             kind: LengthKind::Byte,
+            id: ColumnId::UNBOUND,
         },
     ];
     let plan = PhysicalPlan::Scan { spec };

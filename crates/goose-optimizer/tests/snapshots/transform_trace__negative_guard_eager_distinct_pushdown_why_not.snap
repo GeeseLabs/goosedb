@@ -20,6 +20,7 @@ Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
 [main iter 0] JoinReductions (unchanged)
 [main iter 0] EquivalencePropagation (unchanged)
 [main iter 0] PredicatePushdown (unchanged)
+[main iter 0] LengthPushdown (unchanged)
 [main iter 0] WindowTopNPushdown (unchanged)
 [main iter 0] ReorderWindows (unchanged)
 [main iter 0] ProjectionPruning (unchanged)

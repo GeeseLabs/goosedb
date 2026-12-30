@@ -747,6 +747,12 @@ pub trait TableSource: Send + Sync {
         false
     }
 
+    /// Returns true when `plan_morsels` / `read_morsel` can serve
+    /// [`ScanPlanRequest::length_projections`] for this source.
+    fn supports_length_projections(&self) -> bool {
+        false
+    }
+
     /// Returns true when distributed split scans should charge `bytes_scanned` from each
     /// shard's retained `IoMorsel::planned_scan_bytes()` rather than keeping the source-level
     /// total on shard 0. Sources whose range weights exclude file overhead (such as text

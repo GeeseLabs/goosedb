@@ -88,6 +88,7 @@ pub enum BuiltinRuleId {
     JoinReductions,
     EquivalencePropagation,
     PredicatePushdown,
+    LengthPushdown,
     WindowTopNPushdown,
     ProjectionPruning,
     PostLayoutPruning,
@@ -115,6 +116,7 @@ impl BuiltinRuleId {
             Self::JoinReductions => 7,
             Self::EquivalencePropagation => 8,
             Self::PredicatePushdown => 9,
+            Self::LengthPushdown => 26,
             Self::WindowTopNPushdown => 11,
             Self::ProjectionPruning => 12,
             Self::ExistentialSelfJoin => 13,
@@ -167,6 +169,7 @@ impl BuiltinRuleId {
             Self::SubqueryDecorrelation
             | Self::ConstantFolding
             | Self::Canonicalize
+            | Self::LengthPushdown
             | Self::EquivalencePropagation
             | Self::ProjectionPruning
             | Self::PostLayoutPruning
@@ -385,6 +388,7 @@ impl Optimizer {
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),
                 Box::new(PredicatePushdown),
+                Box::new(rules::LengthPushdown),
                 Box::new(rules::WindowTopNPushdown),
                 Box::new(rules::ReorderWindows),
                 Box::new(ProjectionPruning),
