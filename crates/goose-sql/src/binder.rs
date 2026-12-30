@@ -493,13 +493,15 @@ pub trait SchemaProvider {
         if self.table_schema_checked(name)?.is_none() {
             return Ok(None);
         }
-        let parts: Vec<&str> = name.split('.').collect();
-        let [catalog, schema, table] = match parts.as_slice() {
-            [c, s, t] => [*c, *s, *t],
-            [s, t] => [show::MEMORY_CATALOG, *s, *t],
-            [t] => [show::MEMORY_CATALOG, "default", *t],
+        let parsed = goose_ir::RelationRef::parse(name)
+            .map(goose_ir::RelationRef::into_parts)
+            .unwrap_or_else(|| name.split('.').map(str::to_owned).collect());
+        let [catalog, schema, table] = match parsed.as_slice() {
+            [c, s, t] => [c.as_str(), s.as_str(), t.as_str()],
+            [s, t] => [show::MEMORY_CATALOG, s.as_str(), t.as_str()],
+            [t] => [show::MEMORY_CATALOG, "default", t.as_str()],
             [c, mid @ .., t] => {
-                return Ok(Some([(*c).to_owned(), mid.join("."), (*t).to_owned()]));
+                return Ok(Some([c.clone(), mid.join("."), t.clone()]));
             }
             [] => return Ok(None),
         };
@@ -842,7 +844,7 @@ impl<'a> SqlBinder<'a> {
         name: &crate::syntax::ast::ObjectName,
     ) -> exn::Result<String, SqlError> {
         self.resolve_table_reference_parts(
-            expr::object_name_str(name),
+            scope::exact_relation_name(name),
             scope::fold_unquoted_parts(name),
         )
     }
@@ -923,11 +925,14 @@ impl<'a> SqlBinder<'a> {
                 name,
                 if_exists,
                 temporary,
-            } => Ok(SqlStatement::DropView {
-                name: alter::declared_parts(&name)?.join("."),
-                if_exists,
-                temporary,
-            }),
+            } => {
+                let parts = alter::declared_parts(&name)?;
+                Ok(SqlStatement::DropView {
+                    name: goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str)),
+                    if_exists,
+                    temporary,
+                })
+            }
             Statement::CreateView(view) => {
                 if view.temporary
                     && let Some(opt) = view.options.first()
@@ -958,7 +963,8 @@ impl<'a> SqlBinder<'a> {
                         "View definitions cannot contain parameters"
                     ));
                 }
-                let name = alter::declared_parts(&view.name)?.join(".");
+                let parts = alter::declared_parts(&view.name)?;
+                let name = goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str));
                 let columns = view
                     .columns
                     .map(|cols| cols.iter().map(declared_name).collect::<Vec<_>>());

@@ -42,10 +42,10 @@ impl SqlBinder<'_> {
         &self,
         alter: ParsedAlterTable,
     ) -> exn::Result<SqlStatement, SqlError> {
-        let name = self.resolve_table_reference(&alter.table)?;
-        if name.is_empty() {
+        if alter.table.0.is_empty() || alter.table.0.iter().any(|id| id.value.is_empty()) {
             exn::bail!(SqlError::invalid_sql("ALTER TABLE requires a table name"));
         }
+        let name = self.resolve_table_reference(&alter.table)?;
         self.provider.validate_table_write(&name, false)?;
         let change = match alter.action {
             AlterAction::RenameTable(new_name) => {
