@@ -467,12 +467,10 @@ impl SessionContext {
                 }
             }
             let resolved = open(&location)?;
-            if let Some(parquet) = resolved
-                .source
-                .as_any()
-                .downcast_ref::<goose_io::ParquetTableSource>()
-                && goose_io::is_dedicated_dir_location(&location, parquet.keys())
-                && !goose_io::is_parquet_layout(&location, parquet.keys())?
+            if let goose_vector::source::TableStorage::Parquet { keys, .. } =
+                resolved.source.storage()
+                && goose_io::is_dedicated_dir_location(&location, keys)
+                && !goose_io::is_parquet_layout(&location, keys)?
             {
                 return Ok(None);
             }

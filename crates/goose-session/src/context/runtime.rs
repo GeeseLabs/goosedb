@@ -183,7 +183,6 @@ pub(in crate::context) fn directory_table_id(
 }
 
 /// Resolved target for `REGISTER TABLE ... USING ICEBERG LOCATION '...'`.
-#[doc(hidden)]
 pub enum CatalogRegistrationPlan {
     S3Cas(
         goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter,
@@ -389,7 +388,6 @@ impl SessionContext {
 
     /// Validates the target catalog and optional schema of a `SHOW` statement without querying
     /// remote services during schema-only planning.
-    #[doc(hidden)]
     pub fn resolve_show_scope_for_control(
         &self,
         catalog: Option<&str>,
@@ -442,7 +440,6 @@ impl SessionContext {
 
     /// Resolves a visible relation name to `[catalog_name, schema_name, table_name]` for
     /// `SHOW PROPERTIES FROM <relation>`.
-    #[doc(hidden)]
     pub fn relation_identity_for_control(
         &self,
         name: &str,
@@ -472,7 +469,6 @@ impl SessionContext {
     }
 
     /// Resolve the writable catalog and identifier without registering a table.
-    #[doc(hidden)]
     pub fn plan_registration(
         &self,
         name: &[String],

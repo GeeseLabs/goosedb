@@ -856,20 +856,9 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
         dir.path().display()
     );
     let run = async |sql: String, max_scan_bytes| {
-        let record = control
-            .jobs
-            .submit(
-                control.clone(),
-                goose_control::JobRequest {
-                    sql,
-                    limits: goose_control::JobLimits {
-                        max_scan_bytes,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let mut req = goose_control::JobRequest::sql(sql);
+        req.limits.max_scan_bytes = max_scan_bytes;
+        let record = control.jobs.submit(control.clone(), req).unwrap();
         control
             .jobs
             .wait(&record.job_id, std::time::Duration::from_secs(20))
@@ -905,13 +894,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
     );
     let job = control
         .jobs
-        .submit(
-            control.clone(),
-            goose_control::JobRequest {
-                sql,
-                ..Default::default()
-            },
-        )
+        .submit(control.clone(), goose_control::JobRequest::sql(sql))
         .unwrap();
     let total = 3 * data.len() as u64;
     let mut running_total = false;

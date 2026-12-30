@@ -733,8 +733,11 @@ impl SessionContext {
                 let source = goose_io::BuiltinFileFormat::Goose
                     .open(name, location, credentials, None, None, Default::default())
                     .map_err(DataFrameError::from_io)?;
-                if let Some(goose) = source.as_any().downcast_ref::<goose_io::GooseTableSource>() {
-                    target = goose_sink_target(location.clone(), goose);
+                if matches!(
+                    source.storage(),
+                    goose_vector::source::TableStorage::Goose(_)
+                ) {
+                    target = goose_sink_target(location.clone(), source.as_ref())?;
                 }
                 source
             }

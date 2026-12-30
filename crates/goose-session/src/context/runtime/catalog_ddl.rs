@@ -185,7 +185,6 @@ impl SessionContext {
 
     /// Lists the tables and views that `DROP SCHEMA ... CASCADE` would drop, by the names that
     /// access policies apply to.
-    #[doc(hidden)]
     pub fn schema_objects(&self, name: &[String]) -> exn::Result<Vec<String>, DataFrameError> {
         let _context = self.enter_context();
         let (mount, schema) = self.schema_target(name)?;
@@ -697,7 +696,6 @@ impl SessionContext {
 
     /// The qualified name `ALTER TABLE name RENAME TO new_name` gives a table, for access
     /// checks. An invalid new name is returned as written and fails on execution.
-    #[doc(hidden)]
     pub fn renamed_table(&self, name: &str, new_name: &[String]) -> String {
         self.runtime_mount_for_table(name)
             .and_then(|(mount, namespace, _)| {

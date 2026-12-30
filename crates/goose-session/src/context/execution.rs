@@ -92,7 +92,6 @@ struct PhysicalResources {
 
 impl SessionContext {
     /// Prepare snapshot statistics once per referenced table, outside cost enumeration.
-    #[doc(hidden)]
     pub fn prepare_statistics(&self, plan: &LogicalPlan) -> exn::Result<(), DataFrameError> {
         let _context = self.enter_context();
         for name in plan.reachable_table_names() {
@@ -106,7 +105,6 @@ impl SessionContext {
     }
 
     /// Plans a bound query for the optimizer and physical engine.
-    #[doc(hidden)]
     pub fn optimize_logical<'a>(
         &self,
         plan: impl Into<StatementPlan<&'a LogicalPlan>>,
@@ -116,7 +114,6 @@ impl SessionContext {
 
     /// Plans a bound query and returns both the optimized logical plan and its warm
     /// [`goose_ir::memo::PlanMemo`] for zero-copy physical planning.
-    #[doc(hidden)]
     pub fn optimize_logical_with_memo<'a>(
         &self,
         plan: impl Into<StatementPlan<&'a LogicalPlan>>,
@@ -151,7 +148,6 @@ impl SessionContext {
             .map_err(|e| exn::Exn::new(DataFrameError::from(e)))
     }
 
-    #[doc(hidden)]
     pub fn physical_query_plan<'a>(
         &self,
         plan: impl Into<StatementPlan<&'a LogicalPlan>>,
@@ -166,7 +162,6 @@ impl SessionContext {
         })
     }
 
-    #[doc(hidden)]
     pub fn execute_logical_plan(
         &self,
         statement: StatementPlan<LogicalPlan>,
@@ -283,7 +278,6 @@ impl SessionContext {
         statement
     }
 
-    #[doc(hidden)]
     pub fn query_logical_plan(
         &self,
         query: &str,

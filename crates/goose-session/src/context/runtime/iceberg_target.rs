@@ -190,12 +190,15 @@ impl SessionContext {
                 if !filter(candidate, alias, reg_loc, true) {
                     exn::bail!(IoError::access_denied("Table access denied"));
                 }
-                if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
-                    let meta_loc = iceberg
-                        .metadata_location()
-                        .unwrap_or(iceberg.table_location());
+                if let goose_vector::source::TableStorage::Iceberg {
+                    location,
+                    metadata_location,
+                    ..
+                } = source.storage()
+                {
+                    let meta_loc = metadata_location.unwrap_or(location);
                     if !filter(candidate, alias, Some(meta_loc), true)
-                        || !filter(candidate, alias, Some(iceberg.table_location()), true)
+                        || !filter(candidate, alias, Some(location), true)
                     {
                         exn::bail!(IoError::access_denied("Table access denied"));
                     }

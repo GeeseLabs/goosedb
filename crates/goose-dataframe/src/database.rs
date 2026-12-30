@@ -54,8 +54,7 @@ pub struct DatabaseOptions {
     pub workspace: Option<WorkspaceSpec>,
     pub workspace_dsl: Option<String>,
     pub scratch_dir: Option<PathBuf>,
-    #[doc(hidden)]
-    pub cache_settings: Option<goose_io::CacheSettings>,
+    cache_settings: Option<goose_io::CacheSettings>,
     pub num_threads: Option<usize>,
     pub memory_limit_bytes: Option<usize>,
     pub allow_local_paths: bool,
@@ -683,13 +682,23 @@ impl Session {
         self.ctx.lock().set_write_origin(origin);
     }
 
+    #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn workspace_digest(&self) -> Option<String> {
         self.ctx.lock().workspace_digest().map(str::to_owned)
     }
 
+    #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn apply_workspace(
+        &self,
+        spec: &goose_io::workspace::WorkspaceSpec,
+        posture: goose_io::workspace::TrustPosture,
+    ) -> exn::Result<(), DataFrameError> {
+        self.apply_workspace_with_posture(spec, posture)
+    }
+
+    fn apply_workspace_with_posture(
         &self,
         spec: &goose_io::workspace::WorkspaceSpec,
         posture: goose_io::workspace::TrustPosture,
@@ -705,7 +714,7 @@ impl Session {
 
     #[doc(hidden)]
     pub fn apply_workspace_spec(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
-        self.apply_workspace(spec, self.posture.clone())
+        self.apply_workspace_with_posture(spec, self.posture.clone())
     }
 
     pub fn set_workspace(&self, dsl: &str) -> exn::Result<(), DataFrameError> {
