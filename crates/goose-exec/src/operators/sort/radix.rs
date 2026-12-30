@@ -43,6 +43,7 @@ pub use self::kernels::radix_sort_fixed_bytes;
 pub use self::kernels::radix_sort_u64;
 pub use self::kernels::radix_sort_u128;
 use super::super::ordering::sort_row_indices;
+use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::pool::MorselThreadPool;
 
@@ -299,13 +300,14 @@ fn build_single_parallel<T: Copy + Send + Sync>(
 
 /// Builds normalized keys across multiple flat-key batches without concatenating payload columns,
 /// returning global sorted row indices (`0..input.total_rows`) in `range.start..range.end`.
+/// Only unsupported keys return `Ok(None)`; reservation failures propagate as `ExecError`.
 pub fn try_radix_sort_multi_batch(
     input: &MultiBatchRadixKeys<'_>,
     specs: &[SortExpr],
     range: RadixSortRange,
     reservation: &mut MemoryReservation,
     tie_cmp: &(impl Fn(u32, u32) -> Ordering + Sync),
-) -> Option<Vec<u32>> {
+) -> exn::Result<Option<Vec<u32>>, ExecError> {
     let MultiBatchRadixKeys {
         batch_keys,
         batch_selections,
@@ -318,13 +320,13 @@ pub fn try_radix_sort_multi_batch(
         drivers,
     } = range;
     if total_rows == 0 || start >= end {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    let layout = KeyLayout::plan_multi(batch_keys, specs, MAX_KEY_BYTES)?;
+    let Some(layout) = KeyLayout::plan_multi(batch_keys, specs, MAX_KEY_BYTES) else {
+        return Ok(None);
+    };
     let need = layout.scratch_bytes(total_rows, drivers);
-    if reservation.try_grow(need).is_err() {
-        return None;
-    }
+    reservation.try_grow(need)?;
     let eff = MorselThreadPool::effective_workers(total_rows, 32, drivers);
     let out = if layout.total_bytes <= 8 {
         let items = build_multi_parallel(
@@ -421,7 +423,7 @@ pub fn try_radix_sort_multi_batch(
         )
     };
     reservation.shrink(need);
-    Some(out)
+    Ok(Some(out))
 }
 
 fn build_multi_parallel<T: Copy + Send + Sync>(

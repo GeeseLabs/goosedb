@@ -2468,6 +2468,79 @@ mod topn_selection_tests {
         batch(&rows, None)
     }
 
+    #[test]
+    fn columnar_topn_charges_packed_candidates() {
+        for (keys, width) in [(1, size_of::<(u64, u32)>()), (2, size_of::<(u128, u32)>())] {
+            let exprs = Arc::new(order(true, false)[..keys].to_vec());
+            let pool = MemoryPool::new(256 << 10);
+            let mut state = LocalTopNState::new_columnar_with_pool(
+                64,
+                SortPrograms::new(exprs),
+                Some(pool.clone()),
+            );
+            state.ingest(&rows(0..4096)).unwrap();
+            assert!(pool.peak_bytes() >= 4096 * (width + size_of::<u32>()));
+            drop(state);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn columnar_topn_refused_radix_scratch_rolls_back_and_releases_merge() {
+        let exprs = order(true, false);
+        let pool = MemoryPool::new(1 << 20);
+        let make = || {
+            LocalTopNState::new_columnar_with_pool(
+                1024,
+                SortPrograms::new(exprs.clone()),
+                Some(pool.clone()),
+            )
+        };
+        let mut state = make();
+        let batch = rows(0..1024);
+        // The retained input fits, but the two packed radix buffers do not.
+        let hog = hog_pool(&pool, 90 * 1024);
+        assert_eq!(
+            state.ingest(&batch).unwrap_err().code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(state.reservation.bytes(), 0);
+        assert_eq!(state.counters.payload_copies, 0);
+        drop((state, batch, hog));
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        for spill in [false, true] {
+            let mut first = make();
+            let mut second = make();
+            first.ingest(&rows(0..512)).unwrap();
+            second.ingest(&rows(512..1024)).unwrap();
+            let hog = hog_pool(&pool, 48 * 1024);
+            let metrics = OperatorMetrics::new_arc();
+            let mut params = params(&exprs, 1024, &metrics);
+            params.skip = 768;
+            params.memory_pool = Some(pool.clone());
+            if spill {
+                params.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                    dir.path().to_path_buf(),
+                )));
+            }
+            let result = merge_topn_states(vec![first, second], params);
+            drop(hog);
+            if spill {
+                let got = collect(result.unwrap());
+                assert!(metrics.snapshot().spill_files > 0);
+                let expected: Vec<_> = (768..1024)
+                    .map(|i| (ScalarValue::Int64(i), ScalarValue::Int64(i)))
+                    .collect();
+                assert_eq!(got, expected);
+            } else {
+                assert_eq!(result.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
+            }
+            assert_eq!(pool.reserved_bytes(), 0, "spill={spill}");
+        }
+    }
+
     /// The scratch space a batch of `rows` charges once every row would enter a full heap
     /// of `fetch`: key handles, candidates, evicted and entering rows. Its keys are flat
     /// columns of the batch, so they add nothing.

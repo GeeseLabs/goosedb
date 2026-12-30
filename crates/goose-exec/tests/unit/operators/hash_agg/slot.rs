@@ -29,6 +29,44 @@ mod slot_tests {
     use goose_vector::Vector;
 
     #[test]
+    fn distinct_percentile_keeps_configuration_out_of_order_keys() {
+        use goose_exec::test_utils::operators::hash_agg::filtered;
+        use goose_exec::test_utils::operators::hash_agg::filtered::Value;
+
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+        let v = goose_ir::col_ref(&schema.fields[0]);
+        let q = ScalarValue::Float64(0.5);
+        let expr = Expr::Aggregate {
+            func: AggFunc::PercentileDisc,
+            args: vec![v.clone(), Expr::Literal(q.clone())],
+            distinct: true,
+            filter: None,
+            order_by: vec![goose_ir::SortExpr::new(v, true, false)],
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        };
+        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        let mut accs = ColumnarAccs::new(Arc::new(vec![spec]));
+        accs.push_group();
+        let value = ScalarValue::Int64(42);
+        let arg = filtered::Argument::Extended {
+            selected: None,
+            value: Value::Literal(value.clone()),
+            extra: Some(Value::Literal(q)),
+            order_keys: vec![Value::Literal(value.clone())],
+        };
+        filtered::update(&mut accs, 2, None, &[], &[arg]);
+        let TypedAccCol::Fallback(slots) = &accs.cols[0] else {
+            panic!()
+        };
+        let AggSlot::DistinctRows { seen, .. } = &slots[0] else {
+            panic!()
+        };
+        assert!(seen.contains(&vec![value.clone(), value].into_boxed_slice()));
+    }
+
+    #[test]
     fn centered_moment_reservations_match_owned_slots() {
         // Non-distinct integer centered stddev uses columnar flat arrays (no Box<ExtendedAgg>).
         let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);

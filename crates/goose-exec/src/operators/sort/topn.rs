@@ -141,7 +141,7 @@ impl ColumnarTopN {
         let total = self.total_rows;
         let keep = total.min(fetch);
         let schema = Arc::clone(&self.chunks[0].rows.schema);
-        let (rows_vec, keys_vec, offsets) = self.build_multi_views();
+        let (rows_vec, keys_vec, offsets) = Self::build_multi_views(&self.chunks);
         let selections: Vec<Option<Vec<u32>>> = vec![None; self.chunks.len()];
         let tie_cmp = |a: u32, b: u32| compare_multi_keys(&keys_vec, &offsets, a, b, exprs);
 
@@ -160,7 +160,7 @@ impl ColumnarTopN {
             },
             reservation,
             &tie_cmp,
-        ) {
+        )? {
             Some(sel) => sel,
             None => select_multi_fallback(&keys_vec, &offsets, total, keep, exprs, counters),
         };
@@ -212,12 +212,14 @@ impl ColumnarTopN {
         }
     }
 
-    fn build_multi_views(&self) -> (Vec<RowVector>, Vec<Vec<FlatVector>>, Vec<usize>) {
-        let mut rows_vec = Vec::with_capacity(self.chunks.len());
-        let mut keys_vec = Vec::with_capacity(self.chunks.len());
-        let mut offsets = Vec::with_capacity(self.chunks.len() + 1);
+    fn build_multi_views(
+        chunks: &[RetainedChunk],
+    ) -> (Vec<RowVector>, Vec<Vec<FlatVector>>, Vec<usize>) {
+        let mut rows_vec = Vec::with_capacity(chunks.len());
+        let mut keys_vec = Vec::with_capacity(chunks.len());
+        let mut offsets = Vec::with_capacity(chunks.len() + 1);
         offsets.push(0usize);
-        for chunk in &self.chunks {
+        for chunk in chunks {
             rows_vec.push(chunk.rows.clone());
             keys_vec.push(chunk.keys.clone());
             offsets.push(offsets.last().unwrap() + chunk.rows.num_rows);
@@ -420,25 +422,21 @@ impl ColumnarTopN {
             if let Some(layout) = radix::KeyLayout::plan_with_cap(&flat, &exprs, 8)
                 && layout.exact
             {
-                let mut packed: Vec<(u64, u32)> = candidates
-                    .iter()
-                    .map(|&r| (layout.encode_row_u64(&flat, r as usize), r))
-                    .collect();
-                packed.select_nth_unstable(fetch - 1);
-                packed.truncate(fetch);
-                candidates.clear();
-                candidates.extend(packed.into_iter().map(|(_, r)| r));
+                note_key_oom(
+                    select_packed(&mut candidates, fetch, &mut scratch, |r| {
+                        layout.encode_row_u64(&flat, r)
+                    }),
+                    key_oom,
+                )?;
             } else if let Some(layout) = radix::KeyLayout::plan_with_cap(&flat, &exprs, 16)
                 && layout.exact
             {
-                let mut packed: Vec<(u128, u32)> = candidates
-                    .iter()
-                    .map(|&r| (layout.encode_row_u128(&flat, r as usize), r))
-                    .collect();
-                packed.select_nth_unstable(fetch - 1);
-                packed.truncate(fetch);
-                candidates.clear();
-                candidates.extend(packed.into_iter().map(|(_, r)| r));
+                note_key_oom(
+                    select_packed(&mut candidates, fetch, &mut scratch, |r| {
+                        layout.encode_row_u128(&flat, r)
+                    }),
+                    key_oom,
+                )?;
             } else {
                 let order = comparator(&flat, &exprs);
                 let calls = std::cell::Cell::new(0u64);
@@ -554,6 +552,25 @@ impl ColumnarTopN {
     }
 }
 
+fn select_packed<K: Ord>(
+    candidates: &mut Vec<u32>,
+    fetch: usize,
+    scratch: &mut MemoryReservation,
+    encode: impl Fn(usize) -> K,
+) -> exn::Result<(), ExecError> {
+    let bytes = candidates.len().saturating_mul(size_of::<(K, u32)>());
+    scratch.try_grow(bytes)?;
+    let mut packed: Vec<_> = candidates
+        .iter()
+        .map(|&r| (encode(r as usize), r))
+        .collect();
+    packed.select_nth_unstable(fetch - 1);
+    candidates.clear();
+    candidates.extend(packed.into_iter().take(fetch).map(|(_, r)| r));
+    scratch.shrink(bytes);
+    Ok(())
+}
+
 fn compare_multi_keys(
     keys_vec: &[Vec<FlatVector>],
     offsets: &[usize],
@@ -664,25 +681,53 @@ pub(super) fn merge_columnar_chunks(
 ) -> exn::Result<super::MergedTopN, ExecError> {
     let fetch = params.fetch.expect("TopN always has a fetch bound");
     let total_rows: usize = chunks.iter().map(|c| c.rows.num_rows).sum();
-    if total_rows == 0 || fetch == 0 {
-        return Ok(super::MergedTopN::Done(BatchStream::default()));
-    }
-    check()?;
-    let mut rows_vec = Vec::with_capacity(chunks.len());
-    let mut keys_vec = Vec::with_capacity(chunks.len());
-    let mut offsets = Vec::with_capacity(chunks.len() + 1);
-    offsets.push(0usize);
-    for chunk in &chunks {
-        rows_vec.push(chunk.rows.clone());
-        keys_vec.push(chunk.keys.clone());
-        offsets.push(offsets.last().unwrap() + chunk.rows.num_rows);
-    }
-    let selections: Vec<Option<Vec<u32>>> = vec![None; chunks.len()];
     let keep_end = total_rows.min(fetch);
     let skip = params.skip.min(keep_end);
     if skip >= keep_end {
         return Ok(super::MergedTopN::Done(BatchStream::default()));
     }
+    let out = match gather_columnar_chunks(
+        &chunks,
+        &mut charge,
+        params,
+        skip..keep_end,
+        counters,
+        check,
+    ) {
+        Ok(out) => out,
+        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+            let Some(runtime) = params.spill_runtime.clone() else {
+                return Err(err);
+            };
+            charge.clear();
+            let mut sort = super::topn_sort_fallback(params, runtime, compiled);
+            for chunk in chunks {
+                sort.ingest_unmetered_with(chunk.rows, params.cancelled, params.parent_cancelled)?;
+            }
+            return Ok(super::MergedTopN::Spilled(vec![sort]));
+        }
+        Err(err) => return Err(err),
+    };
+    drop(chunks);
+    charge.clear();
+    let stream = out.finish()?;
+    params.metrics.add_rows_out(stream.num_rows() as u64);
+    params.metrics.add_batches_out(stream.num_batches() as u64);
+    Ok(super::MergedTopN::Done(stream))
+}
+
+fn gather_columnar_chunks(
+    chunks: &[RetainedChunk],
+    charge: &mut MemoryReservation,
+    params: &FinishSortParams<'_>,
+    range: std::ops::Range<usize>,
+    counters: &mut TopNCounters,
+    check: &impl Fn() -> exn::Result<(), ExecError>,
+) -> exn::Result<SpillableBatchBuffer, ExecError> {
+    check()?;
+    let (rows_vec, keys_vec, offsets) = ColumnarTopN::build_multi_views(chunks);
+    let selections: Vec<Option<Vec<u32>>> = vec![None; chunks.len()];
+    let total_rows = *offsets.last().unwrap();
     let tie_cmp = |a: u32, b: u32| compare_multi_keys(&keys_vec, &offsets, a, b, params.sort_exprs);
     let selected = match radix::try_radix_sort_multi_batch(
         &radix::MultiBatchRadixKeys {
@@ -693,24 +738,24 @@ pub(super) fn merge_columnar_chunks(
         },
         params.sort_exprs,
         radix::RadixSortRange {
-            start: skip,
-            end: keep_end,
+            start: range.start,
+            end: range.end,
             drivers: params.drivers.max(1),
         },
-        &mut charge,
+        charge,
         &tie_cmp,
-    ) {
+    )? {
         Some(sel) => sel,
         None => {
             let all = select_multi_fallback(
                 &keys_vec,
                 &offsets,
                 total_rows,
-                keep_end,
+                range.end,
                 params.sort_exprs,
                 counters,
             );
-            all[skip..keep_end].to_vec()
+            all[range].to_vec()
         }
     };
     drop(keys_vec);
@@ -731,30 +776,7 @@ pub(super) fn merge_columnar_chunks(
                 .metrics
                 .add_output_bytes(batch.decoded_bytes() as u64);
         }
-        if let Err(err) = out.push(batch) {
-            if err.code == ErrorCode::MemoryLimitExceeded
-                && let Some(runtime) = params.spill_runtime.clone()
-            {
-                drop(out);
-                charge.clear();
-                let mut sort = super::topn_sort_fallback(params, runtime, compiled);
-                for chunk in chunks {
-                    sort.ingest_unmetered_with(
-                        chunk.rows,
-                        params.cancelled,
-                        params.parent_cancelled,
-                    )?;
-                }
-                return Ok(super::MergedTopN::Spilled(vec![sort]));
-            }
-            return Err(err);
-        }
+        out.push(batch)?;
     }
-    drop(rows_vec);
-    drop(chunks);
-    charge.clear();
-    let stream = out.finish()?;
-    params.metrics.add_rows_out(stream.num_rows() as u64);
-    params.metrics.add_batches_out(stream.num_batches() as u64);
-    Ok(super::MergedTopN::Done(stream))
+    Ok(out)
 }

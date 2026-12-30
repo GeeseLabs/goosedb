@@ -93,11 +93,26 @@ pub fn compare_sort_key_rows(a: &[ScalarValue], b: &[ScalarValue], exprs: &[Sort
     Ordering::Equal
 }
 
+/// A sampled sort key and the number of producer rows it represents.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct SortSample {
+    pub key: Vec<ScalarValue>,
+    pub weight: u64,
+}
+
+impl std::ops::Deref for SortSample {
+    type Target = [ScalarValue];
+
+    fn deref(&self) -> &Self::Target {
+        &self.key
+    }
+}
+
 /// Computes up to `num_partitions - 1` strictly ordered quantile splitters from merged producer
 /// reservoir samples. Returns an empty vector when all sampled keys are equal or `num_partitions`
 /// is at most 1 (signaling fallback to the single-worker fast path).
 pub fn compute_range_splitters(
-    samples: &mut [Vec<ScalarValue>],
+    samples: &mut [SortSample],
     exprs: &[SortExpr],
     num_partitions: usize,
 ) -> Vec<Vec<ScalarValue>> {
@@ -106,13 +121,18 @@ pub fn compute_range_splitters(
         return Vec::new();
     }
     samples.sort_unstable_by(|a, b| compare_sort_key_rows(a, b, exprs));
-    if compare_sort_key_rows(&samples[0], &samples[samples.len() - 1], exprs) == Ordering::Equal {
-        return Vec::new();
-    }
+    let total: u128 = samples.iter().map(|s| u128::from(s.weight)).sum();
     let mut splitters: Vec<Vec<ScalarValue>> = Vec::with_capacity(target - 1);
+    let mut idx = 0;
+    let mut cumulative = u128::from(samples[0].weight);
     for i in 1..target {
-        let idx = (i * samples.len()) / target;
-        let key = &samples[idx];
+        // Splitters are inclusive upper bounds, so take the first key reaching this rank.
+        let rank = (total * i as u128).div_ceil(target as u128);
+        while cumulative < rank {
+            idx += 1;
+            cumulative += u128::from(samples[idx].weight);
+        }
+        let key = &samples[idx].key;
         // A maximum splitter would leave the last partition empty.
         if compare_sort_key_rows(key, &samples[samples.len() - 1], exprs).is_eq() {
             break;
@@ -227,17 +247,27 @@ impl SortKeySampler {
     }
 
     pub fn merge(&mut self, mut other: Self) {
-        for key in other.samples {
-            self.seen = self.seen.saturating_add(1);
-            let slot = if self.samples.len() < self.capacity {
-                None
-            } else {
-                let pick = (self.next_u64() % self.seen) as usize;
-                if pick >= self.capacity {
-                    continue;
-                }
-                Some(pick)
-            };
+        // Draw the number of incoming rows without replacement from the two populations
+        // (hypergeometric), then take a uniform subset of each reservoir.
+        let keep = self.capacity.min(self.samples.len() + other.samples.len());
+        self.seen = self.seen.saturating_add(other.seen);
+        let mut incoming = 0usize;
+        for i in 0..keep {
+            if self.next_u64() % (self.seen - i as u64) < other.seen - incoming as u64 {
+                incoming += 1;
+            }
+        }
+        // Oversized keys or refused reservations can leave a reservoir underfilled.
+        let incoming = incoming.clamp(keep.saturating_sub(self.samples.len()), other.samples.len());
+        while self.samples.len() > keep - incoming {
+            let index = self.next_u64() as usize % self.samples.len();
+            let old = self.samples.swap_remove(index);
+            self.charge
+                .shrink(size_of::<Vec<ScalarValue>>() + scalar_slice_bytes(&old));
+        }
+        for _ in 0..incoming {
+            let index = self.next_u64() as usize % other.samples.len();
+            let key = other.samples.swap_remove(index);
             let bytes = size_of::<Vec<ScalarValue>>() + scalar_slice_bytes(&key);
             let admitted = match (self.charge.pool(), other.charge.pool()) {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {
@@ -246,13 +276,30 @@ impl SortKeySampler {
                 _ => self.charge.try_grow(bytes),
             };
             if admitted.is_ok() {
-                self.store(slot, key);
+                self.samples.push(key);
             }
         }
     }
 
-    pub fn into_samples(self) -> Vec<Vec<ScalarValue>> {
+    pub fn into_samples(mut self) -> Vec<SortSample> {
+        let count = self.samples.len() as u64;
+        if count == 0 {
+            return Vec::new();
+        }
+        // Assign the indivisible remainder uniformly so weights sum to the exact row count.
+        let extra = (self.seen % count) as usize;
+        for i in 0..extra {
+            let j = i + self.next_u64() as usize % (self.samples.len() - i);
+            self.samples.swap(i, j);
+        }
         self.samples
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| SortSample {
+                key,
+                weight: self.seen / count + u64::from(i < extra),
+            })
+            .collect()
     }
 }
 

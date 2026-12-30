@@ -307,7 +307,8 @@ pub fn with_streaming_shuffle_with_transport<T>(
             sort_sampler: Mutex::new((!exchange.sort_sample_exprs.is_empty()).then(|| {
                 crate::distributed::range_sort::SortKeySampler::new(
                     crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER,
-                    (producer_worker_id as u64).wrapping_add(1),
+                    // Reserve driver zero for the worker merge stream.
+                    (producer_worker_id as u64) << 32,
                     transport.pool,
                 )
             })),
