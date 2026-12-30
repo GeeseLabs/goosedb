@@ -296,6 +296,27 @@ fn numeric_kinds_compare_and_hash_by_exact_value() {
 }
 
 #[test]
+fn json_integers_outside_machine_width_round_trip_through_38_digits() {
+    let limit = 10_i128.pow(38);
+    for n in [
+        i128::from(i64::MIN) - 1,
+        i128::from(u64::MAX) + 1,
+        i128::from(u64::MAX) + 2,
+        limit - 1,
+        1 - limit,
+    ] {
+        let text = n.to_string();
+        let value = parse_json(&text).unwrap();
+        assert!(matches!(value.as_ref(), VariantRef::Decimal(v, 0) if v == n));
+        assert_eq!(value.to_json_string(), text);
+    }
+    for n in [limit, -limit, i128::MAX] {
+        let value = parse_json(&n.to_string()).unwrap();
+        assert!(matches!(value.as_ref(), VariantRef::Float(_)));
+    }
+}
+
+#[test]
 fn kinds_order_by_rank_and_containers_compare_lexicographically() {
     let json = |text: &str| parse_json(text).unwrap();
     let ascending = [

@@ -436,6 +436,7 @@ impl SqlBinder<'_> {
             _ => None,
         };
 
+        aliases.set_shadow_outer(true);
         let mut bound_having = select
             .having
             .as_ref()

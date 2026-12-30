@@ -112,6 +112,17 @@ impl SqlBinder<'_> {
                 (&step_schema, step_sites.as_slice()),
             ];
             let mut common = common_types(columns.len(), branches.into_iter())?;
+            // Only accelerate columns that keep growing. A narrower step still fits
+            // the working type chosen in a previous round.
+            if round > 0 {
+                for (next, current) in common.iter_mut().zip(&types) {
+                    if next.widens_to(current) {
+                        next.clone_from(current);
+                    } else if let DataType::Decimal(precision, _) = next {
+                        *precision = MAX_DECIMAL_PRECISION;
+                    }
+                }
+            }
             if common == types {
                 let definition = RecursiveCte {
                     id,
@@ -121,14 +132,6 @@ impl SqlBinder<'_> {
                     schema,
                 };
                 return Ok(Some(definition.into_definition()));
-            }
-            // Repeated decimal arithmetic adds digits every round. Settle on the widest precision.
-            if round > 0 {
-                for ty in &mut common {
-                    if let DataType::Decimal(precision, _) = ty {
-                        *precision = MAX_DECIMAL_PRECISION;
-                    }
-                }
             }
             types = common;
         }

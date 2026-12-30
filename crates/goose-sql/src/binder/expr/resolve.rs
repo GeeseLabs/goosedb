@@ -15,6 +15,7 @@
 use std::time::UNIX_EPOCH;
 
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::UntypedExpr;
 
@@ -28,19 +29,42 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Query;
 
+enum ResolvedName<'a> {
+    Column(ScopeCol, usize),
+    Alias(&'a Expr),
+}
+
+fn lookup_alias<'a>(
+    aliases: &'a SelectAliases,
+    name: IdentRef<'_>,
+) -> exn::Result<Option<&'a Expr>, SqlError> {
+    let mut matches = aliases.iter().filter(|(alias, _)| name.matches(alias));
+    if let Some((_, expr)) = matches.next() {
+        if matches.next().is_some() {
+            exn::bail!(SqlError::ambiguous_column(format!(
+                "Ambiguous SELECT alias '{}'",
+                name.value
+            )));
+        }
+        return Ok(Some(expr));
+    }
+    Ok(None)
+}
+
 impl SqlBinder<'_> {
-    fn find_column(
+    fn find_name<'a>(
         &self,
         scope: &BindScope,
         qualifier: Option<&[IdentRef<'_>]>,
         name: IdentRef<'_>,
-    ) -> exn::Result<Option<(ScopeCol, usize)>, SqlError> {
+        aliases: &'a SelectAliases,
+    ) -> exn::Result<Option<ResolvedName<'a>>, SqlError> {
         for (depth, level) in std::iter::once(scope)
             .chain(self.outer_scopes.iter().rev())
             .enumerate()
         {
             match level.resolve(qualifier, name) {
-                Ok(col) => return Ok(Some((col, depth))),
+                Ok(col) => return Ok(Some(ResolvedName::Column(col, depth))),
                 Err(ResolveError::Ambiguous(e)) => exn::bail!(SqlError::ambiguous_column(e)),
                 Err(ResolveError::NotFound(_))
                     if qualifier
@@ -50,6 +74,23 @@ impl SqlBinder<'_> {
                 }
                 Err(ResolveError::NotFound(_)) => {}
             }
+            // In post-projection clauses (HAVING / QUALIFY), local SELECT aliases shadow outer
+            // correlated columns while still deferring to local FROM columns.
+            if depth == 0
+                && qualifier.is_none()
+                && aliases.shadow_outer()
+                && let Some(expr) = lookup_alias(aliases, name)?
+            {
+                return Ok(Some(ResolvedName::Alias(expr)));
+            }
+        }
+        // In pre-projection clauses (WHERE / lateral SELECT aliases), outer correlated columns
+        // take precedence over local SELECT aliases.
+        if qualifier.is_none()
+            && !aliases.shadow_outer()
+            && let Some(expr) = lookup_alias(aliases, name)?
+        {
+            return Ok(Some(ResolvedName::Alias(expr)));
         }
         Ok(None)
     }
@@ -61,23 +102,12 @@ impl SqlBinder<'_> {
         name: IdentRef<'_>,
         aliases: &SelectAliases,
     ) -> exn::Result<Option<UntypedExpr>, SqlError> {
-        if let Some((col, depth)) = self.find_column(scope, qualifier, name)? {
-            return Ok(Some(scope_column_expr(col, depth)));
-        }
-        // Aliases contain already-bound expressions, so substitution cannot recurse.
-        if qualifier.is_none() {
-            let mut matches = aliases.iter().filter(|(alias, _)| name.matches(alias));
-            if let Some((_, expr)) = matches.next() {
-                if matches.next().is_some() {
-                    exn::bail!(SqlError::ambiguous_column(format!(
-                        "Ambiguous SELECT alias '{}'",
-                        name.value
-                    )));
-                }
-                return Ok(Some(UntypedExpr::from(expr.clone())));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .find_name(scope, qualifier, name, aliases)?
+            .map(|found| match found {
+                ResolvedName::Column(col, depth) => scope_column_expr(col, depth),
+                ResolvedName::Alias(expr) => UntypedExpr::from(expr.clone()),
+            }))
     }
 
     pub(super) fn resolve_name_untyped(
@@ -109,7 +139,8 @@ impl SqlBinder<'_> {
         }
         for count in (0..=3.min(parts.len() - 1)).rev() {
             let prefix = (count > 0).then_some(&identifiers[..count]);
-            if let Some((col, _)) = self.find_column(scope, prefix, identifiers[count])?
+            if let Some(ResolvedName::Column(col, _)) =
+                self.find_name(scope, prefix, identifiers[count], &SelectAliases::new())?
                 && count + 1 < parts.len()
             {
                 if col.data_type == DataType::Variant {
