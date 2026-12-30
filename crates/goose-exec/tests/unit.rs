@@ -22,6 +22,7 @@ mod unit {
     mod memory_pool;
     mod metrics;
     mod morsel;
+    mod open_addr;
     mod operators;
     mod pool;
     mod pool_sim;

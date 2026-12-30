@@ -21,6 +21,8 @@
 //! its load-factor ceiling so the outer host driver can reserve memory and grow (or
 //! spill) cleanly.
 
+use crate::error::ExecError;
+use crate::memory_pool::MemoryReservation;
 use crate::primitives::span::Wide128;
 
 /// Empty slot sentinel in flat open-addressing slot arrays.
@@ -28,6 +30,91 @@ pub const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Minimum power-of-two slot table capacity.
 pub const MIN_TABLE_SLOTS: usize = 64;
+
+/// Mix scalar keys once, before masking. Keep the XXH3 ordering used by distinct merges.
+/// Already hashed keys (including seeded dictionary hashes) go straight to `probe_slot`.
+#[inline(always)]
+pub fn mix_key(key: u64) -> u64 {
+    goose_ir::hash::hash_u64(key)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LoadFactor {
+    Half,
+    SevenTenths,
+    ThreeQuarters,
+    SevenEighths,
+}
+
+impl LoadFactor {
+    /// Floor of the occupancy ceiling, including zero for an unallocated table.
+    #[inline(always)]
+    pub(crate) const fn limit(self, slots: usize) -> usize {
+        match self {
+            Self::Half => slots / 2,
+            Self::SevenTenths => slots / 10 * 7 + slots % 10 * 7 / 10,
+            Self::ThreeQuarters => slots - slots.div_ceil(4),
+            Self::SevenEighths => slots - slots.div_ceil(8),
+        }
+    }
+}
+
+/// Round the initial request up or double an existing table. Check the byte layout too.
+pub fn next_capacity<S>(current: usize, minimum: usize) -> Option<usize> {
+    let slots = current
+        .checked_mul(2)?
+        .max(minimum)
+        .max(2)
+        .checked_next_power_of_two()?;
+    std::alloc::Layout::array::<S>(slots).ok()?;
+    Some(slots)
+}
+
+/// Stop on equality or the first empty slot. The caller must leave a vacancy.
+#[inline(always)]
+pub(crate) fn probe_slot<S: Copy>(
+    slots: &[S],
+    hash: u64,
+    mut stop: impl FnMut(S) -> bool,
+) -> usize {
+    debug_assert!(slots.len().is_power_of_two());
+    let mask = slots.len() - 1;
+    let mut pos = hash as usize & mask;
+    while !stop(slots[pos]) {
+        pos = (pos + 1) & mask;
+    }
+    pos
+}
+
+/// Rebuild a sentinel table. Hosts accounting for the whole accumulator externally pass
+/// no reservation. Otherwise charge both arrays until the old one is released.
+pub fn grow_slots<S: Copy>(
+    slots: &mut Vec<S>,
+    minimum: usize,
+    empty: S,
+    is_empty: impl Fn(S) -> bool,
+    hash: impl Fn(S) -> u64,
+    mut reservation: Option<&mut MemoryReservation>,
+) -> exn::Result<(), ExecError> {
+    let cap = next_capacity::<S>(slots.len(), minimum)
+        .ok_or_else(|| ExecError::memory_limit("slot capacity overflow"))?;
+    if let Some(res) = &mut reservation {
+        res.try_grow(cap * size_of::<S>())?;
+    }
+    let mut next = vec![empty; cap];
+    for &slot in slots.iter() {
+        if !is_empty(slot) {
+            let pos = probe_slot(&next, hash(slot), &is_empty);
+            next[pos] = slot;
+        }
+    }
+    let old_bytes = slots.capacity() * size_of::<S>();
+    *slots = next;
+    if let Some(res) = reservation {
+        res.shrink(old_bytes);
+    }
+    Ok(())
+}
 
 /// Result of one bounded [`open_addr_probe`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +130,7 @@ pub struct ProbeOutcome {
 /// Computes the maximum group count allowed before rehashing at ~70% load factor.
 #[inline(always)]
 pub const fn max_groups_for_slots(num_slots: usize) -> u32 {
-    let limit = (num_slots * 7) / 10;
+    let limit = LoadFactor::SevenTenths.limit(num_slots);
     if limit > (u32::MAX as usize - 1) {
         u32::MAX - 1
     } else if limit == 0 {
@@ -97,89 +184,45 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
     debug_assert!(state.keys_store.len() >= state.max_groups as usize);
     debug_assert!(state.hashes_store.len() >= state.max_groups as usize);
 
-    let mask = state.slots.len() - 1;
     let start_groups = *state.num_groups;
-
-    if let Some(valid_mask) = input.valid_mask {
-        for i in 0..n {
-            if ((valid_mask >> i) & 1) == 0 {
-                if let Some(gid) = *state.null_group {
-                    out_gids[i] = gid;
-                    continue;
-                }
-                if *state.num_groups >= state.max_groups {
-                    return ProbeOutcome {
-                        processed: i,
-                        inserted: *state.num_groups - start_groups,
-                        needs_grow: true,
-                    };
-                }
-                let gid = *state.num_groups;
-                *state.num_groups = gid + 1;
-                state.keys_store[gid as usize] = K::default();
-                state.hashes_store[gid as usize] = 0;
-                *state.null_group = Some(gid);
-                out_gids[i] = gid;
+    for (i, out) in out_gids[..n].iter_mut().enumerate() {
+        let is_null = input.valid_mask.is_some_and(|bits| (bits >> i) & 1 == 0);
+        let pos = if is_null {
+            if let Some(gid) = *state.null_group {
+                *out = gid;
                 continue;
             }
-            let k = input.keys[i];
-            let h = input.hashes[i];
-            let mut pos = (h as usize) & mask;
-            loop {
-                let existing = state.slots[pos];
-                if existing == EMPTY_SLOT {
-                    if *state.num_groups >= state.max_groups {
-                        return ProbeOutcome {
-                            processed: i,
-                            inserted: *state.num_groups - start_groups,
-                            needs_grow: true,
-                        };
-                    }
-                    let gid = *state.num_groups;
-                    *state.num_groups = gid + 1;
-                    state.slots[pos] = gid;
-                    state.keys_store[gid as usize] = k;
-                    state.hashes_store[gid as usize] = h;
-                    out_gids[i] = gid;
-                    break;
-                }
-                if state.keys_store[existing as usize] == k {
-                    out_gids[i] = existing;
-                    break;
-                }
-                pos = (pos + 1) & mask;
+            None
+        } else {
+            let key = input.keys[i];
+            let pos = probe_slot(state.slots, input.hashes[i], |id| {
+                id == EMPTY_SLOT || state.keys_store[id as usize] == key
+            });
+            if state.slots[pos] != EMPTY_SLOT {
+                *out = state.slots[pos];
+                continue;
             }
+            Some(pos)
+        };
+        let gid = *state.num_groups;
+        if gid >= state.max_groups {
+            return ProbeOutcome {
+                processed: i,
+                inserted: gid - start_groups,
+                needs_grow: true,
+            };
         }
-    } else {
-        for i in 0..n {
-            let k = input.keys[i];
-            let h = input.hashes[i];
-            let mut pos = (h as usize) & mask;
-            loop {
-                let existing = state.slots[pos];
-                if existing == EMPTY_SLOT {
-                    if *state.num_groups >= state.max_groups {
-                        return ProbeOutcome {
-                            processed: i,
-                            inserted: *state.num_groups - start_groups,
-                            needs_grow: true,
-                        };
-                    }
-                    let gid = *state.num_groups;
-                    *state.num_groups = gid + 1;
-                    state.slots[pos] = gid;
-                    state.keys_store[gid as usize] = k;
-                    state.hashes_store[gid as usize] = h;
-                    out_gids[i] = gid;
-                    break;
-                }
-                if state.keys_store[existing as usize] == k {
-                    out_gids[i] = existing;
-                    break;
-                }
-                pos = (pos + 1) & mask;
-            }
+        *state.num_groups = gid + 1;
+        if let Some(pos) = pos {
+            state.slots[pos] = gid;
+            state.keys_store[gid as usize] = input.keys[i];
+            state.hashes_store[gid as usize] = input.hashes[i];
+        } else {
+            *state.null_group = Some(gid);
+            state.keys_store[gid as usize] = K::default();
+            state.hashes_store[gid as usize] = 0;
         }
+        *out = gid;
     }
 
     ProbeOutcome {
@@ -207,7 +250,8 @@ pub type OpenAddrTable128 = OpenAddrTable<Wide128>;
 
 impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     pub fn with_slot_capacity(initial_slots: usize) -> Self {
-        let cap = initial_slots.max(MIN_TABLE_SLOTS).next_power_of_two();
+        let cap = next_capacity::<u32>(0, initial_slots.max(MIN_TABLE_SLOTS))
+            .expect("slot capacity overflow");
         let max_groups = max_groups_for_slots(cap);
         Self {
             slots: vec![EMPTY_SLOT; cap],
@@ -234,29 +278,28 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     /// Estimated additional heap bytes required to double table capacity.
     #[inline]
     pub fn next_grow_delta_bytes(&self) -> usize {
-        let next_slots = self.slots.len().saturating_mul(2);
+        let Some(next_slots) = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS) else {
+            return usize::MAX;
+        };
         let next_max = max_groups_for_slots(next_slots) as usize;
-        let next_total =
-            next_slots * size_of::<u32>() + next_max * (size_of::<K>() + size_of::<u64>());
+        let next_total = (next_slots * size_of::<u32>())
+            .saturating_add(next_max.saturating_mul(size_of::<K>() + size_of::<u64>()));
         next_total.saturating_sub(self.approx_memory_bytes())
     }
 
     /// Doubles slot table capacity and re-inserts existing group IDs without rehashing keys.
     pub fn grow(&mut self) {
-        let next_slots = self.slots.len().saturating_mul(2);
+        let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
+            .expect("slot capacity overflow");
         let next_max = max_groups_for_slots(next_slots);
         let mut new_slots = vec![EMPTY_SLOT; next_slots];
-        let mask = next_slots - 1;
         let ng = self.num_groups as usize;
         for gid in 0..ng {
             if self.null_group == Some(gid as u32) {
                 continue;
             }
             let h = self.hashes[gid];
-            let mut pos = (h as usize) & mask;
-            while new_slots[pos] != EMPTY_SLOT {
-                pos = (pos + 1) & mask;
-            }
+            let pos = probe_slot(&new_slots, h, |id| id == EMPTY_SLOT);
             new_slots[pos] = gid as u32;
         }
         self.slots = new_slots;
