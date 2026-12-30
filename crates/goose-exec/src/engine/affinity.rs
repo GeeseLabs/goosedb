@@ -90,7 +90,7 @@ impl Placements {
         Ok(owned)
     }
 
-    pub(super) fn inventory(
+    pub(crate) fn inventory(
         splits: &[IoMorsel],
         row_bytes: usize,
         workers: usize,
@@ -142,7 +142,7 @@ impl Placements {
 
     /// Keep this shard's splits and count its storage groups with no surviving split.
     /// A subdivided group can have several owners, so it cannot be counted here.
-    pub(super) fn retain(
+    pub(crate) fn retain(
         mut self,
         splits: &mut Vec<IoMorsel>,
         ring: &[u64],

@@ -134,10 +134,10 @@ impl WideDecimal {
 
 // Independent partials let a driver work on repeated group IDs without waiting
 // for the carry chain of the preceding row. All partials use the full width.
-pub(in super::super) const SMALL_DECIMAL_GROUPS: usize = 16;
-pub(in super::super) type DecimalGroupCounts = [u64; SMALL_DECIMAL_GROUPS];
+pub(crate) const SMALL_DECIMAL_GROUPS: usize = 16;
+pub(crate) type DecimalGroupCounts = [u64; SMALL_DECIMAL_GROUPS];
 
-pub(super) fn update_small_decimal_groups<T: Copy + Default, V: Copy>(
+pub(crate) fn update_small_decimal_groups<T: Copy + Default, V: Copy>(
     totals: &mut [WideDecimal],
     counts: &mut [u64],
     values: &[V],
@@ -165,20 +165,20 @@ pub(super) fn update_small_decimal_groups<T: Copy + Default, V: Copy>(
 pub const SUM_VALID: u8 = 1;
 pub const SUM_OVERFLOW: u8 = 2;
 
-pub(super) fn add_sum(sum: &mut i128, flags: &mut u8, value: i128) {
+pub(crate) fn add_sum(sum: &mut i128, flags: &mut u8, value: i128) {
     let (next, wrapped) = sum.overflowing_add(value);
     *sum = next;
     *flags |= SUM_VALID | if wrapped { SUM_OVERFLOW } else { 0 };
 }
 
 /// Upper bound on the magnitude of every 64-bit coefficient.
-pub(super) fn narrow_magnitude_bound(values: &[i64]) -> u128 {
+pub(crate) fn narrow_magnitude_bound(values: &[i64]) -> u128 {
     u128::from(values.iter().fold(0u64, |max, v| max.max(v.unsigned_abs())))
 }
 
 /// Visit every non-NULL selected row of `gids` in order, adding its coefficient
 /// to a staged per-group sum. Returns whether any prefix of a group wrapped.
-pub(super) fn stage_decimal_pair(
+pub(crate) fn stage_decimal_pair(
     next: &mut [i128; SMALL_DECIMAL_GROUPS],
     seen: &mut [u64; SMALL_DECIMAL_GROUPS],
     gids: &[u32],
@@ -201,7 +201,7 @@ pub(super) fn stage_decimal_pair(
     wrapped
 }
 
-pub(super) fn add_extreme(dst: &mut i128, valid: &mut u8, min: bool, value: i128) {
+pub(crate) fn add_extreme(dst: &mut i128, valid: &mut u8, min: bool, value: i128) {
     if *valid == 0 || (min && value < *dst) || (!min && value > *dst) {
         *dst = value;
         *valid = 1;
