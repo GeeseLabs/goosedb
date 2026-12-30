@@ -336,7 +336,7 @@ impl SessionContext {
         options: ContextOptions,
         schema: Schema,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        let cancel = self.cancel_flag.as_deref();
+        let cancel = self.execution.cancel_flag.as_deref();
         if maintenance_cancelled(cancel) {
             exn::bail!(DataFrameError::new(
                 goose_ir::ErrorCode::Cancelled,
@@ -352,6 +352,7 @@ impl SessionContext {
             &options,
             &[],
             self.config.num_drivers,
+            self.tenant(),
             cancel,
             &mut committed,
         );
@@ -430,6 +431,7 @@ pub fn execute_optimize_target_with_cancel(
     options: &OptimizeOptions,
     worker_addrs: &[String],
     local_threads: usize,
+    tenant: &goose_ir::TenantTag,
     cancel: Option<&AtomicBool>,
     committed: &mut bool,
 ) -> exn::Result<MaintenanceCounts, DataFrameError> {
@@ -520,8 +522,11 @@ pub fn execute_optimize_target_with_cancel(
                 plan,
                 target,
                 &config,
-                worker_addrs,
-                local_threads,
+                CompactionWorkers {
+                    worker_addrs,
+                    local_threads,
+                    tenant,
+                },
                 cancel,
                 committed,
             )
@@ -670,17 +675,27 @@ impl Drop for WorkerJob<'_> {
     }
 }
 
+struct CompactionWorkers<'a> {
+    worker_addrs: &'a [String],
+    local_threads: usize,
+    tenant: &'a goose_ir::TenantTag,
+}
+
 fn execute_data_compaction_with_cancel(
     mut plan: DataCompactionPlan,
     target: &OptimizeLocation,
     config: &DataCompactionConfig,
-    worker_addrs: &[String],
-    local_threads: usize,
+    workers: CompactionWorkers<'_>,
     cancel: Option<&AtomicBool>,
     committed: &mut bool,
 ) -> exn::Result<(DataCompactionReport, usize), DistributedError> {
     use goose_io::iceberg::*;
     let io = DistributedError::from_io;
+    let CompactionWorkers {
+        worker_addrs,
+        local_threads,
+        tenant,
+    } = workers;
     let credentials = &target.credentials;
     let groups = std::mem::take(&mut plan.groups);
     let mut batch = plan.clone();
@@ -783,7 +798,7 @@ fn execute_data_compaction_with_cancel(
             directions: plan.order.directions.clone(),
         };
         let outcome = if let Some(address) = worker_addrs.get(worker_id) {
-            run_worker_task(address, job_id, &request)
+            run_worker_task(address, job_id, &request, tenant)
         } else {
             let scope = |count, f: &(dyn Fn(usize) + Sync)| pool.scope(count, &|i| f(i));
             let work = CompactionExecution::from(&request).parallel(threads / active, &scope);
@@ -892,6 +907,7 @@ fn run_worker_task(
     address: &str,
     job_id: u64,
     task: &CompactionRequest,
+    tenant: &goose_ir::TenantTag,
 ) -> exn::Result<CompactionGroupOutcome, DistributedError> {
     let io = DistributedError::from_io;
     let task_json = task.encode().map_err(io)?;
@@ -902,7 +918,7 @@ fn run_worker_task(
             group_id: task.group_id as u64,
             task_json,
             deadline: goose_vector::QueryDeadline::current(),
-            tenant: goose_ir::TenantTag::current(),
+            tenant: tenant.clone(),
         },
     )? {
         WireMessage::CompactionTaskResult { outcome_json } => {

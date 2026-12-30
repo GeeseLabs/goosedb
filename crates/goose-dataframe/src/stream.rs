@@ -53,7 +53,8 @@ pub struct RecordBatchStream {
 
 type SourceCatalog = HashMap<String, Arc<dyn TableSource>>;
 
-type LazyStreamStart = Box<dyn FnOnce() -> exn::Result<RecordBatchStream, DataFrameError> + Send>;
+pub(crate) type LazyStreamStart =
+    Box<dyn FnOnce() -> exn::Result<RecordBatchStream, DataFrameError> + Send>;
 
 enum RecordBatchSource {
     Lazy(Option<LazyStreamStart>),
@@ -421,32 +422,9 @@ impl PlannedQuery<'_> {
         self,
         register: impl FnOnce(goose_exec::StreamCancelHandle) + Send + 'static,
     ) -> exn::Result<RecordBatchStream, DataFrameError> {
-        let _context = self.ctx.enter_context();
-        let (exec_config, schema, physical, catalog) =
-            self.ctx.with_execution_config(None, |config| {
-                let (opt, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
-                let schema = opt.schema();
-                let (physical, catalog) = self
-                    .ctx
-                    .plan_optimized_with_sink_and_memo(&opt, None, &mut memo, false)?;
-                Ok((config.clone(), schema, physical, catalog))
-            })?;
-        let mut exec_ctx = self.ctx.fork();
-        exec_ctx.cancel_flag = self.ctx.cancel_flag.clone();
-        exec_ctx.query_pool = self.ctx.query_pool.clone();
-        exec_ctx.spill_account = self.ctx.spill_account.clone();
-        exec_ctx.config = exec_config;
-        let exec_schema = schema.clone();
+        let (schema, start) = self.prepare_stream(None)?;
         Ok(RecordBatchStream::lazy(schema, move || {
-            let _context = exec_ctx.enter_context();
-            let _deadline = exec_ctx.config.query_deadline.enter();
-            let _budget = exec_ctx.config.scan_byte_budget.enter();
-            let stream = exec_ctx.execute_physical_stream(
-                &exec_ctx.config,
-                physical,
-                exec_schema,
-                catalog,
-            )?;
+            let stream = start()?;
             if let RecordBatchSource::Pull(local) = &stream.batches {
                 register(local.cancel_handle());
             }
@@ -455,7 +433,18 @@ impl PlannedQuery<'_> {
     }
 
     /// Executes the query and pulls output batches from the physical plan.
-    pub(crate) fn execute_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
+    pub(crate) fn execute_stream(
+        self,
+        pool: Option<Arc<goose_exec::MemoryPool>>,
+    ) -> exn::Result<RecordBatchStream, DataFrameError> {
+        let (_, start) = self.prepare_stream(pool)?;
+        start()
+    }
+
+    fn prepare_stream(
+        self,
+        pool: Option<Arc<goose_exec::MemoryPool>>,
+    ) -> exn::Result<(Schema, LazyStreamStart), DataFrameError> {
         let _context = self.ctx.enter_context();
         self.ctx.with_execution_config(None, |config| {
             let (opt, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
@@ -463,8 +452,14 @@ impl PlannedQuery<'_> {
             let (physical, catalog) = self
                 .ctx
                 .plan_optimized_with_sink_and_memo(&opt, None, &mut memo, false)?;
-            self.ctx
-                .execute_physical_stream(config, physical, schema, catalog)
+            let start = self.ctx.prepare_physical_stream(
+                config,
+                physical,
+                schema.clone(),
+                catalog,
+                pool,
+            )?;
+            Ok((schema, start))
         })
     }
 }

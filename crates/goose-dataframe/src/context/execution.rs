@@ -37,6 +37,7 @@ use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 
+use super::QueryExecution;
 use super::SessionContext;
 use super::SqlOutput;
 use super::StatementPlan;
@@ -189,7 +190,7 @@ impl SessionContext {
             sink: None,
         };
         let mut values = Vec::new();
-        for batch in query.execute_stream()? {
+        for batch in query.execute_stream(None)? {
             let compact = batch?.compact();
             values.extend((0..compact.num_rows).map(|row| compact.column(0).get_scalar(row)));
         }
@@ -501,7 +502,7 @@ impl SessionContext {
         previous: Option<&ScanByteBudget>,
     ) -> exn::Result<impl Sized + use<>, DataFrameError> {
         let limits = self.effective_execution_limits();
-        let host = self.config.query_deadline.enter();
+        let host = self.deadline().enter();
         let deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
         let scan = self.workspace_budget(&limits, None, previous)?.enter();
         // Tuple fields drop in order. Restore the enclosing deadline last.
@@ -529,21 +530,14 @@ impl SessionContext {
         } else {
             None
         };
-        let prev_hash = self.config.query_hash.take();
-        match goose_exec::flow::resolve_config_checked() {
-            goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => {
-                self.config.query_hash = Some(goose_exec::flow::hash_query_text(query));
-            }
-            goose_exec::flow::FlowSampleConfigResolution::Disabled => {}
-            goose_exec::flow::FlowSampleConfigResolution::Invalid(msg) => {
-                goose_io::execution_log::warn_message("flow_sampling_disabled", &msg);
-            }
-        }
-        let result = self
-            .bound_sql(query)
-            .and_then(|stmt| self.execute_bound_etl_statement(stmt));
-        self.config.query_hash = prev_hash;
-        result
+        let mut execution = self.execution.clone();
+        execution.query_hash =
+            QueryExecution::flow_enabled().then(|| goose_exec::flow::hash_query_text(query));
+        let statement = self.statement_context(execution);
+        self.execute_and_publish(statement, |ctx| {
+            let stmt = ctx.bound_sql(query)?;
+            ctx.execute_bound_etl_statement(stmt)
+        })
     }
 
     pub(crate) fn execute_bound_etl_statement(
@@ -672,16 +666,24 @@ impl SessionContext {
         previous: Option<&ScanByteBudget>,
         run: impl FnOnce(&ExecutionConfig) -> exn::Result<T, DataFrameError>,
     ) -> exn::Result<T, DataFrameError> {
-        if previous.is_none()
-            && self.workspace_digest().is_none()
-            && !self.sandbox.has_execution_limits()
-        {
-            return run(&self.config);
-        }
-        let _scope = self.enter_workspace_execution(previous)?;
+        let scoped = previous.is_some()
+            || self.workspace_digest().is_some()
+            || self.sandbox.has_execution_limits();
+        let _scope = scoped
+            .then(|| self.enter_workspace_execution(previous))
+            .transpose()?;
         run(&ExecutionConfig {
-            query_deadline: goose_vector::QueryDeadline::current(),
-            scan_byte_budget: goose_vector::ScanByteBudget::current(),
+            query_deadline: if scoped {
+                goose_vector::QueryDeadline::current()
+            } else {
+                self.deadline()
+            },
+            scan_byte_budget: if scoped {
+                ScanByteBudget::current()
+            } else {
+                self.scan_budget().clone()
+            },
+            query_hash: self.execution.query_hash.clone(),
             ..self.config.clone()
         })
     }
@@ -762,68 +764,72 @@ impl SessionContext {
         Ok(tree.render_redacted(format, goose_io::redact_uri_in_text))
     }
 
-    pub(crate) fn execute_physical_stream(
+    pub(crate) fn prepare_physical_stream(
         &self,
         config: &ExecutionConfig,
         plan: goose_exec::PhysicalPlan,
         schema: Schema,
         catalog: HashMap<String, Arc<dyn TableSource>>,
-    ) -> exn::Result<RecordBatchStream, DataFrameError> {
-        let _context = self.enter_context();
-        if matches!(plan, goose_exec::PhysicalPlan::Sink { .. }) {
-            let (batches, profile) = self.execute_physical_with_catalog(config, &plan, catalog)?;
-            return Ok(RecordBatchStream::collected(schema, batches, profile));
-        }
+        pool: Option<Arc<goose_exec::MemoryPool>>,
+    ) -> exn::Result<crate::stream::LazyStreamStart, DataFrameError> {
         let PhysicalResources { catalog, runtime } = self.execution_resources(&plan, catalog)?;
-        plan.register_scan_progress(&config.scan_byte_budget, &catalog);
-        if !matches!(config.execution_mode, goose_exec::ExecutionMode::Local) {
-            let coordinator = Coordinator::with_sink_runtime(runtime);
-            let config = config.clone();
-            let global = self.global.clone();
-            let tenant = self.tenant.clone();
-            let cancelled = self.cancel_flag.clone().unwrap_or_default();
-            return RecordBatchStream::distributed(
-                schema,
-                cancelled.clone(),
-                config.query_deadline,
-                move |output| {
-                    let _global = global.enter();
-                    let _tenant = tenant.enter();
-                    let _deadline = config.query_deadline.enter();
-                    let _budget = config.scan_byte_budget.enter();
-                    let (batches, profile) = coordinator
-                        .execute_plan_with_options(
-                            &plan,
-                            &config,
-                            &catalog,
-                            goose_exec::distributed::cluster::ExecuteOptions {
-                                cancel: Some(cancelled),
-                                output: Some(&output),
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(DataFrameError::from_distributed)?;
-                    for batch in batches {
-                        output(batch).map_err(DataFrameError::from_exec)?;
-                    }
-                    Ok(profile)
-                },
-            );
-        }
-        let spill = runtime
-            .open_spill_runtime()
-            .map_err(DataFrameError::from_io)?;
-        let mut context =
-            goose_exec::ExecutionContext::local(config, &catalog).with_sink_runtime(runtime);
-        if let Some(flag) = &self.cancel_flag {
-            context = context.with_shared_cancelled(flag.clone());
-        }
-        context.memory_pool = self.query_pool.clone();
-        context.spill_runtime = spill;
-        let stream = goose_exec::LocalStreamContext::capture(&context)
-            .and_then(|resources| resources.open(plan, catalog))
-            .map_err(DataFrameError::from_exec)?;
-        Ok(RecordBatchStream::pull(schema, stream))
+        let config = config.clone();
+        let global = self.global.clone();
+        let tenant = self.tenant.clone();
+        let cancel = self.execution.cancel_flag.clone();
+        let pool = pool.or_else(|| self.execution.query_pool.clone());
+        Ok(Box::new(move || {
+            let _global = global.enter();
+            let _tenant = tenant.enter();
+            let _deadline = config.query_deadline.enter();
+            let _budget = config.scan_byte_budget.enter();
+            plan.register_scan_progress(&config.scan_byte_budget, &catalog);
+            if !matches!(config.execution_mode, goose_exec::ExecutionMode::Local) {
+                let coordinator = Coordinator::with_sink_runtime(runtime);
+                let cancelled = cancel.unwrap_or_default();
+                return RecordBatchStream::distributed(
+                    schema,
+                    cancelled.clone(),
+                    config.query_deadline,
+                    move |output| {
+                        let _global = global.enter();
+                        let _tenant = tenant.enter();
+                        let _deadline = config.query_deadline.enter();
+                        let _budget = config.scan_byte_budget.enter();
+                        let (batches, profile) = coordinator
+                            .execute_plan_with_options(
+                                &plan,
+                                &config,
+                                &catalog,
+                                goose_exec::distributed::cluster::ExecuteOptions {
+                                    cancel: Some(cancelled),
+                                    output: Some(&output),
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(DataFrameError::from_distributed)?;
+                        for batch in batches {
+                            output(batch).map_err(DataFrameError::from_exec)?;
+                        }
+                        Ok(profile)
+                    },
+                );
+            }
+            let spill = runtime
+                .open_spill_runtime()
+                .map_err(DataFrameError::from_io)?;
+            let mut context =
+                goose_exec::ExecutionContext::local(&config, &catalog).with_sink_runtime(runtime);
+            if let Some(flag) = cancel {
+                context = context.with_shared_cancelled(flag);
+            }
+            context.memory_pool = pool;
+            context.spill_runtime = spill;
+            let stream = goose_exec::LocalStreamContext::capture(&context)
+                .and_then(|resources| resources.open(plan, catalog))
+                .map_err(DataFrameError::from_exec)?;
+            Ok(RecordBatchStream::pull(schema, stream))
+        }))
     }
 
     pub fn execute_physical<'a>(
@@ -855,7 +861,7 @@ impl SessionContext {
         let _context = self.enter_context();
         let PhysicalResources { catalog, runtime } = self.execution_resources(plan, catalog)?;
         let output = Coordinator::with_sink_runtime(runtime)
-            .execute_plan_cancellable(plan, config, &catalog, self.cancel_flag.clone())
+            .execute_plan_cancellable(plan, config, &catalog, self.execution.cancel_flag.clone())
             .map_err(DataFrameError::from_distributed)?;
         if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
             self.record_sink_commit(spec)?;
@@ -888,7 +894,7 @@ impl SessionContext {
                 config,
                 &catalog,
                 goose_exec::distributed::cluster::ExecuteOptions {
-                    cancel: self.cancel_flag.clone(),
+                    cancel: self.execution.cancel_flag.clone(),
                     output: Some(&counting_sink),
                     ..Default::default()
                 },
@@ -925,11 +931,13 @@ impl SessionContext {
             .with_remote_spill_uri(self.remote_spill_uri.clone())
             .with_format_registry(Arc::clone(&self.format_registry));
         if self.spill_dir.is_some() || self.remote_spill_uri.is_some() {
-            runtime = runtime.with_spill_account(self.spill_account.clone().unwrap_or_else(|| {
-                goose_io::IoGlobalContext::current()
-                    .spill_governor()
-                    .open_query(self.cancel_flag.clone())
-            }));
+            runtime = runtime.with_spill_account(
+                self.execution.spill_account.clone().unwrap_or_else(|| {
+                    goose_io::IoGlobalContext::current()
+                        .spill_governor()
+                        .open_query(self.execution.cancel_flag.clone())
+                }),
+            );
         }
         if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
             runtime = self.configure_sink_runtime(runtime, spec);

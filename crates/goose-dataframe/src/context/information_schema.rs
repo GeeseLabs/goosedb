@@ -521,7 +521,7 @@ impl SessionContext {
         self.catalog_for_plan_tables_scoped(&names, schema_only, &scopes)
     }
 
-    /// Returns a query-local catalog containing just the referenced metadata views.
+    /// Pins only the sources and metadata views referenced by this plan.
     /// Schema-only planning never enumerates a mount.
     pub fn catalog_for_plan_tables(
         &self,
@@ -538,7 +538,8 @@ impl SessionContext {
         scopes: &HashMap<String, MetadataScanScope>,
     ) -> exn::Result<HashMap<String, Arc<dyn TableSource>>, DataFrameError> {
         let default_scope = MetadataScanScope::default();
-        let mut catalog = self.effective_catalog();
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> =
+            HashMap::with_capacity(tables.len());
         for name in tables {
             if let Some(view) = InformationView::named(name) {
                 let source = if schema_only {
@@ -548,15 +549,11 @@ impl SessionContext {
                     view.snapshot(self, name, scope)?
                 };
                 catalog.insert(name.clone(), Arc::new(source));
-            } else if let Some(source) = catalog.get(name) {
-                self.check_registered_source_policy(name, source.as_ref())
-                    .map_err(DataFrameError::from_io)?;
-            } else if let Some(source) = self.registered_source(name) {
+            } else if let Some(source) = self.resident_source(name) {
                 self.check_registered_source_policy(name, source.as_ref())
                     .map_err(DataFrameError::from_io)?;
                 catalog.insert(name.clone(), source);
             } else if self.workspace_digest().is_some()
-                && !catalog.contains_key(name)
                 && let Some(source) = self
                     .resolve_adhoc_uri_source_checked(name)
                     .map_err(DataFrameError::from_io)?
