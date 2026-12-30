@@ -27,13 +27,13 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_control::batches_to_json_rows;
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::metrics::AqeCounters;
 use goose_exec::metrics::ExecutionProfile;
 use goose_exec::metrics::shuffle::ShuffleMetric;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 use crate::common::start_local_worker;
 

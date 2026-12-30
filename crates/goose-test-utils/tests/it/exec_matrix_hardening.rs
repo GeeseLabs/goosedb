@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::ExecutionProfile;
@@ -42,6 +41,7 @@ use goose_ir::binary;
 use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;

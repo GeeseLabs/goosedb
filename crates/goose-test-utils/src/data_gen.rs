@@ -16,7 +16,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_io::IcebergTableWriter;
 use goose_io::PartitionConfig;
 use goose_io::PartitionTransform;
@@ -25,6 +24,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::days_from_civil;
+use goose_session::SessionContext;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;

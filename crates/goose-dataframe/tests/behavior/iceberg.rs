@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableWriter;
 use goose_io::PartitionConfig;
@@ -25,6 +23,8 @@ use goose_io::iceberg::manifest::write_manifest_file_with_version;
 use goose_io::iceberg::manifest::write_manifest_list_with_meta;
 use goose_io::iceberg::metadata::resolve_iceberg_path;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 use crate::sql_fixture::SqlFixture;
 

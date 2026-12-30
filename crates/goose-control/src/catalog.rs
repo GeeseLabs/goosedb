@@ -20,13 +20,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::LogicalPlan;
 use goose_ir::SinkFormat;
+use goose_session::SessionContext;
 use goose_sql::SchemaProvider;
 use parking_lot::RwLock;
 
@@ -247,7 +247,7 @@ impl ControlCatalog {
 
     pub(crate) fn fork_for_session(
         &self,
-        baseline: Arc<goose_dataframe::internal::RuntimeContext>,
+        baseline: Arc<goose_session::RuntimeContext>,
         overlay_policy: SessionPolicyOverlay<'_>,
         bootstrap: Option<&SessionContext>,
         server_session: bool,
@@ -345,7 +345,7 @@ impl ControlCatalog {
     pub(crate) fn sync_adhoc_epoch(
         &self,
         epoch: u64,
-        history: &RwLock<goose_dataframe::context::StorageRevisions>,
+        history: &RwLock<goose_session::context::StorageRevisions>,
     ) -> exn::Result<(), ControlError> {
         let cursor = self.state.read().adhoc_epoch;
         if cursor >= epoch {

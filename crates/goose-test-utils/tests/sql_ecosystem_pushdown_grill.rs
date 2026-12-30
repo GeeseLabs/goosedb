@@ -18,7 +18,6 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
@@ -36,6 +35,7 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
@@ -234,7 +234,7 @@ fn compare(
             .plan(&raw)
             .expect(&case);
         let (batches, _) = local
-            .execute_physical(goose_dataframe::context::StatementPlan::standalone(&plan))
+            .execute_physical(goose_session::context::StatementPlan::standalone(&plan))
             .expect(&case);
         let rows = concat_batches_to_rows(Arc::new(raw.schema()), &batches).expect(&case);
         assert_eq!(
@@ -248,7 +248,7 @@ fn compare(
         let Some(ctx) = ctx else { continue };
         let lane = format!("w={workers} {case}");
         let plan = ctx
-            .physical_query_plan(goose_dataframe::context::StatementPlan::standalone(&raw))
+            .physical_query_plan(goose_session::context::StatementPlan::standalone(&raw))
             .expect(&lane);
         if workers > 1 {
             verify_plan_layouts(&plan, workers, ctx.catalog()).expect(&lane);

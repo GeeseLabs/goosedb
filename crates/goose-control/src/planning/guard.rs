@@ -14,9 +14,9 @@
 
 //! Statement authorization, table/location access guards, and `goose_scan://` URI extraction.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::is_builtin_metadata_table;
 use goose_ir::ErrorCode;
+use goose_session::SessionContext;
+use goose_session::context::is_builtin_metadata_table;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
@@ -182,7 +182,7 @@ impl ControlPlane {
                 .iter()
                 .chain(local.mounts().iter())
                 .any(|mount| {
-                    goose_dataframe::context::location_within_directory(&mount.source, location)
+                    goose_session::context::location_within_directory(&mount.source, location)
                 })
         {
             exn::bail!(ControlError::access_denied(

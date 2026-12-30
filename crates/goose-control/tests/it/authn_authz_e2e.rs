@@ -822,7 +822,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             assert!(!format!("{identity:?}").contains(&jwt));
             let mount = |config: &serde_json::Value, name: &str| {
                 let spec: WorkspaceSpec = serde_json::from_value(config.clone()).unwrap();
-                let mut ctx = goose_dataframe::SessionContext::new();
+                let mut ctx = goose_session::SessionContext::new();
                 ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
                     .unwrap();
                 ctx.runtime_context().mounts().get(name).unwrap().clone()
@@ -1115,7 +1115,7 @@ read_only=false
         json!(dir.path().join("hidden"))
     );
     {
-        let mut ctx = goose_dataframe::SessionContext::new();
+        let mut ctx = goose_session::SessionContext::new();
         ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
             .unwrap();
         ctx.execute_etl_sql("CREATE TABLE hidden.sales.orders AS SELECT 1 AS id")

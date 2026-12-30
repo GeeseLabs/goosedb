@@ -30,6 +30,7 @@ members = [
   "crates/goose-sample",
   "crates/goose-io",
   "crates/goose-exec",
+  "crates/goose-session",
   "crates/goose-dataframe",
   "crates/goosedb",
   "crates/goose-control",
@@ -78,6 +79,7 @@ goose-optimizer = { path = "crates/goose-optimizer", version = "0.1.0" }
 goose-parquet = { path = "crates/goose-parquet", version = "0.1.0" }
 goose-parser = { path = "crates/goose-parser", version = "0.1.0" }
 goose-sample = { path = "crates/goose-sample", version = "0.1.0" }
+goose-session = { path = "crates/goose-session", version = "0.1.0" }
 goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-kit = { path = "crates/goose-test-kit", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }

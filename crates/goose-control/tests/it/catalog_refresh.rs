@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_dataframe::SessionContext;
 use goose_io::IcebergTableMetadata;
 use goose_io::IcebergTableSource;
 use goose_io::write_parquet_file;
@@ -26,6 +25,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::json;

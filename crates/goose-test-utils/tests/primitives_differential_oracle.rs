@@ -21,7 +21,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::MemoryPool;
@@ -48,6 +47,7 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;

@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering;
 use bcol::BcolDriver;
 use bcol::dataset;
 use bcol::encode_file;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::FormatRegistry;
@@ -31,6 +30,7 @@ use goose_io::LocationPolicy;
 use goose_io::SinkFormat;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 
 use crate::sql_fixture::SqlFixture;
@@ -74,7 +74,7 @@ impl FormatScan for SessionContext {
         location: &str,
         options: &BTreeMap<String, String>,
     ) -> exn::Result<crate::sql_fixture::FixtureQuery<'_>, goose_dataframe::DataFrameError> {
-        let key = goose_dataframe::context::scan_uri_key_for_test(format, location, options)
+        let key = goose_session::context::scan_uri_key_for_test(format, location, options)
             .map_err(|e| goose_dataframe::DataFrameError::new(e.code, e.message.clone()))?;
         self.fixture_table(&key)
     }

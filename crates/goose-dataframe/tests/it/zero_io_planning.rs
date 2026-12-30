@@ -25,8 +25,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::GooseFile;
@@ -50,6 +48,8 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::stats::Provenance;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
@@ -722,7 +722,7 @@ fn memory_source_version_invalidation_clear_and_inspection_isolation() {
             .is_none()
         );
         ctx.import_filter_samples([
-            goose_dataframe::context::filter_sample::VersionedFilterSample {
+            goose_session::context::filter_sample::VersionedFilterSample {
                 table: "mem".into(),
                 table_version: "v0".into(),
                 predicate: "a = 3".into(),

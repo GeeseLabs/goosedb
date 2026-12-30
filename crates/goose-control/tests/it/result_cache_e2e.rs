@@ -23,9 +23,9 @@ use goose_control::MemoryJobStore;
 use goose_control::ResultCacheConfig;
 use goose_control::http_request;
 use goose_control::jobs::Authenticator;
-use goose_dataframe::SessionContext;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
+use goose_session::SessionContext;
 use serde_json::Value;
 use serde_json::json;
 

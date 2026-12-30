@@ -56,7 +56,6 @@ use fixtures::register_tables_in_dir;
 use generator::GeneratedQuery;
 use generator::QueryFamily;
 use generator::generate_query;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
 use goose_ir::BinaryOp;
@@ -75,6 +74,7 @@ use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
+use goose_session::SessionContext;
 use goose_test_utils::comparison::canonical_text;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
@@ -137,9 +137,7 @@ fn execute_logical_raw(
     let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
     let physical = planner.plan(plan).map_err(|e| e.code)?;
     let (batches, profile) = ctx
-        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
-            &physical,
-        ))
+        .execute_physical(goose_session::context::StatementPlan::standalone(&physical))
         .map_err(|e| e.code)?;
     let rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches)
         .expect("concat_batches_to_rows failed on executed batches");

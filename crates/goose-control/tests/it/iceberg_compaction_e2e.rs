@@ -376,7 +376,7 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     );
 
     // An embedded session compacts the same catalog.
-    let mut session = goose_dataframe::SessionContext::new();
+    let mut session = goose_session::SessionContext::new();
     session
         .apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
         .unwrap();
@@ -500,7 +500,7 @@ auth = "s3_lake"
 read_only = false
 "#
     );
-    let mut ctx = goose_dataframe::SessionContext::new();
+    let mut ctx = goose_session::SessionContext::new();
     ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
         .unwrap();
     let db = goose_dataframe::Database::from_context(ctx);
@@ -745,7 +745,7 @@ read_only = false
     let opt_ctrl2 = control.clone();
     let opt_stop = Arc::clone(&stop_writers);
     let opt_handle = tokio::task::spawn_blocking(move || {
-        let mut opts = goose_dataframe::context::OptimizeOptions {
+        let mut opts = goose_session::context::OptimizeOptions {
             data: true,
             ..Default::default()
         };

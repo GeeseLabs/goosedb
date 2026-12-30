@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ShuffleMode;
@@ -25,6 +23,8 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 use crate::parquet_fixture::assert_dir_empty_or_missing;
 use crate::parquet_fixture::high_entropy_tag;
@@ -868,7 +868,7 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
         let budget = goose_vector::ScanByteBudget::tracked(None);
         let _scope = budget.enter();
         let (rows, profile) = ctx
-            .execute_physical(goose_dataframe::context::StatementPlan::standalone(&plan))
+            .execute_physical(goose_session::context::StatementPlan::standalone(&plan))
             .unwrap();
         assert_eq!(
             sorted_canonical_rows(&rows),

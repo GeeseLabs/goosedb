@@ -25,7 +25,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::TextTableSource;
@@ -38,6 +37,7 @@ use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
 use goose_ir::parse_date32;
 use goose_ir::variant::parse_json_into;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::concat_batches_to_rows;

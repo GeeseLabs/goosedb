@@ -1564,7 +1564,7 @@ fn location_policy_remote_denials_survive_aliases_percent_encoding_and_workspace
 
     // Applying a RemoteUntrusted workspace override (e.g. `[views.v]`) must preserve all
     // inherited coordinator denied local roots and remote prefixes (P0-1).
-    let mut ctx = goose_dataframe::SessionContext::new()
+    let mut ctx = goose_session::SessionContext::new()
         .with_location_policy(policy)
         .with_restricted_runtime(true);
     let override_spec = goose_io::workspace::WorkspaceSpec::parse(

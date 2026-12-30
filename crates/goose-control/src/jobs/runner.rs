@@ -355,7 +355,7 @@ impl JobManager {
             req.tenant = control.tenant();
         }
         if let Some(spec) = &req.workspace {
-            let limits = goose_dataframe::context::workspace_limits(spec);
+            let limits = goose_session::context::workspace_limits(spec);
             req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
             req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, limits.max_scan_bytes);
         }
@@ -456,7 +456,7 @@ impl JobManager {
             if let Some(memory) = req.limits.memory_limit {
                 session.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
             }
-            if req.sandbox != goose_dataframe::context::SessionSandbox::default() {
+            if req.sandbox != goose_session::context::SessionSandbox::default() {
                 session.merge_sandbox(req.sandbox);
             }
         }

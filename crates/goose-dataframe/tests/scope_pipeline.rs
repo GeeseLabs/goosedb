@@ -14,11 +14,11 @@
 
 //! End-to-end execution and optimizer verification tests for ScopeQL pipelines.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::ScalarValue;
 use goose_optimizer::Optimizer;
 use goose_optimizer::TraceOptions;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn query_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
     let SqlOutput::Rows { batches, .. } = ctx

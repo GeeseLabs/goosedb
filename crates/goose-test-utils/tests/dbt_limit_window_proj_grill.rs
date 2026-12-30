@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
@@ -28,6 +27,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
@@ -383,7 +383,7 @@ fn compare_execution(ctx: &SessionContext, sql: &str, error: Option<ErrorCode>) 
         .unwrap();
     let optimized = ctx.physical_query_plan(&bound).unwrap();
     let run = |plan: &PhysicalPlan| {
-        ctx.execute_physical(goose_dataframe::context::StatementPlan::standalone(plan))
+        ctx.execute_physical(goose_session::context::StatementPlan::standalone(plan))
             .map(|(batches, _)| concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap())
             .map_err(|e| e.code)
     };

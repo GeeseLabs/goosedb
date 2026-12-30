@@ -19,14 +19,14 @@ use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
+use goose_session::StatementPlan;
 use goose_vector::RowVector;
 
 use crate::DataFrameError;
 use crate::Database;
 use crate::QueryStream;
-use crate::SessionContext;
-use crate::context::StatementPlan;
-use crate::internal::SqlOutput;
 
 pub struct FixtureQuery<'a> {
     pub ctx: &'a SessionContext,

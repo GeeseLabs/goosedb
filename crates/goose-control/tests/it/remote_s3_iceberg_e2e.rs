@@ -27,7 +27,6 @@ use std::sync::atomic::Ordering;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::RoutingMode;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::LocalFileStore;
 use goose_io::caching::CacheSettings;
@@ -43,6 +42,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use serde_json::json;
 
 use crate::common;
@@ -619,7 +619,7 @@ read_only=false"#
     .unwrap();
     for out in [direct_out, encoded_out] {
         match out {
-            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
+            goose_session::SqlOutput::Rows { batches, .. } => {
                 assert_eq!(batches.len(), 1);
                 let row = batches[0].compact().get_row(0);
                 assert_eq!(row[0], ScalarValue::Int64(2));
@@ -669,7 +669,7 @@ read_only=false"#
     .unwrap();
     assert_eq!(file_rows.1.rows, vec![vec![json!(2), json!(42)]]);
     match file_rows.0 {
-        goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
+        goose_session::SqlOutput::Rows { batches, .. } => {
             let row = batches[0].compact().get_row(0);
             assert_eq!(row[0], ScalarValue::Int64(2));
             assert_eq!(row[1], ScalarValue::Int64(42));
@@ -797,13 +797,13 @@ read_only=false"#
         let ctx1 = SessionContext::new().with_storage_credentials(ep1_creds);
         let ctx2 = SessionContext::new().with_storage_credentials(ep2_creds);
         let r1 = match ctx1.fork().execute_etl_sql(&shared_sql).unwrap() {
-            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
+            goose_session::SqlOutput::Rows { batches, .. } => {
                 batches[0].compact().get_row(0)[0].clone()
             }
             other => panic!("Unexpected output: {other:?}"),
         };
         let r2 = match ctx2.fork().execute_etl_sql(&shared_sql).unwrap() {
-            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
+            goose_session::SqlOutput::Rows { batches, .. } => {
                 batches[0].compact().get_row(0)[0].clone()
             }
             other => panic!("Unexpected output: {other:?}"),
@@ -972,9 +972,9 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_dataframe::internal::SqlOutput;
     use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
+    use goose_session::SqlOutput;
 
     const BUCKET: &str = "tt-bucket";
     const BASE_TS_MS: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z
@@ -1171,9 +1171,9 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_dataframe::internal::SqlOutput;
     use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
+    use goose_session::SqlOutput;
 
     const BUCKET: &str = "meta-bucket";
     const BASE_TS_MS: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z

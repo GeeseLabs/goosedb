@@ -19,8 +19,6 @@ use std::sync::Arc;
 
 use fastant::Instant;
 use goose_bench::BenchError;
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::CoalesceOptions;
 use goose_io::ObjectStore;
@@ -34,6 +32,8 @@ use goose_io::SinkCommitSummary;
 use goose_io::StreamingParquetWriter;
 use goose_io::discover_parquet_files;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::RowVector;
 use serde::Serialize;
 

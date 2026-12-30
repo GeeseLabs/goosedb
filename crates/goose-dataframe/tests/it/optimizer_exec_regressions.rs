@@ -16,13 +16,13 @@
 //! Expand decomposition, FD-pruned GROUP BY, and LEFT/RIGHT JOIN LIMIT/TopN pushdown.
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 use goose_test_kit::fixtures::TestDir;
 
 fn collect_rows(config: &ExecutionConfig, sql: &str) -> Vec<Vec<ScalarValue>> {

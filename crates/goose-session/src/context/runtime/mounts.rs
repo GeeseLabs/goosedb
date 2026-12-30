@@ -14,6 +14,7 @@
 
 //! Mount resolution, directory discovery, table-boundary validation, and catalog enumeration.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
 use goose_ir::ErrorCode;
+use goose_ir::Schema;
 use goose_sample::SampleDataset;
 use goose_sample::SampleMountSpec;
 use goose_vector::TableSource;
@@ -47,6 +49,14 @@ pub(in crate::context) enum MetadataScanKind {
     RelationsOnly,
     ViewsOnly,
     WithSchemas,
+}
+
+/// Names and schemas for local catalog completion. Each name retains its SQL identifier components.
+#[derive(Default)]
+pub struct CatalogMetadata {
+    pub databases: Vec<String>,
+    pub tables: BTreeMap<Vec<String>, Schema>,
+    pub views: BTreeSet<Vec<String>>,
 }
 
 impl SessionContext {
@@ -536,7 +546,7 @@ impl SessionContext {
         std::iter::once(None).chain(self.active_directory_namespace(mount).map(Some))
     }
 
-    pub(crate) fn catalog_metadata(&self) -> crate::internal::CatalogMetadata {
+    pub fn catalog_metadata(&self) -> CatalogMetadata {
         self.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)
             .expect("unscoped catalog_metadata skips unavailable mounts")
     }
@@ -546,11 +556,11 @@ impl SessionContext {
         catalog_filter: Option<&str>,
         schema_filter: Option<&str>,
         kind: MetadataScanKind,
-    ) -> exn::Result<crate::internal::CatalogMetadata, crate::DataFrameError> {
+    ) -> exn::Result<CatalogMetadata, crate::DataFrameError> {
         let _context = self.enter_context();
         let include_tables = kind != MetadataScanKind::ViewsOnly;
         let include_schemas = kind == MetadataScanKind::WithSchemas;
-        let mut metadata = crate::internal::CatalogMetadata::default();
+        let mut metadata = CatalogMetadata::default();
         let binder = goose_sql::SqlBinder::new(self);
         let mut walk = super::sql_views::ViewWalk::default();
         let mut registered = if include_tables {

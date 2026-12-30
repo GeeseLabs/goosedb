@@ -15,8 +15,6 @@
 //! Compare typed, ordered rows before and after logical rewrites on the same physical engine.
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::StatementPlan;
 use goose_exec::PhysicalPlanner;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,6 +25,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::JoinReductions;
+use goose_session::SessionContext;
+use goose_session::context::StatementPlan;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;

@@ -20,12 +20,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::ScanPlanRequest;
 
 fn query_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {

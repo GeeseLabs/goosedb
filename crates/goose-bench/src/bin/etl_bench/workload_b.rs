@@ -18,8 +18,8 @@ use std::path::Path;
 
 use fastant::Instant;
 use goose_bench::BenchError;
-use goose_dataframe::SessionContext;
 use goose_io::IcebergTableSource;
+use goose_session::SessionContext;
 use serde::Serialize;
 
 use super::extract_count_and_sum;

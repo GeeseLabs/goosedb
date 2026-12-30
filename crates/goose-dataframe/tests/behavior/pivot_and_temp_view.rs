@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::ScalarValue::Decimal128;
 use goose_ir::ScalarValue::Int64;
 use goose_ir::ScalarValue::Null;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_test_kit::fixtures::batches_to_rows;
 
 fn rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {

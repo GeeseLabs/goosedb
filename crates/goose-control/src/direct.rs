@@ -22,8 +22,8 @@ impl ControlPlane {
         &self,
         statement: goose_sql::ContextStatement,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> exn::Result<(goose_dataframe::internal::SqlOutput, usize, bool), ControlError> {
-        use goose_dataframe::context::optimize_output;
+    ) -> exn::Result<(goose_session::SqlOutput, usize, bool), ControlError> {
+        use goose_session::context::optimize_output;
 
         let goose_sql::ContextStatement::Optimize {
             kind,
@@ -66,7 +66,7 @@ impl ControlPlane {
         kind: goose_sql::OptimizeKind,
         target: Option<&goose_sql::ContextTarget>,
         options: &goose_sql::ContextOptions,
-    ) -> exn::Result<(goose_dataframe::context::OptimizeLocation, OptimizeOptions), ControlError>
+    ) -> exn::Result<(goose_session::context::OptimizeLocation, OptimizeOptions), ControlError>
     {
         if let Some(goose_sql::ContextTarget::Name(parts)) = target
             && let Some(record) = state.table_record(&parts.join("."))
@@ -182,8 +182,8 @@ impl ControlPlane {
     pub fn optimize_table(
         &self,
         name: &str,
-        options: &goose_dataframe::context::OptimizeOptions,
-    ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+        options: &goose_session::context::OptimizeOptions,
+    ) -> exn::Result<goose_session::context::MaintenanceCounts, ControlError> {
         if self.is_draining() {
             exn::bail!(ControlError::cancelled("Coordinator draining"));
         }
@@ -306,7 +306,7 @@ impl ControlPlane {
             drop(read_guard);
             return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
         }
-        let target = goose_dataframe::context::OptimizeLocation {
+        let target = goose_session::context::OptimizeLocation {
             format: SinkFormat::Iceberg,
             credentials: table
                 .record
@@ -322,10 +322,10 @@ impl ControlPlane {
     fn run_optimize(
         &self,
         table_name: Option<&str>,
-        target: &goose_dataframe::context::OptimizeLocation,
-        options: &goose_dataframe::context::OptimizeOptions,
+        target: &goose_session::context::OptimizeLocation,
+        options: &goose_session::context::OptimizeOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+    ) -> exn::Result<goose_session::context::MaintenanceCounts, ControlError> {
         if self.jobs.options.read_only {
             exn::bail!(ControlError::access_denied(
                 "Server is running in read-only mode; maintenance operations are disabled"
@@ -410,7 +410,7 @@ impl ControlPlane {
         let auth = self.cluster.rpc_auth();
         let _auth = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
         let execute = |workers: &[String], committed: &mut bool| {
-            goose_dataframe::context::optimize::execute_optimize_target_with_cancel(
+            goose_session::context::optimize::execute_optimize_target_with_cancel(
                 target, options, workers, threads, &tenant, cancel, committed,
             )
             .map_err(ControlError::from_dataframe)
@@ -503,7 +503,7 @@ impl ControlPlane {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) = self
                     .execute_context_statement_with_cancel(*statement, cancel.map(Arc::as_ref))?;
-                let goose_dataframe::internal::SqlOutput::Rows {
+                let goose_session::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
                 else {
@@ -522,7 +522,7 @@ impl ControlPlane {
                         plan,
                         explain,
                     } => (
-                        goose_dataframe::context::DmlKind::Delete,
+                        goose_session::context::DmlKind::Delete,
                         "Delete",
                         table,
                         file_col,
@@ -539,7 +539,7 @@ impl ControlPlane {
                         plan,
                         explain,
                     } => (
-                        goose_dataframe::context::DmlKind::Update,
+                        goose_session::context::DmlKind::Update,
                         "Update",
                         table,
                         file_col,
@@ -557,7 +557,7 @@ impl ControlPlane {
                         explain,
                         ..
                     } => (
-                        goose_dataframe::context::DmlKind::Merge,
+                        goose_session::context::DmlKind::Merge,
                         "Merge",
                         table,
                         file_col,
@@ -573,7 +573,7 @@ impl ControlPlane {
                     .read_session()
                     .fork_for_direct_execution(cancel.cloned());
                 let outcome = forked
-                    .execute_dml_outcome(goose_dataframe::context::DmlExecutionRequest {
+                    .execute_dml_outcome(goose_session::context::DmlExecutionRequest {
                         kind,
                         table: table.clone(),
                         file_col,
@@ -584,7 +584,7 @@ impl ControlPlane {
                     })
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
                 match outcome.output {
-                    goose_dataframe::internal::SqlOutput::Explain(explain_text) => {
+                    goose_session::SqlOutput::Explain(explain_text) => {
                         let wall_ms =
                             (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
                         return Ok(QueryExecutionResponse {
@@ -600,7 +600,7 @@ impl ControlPlane {
                             )
                         });
                     }
-                    goose_dataframe::internal::SqlOutput::Rows {
+                    goose_session::SqlOutput::Rows {
                         schema, batches, ..
                     } => {
                         let committed = outcome.committed;
@@ -744,7 +744,7 @@ impl ControlPlane {
                 }
                 let output = output
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
-                let goose_dataframe::internal::SqlOutput::Rows {
+                let goose_session::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
                 else {

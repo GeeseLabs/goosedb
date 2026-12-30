@@ -16,11 +16,11 @@
 
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 
 use crate::parquet_fixture::collect_rows;
 use crate::parquet_fixture::make_batch;

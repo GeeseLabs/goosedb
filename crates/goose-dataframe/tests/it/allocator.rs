@@ -80,7 +80,7 @@ fn rust_buffers_use_the_linked_allocator() {
 
 #[test]
 fn allocator_purge_hook_registers_and_runs_cleanly() {
-    let _ctx = goose_dataframe::SessionContext::new();
+    let _db = goose_dataframe::Database::open("", Default::default()).unwrap();
     assert!(goose_ir::GlobalContext::current().purge_allocator_dirty_pages());
     assert!(
         !goose_ir::GlobalContext::isolated()

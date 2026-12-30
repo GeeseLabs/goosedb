@@ -19,7 +19,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -31,6 +30,7 @@ use goose_ir::format_date32;
 use goose_ir::format_timestamp_micros;
 use goose_ir::parse_date32;
 use goose_ir::variant::parse_json_into;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::row_batch;
 

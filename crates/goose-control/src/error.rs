@@ -15,7 +15,6 @@
 use std::fmt;
 
 use exn::Exn;
-use goose_dataframe::DataFrameError;
 use goose_exec::DistributedError;
 use goose_exec::ExecError;
 use goose_io::IoError;
@@ -24,6 +23,7 @@ use goose_ir::ErrorContext;
 use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
+use goose_session::SessionError;
 use goose_sql::SqlError;
 use goose_vector::report_from_exn_frame;
 
@@ -510,7 +510,7 @@ impl ControlError {
         Self::raise_with_report(err, code, message, report)
     }
 
-    pub fn from_dataframe(err: Exn<DataFrameError>) -> Exn<Self> {
+    pub fn from_dataframe(err: Exn<SessionError>) -> Exn<Self> {
         let (code, message, report) = (
             err.code,
             err.message.clone(),

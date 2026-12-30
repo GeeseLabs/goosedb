@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
@@ -26,6 +25,7 @@ use goose_io::TableSource;
 use goose_ir::LogicalPlan;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
+use goose_session::SessionContext;
 use goose_sql::ExplainOptions;
 
 use crate::ControlError;

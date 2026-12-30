@@ -14,7 +14,6 @@
 
 //! Regression tests for the row-by-row reference oracle.
 
-use goose_dataframe::SessionContext;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -24,6 +23,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::col;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 
 #[test]

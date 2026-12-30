@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
@@ -20,6 +19,7 @@ use goose_ir::runtime::SimRuntime;
 use goose_optimizer::Optimizer;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
+use goose_session::SessionContext;
 use goose_test_utils::run_slt_str;
 
 #[test]
@@ -227,14 +227,14 @@ WHERE cnt <> 8
 
 #[test]
 fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
-    use goose_dataframe::SessionContext;
-    use goose_dataframe::internal::SqlOutput;
     use goose_io::IcebergTableSource;
     use goose_io::iceberg::metadata::IcebergField;
     use goose_io::iceberg::metadata::IcebergSchema;
     use goose_io::iceberg::metadata::path_to_file_uri;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
+    use goose_session::SessionContext;
+    use goose_session::SqlOutput;
 
     let dir = tempfile::tempdir().unwrap();
     let table_dir = dir.path().join("nested_tbl");
@@ -483,7 +483,7 @@ fn fallible_uncorrelated_subquery_guards_empty_outer_relations() {
             .optimize(bound)
             .unwrap_or_else(|e| panic!("optimize {empty_sql}: {e}"));
         verify_plan(&opt, Phase::Optimized).unwrap_or_else(|e| panic!("verify {empty_sql}: {e}"));
-        let goose_dataframe::internal::SqlOutput::Rows { batches, .. } =
+        let goose_session::SqlOutput::Rows { batches, .. } =
             ctx.execute_etl_sql(empty_sql).unwrap_or_else(|e| {
                 panic!(
                     "empty outer relation must not evaluate fallible subquery `{empty_sql}`: {e:?}"

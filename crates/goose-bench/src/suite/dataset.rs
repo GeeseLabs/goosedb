@@ -16,7 +16,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPathSet;
 use goose_io::write_parquet_file;
@@ -28,6 +27,7 @@ use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
 use goose_ir::parse_date32;
 use goose_ir::variant::parse_json_into;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_vector::RowVector;
 use goose_vector::Vector;

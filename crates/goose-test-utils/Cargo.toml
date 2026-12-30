@@ -34,7 +34,11 @@ path = "src/main.rs"
 
 [features]
 fuzz = ["goose-exec/test-utils", "goose-io/test-utils"]
-test-utils = ["goose-dataframe/test-utils", "goose-exec/test-utils"]
+test-utils = [
+  "goose-dataframe/test-utils",
+  "goose-exec/test-utils",
+  "goose-session/test-utils",
+]
 
 [dependencies]
 exn = { workspace = true }
@@ -43,6 +47,7 @@ goose-exec = { workspace = true }
 goose-function = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-test-kit = { workspace = true }
 goose-vector = { workspace = true }

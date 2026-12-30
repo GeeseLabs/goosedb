@@ -18,7 +18,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
@@ -39,6 +38,7 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::row_batch;
 
 const STRIPE_ROWS: i64 = 4;

@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::MemoryPool;
@@ -50,6 +49,7 @@ use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::scalar_fn;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::TestDir;
 use goose_vector::AlignedBuffer;

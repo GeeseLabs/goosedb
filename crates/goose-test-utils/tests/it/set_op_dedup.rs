@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
@@ -30,6 +29,7 @@ use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col_ref;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::row_batch;
 use goose_vector::RowVector;
 

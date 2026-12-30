@@ -346,7 +346,7 @@ fn optional_fanout_prices_sql_join_spellings_equally() {
             })
         }
     }
-    let mut ctx = goose_dataframe::SessionContext::new();
+    let mut ctx = goose_session::SessionContext::new();
     for (name, cols) in [
         ("a", vec!["ak"]),
         ("b", vec!["bk"]),

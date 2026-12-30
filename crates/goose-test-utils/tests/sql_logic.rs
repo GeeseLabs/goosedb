@@ -15,8 +15,8 @@
 #[path = "common/sql_logic.rs"]
 mod sql_logic;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::register_tpch_memory;
 use sql_logic::run_standard_suite;

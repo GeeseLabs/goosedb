@@ -78,6 +78,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-session",
             "goose-test-utils",
             "goose-vector",
             "parking_lot",
@@ -95,6 +96,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-session",
             "goose-vector",
             "libc",
             "log",
@@ -117,12 +119,12 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "bytes",
             "exn",
             "fastant",
-            "goose-dataframe",
             "goose-exec",
             "goose-io",
             "goose-ir",
             "goose-optimizer",
             "goose-sample",
+            "goose-session",
             "goose-sql",
             "goose-vector",
             "libc",
@@ -137,8 +139,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
-            "goose-optimizer",
-            "goose-sample",
+            "goose-session",
             "goose-sql",
             "goose-vector",
             "parking_lot",
@@ -255,6 +256,17 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
         ]),
         "goose-parser" => Some(&["exn", "nom", "nom-rule", "stacksafe"]),
         "goose-sample" => Some(&["exn", "goose-ir", "goose-vector", "serde", "serde_json"]),
+        "goose-session" => Some(&[
+            "exn",
+            "goose-exec",
+            "goose-io",
+            "goose-ir",
+            "goose-optimizer",
+            "goose-sample",
+            "goose-sql",
+            "goose-vector",
+            "parking_lot",
+        ]),
         "goose-sql" => Some(&[
             "exn",
             "goose-function",
@@ -271,6 +283,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-function",
             "goose-io",
             "goose-ir",
+            "goose-session",
             "goose-sql",
             "goose-test-kit",
             "goose-vector",
@@ -350,6 +363,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-session",
             "goose-dataframe",
             "goose-control",
             "goose-cli",
@@ -357,6 +371,16 @@ pub fn check_normal_dependencies(
             if normal.contains(forbidden) {
                 return Err(format!(
                     "goose-io must not have normal dependency on {forbidden}"
+                ));
+            }
+        }
+    }
+
+    if package_name == "goose-session" {
+        for forbidden in ["goose-dataframe", "goose-control", "goose-cli"] {
+            if normal.contains(forbidden) {
+                return Err(format!(
+                    "goose-session must not have normal dependency on {forbidden}"
                 ));
             }
         }
@@ -373,7 +397,7 @@ pub fn check_normal_dependencies(
     }
 
     let wall: &[&str] = match package_name {
-        "goose-control" => &["goose-cli"],
+        "goose-control" => &["goose-cli", "goose-dataframe"],
         "goose-format" => &[
             "goose-io",
             "goose-parquet",
@@ -387,6 +411,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-session",
             "goose-dataframe",
             "goose-control",
             "goose-cli",
@@ -408,6 +433,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-session",
             "goose-dataframe",
             "goose-control",
             "goose-cli",

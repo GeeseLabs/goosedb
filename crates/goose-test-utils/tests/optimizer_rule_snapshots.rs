@@ -20,7 +20,6 @@ use std::any::Any;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::PhysicalPlanner;
 use goose_io::MemoryTableSource;
 use goose_ir::ColumnStatistics;
@@ -36,6 +35,7 @@ use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
@@ -285,9 +285,7 @@ fn execute_plan(ctx: &SessionContext, plan: &LogicalPlan) -> Outcome {
     let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
     let physical = planner.plan(plan).map_err(|e| e.code)?;
     let (batches, _) = ctx
-        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
-            &physical,
-        ))
+        .execute_physical(goose_session::context::StatementPlan::standalone(&physical))
         .map_err(|e| e.code)?;
     Ok(concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap())
 }

@@ -88,7 +88,7 @@ fn partition_flags_use_exact_column_names() {
         goose_ir::Field::new("part", goose_ir::DataType::Int64, false),
     ]);
     let (batches, _) =
-        goose_dataframe::context::describe_fields_batch_for_test(&schema, &["Part".to_owned()])
+        goose_session::context::describe_fields_batch_for_test(&schema, &["Part".to_owned()])
             .unwrap();
     let flags = &batches[0].columns[3];
     assert_eq!(flags.get_scalar(0), ScalarValue::Boolean(true));
@@ -104,8 +104,7 @@ fn ndjson_scan_uri_supports_filename_and_error_options() {
         ("filename".into(), "true".into()),
         ("ignore_errors".into(), "true".into()),
     ]);
-    let uri =
-        goose_dataframe::context::scan_uri_key_for_test("ndjson", location, &options).unwrap();
+    let uri = goose_session::context::scan_uri_key_for_test("ndjson", location, &options).unwrap();
     let mut session = SessionContext::new();
     let SqlOutput::Rows { batches, .. } = session
         .execute_etl_sql(&format!("SELECT * FROM '{uri}'"))

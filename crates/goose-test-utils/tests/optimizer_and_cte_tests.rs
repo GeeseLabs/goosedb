@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::IcebergTableWriter;
@@ -24,6 +23,7 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::*;
 use goose_test_utils::sql_fixture::SqlFixture;
@@ -140,7 +140,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         ]),
     };
     let actual = ctx
-        .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
+        .execute_logical_plan(goose_session::context::StatementPlan::standalone(plan))
         .map(|(batches, _)| batches)
         .unwrap();
     let mut vals = actual
@@ -165,7 +165,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         ]),
     };
     assert!(
-        ctx.execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(invalid))
+        ctx.execute_logical_plan(goose_session::context::StatementPlan::standalone(invalid))
             .map(|(batches, _)| batches)
             .unwrap_err()
             .message

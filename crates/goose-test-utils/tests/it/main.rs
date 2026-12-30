@@ -26,9 +26,9 @@ mod set_op_dedup;
 mod sql_logic;
 mod sql_soundness_regressions;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::TestWorkerCluster;
 use sql_logic::run_standard_suite;

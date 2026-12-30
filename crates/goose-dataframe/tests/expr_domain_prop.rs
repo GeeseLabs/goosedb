@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::PhysicalPlanner;
@@ -27,6 +26,7 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use proptest::prelude::*;

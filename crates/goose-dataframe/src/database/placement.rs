@@ -19,15 +19,15 @@ use std::sync::Arc;
 use goose_exec::ExecutionProfile;
 use goose_io::workspace::RemoteRoute;
 use goose_io::workspace::WorkspaceSpec;
+use goose_session::RecordBatchStream;
+use goose_session::SessionContext;
+use goose_session::context::ResolvedRemoteSources;
+use goose_session::context::resolve_remote_sources;
 
 use super::QueryState;
 use super::QueryStream;
 use super::Session;
 use crate::DataFrameError;
-use crate::context::ResolvedRemoteSources;
-use crate::context::SessionContext;
-use crate::context::resolve_remote_sources;
-use crate::stream::RecordBatchStream;
 
 /// EXPLAIN PLACEMENT belongs to the client session. It never runs the target SQL.
 pub(super) fn explain_target(sql: &str) -> Option<&str> {
@@ -102,7 +102,7 @@ impl Session {
         let ctx = self.ctx.lock();
         let route = resolve(&ctx, target)?;
         let json = WorkspaceSpec::placement_json(route.as_ref());
-        let (batches, schema) = crate::context::single_utf8_batch("placement", &json)?;
+        let (batches, schema) = goose_session::context::single_utf8_batch("placement", &json)?;
         // Introspection must not interrupt a prior query or replace its progress.
         let state = Arc::new(QueryState::default());
         *state.stream.lock() = Some(RecordBatchStream::collected(

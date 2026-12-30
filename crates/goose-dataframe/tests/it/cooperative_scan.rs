@@ -25,7 +25,6 @@ use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecGlobalContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::pool::MorselThreadPool;
@@ -45,6 +44,7 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
+use goose_session::SessionContext;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 

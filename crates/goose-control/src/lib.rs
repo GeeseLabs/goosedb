@@ -111,8 +111,6 @@ pub use config::ServerReloader;
 pub use config::WorkspaceReloader;
 pub use error::ControlError;
 pub use error::ErrorEnvelope;
-use goose_dataframe::SessionContext;
-pub use goose_dataframe::context::OptimizeOptions;
 use goose_exec::Coordinator;
 #[cfg(feature = "test-utils")]
 use goose_exec::ExecutionConfig;
@@ -121,6 +119,8 @@ use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_session::SessionContext;
+pub use goose_session::context::OptimizeOptions;
 pub use goose_sql::ContextStatement;
 pub use goose_sql::PreparedRemoteSql;
 pub use goose_sql::RemoteRewriteContext;
@@ -203,7 +203,7 @@ pub struct ControlPlane {
     pub(crate) tenant: Option<goose_ir::TenantTag>,
     pub catalog: ControlCatalog,
     pub(crate) request_generation: Option<ServerGeneration>,
-    pub(crate) operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
+    pub(crate) operator_runtime: Option<Arc<goose_session::RuntimeContext>>,
     pub(crate) overlay: bool,
     instance: Arc<ControlInstance>,
 }
@@ -262,7 +262,7 @@ pub struct ControlInstance {
 #[derive(Default)]
 pub(crate) struct CatalogGate {
     // Shared by every overlay. Publish destination revisions under the snapshot gate.
-    pub(crate) storage: parking_lot::RwLock<goose_dataframe::context::StorageRevisions>,
+    pub(crate) storage: parking_lot::RwLock<goose_session::context::StorageRevisions>,
     // Serialize binding and execution of mutations while staged output is private.
     pub(crate) writer: parking_lot::Mutex<()>,
     // Readers hold a consistent view across storage publication and catalog refresh.

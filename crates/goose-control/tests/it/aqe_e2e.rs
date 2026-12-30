@@ -23,7 +23,6 @@ use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
@@ -40,6 +39,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
@@ -547,7 +547,7 @@ fn aqe_elides_probe_exchange_and_repeated_queries_keep_the_same_plan() {
         .plan(&opt)
         .unwrap();
     let (batches, prof) = dist
-        .execute_physical(goose_dataframe::context::StatementPlan::standalone(&phys))
+        .execute_physical(goose_session::context::StatementPlan::standalone(&phys))
         .unwrap();
     let trace = take_trace(&job);
     trace.assert_healthy("aqe_elide");

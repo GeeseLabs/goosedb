@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::internal::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn query_ids(ctx: &mut SessionContext, sql: &str) -> Vec<i64> {
     let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {

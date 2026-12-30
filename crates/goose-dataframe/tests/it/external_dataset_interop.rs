@@ -23,8 +23,6 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_io::ParquetTableSource;
 use goose_io::test_utils::dirty_parquet;
 use goose_io::workspace::TrustPosture;
@@ -33,6 +31,8 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::TableSource;
 
 fn query_output(ctx: &mut SessionContext, sql: &str) -> (Schema, Vec<Vec<ScalarValue>>) {

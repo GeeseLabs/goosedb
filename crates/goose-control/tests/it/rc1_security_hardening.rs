@@ -570,7 +570,7 @@ uri = '{}'
 
     // P0-1: A RemoteUntrusted workspace overlay must still inherit coordinator internal storage
     // denials even when `set_location_policy` is applied after workspace binding.
-    let mut remote_session = goose_dataframe::SessionContext::new();
+    let mut remote_session = goose_session::SessionContext::new();
     remote_session
         .apply_workspace(
             &goose_io::workspace::WorkspaceSpec::default(),

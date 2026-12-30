@@ -486,7 +486,7 @@ pub(crate) fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliErro
         ));
     }
     let format = output_format(path)?;
-    goose_dataframe::SessionContext::new()
+    goose_session::SessionContext::new()
         .validate_workspace(spec, &WorkspacePosture::TrustedHost)
         .map_err(CliError::from_dataframe)?;
     let text = workspace::to_string(spec, format).map_err(CliError::from_io)?;

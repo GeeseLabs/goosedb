@@ -25,21 +25,21 @@ use goose_sql::SqlError;
 use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;
 
-/// Structured DataFrame / SessionContext error carrying a typed `ErrorCode`.
+/// Structured session and query execution error carrying a typed `ErrorCode`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataFrameError {
+pub struct SessionError {
     pub code: ErrorCode,
     pub message: String,
-    #[doc(hidden)]
     pub sql_error: Option<Box<SqlError>>,
-    #[doc(hidden)]
     pub report: Option<Box<ErrorReport>>,
 }
 
+pub(crate) use self::SessionError as DataFrameError;
+
 macro_rules! from_crate_error {
     ($fn_name:ident, $err_ty:ty) => {
-        pub(crate) fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
+        pub fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
             let code = err.code;
             let message = err.message.clone();
             let report = report_from_exn_frame(code, message.clone(), err.frame());
@@ -50,7 +50,7 @@ macro_rules! from_crate_error {
 
 const SCAN_BUDGET_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
 
-impl DataFrameError {
+impl SessionError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -69,14 +69,12 @@ impl DataFrameError {
         }
     }
 
-    #[doc(hidden)]
     pub fn with_report(mut self, mut report: ErrorReport) -> Self {
         report.enforce_bounds();
         self.report = Some(Box::new(report));
         self
     }
 
-    #[doc(hidden)]
     pub fn error_report(&self) -> ErrorReport {
         self.report
             .as_deref()
@@ -104,7 +102,7 @@ impl DataFrameError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    pub(crate) fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
+    pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let sql = (*err).clone();
         let message = sql.to_string();
         let report = report_from_exn_frame(sql.code, message.clone(), err.frame());
@@ -116,7 +114,7 @@ impl DataFrameError {
         })
     }
 
-    pub(crate) fn remap_sql(
+    pub fn remap_sql(
         err: Exn<Self>,
         source: &str,
         map: impl Fn(goose_ir::SourceSpan) -> goose_ir::SourceSpan,
@@ -134,7 +132,6 @@ impl DataFrameError {
         })
     }
 
-    #[doc(hidden)]
     pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
@@ -146,7 +143,7 @@ impl DataFrameError {
         err.raise(Self::new(code, message).with_report(report))
     }
 
-    pub(crate) fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
+    pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
         let report = err
@@ -161,17 +158,16 @@ impl DataFrameError {
     from_crate_error!(from_vector, VectorError);
 }
 
-#[doc(hidden)]
-impl From<IrError> for DataFrameError {
+impl From<IrError> for SessionError {
     fn from(err: IrError) -> Self {
         Self::new(err.code(), err.to_string())
     }
 }
 
-impl fmt::Display for DataFrameError {
+impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for DataFrameError {}
+impl std::error::Error for SessionError {}

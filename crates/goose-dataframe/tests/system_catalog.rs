@@ -20,8 +20,6 @@ use std::sync::Arc;
 
 use goose_dataframe::DataFrameError;
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::SqlOutput;
 use goose_io::FormatDriver;
 use goose_io::FormatOpenContext;
 use goose_io::IoError;
@@ -35,6 +33,8 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WriteOriginWire;
+use goose_session::SessionContext;
+use goose_session::context::SqlOutput;
 use goose_sql::RemoteRewriteContext;
 use goose_sql::prepare_remote_sql;
 

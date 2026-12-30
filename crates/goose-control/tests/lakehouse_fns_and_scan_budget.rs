@@ -29,11 +29,11 @@ use goose_control::TableAccess;
 use goose_control::TableAuthorizer;
 use goose_control::TableResource;
 use goose_control::error::ErrorEnvelope;
-use goose_dataframe::SessionContext;
 use goose_io::auth::Principal;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
+use goose_session::SessionContext;
 use goose_vector::ScanByteBudget;
 
 const METADATA_FUNCTIONS: [&str; 5] = [

@@ -38,12 +38,12 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
-goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
+goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
@@ -57,8 +57,10 @@ libc = { workspace = true }
 
 [dev-dependencies]
 goose-control = { workspace = true, features = ["test-utils"] }
+goose-dataframe = { workspace = true }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = ["test-utils"] }
+goose-session = { workspace = true, features = ["test-utils"] }
 goose-test-utils = { workspace = true }
 s1 = { workspace = true }
 tempfile = { workspace = true }

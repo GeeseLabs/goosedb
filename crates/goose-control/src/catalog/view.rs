@@ -17,10 +17,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_io::TableSource;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
+use goose_session::SessionContext;
 use serde::Serialize;
 
 use super::TableKind;

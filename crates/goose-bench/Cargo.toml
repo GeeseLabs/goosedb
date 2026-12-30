@@ -53,6 +53,7 @@ goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-session = { workspace = true }
 goose-test-utils = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }

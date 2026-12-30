@@ -813,7 +813,7 @@ impl SessionContext {
     }
 }
 
-pub(crate) fn single_utf8_batch(
+pub fn single_utf8_batch(
     col_name: &str,
     value: &str,
 ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {

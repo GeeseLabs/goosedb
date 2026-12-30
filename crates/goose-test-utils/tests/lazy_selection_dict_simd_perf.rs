@@ -18,7 +18,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::OperatorMetrics;
 use goose_exec::test_utils::operators::project::ProjectOp;
@@ -32,6 +31,7 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;

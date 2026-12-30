@@ -16,10 +16,10 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_session::SessionContext;
 use goose_sql::SqlStatement;
 
 use crate::ControlCatalog;

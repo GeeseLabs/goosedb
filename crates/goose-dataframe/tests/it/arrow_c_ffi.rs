@@ -17,7 +17,6 @@ use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_dataframe::ffi::goose_session_close;
 use goose_dataframe::ffi::goose_session_import_arrow_stream;
 use goose_dataframe::ffi::goose_session_last_error;
@@ -30,6 +29,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -65,7 +65,7 @@ fn write_iceberg_table(dir: &Path) {
         ],
         3,
     );
-    let mut session = goose_dataframe::SessionContext::new();
+    let mut session = goose_session::SessionContext::new();
     session.register_memory("rows_to_write", schema.as_ref().clone(), vec![batch]);
     session
         .execute_etl_sql(&format!(

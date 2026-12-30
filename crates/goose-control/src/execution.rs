@@ -820,9 +820,9 @@ impl ControlPlane {
             bytes_scanned = bytes_scanned.saturating_add(result.bytes_scanned);
             rows.push(table.summary_row(summary.rows_written, summary.bytes_written));
         }
-        let goose_dataframe::internal::SqlOutput::Rows {
+        let goose_session::SqlOutput::Rows {
             schema, batches, ..
-        } = goose_dataframe::context::sample_load_output(rows)
+        } = goose_session::context::sample_load_output(rows)
             .map_err(ControlError::from_dataframe)?
         else {
             unreachable!("Sample import summary contains rows");

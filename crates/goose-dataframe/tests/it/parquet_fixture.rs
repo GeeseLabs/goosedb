@@ -20,8 +20,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_dataframe::DataFrameError;
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionProfile;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -32,6 +30,8 @@ use goose_ir::VariantValue;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_ir::variant::parse_json_into;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::RowVector;
 pub use rows::batch_from_columns;
 pub use rows::collect_rows;

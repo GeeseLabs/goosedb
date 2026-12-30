@@ -15,7 +15,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_io::IcebergTableMetadata;
 use goose_io::IcebergTableSource;
 use goose_io::iceberg::expire_snapshots;
@@ -27,6 +26,7 @@ use goose_ir::ScalarValue::Int32;
 use goose_ir::ScalarValue::Int64;
 use goose_ir::ScalarValue::Null;
 use goose_ir::variant::json::json_leaf;
+use goose_session::SessionContext;
 
 use crate::query_rows;
 

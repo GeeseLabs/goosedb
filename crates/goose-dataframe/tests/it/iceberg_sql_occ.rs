@@ -18,13 +18,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Once;
 
-use goose_dataframe::SessionContext;
 use goose_io::MemoryTableSource;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue::Int64;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_vector::IoError;
 use goose_vector::IoMorsel;
 use goose_vector::RowVector;

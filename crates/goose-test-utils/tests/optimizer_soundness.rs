@@ -18,13 +18,13 @@
 //! execution) with one and four drivers and is compared against the row
 //! interpreter on the unoptimized bound plan.
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_test_utils::FixtureOutcomeExt;
 use goose_test_utils::QueryOutcome;
 use goose_test_utils::REFINEMENT_ERROR_QUERIES;

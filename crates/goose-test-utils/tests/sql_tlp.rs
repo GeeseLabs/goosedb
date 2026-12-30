@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_ir::DataType;
@@ -20,6 +19,7 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_test_utils::ResultPolicy;
 use goose_test_utils::comparison::compare_rows;
 use goose_test_utils::eval_oracle;

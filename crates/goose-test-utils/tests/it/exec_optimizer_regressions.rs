@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_exec::test_utils::operators::hash_agg::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::DecimalAverage;
 use goose_exec::test_utils::operators::hash_agg::filtered;
@@ -23,6 +22,7 @@ use goose_ir::Schema;
 use goose_ir::lit;
 use goose_ir::runtime::SimRuntime;
 use goose_ir::scalar_fn;
+use goose_session::SessionContext;
 use goose_test_utils::run_slt_str;
 use goose_vector::RowVector;
 

@@ -16,7 +16,6 @@
 //! fact rows. Spelling a date bound as a cast must not bring back the second fact scan.
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -24,6 +23,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
+use goose_session::SessionContext;
 use goose_test_kit::fixtures::row_batch;
 
 const CAST_BOUND: &str = "CAST('2000-04-26' AS DATE)";

@@ -146,11 +146,11 @@ pub struct JobRequest {
     /// Monotonic session sandbox inherited from stateful transports (e.g. PGWire).
     #[doc(hidden)]
     #[serde(skip)]
-    pub sandbox: goose_dataframe::context::SessionSandbox,
+    pub sandbox: goose_session::context::SessionSandbox,
     /// Optional out-slot receiving the overlay session's monotonic sandbox after execution.
     #[doc(hidden)]
     #[serde(skip)]
-    pub sandbox_out: Option<Arc<parking_lot::Mutex<goose_dataframe::context::SessionSandbox>>>,
+    pub sandbox_out: Option<Arc<parking_lot::Mutex<goose_session::context::SessionSandbox>>>,
     /// Stateful session `(catalog, schema)` inherited from PGWire (`USE` / `SET search_path`).
     #[doc(hidden)]
     #[serde(skip)]

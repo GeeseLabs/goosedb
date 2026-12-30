@@ -19,11 +19,11 @@
 use std::collections::HashSet;
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 const ROWS: i64 = 300_000;
 const KEYS: i64 = 100_000;

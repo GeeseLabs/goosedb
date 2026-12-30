@@ -39,10 +39,10 @@ use goose_vector::TableSource;
 use crate::DataFrameError;
 use crate::SessionContext;
 
-pub(crate) struct PlannedQuery<'a> {
-    pub(crate) ctx: &'a SessionContext,
-    pub(crate) plan: LogicalPlan,
-    pub(crate) sink: Option<SinkSpec>,
+pub struct PlannedQuery<'a> {
+    pub ctx: &'a SessionContext,
+    pub plan: LogicalPlan,
+    pub sink: Option<SinkSpec>,
 }
 
 /// Pull-based query result. Dropping the stream cancels any active local producer.
@@ -177,11 +177,7 @@ impl RecordBatchStream {
         })
     }
 
-    pub(crate) fn collected(
-        schema: Schema,
-        batches: Vec<RowVector>,
-        profile: ExecutionProfile,
-    ) -> Self {
+    pub fn collected(schema: Schema, batches: Vec<RowVector>, profile: ExecutionProfile) -> Self {
         Self {
             schema,
             batches: RecordBatchSource::Collected {
@@ -233,7 +229,6 @@ impl Iterator for RecordBatchStream {
 
 impl SessionContext {
     /// Capture local subset prices and, optionally, measure that same optimized SELECT.
-    #[doc(hidden)]
     pub fn assess_join_estimates(
         &self,
         sql: &str,
@@ -283,7 +278,6 @@ impl SessionContext {
     }
 
     /// Plans an already-optimized logical plan for `workers` and renders its physical plan tree.
-    #[doc(hidden)]
     pub fn physical_plan_display_for_optimized(
         &self,
         opt: &LogicalPlan,
@@ -418,7 +412,7 @@ impl PlannedQuery<'_> {
 
     /// Optimizes and physically plans the query immediately, deferring execution startup
     /// (and background producer threads) until the returned stream is first polled.
-    pub(crate) fn prepare_lazy_stream(
+    pub fn prepare_lazy_stream(
         self,
         register: impl FnOnce(goose_exec::StreamCancelHandle) + Send + 'static,
     ) -> exn::Result<RecordBatchStream, DataFrameError> {

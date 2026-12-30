@@ -127,9 +127,9 @@ impl QueryPreview {
                     _ => None,
                 };
                 let (optimized, mut plan_memo) = session
-                    .optimize_logical_with_memo(
-                        goose_dataframe::context::StatementPlan::standalone(plan),
-                    )
+                    .optimize_logical_with_memo(goose_session::context::StatementPlan::standalone(
+                        plan,
+                    ))
                     .map_err(ControlError::from_dataframe)?;
                 let catalog = control.catalog_for_plan(session, &optimized, true)?;
                 let planner =

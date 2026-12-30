@@ -19,7 +19,6 @@ use goose_bench::BenchError;
 use goose_bench::ssb::SsbPaths;
 use goose_bench::stats::median_f64;
 use goose_bench::write_json_pretty;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::CoalesceOptions;
 use goose_io::ObjectStore;
@@ -30,6 +29,7 @@ use goose_io::ParquetTableSource;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use serde::Serialize;
 

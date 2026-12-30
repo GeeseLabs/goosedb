@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
@@ -35,6 +34,7 @@ use goose_ir::stats::ColumnStatistics;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::MemoryTableSource;
