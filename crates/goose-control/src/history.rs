@@ -25,6 +25,7 @@ use goose_ir::format_date32;
 use goose_optimizer::RuleTraceEntry;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Number;
@@ -241,21 +242,44 @@ pub(crate) type Entries = Arc<Mutex<VecDeque<Entry>>>;
 
 pub struct QueryHistory {
     pub(crate) max_entries: usize,
+    pub(crate) global: RwLock<Arc<goose_ir::GlobalContext>>,
+    pub(crate) ids: Arc<crate::jobs::JobIdGenerator>,
     entries: Entries,
     writer: Option<Arc<journal::Writer>>,
 }
 
 impl QueryHistory {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_global_and_ids(
+            max_entries,
+            Arc::clone(goose_ir::GlobalContext::global()),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn with_global_and_ids(
+        max_entries: usize,
+        global: Arc<goose_ir::GlobalContext>,
+        ids: Arc<crate::jobs::JobIdGenerator>,
+    ) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            global: RwLock::new(global),
+            ids,
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(max_entries.min(512)))),
             writer: None,
         }
     }
 
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        *self.global.write() = Arc::clone(&global);
+        if let Some(writer) = &self.writer {
+            writer.set_global_context(global);
+        }
+    }
+
     pub fn next_id(&self) -> String {
-        crate::jobs::new_job_id()
+        self.ids.next(&self.global.read())
     }
 
     pub fn record(&self, rec: QueryRecord) {
@@ -316,12 +340,15 @@ impl QueryHistory {
     }
 }
 
-pub fn now_epoch_ms() -> u64 {
-    goose_ir::GlobalContext::current()
-        .now_system_time()
+pub fn now_epoch_ms_for_host(host: &goose_ir::GlobalContext) -> u64 {
+    host.now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub fn now_epoch_ms() -> u64 {
+    now_epoch_ms_for_host(goose_ir::GlobalContext::global())
 }
 
 pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {

@@ -14,7 +14,6 @@
 
 use goose_sql::SchemaProvider as _;
 
-use crate::cluster::monotonic_now_ns;
 use crate::*;
 
 impl ControlPlane {
@@ -90,7 +89,7 @@ impl ControlPlane {
             exn::bail!(ControlError::cancelled("Coordinator draining"));
         }
         let control = self.clone();
-        spawn_blocking(move || {
+        spawn_blocking(&self.global, move || {
             let _context = control.global.enter();
             let busy = || {
                 control.is_draining()
@@ -582,8 +581,9 @@ impl ControlPlane {
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
                 match outcome.output {
                     goose_session::SqlOutput::Explain(explain_text) => {
-                        let wall_ms =
-                            (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
+                        let wall_ms = (self.global.monotonic_ns().saturating_sub(started_ns)
+                            as f64)
+                            / 1_000_000.0;
                         return Ok(QueryExecutionResponse {
                             logical_plan: explain_text.clone(),
                             optimized_plan: explain_text.clone(),
@@ -833,7 +833,7 @@ impl ControlPlane {
         batches: Vec<RowVector>,
         plan_label: String,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
-        let wall_ms = (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
+        let wall_ms = (self.global.monotonic_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
         let (columns, rows, total_rows, truncated) =
             crate::execution::summarize_batches(&out_schema, &batches, max_rows);
         Ok(QueryExecutionResponse {

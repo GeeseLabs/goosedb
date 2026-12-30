@@ -56,8 +56,8 @@ const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_EXTERNAL_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_INTERNAL_CONNECTIONS: usize = 256;
 
-pub(crate) fn default_http_connection_limits() -> (usize, usize) {
-    match goose_ir::GlobalContext::current().open_file_limit() {
+pub(crate) fn default_http_connection_limits(host: &goose_ir::GlobalContext) -> (usize, usize) {
+    match host.open_file_limit() {
         Some(limit) => {
             let per_lane = (limit / 8).clamp(8, 512);
             (per_lane, per_lane)
@@ -141,7 +141,8 @@ impl HttpControlServer {
         {
             return Err(ControlError::auth_required("Non-loopback HTTP requires [auth], --token-file, --dev-token or explicit --insecure-no-auth").into());
         }
-        let (max_external_connections, max_internal_connections) = default_http_connection_limits();
+        let (max_external_connections, max_internal_connections) =
+            default_http_connection_limits(&control.global);
         Ok(Self {
             listener,
             local_addr,
@@ -172,7 +173,7 @@ impl HttpControlServer {
                     break;
                 }
                 _ = &mut sweep => {
-                    self.control.jobs.uploads.prune();
+                    self.control.jobs.uploads.prune(&self.control.global);
                     self.control.jobs.prune_expired_results();
                     sweep.set(http_delay(Duration::from_secs(60)));
                 }
@@ -214,8 +215,16 @@ impl HttpControlServer {
 
 /// Tracks client requests for jobs, including the response body, so a drain can tell when
 /// clients are done with the results.
-#[derive(Default)]
-pub struct JobRequests(parking_lot::Mutex<JobRequestState>);
+pub struct JobRequests {
+    global: parking_lot::RwLock<Arc<goose_ir::GlobalContext>>,
+    state: parking_lot::Mutex<JobRequestState>,
+}
+
+impl Default for JobRequests {
+    fn default() -> Self {
+        Self::with_global_context(Arc::clone(goose_ir::GlobalContext::global()))
+    }
+}
 
 #[derive(Default)]
 struct JobRequestState {
@@ -226,17 +235,28 @@ struct JobRequestState {
 pub(crate) struct JobRequestGuard(Arc<JobRequests>);
 
 impl JobRequests {
+    pub(crate) fn with_global_context(global: Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            global: parking_lot::RwLock::new(global),
+            state: parking_lot::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        *self.global.write() = global;
+    }
+
     pub(crate) fn begin(self: &Arc<Self>) -> JobRequestGuard {
-        self.0.lock().active += 1;
+        self.state.lock().active += 1;
         JobRequestGuard(self.clone())
     }
 
     /// No request is in progress and none finished within `period`.
     pub fn quiet_for(&self, period: Duration) -> bool {
-        let state = self.0.lock();
+        let state = self.state.lock();
         state.active == 0
             && state.last_finished_ns.is_none_or(|finished| {
-                let quiet = crate::cluster::monotonic_now_ns().saturating_sub(finished);
+                let quiet = self.global.read().monotonic_ns().saturating_sub(finished);
                 Duration::from_nanos(quiet) >= period
             })
     }
@@ -244,9 +264,10 @@ impl JobRequests {
 
 impl Drop for JobRequestGuard {
     fn drop(&mut self) {
-        let mut state = self.0.0.lock();
+        let now_ns = self.0.global.read().monotonic_ns();
+        let mut state = self.0.state.lock();
         state.active -= 1;
-        state.last_finished_ns = Some(crate::cluster::monotonic_now_ns());
+        state.last_finished_ns = Some(now_ns);
     }
 }
 

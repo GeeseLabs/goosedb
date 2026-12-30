@@ -147,6 +147,7 @@ pub use history::aggregate_bytes_scanned;
 pub use history::batches_to_json_rows;
 pub use history::execution_profile_to_dto;
 pub use history::now_epoch_ms;
+pub use history::now_epoch_ms_for_host;
 pub(crate) use history::rbo_trace_to_dtos;
 pub use history::scalar_to_json;
 pub use http_protocol::HttpResponse;
@@ -177,6 +178,7 @@ pub use result_cache::ResultCacheConfig;
 pub use result_cache::ResultCacheStats;
 pub use worker_bootstrap::WorkerBootstrapDto;
 pub use worker_bootstrap::detect_advertise_host;
+pub use worker_bootstrap::detect_advertise_host_for_host;
 pub use worker_bootstrap::discover_worker_bootstrap;
 pub use worker_bootstrap::format_host_port;
 pub use worker_bootstrap::is_usable_advertise_ip;
@@ -415,11 +417,23 @@ pub fn background_reconcile_task(
     inflight: &Arc<std::sync::atomic::AtomicBool>,
     spill_due: bool,
 ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+    background_reconcile_task_for_host(goose_ir::GlobalContext::global(), inflight, spill_due)
+}
+
+/// Builds a non-overlapping background reconciliation task bound to an explicit host context.
+pub fn background_reconcile_task_for_host(
+    host: &Arc<goose_ir::GlobalContext>,
+    inflight: &Arc<std::sync::atomic::AtomicBool>,
+    spill_due: bool,
+) -> Option<impl FnOnce() + Send + 'static + use<>> {
     use std::sync::atomic::Ordering;
-    if !spill_due
-        && goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() == 0
-        && goose_io::IoGlobalContext::current().pending_segment_aborts() == 0
-    {
+    let pending_shuffle = host
+        .extension::<goose_exec::ExecGlobalContext>()
+        .map_or(0, |exec| exec.pending_shuffle_cleanups());
+    let pending_aborts = host
+        .extension::<goose_io::IoGlobalContext>()
+        .map_or(0, |io| io.pending_segment_aborts());
+    if !spill_due && pending_shuffle == 0 && pending_aborts == 0 {
         return None;
     }
     struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -432,29 +446,36 @@ pub fn background_reconcile_task(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
     let guard = ResetGuard(inflight.clone());
+    let host = Arc::clone(host);
     Some(move || {
         let _reset = guard;
-        let io = goose_io::IoGlobalContext::current();
+        let _context = host.enter();
+        let io = goose_io::IoGlobalContext::of(&host);
         if spill_due {
             let count = io.spill_governor().reconcile_cleanup();
             if count > 0 {
                 log::info!("Reconciled {count} deferred spill files");
             }
         }
-        let count = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup_due();
-        if count > 0 {
-            log::info!("Reconciled {count} deferred remote shuffle jobs");
+        if let Some(exec) = host.extension::<goose_exec::ExecGlobalContext>() {
+            let count = exec.reconcile_shuffle_cleanup_due_for_host(&host);
+            if count > 0 {
+                log::info!("Reconciled {count} deferred remote shuffle jobs");
+            }
         }
         io.reconcile_aborted_uploads_due();
     })
 }
 
-pub(crate) fn spawn_blocking<F, T>(run: F) -> tokio::task::JoinHandle<T>
+pub(crate) fn spawn_blocking<F, T>(
+    global: &Arc<goose_ir::GlobalContext>,
+    run: F,
+) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let global = goose_ir::GlobalContext::current();
+    let global = Arc::clone(global);
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         run()

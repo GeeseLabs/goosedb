@@ -14,8 +14,10 @@
 
 //! Read-only local and remote `Goosefile` storage backends for declarative reload and polling.
 
+use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
@@ -77,14 +79,30 @@ pub trait WorkspaceSource: Send + Sync {
 }
 
 /// Local filesystem implementation of [`WorkspaceSource`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalWorkspaceSource {
     path: PathBuf,
+    global: Option<Arc<goose_ir::GlobalContext>>,
+}
+
+impl std::fmt::Debug for LocalWorkspaceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalWorkspaceSource")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalWorkspaceSource {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, global: None }
+    }
+
+    pub fn with_global_context(path: PathBuf, global: Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            path,
+            global: Some(global),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -92,17 +110,27 @@ impl LocalWorkspaceSource {
     }
 }
 
-fn read_local_utf8(path: &Path) -> exn::Result<String, ControlError> {
-    let bytes = goose_ir::GlobalContext::current()
-        .read_host_file_limited(path, MAX_WORKSPACE_BYTES + 1)
-        .map_err(|err| {
-            ControlError::invalid_request(format!(
-                "Cannot read workspace file '{}': {err}",
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Goosefile.toml".into())
-            ))
-        })?;
+fn read_local_utf8(
+    path: &Path,
+    global: Option<&goose_ir::GlobalContext>,
+) -> exn::Result<String, ControlError> {
+    let raw = match global {
+        Some(host) => host.read_host_file_limited(path, MAX_WORKSPACE_BYTES + 1),
+        None => std::fs::File::open(path).and_then(|file| {
+            let mut buf = Vec::new();
+            file.take((MAX_WORKSPACE_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        }),
+    };
+    let bytes = raw.map_err(|err| {
+        ControlError::invalid_request(format!(
+            "Cannot read workspace file '{}': {err}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Goosefile.toml".into())
+        ))
+    })?;
     if bytes.len() > MAX_WORKSPACE_BYTES {
         exn::bail!(ControlError::invalid_request("Workspace exceeds 8 MiB"));
     }
@@ -123,7 +151,7 @@ impl WorkspaceSource for LocalWorkspaceSource {
     }
 
     fn load_if_changed(&self, last_etag: Option<&str>) -> exn::Result<WorkspaceLoad, ControlError> {
-        let content = read_local_utf8(&self.path)?;
+        let content = read_local_utf8(&self.path, self.global.as_deref())?;
         let etag = workspace_sha256_hex(&content);
         if last_etag.is_some_and(|prev| prev == etag) {
             return Ok(WorkspaceLoad::Unchanged);

@@ -27,8 +27,7 @@ fn worker_liveness_follows_virtual_time_under_a_simulation() {
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
+    let state = ClusterState::with_global_context(0, context);
     let worker = state
         .start_worker_registration_for_test("w".into(), "addr".into(), None, (2, 2), 7, None)
         .unwrap();
@@ -46,8 +45,7 @@ fn worker_churn_keeps_only_live_members_and_recent_retirements() {
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
+    let state = ClusterState::with_global_context(0, context);
     let timeout = duration_ns_for_test(state.stale_timeout_for_test());
     super::pool::register(&state, "live", "stable");
 
@@ -161,8 +159,7 @@ fn same_id_churn_with_retired_anchor_keeps_history_bounded_and_fences_old_genera
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
+    let state = ClusterState::with_global_context(0, context);
     let timeout = duration_ns_for_test(state.stale_timeout_for_test());
 
     // Pin one ancient retirement at the head of retirement history, then churn one reused
@@ -200,8 +197,7 @@ fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation(
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
+    let state = ClusterState::with_global_context(0, context);
     let worker = state
         .start_worker_registration_for_test("w".into(), "addr".into(), None, (2, 2), 7, None)
         .unwrap();
@@ -583,8 +579,7 @@ fn drain_worker_rejects_offline_and_stale_workers_without_resurrection() {
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
+    let state = ClusterState::with_global_context(0, context);
     let timeout_ns = duration_ns_for_test(state.stale_timeout_for_test());
 
     // 1. Explicitly Offline worker cannot be resurrected to Draining.
@@ -665,8 +660,7 @@ fn evict_stale_workers_wakes_blocked_pool_waiters() {
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
         .build();
-    let _entered = context.enter();
-    let cluster = Arc::new(ClusterState::new(0));
+    let cluster = Arc::new(ClusterState::with_global_context(0, context.clone()));
     let w1 = cluster
         .start_worker_registration_for_test(
             "w1".into(),

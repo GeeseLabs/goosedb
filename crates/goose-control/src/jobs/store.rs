@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Unbounded;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use goose_io::OpenDalObjectStore;
 use goose_ir::ErrorCode;
@@ -69,6 +71,7 @@ pub trait JobStore: Send + Sync {
             .into_iter()
             .find(|j| j.tenant_id == tenant && j.idempotency_key.as_deref() == Some(key))
     }
+    fn adopt_host_capacity(&self, _max_terminal_history: usize) {}
 }
 
 type Index = BTreeMap<String, JobRecord>;
@@ -129,14 +132,24 @@ struct MemoryJobs {
 
 pub struct MemoryJobStore {
     jobs: Mutex<MemoryJobs>,
-    max_terminal_history: usize,
+    max_terminal_history: AtomicUsize,
+    auto_scale: bool,
 }
 impl MemoryJobStore {
     /// JobManager limits active jobs. Retain completed jobs in publication order.
     pub fn new(max_terminal_history: usize) -> Self {
         Self {
             jobs: Mutex::default(),
-            max_terminal_history: max_terminal_history.max(1),
+            max_terminal_history: AtomicUsize::new(max_terminal_history.max(1)),
+            auto_scale: false,
+        }
+    }
+
+    pub(crate) fn auto_scaled(initial_history: usize) -> Self {
+        Self {
+            jobs: Mutex::default(),
+            max_terminal_history: AtomicUsize::new(initial_history.max(1)),
+            auto_scale: true,
         }
     }
 
@@ -146,13 +159,14 @@ impl MemoryJobStore {
         let prior = jobs.rows.insert(job.job_id.clone(), job.clone());
         let was_evictable = prior.is_some_and(|r| r.state.terminal() && !r.publication_uncertain);
         let is_evictable = job.state.terminal() && !job.publication_uncertain;
+        let max_terminal = self.max_terminal_history.load(Ordering::Relaxed);
         let (queue, max_history) = if job.ephemeral {
             (
                 &mut jobs.completed_ephemeral,
-                self.max_terminal_history.min(MAX_EPHEMERAL_HISTORY),
+                max_terminal.min(MAX_EPHEMERAL_HISTORY),
             )
         } else {
-            (&mut jobs.completed, self.max_terminal_history)
+            (&mut jobs.completed, max_terminal)
         };
         if is_evictable && !was_evictable {
             queue.push_back(job.job_id.clone());
@@ -167,6 +181,13 @@ impl MemoryJobStore {
     }
 }
 impl JobStore for MemoryJobStore {
+    fn adopt_host_capacity(&self, max_terminal_history: usize) {
+        if self.auto_scale {
+            self.max_terminal_history
+                .store(max_terminal_history.max(1), Ordering::Relaxed);
+        }
+    }
+
     fn create(&self, j: &JobRecord) -> exn::Result<(), ControlError> {
         self.put(j, true)
     }
@@ -430,7 +451,11 @@ impl ObjectStoreJobStore {
         job.result_uri = None;
         job.state_id
             .get_or_insert_with(|| self.lease.state_id().to_owned());
-        job.finish_with_error(&ControlError::new(ErrorCode::Transport, INTERRUPTED), None);
+        job.finish_with_error(
+            &self.lease.global,
+            &ControlError::new(ErrorCode::Transport, INTERRUPTED),
+            None,
+        );
         Self::mark_interrupted(&mut job);
         match self.publish(&job) {
             Ok(Some(winner)) => return winner,
@@ -580,11 +605,12 @@ impl JobStore for ObjectStoreJobStore {
                 failed.result_uri = None;
                 let error = if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
                     let timeout = crate::jobs::StopReason::Timeout.error();
-                    failed.finish_with_error(&timeout, None);
+                    failed.finish_with_error(&self.lease.global, &timeout, None);
                     timeout.into()
                 } else {
                     if job.state == JobState::Succeeded {
                         failed.finish_with_error(
+                            &self.lease.global,
                             &ControlError::new(e.code, "Cannot persist job state"),
                             None,
                         );
@@ -639,8 +665,11 @@ impl JobStore for ObjectStoreJobStore {
                 self.load(&entry.job_id, || {
                     // Older claims can outlive their record. Preserve the original ID
                     // and hash to prevent an unverified second execution.
-                    let mut job =
-                        JobRecord::new(entry.job_id.clone(), &crate::jobs::JobRequest::default());
+                    let mut job = JobRecord::new(
+                        entry.job_id.clone(),
+                        &crate::jobs::JobRequest::default(),
+                        &self.lease.global,
+                    );
                     job.coordinator_id = self.coordinator_id.clone();
                     job.state_id = Some(self.lease.state_id().to_owned());
                     job.tenant_id = tenant.into();

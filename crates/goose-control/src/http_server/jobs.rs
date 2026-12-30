@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -82,24 +83,28 @@ struct Window {
 }
 /// Encodes a result window on a blocking thread.
 fn spawn_result_stream(
+    global: &Arc<goose_ir::GlobalContext>,
     source: crate::jobs::ResultData,
     format: Format,
     window: Window,
     schema_line: Option<Vec<crate::FieldDto>>,
 ) -> crate::jobs::live::Body {
-    spawn_chunk_producer(move |writer| stream_results(source, format, window, schema_line, writer))
+    spawn_chunk_producer(global, move |writer| {
+        stream_results(source, format, window, schema_line, writer)
+    })
 }
 
 /// Runs `produce` on a blocking thread. Any failure, including a panic, reaches the response as
 /// a stream error, so the client never receives a truncated body terminated as if complete.
 pub fn spawn_chunk_producer<E>(
+    global: &Arc<goose_ir::GlobalContext>,
     produce: impl FnOnce(ChunkWriter) -> Result<(), E> + Send + 'static,
 ) -> crate::jobs::live::Body
 where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (send, recv) = asyncband::mpsc::bounded(2);
-    crate::spawn_blocking(move || {
+    crate::spawn_blocking(global, move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             produce(ChunkWriter(send.clone()))
         }));
@@ -315,7 +320,7 @@ async fn results(
     let schema_line =
         (first_line_schema && matches!(header, Some(None))).then(|| record.columns.clone());
     let manager = control.jobs.clone();
-    let source = match spawn_checked("Result fetch failed", move || {
+    let source = match spawn_checked(&control.global, "Result fetch failed", move || {
         manager.data(&record).map_err(|e| exn::Exn::new(e.into()))
     })
     .await
@@ -323,7 +328,7 @@ async fn results(
         Ok(s) => s,
         Err(e) => return HttpOut::error(&e),
     };
-    let body = spawn_result_stream(source, format, window, schema_line);
+    let body = spawn_result_stream(&control.global, source, format, window, schema_line);
     let out = HttpOut::streamed(format.media(), body, None);
     match header {
         Some(header) => with_schema(out, header, first_line_schema),
@@ -361,14 +366,15 @@ pub(crate) async fn route(
                 };
                 let wait = query::effective_wait_ms(q.wait_ms, default_wait, &q, control);
                 let ctrl = control.clone();
-                let mut j = match spawn_checked("Job submission failed", move || {
-                    ctrl.jobs.submit(ctrl.clone(), q)
-                })
-                .await
-                {
-                    Ok(j) => j,
-                    Err(e) => return HttpOut::error(&e),
-                };
+                let mut j =
+                    match spawn_checked(&control.global, "Job submission failed", move || {
+                        ctrl.jobs.submit(ctrl.clone(), q)
+                    })
+                    .await
+                    {
+                        Ok(j) => j,
+                        Err(e) => return HttpOut::error(&e),
+                    };
                 if wait > 0 {
                     let Some(record) = control
                         .jobs

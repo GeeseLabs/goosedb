@@ -31,7 +31,6 @@ use crate::ClusterState;
 use crate::ControlError;
 use crate::JobState;
 use crate::WorkerEntry;
-use crate::cluster::monotonic_now_ns;
 use crate::routing::WorkerDemand;
 
 /// Default concurrent slot capacity per worker when `auto_slots_per_worker` is disabled.
@@ -253,10 +252,6 @@ impl State {
         }
     }
 
-    fn head(&self) -> Option<&str> {
-        self.head_at(monotonic_now_ns())
-    }
-
     pub fn head_at(&self, now_ns: u64) -> Option<&str> {
         if self.waiters.len() == self.pending.len() {
             let mut aged_head: Option<&str> = None;
@@ -334,6 +329,7 @@ impl State {
 }
 
 pub struct Pool {
+    global: parking_lot::RwLock<Arc<goose_ir::GlobalContext>>,
     pub cfg: PoolConfig,
     pub state: Mutex<State>,
     changed: Condvar,
@@ -390,7 +386,7 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let elapsed_ms = monotonic_now_ns().saturating_sub(self.granted_ns) / 1_000_000;
+        let elapsed_ms = self.pool.monotonic_now_ns().saturating_sub(self.granted_ns) / 1_000_000;
         let mut state = self.pool.state.lock();
         state.active_leases.remove(&self.job_id);
         state.clock.charge(
@@ -454,6 +450,7 @@ impl Pool {
     ) -> exn::Result<PoolGuard, ControlError> {
         cfg.validate()?;
         let pool = Arc::new(Self {
+            global: parking_lot::RwLock::new(cluster.global_context()),
             cfg,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -466,6 +463,14 @@ impl Pool {
         Ok(PoolGuard { pool })
     }
 
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        *self.global.write() = global;
+    }
+
+    fn monotonic_now_ns(&self) -> u64 {
+        self.global.read().monotonic_ns()
+    }
+
     fn notify(&self, state: &mut State) {
         state.epoch = state.epoch.wrapping_add(1);
         if state.stopped || state.waiters.len() != state.pending.len() {
@@ -475,7 +480,7 @@ impl Pool {
             self.changed.notify_all();
             return;
         }
-        if let Some(head_id) = state.head()
+        if let Some(head_id) = state.head_at(self.monotonic_now_ns())
             && let Some(wake) = state.waiters.get(head_id)
         {
             wake.notify_one();
@@ -838,7 +843,7 @@ impl Pool {
         );
         Lease {
             tenant,
-            granted_ns: monotonic_now_ns(),
+            granted_ns: self.monotonic_now_ns(),
             pool: self,
             job_id: id.into(),
             leases,
@@ -945,7 +950,7 @@ impl Pool {
             Waiting {
                 tenant: tenant.clone(),
                 bytes: req.bytes,
-                since_ns: monotonic_now_ns(),
+                since_ns: self.monotonic_now_ns(),
             },
             Arc::clone(&my_wake),
         );
@@ -965,7 +970,7 @@ impl Pool {
             if healthy_count == 0 {
                 break Ok(AcquireOutcome::NoWorkers);
             }
-            let head = state.head();
+            let head = state.head_at(self.monotonic_now_ns());
             let room = self.healthy_slot_room(&state, &healthy);
             let effective_need = req.need.min(healthy_count);
             if head == Some(id) && room > 0 {

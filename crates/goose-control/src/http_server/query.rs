@@ -205,7 +205,7 @@ pub(crate) async fn run_dry_run(
     request: JobRequest,
 ) -> exn::Result<HttpOut, ControlError> {
     let ctrl = control.clone();
-    spawn_checked("Query planning failed", move || {
+    spawn_checked(&control.global, "Query planning failed", move || {
         let default_stage_execution_mode = ctrl
             .catalog
             .read_session()
@@ -300,12 +300,11 @@ async fn execute(
         None => effective_timeout_wait_ms(&request, control).map(Duration::from_millis),
     };
     let ctrl = control.clone();
-    let mut job = spawn_checked("Query submission failed", move || {
+    let mut job = spawn_checked(&control.global, "Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
     })
     .await?;
-    let elapsed =
-        Duration::from_nanos(crate::cluster::monotonic_now_ns().saturating_sub(started_ns));
+    let elapsed = Duration::from_nanos(control.global.monotonic_ns().saturating_sub(started_ns));
     if !job.state.terminal() {
         let remaining = wait_budget.map(|budget| budget.saturating_sub(elapsed));
         if remaining.is_none_or(|wait| !wait.is_zero()) {
@@ -328,7 +327,7 @@ async fn execute(
         return Err(crate::http_server::jobs::failed_job_error(&job, "Query failed").into());
     }
     let ctrl = control.clone();
-    spawn_checked("Query result failed", move || {
+    spawn_checked(&control.global, "Query result failed", move || {
         let mut body = json!({
             "job_id": job.job_id, "state": job.state,
             "columns": job.columns.iter().map(|f| &f.name).collect::<Vec<_>>(),

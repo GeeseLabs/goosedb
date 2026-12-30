@@ -108,9 +108,18 @@ impl std::fmt::Debug for ControlPlaneConfig {
     }
 }
 
+impl ControlPlaneConfig {
+    /// Builds default configuration sized against an explicit [`goose_ir::GlobalContext`].
+    pub fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        Self {
+            num_threads: host.available_parallelism(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ControlPlaneConfig {
     fn default() -> Self {
-        let cpus = goose_ir::GlobalContext::current().available_parallelism();
         Self {
             allow_local_paths: false,
             allowed_local_roots: Vec::new(),
@@ -119,7 +128,7 @@ impl Default for ControlPlaneConfig {
             mode: "serve".into(),
             coordinator_advertise_host: None,
             scale_out_threshold_bytes: DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
-            num_threads: cpus,
+            num_threads: 0,
             max_history: 200,
             warehouse_dir: None,
             warehouse_location: None,

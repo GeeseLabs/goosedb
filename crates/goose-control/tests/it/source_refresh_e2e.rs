@@ -228,7 +228,8 @@ async fn planning_phases_report_refresh_lease_and_planner_time_separately() {
             .monotonic_clock(clock.clone())
             .build();
         let _context = context.enter();
-        let control = ControlPlane::new(ControlPlaneConfig::default());
+        let control =
+            ControlPlane::new(ControlPlaneConfig::default()).with_global_context(context.clone());
         register(&control, endpoint, 1);
         let guard = control
             .cluster

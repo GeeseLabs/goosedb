@@ -210,7 +210,7 @@ pub(crate) async fn route(
     };
     let id = format!(
         "upl_{}",
-        crate::jobs::new_job_id().trim_start_matches("job_")
+        control.history.next_id().trim_start_matches("job_")
     );
     let (tx, rx) = goose_io::bounded_io_channel(2);
     let input = Input {
@@ -219,7 +219,9 @@ pub(crate) async fn route(
         eof: false,
     };
     let (ctrl, key, fmt) = (control.clone(), id.clone(), format.clone());
-    let stage = crate::spawn_blocking(move || ctrl.jobs.stage_upload(&ctrl, &key, &fmt, input));
+    let stage = crate::spawn_blocking(&control.global, move || {
+        ctrl.jobs.stage_upload(&ctrl, &key, &fmt, input)
+    });
     let received = receive(req, socket, prefix, length, limit, tx).await;
     let result = stage.await;
     let (bytes, sha256) = match received {
@@ -250,10 +252,12 @@ pub(crate) async fn route(
     }
     upload.sha256 = sha256.clone();
     let expires = upload.expires;
-    if let Err(e) = jobs
-        .uploads
-        .publish(id.clone(), upload, jobs.options.max_cached_result_bytes)
-    {
+    if let Err(e) = jobs.uploads.publish(
+        &control.global,
+        id.clone(),
+        upload,
+        jobs.options.max_cached_result_bytes,
+    ) {
         return HttpOut::error(&e);
     }
     HttpOut::json(

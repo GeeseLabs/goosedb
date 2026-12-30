@@ -375,7 +375,7 @@ async fn route_authorized_request(
     control: &ControlPlane,
     upload: Option<(&mut TcpStream, Vec<u8>)>,
 ) -> HttpOut {
-    let started_ns = crate::cluster::monotonic_now_ns();
+    let started_ns = control.global.monotonic_ns();
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with(WORKER_PREFIX);

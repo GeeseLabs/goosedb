@@ -173,7 +173,10 @@ pub async fn accept_worker_channel_with_timeouts(
         return Err(err);
     }
 
-    let queue = BoundedWsQueue::new(timeouts.outbound_queue_capacity);
+    let queue = BoundedWsQueue::new(
+        Arc::clone(&control.global),
+        timeouts.outbound_queue_capacity,
+    );
     let closed = Arc::new(AtomicBool::new(false));
     let send_tx = bounded_tunnel_sender(
         Arc::clone(&queue),

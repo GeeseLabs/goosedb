@@ -150,6 +150,22 @@ impl WorkerChannelClient {
         cfg: &WorkerChannelConfig,
         timeouts: WorkerChannelTimeouts,
     ) -> exn::Result<Self, ControlError> {
+        Self::connect_with_global(
+            worker,
+            cfg,
+            timeouts,
+            Arc::clone(goose_ir::GlobalContext::global()),
+        )
+        .await
+    }
+
+    /// Connects outbound using an explicit [`goose_ir::GlobalContext`] for timers and cancel pools.
+    pub async fn connect_with_global(
+        worker: &WorkerNode,
+        cfg: &WorkerChannelConfig,
+        timeouts: WorkerChannelTimeouts,
+        global: Arc<goose_ir::GlobalContext>,
+    ) -> exn::Result<Self, ControlError> {
         let base = cfg.coordinator_url.trim_end_matches('/');
         let channel_url = format!("{base}/api/v1/internal/worker/channel");
         let auth_header = cfg.auth_token.as_deref().map(|t| format!("Bearer {t}"));
@@ -217,7 +233,7 @@ impl WorkerChannelClient {
             )),
         };
 
-        let queue = BoundedWsQueue::new(timeouts.outbound_queue_capacity);
+        let queue = BoundedWsQueue::new(Arc::clone(&global), timeouts.outbound_queue_capacity);
         let closed = Arc::new(AtomicBool::new(false));
         let heartbeat_waiters: Arc<Mutex<HeartbeatWaiterState>> =
             Arc::new(Mutex::new(HeartbeatWaiterState::default()));
@@ -232,7 +248,6 @@ impl WorkerChannelClient {
         let dispatcher = Arc::new(worker.tunnel_dispatcher(send_tx));
         let dispatcher_close_lock = Arc::new(Mutex::new(()));
 
-        let global = goose_ir::GlobalContext::current();
         let writer_waiters = Arc::clone(&heartbeat_waiters);
         let writer_task = spawn_ws_writer_loop(
             writer,

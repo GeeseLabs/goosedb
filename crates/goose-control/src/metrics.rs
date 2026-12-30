@@ -35,7 +35,11 @@ impl ControlPlane {
             .into_iter()
             .filter_map(|w| w.cache.map(|s| (w.worker_id, s)))
             .collect::<BTreeMap<_, _>>();
-        serde_json::json!({"coordinator":goose_io::caching::process_stats(),"workers":workers})
+        let io = goose_io::IoGlobalContext::of(&self.global);
+        serde_json::json!({
+            "coordinator": goose_io::caching::process_stats_in(&io),
+            "workers": workers,
+        })
     }
 }
 
@@ -80,9 +84,13 @@ impl goose_ir::runtime::Service for crate::local_admission::LocalAdmission {
     const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.admission;
 }
 
-pub(crate) fn record_worker_cpu(tenant: &goose_ir::TenantTag, ns: u64) {
-    let cpu = goose_ir::GlobalContext::current()
-        .extension_or_init(|_| WorkerCpu(parking_lot::Mutex::new(goose_ir::WfqClock::new(0))));
+pub(crate) fn record_worker_cpu(
+    host: &goose_ir::GlobalContext,
+    tenant: &goose_ir::TenantTag,
+    ns: u64,
+) {
+    let cpu =
+        host.extension_or_init(|_| WorkerCpu(parking_lot::Mutex::new(goose_ir::WfqClock::new(0))));
     let mut clock = cpu.0.lock();
     clock.activate(tenant);
     clock.charge(tenant, ns);
@@ -125,17 +133,18 @@ pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilizati
         }
         r
     }
-    for s in goose_io::IoGlobalContext::current().weighted_io.snapshot() {
+    let host = cluster.global_context();
+    for s in goose_io::IoGlobalContext::of(&host).weighted_io.snapshot() {
         let r = row(&mut rows, &s);
         r.active_io_permits = r.active_io_permits.saturating_add(s.active_refs as u64);
         r.cumulative_io_bytes = r.cumulative_io_bytes.saturating_add(s.total_cost);
     }
-    for s in goose_exec::pool::MorselThreadPool::global().snapshot() {
+    for s in goose_exec::pool::MorselThreadPool::for_host(&host).snapshot() {
         let r = row(&mut rows, &s);
         r.active_cpu_tasks = r.active_cpu_tasks.saturating_add(s.active_refs as u64);
         r.cumulative_cpu_ms += s.total_cost as f64 / 1_000_000.0;
     }
-    if let Some(cpu) = goose_ir::GlobalContext::current().extension::<WorkerCpu>() {
+    if let Some(cpu) = host.extension::<WorkerCpu>() {
         for s in cpu.0.lock().snapshot() {
             row(&mut rows, &s).cumulative_cpu_ms += s.total_cost as f64 / 1_000_000.0;
         }

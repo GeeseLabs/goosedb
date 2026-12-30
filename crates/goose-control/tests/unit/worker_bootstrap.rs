@@ -24,13 +24,11 @@ fn explicit_loopback_advertises_the_configured_host() {
         let host = goose_ir::GlobalContext::isolated()
             .env("POD_IP", configured)
             .build();
-        let _scope = host.enter();
-        assert_eq!(detect_advertise_host(None), expected);
+        assert_eq!(detect_advertise_host_for_host(&host, None), expected);
     }
     let host = goose_ir::GlobalContext::isolated().build();
-    let _scope = host.enter();
     assert_eq!(
-        detect_advertise_host(Some("::ffff:127.0.0.1".parse().unwrap())),
+        detect_advertise_host_for_host(&host, Some("::ffff:127.0.0.1".parse().unwrap())),
         "127.0.0.1"
     );
 }

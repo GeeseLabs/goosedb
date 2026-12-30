@@ -47,6 +47,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use serde_json::Value;
 
 pub use self::auth::AuthState;
@@ -55,10 +56,12 @@ pub use self::auth::BearerToken;
 pub use self::auth::ClusterTokens;
 #[cfg(feature = "test-utils")]
 pub use self::id::CROCKFORD_FOR_TEST;
+pub use self::id::JobIdGenerator;
 use self::id::encode_job_id;
 pub use self::id::is_valid_job_id;
 pub(crate) use self::id::job_epoch;
 pub use self::id::new_job_id;
+pub use self::id::new_job_id_for_host;
 pub(crate) use self::id::resume_after;
 pub use self::params::bind_params;
 pub(crate) use self::pool::ControlPool;
@@ -95,19 +98,21 @@ pub(crate) use self::types::SessionNamespace;
 pub(crate) use self::types::SubmissionOptions;
 pub use self::types::default_max_concurrent_jobs;
 pub use self::types::default_max_input_bytes;
+pub use self::types::default_max_input_bytes_for_host;
 pub use self::types::default_max_queued_jobs;
 pub(crate) use self::types::is_stream_result_mode;
 pub(crate) use self::types::normalize_result_mode;
 pub use self::uploads::StreamingSha256;
 use crate::ControlError;
 use crate::ControlPlane;
-use crate::now_epoch_ms;
 
 pub(crate) const IDEMPOTENCY_MISMATCH: &str = "Idempotency key already binds a different request";
 pub(crate) const UNATTACHED: &str = "Result stream was not attached in time";
 pub(crate) const CANCELLED: &str = "Job cancelled";
 
 pub struct JobManager {
+    global: RwLock<Arc<goose_ir::GlobalContext>>,
+    ids: Arc<JobIdGenerator>,
     pub(crate) submitted_jobs: AtomicU64,
     pub(crate) rejected_jobs: AtomicU64,
     max_concurrent_jobs: usize,
@@ -134,12 +139,26 @@ fn runtime() -> tokio::runtime::Handle {
 
 impl JobManager {
     pub fn in_memory(store: Arc<dyn JobStore>) -> Self {
-        let options = JobOptions::default();
+        Self::in_memory_with_global(
+            store,
+            Arc::clone(goose_ir::GlobalContext::global()),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn in_memory_with_global(
+        store: Arc<dyn JobStore>,
+        global: Arc<goose_ir::GlobalContext>,
+        ids: Arc<JobIdGenerator>,
+    ) -> Self {
+        let options = JobOptions::for_host(&global);
         let results = Results::memory(
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         );
         Self::with_results(
+            global,
+            ids,
             store,
             options,
             results,
@@ -150,6 +169,20 @@ impl JobManager {
     }
 
     pub fn new(store: Arc<dyn JobStore>, options: JobOptions) -> exn::Result<Self, ControlError> {
+        Self::new_with_global(
+            store,
+            options,
+            Arc::clone(goose_ir::GlobalContext::global()),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn new_with_global(
+        store: Arc<dyn JobStore>,
+        options: JobOptions,
+        global: Arc<goose_ir::GlobalContext>,
+        ids: Arc<JobIdGenerator>,
+    ) -> exn::Result<Self, ControlError> {
         let tier = options.job_store_tier;
         JobStoreTier::resolve(
             tier.as_str(),
@@ -186,13 +219,20 @@ impl JobManager {
                 )
                 .map_err(ControlError::from_io)?,
             );
-            let held = lease::StateLease::acquire(remote.clone(), root, coordinator_id.clone())?;
+            let held = lease::StateLease::acquire(
+                Arc::clone(&global),
+                remote.clone(),
+                root,
+                coordinator_id.clone(),
+            )?;
             held.watch(options.lease_check_interval);
             lease = Some(held);
             results.remote = Some(remote);
             results.lease = lease.clone();
         }
         Ok(Self::with_results(
+            global,
+            ids,
             store,
             options,
             results,
@@ -202,7 +242,22 @@ impl JobManager {
         ))
     }
 
+    pub(crate) fn global_context(&self) -> Arc<goose_ir::GlobalContext> {
+        Arc::clone(&self.global.read())
+    }
+
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        self.exec_pool.set_global_context(Arc::clone(&global));
+        *self.global.write() = global;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wires pre-validated store, results, uploads, and optional remote lease"
+    )]
     fn with_results(
+        global: Arc<goose_ir::GlobalContext>,
+        ids: Arc<JobIdGenerator>,
         hot: Arc<dyn JobStore>,
         options: JobOptions,
         results: Results,
@@ -210,6 +265,7 @@ impl JobManager {
         coordinator_id: String,
         lease: Option<Arc<lease::StateLease>>,
     ) -> Self {
+        hot.adopt_host_capacity(options.memory_job_store_capacity(&global));
         let results = Arc::new(results);
         let store: Arc<dyn JobStore> = match (&results.remote, &lease) {
             (Some(remote), Some(lease)) => Arc::new(store::ObjectStoreJobStore {
@@ -221,9 +277,12 @@ impl JobManager {
             }),
             _ => hot.clone(),
         };
-        let max_concurrent_jobs = options.effective_max_concurrent_jobs();
-        let max_queued_jobs = options.effective_max_queued_jobs();
+        let max_concurrent_jobs = options.effective_max_concurrent_jobs_for_host(&global);
+        let max_queued_jobs = options.effective_max_queued_jobs_for_host(&global);
+        let exec_pool = QueryExecutionPool::new(Arc::clone(&global), max_concurrent_jobs);
         Self {
+            global: RwLock::new(global),
+            ids,
             store,
             hot,
             options,
@@ -234,7 +293,7 @@ impl JobManager {
             rejected_jobs: AtomicU64::new(0),
             max_concurrent_jobs,
             max_queued_jobs,
-            exec_pool: QueryExecutionPool::new(max_concurrent_jobs),
+            exec_pool,
             coordinator_id,
             active: Mutex::default(),
             preflight_finished: parking_lot::Condvar::new(),
@@ -265,7 +324,7 @@ impl JobManager {
         let _reset = PruneReset(&self.prune_in_flight);
         self.last_prune_ms.store(now_ms.max(1), Ordering::Relaxed);
         self.results.prune_expired_files(&*self.store);
-        self.uploads.prune();
+        self.uploads.prune(&control.global);
     }
 
     pub fn max_concurrent_jobs(&self) -> usize {
@@ -360,7 +419,7 @@ impl JobManager {
         // taking the active lock.
         let id = match &self.lease {
             Some(lease) => encode_job_id(u128::from(lease.next_id()?)),
-            None => control.history.next_id(),
+            None => self.ids.next(&control.global),
         };
         let mut active = self.active.lock();
         if let Some(key) = &req.idempotency_key {
@@ -391,7 +450,7 @@ impl JobManager {
         if control.is_draining() {
             exn::bail!(ControlError::transport("Coordinator is draining"));
         }
-        let mut job = JobRecord::new(id, req);
+        let mut job = JobRecord::new(id, req, &control.global);
         job.state_id = self.state_id().map(str::to_owned);
         job.owner_subject = control.principal.subject.clone();
         let streaming = result_mode.is_stream();
@@ -563,7 +622,7 @@ impl JobManager {
         reservation.published = true;
         let timeout = deadline.remaining_ms();
         let Some(prepared) = prepared.filter(|_| timeout != Some(0)) else {
-            job.finish_with_error(&StopReason::Timeout.error(), None);
+            job.finish_with_error(&control.global, &StopReason::Timeout.error(), None);
             self.store.update(&job)?;
             return Ok((job, None));
         };
@@ -648,10 +707,11 @@ impl JobManager {
             removed_task = self.exec_pool.cancel_queued(id);
         }
         if removed_task.is_some() {
+            let host = self.global_context();
             a.stop_timers();
-            a.observe_pool_wait(&mut job.progress);
+            a.observe_pool_wait(&host, &mut job.progress);
             a.pool_wait_ns = None;
-            job.finish_with_error(&reason.error(), None);
+            job.finish_with_error(&host, &reason.error(), None);
         }
         drop(active);
         self.exec_pool.wake_all();
@@ -677,7 +737,8 @@ impl JobManager {
     pub(crate) fn live_record(&self, mut job: JobRecord) -> JobRecord {
         if !job.state.terminal() {
             if let Some(active) = self.active.lock().get(&job.job_id) {
-                active.observe_pool_wait(&mut job.progress);
+                let host = self.global_context();
+                active.observe_pool_wait(&host, &mut job.progress);
                 job.observe_scan(&active.budget);
             } else if let Some(finished) = self.hot.get(&job.job_id) {
                 // Publication can complete after the caller reads the running record.

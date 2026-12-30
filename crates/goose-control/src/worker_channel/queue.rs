@@ -120,14 +120,16 @@ struct BoundedWsQueueState {
 /// replies) ahead of backpressured bulk data frames so control/liveness traffic never starves
 /// or deadlocks `reader_task`.
 pub(crate) struct BoundedWsQueue {
+    global: Arc<goose_ir::GlobalContext>,
     capacity: usize,
     state: Mutex<BoundedWsQueueState>,
     space_available_sync: Condvar,
 }
 
 impl BoundedWsQueue {
-    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+    pub(crate) fn new(global: Arc<goose_ir::GlobalContext>, capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            global,
             capacity: capacity.max(1),
             state: Mutex::new(BoundedWsQueueState {
                 pending_pong: None,
@@ -202,8 +204,8 @@ impl BoundedWsQueue {
     }
 
     fn push_data_blocking(&self, msg: OutboundWs, timeout: Duration) -> bool {
-        let clock = goose_ir::GlobalContext::current();
-        let deadline_ns = clock
+        let deadline_ns = self
+            .global
             .monotonic_ns()
             .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
         let mut st = self.state.lock();
@@ -216,7 +218,7 @@ impl BoundedWsQueue {
                 Self::wake_pop_waiter(&mut st.pop_waiter);
                 return true;
             }
-            let now_ns = clock.monotonic_ns();
+            let now_ns = self.global.monotonic_ns();
             if now_ns >= deadline_ns {
                 self.close_abort_locked(&mut st);
                 return false;
