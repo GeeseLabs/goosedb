@@ -167,6 +167,25 @@ fn rewrite<'a>(
     if edits.is_empty() {
         return Ok(BoundSql::borrowed(sql));
     }
+    // A client-side literal substitution must obey the same view rule as SqlBinder.
+    for range in crate::split_sql_statement_ranges(sql) {
+        if !crate::binder::first_word(&sql[range.clone()]).eq_ignore_ascii_case("create") {
+            continue;
+        }
+        let index = edits.partition_point(|(_, span)| span.start < range.start);
+        if edits
+            .get(index)
+            .is_some_and(|(_, span)| span.start < range.end)
+            && matches!(
+                crate::syntax::parse(&sql[range]),
+                Ok(crate::syntax::ast::Statement::CreateView(_))
+            )
+        {
+            exn::bail!(SqlError::invalid_sql(
+                "View definitions cannot contain parameters"
+            ));
+        }
+    }
     output.push_str(&sql[copied..]);
     Ok(BoundSql {
         sql: output.into(),

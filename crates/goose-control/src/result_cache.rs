@@ -32,7 +32,6 @@ pub(crate) use self::probe::CacheProbeContext;
 pub(crate) use self::probe::extract_cache_probe;
 pub(crate) use self::probe::local_goose_revision;
 pub use self::probe::plan_is_deterministic;
-pub use self::probe::sql_contains_nondeterministic_token;
 
 pub const DEFAULT_RESULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_RESULT_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;

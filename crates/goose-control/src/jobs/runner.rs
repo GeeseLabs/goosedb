@@ -447,12 +447,6 @@ impl JobManager {
                 .map(str::to_owned);
             session.set_current_user(effective_user);
             session.set_write_origin(req.write_origin.clone());
-            session.set_commit_idempotency_key(
-                req.idempotency_key
-                    .as_deref()
-                    .filter(|key| !key.is_empty())
-                    .map(str::to_owned),
-            );
             if let Some(mode) = req.stage_execution_mode {
                 session.set_stage_execution_mode(mode);
             }
@@ -709,6 +703,8 @@ impl JobManager {
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
         let deadline_scope = deadline.enter();
         let deadline = goose_vector::QueryDeadline::current();
+        let mut committed = false;
+        let mut last_sink = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if deadline.remaining_ms() == Some(0) {
                 exn::bail!(StopReason::Timeout.error());
@@ -726,24 +722,34 @@ impl JobManager {
                 budget.register_scan_plan(|| None);
             }
             let _scan = budget.enter();
-            let execute = |&(offset, statement): &(usize, &str), rows, query_id: &str| {
-                control
-                    .execute_sql_with_job(
-                        query_id,
-                        statement,
-                        rows,
-                        Some(flag.clone()),
-                        limit,
-                        Some(id),
-                    )
-                    .map_err(|e| ControlError::in_script(e, &bound, offset))
-            };
+            let mut execute =
+                |ordinal: usize, &(offset, statement): &(usize, &str), rows, query_id: &str| {
+                    let key = req.storage_key(&control.principal.subject, ordinal);
+                    control
+                        .catalog
+                        .write_state()
+                        .session
+                        .set_commit_idempotency_key(key);
+                    let response = control
+                        .execute_sql_with_job(
+                            query_id,
+                            statement,
+                            rows,
+                            Some(flag.clone()),
+                            limit,
+                            Some(id),
+                        )
+                        .map_err(|e| ControlError::in_script(e, &bound, offset))?;
+                    committed |= response.committed;
+                    if response.sink_summary.is_some() {
+                        last_sink = response.sink_summary.clone();
+                    }
+                    Ok::<_, exn::Exn<ControlError>>(response)
+                };
             // Give each history entry its own cursor. The final query shares the job ID.
             let mut sources = Vec::new();
-            let mut prelude_committed = false;
-            for statement in prelude {
-                let response = execute(statement, Some(0), &control.history.next_id())?;
-                prelude_committed |= response.committed;
+            for (ordinal, statement) in prelude.iter().enumerate() {
+                let response = execute(ordinal, statement, Some(0), &control.history.next_id())?;
                 sources.extend(response.referenced_tables.unwrap_or_default());
             }
             if capture_final_read
@@ -756,11 +762,11 @@ impl JobManager {
                     attempt: None,
                 };
             }
-            let result = execute(last, max_rows, id);
+            let result = execute(prelude.len(), last, max_rows, id);
             // Drop an unpublished writer before waiters observe cancellation or failure.
             let attempt = self.take_attempt(id);
             let mut q = result?;
-            q.committed |= prelude_committed;
+            q.committed = committed;
             q.referenced_tables.get_or_insert_default().extend(sources);
             let mut bytes = q.batches.iter().map(|b| b.logical_byte_size()).sum();
             let uri = if let Some(stream) = &live {
@@ -849,6 +855,7 @@ impl JobManager {
         drop(active);
         // A queued cancellation already published the terminal record.
         let cancelled_while_queued = r.state.terminal();
+        r.committed = committed;
         let answer = match result {
             _ if cancelled_while_queued => Err(exn::Exn::new(
                 reason.unwrap_or(StopReason::Cancelled).error(),
@@ -898,6 +905,7 @@ impl JobManager {
                 Ok(q)
             }
             other => {
+                r.sink_summary = last_sink;
                 let err = if let Some(reason) = reason {
                     exn::Exn::new(reason.error())
                 } else if let Err(e) = other {
@@ -911,6 +919,16 @@ impl JobManager {
                     query_id: Some(id.to_string()),
                     ..Default::default()
                 });
+                let err = if committed {
+                    report.retryable = false;
+                    let failure = (*err)
+                        .clone()
+                        .with_report(report.clone())
+                        .with_hint("A statement committed. Check its effects before retrying.");
+                    err.raise(failure)
+                } else {
+                    err
+                };
                 r.finish_with_error(&err, Some(report));
                 Err(err)
             }

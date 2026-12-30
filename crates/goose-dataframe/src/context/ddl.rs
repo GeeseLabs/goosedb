@@ -379,7 +379,12 @@ impl SessionContext {
         }
         self.storage_committed(location);
         if options.iceberg_catalog.is_none() {
-            self.refresh_iceberg_table(name, location, creds, options.explicit_location)?;
+            Self::after_commit(self.refresh_iceberg_table(
+                name,
+                location,
+                creds,
+                options.explicit_location,
+            ));
         }
         Ok(format!("Created table '{name}' at {location}"))
     }
@@ -668,6 +673,15 @@ impl SessionContext {
         })
     }
 
+    pub(super) fn after_commit(refresh: exn::Result<(), DataFrameError>) {
+        if let Err(error) = refresh {
+            goose_io::execution_log::warn_message(
+                "catalog_refresh_failed",
+                &goose_io::redact_uri_in_text(&error.message),
+            );
+        }
+    }
+
     pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
         let location = &spec.target_path;
         let named = self.sink_registration_name(spec).map(|name| {
@@ -681,7 +695,7 @@ impl SessionContext {
         let canonical_name = named.as_ref().map(|(name, _)| *name);
         if let Some((name, origin)) = named {
             self.pending_tables.write().insert(name.to_owned(), None);
-            self.reopen_sink(
+            Self::after_commit(self.reopen_sink(
                 name,
                 SinkTableTarget {
                     path: location.clone(),
@@ -690,11 +704,11 @@ impl SessionContext {
                     options: spec.options.clone(),
                 },
                 origin,
-            )?;
+            ));
         }
         for (alias, target) in aliases {
             if canonical_name != Some(alias.as_str()) {
-                self.reopen_sink(&alias, target, SinkOrigin::Explicit)?;
+                Self::after_commit(self.reopen_sink(&alias, target, SinkOrigin::Explicit));
             }
         }
         Ok(())

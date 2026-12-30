@@ -397,7 +397,7 @@ impl SqlBinder<'_> {
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         let schema = self
             .provider
-            .table_scan_schema_checked(&name)?
+            .binding_schema(&name, true, self)?
             .or_else(|| crate::binder::show::system_table_schema(&name))
             .ok_or_else(|| {
                 SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
@@ -937,7 +937,7 @@ impl SqlBinder<'_> {
                 for candidate in relation_candidates(&raw_name, &lower) {
                     if let Some(schema) = self
                         .provider
-                        .table_schema_checked(candidate)?
+                        .binding_schema(candidate, false, self)?
                         .or_else(|| crate::binder::show::system_table_schema(candidate))
                     {
                         resolved = Some((candidate.to_owned(), schema));

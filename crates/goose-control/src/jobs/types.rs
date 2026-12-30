@@ -275,6 +275,17 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
 }
 
 impl JobRequest {
+    pub(super) fn storage_key(&self, subject: &str, ordinal: usize) -> Option<String> {
+        let key = self.idempotency_key.as_deref().filter(|k| !k.is_empty())?;
+        let mut hash = blake3::Hasher::new_derive_key("goose.job.statement.v1");
+        for part in [self.tenant.id(), subject, key] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        hash.update(&(ordinal as u64).to_le_bytes());
+        Some(hash.finalize().to_hex().to_string())
+    }
+
     pub(crate) fn with_remote_workspace(
         mut self,
         value: Option<Box<serde_json::value::RawValue>>,
@@ -442,6 +453,9 @@ pub struct JobRecord {
     pub pruned_files: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_counts_incomplete: bool,
+    /// A statement committed, even if a later statement or result publication failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub committed: bool,
     /// Whether the final statement was answered from the coordinator result cache.
     #[serde(default)]
     pub result_cache_hit: bool,
@@ -493,7 +507,9 @@ impl JobRecord {
     }
 
     pub(super) fn can_rebind(&self) -> bool {
-        !self.recovered_interrupted
+        !self.committed
+            && self.sink_summary.is_none()
+            && !self.recovered_interrupted
             && !self.publication_uncertain
             && matches!(self.state, JobState::Failed | JobState::Cancelled)
     }
@@ -535,7 +551,7 @@ impl JobRecord {
     ) -> QueryExecutionResponse {
         QueryExecutionResponse {
             referenced_tables: None,
-            committed: self.sink_summary.is_some(),
+            committed: self.committed || self.sink_summary.is_some(),
             query_id: self.job_id,
             routing_mode: self.routing_mode.unwrap_or(RoutingMode::LocalScaleUp),
             wall_ms: self.wall_ms,
@@ -602,6 +618,7 @@ impl JobRecord {
             physical_plan: None,
             rbo_trace: Vec::new(),
             profile: None,
+            committed: false,
             sink_summary: None,
             encode_report: None,
             result_uri: None,

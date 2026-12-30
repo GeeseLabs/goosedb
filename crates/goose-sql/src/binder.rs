@@ -300,6 +300,20 @@ pub trait SchemaProvider {
         goose_ir::SinkSpec::memory_location(name)
     }
 
+    /// Resolve a named scan using the current statement's view bindings.
+    fn binding_schema(
+        &self,
+        name: &str,
+        scan: bool,
+        _binder: &SqlBinder<'_>,
+    ) -> exn::Result<Option<Schema>, SqlError> {
+        if scan {
+            self.table_scan_schema_checked(name)
+        } else {
+            self.table_schema_checked(name)
+        }
+    }
+
     /// Expand catalog views after binding, sharing the statement clock across definitions.
     fn expand_views(
         &self,
@@ -599,7 +613,15 @@ pub(super) enum InsertCsvHint {
     ByPosition(Vec<goose_ir::DataType>),
 }
 
+#[derive(Default)]
+struct ViewBindings {
+    // Canonical name to definition index and longest dependency path.
+    bound: std::collections::HashMap<String, (usize, usize)>,
+    definitions: Vec<goose_ir::CteDef>,
+}
+
 pub struct SqlBinder<'a> {
+    views: std::rc::Rc<std::cell::RefCell<ViewBindings>>,
     params: Option<&'a std::collections::HashMap<&'a str, &'a ScalarValue>>,
     provider: &'a dyn SchemaProvider,
     named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
@@ -629,6 +651,7 @@ impl<'a> SqlBinder<'a> {
             outer_scopes: Vec::new(),
             explain_only: false,
             sample_fallback_dataset: None,
+            views: Default::default(),
             statement_time: Default::default(),
             folded_relation: Default::default(),
             session_dependent: Default::default(),
@@ -700,6 +723,7 @@ impl<'a> SqlBinder<'a> {
             outer_scopes: self.outer_scopes.clone(),
             explain_only: self.explain_only,
             sample_fallback_dataset: self.sample_fallback_dataset.clone(),
+            views: self.views.clone(),
             statement_time: std::rc::Rc::clone(&self.statement_time),
             folded_relation: self.folded_relation.clone(),
             session_dependent: self.session_dependent.clone(),
@@ -716,6 +740,7 @@ impl<'a> SqlBinder<'a> {
     }
 
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
+        self.views = Default::default();
         self.statement_time.set(None);
         self.folded_relation.set(false);
         self.session_dependent.set(false);
@@ -754,11 +779,37 @@ impl<'a> SqlBinder<'a> {
         &self.current_user
     }
 
+    pub fn evaluated_statement_clock(&self) -> bool {
+        self.statement_time.get().is_some()
+    }
+
+    pub fn has_bound_view(&self, key: &str) -> bool {
+        self.views.borrow().bound.contains_key(key)
+    }
+
+    pub fn bound_view(&self, key: &str) -> Option<(u64, Schema, usize)> {
+        let views = self.views.borrow();
+        let &(index, depth) = views.bound.get(key)?;
+        let def = &views.definitions[index];
+        Some((def.id, def.plan.schema(), depth))
+    }
+
+    pub fn record_view(&self, key: String, depth: usize, def: goose_ir::CteDef) {
+        let mut views = self.views.borrow_mut();
+        let index = views.definitions.len();
+        views.bound.insert(key, (index, depth));
+        views.definitions.push(def);
+    }
+
+    pub fn take_view_definitions(&self) -> Vec<goose_ir::CteDef> {
+        self.views.take().definitions
+    }
+
     /// A folded lookup or session-dependent expression (`current_user`, `current_database`,
     /// `current_schema`, `current_setting`, etc.) depends on runtime session state. Rebind such
     /// views on every use rather than caching a startup literal.
     pub fn view_plan_cacheable(&self) -> bool {
-        self.statement_time.get().is_none()
+        !self.evaluated_statement_clock()
             && !self.folded_relation.get()
             && !self.session_dependent.get()
     }
@@ -880,6 +931,15 @@ impl<'a> SqlBinder<'a> {
                 )?;
                 let span = view.query_sql_span;
                 let query_sql = sql[span.start..span.end].trim().to_owned();
+                if goose_parser::lex(&query_sql)
+                    .map_err(SqlError::from_parse)?
+                    .iter()
+                    .any(|t| t.kind == goose_parser::Kind::Parameter)
+                {
+                    exn::bail!(SqlError::invalid_sql(
+                        "View definitions cannot contain parameters"
+                    ));
+                }
                 let name = alter::declared_parts(&view.name)?.join(".");
                 let columns = view
                     .columns
@@ -1080,7 +1140,7 @@ impl<'a> SqlBinder<'a> {
     }
 }
 
-fn first_word(sql: &str) -> &str {
+pub(crate) fn first_word(sql: &str) -> &str {
     crate::strip_leading_sql_comments(sql)
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()

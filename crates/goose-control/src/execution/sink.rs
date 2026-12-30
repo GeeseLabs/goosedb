@@ -41,7 +41,6 @@ pub(crate) struct SinkRegistration {
 pub(super) struct CatalogSinkCommitter {
     pub(super) control: ControlPlane,
     pub(super) update: Option<Box<SinkRegistration>>,
-    pub(super) refresh_error: parking_lot::Mutex<Option<exn::Exn<ControlError>>>,
     pub(super) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -87,12 +86,7 @@ impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
         self.control
             .publish_storage_changes([config.target_location()]);
         if let Some(update) = &self.update {
-            // The executor must disarm its staging cleanup once storage has committed,
-            // even if reopening the published table fails.
-            *self.refresh_error.lock() = self
-                .control
-                .register_committed_sink((**update).clone())
-                .err();
+            self.control.register_committed_sink((**update).clone());
         }
         Ok(summary)
     }
@@ -208,10 +202,18 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(super) fn register_committed_sink(
-        &self,
-        sink: SinkRegistration,
-    ) -> exn::Result<(), ControlError> {
+    pub(super) fn register_committed_sink(&self, sink: SinkRegistration) {
+        // Publication already advanced the storage epoch. Leave the reader epoch
+        // behind on failure so the next statement retries the refresh.
+        if let Err(error) = self.refresh_sink(sink) {
+            log::warn!(
+                "Sink committed but catalog refresh failed: {}",
+                goose_io::redact_uri_in_text(&error.message)
+            );
+        }
+    }
+
+    fn refresh_sink(&self, sink: SinkRegistration) -> exn::Result<(), ControlError> {
         let staged =
             ControlCatalog::from_session(self.catalog.read_session().registration_context());
         let mut changes = if sink.format == SinkFormat::Goose {
@@ -225,19 +227,14 @@ impl ControlPlane {
         };
         if let Some(name) = sink.table_name {
             let explicit_location = sink.options.explicit_location;
-            let mut record = staged
-                .register_sink_location_with_options(
-                    name,
-                    &sink.target_location,
-                    sink.format,
-                    sink.partition_by,
-                    sink.credentials,
-                    sink.options,
-                )
-                .map_err(|e| {
-                    let msg = format!("Sink committed but catalog refresh failed: {e}");
-                    e.raise(ControlError::internal(msg))
-                })?;
+            let mut record = staged.register_sink_location_with_options(
+                name,
+                &sink.target_location,
+                sink.format,
+                sink.partition_by,
+                sink.credentials,
+                sink.options,
+            )?;
             record.sink_options.explicit_location = explicit_location;
             changes.records.push(record);
         }
@@ -308,7 +305,6 @@ impl ControlPlane {
             Arc::new(CatalogSinkCommitter {
                 control: self.clone(),
                 update: post.take(),
-                refresh_error: Default::default(),
                 cancel,
             })
         });

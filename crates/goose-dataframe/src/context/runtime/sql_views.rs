@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use goose_io::iceberg::CreateViewRequest;
 use goose_io::iceberg::ReplaceViewRequest;
 use goose_io::iceberg::ViewMetadata;
@@ -148,6 +151,27 @@ impl Store {
             }
         }
     }
+}
+
+struct ViewDefinition {
+    key: String,
+    sql: String,
+    database: Option<String>,
+    namespace: Option<String>,
+    temporary: bool,
+    columns: Option<(Vec<String>, bool)>,
+}
+
+#[derive(Default)]
+pub(super) struct ViewWalk {
+    active: HashSet<String>,
+    failed: HashMap<String, DataFrameError>,
+}
+
+struct ViewFrame {
+    view: ViewDefinition,
+    pending: Vec<String>,
+    dependencies: Vec<(String, String)>,
 }
 
 pub(in crate::context) struct CatalogViewProperties {
@@ -316,13 +340,7 @@ impl SessionContext {
         }
         Ok(out)
     }
-    fn checked_view_plan(
-        &self,
-        name: &str,
-        sql: &str,
-        temporary: bool,
-        binder: Option<&SqlBinder<'_>>,
-    ) -> exn::Result<LogicalPlan, DataFrameError> {
+    fn view_sources(&self, sql: &str, temporary: bool) -> exn::Result<Vec<String>, DataFrameError> {
         if sql.trim().is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Missing view query SQL"));
         }
@@ -332,7 +350,7 @@ impl SessionContext {
         .map_err(DataFrameError::from_sql)?;
         let allow_local = temporary && self.temp_view_allows_local_sources();
         if !allow_local {
-            for source in sources.sources {
+            for source in &sources.sources {
                 if match source {
                     StatementSource::Local => true,
                     StatementSource::Table(parts) => {
@@ -349,25 +367,23 @@ impl SessionContext {
                 }
             }
         }
-        let plan = match binder {
-            Some(binder) => self.bind_view_query(name, sql, binder)?,
-            None => self.bind_view_query(name, sql, &SqlBinder::new(self))?,
-        };
-        for source in plan.referenced_tables() {
-            if self.registered_source(&source).is_none()
-                && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&source)
-            {
-                let qualified = match ns {
-                    Some(n) => format!("{}.{n}.{leaf}", m.alias),
-                    None => format!("{}.{leaf}", m.alias),
-                };
-                if !self.visible_table(&qualified) {
-                    exn::bail!(DataFrameError::access_denied("View source access denied"));
+        Ok(sources
+            .sources
+            .into_iter()
+            .filter_map(|source| match source {
+                StatementSource::Table(parts) => Some(parts.join(".")),
+                _ => None,
+            })
+            .flat_map(|name| {
+                if self.workspace_view_schema(&name).is_some() {
+                    self.relation_sources(&name)
+                } else {
+                    vec![name]
                 }
-            }
-        }
-        Ok(plan)
+            })
+            .collect())
     }
+
     pub(in crate::context) fn catalog_definition(
         &self,
         name: &str,
@@ -378,73 +394,73 @@ impl SessionContext {
         };
         let namespace = directory_table_id(ns, leaf).namespace.join("\x1f");
         let key = format!("{}.{namespace}.{leaf}", m.alias);
-        let child = self.view_scope(&key, Some(m.alias.clone()), Some(namespace), true, None)?;
-        let plan = child.checked_view_plan(name, sql, false, None)?;
-        Ok(Some(child.qualify_view_scans(plan)))
+        self.bind_definition(ViewDefinition {
+            key,
+            sql: sql.to_owned(),
+            database: Some(m.alias.clone()),
+            namespace: Some(namespace),
+            temporary: false,
+            columns: None,
+        })
+        .map(Some)
     }
-    fn view_scope(
-        &self,
-        key: &str,
-        db: Option<String>,
-        ns: Option<String>,
-        catalog: bool,
-        current_user: Option<&str>,
-    ) -> exn::Result<Self, DataFrameError> {
-        let mut child = self.fork();
-        let rt = Arc::make_mut(&mut child.runtime);
-        rt.bound_dependencies = Default::default();
-        if !rt.expanding.insert(key.to_string()) || rt.expanding.len() > 64 {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "View dependency cycle or excessive nesting at '{key}'"
-            )));
-        }
-        rt.database = db;
-        rt.namespace = ns;
-        if let Some(user) = current_user {
-            rt.set_current_user(Some(user.to_owned()));
-        }
-        if catalog {
-            // A persisted definition never inherits session or workspace relations.
-            rt.temp_views.clear();
-            rt.bound = None;
-            child.catalog.clear();
-            child.sink_targets.clear();
-            child.inherited_tables.clear();
-        }
-        Ok(child)
+
+    fn bind_definition(&self, view: ViewDefinition) -> exn::Result<LogicalPlan, DataFrameError> {
+        let binder = SqlBinder::new(self);
+        self.bind_view_graph(view, &binder, &mut ViewWalk::default())?;
+        let mut ctes = binder.take_view_definitions();
+        let plan = ctes.pop().expect("root bound last").plan;
+        Ok(if ctes.is_empty() {
+            plan
+        } else {
+            LogicalPlan::WithCtes {
+                ctes,
+                body: Box::new(plan),
+            }
+        })
     }
+
     pub(in crate::context) fn dynamic_view(
         &self,
         name: &str,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        self.dynamic_view_with_binder(name, None)
+        let Some((_, Some(view))) = self.lookup_view(name, &SqlBinder::new(self))? else {
+            return Ok(None);
+        };
+        self.bind_definition(view).map(Some)
     }
 
-    fn dynamic_view_with_binder(
+    pub(in crate::context) fn dynamic_view_schema(
         &self,
         name: &str,
-        binder: Option<&SqlBinder<'_>>,
-    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        if self.runtime.expanding.is_empty() {
-            return self.bind_dynamic_view(name, binder);
+        binder: &SqlBinder<'_>,
+    ) -> exn::Result<Option<Schema>, DataFrameError> {
+        if let Some(schemas) = &self.runtime.bound_dependencies {
+            return Ok(schemas.get(name).map(|(_, schema)| schema.clone()));
         }
-        // Schema lookup and scan replacement must agree on the same definition.
-        if let Some(plan) = self.runtime.bound_dependencies.lock().get(name) {
-            return Ok(plan.clone());
-        }
-        let plan = self.bind_dynamic_view(name, binder)?;
-        self.runtime
-            .bound_dependencies
-            .lock()
-            .insert(name.to_string(), plan.clone());
-        Ok(plan)
+        Ok(self.resolve_view(name, binder)?.map(|(_, schema)| schema))
     }
 
-    fn bind_dynamic_view(
+    fn resolve_view(
         &self,
         name: &str,
-        binder: Option<&SqlBinder<'_>>,
-    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        binder: &SqlBinder<'_>,
+    ) -> exn::Result<Option<(u64, Schema)>, DataFrameError> {
+        let Some((key, view)) = self.lookup_view(name, binder)? else {
+            return Ok(None);
+        };
+        if let Some(view) = view {
+            self.bind_view_graph(view, binder, &mut ViewWalk::default())?;
+        }
+        Ok(binder.bound_view(&key).map(|(id, schema, _)| (id, schema)))
+    }
+
+    // A hit returns the canonical identity without loading the definition again.
+    fn lookup_view(
+        &self,
+        name: &str,
+        binder: &SqlBinder<'_>,
+    ) -> exn::Result<Option<(String, Option<ViewDefinition>)>, DataFrameError> {
         if self.registered_source(name).is_some() || crate::context::is_builtin_metadata_table(name)
         {
             return Ok(None);
@@ -458,76 +474,116 @@ impl SessionContext {
         if let Some(key) = temp_key
             && let Some(view) = self.runtime.temp_views.get(key)
         {
-            let child = self.view_scope(
-                key,
-                view.database.clone(),
-                view.namespace.clone(),
-                false,
-                binder.map(SqlBinder::current_user),
-            )?;
-            return self.finish_bound_view_plan(name, &child, &view.sql, None, Some(key), binder);
+            let definition = (!binder.has_bound_view(key)).then(|| ViewDefinition {
+                key: key.to_owned(),
+                sql: view.sql.clone(),
+                database: view.database.clone(),
+                namespace: view.namespace.clone(),
+                temporary: true,
+                columns: Some((
+                    view.schema
+                        .fields()
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect(),
+                    view.pinned,
+                )),
+            });
+            return Ok(Some((key.to_owned(), definition)));
         }
         let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
-        if self
-            .resolve_adhoc_uri_source_checked(name)
-            .map_err(DataFrameError::from_io)?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        self.resolve_catalog_view_plan_with_binder(m, ns, leaf, name, binder)
+        self.lookup_catalog_view(m, ns, leaf, name, binder, false)
     }
 
-    fn load_visible_catalog_view(
+    pub(super) fn catalog_view_schema(
         &self,
         m: &MountSpec,
-        ns: Option<&str>,
+        ns: &str,
         leaf: &str,
-        display_name: &str,
-    ) -> exn::Result<Option<(ViewMetadata, TableIdentifier)>, IoError> {
+        name: &str,
+        binder: &SqlBinder<'_>,
+        walk: &mut ViewWalk,
+    ) -> exn::Result<Option<Schema>, DataFrameError> {
+        let Some((key, view)) = self.lookup_catalog_view(m, Some(ns), leaf, name, binder, true)?
+        else {
+            return Ok(None);
+        };
+        if let Some(view) = view {
+            self.bind_view_graph(view, binder, walk)
+                .inspect_err(|error| {
+                    // Every unfinished ancestor depends on the failed definition.
+                    for key in walk.active.drain() {
+                        walk.failed.insert(key, (**error).clone());
+                    }
+                })?;
+        }
+        Ok(binder.bound_view(&key).map(|(_, schema, _)| schema))
+    }
+
+    fn load_catalog_view_metadata(
+        &self,
+        m: &MountSpec,
+        id: &TableIdentifier,
+    ) -> exn::Result<Option<ViewMetadata>, IoError> {
         let Some(store) = self.view_store(m)? else {
             return Ok(None);
         };
-        let id = directory_table_id(ns, leaf);
-        let Some((md, _)) = store.load(&id)? else {
-            return Ok(None);
-        };
-        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
-        if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
-            exn::bail!(IoError::access_denied("View access denied"));
-        }
-        Ok(Some((md, id)))
+        Ok(store.load(id)?.map(|(md, _)| md))
     }
 
     pub(in crate::context) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
         let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
             return Ok(false);
         };
-        Ok(self.load_visible_catalog_view(m, ns, leaf, name)?.is_some())
+        if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
+            return Ok(false);
+        }
+        let id = directory_table_id(ns, leaf);
+        if self.load_catalog_view_metadata(m, &id)?.is_none() {
+            return Ok(false);
+        }
+        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        if !self.visible_table(name) || !self.visible_in_mount(m, &qualified) {
+            exn::bail!(IoError::access_denied("View access denied"));
+        }
+        Ok(true)
     }
 
-    pub(in crate::context) fn resolve_catalog_view_plan(
+    fn lookup_catalog_view(
         &self,
         m: &MountSpec,
         ns: Option<&str>,
         leaf: &str,
         display_name: &str,
-    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        self.resolve_catalog_view_plan_with_binder(m, ns, leaf, display_name, None)
-    }
-
-    fn resolve_catalog_view_plan_with_binder(
-        &self,
-        m: &MountSpec,
-        ns: Option<&str>,
-        leaf: &str,
-        display_name: &str,
-        binder: Option<&SqlBinder<'_>>,
-    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        let Some((md, id)) = self
-            .load_visible_catalog_view(m, ns, leaf, display_name)
+        binder: &SqlBinder<'_>,
+        listed: bool,
+    ) -> exn::Result<Option<(String, Option<ViewDefinition>)>, DataFrameError> {
+        if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
+            return Ok(None);
+        }
+        let id = directory_table_id(ns, leaf);
+        let key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
+        let cached = binder.has_bound_view(&key);
+        if !listed
+            && !cached
+            && self
+                .resolve_adhoc_uri_source_checked(display_name)
+                .map_err(DataFrameError::from_io)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
+            exn::bail!(DataFrameError::access_denied("View access denied"));
+        }
+        if cached {
+            return Ok(Some((key, None)));
+        }
+        let Some(md) = self
+            .load_catalog_view_metadata(m, &id)
             .map_err(DataFrameError::from_io)?
         else {
             return Ok(None);
@@ -546,94 +602,185 @@ impl SessionContext {
                     .collect::<Vec<_>>()
             ))),
         };
-        let key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
         let default_catalog = ver
             .default_catalog
             .as_deref()
             .filter(|cat| self.runtime.mounts.resolve(cat).is_some())
             .unwrap_or(&m.alias)
             .to_owned();
-        let child = self.view_scope(
-            &key,
-            Some(default_catalog),
-            Some(ver.default_namespace.join("\x1f")),
-            true,
-            binder.map(SqlBinder::current_user),
-        )?;
-        self.finish_bound_view_plan(display_name, &child, &sql, Some(md), None, binder)
+        let schema = md
+            .current_schema()
+            .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
+        let aliases = schema.fields.iter().map(|f| f.name.clone()).collect();
+        let pinned = md
+            .properties
+            .get(PINNED_COLUMNS)
+            .is_some_and(|v| v == "pinned");
+        Ok(Some((
+            key.clone(),
+            Some(ViewDefinition {
+                key,
+                sql,
+                database: Some(default_catalog),
+                namespace: Some(ver.default_namespace.join("\x1f")),
+                temporary: false,
+                columns: Some((aliases, pinned)),
+            }),
+        )))
     }
 
-    fn finish_bound_view_plan(
+    /// Only the worklist grows with nesting. Reuse one isolated scope of each
+    /// kind, and give the SQL binder only the schemas of completed children.
+    fn bind_view_graph(
         &self,
-        name: &str,
-        child: &Self,
-        sql: &str,
-        metadata: Option<ViewMetadata>,
-        temp_key: Option<&str>,
-        binder: Option<&SqlBinder<'_>>,
-    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        let mut plan = child.checked_view_plan(name, sql, metadata.is_none(), binder)?;
-        if metadata.is_none() {
-            match binder {
-                Some(binder) => child.expand_workspace_views(&mut plan, binder)?,
-                None => child.expand_workspace_views(&mut plan, &SqlBinder::new(child))?,
+        root: ViewDefinition,
+        binder: &SqlBinder<'_>,
+        walk: &mut ViewWalk,
+    ) -> exn::Result<(), DataFrameError> {
+        const MAX_DEPTH: usize = 64;
+        let invalid = |key: &str| {
+            DataFrameError::invalid_sql(format!(
+                "View dependency cycle or excessive nesting at '{key}'"
+            ))
+        };
+        let mut scopes = [None, None];
+        let mut stack: Vec<ViewFrame> = Vec::new();
+        let mut next = Some(root);
+        loop {
+            let view = next
+                .as_ref()
+                .or_else(|| stack.last().map(|frame| &frame.view));
+            let Some(view) = view else { break };
+            let child = scopes[usize::from(view.temporary)].get_or_insert_with(|| {
+                let mut child = self.fork();
+                let rt = Arc::make_mut(&mut child.runtime);
+                rt.set_current_user(Some(binder.current_user().to_owned()));
+                if !view.temporary {
+                    // Persisted definitions never inherit session or workspace relations.
+                    rt.temp_views.clear();
+                    rt.bound = None;
+                    child.catalog.clear();
+                    child.sink_targets.clear();
+                    child.inherited_tables.clear();
+                }
+                child
+            });
+            child.clear_adhoc_sources();
+            let rt = Arc::make_mut(&mut child.runtime);
+            rt.database.clone_from(&view.database);
+            rt.namespace.clone_from(&view.namespace);
+            if let Some(view) = next.take() {
+                if let Some(error) = walk.failed.get(&view.key) {
+                    return Err(error.clone().into());
+                }
+                if !walk.active.insert(view.key.clone()) {
+                    exn::bail!(invalid(&view.key));
+                }
+                let pending = child.view_sources(&view.sql, view.temporary)?;
+                stack.push(ViewFrame {
+                    view,
+                    pending,
+                    dependencies: Vec::new(),
+                });
             }
-        }
-        child.expand_dynamic_views(&mut plan, binder)?;
-        let plan = child.qualify_view_scans(plan);
-        if metadata.is_none() {
-            let child_adhoc = child.adhoc_sources.read();
-            if !child_adhoc.is_empty() {
-                let mut parent_adhoc = self.adhoc_sources.write();
-                for (k, v) in child_adhoc.iter() {
-                    crate::context::scan_uri::cache_adhoc_source(
-                        &mut parent_adhoc,
-                        k,
-                        Arc::clone(v),
-                    );
+            let frame = stack.last_mut().expect("active view");
+            if let Some(name) = frame.pending.pop() {
+                if let Some((key, definition)) = child.lookup_view(&name, binder)? {
+                    frame.dependencies.push((name, key));
+                    next = definition;
+                }
+                continue;
+            }
+            let ViewFrame {
+                view, dependencies, ..
+            } = stack.pop().expect("completed view");
+            let mut depth = 1;
+            let mut names = BTreeMap::new();
+            for (name, key) in dependencies {
+                let (id, schema, height) = binder.bound_view(&key).expect("bound dependency");
+                depth = depth.max(height + 1);
+                names.insert(name, (id, schema));
+            }
+            if depth > MAX_DEPTH {
+                exn::bail!(invalid(&view.key));
+            }
+            Arc::make_mut(&mut child.runtime).bound_dependencies = Some(names);
+            let mut plan = child.bind_view_query(&view.key, &view.sql, binder)?;
+            if view.temporary {
+                child.expand_workspace_views(&mut plan, binder)?;
+            }
+            let names = child
+                .runtime
+                .bound_dependencies
+                .as_ref()
+                .expect("view scope");
+            let plan = workspace::views::replace_scans(plan, names);
+            let plan = child.qualify_view_scans(plan);
+            for source in plan.referenced_tables() {
+                if !child.visible_table(&source) {
+                    exn::bail!(DataFrameError::access_denied("View source access denied"));
                 }
             }
+            if view.temporary {
+                let child_adhoc = child.adhoc_sources.read();
+                if !child_adhoc.is_empty() {
+                    let mut parent_adhoc = self.adhoc_sources.write();
+                    for (k, v) in child_adhoc.iter() {
+                        crate::context::scan_uri::cache_adhoc_source(
+                            &mut parent_adhoc,
+                            k,
+                            Arc::clone(v),
+                        );
+                    }
+                }
+            }
+            let plan = if let Some((aliases, pinned)) = view.columns {
+                Self::view_columns(&view.key, plan, aliases, pinned)?
+            } else {
+                plan
+            };
+            static NEXT_VIEW: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1u64 << 62);
+            let id = NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            walk.active.remove(&view.key);
+            binder.record_view(
+                view.key,
+                depth,
+                goose_ir::CteDef {
+                    id,
+                    plan,
+                    materialized: false,
+                },
+            );
         }
+        Ok(())
+    }
+
+    fn view_columns(
+        name: &str,
+        plan: LogicalPlan,
+        aliases: Vec<String>,
+        pinned: bool,
+    ) -> exn::Result<LogicalPlan, DataFrameError> {
         let schema = plan.schema();
         // A stored schema supplies names only. The current plan owns types and nullability.
-        let (aliases, pinned): (Vec<_>, bool) = if let Some(md) = metadata {
-            let expected = md
-                .current_schema()
-                .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
-            (
-                expected.fields.iter().map(|f| f.name.clone()).collect(),
-                md.properties
-                    .get(PINNED_COLUMNS)
-                    .is_some_and(|v| v == "pinned"),
-            )
-        } else {
-            let view = &self.runtime.temp_views[temp_key.expect("temp view key")];
-            (
-                view.schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name.clone())
-                    .collect(),
-                view.pinned,
-            )
-        };
         if aliases.len() != schema.len() {
             if pinned {
                 exn::bail!(DataFrameError::invalid_sql(format!(
                     "View '{name}' column list no longer matches the query; re-create the view"
                 )));
             }
-            return Ok(Some(plan));
+            return Ok(plan);
         }
         let mut fields = schema.fields().to_vec();
         for (f, n) in fields.iter_mut().zip(aliases) {
             f.name = n;
         }
-        Ok(Some(LogicalPlan::Project {
+        Ok(LogicalPlan::Project {
             exprs: schema.fields().iter().map(goose_ir::col_ref).collect(),
             schema: Schema::new(fields),
             input: Box::new(plan),
-        }))
+        })
     }
     fn qualify_view_scans(&self, plan: LogicalPlan) -> LogicalPlan {
         transform_plan_up_infallible(plan, &mut |mut node| {
@@ -667,25 +814,15 @@ impl SessionContext {
     pub(in crate::context) fn expand_dynamic_views(
         &self,
         plan: &mut LogicalPlan,
-        binder: Option<&SqlBinder<'_>>,
+        binder: &SqlBinder<'_>,
     ) -> exn::Result<(), DataFrameError> {
-        let mut defs = Vec::new();
         let mut names = BTreeMap::new();
         for name in plan.referenced_tables() {
-            if let Some(inner) = self.dynamic_view_with_binder(&name, binder)? {
-                // Nested views must not overwrite the outer definition during optimization.
-                static NEXT_VIEW: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1u64 << 62);
-                let id = NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                names.insert(name, (id, inner.schema()));
-                defs.push(goose_ir::CteDef {
-                    id,
-                    plan: inner,
-                    materialized: false,
-                });
+            if let Some(bound) = self.resolve_view(&name, binder)? {
+                names.insert(name, bound);
             }
         }
-        if !defs.is_empty() {
+        if !names.is_empty() {
             fn validate(
                 plan: &LogicalPlan,
                 names: &BTreeMap<String, (u64, Schema)>,
@@ -715,7 +852,7 @@ impl SessionContext {
             }
             validate(plan, &names)?;
             *plan = LogicalPlan::WithCtes {
-                ctes: defs,
+                ctes: binder.take_view_definitions(),
                 body: Box::new(workspace::views::replace_scans(plan.take(), &names)),
             };
         }
@@ -899,15 +1036,14 @@ impl SessionContext {
             self.check_owner(&name, properties.get(MANAGED_BY).map(String::as_str))
                 .map_err(DataFrameError::from_io)?;
         }
-        let child = self.view_scope(&key, db.clone(), ns.clone(), !temp, None)?;
-        let mut plan = child.checked_view_plan(&name, &sql, temp, None)?;
-        child.expand_dynamic_views(&mut plan, None)?;
-        let plan = child.qualify_view_scans(plan);
-        for source in plan.referenced_tables() {
-            if !child.visible_table(&source) {
-                exn::bail!(DataFrameError::access_denied("View source access denied"));
-            }
-        }
+        let plan = self.bind_definition(ViewDefinition {
+            key: key.clone(),
+            sql: sql.clone(),
+            database: db.clone(),
+            namespace: ns.clone(),
+            temporary: temp,
+            columns: None,
+        })?;
         let mut fields = plan.schema().fields;
         if let Some(cols) = cols {
             if cols.len() != fields.len() {

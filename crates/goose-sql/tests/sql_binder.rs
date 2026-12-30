@@ -1797,6 +1797,20 @@ fn view_statements_and_dependencies() {
             _ => panic!("expected view statement: {sql}"),
         }
     }
+    let value = goose_ir::ScalarValue::Int64(7);
+    let params = std::collections::HashMap::from([("1", &value)]);
+    for prefix in ["CREATE VIEW", "CREATE TEMP VIEW"] {
+        let mut binder = SqlBinder::new(&catalog).with_params(&params);
+        let err = binder
+            .sql_to_statement(&format!("{prefix} v AS SELECT $1 FROM orders"))
+            .unwrap_err();
+        assert!(err.message.contains("parameters"));
+        let script = format!("SELECT 1; {prefix} v AS SELECT $1");
+        assert!(bind_positional_literals(&script, |_| Ok("7".into())).is_err());
+        binder
+            .sql_to_statement(&format!("{prefix} v AS SELECT '$1'"))
+            .unwrap();
+    }
     for sql in ["SHOW VIEWS", "SHOW VIEWS IN db.ns"] {
         goose_sql::validate_read_only_sql(sql).unwrap();
         assert!(goose_sql::statement_sources(sql).unwrap().read_only);

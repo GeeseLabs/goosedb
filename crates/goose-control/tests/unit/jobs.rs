@@ -1287,6 +1287,39 @@ fn multi_statement_script_preserves_prelude_committed_flag() {
         .unwrap();
     assert!(resp.committed_for_test());
     assert_eq!(resp.rows.len(), 1);
+
+    // Exercise the runner below the public single-mutation submission guard.
+    for (tenant, subject, sum) in [("a", "x", 6), ("a", "y", 11), ("b", "x", 16)] {
+        let mut scoped = control.clone();
+        Arc::make_mut(scoped.principal_mut_for_test()).subject = subject.into();
+        let mut request =
+            JobRequest::sql("INSERT INTO t VALUES (2); INSERT INTO t VALUES (3); SELECT 1/0");
+        request.tenant = goose_ir::TenantTag::new(tenant, 1).unwrap();
+        request.idempotency_key = Some("partial".into());
+        let jobs = &scoped.jobs;
+        let (job, _reservation) = jobs
+            .reserve_for_test(&scoped, &request, |_| Ok(()))
+            .unwrap();
+        jobs.run_for_test(&scoped, &job.job_id, request.clone(), None, true)
+            .unwrap_err();
+        let failed = jobs.store.get(&job.job_id).unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        assert!(failed.committed);
+        assert!(!failed.error_envelope.unwrap().retryable);
+        assert_eq!(failed.sink_summary.unwrap().rows_written, 1);
+        let (retry, new) = jobs
+            .reserve_for_test(&scoped, &request, |_| Ok(()))
+            .unwrap();
+        assert!(new.is_none());
+        assert_eq!(retry.job_id, failed.job_id);
+        assert_eq!(
+            scoped
+                .execute_sql("SELECT SUM(id) FROM t", Some(1))
+                .unwrap()
+                .rows,
+            vec![vec![json!(sum)]]
+        );
+    }
 }
 
 #[test]

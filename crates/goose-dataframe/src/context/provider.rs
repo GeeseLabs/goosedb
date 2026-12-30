@@ -248,6 +248,7 @@ impl SessionContext {
     fn checked_schema(
         &self,
         name: &str,
+        binder: &goose_sql::SqlBinder<'_>,
         schema: impl Fn(&dyn TableSource) -> &Schema,
     ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
         if is_builtin_metadata_table(name) {
@@ -261,8 +262,8 @@ impl SessionContext {
                 .map_err(io_to_sql)?;
             return Ok(Some(schema(source.as_ref()).clone()));
         }
-        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
-            return Ok(Some(view.schema().with_qualifier(name)));
+        if let Some(view) = self.dynamic_view_schema(name, binder).map_err(df_to_sql)? {
+            return Ok(Some(view.with_qualifier(name)));
         }
         self.resolve_adhoc_uri_source_checked(name)
             .map(|source| source.map(|source| schema(source.as_ref()).clone()))
@@ -484,15 +485,30 @@ impl SchemaProvider for SessionContext {
             || self.catalog_view_exists(name).map_err(io_to_sql)?)
     }
 
+    fn binding_schema(
+        &self,
+        name: &str,
+        scan: bool,
+        binder: &goose_sql::SqlBinder<'_>,
+    ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
+        self.checked_schema(name, binder, |source| {
+            if scan {
+                source.scan_schema()
+            } else {
+                source.schema()
+            }
+        })
+    }
+
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
-        self.checked_schema(name, |source| source.schema())
+        self.binding_schema(name, false, &goose_sql::SqlBinder::new(self))
     }
 
     fn table_scan_schema_checked(
         &self,
         name: &str,
     ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
-        self.checked_schema(name, |source| source.scan_schema())
+        self.binding_schema(name, true, &goose_sql::SqlBinder::new(self))
     }
 
     fn resolve_table_function(
@@ -542,8 +558,7 @@ impl SchemaProvider for SessionContext {
     ) -> exn::Result<(), goose_sql::SqlError> {
         self.expand_workspace_views(plan, binder)
             .map_err(df_to_sql)?;
-        self.expand_dynamic_views(plan, Some(binder))
-            .map_err(df_to_sql)
+        self.expand_dynamic_views(plan, binder).map_err(df_to_sql)
     }
 
     fn discover_pivot_values(

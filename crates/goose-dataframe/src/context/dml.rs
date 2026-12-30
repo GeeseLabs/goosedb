@@ -381,9 +381,12 @@ impl SessionContext {
         req: DmlExecutionRequest,
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let outcome = self.execute_dml_outcome(req)?;
-        if outcome.committed {
-            self.refresh_optimized_target(&outcome.target.as_optimize_location())?;
-            self.clear_adhoc_sources();
+        if outcome.committed
+            && let Err(error) =
+                self.refresh_optimized_target(&outcome.target.as_optimize_location())
+        {
+            self.storage_committed(&outcome.target.location);
+            Self::after_commit(Err(error));
         }
         Ok(outcome.output)
     }
@@ -497,6 +500,23 @@ impl SessionContext {
         if !is_explain && target.catalog.is_none() {
             self.check_owner(&table, live_src.property("goose.managed_by"))
                 .map_err(DataFrameError::from_io)?;
+        }
+        if !is_explain
+            && let Some(key) = self.commit_idempotency_key.as_deref()
+            && let Some((deleted, inserted, affected)) =
+                goose_io::iceberg::IcebergDmlReport::idempotent_counts(live_src.snapshots(), key)
+        {
+            let affected_rows = affected.unwrap_or(match kind {
+                DmlKind::Delete => deleted,
+                DmlKind::Update => inserted,
+                DmlKind::Merge => inserted.saturating_add(deleted),
+            });
+            return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
+                output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
+                target,
+                affected_rows,
+                committed: true,
+            })));
         }
         let base_snapshot_id = live_src.current_snapshot_id();
         let resolved_meta = live_src.metadata_location().map(str::to_owned);
@@ -669,6 +689,7 @@ impl SessionContext {
             }),
         };
         let mut positions = IcebergDmlRequest::positions(&memory);
+        positions.set_idempotency_key(guard.ctx.commit_idempotency_key.clone());
         positions
             .pin(&locator_src)
             .map_err(DataFrameError::from_io)?;
@@ -895,6 +916,10 @@ impl SessionContext {
         );
         req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
         req.added_files = files;
+        req.affected_rows = match kind {
+            DmlKind::Merge => Some(merge_deleted + merge_updated + merge_inserted),
+            DmlKind::Delete | DmlKind::Update => None,
+        };
         req.write_origin = self.write_origin.clone();
         let workers = MorselThreadPool::current_or_global();
         let scope = |n, f: &(dyn Fn(usize) + Sync)| workers.scope(n, &|i| f(i));
@@ -919,7 +944,9 @@ impl SessionContext {
         let affected_rows = match kind {
             DmlKind::Delete => report.deleted_rows,
             DmlKind::Update => report.inserted_rows,
-            DmlKind::Merge => merge_deleted + merge_updated + merge_inserted,
+            DmlKind::Merge => report
+                .affected_rows
+                .unwrap_or(merge_deleted + merge_updated + merge_inserted),
         };
         Ok(DmlAttempt::Done(Box::new(DmlOutcome {
             output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,

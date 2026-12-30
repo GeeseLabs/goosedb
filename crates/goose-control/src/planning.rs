@@ -24,8 +24,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::SinkFormat;
 use goose_ir::display::ExplainNode;
 use goose_sql::ExplainOptions;
+use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
-use goose_sql::sql_to_plan;
 
 pub(crate) use self::guard::extract_goose_scan_uris;
 pub(crate) use self::preview::QueryPreview;
@@ -44,6 +44,7 @@ pub enum PlanCapture {
 }
 
 pub struct PreparedSql {
+    pub(crate) evaluated_statement_clock: bool,
     pub(crate) referenced_tables: Option<Vec<String>>,
     pub(crate) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(crate) discovery_snapshot: Option<Arc<CatalogState>>,
@@ -194,7 +195,8 @@ impl ControlPlane {
             },
         );
         provider.create_namespaces = capture == PlanCapture::Trees;
-        let statement = sql_to_plan(sql, &provider);
+        let mut binder = SqlBinder::new(&provider);
+        let statement = binder.sql_to_statement(sql);
         if requested.get() {
             return Ok(None);
         }
@@ -238,8 +240,15 @@ impl ControlPlane {
             | SqlStatement::Merge { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
-        self.prepare_logical_plan(logical, sink, explain, capture, session)
-            .map(|plan| Some(PreparedStatement::Plan(plan)))
+        self.prepare_logical_plan(
+            logical,
+            sink,
+            explain,
+            capture,
+            session,
+            binder.evaluated_statement_clock(),
+        )
+        .map(|plan| Some(PreparedStatement::Plan(plan)))
     }
 
     pub(crate) fn prepare_sample_load(
@@ -281,6 +290,7 @@ impl ControlPlane {
         explain: Option<ExplainOptions>,
         capture: PlanCapture,
         session: &SessionContext,
+        evaluated_statement_clock: bool,
     ) -> exn::Result<PreparedSql, ControlError> {
         if let Some(spec) = sink.as_deref_mut()
             && spec.format != goose_ir::SinkFormat::Memory
@@ -324,6 +334,7 @@ impl ControlPlane {
             Some(session),
         );
         Ok(PreparedSql {
+            evaluated_statement_clock,
             referenced_tables,
             admission_trace: need_rbo_trace.then(goose_optimizer::JoinTrace::default),
             discovery_snapshot: None,
@@ -346,17 +357,16 @@ impl ControlPlane {
         self.sync_adhoc_epoch()?;
         let live = self.catalog.read_state();
         if let Some(prepared) = self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)? {
-            return self.route_admission(sql, &live, prepared, cfg, cap);
+            return self.route_admission(&live, prepared, cfg, cap);
         }
         drop(live);
         drop(gate);
         let (snapshot, prepared) = self.prepare_discovered_sql(sql, cancel)?;
-        self.route_admission(sql, &snapshot, prepared, cfg, cap)
+        self.route_admission(&snapshot, prepared, cfg, cap)
     }
 
     fn route_admission(
         &self,
-        sql: &str,
         state: &CatalogState,
         mut prepared: PreparedStatement,
         cfg: &PoolConfig,
@@ -377,7 +387,13 @@ impl ControlPlane {
             && p.discovery_snapshot.is_none()
         {
             let out_schema = p.optimized.plan.schema();
-            self.extract_result_cache_probe(sql, &p.optimized.plan, &out_schema, state, &sources)
+            self.extract_result_cache_probe(
+                p.evaluated_statement_clock,
+                &p.optimized.plan,
+                &out_schema,
+                state,
+                &sources,
+            )
         } else {
             None
         };
