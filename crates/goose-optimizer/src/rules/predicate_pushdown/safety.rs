@@ -332,13 +332,13 @@ pub(crate) fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
     collisions
 }
 
-pub(crate) fn conjuncts_need_new_key_proof(
-    conjuncts: &[Expr],
+pub(crate) fn conjuncts_need_new_key_proof<E: std::borrow::Borrow<Expr>>(
+    conjuncts: &[E],
     schema: &Schema,
     collisions: &HashSet<usize>,
 ) -> bool {
     conjuncts.iter().any(|c| {
-        c.any_expr(&mut |e| {
+        c.borrow().any_expr(&mut |e| {
             matches!(e, Expr::Column { .. })
                 && slot(e, schema).is_some_and(|i| {
                     let fid = schema.field(i).column_id();
@@ -381,7 +381,7 @@ pub(crate) struct MappedConjunctOptions<'a> {
 /// Grouping and expansion require an infallible predicate with at least one
 /// input column. Coarse grouping slots also require value equality.
 pub(crate) fn split_mapped_conjuncts(
-    conjuncts: Vec<Expr>,
+    conjuncts: &[&Expr],
     schema: &Schema,
     child: &LogicalPlan,
     slots: &[Option<&Expr>],
@@ -406,7 +406,7 @@ pub(crate) fn split_mapped_conjuncts(
     };
     let (push, keep) = split_ordered(conjuncts, schema, |c| {
         if budget == 0 {
-            return false;
+            return None;
         }
         if let Some(coarse) = coarse {
             let mut referenced = false;
@@ -421,7 +421,7 @@ pub(crate) fn split_mapped_conjuncts(
                 || !expr_is_infallible(c, Some(schema))
                 || (sensitive && !respects_value_equality(c, schema))
             {
-                return false;
+                return None;
             }
         }
         let substituted_literal = std::cell::Cell::new(false);
@@ -437,8 +437,7 @@ pub(crate) fn split_mapped_conjuncts(
                 || crate::verify::expr_preserves_derived_types(&mapped)
                 || !crate::verify::expr_preserves_derived_types(c))
         {
-            *c = mapped;
-            return true;
+            return Some(mapped);
         }
         if budget > 0
             && bytes > 0
@@ -449,11 +448,10 @@ pub(crate) fn split_mapped_conjuncts(
             if !charge_expr(&inv, None, &mut nodes, &mut cost, budget, bytes) {
                 budget -= nodes;
                 bytes -= cost;
-                *c = inv;
-                return true;
+                return Some(inv);
             }
         }
-        false
+        None
     });
     let input = std::cell::LazyCell::new(|| SchemaSlotIndex::new(&input_schema));
     let mut seen = HashSet::with_capacity(push.len());
@@ -646,34 +644,40 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
 /// can fail moves only while no earlier conjunct stays behind. Subqueries and outer
 /// references always stay above.
 pub(crate) fn split_ordered(
-    conjuncts: Vec<Expr>,
+    conjuncts: &[&Expr],
     schema: &goose_ir::Schema,
-    mut movable: impl FnMut(&mut Expr) -> bool,
+    mut map_movable: impl FnMut(&Expr) -> Option<Expr>,
 ) -> (Vec<Expr>, Vec<Expr>) {
-    let (mut push, mut keep) = (Vec::new(), Vec::new());
+    let mut push = Vec::new();
+    let mut keep_refs: Vec<&Expr> = Vec::new();
     let mut saw_fallible_keep = false;
-    for mut c in conjuncts {
+    for &c in conjuncts {
         if !saw_fallible_keep
-            && !expr_has_subquery_or_outer(&c)
-            && (keep.is_empty() || goose_function::expr_is_infallible(&c, Some(schema)))
-            && movable(&mut c)
+            && !expr_has_subquery_or_outer(c)
+            && (keep_refs.is_empty() || goose_function::expr_is_infallible(c, Some(schema)))
+            && let Some(moved) = map_movable(c)
         {
-            push.push(c);
+            push.push(moved);
         } else {
-            saw_fallible_keep |= !expr_is_total_for_filter(&c, schema);
-            keep.push(c);
+            saw_fallible_keep |= !expr_is_total_for_filter(c, schema);
+            keep_refs.push(c);
         }
     }
+    let keep = if push.is_empty() {
+        Vec::new()
+    } else {
+        keep_refs.into_iter().cloned().collect()
+    };
     (push, keep)
 }
 
-pub(crate) fn rejected_constants<'a>(
-    conjuncts: &'a [Expr],
+pub(crate) fn rejected_constants<'a, E: std::borrow::Borrow<Expr>>(
+    conjuncts: &'a [E],
     schema: &'a Schema,
 ) -> impl Fn(usize, &ScalarValue) -> bool + 'a {
     let domains: Vec<_> = conjuncts
         .iter()
-        .filter_map(|c| ProvenDomain::from_predicate(c, schema))
+        .filter_map(|c| ProvenDomain::from_predicate(c.borrow(), schema))
         .collect();
     move |i, v| {
         domains.iter().any(|(slot, d)| {

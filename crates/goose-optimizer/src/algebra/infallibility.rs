@@ -806,7 +806,7 @@ pub(crate) fn plan_is_infallible_subquery_mut(plan: &LogicalPlan, scope: &mut Sc
 pub(crate) fn derive_node_props(
     plan: &LogicalPlan,
     scope: &Scope,
-    child_props: Vec<LogicalProperties>,
+    child_props: &[Arc<LogicalProperties>],
 ) -> LogicalProperties {
     if let LogicalPlan::CteRef { id, schema } = plan {
         return scope
@@ -814,13 +814,13 @@ pub(crate) fn derive_node_props(
             .unwrap_or(&LogicalProperties::default())
             .for_cte_consumer(schema);
     }
-    LogicalProperties::from_children(plan, child_props)
+    LogicalProperties::from_shared(plan, child_props)
 }
 
 pub(crate) fn derive_node_props_with_output_schema(
     plan: &LogicalPlan,
     scope: &Scope,
-    child_props: Vec<LogicalProperties>,
+    child_props: &[Arc<LogicalProperties>],
     child_schemas: &[Arc<Schema>],
     out_schema: Option<Arc<Schema>>,
 ) -> LogicalProperties {
@@ -828,10 +828,8 @@ pub(crate) fn derive_node_props_with_output_schema(
         return derive_node_props(plan, scope, child_props);
     }
     with_schema_refs(child_schemas, |refs| match out_schema {
-        Some(schema) => {
-            LogicalProperties::from_children_with_output_schema(plan, child_props, refs, schema)
-        }
-        None => LogicalProperties::from_children_with_schemas(plan, child_props, refs),
+        Some(schema) => LogicalProperties::from_shared_children(plan, child_props, refs, schema),
+        None => LogicalProperties::from_shared_with_schemas(plan, child_props, refs),
     })
 }
 

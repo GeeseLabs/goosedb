@@ -26,7 +26,7 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::test_utils::bindings::slot;
 use goose_optimizer::test_utils::equivalence::*;
@@ -151,9 +151,9 @@ fn outer_join_batches_exclusions_and_indexes_the_scan_once() {
         let LogicalPlan::TableScan(scan) = input.as_ref() else {
             panic!()
         };
-        let added = split_conjunction(predicate.clone());
+        let added = split_conjunction_ref(predicate);
         assert_eq!(added.len(), MAX_SUBSTITUTED_PREDICATE_NODES / 4);
-        assert_eq!(&scan.filters[existing..], added);
+        assert!(scan.filters[existing..].iter().eq(added.iter().copied()));
         assert_eq!(
             TEST_SCAN_FILTER_PROBES.with(std::cell::Cell::get),
             existing + added.len()
@@ -946,8 +946,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     if let LogicalPlan::Aggregate { input, .. } = cur
         && let LogicalPlan::Filter { predicate, .. } = input.as_ref()
     {
-        pushed_to_child = split_conjunction(predicate.clone())
-            .iter()
+        pushed_to_child = split_conjunction_ref(predicate)
+            .into_iter()
             .any(|p| p.to_string() == "(x <= 5)");
     }
     assert!(
@@ -1004,8 +1004,8 @@ fn right_deep_left_semi_chain_stays_linear() {
         panic!("expected inferred j <= 5 filter above join");
     };
     assert!(
-        split_conjunction(predicate.clone())
-            .iter()
+        split_conjunction_ref(predicate)
+            .into_iter()
             .any(|p| p.to_string() == "(j <= 5)")
     );
 
@@ -1210,7 +1210,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     let LogicalPlan::Filter { predicate, .. } = &rev_out else {
         panic!("expected outer inferred filter");
     };
-    assert_eq!(split_conjunction(predicate.clone()).len(), 499);
+    assert_eq!(split_conjunction_ref(predicate).len(), 499);
 
     // Reverse BETWEEN chain `x0 = x1 = ... = x499` with `xi BETWEEN (500 - i) AND 2000`
     // splits endpoints so only the strongest lower bound is copied.
@@ -1236,7 +1236,7 @@ fn right_deep_left_semi_chain_stays_linear() {
         panic!("expected outer inferred filter for BETWEEN chain");
     };
     // Every column already has the shared upper bound.
-    assert_eq!(split_conjunction(predicate.clone()).len(), 499);
+    assert_eq!(split_conjunction_ref(predicate).len(), 499);
 
     // 400-leaf right-deep inner join with independent singletons merges DirectConsts in
     // O(N log N) via lazy shift + small-to-large merging.
@@ -1282,7 +1282,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     let LogicalPlan::Filter { predicate, .. } = &mixed_bet_out else {
         panic!("expected outer inferred filter for mixed BETWEEN chain");
     };
-    assert_eq!(split_conjunction(predicate.clone()).len(), 499);
+    assert_eq!(split_conjunction_ref(predicate).len(), 499);
 
     // 200 nested Filter(Distinct(prev), x = y AND x > i) ABOVE a Project with an
     // unrelated computed column `TRIM(s) AS z` over Filter(s IS NOT NULL, Scan).

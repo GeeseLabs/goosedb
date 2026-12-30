@@ -653,6 +653,13 @@ impl PlanMemo {
         self.properties_for_id(plan, id, scope)
     }
 
+    /// Borrow proven [`LogicalProperties`] for `plan` under `scope` without cloning or [`Arc`]
+    /// refcount updates at the caller.
+    pub fn properties_ref(&mut self, plan: &LogicalPlan, scope: ScopeId) -> &LogicalProperties {
+        let id = self.intern(plan);
+        self.properties_for_id_ref(plan, id, scope)
+    }
+
     /// Return proven [`LogicalProperties`] for an already-interned `(plan, id)` under `scope`.
     #[stacksafe]
     pub fn properties_for_id(
@@ -664,16 +671,27 @@ impl PlanMemo {
         self.properties_with_env(plan, id, scope, &CteEnv::empty())
     }
 
-    /// Populate cached [`LogicalProperties`] for `(id, scope)` if not already cached.
+    /// Borrow proven [`LogicalProperties`] for an already-interned `(plan, id)` under `scope`.
+    #[stacksafe]
+    pub fn properties_for_id_ref(
+        &mut self,
+        plan: &LogicalPlan,
+        id: PlanId,
+        scope: ScopeId,
+    ) -> &LogicalProperties {
+        self.properties_with_env_ref(plan, id, scope, &CteEnv::empty())
+    }
+
+    /// Populate cached shared [`Arc<LogicalProperties>`] for `(id, scope)` if not already cached.
     pub fn cache_properties_if_absent(
         &mut self,
         id: PlanId,
         scope: ScopeId,
-        props: &LogicalProperties,
+        props: &Arc<LogicalProperties>,
     ) {
         self.props
             .entry((id, scope))
-            .or_insert_with(|| Arc::new(props.clone()));
+            .or_insert_with(|| Arc::clone(props));
     }
 
     /// Return cached [`LogicalProperties`] for `(id, scope)` if already derived, without
@@ -688,6 +706,37 @@ impl PlanMemo {
             return Some(Arc::clone(cached));
         }
         None
+    }
+
+    /// Borrow cached [`LogicalProperties`] for `(id, scope)` if already derived.
+    pub fn cached_properties_ref(
+        &mut self,
+        id: PlanId,
+        scope: ScopeId,
+    ) -> Option<&LogicalProperties> {
+        let cached = self.props.get(&(id, scope))?;
+        self.counters.prop_hits += 1;
+        Some(cached.as_ref())
+    }
+
+    /// Borrow proven [`LogicalProperties`] for an already-interned `(plan, id)` under `scope`.
+    #[stacksafe]
+    pub fn properties_with_env_ref(
+        &mut self,
+        plan: &LogicalPlan,
+        id: PlanId,
+        scope: ScopeId,
+        env: &CteEnv<'_>,
+    ) -> &LogicalProperties {
+        if !self.props.contains_key(&(id, scope)) {
+            let _ = self.properties_with_env(plan, id, scope, env);
+        } else {
+            self.counters.prop_hits += 1;
+        }
+        self.props
+            .get(&(id, scope))
+            .expect("properties_with_env inserts entry")
+            .as_ref()
     }
 
     /// Return proven [`LogicalProperties`] for an already-interned `(plan, id)` under `scope`,

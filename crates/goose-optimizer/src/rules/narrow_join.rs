@@ -28,7 +28,7 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::disjunction_arms;
 use goose_ir::transform_plan_up;
 use stacksafe::stacksafe;
@@ -226,7 +226,18 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
     if !can_push_right && !can_push_left {
         return false;
     }
-    let conjuncts = split_conjunction(predicate.clone());
+    let conjuncts = split_conjunction_ref(predicate);
+    if !conjuncts.iter().any(|c| {
+        matches!(
+            c,
+            Expr::BinaryExpr {
+                op: goose_ir::BinaryOp::Or,
+                ..
+            }
+        )
+    }) {
+        return false;
+    }
 
     let mut new_conjuncts = Vec::with_capacity(conjuncts.len());
     let mut pushed_left: Vec<(Field, Expr)> = Vec::new();
@@ -234,12 +245,12 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
     let mut changed = false;
 
     for conj in conjuncts {
-        let arms = disjunction_arms(&conj);
+        let arms = disjunction_arms(conj);
         // The rebuilt OR tests flags first, so even arms left above the join can be skipped.
         if arms.len() < 2
-            || !goose_function::expr_properties(&conj, Some(&orig_filter_schema)).can_speculate()
+            || !goose_function::expr_properties(conj, Some(&orig_filter_schema)).can_speculate()
         {
-            new_conjuncts.push(conj);
+            new_conjuncts.push(conj.clone());
             continue;
         }
         let mut right_arms: Vec<Expr> = Vec::new();
@@ -311,7 +322,7 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
             (None, left_arms)
         };
         if r_flag.is_none() && l_flag.is_none() {
-            new_conjuncts.push(conj);
+            new_conjuncts.push(conj.clone());
             continue;
         }
         let rebuilt = r_flag

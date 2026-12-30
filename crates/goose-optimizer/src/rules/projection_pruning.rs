@@ -1192,9 +1192,9 @@ fn prune_inner(
                             .collect::<Option<Vec<_>>>();
                         if keys.is_some_and(|k| {
                             let facts = if let Some(nid) = null_id {
-                                memo.properties_for_id(nullable, nid, uses.scope)
+                                memo.properties_for_id_ref(nullable, nid, uses.scope)
                             } else {
-                                memo.properties(nullable, uses.scope)
+                                memo.properties_ref(nullable, uses.scope)
                             };
                             facts.infallible && facts.unique_on(&k)
                         }) {

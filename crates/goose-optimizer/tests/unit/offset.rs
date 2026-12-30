@@ -145,8 +145,8 @@ fn reordered_cte_offset_uses_the_replayed_column_before_adding_a_join_key() {
                     LogicalPlan::Join {
                         condition: Some(c),
                         ..
-                    } if goose_ir::split_conjunction(c.clone())
-                        == [key.0.clone().eq(key.1.clone()), predicate.clone()]
+                    } if goose_ir::split_conjunction_ref(c)
+                        == [&key.0.clone().eq(key.1.clone()), &predicate]
                 ),
                 "{out}"
             );

@@ -33,7 +33,7 @@ use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::verify::Phase;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::LimitPushdown;
@@ -74,17 +74,17 @@ fn binding_equalities_guard_the_original_join_condition() {
     else {
         panic!("{}", plan.display_tree())
     };
-    let conjuncts = split_conjunction(filter.clone());
+    let conjuncts = split_conjunction_ref(filter);
     assert_eq!(conjuncts.len(), 2, "{filter}");
     assert!(matches!(
-        &conjuncts[0],
+        conjuncts[0],
         Expr::BinaryExpr {
             op: BinaryOp::IsNotDistinctFrom,
             ..
         }
     ));
     assert!(matches!(
-        &conjuncts[1],
+        conjuncts[1],
         Expr::BinaryExpr {
             op: BinaryOp::Gt,
             ..

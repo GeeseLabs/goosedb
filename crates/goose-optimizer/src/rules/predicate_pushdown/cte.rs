@@ -57,6 +57,7 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::widen_domain;
 use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::tree::map_expr_children_infallible;
 
 use crate::algebra::CteBlockAnalysis;
@@ -353,7 +354,7 @@ fn collect(
 /// rejected `above` this filter have already been evaluated by it.
 fn filter_restrictions(input: &LogicalPlan, predicate: &Expr, above: Vec<Expr>) -> Vec<Expr> {
     let schema = input.schema_ref();
-    let mut parts = split_conjunction(predicate.clone());
+    let parts = split_conjunction_ref(predicate);
     let index = (parts.len() > 1).then(|| SchemaSlotIndex::new(&schema));
     // The totality check resolves operand types too. For a single-slot restriction, give
     // it just the field that the input index resolved.
@@ -367,11 +368,10 @@ fn filter_restrictions(input: &LogicalPlan, predicate: &Expr, above: Vec<Expr>) 
     };
     let safe = parts.iter().take_while(|e| total(e)).count();
     if safe < parts.len() {
-        parts.truncate(safe);
-        return parts;
+        return parts[..safe].iter().copied().cloned().collect();
     }
     let mut restrictions = above;
-    restrictions.extend(parts);
+    restrictions.extend(parts.into_iter().cloned());
     restrictions
 }
 
@@ -439,8 +439,8 @@ fn rebind(
 fn common_domains(sites: Vec<Expr>, index: &SchemaSlotIndex<'_>) -> BTreeMap<usize, ProvenDomain> {
     let mut domains = sites.into_iter().map(|site| {
         let mut site_domains = BTreeMap::<usize, ProvenDomain>::new();
-        for term in split_conjunction(site) {
-            let Some((i, d)) = ProvenDomain::from_predicate_with_index(&term, index) else {
+        for term in split_conjunction_ref(&site) {
+            let Some((i, d)) = ProvenDomain::from_predicate_with_index(term, index) else {
                 continue;
             };
             let d = widen_domain(d, MAX_CTE_DOMAIN_RANGES);

@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
@@ -31,7 +31,7 @@ use goose_ir::lit;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::rules::equivalence::bound;
 use crate::rules::equivalence::bound_in_root_from_schema;
@@ -241,7 +241,7 @@ pub(crate) struct Facts {
     pub(crate) seen: HashSet<ExprKey>,
     pub(crate) domains: HashMap<usize, ProvenDomain>,
     // The slot of the region input that supplies each column, with that input's facts.
-    boundaries: HashMap<usize, (Rc<LogicalProperties>, usize)>,
+    boundaries: HashMap<usize, (Arc<LogicalProperties>, usize)>,
 }
 impl Facts {
     pub(crate) fn new(allow_ineq: bool) -> Self {
@@ -531,7 +531,7 @@ impl Facts {
                 let infer = !matches!(p, LogicalPlan::Join { .. } | LogicalPlan::Unnest { .. });
                 for i in 0..schema.len() {
                     if let Some((output, _)) = root_col(i) {
-                        self.boundaries.insert(output, (Rc::clone(props), i));
+                        self.boundaries.insert(output, (Arc::clone(props), i));
                         if !infer {
                             continue;
                         }
@@ -609,9 +609,9 @@ pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
             let input_schema = input.schema_ref();
             if !bare_only || bare_resolves(&input_schema, key) {
                 out.extend(
-                    split_conjunction(predicate.clone())
+                    split_conjunction_ref(predicate)
                         .into_iter()
-                        .filter_map(|p| bound(&p, &input_schema))
+                        .filter_map(|p| bound(p, &input_schema))
                         .filter(|p| constrained_column(p, &input_schema) == Some(key)),
                 );
             }

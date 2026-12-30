@@ -32,7 +32,7 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::column_slot;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::transform_plan_down_infallible;
 
 use crate::BuiltinRuleId;
@@ -336,13 +336,13 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
     {
         return None;
     }
-    let mut predicates = split_conjunction(predicate.clone());
-    let replacement = match join_type {
+    let terms = split_conjunction_ref(predicate);
+    let (replacement, predicates) = match join_type {
         JoinType::Left if !on.is_empty() && schema.len() == ls.len() + rs.len() => {
             let output = input.schema();
             // Use the right input before this join pads it. JoinType::output_columns
             // has already marked fields extended by nested outer joins nullable.
-            let index = predicates.iter().position(|p| {
+            let index = terms.iter().position(|p| {
                 let Expr::IsNull(e) = p else { return false };
                 column_slot(e, &output)
                     .and_then(|i| slots[i].checked_sub(ls.len()))
@@ -351,13 +351,19 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                             || on.iter().any(|(_, key)| column_slot(key, &rs) == Some(i))
                     })
             })?;
-            if !predicates[..index]
+            if !terms[..index]
                 .iter()
+                .copied()
                 .all(|p| crate::support::bindings::total(p, &output))
             {
                 return None;
             }
-            predicates.remove(index);
+            let predicates = terms
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, _)| i != index)
+                .map(|(_, p)| p.clone())
+                .collect();
             let anti = LogicalPlan::Join {
                 left: left.clone(),
                 right: right.clone(),
@@ -376,11 +382,14 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                     }
                 })
                 .collect();
-            LogicalPlan::Project {
-                input: Box::new(anti),
-                exprs,
-                schema: output,
-            }
+            (
+                LogicalPlan::Project {
+                    input: Box::new(anti),
+                    exprs,
+                    schema: output,
+                },
+                predicates,
+            )
         }
         JoinType::Single
             if condition.is_none() && rs.len() == 1 && schema.len() == ls.len() + 1 =>
@@ -389,6 +398,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
             if !field.column_id().is_bound() {
                 return None;
             }
+            let mut predicates: Vec<Expr> = terms.into_iter().cloned().collect();
             let output = input.schema();
             // BETWEEN retains a single evaluation of its subject. Only split
             // direct column references, for which repeated reads are harmless.
@@ -457,7 +467,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                 condition: Some(comparison),
                 schema: schema.clone(),
             };
-            if matches!(input, LogicalPlan::Project { .. }) {
+            let plan = if matches!(input, LogicalPlan::Project { .. }) {
                 LogicalPlan::Project {
                     input: Box::new(inner),
                     exprs: slots.iter().map(|&i| col_ref(schema.field(i))).collect(),
@@ -465,7 +475,8 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                 }
             } else {
                 inner
-            }
+            };
+            (plan, predicates)
         }
         _ => return None,
     };

@@ -29,7 +29,7 @@ use goose_ir::memo::FastMap;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::algebra::CteBlockAnalysis;
 use crate::rules::equivalence;
@@ -74,8 +74,8 @@ pub(crate) fn push_implied_in(
     // Look for the form that ordinary pushdown stores, including through wrappers.
     let predicate = normalize_predicate(predicate, &child.schema_ref())?.data;
     if Enforced::all(
-        split_conjunction(predicate.clone())
-            .iter()
+        split_conjunction_ref(&predicate)
+            .into_iter()
             .map(|part| equivalence::enforced(child, part, scope)),
     ) != Enforced::No
     {

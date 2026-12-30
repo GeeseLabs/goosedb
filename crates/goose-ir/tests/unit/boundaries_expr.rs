@@ -681,10 +681,16 @@ fn borrowed_conjuncts_match_owned_order_and_keep_non_and_subtrees() {
     let Expr::BinaryExpr { left: first, .. } = left.as_ref() else {
         unreachable!()
     };
+    let first_ptr = std::ptr::from_ref(first.as_ref());
     let terms = split_conjunction_ref(&expr);
-    assert!(std::ptr::eq(terms[0], first.as_ref()));
+    assert!(std::ptr::eq(terms[0], first_ptr));
     assert_eq!(terms.len(), 4);
-    assert!(terms.into_iter().eq(split_conjunction(expr.clone()).iter()));
+    let owned_terms = split_conjunction(expr);
+    assert!(
+        split_conjunction_ref(&combine_conjunction(owned_terms.clone()).unwrap())
+            .into_iter()
+            .eq(owned_terms.iter())
+    );
 
     let deep = (0..8192).fold(col("x"), |tree, _| tree.and(lit(true)));
     assert_eq!(split_conjunction_ref(&deep).len(), 8193);
@@ -697,7 +703,8 @@ fn conjunctions_split_in_order_and_recombine() {
     assert_eq!(split_conjunction(joined), vec![a.clone(), b.clone(), c]);
     assert_eq!(combine_conjunction(vec![]), None);
     let or = a.or(b);
-    assert_eq!(split_conjunction(or.clone()), vec![or]);
+    let expected = vec![or.clone()];
+    assert_eq!(split_conjunction(or), expected);
 }
 
 #[test]

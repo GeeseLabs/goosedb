@@ -184,7 +184,30 @@ impl LogicalProperties {
         )
     }
 
-    pub(crate) fn from_shared_children(
+    /// Derive one node from shared [`Arc<LogicalProperties>`] children without cloning child
+    /// property collections on non-passthrough operators.
+    pub fn from_shared(plan: &LogicalPlan, children: &[Arc<Self>]) -> Self {
+        let schemas: Vec<_> = children.iter().map_while(|p| p.schema.clone()).collect();
+        let refs: Vec<_> = schemas.iter().map(Arc::as_ref).collect();
+        Self::from_shared_with_schemas(plan, children, &refs)
+    }
+
+    /// Derive one node from shared [`Arc<LogicalProperties>`] children and precomputed input
+    /// schemas.
+    pub fn from_shared_with_schemas(
+        plan: &LogicalPlan,
+        children: &[Arc<Self>],
+        input_schemas: &[&Schema],
+    ) -> Self {
+        let schema = output_schema(
+            plan,
+            children.last().and_then(|p| p.schema.as_ref()),
+            input_schemas.first().copied(),
+        );
+        Self::from_shared_children(plan, children, input_schemas, schema)
+    }
+
+    pub fn from_shared_children(
         plan: &LogicalPlan,
         children: &[Arc<Self>],
         input_schemas: &[&Schema],
