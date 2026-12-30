@@ -18,21 +18,21 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::TableMap;
 
-use super::BinaryView;
-use super::ConstantVector;
-use super::DictionaryVector;
-use super::FlatVector;
-use super::StringBuffer;
-use super::StringView;
-use super::VariantSlice;
-use super::VariantVectorBuilder;
-use super::Vector;
-use super::string_view::checked_vector_u32;
 use crate::VectorError;
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
+use crate::vector::BinaryView;
+use crate::vector::ConstantVector;
+use crate::vector::DictionaryVector;
+use crate::vector::FlatVector;
+use crate::vector::StringBuffer;
+use crate::vector::StringView;
+use crate::vector::VariantSlice;
+use crate::vector::VariantVectorBuilder;
+use crate::vector::Vector;
+use crate::vector::string_view::checked_vector_u32;
 
 fn map_byte_buffers(
     buffers: &[StringBuffer],

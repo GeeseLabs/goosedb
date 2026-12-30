@@ -15,12 +15,12 @@
 use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
 
-use super::string_view::checked_vector_u32;
 use crate::VectorError;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
 use crate::vector::FlatVector;
+use crate::vector::string_view::checked_vector_u32;
 
 /// 8-byte `(offset, len)` pointer into a flat `Variant` binary arena.
 #[repr(C)]

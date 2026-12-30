@@ -129,7 +129,7 @@ impl BloomFilter {
         let bloom = Self::estimated_bytes(distinct);
         if bytes <= MAX_METADATA_KEY_BYTES
             && bytes.saturating_add(bloom)
-                <= bloom.saturating_mul(super::EXACT_FILTER_BUDGET_MULTIPLIER)
+                <= bloom.saturating_mul(crate::runtime_filter::EXACT_FILTER_BUDGET_MULTIPLIER)
         {
             bytes
         } else {
@@ -267,7 +267,7 @@ impl BloomFilter {
         (self.blocks[idx] & m) == m
     }
 
-    pub(super) fn from_integer_keys(
+    pub(crate) fn from_integer_keys(
         keys: impl Iterator<Item = i64>,
         distinct: usize,
         sparse_bytes: usize,
@@ -293,11 +293,11 @@ impl BloomFilter {
         filter
     }
 
-    pub(super) fn sorted_keys(&self) -> &[i64] {
+    pub(crate) fn sorted_keys(&self) -> &[i64] {
         &self.sparse_keys
     }
 
-    pub(super) fn allocated_bytes(&self) -> usize {
+    pub(crate) fn allocated_bytes(&self) -> usize {
         self.blocks.capacity() * size_of::<u64>() + self.sparse_keys.capacity() * size_of::<i64>()
     }
 }

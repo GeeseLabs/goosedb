@@ -65,7 +65,7 @@ impl ReadLimiter {
         let mut inherited = false;
         for (ceiling, parent) in parents {
             inherited |= ceiling == limit;
-            super::append_unique(&mut queues, &parent.0);
+            crate::scan_budget::append_unique(&mut queues, &parent.0);
         }
         if !inherited {
             queues.push(Arc::new(WeightedIoLimiter::new(limit.get() as usize)));
@@ -106,18 +106,18 @@ impl ReadLimiter {
     }
 }
 
-pub(super) struct ReadAdmission {
-    pub(super) limits: ReadLimits,
+pub(crate) struct ReadAdmission {
+    pub(crate) limits: ReadLimits,
     query: Option<Arc<ReadLimiter>>,
     stores: BTreeMap<String, Arc<ReadLimiter>>,
 }
 
 impl ReadAdmission {
-    pub(super) fn new(limits: ReadLimits) -> Self {
+    pub(crate) fn new(limits: ReadLimits) -> Self {
         Self::inherited(limits, std::iter::empty())
     }
 
-    pub(super) fn inherited<'a>(
+    pub(crate) fn inherited<'a>(
         limits: ReadLimits,
         parents: impl Iterator<Item = &'a Self> + Clone,
     ) -> Self {
@@ -144,7 +144,7 @@ impl ReadAdmission {
         }
     }
 
-    pub(super) fn for_store(&self, key: &str) -> [Option<Arc<ReadLimiter>>; 2] {
+    pub(crate) fn for_store(&self, key: &str) -> [Option<Arc<ReadLimiter>>; 2] {
         // A throttled bucket must not reserve query-wide credits while it waits.
         [self.stores.get(key).cloned(), self.query.clone()]
     }

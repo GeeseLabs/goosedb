@@ -23,12 +23,12 @@ use std::sync::atomic::Ordering;
 use goose_ir::Expr;
 use goose_ir::Schema;
 
-use super::TableStorage;
-use super::error::ColumnEndpoints;
-use super::error::IoError;
-use super::error::WireGrantEntry;
 use crate::batch::RowVector;
 use crate::runtime_filter::RuntimeFilter;
+use crate::source::TableStorage;
+use crate::source::error::ColumnEndpoints;
+use crate::source::error::IoError;
+use crate::source::error::WireGrantEntry;
 
 /// Exact data file counts from static scan predicates, before runtime filters or split planning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

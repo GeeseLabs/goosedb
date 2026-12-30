@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use goose_ir::Schema;
 
-use super::error::IoError;
-use super::error::WireGrantEntry;
-use super::scan::TableSource;
-use super::sink::SinkRuntime;
 use crate::batch::RowVector;
+use crate::source::error::IoError;
+use crate::source::error::WireGrantEntry;
+use crate::source::scan::TableSource;
+use crate::source::sink::SinkRuntime;
 
 /// Streaming writer for one operator spill file (external sort run, radix agg partition, or
 /// Grace hash-join partition).
