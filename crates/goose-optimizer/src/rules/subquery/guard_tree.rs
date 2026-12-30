@@ -142,9 +142,6 @@ impl<'a> UncorrelatedConjunctKind<'a> {
 
 /// Checks whether `expr` is an uncorrelated scalar-subquery conjunct whose outer wrapper
 /// expression may itself be fallible (e.g. `CAST(d.dseq AS INT) = (SELECT ...)`).
-///
-/// Only permitted as the final fallible conjunct in `try_lift_with_non_cross_guard`, where no
-/// later fallible conjunct depends on `UNKNOWN` rows dropped by `leading_plain`.
 fn is_uncorrelated_scalar_with_fallible_outer(expr: &Expr) -> bool {
     let mut saw_scalar = false;
     let blocked = expr.any_expr(&mut |node| match node {
@@ -182,14 +179,25 @@ fn expr_contains_volatile(expr: &Expr) -> bool {
     })
 }
 
-struct ScalarChainRefinement {
-    scalar_ctes: Vec<(LogicalPlan, Field)>,
-    rewritten: Expr,
+enum ChainRefinement {
+    Scalar {
+        scalar_ctes: Vec<(LogicalPlan, Field)>,
+        rewritten: Expr,
+    },
+    In {
+        rhs_cte: LogicalPlan,
+        rhs_field: Field,
+        probe: Expr,
+    },
+    Exists {
+        rhs_cte: LogicalPlan,
+        negated: bool,
+    },
 }
 
 struct LiftedNonCrossConjunct {
     base: LogicalPlan,
-    refinement: Option<ScalarChainRefinement>,
+    refinement: Option<ChainRefinement>,
 }
 
 impl Rewrite {
@@ -235,12 +243,122 @@ impl Rewrite {
         Ok(restore(filtered, orig_schema))
     }
 
+    fn apply_chain_refinement(
+        &mut self,
+        leaf: LogicalPlan,
+        refinement: ChainRefinement,
+    ) -> Result<LogicalPlan, IrError> {
+        match refinement {
+            ChainRefinement::Scalar {
+                scalar_ctes,
+                rewritten,
+            } => self.refine_guard_leaf(leaf, &scalar_ctes, &rewritten),
+            ChainRefinement::In {
+                rhs_cte,
+                rhs_field,
+                probe,
+            } => self.refine_guard_leaf_in(leaf, &rhs_cte, &rhs_field, &probe),
+            ChainRefinement::Exists { rhs_cte, negated } => {
+                let orig = rhs_cte.schema().field(0).clone();
+                let (guard_rhs, _) = self.project_fresh_cols(rhs_cte, std::slice::from_ref(&orig));
+                Ok(if negated {
+                    left_anti(leaf, guard_rhs, Vec::new())
+                } else {
+                    left_semi(leaf, guard_rhs, Vec::new())
+                })
+            }
+        }
+    }
+
+    fn attach_in_conjunct(
+        &mut self,
+        base: LogicalPlan,
+        mut rhs: LogicalPlan,
+        field: Field,
+        probe: &Expr,
+        share_for_chain: bool,
+    ) -> (LogicalPlan, Option<ChainRefinement>) {
+        if share_for_chain {
+            self.share_outer(&mut rhs);
+            let (base_rhs, mut bf) =
+                self.project_fresh_cols(rhs.clone(), std::slice::from_ref(&field));
+            let base = left_semi(
+                base,
+                base_rhs,
+                vec![(probe.clone(), col_ref(&bf.remove(0)))],
+            );
+            (
+                base,
+                Some(ChainRefinement::In {
+                    rhs_cte: rhs,
+                    rhs_field: field,
+                    probe: probe.clone(),
+                }),
+            )
+        } else {
+            (
+                left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]),
+                None,
+            )
+        }
+    }
+
+    fn attach_exists_conjunct(
+        &mut self,
+        base: LogicalPlan,
+        subquery: &LogicalPlan,
+        permission: &LogicalPlan,
+        negated: bool,
+        share_for_chain: bool,
+    ) -> Result<(LogicalPlan, Option<ChainRefinement>), IrError> {
+        let planned = self.plan_unshared(subquery.clone())?;
+        let needs_guard = Self::plan_needs_evaluation_guard(&planned);
+        let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
+        let mut rhs = self.limit_one_true(guarded);
+        if needs_guard {
+            rhs = left_semi(rhs, permission.clone(), Vec::new());
+        }
+        let join_type = if negated {
+            JoinType::LeftAnti
+        } else {
+            JoinType::LeftSemi
+        };
+        let base_schema = base.schema();
+        if share_for_chain {
+            self.share_outer(&mut rhs);
+            let orig = rhs.schema().field(0).clone();
+            let (base_rhs, _) = self.project_fresh_cols(rhs.clone(), std::slice::from_ref(&orig));
+            let base = LogicalPlan::Join {
+                left: Box::new(base),
+                right: Box::new(base_rhs),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                condition: None,
+                schema: base_schema,
+            };
+            Ok((
+                base,
+                Some(ChainRefinement::Exists {
+                    rhs_cte: rhs,
+                    negated,
+                }),
+            ))
+        } else {
+            let base = LogicalPlan::Join {
+                left: Box::new(base),
+                right: Box::new(rhs),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                condition: None,
+                schema: base_schema,
+            };
+            Ok((base, None))
+        }
+    }
+
     /// Lifts one uncorrelated subquery conjunct (`Scalar`, `In`, or `Exists`) onto `base` using
     /// a non-cross permission tree built from `(guard_leaves, guard_plain)`.
     ///
-    /// When `share_scalars_for_chain` is `true`, each 1-row scalar row plan is shared via a CTE
-    /// and returned alongside the rewritten outer predicate so the caller can refine a single
-    /// guard leaf for subsequent fallible conjuncts.
+    /// When `share_for_chain` is `true`, the lifted subquery output is shared via a CTE and
+    /// returned so the caller can refine a single guard leaf for subsequent fallible conjuncts.
     #[stacksafe::stacksafe]
     #[expect(
         clippy::too_many_arguments,
@@ -254,7 +372,7 @@ impl Rewrite {
         guard_leaves: &[LogicalPlan],
         guard_plain: &[Expr],
         verify_infallible: bool,
-        share_scalars_for_chain: bool,
+        share_for_chain: bool,
         filter_safe_ctes: &mut Scope,
     ) -> Result<Option<LiftedNonCrossConjunct>, IrError> {
         // Fast-path 1: `Scalar` conjunct whose scalar subqueries are all lazily guardable
@@ -389,7 +507,7 @@ impl Rewrite {
                         exprs: vec![col_ref(&out_field)],
                         schema: Schema::new(vec![out_field.clone()]),
                     };
-                    if share_scalars_for_chain {
+                    if share_for_chain {
                         self.share_outer(&mut scalar_row);
                         shared_scalars.push((scalar_row.clone(), out_field.clone()));
                     }
@@ -404,7 +522,7 @@ impl Rewrite {
                     };
                 }
                 base = wrap_filter(base, vec![rewritten.clone()]);
-                let refinement = share_scalars_for_chain.then_some(ScalarChainRefinement {
+                let refinement = share_for_chain.then_some(ChainRefinement::Scalar {
                     scalar_ctes: shared_scalars,
                     rewritten,
                 });
@@ -469,35 +587,22 @@ impl Rewrite {
             };
             self.share_permission_outer(&mut effective_perm);
 
-            match kind {
+            let (base, refinement) = match kind {
                 UncorrelatedConjunctKind::In { probe, subquery } => {
                     let (rhs, field) = self.plan_permitted(subquery.clone(), &effective_perm)?;
-                    base = left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]);
+                    self.attach_in_conjunct(base, rhs, field, probe, share_for_chain)
                 }
-                UncorrelatedConjunctKind::Exists { subquery, negated } => {
-                    let planned = self.plan_unshared(subquery.clone())?;
-                    let guarded = self.guard_evaluation_with_permission(planned, effective_perm)?;
-                    let rhs = self.limit_one_true(guarded);
-                    let join_type = if negated {
-                        JoinType::LeftAnti
-                    } else {
-                        JoinType::LeftSemi
-                    };
-                    let base_schema = base.schema();
-                    base = LogicalPlan::Join {
-                        left: Box::new(base),
-                        right: Box::new(rhs),
-                        kind: goose_ir::JoinKind::Regular(join_type),
-                        condition: None,
-                        schema: base_schema,
-                    };
-                }
+                UncorrelatedConjunctKind::Exists { subquery, negated } => self
+                    .attach_exists_conjunct(
+                        base,
+                        subquery,
+                        &effective_perm,
+                        negated,
+                        share_for_chain,
+                    )?,
                 UncorrelatedConjunctKind::Scalar => unreachable!(),
-            }
-            return Ok(Some(LiftedNonCrossConjunct {
-                base,
-                refinement: None,
-            }));
+            };
+            return Ok(Some(LiftedNonCrossConjunct { base, refinement }));
         }
 
         let Some(mut permission) = self.exists_not_false_join_tree_from_leaves(
@@ -535,7 +640,7 @@ impl Rewrite {
                         exprs: vec![col_ref(&out_field)],
                         schema: Schema::new(vec![out_field.clone()]),
                     };
-                    if share_scalars_for_chain {
+                    if share_for_chain {
                         self.share_outer(&mut scalar_row);
                         shared_scalars.push((scalar_row.clone(), out_field.clone()));
                     }
@@ -552,7 +657,7 @@ impl Rewrite {
                 })?
                 .data;
                 base = wrap_filter(base, vec![rewritten.clone()]);
-                let refinement = share_scalars_for_chain.then_some(ScalarChainRefinement {
+                let refinement = share_for_chain.then_some(ChainRefinement::Scalar {
                     scalar_ctes: shared_scalars,
                     rewritten,
                 });
@@ -560,35 +665,134 @@ impl Rewrite {
             }
             UncorrelatedConjunctKind::In { probe, subquery } => {
                 let (rhs, field) = self.plan_permitted(subquery.clone(), &permission)?;
-                base = left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]);
-                Ok(Some(LiftedNonCrossConjunct {
-                    base,
-                    refinement: None,
-                }))
+                let (base, refinement) =
+                    self.attach_in_conjunct(base, rhs, field, probe, share_for_chain);
+                Ok(Some(LiftedNonCrossConjunct { base, refinement }))
             }
             UncorrelatedConjunctKind::Exists { subquery, negated } => {
-                let planned = self.plan_unshared(subquery.clone())?;
-                let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
-                let rhs = self.limit_one_true(guarded);
-                let join_type = if negated {
-                    JoinType::LeftAnti
-                } else {
-                    JoinType::LeftSemi
-                };
-                let base_schema = base.schema();
-                base = LogicalPlan::Join {
-                    left: Box::new(base),
-                    right: Box::new(rhs),
-                    kind: goose_ir::JoinKind::Regular(join_type),
-                    condition: None,
-                    schema: base_schema,
-                };
-                Ok(Some(LiftedNonCrossConjunct {
+                let (base, refinement) = self.attach_exists_conjunct(
                     base,
-                    refinement: None,
-                }))
+                    subquery,
+                    &permission,
+                    negated,
+                    share_for_chain,
+                )?;
+                Ok(Some(LiftedNonCrossConjunct { base, refinement }))
             }
         }
+    }
+
+    /// Lifts a single-leaf scalar-subquery conjunct whose outer wrapper expression is itself
+    /// fallible (e.g. `CAST(d.dseq AS INT) = (SELECT ...)`), preserving 3VL error semantics on
+    /// `UNKNOWN` prior tuples and chaining cleanly into subsequent fallible conjuncts without
+    /// introducing any `Cross` join.
+    #[stacksafe::stacksafe]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threads base plan, target leaf, guard forest, and deferred 3VL checks"
+    )]
+    fn lift_fallible_outer_scalar_conjunct(
+        &mut self,
+        mut base: LogicalPlan,
+        target: &Expr,
+        target_leaf: usize,
+        guard_leaves: &mut [LogicalPlan],
+        guard_plain: &[Expr],
+        verify_infallible: bool,
+        refine_for_next: bool,
+        prior_may_be_unknown: bool,
+        post_checks: &mut Vec<(LogicalPlan, Field)>,
+        filter_safe_ctes: &mut Scope,
+    ) -> Result<LogicalPlan, IrError> {
+        let Some(mut reduced_u) = self.reduce_not_false_for_target_leaf(
+            target_leaf,
+            guard_leaves,
+            guard_plain,
+            filter_safe_ctes,
+            verify_infallible,
+        )?
+        else {
+            unreachable!("pre-validated join forest must reduce target leaf");
+        };
+        self.share_outer(&mut reduced_u);
+        let mut permission = self.limit_one_true(reduced_u.clone());
+        self.share_permission_outer(&mut permission);
+
+        let mut shared_scalars = Vec::new();
+        let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
+            let Expr::ScalarSubquery(sub) = &mut node else {
+                return Ok(Transformed::no(node));
+            };
+            let (guarded_proj, rhs_field) = self.plan_permitted(sub.take(), &permission)?;
+            let out_field = rhs_field.with_nullable(true);
+            let perm_orig = permission.schema().field(0).clone();
+            let (perm_proj, perm_fields) =
+                self.project_fresh_cols(permission.clone(), std::slice::from_ref(&perm_orig));
+            let single = LogicalPlan::Join {
+                left: Box::new(perm_proj),
+                right: Box::new(guarded_proj),
+                kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                condition: None,
+                schema: Schema::new(vec![perm_fields[0].clone(), out_field.clone()]),
+            };
+            let mut scalar_row = LogicalPlan::Project {
+                input: Box::new(single),
+                exprs: vec![col_ref(&out_field)],
+                schema: Schema::new(vec![out_field.clone()]),
+            };
+            self.share_outer(&mut scalar_row);
+            shared_scalars.push((scalar_row.clone(), out_field.clone()));
+            let mut merged_fields = base.schema().fields.into_vec();
+            merged_fields.push(out_field.clone());
+            base = LogicalPlan::Join {
+                left: Box::new(base.take()),
+                right: Box::new(scalar_row),
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                condition: None,
+                schema: Schema::new(merged_fields),
+            };
+            Ok(Transformed::yes(col_ref(&out_field)))
+        })?
+        .data;
+        base = wrap_filter(base, vec![rewritten.clone()]);
+
+        let mut refined_u = self.refine_guard_leaf(reduced_u, &shared_scalars, &rewritten)?;
+        if refine_for_next && prior_may_be_unknown {
+            self.share_outer(&mut refined_u);
+        }
+        if prior_may_be_unknown {
+            let cnt_field = Field::new(self.fresh(), DataType::Int64, false)
+                .with_id(goose_ir::next_column_id());
+            let cnt_agg = LogicalPlan::Aggregate {
+                input: Box::new(refined_u.clone()),
+                group_exprs: vec![],
+                aggr_exprs: vec![goose_ir::count_star()],
+                grouping_sets: vec![],
+                default_groups: vec![],
+                schema: Schema::new(vec![cnt_field.clone()]),
+            };
+            let out_cnt = cnt_field.with_nullable(true);
+            let perm_orig = permission.schema().field(0).clone();
+            let (perm_proj, perm_fields) =
+                self.project_fresh_cols(permission, std::slice::from_ref(&perm_orig));
+            let single = LogicalPlan::Join {
+                left: Box::new(perm_proj),
+                right: Box::new(cnt_agg),
+                kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                condition: None,
+                schema: Schema::new(vec![perm_fields[0].clone(), out_cnt.clone()]),
+            };
+            let check_row = LogicalPlan::Project {
+                input: Box::new(single),
+                exprs: vec![col_ref(&out_cnt)],
+                schema: Schema::new(vec![out_cnt.clone()]),
+            };
+            post_checks.push((check_row, out_cnt));
+        }
+        if refine_for_next {
+            guard_leaves[target_leaf] = refined_u;
+        }
+        Ok(base)
     }
 
     /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
@@ -649,10 +853,21 @@ impl Rewrite {
                 expr: &'a Expr,
                 kind: UncorrelatedConjunctKind<'a>,
                 refine_leaf: Option<usize>,
+                fallible_outer_leaf: Option<usize>,
+                prior_unknown: bool,
             },
         }
 
+        let single_touched_leaf = |expr: &Expr| -> Option<usize> {
+            match referenced_leaves(expr, &col_to_leaf)?.as_slice() {
+                [] => Some(0),
+                [u] => Some(*u),
+                _ => None,
+            }
+        };
+
         let mut all_plain: Vec<Expr> = leading_plain.to_vec();
+        let mut prior_may_be_unknown = leading_plain.iter().any(|p| p.nullable(original));
         let mut steps: Vec<Step<'_>> = Vec::with_capacity(last_fallible_idx + 1);
         for (i, expr) in rest[..=last_fallible_idx].iter().enumerate() {
             let is_last = i == last_fallible_idx;
@@ -661,44 +876,55 @@ impl Rewrite {
                 {
                     return Ok(None);
                 }
+                prior_may_be_unknown |= expr.nullable(original);
                 all_plain.push(expr.clone());
                 steps.push(Step::Plain(expr));
                 continue;
             }
-            let kind = match UncorrelatedConjunctKind::classify(expr, original) {
-                Some(kind) => kind,
-                None if is_last
-                    && is_uncorrelated_scalar_with_fallible_outer(expr)
-                    && steps.iter().all(|s| matches!(s, Step::Plain(_)))
-                    && all_plain.iter().all(|p| !p.nullable(original)) =>
-                {
-                    UncorrelatedConjunctKind::Scalar
-                }
-                None => return Ok(None),
-            };
+            let step_prior_unknown = prior_may_be_unknown;
+            let (kind, fallible_outer_leaf) =
+                match UncorrelatedConjunctKind::classify(expr, original) {
+                    Some(kind) => (kind, None),
+                    None if is_uncorrelated_scalar_with_fallible_outer(expr) => {
+                        if is_last && !step_prior_unknown {
+                            (UncorrelatedConjunctKind::Scalar, None)
+                        } else {
+                            if expr_contains_volatile(expr) {
+                                return Ok(None);
+                            }
+                            let Some(u) = single_touched_leaf(expr) else {
+                                return Ok(None);
+                            };
+                            (UncorrelatedConjunctKind::Scalar, Some(u))
+                        }
+                    }
+                    None => return Ok(None),
+                };
             let refine_leaf = if is_last {
                 None
             } else {
-                // Only deterministic `Scalar` conjuncts whose outer columns touch at most one
-                // leaf can refine a single leaf for subsequent fallible conjuncts without
-                // duplicating volatile evaluations or adding Cross joins.
-                if !matches!(kind, UncorrelatedConjunctKind::Scalar) || expr_contains_volatile(expr)
-                {
+                if expr_contains_volatile(expr) {
                     return Ok(None);
                 }
-                let Some(touched) = referenced_leaves(expr, &col_to_leaf) else {
+                let Some(u) = single_touched_leaf(expr) else {
                     return Ok(None);
                 };
-                match touched.as_slice() {
-                    [] => Some(0),
-                    [u] => Some(*u),
-                    _ => return Ok(None),
-                }
+                Some(u)
             };
+            match kind {
+                UncorrelatedConjunctKind::Scalar => prior_may_be_unknown = true,
+                UncorrelatedConjunctKind::In { probe, subquery } => {
+                    prior_may_be_unknown |= probe.nullable(original)
+                        || subquery.schema().fields.first().is_none_or(|f| f.nullable);
+                }
+                UncorrelatedConjunctKind::Exists { .. } => {}
+            }
             steps.push(Step::Subquery {
                 expr,
                 kind,
                 refine_leaf,
+                fallible_outer_leaf,
+                prior_unknown: step_prior_unknown,
             });
         }
         if !join_forest_is_acyclic(&guard_leaves, &all_plain, &col_to_leaf) {
@@ -708,6 +934,7 @@ impl Rewrite {
         let mut guard_plain: Vec<Expr> = leading_plain.to_vec();
         let mut base = wrap_filter(input.take(), leading_plain.to_vec());
         let mut refined_any_leaf = false;
+        let mut post_checks: Vec<(LogicalPlan, Field)> = Vec::new();
         for step in steps {
             match step {
                 Step::Plain(expr) => {
@@ -718,6 +945,33 @@ impl Rewrite {
                     expr,
                     kind,
                     refine_leaf,
+                    fallible_outer_leaf: Some(target_leaf),
+                    prior_unknown,
+                } => {
+                    let _ = kind;
+                    let refine_for_next = refine_leaf.is_some();
+                    base = self.lift_fallible_outer_scalar_conjunct(
+                        base,
+                        expr,
+                        target_leaf,
+                        &mut guard_leaves,
+                        &guard_plain,
+                        !refined_any_leaf,
+                        refine_for_next,
+                        prior_unknown,
+                        &mut post_checks,
+                        filter_safe_ctes,
+                    )?;
+                    if refine_for_next {
+                        refined_any_leaf = true;
+                    }
+                }
+                Step::Subquery {
+                    expr,
+                    kind,
+                    refine_leaf,
+                    fallible_outer_leaf: None,
+                    prior_unknown: _,
                 } => {
                     let Some(LiftedNonCrossConjunct {
                         base: next_base,
@@ -736,14 +990,7 @@ impl Rewrite {
                         unreachable!("pre-validated join forest must build permission tree");
                     };
                     base = next_base;
-                    if let (
-                        Some(leaf_idx),
-                        Some(ScalarChainRefinement {
-                            scalar_ctes,
-                            rewritten,
-                        }),
-                    ) = (refine_leaf, refinement)
-                    {
+                    if let (Some(leaf_idx), Some(refinement)) = (refine_leaf, refinement) {
                         let leaf = std::mem::replace(
                             &mut guard_leaves[leaf_idx],
                             LogicalPlan::Values {
@@ -751,8 +998,7 @@ impl Rewrite {
                                 rows: vec![],
                             },
                         );
-                        guard_leaves[leaf_idx] =
-                            self.refine_guard_leaf(leaf, &scalar_ctes, &rewritten)?;
+                        guard_leaves[leaf_idx] = self.apply_chain_refinement(leaf, refinement)?;
                         refined_any_leaf = true;
                     }
                 }
@@ -761,6 +1007,17 @@ impl Rewrite {
 
         for expr in rest[last_fallible_idx + 1..].iter().cloned() {
             base = self.lift_filter_conjunct(base, expr)?;
+        }
+        for (check_row, out_cnt) in post_checks {
+            let mut merged = base.schema().fields.into_vec();
+            merged.push(out_cnt);
+            base = LogicalPlan::Join {
+                left: Box::new(base),
+                right: Box::new(check_row),
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                condition: None,
+                schema: Schema::new(merged),
+            };
         }
         self.changed = true;
         Ok(Some(restore(base, original.clone())))

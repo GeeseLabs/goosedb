@@ -524,6 +524,30 @@ impl<'a> Candidates<'a> {
     }
 }
 
+#[stacksafe::stacksafe]
+fn is_permission_guard_subplan(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::CteRef { id, .. } => goose_ir::is_permission_cte_id(*id),
+        LogicalPlan::Project { input, exprs, .. } => {
+            exprs.iter().all(Expr::is_infallible) && is_permission_guard_subplan(input)
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            predicate.is_infallible() && is_permission_guard_subplan(input)
+        }
+        LogicalPlan::Limit { input, .. } => is_permission_guard_subplan(input),
+        LogicalPlan::Join {
+            left,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
+            condition: None,
+            ..
+        } => is_permission_guard_subplan(left),
+        LogicalPlan::Union { inputs, .. } => {
+            !inputs.is_empty() && inputs.iter().any(is_permission_guard_subplan)
+        }
+        _ => false,
+    }
+}
+
 fn optimize_common_subplans(
     plan: LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
@@ -638,11 +662,17 @@ fn optimize_common_subplans(
             else {
                 continue;
             };
-            let Some(id) = original_last
+            let Some(raw_id) = original_last
                 .checked_add(*first as u64)
                 .and_then(|v| v.checked_add(1))
+                .filter(|&v| v < goose_ir::PERMISSION_CTE_ID_BIT)
             else {
                 continue;
+            };
+            let id = if is_permission_guard_subplan(definition) {
+                goose_ir::tag_permission_cte_id(raw_id)
+            } else {
+                raw_id
             };
             for (pos, _, needed, residual) in &group {
                 if let Some(columns) = needed
@@ -688,7 +718,9 @@ fn optimize_common_subplans(
     let mut single_defs: HashMap<u64, LogicalPlan> = HashMap::new();
     let mut multi_defs: Vec<CteDef> = Vec::new();
     for (id, def_plan) in created {
-        if id > original_last && uses.get(&id).copied().unwrap_or(0) <= 1 {
+        if goose_ir::strip_permission_cte_bit(id) > original_last
+            && uses.get(&id).copied().unwrap_or(0) <= 1
+        {
             single_defs.insert(id, def_plan);
         } else {
             multi_defs.push(CteDef {

@@ -1978,5 +1978,255 @@ fn subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit_inner() {
               SELECT COUNT(*) AS c FROM sub_zero b JOIN vbad ON b.sk = vbad.v AND vbad.r >= 0.0 \
             ) q";
         assert_eq!(run_count(&mut ctx, volatile_sibling_gated_cte_sql), Ok(0));
+
+        // 8. Issue #1228 Part 1: Enclosing outer permission CteRef must NOT disable inner
+        //    empty-join error short-circuiting (`sub_zero JOIN fallible_u`) inside uncorrelated
+        //    `NOT EXISTS` / `EXISTS` / `IN` / `Scalar` subqueries when the outer multi-table join
+        //    is non-empty (`TRUE` or `UNKNOWN`).
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE outer_a (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE outer_b (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_a VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_b VALUES (1)")
+            .unwrap();
+
+        for inner_empty_join_sql in [
+            // Inner division-by-zero right side under NOT EXISTS
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)",
+            // Inner checked CAST overflow right side under NOT EXISTS
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t JOIN (SELECT CAST(x + 5000000000 AS INT) AS v FROM one_row) u ON t.sk = u.v)",
+            // Inner IN subquery with division by zero under NOT EXISTS
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sk IN (SELECT 1 / (x - 1) FROM one_row))",
+            // Inner 2-row scalar subquery under NOT EXISTS over empty `sub_zero`
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE 1 / t.sk = 1 AND t.sk = (SELECT x FROM two_rows))",
+        ] {
+            assert_eq!(
+                run_count(&mut ctx, inner_empty_join_sql),
+                Ok(1),
+                "workers={workers} inner empty sub_zero must short-circuit fallible sibling under outer permission CTE: {inner_empty_join_sql}"
+            );
+        }
+
+        for inner_empty_zero_sql in [
+            // Positive EXISTS over empty `sub_zero JOIN fallible_u` -> 0 rows without error
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND EXISTS (SELECT 1 FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)",
+            // IN over empty `sub_zero JOIN fallible_u` -> 0 rows without error
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND o.k IN (SELECT t.sk FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)",
+        ] {
+            assert_eq!(
+                run_count(&mut ctx, inner_empty_zero_sql),
+                Ok(0),
+                "workers={workers} inner empty sub_zero in EXISTS/IN must return 0 without error: {inner_empty_zero_sql}"
+            );
+        }
+
+        // Complementary boundary: replacing empty `sub_zero` with non-empty `sub_one` MUST raise
+        // Division by zero (both on TRUE outer join and UNKNOWN outer join).
+        let non_empty_inner_err = run_count(
+            &mut ctx,
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_one t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)",
+        )
+        .expect_err("non-empty inner probe must evaluate fallible sibling and raise Division by zero");
+        assert!(
+            non_empty_inner_err.contains("Division by zero"),
+            "workers={workers} expected Division by zero, got: {non_empty_inner_err}"
+        );
+
+        // Nested 2-level `guard_tree`: outer `o.k = b.k` (TRUE) enclosing an inner 2-table
+        // `NOT EXISTS` whose inner join is FALSE vs UNKNOWN.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE mid_a (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE mid_b (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO mid_a VALUES (1)").unwrap();
+        ctx.execute_etl_sql("INSERT INTO mid_b VALUES (2)").unwrap();
+        let nested_guard_tree_sql = "\
+            SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+            AND NOT EXISTS ( \
+              SELECT 1 FROM mid_a a, mid_b mb \
+              WHERE a.k = mb.k AND (SELECT 1 / (x - 1) FROM one_row) > 0 \
+            )";
+        assert_eq!(
+            run_count(&mut ctx, nested_guard_tree_sql),
+            Ok(1),
+            "workers={workers} inner FALSE 2-table join inside outer NOT EXISTS must mask inner scalar error"
+        );
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE mid_a (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO mid_a VALUES (NULL)")
+            .unwrap();
+        let nested_unknown_err = run_count(&mut ctx, nested_guard_tree_sql).expect_err(
+            "inner UNKNOWN 2-table join inside outer NOT EXISTS must preserve inner 3VL error",
+        );
+        assert!(
+            nested_unknown_err.contains("Division by zero"),
+            "workers={workers} expected Division by zero on inner UNKNOWN 2-table join, got: {nested_unknown_err}"
+        );
+        let nested_unknown_with_deep_empty_join_sql = "\
+            SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+            AND NOT EXISTS ( \
+              SELECT 1 FROM mid_a a, mid_b mb \
+              WHERE a.k = mb.k \
+                AND (SELECT t.sk FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v) > 0 \
+            )";
+        assert_eq!(
+            run_count(&mut ctx, nested_unknown_with_deep_empty_join_sql),
+            Ok(1),
+            "workers={workers} innermost empty sub_zero must still short-circuit even under 2 enclosing permission levels"
+        );
+
+        // 9. Issue #1228 Part 2: Non-cross guard synthesis for nullable outer join keys + fallible
+        //    outer wrappers (`CAST(d.dseq AS INT) = (SELECT ...)`) and chained `>= 2` fallible
+        //    uncorrelated subquery conjuncts (`CAST`/`IN`/`[NOT] EXISTS`).
+        let assert_no_cross_join = |ctx: &mut SessionContext, sql: &str| {
+            let SqlOutput::Explain(plan_text) =
+                ctx.execute_etl_sql(&format!("EXPLAIN {sql}")).unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(
+                !plan_text.contains("Join (Cross)") && !plan_text.contains("HashJoinExec (Cross)"),
+                "workers={workers} expected zero Cross joins for:\n{sql}\nplan:\n{plan_text}"
+            );
+        };
+
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, 10, 1998), (99, 5000000000, 1999)")
+            .unwrap();
+
+        // (a) Nullable join keys + fallible outer CAST: happy path avoids Cross join AND masks
+        //     overflow on FALSE row `(99, 5000000000, 1999)`.
+        let nullable_cast_ok_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND CAST(d.dseq AS INT) = (SELECT DISTINCT CAST(dseq AS INT) FROM dim_big WHERE dyr = 1998)";
+        assert_no_cross_join(&mut ctx, nullable_cast_ok_sql);
+        assert_eq!(run_count(&mut ctx, nullable_cast_ok_sql), Ok(1));
+
+        // (b) FALSE outer join (`f.k = 777`) masks both outer CAST overflow and 2-row scalar error.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (777)")
+            .unwrap();
+        assert_eq!(run_count(&mut ctx, nullable_cast_ok_sql), Ok(0));
+        assert_eq!(run_count(&mut ctx, nullable_cast_scalar_sql), Ok(0));
+
+        // (c) UNKNOWN outer join (`f.k = NULL`) with overflowing `d.dseq = 5000000000` MUST raise
+        //     overflow error (even when followed by another UNKNOWN scalar conjunct!).
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (NULL)")
+            .unwrap();
+        assert!(
+            run_count(&mut ctx, nullable_cast_ok_sql).is_err(),
+            "workers={workers} UNKNOWN outer join must raise outer CAST(d.dseq AS INT) overflow"
+        );
+        let unknown_cast_then_unknown_scalar_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND CAST(d.dseq AS INT) = (SELECT x FROM one_row) \
+              AND d.dyr = (SELECT sk FROM sub_zero)";
+        assert_no_cross_join(&mut ctx, unknown_cast_then_unknown_scalar_sql);
+        assert!(
+            run_count(&mut ctx, unknown_cast_then_unknown_scalar_sql).is_err(),
+            "workers={workers} UNKNOWN outer join CAST overflow before trailing UNKNOWN scalar must still error"
+        );
+
+        // (d) Chained `>= 2` fallible outer-CAST scalar conjuncts, `IN -> Scalar`, and
+        //     `[NOT] EXISTS -> Scalar` all compile with zero Cross joins and exact 3VL semantics.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, 10, 1998), (2, 20, 1999)")
+            .unwrap();
+
+        let chained_cast_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND CAST(d.dseq AS INT) >= (SELECT DISTINCT CAST(dseq AS INT) FROM dim_big WHERE dyr = 1998) \
+              AND CAST(d.dseq AS INT) <= (SELECT DISTINCT CAST(dseq AS INT) FROM dim_big WHERE dyr = 1999)";
+        assert_no_cross_join(&mut ctx, chained_cast_sql);
+        assert_eq!(run_count(&mut ctx, chained_cast_sql), Ok(1));
+
+        // First CAST conjunct FALSE (`10 >= 20` is FALSE) must short-circuit second conjunct's
+        // 2-row error.
+        let chained_cast_false_first_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND CAST(d.dseq AS INT) >= (SELECT DISTINCT CAST(dseq AS INT) FROM dim_big WHERE dyr = 1999) \
+              AND CAST(d.dseq AS INT) <= (SELECT x FROM two_rows)";
+        assert_no_cross_join(&mut ctx, chained_cast_false_first_sql);
+        assert_eq!(run_count(&mut ctx, chained_cast_false_first_sql), Ok(0));
+
+        // Chained `IN -> Scalar` (zero Cross joins):
+        let chained_in_scalar_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND d.dseq IN (SELECT DISTINCT dseq FROM dim_big WHERE dyr = 1998) \
+              AND CAST(d.dseq AS INT) <= (SELECT DISTINCT CAST(dseq AS INT) FROM dim_big WHERE dyr = 1999)";
+        assert_no_cross_join(&mut ctx, chained_in_scalar_sql);
+        assert_eq!(run_count(&mut ctx, chained_in_scalar_sql), Ok(1));
+
+        // 3VL boundary for `IN` chaining with `d.dseq = NULL`:
+        // - `NULL IN (empty)` is FALSE -> masks second conjunct's 2-row scalar error (`Ok(0)`).
+        // - `NULL IN (non-empty)` is UNKNOWN -> evaluates second conjunct and raises 2-row error!
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, NULL, 1998)")
+            .unwrap();
+        let null_in_empty_chain_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND d.dseq IN (SELECT CAST(1 / sk AS BIGINT) FROM sub_zero) \
+              AND d.dk = (SELECT x FROM two_rows)";
+        assert_no_cross_join(&mut ctx, null_in_empty_chain_sql);
+        assert_eq!(run_count(&mut ctx, null_in_empty_chain_sql), Ok(0));
+
+        let null_in_nonempty_chain_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND d.dseq IN (SELECT CAST(99 + 1 / x AS BIGINT) FROM one_row) \
+              AND d.dk = (SELECT x FROM two_rows)";
+        assert_no_cross_join(&mut ctx, null_in_nonempty_chain_sql);
+        let null_in_err = run_count(&mut ctx, null_in_nonempty_chain_sql)
+            .expect_err("NULL IN (non-empty) is UNKNOWN and must evaluate second scalar subquery");
+        assert!(
+            null_in_err.contains("more than one row") || null_in_err.contains("Scalar subquery"),
+            "workers={workers} expected scalar cardinality error on NULL IN (non-empty), got: {null_in_err}"
+        );
+
+        // Chained `EXISTS / NOT EXISTS -> Scalar` (zero Cross joins):
+        let exists_false_chain_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND EXISTS (SELECT 1 / sk FROM sub_zero) \
+              AND d.dk = (SELECT x FROM two_rows)";
+        assert_no_cross_join(&mut ctx, exists_false_chain_sql);
+        assert_eq!(run_count(&mut ctx, exists_false_chain_sql), Ok(0));
+
+        let not_exists_true_chain_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND NOT EXISTS (SELECT 1 / sk FROM sub_zero) \
+              AND d.dk = (SELECT x FROM one_row)";
+        assert_no_cross_join(&mut ctx, not_exists_true_chain_sql);
+        assert_eq!(run_count(&mut ctx, not_exists_true_chain_sql), Ok(1));
     }
 }

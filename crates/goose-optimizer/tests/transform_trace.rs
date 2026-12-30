@@ -3125,3 +3125,264 @@ fn distinct_self_join_preserves_per_pair_draws() {
         insta::assert_snapshot!(name, result.render_trace(&options));
     }
 }
+
+#[test]
+fn subquery_guard_tree_inner_empty_join_and_chained_non_cross_snapshots() {
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+
+    // Positive: nullable multi-table outer join (`f.fk = d.dk`) chaining:
+    //   1) `d.dseq IN (SELECT t.tsval FROM sub_zero t JOIN (SELECT 1 / (sval - 10) AS v FROM
+    //      sub_two) u ON t.tsval = u.v)` (verifies inner join leaves use an untagged evaluation
+    //      gate CTE rather than a `PERMISSION_CTE_ID_BIT` CTE so empty `sub_zero` short-circuits
+    //      `sub_two`),
+    //   2) `NOT EXISTS (SELECT 1 FROM sub_err WHERE 1 / (eval - 5) = 1)`,
+    //   3) `CAST(CAST(d.dseq AS Int32) AS Int64) <= (SELECT rval FROM one_row)`.
+    // All three fallible uncorrelated subquery conjuncts chain without any multi-table `Cross`
+    // join.
+    let fact = bound_scan("fact", &[(1, "fk", DataType::Int32, true)]);
+    let dim = bound_scan(
+        "dim",
+        &[
+            (2, "dk", DataType::Int32, true),
+            (3, "dseq", DataType::Int64, true),
+        ],
+    );
+    let cross_fd = LogicalPlan::Join {
+        left: Box::new(fact.clone()),
+        right: Box::new(dim.clone()),
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+        condition: None,
+        schema: fact.schema().merge(&dim.schema()),
+    };
+
+    let sub_zero = bound_scan("sub_zero", &[(4, "tsval", DataType::Int64, true)]);
+    let sub_two = bound_scan("sub_two", &[(5, "sval", DataType::Int64, true)]);
+    let u_field = Field::new("v", DataType::Int64, true).with_id(ColumnId(6));
+    let u_proj = LogicalPlan::Project {
+        input: Box::new(sub_two),
+        exprs: vec![Expr::Cast {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(col_with_id(ColumnId(5), None, "sval", DataType::Int64)),
+                data_type: DataType::Int32,
+            }),
+            data_type: DataType::Int64,
+        }],
+        schema: Schema::new(vec![u_field.clone()]),
+    };
+    let in_join_schema = sub_zero.schema().merge(&u_proj.schema());
+    let in_join = LogicalPlan::Join {
+        left: Box::new(sub_zero),
+        right: Box::new(u_proj),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(
+            col_with_id(ColumnId(4), None, "tsval", DataType::Int64).eq(col_ref(&u_field)),
+        ),
+        schema: in_join_schema,
+    };
+    let in_subquery = LogicalPlan::Project {
+        input: Box::new(in_join),
+        exprs: vec![col_with_id(ColumnId(4), None, "tsval", DataType::Int64)],
+        schema: Schema::new(vec![
+            Field::new("tsval", DataType::Int64, true).with_id(ColumnId(4)),
+        ]),
+    };
+    let in_conjunct = Expr::InSubquery {
+        expr: Box::new(col_with_id(ColumnId(3), None, "dseq", DataType::Int64)),
+        subquery: Box::new(in_subquery),
+        negated: false,
+        comparison: BinaryOp::Eq,
+    };
+
+    let sub_err = bound_scan("sub_err", &[(7, "eval", DataType::Int64, true)]);
+    let exists_subquery = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Filter {
+            input: Box::new(sub_err),
+            predicate: Expr::Cast {
+                expr: Box::new(col_with_id(ColumnId(7), None, "eval", DataType::Int64)),
+                data_type: DataType::Int32,
+            }
+            .eq(lit(5_i32)),
+        }),
+        exprs: vec![lit(1_i64)],
+        schema: Schema::new(vec![
+            Field::new("one", DataType::Int64, false).with_id(ColumnId(8)),
+        ]),
+    };
+    let not_exists_conjunct = Expr::Exists {
+        subquery: Box::new(exists_subquery),
+        negated: true,
+    };
+
+    let one_row = bound_scan("one_row", &[(9, "rval", DataType::Int64, true)]);
+    let cast_dseq = Expr::Cast {
+        expr: Box::new(Expr::Cast {
+            expr: Box::new(col_with_id(ColumnId(3), None, "dseq", DataType::Int64)),
+            data_type: DataType::Int32,
+        }),
+        data_type: DataType::Int64,
+    };
+    let cast_scalar_conjunct = cast_dseq.lte(Expr::ScalarSubquery(Box::new(one_row)));
+
+    let fk = col_with_id(ColumnId(1), None, "fk", DataType::Int32);
+    let dk = col_with_id(ColumnId(2), None, "dk", DataType::Int32);
+    let pos_filter = LogicalPlan::Filter {
+        input: Box::new(cross_fd),
+        predicate: fk
+            .eq(dk)
+            .and(in_conjunct)
+            .and(not_exists_conjunct)
+            .and(cast_scalar_conjunct),
+    };
+    let pos_plan = LogicalPlan::Aggregate {
+        input: Box::new(pos_filter),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        aggr_exprs: vec![goose_ir::count_star()],
+        schema: Schema::new(vec![
+            Field::new("cnt", DataType::Int64, false).with_id(ColumnId(10)),
+        ]),
+    };
+
+    let pos_result = Optimizer::new()
+        .optimize_with_trace_options(pos_plan, None, &options)
+        .unwrap();
+    assert!(
+        !pos_result.has_verify_errors(),
+        "unexpected verify failure on positive guard_tree chain"
+    );
+
+    // Verify no multi-table Cross join over `fact` and `dim` remains anywhere in the final plan,
+    // and verify the inner `sub_zero JOIN sub_two` leaves reference an untagged gate CTE
+    // (`!is_permission_cte_id`).
+    let LogicalPlan::WithCtes { ctes, .. } = &pos_result.plan else {
+        panic!("expected WithCtes:\n{}", pos_result.plan.display_tree());
+    };
+    assert!(
+        ctes.iter().any(|c| goose_ir::is_permission_cte_id(c.id)),
+        "expected outer 3VL permission CTE(s) tagged with PERMISSION_CTE_ID_BIT"
+    );
+    let mut saw_sub_two_gate = false;
+    let mut saw_fact_dim_cross = false;
+    pos_result
+        .plan
+        .try_visit(&mut |node| {
+            if let LogicalPlan::Join {
+                left,
+                right,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+                ..
+            } = node
+            {
+                let lt = left.display_tree();
+                let rt = right.display_tree();
+                if (lt.contains("fact") && rt.contains("dim"))
+                    || (lt.contains("dim") && rt.contains("fact"))
+                {
+                    saw_fact_dim_cross = true;
+                }
+            }
+            if let LogicalPlan::Join {
+                left,
+                right,
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+                ..
+            } = node
+                && matches!(left.as_ref(), LogicalPlan::TableScan(s) if s.table_name == "sub_two")
+                && let LogicalPlan::CteRef { id, .. } = right.as_ref()
+            {
+                saw_sub_two_gate = true;
+                assert!(
+                    !goose_ir::is_permission_cte_id(*id),
+                    "inner leaf gate on sub_two must NOT carry PERMISSION_CTE_ID_BIT: id={id}"
+                );
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert!(
+        !saw_fact_dim_cross,
+        "chained IN + NOT EXISTS + fallible-outer CAST must not materialize fact x dim Cross join:\n{}",
+        pos_result.plan.display_tree()
+    );
+    assert!(
+        saw_sub_two_gate,
+        "expected inner sub_two scan gated by untagged CteRef:\n{}",
+        pos_result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_guard_tree_untags_inner_gate_and_chains_in_exists_cast",
+        pos_result.render_trace(&options)
+    );
+
+    // Negative guard: a fallible outer expression touching TWO leaves (`CAST(f.fx + d.dseq AS
+    // Int32)`) over nullable join keys (`f.fk = d.dk`) cannot be evaluated on a single reduced
+    // leaf and must fail closed to `guarded_expr`'s shared outer CTE.
+    let fact2 = bound_scan(
+        "fact",
+        &[
+            (1, "fk", DataType::Int32, true),
+            (2, "fx", DataType::Int64, true),
+        ],
+    );
+    let dim2 = bound_scan(
+        "dim",
+        &[
+            (3, "dk", DataType::Int32, true),
+            (4, "dseq", DataType::Int64, true),
+        ],
+    );
+    let cross_fd2 = LogicalPlan::Join {
+        left: Box::new(fact2.clone()),
+        right: Box::new(dim2.clone()),
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+        condition: None,
+        schema: fact2.schema().merge(&dim2.schema()),
+    };
+    let two_leaf_sum = binary(
+        col_with_id(ColumnId(2), None, "fx", DataType::Int64),
+        BinaryOp::Add,
+        col_with_id(ColumnId(4), None, "dseq", DataType::Int64),
+    );
+    let two_leaf_cast = Expr::Cast {
+        expr: Box::new(Expr::Cast {
+            expr: Box::new(two_leaf_sum),
+            data_type: DataType::Int32,
+        }),
+        data_type: DataType::Int64,
+    };
+    let one_row2 = bound_scan("one_row", &[(5, "rval", DataType::Int64, true)]);
+    let neg_filter = LogicalPlan::Filter {
+        input: Box::new(cross_fd2),
+        predicate: col_with_id(ColumnId(1), None, "fk", DataType::Int32)
+            .eq(col_with_id(ColumnId(3), None, "dk", DataType::Int32))
+            .and(two_leaf_cast.eq(Expr::ScalarSubquery(Box::new(one_row2)))),
+    };
+    let neg_plan = LogicalPlan::Aggregate {
+        input: Box::new(neg_filter),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        aggr_exprs: vec![goose_ir::count_star()],
+        schema: Schema::new(vec![
+            Field::new("cnt", DataType::Int64, false).with_id(ColumnId(6)),
+        ]),
+    };
+
+    let neg_result = Optimizer::new()
+        .optimize_with_trace_options(neg_plan, None, &options)
+        .unwrap();
+    assert!(
+        !neg_result.has_verify_errors(),
+        "unexpected verify failure on negative two-leaf fallible-outer guard"
+    );
+    let neg_tree = neg_result.plan.display_tree();
+    assert!(
+        neg_tree.contains("Join (Cross)"),
+        "two-leaf fallible outer expression over nullable join must fail closed to guarded_expr:\n{neg_tree}"
+    );
+    insta::assert_snapshot!(
+        "negative_guard_tree_multi_leaf_fallible_outer_cast_falls_back_to_guarded_cte",
+        neg_result.render_trace(&options)
+    );
+}

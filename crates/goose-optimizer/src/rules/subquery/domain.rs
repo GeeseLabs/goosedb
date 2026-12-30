@@ -534,7 +534,7 @@ impl Rewrite {
         self.guard_evaluation_with_permission(inner, permission)
     }
 
-    fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
+    pub(crate) fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
         #[stacksafe::stacksafe]
         fn has_cardinality_check(plan: &LogicalPlan) -> bool {
             matches!(
@@ -551,10 +551,20 @@ impl Rewrite {
     pub(crate) fn guard_evaluation_with_permission(
         &mut self,
         inner: LogicalPlan,
-        permission: LogicalPlan,
+        mut permission: LogicalPlan,
     ) -> Result<LogicalPlan, IrError> {
         if !Self::plan_needs_evaluation_guard(&inner) {
             return Ok(inner);
+        }
+        // Keep `PERMISSION_CTE_ID_BIT` strictly at the outer 3VL boundary of the lifted subquery
+        // RHS; internal leaf/operator gates inside `inner` must use an untagged CTE so inner
+        // empty-side joins (e.g. `sub_zero JOIN fallible_u`) still short-circuit `fallible_u`.
+        if matches!(&permission, LogicalPlan::CteRef { id, .. } if goose_ir::is_permission_cte_id(*id))
+        {
+            let orig = permission.schema().field(0).clone();
+            let (mut gate, _) = self.project_fresh_cols(permission, std::slice::from_ref(&orig));
+            self.share_outer(&mut gate);
+            permission = gate;
         }
         let flag = col_ref(permission.schema().field(0));
         Ok(transform_plan_up(inner, &mut |mut node| {

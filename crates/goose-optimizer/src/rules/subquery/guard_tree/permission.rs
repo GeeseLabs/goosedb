@@ -332,7 +332,38 @@ impl Rewrite {
         safe_ctes: &mut Scope,
         verify_infallible: bool,
     ) -> Result<Option<LogicalPlan>, IrError> {
-        if leaves.len() < 2 {
+        self.build_not_false_join_forest(leaves, leading_plain, safe_ctes, verify_infallible, None)
+    }
+
+    /// Reduces `leaves[target_leaf]` (preserving its full original schema and `ColumnId`s) to the
+    /// exact subset of rows participating in at least one `NOT FALSE` tuple across `leaves` under
+    /// `leading_plain`, using only linear-time semi/mark equi-joins (zero `Cross` joins).
+    pub(crate) fn reduce_not_false_for_target_leaf(
+        &mut self,
+        target_leaf: usize,
+        leaves: &[LogicalPlan],
+        leading_plain: &[Expr],
+        safe_ctes: &mut Scope,
+        verify_infallible: bool,
+    ) -> Result<Option<LogicalPlan>, IrError> {
+        self.build_not_false_join_forest(
+            leaves,
+            leading_plain,
+            safe_ctes,
+            verify_infallible,
+            Some(target_leaf),
+        )
+    }
+
+    fn build_not_false_join_forest(
+        &mut self,
+        leaves: &[LogicalPlan],
+        leading_plain: &[Expr],
+        safe_ctes: &mut Scope,
+        verify_infallible: bool,
+        target_leaf: Option<usize>,
+    ) -> Result<Option<LogicalPlan>, IrError> {
+        if leaves.len() < 2 || target_leaf.is_some_and(|u| u >= leaves.len()) {
             return Ok(None);
         }
         if verify_infallible {
@@ -342,6 +373,7 @@ impl Rewrite {
                 }
             }
         }
+        let target_orig_schema = target_leaf.map(|u| leaves[u].schema());
         let leaves = leaves.to_vec();
 
         let mut col_to_leaf: HashMap<ColumnId, usize> = HashMap::new();
@@ -412,8 +444,9 @@ impl Rewrite {
         }
 
         // Build adjacency list, verify each connected component is acyclic (a forest),
-        // and root each component at its largest estimated leaf so fact tables stay on
-        // the `LIMIT 1` probe spine rather than being materialized into right-side mark CTEs.
+        // and root each component at its largest estimated leaf (or `target_leaf` when reducing a
+        // specific leaf) so fact tables stay on the `LIMIT 1` probe spine rather than being
+        // materialized into right-side mark CTEs.
         let n = leaves.len();
         let leaf_est: Vec<f64> = leaves
             .iter()
@@ -457,11 +490,14 @@ impl Rewrite {
                     stack.push((*v, u));
                 }
             }
-            let root = component
-                .iter()
-                .copied()
-                .max_by(|&a, &b| leaf_est[a].total_cmp(&leaf_est[b]).then_with(|| b.cmp(&a)))
-                .expect("non-empty connected component");
+            let root = match target_leaf.filter(|t| component.contains(t)) {
+                Some(t) => t,
+                None => component
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| leaf_est[a].total_cmp(&leaf_est[b]).then_with(|| b.cmp(&a)))
+                    .expect("non-empty connected component"),
+            };
             roots.push(root);
             let mut orient_stack = vec![(root, usize::MAX)];
             while let Some((u, parent)) = orient_stack.pop() {
@@ -496,17 +532,51 @@ impl Rewrite {
                 .map(|p| not_false_expr(p, &leaf_schema))
                 .collect();
             let filtered = wrap_filter(leaf, preds);
-            leaf_plans.push(Some(if needed_cols[i].is_empty() {
-                self.limit_one_true(filtered)
+            if Some(i) == target_leaf {
+                for &cid in &needed_cols[i] {
+                    fresh_col_map.insert(cid, col_to_field[&cid].clone());
+                }
+                leaf_plans.push(Some(filtered));
             } else {
-                let cols: Vec<Field> = needed_cols[i]
-                    .iter()
-                    .map(|cid| col_to_field[cid].clone())
-                    .collect();
-                let (plan, fresh) = self.project_fresh_cols(filtered, &cols);
-                fresh_col_map.extend(needed_cols[i].iter().copied().zip(fresh));
-                plan
-            }));
+                leaf_plans.push(Some(if needed_cols[i].is_empty() {
+                    self.limit_one_true(filtered)
+                } else {
+                    let cols: Vec<Field> = needed_cols[i]
+                        .iter()
+                        .map(|cid| col_to_field[cid].clone())
+                        .collect();
+                    let (plan, fresh) = self.project_fresh_cols(filtered, &cols);
+                    fresh_col_map.extend(needed_cols[i].iter().copied().zip(fresh));
+                    plan
+                }));
+            }
+        }
+
+        if let Some(target) = target_leaf {
+            let mut target_plan = None;
+            let mut other_guards = Vec::with_capacity(roots.len().saturating_sub(1));
+            for root in roots {
+                let reduced =
+                    self.reduce_not_false_node(root, &children, &mut leaf_plans, &fresh_col_map);
+                if root == target {
+                    target_plan = Some(reduced);
+                } else {
+                    let guard = if needed_cols[root].is_empty() {
+                        reduced
+                    } else {
+                        self.limit_one_true(reduced)
+                    };
+                    other_guards.push(guard);
+                }
+            }
+            let mut out = target_plan.expect("target leaf visited as component root");
+            for guard in other_guards {
+                out = left_semi(out, guard, Vec::new());
+            }
+            return Ok(Some(restore(
+                out,
+                target_orig_schema.expect("target schema"),
+            )));
         }
 
         // Bottom-up reduction per connected component.
@@ -525,6 +595,49 @@ impl Rewrite {
         Ok(comp_guards
             .into_iter()
             .reduce(|combined, other| left_semi(combined, other, Vec::new())))
+    }
+
+    /// Refines `leaf` under exact 3VL `NOT FALSE` semantics for `probe IN (rhs_cte)`, preserving
+    /// `leaf`'s original schema and `ColumnId`s with zero `Cross` joins:
+    /// - empty `rhs_cte` -> `FALSE` for all rows (even when `probe IS NULL`),
+    /// - non-empty `rhs_cte` -> keeps rows where `probe = rhs`, `probe IS NULL`, or `rhs` contains
+    ///   at least one `NULL`.
+    pub(crate) fn refine_guard_leaf_in(
+        &mut self,
+        leaf: LogicalPlan,
+        rhs_cte: &LogicalPlan,
+        rhs_field: &Field,
+        probe: &Expr,
+    ) -> Result<LogicalPlan, IrError> {
+        let orig_schema = leaf.schema();
+        let probe_nullable = probe.nullable(&orig_schema);
+        let rhs_nullable = rhs_field.nullable;
+        if !probe_nullable && !rhs_nullable {
+            let (rhs_proj, mut fresh) =
+                self.project_fresh_cols(rhs_cte.clone(), std::slice::from_ref(rhs_field));
+            let r_field = fresh.remove(0);
+            return Ok(left_semi(
+                leaf,
+                rhs_proj,
+                vec![(probe.clone(), col_ref(&r_field))],
+            ));
+        }
+        let probe_ty = probe.data_type(&orig_schema)?;
+        let probe_field =
+            Field::new(self.fresh(), probe_ty, probe_nullable).with_id(goose_ir::next_column_id());
+        let mut ext_exprs: Vec<Expr> = orig_schema.fields.iter().map(col_ref).collect();
+        ext_exprs.push(probe.clone());
+        let mut ext_fields = orig_schema.fields.to_vec();
+        ext_fields.push(probe_field.clone());
+        let ext_leaf = LogicalPlan::Project {
+            input: Box::new(leaf),
+            exprs: ext_exprs,
+            schema: Schema::new(ext_fields),
+        };
+        let (marked, survive) = self.mark_one_key(ext_leaf, rhs_cte, (&probe_field, rhs_field));
+        let filtered = restore(wrap_filter(marked, vec![survive]), orig_schema);
+        let non_empty = self.limit_one_true(rhs_cte.clone());
+        Ok(left_semi(filtered, non_empty, Vec::new()))
     }
 
     #[stacksafe::stacksafe]
