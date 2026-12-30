@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod builders;
 pub mod decimal;
 mod ops;
 pub mod properties;
@@ -21,7 +22,8 @@ use std::fmt::Write as _;
 use std::hash::Hash;
 use std::hash::Hasher;
 
-pub(crate) use ops::sum_output_type;
+pub(crate) use builders::sum_output_type;
+pub use builders::*;
 pub use ops::*;
 pub use properties::ExprEffects;
 pub use properties::ExprProperties;
@@ -619,7 +621,7 @@ impl Expr {
                             .first()
                             .ok_or_else(|| IrError::invalid_sql("SUM requires 1 argument"))?
                             .data_type(schema)?;
-                        Ok(ops::sum_output_type(arg_t))
+                        Ok(builders::sum_output_type(arg_t))
                     }
                     AggFunc::Min | AggFunc::Max => args
                         .first()
@@ -648,7 +650,7 @@ impl Expr {
                         .ok_or_else(|| IrError::invalid_sql("ROUND expects a number"))?
                         .data_type(schema)?;
                     if let DataType::Decimal(p, s) = dt {
-                        Ok(DataType::Decimal(p, ops::round_decimal_scale(args, s)))
+                        Ok(DataType::Decimal(p, builders::round_decimal_scale(args, s)))
                     } else {
                         Ok(dt)
                     }
@@ -687,7 +689,7 @@ impl Expr {
                 }
                 _ => {
                     check_arg_types(args, schema)?;
-                    Ok(ops::scalar_result_type(*func, args))
+                    Ok(builders::scalar_result_type(*func, args))
                 }
             },
             Expr::Case {
