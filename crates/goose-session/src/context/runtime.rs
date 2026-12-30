@@ -40,19 +40,19 @@ use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_sql::ContextStatement;
-pub(in crate::context) use iceberg_target::IcebergTargetMode;
-pub(in crate::context) use iceberg_target::ResolvedIcebergTarget;
+pub(crate) use iceberg_target::IcebergTargetMode;
+pub(crate) use iceberg_target::ResolvedIcebergTarget;
 pub use mounts::CatalogMetadata;
-pub(in crate::context) use mounts::MetadataScanKind;
+pub(crate) use mounts::MetadataScanKind;
 pub use mounts::MountedTable;
 pub use workspace::RemoteView;
 pub use workspace::ResolvedRemoteSources;
 pub use workspace::resolve_remote_sources;
 pub use workspace::workspace_limits;
 
-use super::SessionContext;
-use super::SqlOutput;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
 
 #[derive(Clone, Default)]
 pub struct RuntimeContext {
@@ -119,7 +119,7 @@ impl RuntimeContext {
         next
     }
 
-    pub(in crate::context) fn name_parts<'a>(
+    pub(crate) fn name_parts<'a>(
         &'a self,
         name: &'a str,
     ) -> Option<(&'a MountSpec, Option<&'a str>, &'a str)> {
@@ -168,10 +168,7 @@ impl RuntimeContext {
     }
 }
 
-pub(in crate::context) fn directory_table_id(
-    namespace: Option<&str>,
-    name: &str,
-) -> TableIdentifier {
+pub(crate) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
     TableIdentifier {
         namespace: namespace
             .unwrap_or("default")
@@ -334,7 +331,7 @@ impl SessionContext {
     }
 
     /// A table of an attached REST catalog, with the client session that may change it.
-    pub(in crate::context) fn rest_table(
+    pub(crate) fn rest_table(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
@@ -347,7 +344,7 @@ impl SessionContext {
 
     /// Storage credentials of a REST table: the grants its catalog vended, or those of the
     /// mount or session when the catalog vends none.
-    pub(in crate::context) fn rest_credentials(
+    pub(crate) fn rest_credentials(
         &self,
         mount: &MountSpec,
         location: &str,
@@ -700,7 +697,7 @@ impl SessionContext {
         self.clear_adhoc_sources();
     }
 
-    pub(in crate::context) fn unregister_sinks_at(&mut self, matches: impl Fn(&str) -> bool) {
+    pub(crate) fn unregister_sinks_at(&mut self, matches: impl Fn(&str) -> bool) {
         let names: Vec<_> = self
             .sink_targets
             .iter()
@@ -712,7 +709,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn is_workspace_relation(&self, name: &str) -> bool {
+    pub(crate) fn is_workspace_relation(&self, name: &str) -> bool {
         self.external_locations(name).is_some() || self.view_schema(name).is_some()
     }
 
@@ -730,9 +727,7 @@ impl SessionContext {
 
 /// Path canonicalization does not collapse hard links to the same local file.
 #[cfg(unix)]
-pub(in crate::context) fn local_file_identity(
-    location: &str,
-) -> exn::Result<Option<(u64, u64)>, IoError> {
+pub(crate) fn local_file_identity(location: &str) -> exn::Result<Option<(u64, u64)>, IoError> {
     if goose_io::is_remote_uri(location) {
         return Ok(None);
     }
@@ -749,7 +744,7 @@ pub fn location_within_directory(root: &str, location: &str) -> bool {
     relative_location(root, location).is_some()
 }
 
-pub(in crate::context) fn relative_location(root: &str, location: &str) -> Option<String> {
+pub(crate) fn relative_location(root: &str, location: &str) -> Option<String> {
     match (
         goose_io::is_remote_uri(root),
         goose_io::is_remote_uri(location),
@@ -784,16 +779,13 @@ pub(in crate::context) fn relative_location(root: &str, location: &str) -> Optio
     }
 }
 
-pub(in crate::context) fn namespace_root(
-    root: &str,
-    namespace: &str,
-) -> exn::Result<String, IoError> {
+pub(crate) fn namespace_root(root: &str, namespace: &str) -> exn::Result<String, IoError> {
     namespace
         .split('.')
         .try_fold(root.to_owned(), |parent, part| safe_child(&parent, part))
 }
 
-pub(in crate::context) fn safe_child(root: &str, child: &str) -> exn::Result<String, IoError> {
+pub(crate) fn safe_child(root: &str, child: &str) -> exn::Result<String, IoError> {
     if child.is_empty()
         || matches!(child, "." | "..")
         || child.contains(['/', '\\', '%', '?', '#', '\0'])
@@ -813,10 +805,10 @@ pub(crate) fn context_rows(
     rows: Vec<Vec<ScalarValue>>,
 ) -> exn::Result<SqlOutput, DataFrameError> {
     let batch = rows_batch(&schema, rows)?;
-    Ok(super::rows_output(vec![batch], schema))
+    Ok(crate::context::rows_output(vec![batch], schema))
 }
 
-pub(super) fn rows_batch(
+pub(crate) fn rows_batch(
     schema: &Schema,
     rows: Vec<Vec<ScalarValue>>,
 ) -> exn::Result<goose_vector::RowVector, DataFrameError> {
@@ -827,7 +819,7 @@ pub(super) fn rows_batch(
         }
     }
     let num_rows = columns.first().map_or(0, Vec::len);
-    super::metadata::row_vector_from_columns(schema, &columns, num_rows)
+    crate::context::metadata::row_vector_from_columns(schema, &columns, num_rows)
 }
 
 #[cfg(feature = "test-utils")]

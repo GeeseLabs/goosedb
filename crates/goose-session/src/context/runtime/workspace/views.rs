@@ -34,9 +34,9 @@ use goose_sql::SqlStatement;
 use goose_sql::StatementSource;
 use goose_sql::StatementSources;
 
-use super::RemoteView;
-use super::SessionContext;
 use crate::DataFrameError;
+use crate::context::runtime::workspace::RemoteView;
+use crate::context::runtime::workspace::SessionContext;
 use crate::context::same_columns;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +152,7 @@ pub fn resolve_remote_sources(
 }
 
 #[derive(Clone)]
-pub(super) struct View {
+pub(crate) struct View {
     sql: String,
     dependencies: BTreeMap<String, Schema>,
     id: u64,
@@ -167,7 +167,7 @@ fn view_error(name: &str, error: exn::Exn<goose_sql::SqlError>) -> exn::Exn<Data
     error.raise(diagnostic)
 }
 
-pub(super) fn dependency_order(
+pub(crate) fn dependency_order(
     session: &SessionContext,
     spec: &WorkspaceSpec,
     posture: &TrustPosture,
@@ -239,7 +239,7 @@ pub(super) fn dependency_order(
 }
 
 impl SessionContext {
-    pub(in crate::context::runtime) fn bind_view_query(
+    pub(crate) fn bind_view_query(
         &self,
         name: &str,
         sql: &str,
@@ -276,7 +276,7 @@ impl SessionContext {
             })
     }
 
-    pub(super) fn bind_views(
+    pub(crate) fn bind_views(
         &mut self,
         spec: &WorkspaceSpec,
         order: Vec<String>,
@@ -507,7 +507,7 @@ impl SessionContext {
     }
 
     // SQL views must be rebound before planning a scan, including temporary views.
-    pub(in crate::context) fn workspace_view_schema(&self, name: &str) -> Option<&Schema> {
+    pub(crate) fn workspace_view_schema(&self, name: &str) -> Option<&Schema> {
         if self.registered_source(name).is_some() || self.runtime.temp_views.contains_key(name) {
             return None;
         }
@@ -522,7 +522,7 @@ impl SessionContext {
         Some(&views.get(leaf)?.schema)
     }
 
-    pub(in crate::context) fn expand_workspace_views(
+    pub(crate) fn expand_workspace_views(
         &self,
         plan: &mut LogicalPlan,
         binder: &SqlBinder<'_>,
@@ -595,7 +595,7 @@ impl SessionContext {
     }
 }
 
-pub(in crate::context::runtime) fn replace_scans(
+pub(crate) fn replace_scans(
     plan: LogicalPlan,
     views: &BTreeMap<String, (u64, Schema)>,
 ) -> LogicalPlan {

@@ -33,22 +33,22 @@ use goose_sql::SqlStatement;
 use goose_sql::StatementSource;
 use goose_sql::StatementSources;
 
-use super::*;
+use crate::context::runtime::*;
 
 const PINNED_COLUMNS: &str = "goose.view.columns";
-pub(super) const MANAGED_BY: &str = "goose.managed_by";
+pub(crate) const MANAGED_BY: &str = "goose.managed_by";
 
 #[derive(Clone)]
-pub(super) struct TempView {
+pub(crate) struct TempView {
     pinned: bool,
     sql: String,
-    pub(super) schema: Schema,
+    pub(crate) schema: Schema,
     database: Option<String>,
     namespace: Option<String>,
 }
 
 /// Whether the catalog has no such endpoint, or no such object.
-pub(super) fn optional_endpoint(error: &IoError) -> bool {
+pub(crate) fn optional_endpoint(error: &IoError) -> bool {
     error.code == ErrorCode::TableNotFound
         || ["405", "501"].iter().any(|status| {
             error
@@ -58,13 +58,13 @@ pub(super) fn optional_endpoint(error: &IoError) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) enum Store {
+pub(crate) enum Store {
     Cas(Box<S3CasCatalogAdapter>),
     Rest(Box<IcebergRestClient>),
 }
 
 impl Store {
-    pub(super) fn load(
+    pub(crate) fn load(
         &self,
         id: &TableIdentifier,
     ) -> exn::Result<Option<(ViewMetadata, Option<String>)>, IoError> {
@@ -130,7 +130,7 @@ impl Store {
         }
         Ok(())
     }
-    pub(super) fn remove(
+    pub(crate) fn remove(
         self,
         id: TableIdentifier,
         etag: Option<String>,
@@ -163,7 +163,7 @@ struct ViewDefinition {
 }
 
 #[derive(Default)]
-pub(super) struct ViewWalk {
+pub(crate) struct ViewWalk {
     active: HashSet<String>,
     failed: HashMap<String, DataFrameError>,
 }
@@ -174,18 +174,14 @@ struct ViewFrame {
     dependencies: Vec<(String, String)>,
 }
 
-pub(in crate::context) struct CatalogViewProperties {
-    pub(in crate::context) schema_name: String,
-    pub(in crate::context) view_name: String,
-    pub(in crate::context) properties: BTreeMap<String, String>,
+pub(crate) struct CatalogViewProperties {
+    pub(crate) schema_name: String,
+    pub(crate) view_name: String,
+    pub(crate) properties: BTreeMap<String, String>,
 }
 
 impl SessionContext {
-    pub(in crate::context) fn check_owner(
-        &self,
-        name: &str,
-        owner: Option<&str>,
-    ) -> exn::Result<(), IoError> {
+    pub(crate) fn check_owner(&self, name: &str, owner: Option<&str>) -> exn::Result<(), IoError> {
         let properties = owner
             .map(|o| (MANAGED_BY.into(), o.to_owned()))
             .into_iter()
@@ -196,7 +192,7 @@ impl SessionContext {
     /// Checks that a catalog table is not a view and may be changed by this session. With
     /// `drop_table`, whose value requests a purge, also drops a REST table and returns its
     /// location.
-    pub(in crate::context) fn catalog_mutation(
+    pub(crate) fn catalog_mutation(
         &self,
         name: &str,
         m: &MountSpec,
@@ -231,7 +227,7 @@ impl SessionContext {
         }
         Ok(None)
     }
-    pub(super) fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
+    pub(crate) fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
         m.check_caller(self.caller.as_ref())?;
         Ok(Some(match m.kind {
             MountKind::Iceberg => Store::Cas(Box::new(S3CasCatalogAdapter::open(
@@ -244,7 +240,7 @@ impl SessionContext {
             _ => return Ok(None),
         }))
     }
-    pub(in crate::context) fn catalog_views(
+    pub(crate) fn catalog_views(
         &self,
         db: &str,
         ns: Option<&str>,
@@ -305,7 +301,7 @@ impl SessionContext {
         }
         Ok(names.into_iter().collect())
     }
-    pub(in crate::context) fn catalog_view_properties(
+    pub(crate) fn catalog_view_properties(
         &self,
         db: &str,
     ) -> exn::Result<Vec<CatalogViewProperties>, DataFrameError> {
@@ -384,7 +380,7 @@ impl SessionContext {
             .collect())
     }
 
-    pub(in crate::context) fn catalog_definition(
+    pub(crate) fn catalog_definition(
         &self,
         name: &str,
         sql: &str,
@@ -420,7 +416,7 @@ impl SessionContext {
         })
     }
 
-    pub(in crate::context) fn dynamic_view(
+    pub(crate) fn dynamic_view(
         &self,
         name: &str,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
@@ -430,7 +426,7 @@ impl SessionContext {
         self.bind_definition(view).map(Some)
     }
 
-    pub(in crate::context) fn dynamic_view_schema(
+    pub(crate) fn dynamic_view_schema(
         &self,
         name: &str,
         binder: &SqlBinder<'_>,
@@ -497,7 +493,7 @@ impl SessionContext {
         self.lookup_catalog_view(m, ns, leaf, name, binder, false)
     }
 
-    pub(super) fn catalog_view_schema(
+    pub(crate) fn catalog_view_schema(
         &self,
         m: &MountSpec,
         ns: &str,
@@ -533,7 +529,7 @@ impl SessionContext {
         Ok(store.load(id)?.map(|(md, _)| md))
     }
 
-    pub(in crate::context) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
+    pub(crate) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
         let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
             return Ok(false);
         };
@@ -811,7 +807,7 @@ impl SessionContext {
         })
         .data
     }
-    pub(in crate::context) fn expand_dynamic_views(
+    pub(crate) fn expand_dynamic_views(
         &self,
         plan: &mut LogicalPlan,
         binder: &SqlBinder<'_>,
@@ -858,7 +854,7 @@ impl SessionContext {
         }
         Ok(())
     }
-    pub(in crate::context) fn execute_view(
+    pub(crate) fn execute_view(
         &mut self,
         statement: SqlStatement,
     ) -> exn::Result<String, DataFrameError> {

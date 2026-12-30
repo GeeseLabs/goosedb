@@ -24,17 +24,17 @@ use goose_ir::SinkWriteMode;
 use goose_ir::TableChange;
 use goose_ir::plan::IcebergCatalogWrite;
 
-use super::iceberg_target::LoadedCatalogBackend;
-use super::sql_views::MANAGED_BY;
-use super::sql_views::Store;
-use super::sql_views::optional_endpoint;
-use super::*;
+use crate::context::runtime::iceberg_target::LoadedCatalogBackend;
+use crate::context::runtime::sql_views::MANAGED_BY;
+use crate::context::runtime::sql_views::Store;
+use crate::context::runtime::sql_views::optional_endpoint;
+use crate::context::runtime::*;
 
 /// A table name split into its mount, namespace and leaf.
 type MountedName<'a> = (&'a MountSpec, Option<&'a str>, &'a str);
 
 /// The current revision of a table in an attached Iceberg catalog.
-pub(in crate::context) struct CatalogTable {
+pub(crate) struct CatalogTable {
     pub metadata_location: String,
     pub location: String,
     pub credentials: StorageCredentials,
@@ -69,7 +69,7 @@ impl SchemaContents {
 
 impl SessionContext {
     /// Loads a table of an Iceberg catalog mount and binds later commits to its revision.
-    pub(in crate::context) fn catalog_table(
+    pub(crate) fn catalog_table(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
@@ -150,7 +150,7 @@ impl SessionContext {
             .ok_or_else(|| DataFrameError::internal("Iceberg catalog has no session").into())
     }
 
-    pub(in crate::context) fn create_schema(
+    pub(crate) fn create_schema(
         &mut self,
         name: &[String],
         if_not_exists: bool,
@@ -262,7 +262,7 @@ impl SessionContext {
         }
     }
 
-    pub(in crate::context) fn drop_schema(
+    pub(crate) fn drop_schema(
         &mut self,
         name: &[String],
         if_exists: bool,
@@ -465,7 +465,7 @@ impl SessionContext {
         .into()
     }
 
-    pub(in crate::context) fn alter_table(
+    pub(crate) fn alter_table(
         &mut self,
         name: &str,
         change: &TableChange,
@@ -546,7 +546,7 @@ impl SessionContext {
         Ok(format!("Altered table '{name}'"))
     }
 
-    pub(in crate::context) fn rename_table(
+    pub(crate) fn rename_table(
         &mut self,
         name: &str,
         new_name: &[String],

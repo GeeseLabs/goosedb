@@ -33,14 +33,14 @@ use goose_sql::SinkTableTarget;
 use goose_sql::TABLE_FUNCTIONS;
 use goose_vector::source::TableStorage;
 
-use super::SessionContext;
-use super::information_schema::MetadataScanScope;
-use super::information_schema::relation_coordinates;
-use super::runtime::MetadataScanKind;
-use super::sandbox::SessionSettingRow;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::information_schema::MetadataScanScope;
+use crate::context::information_schema::relation_coordinates;
+use crate::context::runtime::MetadataScanKind;
+use crate::context::sandbox::SessionSettingRow;
 
-pub(super) fn catalogs_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
+pub(crate) fn catalogs_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
     let mut rows: Vec<Vec<ScalarValue>> = ctx
         .runtime
         .mounts()
@@ -68,7 +68,7 @@ pub(super) fn catalogs_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
     rows
 }
 
-pub(super) fn views_rows(
+pub(crate) fn views_rows(
     ctx: &SessionContext,
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
@@ -92,7 +92,7 @@ pub(super) fn views_rows(
     Ok(rows)
 }
 
-pub(super) fn table_format_and_read_only(
+pub(crate) fn table_format_and_read_only(
     ctx: &SessionContext,
     parts: &[String],
     path: &[String],
@@ -136,7 +136,7 @@ pub(super) fn table_format_and_read_only(
         MountKind::IcebergRest => "iceberg".into(),
         MountKind::Iceberg => {
             let ns = (!namespaces.is_empty()).then(|| namespaces.join("\x1f"));
-            let id = super::runtime::directory_table_id(ns.as_deref(), table);
+            let id = crate::context::runtime::directory_table_id(ns.as_deref(), table);
             ctx.mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
                     goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
@@ -210,7 +210,7 @@ fn custom_location_extension(location: &str) -> Option<&str> {
     .then_some(ext)
 }
 
-pub(super) fn table_properties_rows(
+pub(crate) fn table_properties_rows(
     ctx: &SessionContext,
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
@@ -314,7 +314,7 @@ pub(super) fn table_properties_rows(
         };
         let ns = (!namespaces.is_empty()).then(|| namespaces.join(sep));
         if mount.kind == MountKind::Iceberg {
-            let id = super::runtime::directory_table_id(ns.as_deref(), table);
+            let id = crate::context::runtime::directory_table_id(ns.as_deref(), table);
             if let Ok(Some((
                 _,
                 goose_io::iceberg::s3_cas_catalog::CatalogTablePointer::Generic(generic),
@@ -384,14 +384,14 @@ fn load_iceberg_properties(iceberg: &IcebergTableSource) -> HashMap<String, Stri
     loaded.map(|meta| meta.properties).unwrap_or_default()
 }
 
-pub(super) fn settings_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
+pub(crate) fn settings_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
     ctx.session_settings()
         .into_iter()
         .map(SessionSettingRow::into_scalars)
         .collect()
 }
 
-pub(super) fn functions_rows() -> Vec<Vec<ScalarValue>> {
+pub(crate) fn functions_rows() -> Vec<Vec<ScalarValue>> {
     let registry = FuncRegistry::get();
     let mut entries: BTreeMap<(String, &'static str), String> = BTreeMap::new();
 
@@ -820,7 +820,7 @@ fn pg_attr_type_info(dt: &DataType) -> (i32, i16, i32, bool, &'static str, &'sta
     }
 }
 
-pub(super) fn pg_namespace_rows(
+pub(crate) fn pg_namespace_rows(
     ctx: &SessionContext,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let mut names: std::collections::BTreeSet<String> = [
@@ -862,7 +862,7 @@ pub(super) fn pg_namespace_rows(
         .collect())
 }
 
-pub(super) fn pg_type_rows() -> Vec<Vec<ScalarValue>> {
+pub(crate) fn pg_type_rows() -> Vec<Vec<ScalarValue>> {
     PG_TYPES
         .iter()
         .map(|spec| {
@@ -888,7 +888,7 @@ pub(super) fn pg_type_rows() -> Vec<Vec<ScalarValue>> {
         .collect()
 }
 
-pub(super) fn pg_class_rows(
+pub(crate) fn pg_class_rows(
     ctx: &SessionContext,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let metadata = ctx.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)?;
@@ -935,7 +935,7 @@ pub(super) fn pg_class_rows(
     Ok(rows)
 }
 
-pub(super) fn pg_attribute_rows(
+pub(crate) fn pg_attribute_rows(
     ctx: &SessionContext,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let metadata = ctx.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)?;
@@ -976,7 +976,7 @@ pub(super) fn pg_attribute_rows(
     Ok(rows)
 }
 
-pub(super) fn pg_tables_rows(
+pub(crate) fn pg_tables_rows(
     ctx: &SessionContext,
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
@@ -1004,7 +1004,7 @@ pub(super) fn pg_tables_rows(
     Ok(rows)
 }
 
-pub(super) fn pg_views_rows(
+pub(crate) fn pg_views_rows(
     ctx: &SessionContext,
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
@@ -1028,7 +1028,7 @@ pub(super) fn pg_views_rows(
     Ok(rows)
 }
 
-pub(super) fn pg_am_rows() -> Vec<Vec<ScalarValue>> {
+pub(crate) fn pg_am_rows() -> Vec<Vec<ScalarValue>> {
     vec![
         vec![
             ScalarValue::Int32(PG_HEAP_AM_OID),

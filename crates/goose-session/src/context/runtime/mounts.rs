@@ -30,12 +30,12 @@ use goose_sample::SampleDataset;
 use goose_sample::SampleMountSpec;
 use goose_vector::TableSource;
 
-use super::directory_table_id;
-use super::location_within_directory;
-use super::namespace_root;
-use super::relative_location;
-use super::safe_child;
 use crate::context::SessionContext;
+use crate::context::runtime::directory_table_id;
+use crate::context::runtime::location_within_directory;
+use crate::context::runtime::namespace_root;
+use crate::context::runtime::relative_location;
+use crate::context::runtime::safe_child;
 
 /// A resolved table with the storage authority of its mount.
 pub struct MountedTable {
@@ -45,7 +45,7 @@ pub struct MountedTable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::context) enum MetadataScanKind {
+pub(crate) enum MetadataScanKind {
     RelationsOnly,
     ViewsOnly,
     WithSchemas,
@@ -323,7 +323,7 @@ impl SessionContext {
         }))
     }
 
-    pub(in crate::context) fn active_directory_namespace(&self, mount: &MountSpec) -> Option<&str> {
+    pub(crate) fn active_directory_namespace(&self, mount: &MountSpec) -> Option<&str> {
         self.runtime.namespace().filter(|_| {
             mount.kind == MountKind::Directory
                 && self.runtime.database() == Some(mount.alias.as_str())
@@ -333,7 +333,7 @@ impl SessionContext {
     /// Resolves the physical root directory for a `Directory` mount namespace.
     /// Maps schema `"default"` to the mount root (`Ok(None)`) when no physical
     /// `<mount.source>/default` directory exists.
-    pub(in crate::context) fn resolve_directory_namespace_root(
+    pub(crate) fn resolve_directory_namespace_root(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
@@ -369,7 +369,7 @@ impl SessionContext {
         Ok(Some(candidate))
     }
 
-    pub(in crate::context) fn is_active_namespace_root(
+    pub(crate) fn is_active_namespace_root(
         &self,
         mount: &MountSpec,
         location: &str,
@@ -383,10 +383,7 @@ impl SessionContext {
         Ok(location_within_directory(location, &root))
     }
 
-    pub(in crate::context) fn read_only_mount_overlaps(
-        &self,
-        location: &str,
-    ) -> exn::Result<bool, IoError> {
+    pub(crate) fn read_only_mount_overlaps(&self, location: &str) -> exn::Result<bool, IoError> {
         for mount in self.runtime.mounts().iter().filter(|mount| mount.read_only) {
             if location_within_directory(&mount.source, location) {
                 return Ok(true);
@@ -397,10 +394,7 @@ impl SessionContext {
 
     /// Validate the physical destination even when lookup hid a namespace,
     /// or a registration supplied a path under a different mount alias.
-    pub(in crate::context) fn validate_table_boundary(
-        &self,
-        location: &str,
-    ) -> exn::Result<(), IoError> {
+    pub(crate) fn validate_table_boundary(&self, location: &str) -> exn::Result<(), IoError> {
         if self.sink_targets.values().any(|target| {
             !goose_io::same_storage_location(location, &target.path)
                 && location_within_directory(location, &target.path)
@@ -524,7 +518,7 @@ impl SessionContext {
 
     // An independent registration can share a name or even a location with
     // a mounted table. Deduplicate only readers of the same physical table.
-    pub(in crate::context) fn registration_matches_mount(
+    pub(crate) fn registration_matches_mount(
         &self,
         name: &str,
         alias: &str,
@@ -537,7 +531,7 @@ impl SessionContext {
             && self.registered_target(name).as_ref().is_some_and(matches)
     }
 
-    pub(in crate::context) fn metadata_namespaces(
+    pub(crate) fn metadata_namespaces(
         &self,
         mount: &MountSpec,
     ) -> impl Iterator<Item = Option<&str>> {
@@ -549,7 +543,7 @@ impl SessionContext {
             .expect("unscoped catalog_metadata skips unavailable mounts")
     }
 
-    pub(in crate::context) fn catalog_metadata_scoped(
+    pub(crate) fn catalog_metadata_scoped(
         &self,
         catalog_filter: Option<&str>,
         schema_filter: Option<&str>,
@@ -560,7 +554,7 @@ impl SessionContext {
         let include_schemas = kind == MetadataScanKind::WithSchemas;
         let mut metadata = CatalogMetadata::default();
         let binder = goose_sql::SqlBinder::new(self);
-        let mut walk = super::sql_views::ViewWalk::default();
+        let mut walk = crate::context::runtime::sql_views::ViewWalk::default();
         let mut registered = if include_tables {
             let mut registered = self.registered_catalog();
             registered.retain(|name, source| {

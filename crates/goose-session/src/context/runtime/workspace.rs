@@ -15,7 +15,7 @@
 //! Compile an active Goosefile into an isolated runtime before publishing any bindings.
 mod auth;
 mod tables;
-pub(super) mod views;
+pub(crate) mod views;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -36,9 +36,9 @@ use goose_vector::ScanByteBudget;
 pub use views::ResolvedRemoteSources;
 pub use views::resolve_remote_sources;
 
-use super::RuntimeContext;
-use super::SessionContext;
 use crate::DataFrameError;
+use crate::context::runtime::RuntimeContext;
+use crate::context::runtime::SessionContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteView {
@@ -50,7 +50,7 @@ pub struct RemoteView {
 }
 
 #[derive(Clone)]
-pub(super) struct BoundWorkspace {
+pub(crate) struct BoundWorkspace {
     spec: WorkspaceSpec,
     digest: String,
     limits: WorkspaceLimits,
@@ -64,13 +64,13 @@ pub(super) struct BoundWorkspace {
 }
 
 impl BoundWorkspace {
-    pub(super) fn set_default_database(&mut self, value: Option<String>) {
+    pub(crate) fn set_default_database(&mut self, value: Option<String>) {
         self.spec.defaults.catalog = value;
     }
 }
 
 #[derive(Clone)]
-struct ExternalTable {
+pub(crate) struct ExternalTable {
     source: Arc<dyn TableSource>,
     locations: Vec<String>,
 }
@@ -116,21 +116,21 @@ impl RuntimeContext {
         self.bound.as_ref().map(|w| &w.posture)
     }
 
-    pub(super) fn bound_read_limits(&self) -> ReadLimits {
+    pub(crate) fn bound_read_limits(&self) -> ReadLimits {
         self.bound
             .as_ref()
             .map(|workspace| workspace.host_reads.clone())
             .unwrap_or_default()
     }
 
-    pub(in crate::context) fn workspace_policy(&self) -> Option<&LocationPolicy> {
+    pub(crate) fn workspace_policy(&self) -> Option<&LocationPolicy> {
         self.bound
             .as_ref()
             .filter(|w| w.posture != TrustPosture::TrustedHost)
             .map(|w| &w.policy)
     }
 
-    pub(in crate::context) fn sync_workspace_denials(&mut self, source: &LocationPolicy) {
+    pub(crate) fn sync_workspace_denials(&mut self, source: &LocationPolicy) {
         if let Some(bound) = self.bound.as_mut() {
             let policy = &mut Arc::make_mut(bound).policy;
             policy.inherit_denied_locations(source);
@@ -139,7 +139,7 @@ impl RuntimeContext {
         }
     }
 
-    pub(in crate::context) fn deny_local_access(&mut self) {
+    pub(crate) fn deny_local_access(&mut self) {
         if let Some(bound) = self.bound.as_mut() {
             Arc::make_mut(bound).policy.deny_local_access();
         }
@@ -292,15 +292,12 @@ impl SessionContext {
         self.read_only || self.runtime.bound.as_ref().is_some_and(|w| w.read_only)
     }
 
-    pub(in crate::context) fn external_storage_overlaps(
-        &self,
-        target: &str,
-    ) -> exn::Result<bool, IoError> {
+    pub(crate) fn external_storage_overlaps(&self, target: &str) -> exn::Result<bool, IoError> {
         let Some(workspace) = self.runtime.bound.as_ref().filter(|w| !w.tables.is_empty()) else {
             return Ok(false);
         };
         #[cfg(unix)]
-        let identity = super::local_file_identity(target)?;
+        let identity = crate::context::runtime::local_file_identity(target)?;
         for (name, table) in &workspace.tables {
             // Preserve directory roots as well as the concrete files selected by globs.
             let reader = self
@@ -316,13 +313,15 @@ impl SessionContext {
                 _ => &[],
             };
             for path in table.locations.iter().chain(files) {
-                if super::location_within_directory(path, target)
-                    || super::location_within_directory(target, path)
+                if crate::context::runtime::location_within_directory(path, target)
+                    || crate::context::runtime::location_within_directory(target, path)
                 {
                     return Ok(true);
                 }
                 #[cfg(unix)]
-                if identity.is_some() && super::local_file_identity(path)? == identity {
+                if identity.is_some()
+                    && crate::context::runtime::local_file_identity(path)? == identity
+                {
                     return Ok(true);
                 }
             }
@@ -336,7 +335,7 @@ impl SessionContext {
             && self.external_locations(name).is_none()
     }
 
-    pub(super) fn remove_workspace_tables(&mut self) {
+    pub(crate) fn remove_workspace_tables(&mut self) {
         if let Some(workspace) = self.runtime.bound.clone() {
             for name in workspace.tables.keys() {
                 if self.external_locations(name).is_some() {
@@ -346,7 +345,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn install_workspace_tables(&mut self) {
+    pub(crate) fn install_workspace_tables(&mut self) {
         if let Some(workspace) = self.runtime.bound.clone() {
             for (name, table) in &workspace.tables {
                 if !self.catalog.contains_key(name) {

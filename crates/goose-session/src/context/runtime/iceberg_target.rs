@@ -33,14 +33,14 @@ use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 use goose_vector::TableSource;
 
-use super::directory_table_id;
-use super::location_within_directory;
 use crate::DataFrameError;
 use crate::context::SessionContext;
+use crate::context::runtime::directory_table_id;
+use crate::context::runtime::location_within_directory;
 
 /// Resolution contract for [`SessionContext::resolve_iceberg_target`].
 #[derive(Clone, Copy, Debug)]
-pub(in crate::context) enum IcebergTargetMode<'a> {
+pub(crate) enum IcebergTargetMode<'a> {
     ReadClone,
     WriteDml { require_write: bool, op: &'a str },
     MaintainOptimize,
@@ -60,7 +60,7 @@ impl IcebergTargetMode<'_> {
 
 /// Converged resolved Iceberg target returned by [`SessionContext::resolve_iceberg_target`].
 #[derive(Clone, Debug)]
-pub(in crate::context) struct ResolvedIcebergTarget {
+pub(crate) struct ResolvedIcebergTarget {
     pub location: String,
     pub metadata_location: Option<String>,
     pub credentials: StorageCredentials,
@@ -70,7 +70,7 @@ pub(in crate::context) struct ResolvedIcebergTarget {
 }
 
 /// Raw catalog entry loaded from an S3-CAS or Iceberg REST mount before policy/boundary checks.
-pub(super) enum LoadedCatalogBackend {
+pub(crate) enum LoadedCatalogBackend {
     S3Cas {
         credentials: StorageCredentials,
         target: S3CasTableTarget,
@@ -82,7 +82,7 @@ pub(super) enum LoadedCatalogBackend {
     },
 }
 
-pub(super) struct LoadedCatalogEntry {
+pub(crate) struct LoadedCatalogEntry {
     pub location: String,
     pub metadata_location: String,
     pub binding: IcebergCatalogWrite,
@@ -91,7 +91,7 @@ pub(super) struct LoadedCatalogEntry {
 
 impl SessionContext {
     /// Loads a table entry from an attached S3-CAS or Iceberg REST catalog mount.
-    pub(super) fn load_iceberg_catalog_entry(
+    pub(crate) fn load_iceberg_catalog_entry(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
@@ -161,7 +161,7 @@ impl SessionContext {
     /// Iceberg table (failing with `on_unsupported(format_name)` otherwise), and invokes `f`
     /// with the downcast source. Returns `Ok(None)` when no registered or mounted table matches
     /// `name`.
-    pub(in crate::context) fn with_iceberg_source_checked<T>(
+    pub(crate) fn with_iceberg_source_checked<T>(
         &self,
         name: &str,
         on_unsupported: impl FnOnce(&str) -> String,
@@ -219,7 +219,7 @@ impl SessionContext {
     /// Resolves a named or ad-hoc Iceberg table for `CLONE`, row-level DML, or `OPTIMIZE` with
     /// uniform precedence (`registered_source` -> `runtime_mount_for_table` -> ad-hoc URI),
     /// mount-boundary enforcement, table-boundary validation, and delegated mount credentials.
-    pub(in crate::context) fn resolve_iceberg_target(
+    pub(crate) fn resolve_iceberg_target(
         &self,
         name: &str,
         mode: IcebergTargetMode<'_>,
