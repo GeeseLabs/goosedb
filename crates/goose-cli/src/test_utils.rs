@@ -225,6 +225,7 @@ pub mod repl {
     pub use crate::repl::output_error;
     pub use crate::repl::run;
     pub mod commands {
+        pub use crate::repl::ident::quote_sql_identifier;
         pub use crate::repl::ident::table_matches;
         pub use crate::repl::registry::COMMANDS;
         pub use crate::repl::registry::SETTINGS;

@@ -542,6 +542,169 @@ fn summarize_sample_annotations_and_injection_guardrails() {
         payload(reply, true);
     }
     assert_eq!(payload(&write_replies[7], false)["rows"], json!([[500]]));
+
+    // Local filenames that exist on disk (`labels.csv`) must NEVER be scanned as fallback file
+    // paths when passed to MCP table tools (`describe_table`, `summarize_table`, `sample_table`),
+    // including quoted case variants and `system."labels.csv"`.
+    let file_fallback_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml"],
+        vec![
+            call("describe_table", json!({"table": "labels.csv"})),
+            call("summarize_table", json!({"table": "\"labels\".\"csv\""})),
+            call(
+                "sample_table",
+                json!({"table": "\"Labels\".\"csv\"", "rows": 2}),
+            ),
+            call("describe_table", json!({"table": "system.\"labels.csv\""})),
+            call(
+                "describe_table",
+                json!({"table": "LABELS", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "LAKE.IDS", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "INFORMATION_SCHEMA.TABLES", "sample_rows": 1}),
+            ),
+        ],
+    );
+    for reply in &file_fallback_replies[..4] {
+        let err = &payload(reply, true)["error"];
+        assert_eq!(err["code"], "table_not_found", "{err}");
+    }
+    for reply in &file_fallback_replies[4..] {
+        let ok = payload(reply, false);
+        assert!(ok["columns"].is_array(), "{ok}");
+    }
+
+    // Exact case match precedes lowercase folding (matching SQL binder precedence), and built-in
+    // `memory` requires `memory.default.<table>` so a temp table `csv` never makes `memory.csv`
+    // pass validation or fall back to a file.
+    let precedence_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--allow-writes"],
+        vec![
+            query("CREATE TEMP TABLE \"Mixed\" AS SELECT 1 AS exact_col"),
+            query("CREATE TEMP TABLE mixed AS SELECT 2 AS folded_col"),
+            query("CREATE TEMP TABLE csv AS SELECT 3 AS temp_csv_col"),
+            call(
+                "describe_table",
+                json!({"table": "Mixed", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "MIXED", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "memory.csv", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "memory.default.csv", "sample_rows": 1}),
+            ),
+        ],
+    );
+    for reply in &precedence_replies[..3] {
+        payload(reply, false);
+    }
+    assert_eq!(
+        payload(&precedence_replies[3], false)["columns"][0]["name"],
+        "exact_col"
+    );
+    assert_eq!(
+        payload(&precedence_replies[4], false)["columns"][0]["name"],
+        "folded_col"
+    );
+    assert_eq!(
+        payload(&precedence_replies[5], true)["error"]["code"],
+        "table_not_found"
+    );
+    assert_eq!(
+        payload(&precedence_replies[6], false)["columns"][0]["name"],
+        "temp_csv_col"
+    );
+
+    // Directory mounts resolve root tables ahead of a literal `default/` subdirectory, resolve
+    // explicit inactive `default/` tables when no root file exists, and support nested directory
+    // namespaces (`files.sales.eu.orders`), while persisted catalog views (`CREATE VIEW ...`)
+    // resolve through `catalog_table_exists` alongside physical tables.
+    let dir_root = home.0.join("lake_root_test");
+    let wh_root = home.0.join("wh_view_test");
+    fs::create_dir_all(dir_root.join("default")).unwrap();
+    fs::create_dir_all(dir_root.join("sales/eu")).unwrap();
+    fs::create_dir_all(&wh_root).unwrap();
+    fs::write(dir_root.join("events.csv"), "root_col\n1\n").unwrap();
+    fs::write(dir_root.join("default/events.csv"), "default_col\n2\n").unwrap();
+    fs::write(
+        dir_root.join("default/only_default.csv"),
+        "only_default_col\n3\n",
+    )
+    .unwrap();
+    fs::write(dir_root.join("sales/eu/orders.csv"), "order_col\n4\n").unwrap();
+    let dir_ws = home.0.join("RootPrecedence.toml");
+    fs::write(
+        &dir_ws,
+        format!(
+            "[catalogs.files]\ntype = \"directory\"\nuri = {:?}\n\n[catalogs.wh]\ntype = \"iceberg\"\nuri = {:?}\nread_only = false\n",
+            dir_root.to_str().unwrap(),
+            wh_root.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let dir_replies = exchange(
+        goose(&home),
+        &["-w", dir_ws.to_str().unwrap(), "--allow-writes"],
+        vec![
+            query("CREATE SCHEMA wh.analytics"),
+            query("CREATE VIEW wh.analytics.v_persisted AS SELECT 42 AS view_col"),
+            call(
+                "describe_table",
+                json!({"table": "files.events", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "files.default.events", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "files.default.only_default", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "files.sales.eu.orders", "sample_rows": 1}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "wh.analytics.v_persisted", "sample_rows": 1}),
+            ),
+        ],
+    );
+    payload(&dir_replies[0], false);
+    payload(&dir_replies[1], false);
+    assert_eq!(
+        payload(&dir_replies[2], false)["columns"][0]["name"],
+        "root_col"
+    );
+    assert_eq!(
+        payload(&dir_replies[3], false)["columns"][0]["name"],
+        "default_col"
+    );
+    assert_eq!(
+        payload(&dir_replies[4], false)["columns"][0]["name"],
+        "only_default_col"
+    );
+    assert_eq!(
+        payload(&dir_replies[5], false)["columns"][0]["name"],
+        "order_col"
+    );
+    assert_eq!(
+        payload(&dir_replies[6], false)["columns"][0]["name"],
+        "view_col"
+    );
 }
 
 #[test]
