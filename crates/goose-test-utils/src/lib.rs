@@ -48,8 +48,8 @@ pub use oracle::eval_oracle;
 pub use oracle::eval_oracle_expr;
 pub use slt::run_slt_str;
 
+/// Internal oracle, SLT, and fuzz helpers exposed for unit tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils;
 
 #[cfg(feature = "test-utils")]

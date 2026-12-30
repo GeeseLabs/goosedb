@@ -104,3 +104,12 @@ impl From<IrError> for TestUtilError {
         Self::new(err.code(), err.to_string())
     }
 }
+
+/// Extracts a string message from a `std::panic::catch_unwind` payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}

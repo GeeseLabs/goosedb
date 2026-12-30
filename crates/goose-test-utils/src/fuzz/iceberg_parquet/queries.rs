@@ -121,11 +121,7 @@ fn run_shard(seed: u64, start: usize, cases: usize, stride: usize) -> ParquetFuz
             Ok(one) => report.merge(one),
             Err(payload) => {
                 let replay_seed = pre_mix_seed(seed, idx) ^ FUZZ_SMOKE_TARGET_XOR;
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic payload");
+                let msg = crate::error::panic_message(payload.as_ref());
                 panic!(
                     "replay=GOOSE_FUZZ_SMOKE_SEED={replay_seed} GOOSE_FUZZ_SMOKE_CASES=1 cargo test --locked -p goose-test-utils --test fuzz_smoke parquet_layout_pushdown_and_pruning_differential -- --exact --nocapture\n\
                      case={idx} file_seed={file_seed:#018x}\n{msg}"

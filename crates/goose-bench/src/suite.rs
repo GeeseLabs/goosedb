@@ -21,8 +21,8 @@ mod dataset;
 pub mod fast_paths;
 mod input;
 mod signature;
+/// Internal tolerance and signature helpers exposed for benchmark unit tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils;
 mod workloads;
 
