@@ -517,15 +517,7 @@ impl IcebergTableSource {
                 schema
                     .fields
                     .push(goose_ir::Field::new(name, DataType::Int64, true));
-                ice_fields.push(IcebergField {
-                    doc: None,
-                    id,
-                    name: name.into(),
-                    required: false,
-                    field_type: serde_json::json!("long"),
-                    initial_default: None,
-                    write_default: None,
-                });
+                ice_fields.push(IcebergField::new(id, name, "long", false));
             }
         }
         let name_mapping = metadata.name_mapping()?;

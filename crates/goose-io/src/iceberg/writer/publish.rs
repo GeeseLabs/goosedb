@@ -98,20 +98,39 @@ pub(crate) fn set_new_sort_order(
             .ok_or_else(|| {
                 IoError::invalid_sql(format!("Unknown Iceberg sort column '{}'", key.name))
             })?;
-        fields.push(serde_json::json!({
-            "source-id": field.id,
-            "transform": "identity",
-            "direction": if key.asc {"asc"} else {"desc"},
-            "null-order": if key.nulls_first {"nulls-first"} else {"nulls-last"},
-        }));
+        fields.push(goose_iceberg_spec::SortField {
+            transform: "identity".to_owned(),
+            source_id: field.id,
+            direction: if key.asc {
+                goose_iceberg_spec::SortDirection::Asc
+            } else {
+                goose_iceberg_spec::SortDirection::Desc
+            },
+            null_order: if key.nulls_first {
+                goose_iceberg_spec::NullOrder::NullsFirst
+            } else {
+                goose_iceberg_spec::NullOrder::NullsLast
+            },
+        });
     }
     let mut orders = metadata
         .extra
         .get("sort-orders")
         .and_then(serde_json::Value::as_array)
         .cloned()
-        .unwrap_or_else(|| vec![serde_json::json!({"order-id": 0, "fields": []})]);
-    orders.push(serde_json::json!({"order-id":1,"fields":fields}));
+        .unwrap_or_else(|| {
+            vec![
+                serde_json::to_value(goose_iceberg_spec::SortOrder::unsorted())
+                    .expect("SortOrder serializes"),
+            ]
+        });
+    orders.push(
+        serde_json::to_value(goose_iceberg_spec::SortOrder {
+            order_id: 1,
+            fields,
+        })
+        .expect("SortOrder serializes"),
+    );
     metadata
         .extra
         .insert("sort-orders".into(), serde_json::Value::Array(orders));
@@ -125,92 +144,9 @@ pub(crate) fn serialize_iceberg_metadata_json(
     metadata: &IcebergTableMetadata,
     prior_meta_log: Option<(i64, String)>,
 ) -> exn::Result<Vec<u8>, IoError> {
-    let mut json = serde_json::to_value(metadata)
+    let json = serde_json::to_value(metadata)
         .map_err(|e| IoError::data_corruption(format!("Cannot serialize Iceberg metadata: {e}")))?;
-    let fields = json
-        .as_object_mut()
-        .expect("Iceberg metadata serializes as an object");
-    fields
-        .entry("sort-orders")
-        .or_insert_with(|| serde_json::json!([{"order-id": 0, "fields": []}]));
-    fields
-        .entry("default-sort-order-id")
-        .or_insert_with(|| serde_json::json!(0));
-    fields
-        .entry("statistics")
-        .or_insert_with(|| serde_json::json!([]));
-    fields
-        .entry("partition-statistics")
-        .or_insert_with(|| serde_json::json!([]));
-    let last_partition_id = metadata.last_partition_id()?;
-    fields.insert(
-        "last-partition-id".into(),
-        serde_json::json!(last_partition_id),
-    );
-
-    let refs_obj = fields
-        .entry("refs")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(id) = metadata.current_snapshot_id.filter(|id| *id >= 0) {
-        if let Some(refs_map) = refs_obj.as_object_mut() {
-            let main_entry = refs_map
-                .entry("main")
-                .or_insert_with(|| serde_json::json!({"snapshot-id": id, "type": "branch"}));
-            if let Some(main_map) = main_entry.as_object_mut() {
-                main_map.insert("snapshot-id".into(), serde_json::json!(id));
-                main_map
-                    .entry("type")
-                    .or_insert_with(|| serde_json::json!("branch"));
-            }
-        }
-        let snap_log = fields
-            .entry("snapshot-log")
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(arr) = snap_log.as_array_mut() {
-            let already_tail = arr
-                .last()
-                .and_then(|v| v.get("snapshot-id"))
-                .and_then(serde_json::Value::as_i64)
-                == Some(id);
-            if !already_tail {
-                arr.push(serde_json::json!({
-                    "timestamp-ms": metadata.last_updated_ms,
-                    "snapshot-id": id,
-                }));
-            }
-        }
-    } else {
-        if let Some(refs) = refs_obj.as_object_mut() {
-            refs.remove("main");
-        }
-        fields
-            .entry("snapshot-log")
-            .or_insert_with(|| serde_json::json!([]));
-    }
-
-    let meta_log = fields
-        .entry("metadata-log")
-        .or_insert_with(|| serde_json::json!([]));
-    if let Some(arr) = meta_log.as_array_mut() {
-        if let Some((prev_ts, prev_uri)) = prior_meta_log {
-            arr.push(serde_json::json!({
-                "timestamp-ms": prev_ts,
-                "metadata-file": prev_uri,
-            }));
-        }
-        const DEFAULT_PREVIOUS_VERSIONS_MAX: usize = 100;
-        let max_entries = metadata
-            .properties
-            .get("write.metadata.previous-versions-max")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_PREVIOUS_VERSIONS_MAX);
-        if arr.len() > max_entries {
-            let excess = arr.len() - max_entries;
-            arr.drain(..excess);
-        }
-    }
-
-    serde_json::to_vec_pretty(&json).map_err(|e| {
+    goose_iceberg_spec::finalize_table_metadata_json(json, prior_meta_log).map_err(|e| {
         exn::Exn::new(IoError::data_corruption(format!(
             "Failed to serialize metadata: {e}"
         )))

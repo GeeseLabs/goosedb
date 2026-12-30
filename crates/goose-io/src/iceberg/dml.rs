@@ -73,6 +73,7 @@ use crate::iceberg::manifest::resolve_file_row_ids;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::snapshot_counter;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
@@ -474,13 +475,14 @@ pub(crate) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
 }
 
 fn manifest_eligible_for_retention(m: &ManifestListEntry, is_v3: bool) -> bool {
-    let counts_valid = m.added_files_count >= 0
-        && m.existing_files_count >= 0
-        && m.deleted_files_count >= 0
+    let counts_valid = m.added_files_count.is_some_and(|n| n >= 0)
+        && m.existing_files_count.is_some_and(|n| n >= 0)
+        && m.deleted_files_count.is_some_and(|n| n >= 0)
         && m.added_rows_count.is_some_and(|n| n >= 0)
         && m.existing_rows_count.is_some_and(|n| n >= 0)
-        && m.deleted_rows_count >= 0
-        && (m.added_files_count > 0 || m.existing_files_count > 0);
+        && m.deleted_rows_count.is_some_and(|n| n >= 0)
+        && (m.added_files_count.is_some_and(|n| n > 0)
+            || m.existing_files_count.is_some_and(|n| n > 0));
     let v3_row_id_ready = !is_v3 || (m.first_row_id.is_some() == (m.content == 0));
     matches!(m.content, 0 | 1) && m.manifest_length > 0 && counts_valid && v3_row_id_ready
 }
@@ -989,7 +991,7 @@ fn commit_once(
     } else {
         "overwrite"
     };
-    let mut summary = HashMap::from([
+    let mut summary = goose_iceberg_spec::Summary::from([
         ("operation".to_owned(), operation.to_owned()),
         ("added-data-files".to_owned(), added_data_files.to_string()),
         (
@@ -1048,13 +1050,13 @@ fn commit_once(
     metadata.snapshots.push(IcebergSnapshot {
         snapshot_id: ids.next_snap,
         parent_snapshot_id: Some(prev_snap.snapshot_id),
-        sequence_number: ids.next_seq,
+        sequence_number: snapshot_counter(ids.next_seq)?,
         timestamp_ms: ids.now_ms,
         manifest_list: ml_uri,
         schema_id: Some(active_schema.schema_id),
         summary,
-        first_row_id: snapshot_first_row_id,
-        added_rows: allocated_rows,
+        first_row_id: snapshot_first_row_id.map(snapshot_counter).transpose()?,
+        added_rows: allocated_rows.map(snapshot_counter).transpose()?,
     });
 
     checkpoint()?;

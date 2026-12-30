@@ -326,15 +326,7 @@ fn iceberg_field_id_direct_projection_stays_on_native_parquet_morsel() {
     let f_b = evolved.fields[1].clone();
     let mut f_alpha = f_a;
     f_alpha.name = "alpha".into();
-    let f_added = IcebergField {
-        id: 3,
-        name: "added".into(),
-        required: false,
-        field_type: serde_json::json!("long"),
-        doc: None,
-        initial_default: None,
-        write_default: None,
-    };
+    let f_added = IcebergField::new(3, "added", "long", false);
     evolved.fields = vec![f_added, f_b, f_alpha];
     metadata.schemas.push(evolved);
     metadata.current_schema_id = 1;

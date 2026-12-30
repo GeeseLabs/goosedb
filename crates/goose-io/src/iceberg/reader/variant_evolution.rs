@@ -19,14 +19,15 @@ use std::collections::VecDeque;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema as ArrowSchema;
+use goose_iceberg_spec::IcebergType;
 use goose_ir::VariantValue;
 pub use goose_parquet::variant::Child;
 pub use goose_parquet::variant::Layout;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use serde_json::Value;
 
 use crate::IoError;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::child_mapping_key;
 
 type Names = HashMap<String, i32>;
@@ -157,30 +158,21 @@ fn physical_id(
     Ok(fallback_id)
 }
 
-fn member_id(ty: &Value, key: &str) -> exn::Result<i32, IoError> {
-    ty[key]
-        .as_i64()
-        .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| IoError::data_corruption(format!("Missing Iceberg {key}")).into())
-}
-
 /// Restrict the logical schema before resolving stable field IDs and missing defaults.
-pub(crate) fn project_struct(ty: &mut Value, paths: &[&[String]]) {
-    if paths.iter().any(|path| path.is_empty()) || ty["type"] != "struct" {
+pub(crate) fn project_struct(ty: &mut goose_iceberg_spec::IcebergType, paths: &[&[String]]) {
+    if paths.iter().any(|path| path.is_empty()) {
         return;
     }
-    if let Some(members) = ty["fields"].as_array_mut() {
+    if let goose_iceberg_spec::IcebergType::Struct { fields: members } = ty {
         members.retain_mut(|child| {
             let selected = paths
                 .iter()
-                .filter_map(|path| {
-                    (child["name"].as_str() == Some(path[0].as_str())).then_some(&path[1..])
-                })
+                .filter_map(|path| (child.name == path[0]).then_some(&path[1..]))
                 .collect::<Vec<_>>();
             if selected.is_empty() {
                 return false;
             }
-            project_struct(&mut child["type"], &selected);
+            project_struct(&mut child.ty, &selected);
             true
         });
     }
@@ -217,7 +209,7 @@ impl EvolvedField {
         let layout = Self::build(
             schema.field(root_idx),
             self.logical.id,
-            &self.logical.field_type,
+            &self.logical.ty,
             &ctx,
             fallback.as_ref().map(|_| root_idx),
             self.leaf_start,
@@ -229,14 +221,14 @@ impl EvolvedField {
     fn build(
         field: &Field,
         id: i32,
-        ty: &Value,
+        ty: &IcebergType,
         ctx: &BuildContext<'_>,
         fallback_node: Option<usize>,
         start: usize,
         leaves: &mut Vec<usize>,
     ) -> exn::Result<Layout, IoError> {
         let physical = field.data_type();
-        if ty.is_string() {
+        if ty.as_primitive().is_some() {
             leaves.extend(start..start + leaf_count(physical));
             return Ok(Layout::Value);
         }
@@ -244,12 +236,8 @@ impl EvolvedField {
             ctx.fallback
                 .map(|arena| arena.nodes[idx].children.as_slice())
         });
-        match (ty["type"].as_str(), physical) {
-            (Some("struct"), DataType::Struct(fields)) => {
-                let selected: Vec<IcebergField> = serde_json::from_value(ty["fields"].clone())
-                    .map_err(|e| {
-                        IoError::data_corruption(format!("Invalid Iceberg struct: {e}"))
-                    })?;
+        match (ty, physical) {
+            (IcebergType::Struct { fields: selected }, DataType::Struct(fields)) => {
                 let mut ids = Vec::with_capacity(fields.len());
                 let mut offsets = Vec::with_capacity(fields.len());
                 let mut offset = start;
@@ -284,7 +272,7 @@ impl EvolvedField {
                             Self::build(
                                 &fields[index],
                                 child.id,
-                                &child.field_type,
+                                &child.ty,
                                 ctx,
                                 child_fb,
                                 offsets[index],
@@ -292,14 +280,14 @@ impl EvolvedField {
                             )?,
                         )
                     } else {
-                        if child.required && child.initial_default.is_none() {
+                        if child.required && child.initial_default.is_null() {
                             exn::bail!(IoError::data_corruption(format!(
                                 "Missing required Iceberg child {} (field ID {})",
                                 child.name, child.id
                             )));
                         }
-                        let default = child.initial_default.as_ref().unwrap_or(&Value::Null);
-                        let v = child.parse_default(default)?;
+                        let default = &child.initial_default;
+                        let v = child.scalar_default(default)?;
                         let value = match v
                             .cast_to(&goose_ir::DataType::Variant)
                             .map_err(IoError::from)?
@@ -314,7 +302,7 @@ impl EvolvedField {
                         };
                         Child::Missing(value)
                     };
-                    children.push((child.name, choice));
+                    children.push((child.name.clone(), choice));
                 }
                 if leaves.len() == previous && offset > start {
                     leaves.push(start);
@@ -338,12 +326,16 @@ impl EvolvedField {
                 Ok(Layout::Struct(children))
             }
             (
-                Some("list"),
+                IcebergType::List {
+                    element_id,
+                    element: elem_ty,
+                    ..
+                },
                 DataType::List(element)
                 | DataType::LargeList(element)
                 | DataType::FixedSizeList(element, _),
             ) => {
-                let selected = member_id(ty, "element-id")?;
+                let selected = *element_id;
                 let elem_fb = fb_children.and_then(|c| c.first().copied());
                 let elem_fb_id =
                     elem_fb.and_then(|cidx| ctx.fallback.map(|arena| arena.nodes[cidx].id));
@@ -362,24 +354,26 @@ impl EvolvedField {
                     ));
                 }
                 Ok(Layout::Element(Box::new(Self::build(
-                    element,
-                    selected,
-                    &ty["element"],
-                    ctx,
-                    elem_fb,
-                    start,
-                    leaves,
+                    element, selected, elem_ty, ctx, elem_fb, start, leaves,
                 )?)))
             }
-            (Some("map"), DataType::Map(entries, _)) => {
+            (
+                IcebergType::Map {
+                    key_id,
+                    value_id,
+                    value,
+                    ..
+                },
+                DataType::Map(entries, _),
+            ) => {
                 let DataType::Struct(fields) = entries.data_type() else {
                     exn::bail!(IoError::data_corruption("Invalid Iceberg map entries"))
                 };
                 if fields.len() != 2 {
                     exn::bail!(IoError::data_corruption("Invalid Iceberg map entries"));
                 }
-                let key_id = member_id(ty, "key-id")?;
-                let value_id = member_id(ty, "value-id")?;
+                let key_id = *key_id;
+                let value_id = *value_id;
                 let key_fb = fb_children.and_then(|c| c.first().copied());
                 let val_fb = fb_children.and_then(|c| c.get(1).copied());
                 let key_fb_id =
@@ -412,7 +406,7 @@ impl EvolvedField {
                 Ok(Layout::Element(Box::new(Self::build(
                     &fields[1],
                     value_id,
-                    &ty["value"],
+                    value,
                     ctx,
                     val_fb,
                     value_start,

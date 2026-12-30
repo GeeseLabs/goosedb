@@ -703,11 +703,21 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
 
 #[test]
 fn s3_cas_durability_uncertain_maps_to_non_retryable_commit_unknown() {
+    use goose_iceberg_catalog::CatalogStoreError;
     use goose_io::iceberg::s3_cas_catalog::map_cas_error_for_test;
 
+    for (code, expected) in [
+        (u32::from(ErrorCode::Overflow.as_u8()), ErrorCode::Overflow),
+        (u32::MAX, ErrorCode::Transport),
+    ] {
+        let store = CatalogStoreError::transport("store rejected request").set_code(code);
+        let mapped = map_cas_error_for_test(store);
+        assert_eq!(mapped.code, expected);
+        assert_eq!(mapped.message, "store rejected request");
+    }
+
     let direct = map_cas_error_for_test(
-        anyhow::anyhow!("connection reset after conditional put")
-            .context(goose_iceberg_catalog::DurabilityUncertain),
+        CatalogStoreError::transport("connection reset after conditional put").into_uncertain(),
     );
     assert_eq!(direct.code, ErrorCode::CommitUnknown);
     assert!(!direct.code.is_retryable());
@@ -715,9 +725,10 @@ fn s3_cas_durability_uncertain_maps_to_non_retryable_commit_unknown() {
     assert_eq!(direct.code.http_status(), 500);
 
     let wrapped = map_cas_error_for_test(
-        anyhow::anyhow!("response lost")
-            .context(goose_iceberg_catalog::DurabilityUncertain)
-            .context("commit_table failed for snapshot_id=42"),
+        CatalogStoreError::transport("response lost")
+            .set_code(u32::from(ErrorCode::Transport.as_u8()))
+            .into_uncertain()
+            .with_context_msg("commit_table failed for snapshot_id=42"),
     );
     assert_eq!(wrapped.code, ErrorCode::CommitUnknown);
     assert!(!wrapped.code.is_retryable());

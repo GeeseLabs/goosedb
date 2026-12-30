@@ -20,6 +20,7 @@ use goose_io::iceberg::IcebergTableSource;
 use goose_io::iceberg::manifest::read_manifest_file;
 use goose_io::iceberg::manifest::write_manifest_file;
 use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+use goose_io::iceberg::metadata::IcebergFieldExt;
 use goose_io::iceberg::metadata::resolve_iceberg_path;
 use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::iceberg::writer::PartitionConfig;
@@ -433,7 +434,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     // until their entries or the separate deletes are available.
     let mut unknown = IcebergTableSource::open("parted", &dir, None).unwrap();
     let del_idx = unknown.delete_manifest_indices_ref()[0];
-    unknown.manifest_list_mut()[del_idx].added_files_count = -1;
+    unknown.manifest_list_mut()[del_idx].added_files_count = Some(-1);
     assert_eq!(unknown.planned_file_pruning(&[]).unwrap(), None);
     assert_eq!(unknown.loaded_manifest_count(), 0);
     unknown
@@ -643,12 +644,12 @@ fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
         sequence_number: 1,
         min_sequence_number: 1,
         added_snapshot_id: 1,
-        added_files_count: 1,
-        existing_files_count: 0,
-        deleted_files_count: 0,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
         added_rows_count: Some(1),
         existing_rows_count: Some(0),
-        deleted_rows_count: 0,
+        deleted_rows_count: Some(0),
         partitions: Some(vec![PartitionFieldSummary {
             contains_null: false,
             contains_nan: None,
@@ -1301,9 +1302,10 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
         serde_json::from_value(serde_json::json!({
             "id": 2, "name": "added", "required": false,
             "type": {"type": "struct", "fields": [
-                {"id": 7, "type": "long"},
-                {"id": 8, "type": {"type": "list", "element-id": 9, "element": {
-                    "type": "map", "key-id": 10, "key": "string", "value-id": 11, "value": "int"
+                {"id": 7, "name": "key", "required": false, "type": "long"},
+                {"id": 8, "name": "items", "required": false, "type": {
+                    "type": "list", "element-required": false, "element-id": 9, "element": {
+                    "type": "map", "key-id": 10, "key": "string", "value-id": 11, "value-required": false, "value": "int"
                 }}}
             ]}
         }))
@@ -1378,12 +1380,13 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
     // because execution maps the nested root to all of its physical leaves in that file.
     let mut shrunk = source.all_schemas_mut()[1].clone();
     shrunk.schema_id = 2;
-    shrunk.fields[0].field_type = serde_json::json!({
+    shrunk.fields[0].ty = serde_json::from_value(serde_json::json!({
         "type": "struct",
         "fields": [
             {"id": 7, "name": "a", "required": false, "type": "int"}
         ]
-    });
+    }))
+    .unwrap();
     *source.ice_fields_mut() = shrunk.fields.clone();
     source.all_schemas_mut().push(shrunk);
     let mut old_nested = old.clone();
@@ -1921,8 +1924,8 @@ fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
     let filter = [col("x").gt(lit(20_i32))];
     let empty = [RuntimeFilter::empty("x")];
     for (added, existing) in [(-1, 0), (3, -1), (-1, -1)] {
-        table.manifest_list_mut()[idx].added_files_count = added;
-        table.manifest_list_mut()[idx].existing_files_count = existing;
+        table.manifest_list_mut()[idx].added_files_count = Some(added);
+        table.manifest_list_mut()[idx].existing_files_count = Some(existing);
         assert_eq!(table.planned_file_pruning(&[]).unwrap(), None);
         assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
         let (tasks, stats) = table
@@ -1980,7 +1983,7 @@ fn empty_manifest_has_known_zero_live_files() {
     write_manifest_file(&path, &table.all_schemas_ref()[0], None, &[]).unwrap();
     let manifest = &mut table.manifest_list_mut()[idx];
     manifest.manifest_length = path.metadata().unwrap().len() as i64;
-    manifest.added_files_count = 0;
+    manifest.added_files_count = Some(0);
     manifest.added_rows_count = Some(0);
     assert_eq!(
         table.planned_file_pruning(&[]).unwrap(),
@@ -2025,7 +2028,7 @@ fn embed_legacy_deletes(table: &mut IcebergTableSource, contents: &[i32]) {
     .unwrap();
     let manifest = &mut table.manifest_list_mut()[idx];
     manifest.manifest_length = path.metadata().unwrap().len() as i64;
-    manifest.added_files_count = entries.len() as i32;
+    manifest.added_files_count = Some(entries.len() as i32);
     manifest.added_rows_count = Some(entries.iter().map(|e| e.data_file.record_count).sum());
 }
 
@@ -2078,8 +2081,8 @@ fn contradictory_zero_file_count_with_positive_rows_is_incomplete_until_parsed()
     let dir = partitioned_integers();
     let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
     let idx = table.data_manifest_indices_ref()[0];
-    table.manifest_list_mut()[idx].added_files_count = 0;
-    table.manifest_list_mut()[idx].existing_files_count = 0;
+    table.manifest_list_mut()[idx].added_files_count = Some(0);
+    table.manifest_list_mut()[idx].existing_files_count = Some(0);
     table.manifest_list_mut()[idx].added_rows_count = Some(3);
     let filter = [col("x").gt(lit(20_i32))];
 
@@ -2111,8 +2114,8 @@ fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_pars
     let dir = partitioned_integers();
     let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
     let idx = table.data_manifest_indices_ref()[0];
-    table.manifest_list_mut()[idx].added_files_count = 0;
-    table.manifest_list_mut()[idx].existing_files_count = 0;
+    table.manifest_list_mut()[idx].added_files_count = Some(0);
+    table.manifest_list_mut()[idx].existing_files_count = Some(0);
     table.manifest_list_mut()[idx].added_rows_count = Some(-1);
     let metadata = goose_io::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
     let snapshot = &metadata.snapshots[0];
@@ -2159,12 +2162,12 @@ fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_pars
     super::test_ocf::write_varint(&mut body, m.sequence_number);
     super::test_ocf::write_varint(&mut body, m.min_sequence_number);
     super::test_ocf::write_varint(&mut body, m.added_snapshot_id);
-    super::test_ocf::write_varint(&mut body, i64::from(m.added_files_count));
-    super::test_ocf::write_varint(&mut body, i64::from(m.existing_files_count));
-    super::test_ocf::write_varint(&mut body, i64::from(m.deleted_files_count));
+    super::test_ocf::write_varint(&mut body, i64::from(m.added_files_count.unwrap()));
+    super::test_ocf::write_varint(&mut body, i64::from(m.existing_files_count.unwrap()));
+    super::test_ocf::write_varint(&mut body, i64::from(m.deleted_files_count.unwrap()));
     super::test_ocf::write_varint(&mut body, m.added_rows_count.unwrap());
     super::test_ocf::write_varint(&mut body, m.existing_rows_count.unwrap_or(0));
-    super::test_ocf::write_varint(&mut body, m.deleted_rows_count);
+    super::test_ocf::write_varint(&mut body, m.deleted_rows_count.unwrap());
     match &m.partitions {
         None => super::test_ocf::write_varint(&mut body, 0),
         Some(parts) => {
@@ -2247,7 +2250,7 @@ fn append_preserves_unknown_delete_totals_for_inherited_mixed_manifest() {
         2,
         snapshot.snapshot_id,
         snapshot.parent_snapshot_id,
-        snapshot.sequence_number,
+        snapshot.sequence_number.try_into().unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -2311,8 +2314,8 @@ fn delete_count_ignores_understated_manifest_list_counts_before_and_after_cachin
         .remove("total-delete-files");
     let del_idx = table.delete_manifest_indices_ref()[0];
     let manifest = &mut table.manifest_list_mut()[del_idx];
-    manifest.added_files_count = 0;
-    manifest.existing_files_count = 0;
+    manifest.added_files_count = Some(0);
+    manifest.existing_files_count = Some(0);
     assert_eq!(table.loaded_manifest_count(), 0);
     let cold = table.try_delete_file_count().unwrap();
     assert_eq!(cold, 1);
@@ -2329,7 +2332,7 @@ fn delete_count_includes_embedded_and_separate_deletes_before_and_after_caching(
         .active_snapshot_summary_mut()
         .remove("total-delete-files");
     let del_idx = table.delete_manifest_indices_ref()[0];
-    table.manifest_list_mut()[del_idx].added_files_count = -1;
+    table.manifest_list_mut()[del_idx].added_files_count = Some(-1);
     assert_eq!(table.loaded_manifest_count(), 0);
     for _ in 0..2 {
         assert_eq!(table.try_delete_file_count().unwrap(), 2);
@@ -2417,13 +2420,11 @@ fn added_time_column_uses_its_iceberg_default() {
         ))
     ));
     assert_eq!(
-        added
-            .parse_default(added.write_default.as_ref().unwrap())
-            .unwrap(),
+        added.scalar_default(&added.write_default).unwrap(),
         ScalarValue::Int64(1)
     );
     for invalid in ["24:00:00", "12:00:00.0000001", "12:00:60"] {
-        assert!(added.parse_default(&serde_json::json!(invalid)).is_err());
+        assert!(added.scalar_default(&serde_json::json!(invalid)).is_err());
     }
 }
 
@@ -2449,7 +2450,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         }))
         .unwrap();
     let ScalarValue::Variant(v) = struct_field
-        .parse_default(struct_field.initial_default.as_ref().unwrap())
+        .scalar_default(&struct_field.initial_default)
         .unwrap()
     else {
         panic!("expected Variant for struct default");
@@ -2464,7 +2465,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
     // Field names instead of stringified field-ids must fail closed.
     assert!(
         struct_field
-            .parse_default(&serde_json::json!({"count": 42}))
+            .scalar_default(&serde_json::json!({"count": 42}))
             .is_err()
     );
 
@@ -2485,7 +2486,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         }))
         .unwrap();
     let ScalarValue::Variant(mv) = map_field
-        .parse_default(map_field.initial_default.as_ref().unwrap())
+        .scalar_default(&map_field.initial_default)
         .unwrap()
     else {
         panic!("expected Variant for map default");
@@ -2496,12 +2497,12 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
     // Mismatched keys/values or raw JSON objects must fail closed.
     assert!(
         map_field
-            .parse_default(&serde_json::json!({"keys": ["a"], "values": [1, 2]}))
+            .scalar_default(&serde_json::json!({"keys": ["a"], "values": [1, 2]}))
             .is_err()
     );
     assert!(
         map_field
-            .parse_default(&serde_json::json!({"env": 1}))
+            .scalar_default(&serde_json::json!({"env": 1}))
             .is_err()
     );
 
@@ -2523,7 +2524,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         }))
         .unwrap();
     let ScalarValue::Variant(bmv) = bin_map_field
-        .parse_default(bin_map_field.initial_default.as_ref().unwrap())
+        .scalar_default(&bin_map_field.initial_default)
         .unwrap()
     else {
         panic!("expected Variant for binary map default");
@@ -2553,7 +2554,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         }))
         .unwrap();
     let ScalarValue::Variant(tsmv) = ts_ns_map_field
-        .parse_default(ts_ns_map_field.initial_default.as_ref().unwrap())
+        .scalar_default(&ts_ns_map_field.initial_default)
         .unwrap()
     else {
         panic!("expected Variant for timestamp_ns map default");
@@ -2564,7 +2565,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
     );
     assert!(
         ts_ns_map_field
-            .parse_default(&serde_json::json!({
+            .scalar_default(&serde_json::json!({
                 "keys": ["1970-01-01T00:00:00.000001001", "1970-01-01T00:00:00.000001999"],
                 "values": [10, 20]
             }))
@@ -2591,7 +2592,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         .unwrap();
     assert!(
         upper_ts_ns_map_field
-            .parse_default(upper_ts_ns_map_field.initial_default.as_ref().unwrap())
+            .scalar_default(&upper_ts_ns_map_field.initial_default)
             .is_err()
     );
 
@@ -2613,7 +2614,7 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
         }))
         .unwrap();
     let ScalarValue::Variant(lv) = list_field
-        .parse_default(list_field.initial_default.as_ref().unwrap())
+        .scalar_default(&list_field.initial_default)
         .unwrap()
     else {
         panic!("expected Variant for list default");
@@ -2668,8 +2669,8 @@ fn existing_entry_with_none_sequence_does_not_inherit_manifest_sequence() {
     mlist[0].manifest_length = std::fs::metadata(&manifest_path).unwrap().len() as i64;
     mlist[0].sequence_number = 5;
     mlist[0].min_sequence_number = 0;
-    mlist[0].added_files_count = 0;
-    mlist[0].existing_files_count = entries.len() as i32;
+    mlist[0].added_files_count = Some(0);
+    mlist[0].existing_files_count = Some(entries.len() as i32);
     mlist[0].added_rows_count = Some(0);
     mlist[0].existing_rows_count = Some(entries.iter().map(|e| e.data_file.record_count).sum());
 
@@ -2737,12 +2738,12 @@ fn existing_entry_with_none_sequence_does_not_inherit_manifest_sequence() {
         sequence_number: 3,
         min_sequence_number: 3,
         added_snapshot_id: snap.snapshot_id,
-        added_files_count: 1,
-        existing_files_count: 0,
-        deleted_files_count: 0,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
         added_rows_count: Some(1),
         existing_rows_count: Some(0),
-        deleted_rows_count: 0,
+        deleted_rows_count: Some(0),
         partitions: Some(vec![]),
         first_row_id: None,
     });
@@ -2880,7 +2881,7 @@ fn integer_bounds_decline_mixed_schema_files() {
             let mut evolved = metadata.schemas[0].clone();
             evolved.schema_id = 1;
             if promote {
-                evolved.fields[0].field_type = serde_json::json!("long");
+                evolved.fields[0].ty = "long".into();
             } else {
                 let mut reused = evolved.fields[0].clone();
                 reused.id = 2;

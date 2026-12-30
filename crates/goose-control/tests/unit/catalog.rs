@@ -183,7 +183,7 @@ fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
         meta.format_version as u8,
         snap.snapshot_id,
         snap.parent_snapshot_id,
-        snap.sequence_number,
+        snap.sequence_number.try_into().unwrap(),
     )
     .unwrap();
     std::fs::rename(&orig, &moved).unwrap();

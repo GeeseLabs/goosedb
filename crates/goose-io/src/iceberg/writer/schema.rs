@@ -31,10 +31,11 @@ use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
 use crate::iceberg::metadata::reject_nested_fields;
+use crate::iceberg::metadata::typed_to_ir;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::writer::prepare::validate_bound_table;
 use crate::opendal_store::OpenDalObjectStore;
@@ -118,7 +119,7 @@ pub fn resolve_iceberg_write_layout_location(
 }
 
 fn matches_logical_type(field: &IcebergField, options: &SinkOptions) -> bool {
-    let Some(ty) = field.primitive_type() else {
+    let Some(ty) = field.ty.as_primitive() else {
         return false;
     };
     match options.iceberg_temporal_columns.get(&field.name) {
@@ -140,7 +141,7 @@ fn overwrite_reusable_field<'a>(
     prior.fields.iter().find(|field| {
         field.name == name
             && matches_logical_type(field, options)
-            && iceberg_type_to_ir(&field.field_type).is_ok_and(|ty| ty == *data_type)
+            && typed_to_ir(&field.ty).is_ok_and(|ty| ty == *data_type)
     })
 }
 
@@ -279,7 +280,7 @@ pub(crate) fn validate_type_versions(
     {
         exn::bail!(IoError::invalid_sql(format!(
             "Iceberg column '{}' of type {} requires format version 3",
-            field.name, field.field_type
+            field.name, field.ty
         )));
     }
     Ok(())
@@ -295,43 +296,34 @@ pub(crate) fn ir_schema_to_iceberg(
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            Ok(IcebergField {
-                id: (i + 1) as i32,
-                name: f.name.clone(),
-                required: !f.nullable,
-                field_type: serde_json::Value::String(
-                    if let Some(ty) = options.iceberg_temporal_columns.get(&f.name) {
-                        let expected = match ty {
-                            IcebergTemporalType::Time => DataType::Int64,
-                            IcebergTemporalType::Timestamp
-                            | IcebergTemporalType::Timestamptz
-                            | IcebergTemporalType::TimestampNs
-                            | IcebergTemporalType::TimestamptzNs => DataType::TimestampMicros,
-                        };
-                        if f.data_type != expected {
-                            exn::bail!(IoError::invalid_sql(format!(
-                                "Iceberg {} column '{}' requires {expected}",
-                                ty.as_str(),
-                                f.name
-                            )));
-                        }
-                        ty.as_str().into()
-                    } else {
-                        ir_type_to_iceberg(&f.data_type)?
-                    },
-                ),
-                doc: None,
-                initial_default: None,
-                write_default: None,
-            })
+            let ty = if let Some(ty) = options.iceberg_temporal_columns.get(&f.name) {
+                let expected = match ty {
+                    IcebergTemporalType::Time => DataType::Int64,
+                    IcebergTemporalType::Timestamp
+                    | IcebergTemporalType::Timestamptz
+                    | IcebergTemporalType::TimestampNs
+                    | IcebergTemporalType::TimestamptzNs => DataType::TimestampMicros,
+                };
+                if f.data_type != expected {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Iceberg {} column '{}' requires {expected}",
+                        ty.as_str(),
+                        f.name
+                    )));
+                }
+                ty.as_str().into()
+            } else {
+                ir_type_to_iceberg(&f.data_type)?
+            };
+            Ok(IcebergField::new(
+                (i + 1) as i32,
+                f.name.clone(),
+                ty,
+                !f.nullable,
+            ))
         })
         .collect::<exn::Result<_, IoError>>()?;
-    Ok(IcebergSchema {
-        schema_type: "struct".to_string(),
-        schema_id,
-        fields: ice_fields,
-        identifier_field_ids: Vec::new(),
-    })
+    Ok(IcebergSchema::new(schema_id, ice_fields))
 }
 
 /// Converts a Goose schema to an Iceberg schema with schema ID 0 and field IDs assigned from 1
@@ -342,25 +334,7 @@ pub(crate) fn ir_schema_to_iceberg(
 pub fn ir_schema_to_iceberg_spec_schema(
     schema: &Schema,
 ) -> exn::Result<goose_iceberg_spec::Schema, IoError> {
-    let fields = ir_schema_to_iceberg(schema, 0, &SinkOptions::default())?
-        .fields
-        .into_iter()
-        .map(|field| {
-            let ty = field.primitive_type().ok_or_else(|| {
-                IoError::invalid_sql(format!(
-                    "Iceberg schemas do not support nested column '{}'",
-                    field.name
-                ))
-            })?;
-            Ok(goose_iceberg_spec::Field::new(
-                field.id,
-                field.name.clone(),
-                ty,
-                field.required,
-            ))
-        })
-        .collect::<exn::Result<Vec<_>, IoError>>()?;
-    let converted = goose_iceberg_spec::Schema::new(0, fields);
+    let converted = ir_schema_to_iceberg(schema, 0, &SinkOptions::default())?;
     converted
         .validate()
         .map_err(|e| IoError::invalid_sql(format!("Unsupported Iceberg schema: {e}")))?;
@@ -396,9 +370,9 @@ pub fn build_partition_spec(
                 ))
             })?;
         transform
-            .result_type(&iceberg_type_to_ir(&source.field_type)?)
+            .result_type(&typed_to_ir(&source.ty)?)
             .map_err(IoError::from)?;
-        if source.primitive_type() == Some("time")
+        if source.ty.as_primitive() == Some("time")
             && matches!(transform, PartitionTransform::Truncate(_))
         {
             exn::bail!(IoError::invalid_sql("Cannot truncate Iceberg TIME"));
@@ -469,7 +443,7 @@ pub(crate) fn validate_inherited_schema(
         if !current
             .fields
             .iter()
-            .any(|field| field.name == *name && field.primitive_type() == Some(ty.as_str()))
+            .any(|field| field.name == *name && field.ty.as_primitive() == Some(ty.as_str()))
         {
             exn::bail!(IoError::invalid_sql(format!(
                 "Iceberg write expected column '{name}' of type {}",

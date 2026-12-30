@@ -181,7 +181,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "stacksafe",
         ]),
         "goose-io" => Some(&[
-            "anyhow",
             "arrow-array",
             "arrow-buffer",
             "arrow-ipc",

@@ -36,9 +36,9 @@ use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::build_ident;
 use crate::iceberg::s3_cas_catalog::build_namespace;
 use crate::iceberg::s3_cas_catalog::commit::check_metadata_location;
-use crate::iceberg::s3_cas_catalog::errors::is_table_not_found;
-use crate::iceberg::s3_cas_catalog::errors::map_cas_error;
+use crate::iceberg::s3_cas_catalog::is_table_not_found;
 use crate::iceberg::s3_cas_catalog::local;
+use crate::iceberg::s3_cas_catalog::map_cas_error;
 use crate::run_io;
 
 impl S3CasCatalogAdapter {
@@ -105,7 +105,7 @@ impl S3CasCatalogAdapter {
         match self.inner.load_table_entry(&ident) {
             Ok(entry) => Ok(Some(entry)),
             Err(err) if is_table_not_found(&err) => Ok(None),
-            Err(err) => Err(self.map_table_error(&ident, err, true)),
+            Err(err) => Err(map_cas_error(err)),
         }
     }
 
@@ -228,7 +228,7 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<CommittedTable, IoError> {
         let ident = build_ident(namespace, name)?;
         self.verify_s3_cas_write_support()?;
-        self.with_table_err(&ident, false, |inner| {
+        self.with_cas_err(|inner| {
             inner.commit_table_with_origin(
                 &ident,
                 expected_etag,
@@ -265,7 +265,7 @@ impl S3CasCatalogAdapter {
         let options = CommitOptions::new()
             .with_write_origin(ownership::write_origin(origin))
             .with_strict_history_validation(strict_history_validation);
-        self.with_table_err(&ident, false, |inner| {
+        self.with_cas_err(|inner| {
             inner
                 .commit_table_from_loaded(&ident, loaded, next, &options)
                 .map_err(Into::into)
@@ -290,8 +290,7 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         let ident = build_ident(namespace, name)?;
-        let (etag, pointer) =
-            self.with_table_err(&ident, false, |inner| inner.load_table_pointer(&ident))?;
+        let (etag, pointer) = self.with_cas_err(|inner| inner.load_table_pointer(&ident))?;
         let ice_ptr = match pointer {
             CatalogTablePointer::Generic(pointer) => {
                 let loaded = LoadedGenericTable {
@@ -306,10 +305,13 @@ impl S3CasCatalogAdapter {
             CatalogTablePointer::Iceberg(pointer) => pointer,
         };
         let write_origin = ownership::write_origin(origin);
-        let raw_meta = self.with_table_err(&ident, false, |inner| {
-            inner.store().get(&ice_ptr.metadata_location)
+        let raw_meta = self.with_cas_err(|inner| inner.store().get(&ice_ptr.metadata_location))?;
+        let metadata = TableMetadata::parse(&raw_meta).map_err(|err| {
+            IoError::data_corruption(format!(
+                "Failed to parse Iceberg TableMetadata {}: {err}",
+                crate::redact_uri(&ice_ptr.metadata_location)
+            ))
         })?;
-        let metadata = self.with_table_err(&ident, false, |_| TableMetadata::parse(&raw_meta))?;
         goose_iceberg_catalog::check_managed_table_write(
             &ident.to_string(),
             &metadata,
@@ -346,16 +348,13 @@ impl S3CasCatalogAdapter {
                 )));
             }
             Err(err) => {
-                return Err(map_cas_error(
-                    err.context(goose_iceberg_catalog::DurabilityUncertain),
-                ));
+                return Err(map_cas_error(err.into_uncertain()));
             }
         }
         if purge {
             if let Some(table_location) = purge_location_str {
                 let prefix = format!("{table_location}/");
-                let to_delete =
-                    self.with_table_err(&ident, false, |inner| inner.store().list_prefix(&prefix))?;
+                let to_delete = self.with_cas_err(|inner| inner.store().list_prefix(&prefix))?;
                 if !to_delete.is_empty() {
                     let _ = self.inner.store().delete_many(&to_delete);
                 }
@@ -414,9 +413,8 @@ impl S3CasCatalogAdapter {
                 "Table or view '{to}' already exists in catalog"
             )));
         }
-        let renamed = self.with_table_err(&from, false, |inner| {
-            inner.rename_table_with_origin(&from, &to, &write_origin)
-        })?;
+        let renamed =
+            self.with_cas_err(|inner| inner.rename_table_with_origin(&from, &to, &write_origin))?;
         self.unbury_if_unchanged(&to, &renamed.etag);
         Ok(renamed)
     }

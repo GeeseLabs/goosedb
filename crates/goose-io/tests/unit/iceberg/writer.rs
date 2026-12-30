@@ -81,7 +81,8 @@ fn snapshot_id_rechecks_history_on_retry() {
     let mut meta: IcebergTableMetadata = serde_json::from_value(serde_json::json!({
         "format-version": 2, "table-uuid": "test", "location": "table",
         "last-updated-ms": 0, "last-column-id": 0, "current-schema-id": 0, "schemas": [],
-        "snapshots": [{"snapshot-id": 7, "timestamp-ms": 0, "manifest-list": "list"}],
+        "snapshots": [{"snapshot-id": 7, "sequence-number": 1, "timestamp-ms": 0,
+            "manifest-list": "list", "summary": {"operation": "append"}}],
         "snapshot-log": [{"snapshot-id": 8, "timestamp-ms": 0}]
     }))
     .unwrap();
@@ -696,14 +697,14 @@ fn check_promoted_truncate_rewrite(width: u32, id: i32, wrapped: i32, other: i64
             2,
             snap.snapshot_id,
             snap.parent_snapshot_id,
-            snap.sequence_number,
+            snap.sequence_number.try_into().unwrap(),
         )
         .unwrap();
         std::fs::write(&ml_path, ml_bytes).unwrap();
     }
     let mut promoted = metadata.current_schema().unwrap().clone();
     promoted.schema_id += 1;
-    promoted.fields[0].field_type = "long".into();
+    promoted.fields[0].ty = "long".into();
     metadata.current_schema_id = promoted.schema_id;
     metadata.schemas.push(promoted);
     write_metadata_and_hint(&table.join("metadata"), version + 1, &metadata, None).unwrap();
@@ -869,7 +870,7 @@ fn partition_summaries_report_nan_outside_bounds() {
     assert_eq!(station.upper_bound, Some(7i64.to_le_bytes().to_vec()));
 
     let mut floats = schema.clone();
-    floats.fields[1].field_type = "float".into();
+    floats.fields[1].ty = "float".into();
     for zeros in [[0.0, -0.0], [-0.0, 0.0]] {
         let entries = zeros.map(|v| {
             data_entry(&[
@@ -983,7 +984,7 @@ fn worker_footer_stats_cannot_be_reused_after_a_temporal_type_change() {
             .unwrap();
     let stats = compute_data_file_stats(&file.staged_path, &schema, &target).unwrap();
     validate_precomputed_footer_stats(&stats, &target).unwrap();
-    target.fields[0].field_type = "time".into();
+    target.fields[0].ty = "time".into();
     let error = validate_precomputed_footer_stats(&stats, &target).unwrap_err();
     assert!(error.message.contains("temporal column types"), "{error}");
 }
@@ -1174,9 +1175,9 @@ fn writes_inherit_temporal_types_and_append_rejects_conflicting_hints() {
     };
     let mut options = SinkOptions::default();
     let (ice, _) = resolve(&options).unwrap();
-    assert_eq!(ice.fields[0].primitive_type(), Some("time"));
-    assert_eq!(ice.fields[1].primitive_type(), Some("timestamptz"));
-    assert_eq!(ice.fields[2].primitive_type(), Some("timestamp"));
+    assert_eq!(ice.fields[0].ty.as_primitive(), Some("time"));
+    assert_eq!(ice.fields[1].ty.as_primitive(), Some("timestamptz"));
+    assert_eq!(ice.fields[2].ty.as_primitive(), Some("timestamp"));
     let (overwrite, _) = resolve_iceberg_write_layout_location(
         location,
         &schema,
@@ -1188,8 +1189,8 @@ fn writes_inherit_temporal_types_and_append_rejects_conflicting_hints() {
     .unwrap();
     for i in [1, 2] {
         assert_eq!(
-            overwrite.fields[i].primitive_type(),
-            ice.fields[i].primitive_type()
+            overwrite.fields[i].ty.as_primitive(),
+            ice.fields[i].ty.as_primitive()
         );
         assert_eq!(overwrite.fields[i].id, ice.fields[i].id);
     }
@@ -1229,9 +1230,9 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
         id,
         name: name.to_owned(),
         required: false,
-        field_type,
-        initial_default: None,
-        write_default: None,
+        ty: serde_json::from_value(field_type).unwrap(),
+        initial_default: serde_json::Value::Null,
+        write_default: serde_json::Value::Null,
     };
     let mut prior = IcebergSchema {
         identifier_field_ids: Vec::new(),
@@ -1242,8 +1243,8 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
             field(2, "payload", nested),
         ],
     };
-    prior.fields[0].initial_default = Some(1.into());
-    prior.fields[0].write_default = Some(2.into());
+    prior.fields[0].initial_default = serde_json::json!(1);
+    prior.fields[0].write_default = serde_json::json!(2);
     let metadata = new_empty_metadata(
         2,
         path_to_file_uri(&table_dir).unwrap(),
@@ -1289,7 +1290,7 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
             goose_io::iceberg::metadata::IcebergDataFormat::Parquet
         );
         assert_eq!(inherited.fields.len(), 2);
-        assert!(inherited.fields[1].primitive_type().is_none());
+        assert!(inherited.fields[1].ty.as_primitive().is_none());
         let goose_err = resolve_iceberg_write_layout_location(
             location,
             &schema,
@@ -1348,12 +1349,12 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
 
     let (_, _, committed) = load_existing_metadata_version(&table_dir).unwrap().unwrap();
     let current = committed.current_schema().unwrap();
-    assert_eq!(current.fields[0].initial_default, Some(1.into()));
-    assert_eq!(current.fields[0].write_default, Some(2.into()));
+    assert_eq!(current.fields[0].initial_default, serde_json::json!(1));
+    assert_eq!(current.fields[0].write_default, serde_json::json!(2));
     let fields: Vec<_> = current
         .fields
         .iter()
-        .map(|f| (f.id, f.primitive_type()))
+        .map(|f| (f.id, f.ty.as_primitive()))
         .collect();
     assert_eq!(fields, [(1, Some("long")), (last_id + 1, Some("variant"))]);
     assert_eq!(committed.last_column_id, last_id + 1);
@@ -1542,7 +1543,7 @@ fn small_appends_merge_without_reassigning_files() {
             m.existing_files_count,
             m.min_sequence_number
         ),
-        (1, 30, 1)
+        (Some(1), Some(30), 1)
     );
     let mut entries = read_manifest_file(&path(&m.manifest_path)).unwrap();
     entries.sort_by_key(|e| e.sequence_number);
@@ -1553,7 +1554,10 @@ fn small_appends_merge_without_reassigning_files() {
             i32::from(snapshot.snapshot_id == snap.snapshot_id)
         );
         assert_eq!(entry.snapshot_id, Some(snapshot.snapshot_id));
-        assert_eq!(entry.sequence_number, Some(snapshot.sequence_number));
+        assert_eq!(
+            entry.sequence_number,
+            Some(snapshot.sequence_number.try_into().unwrap())
+        );
         assert_eq!(entry.file_sequence_number, entry.sequence_number);
     }
 }
@@ -1666,12 +1670,12 @@ fn v1_append_reconstructs_missing_manifest_file_and_row_counts() {
     );
     let entries = goose_io::iceberg::manifest::read_manifest_list(&new_ml_path).unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].added_files_count, 1);
-    assert_eq!(entries[0].existing_files_count, 0);
-    assert_eq!(entries[0].deleted_files_count, 0);
+    assert_eq!(entries[0].added_files_count, Some(1));
+    assert_eq!(entries[0].existing_files_count, Some(0));
+    assert_eq!(entries[0].deleted_files_count, Some(0));
     assert_eq!(entries[0].added_rows_count, Some(1));
     assert_eq!(entries[0].existing_rows_count, Some(0));
-    assert_eq!(entries[0].deleted_rows_count, 0);
+    assert_eq!(entries[0].deleted_rows_count, Some(0));
 }
 
 #[test]
@@ -1818,8 +1822,8 @@ fn v1_append_reconstructs_missing_deleted_rows_count_when_deleted_files_present(
     );
     let entries = goose_io::iceberg::manifest::read_manifest_list(&new_ml_path).unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].deleted_files_count, 1);
-    assert_eq!(entries[0].deleted_rows_count, 5);
+    assert_eq!(entries[0].deleted_files_count, Some(1));
+    assert_eq!(entries[0].deleted_rows_count, Some(5));
 }
 
 #[test]

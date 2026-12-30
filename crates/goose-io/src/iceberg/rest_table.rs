@@ -21,15 +21,14 @@
 //! whose requirements fail reloads the table and rebuilds its snapshot on the current state.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::time::Duration;
 
+use goose_iceberg_catalog::rest_protocol;
 use goose_ir::CommitPrecondition;
 use goose_ir::ErrorCode;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 use goose_vector::QueryDeadline;
-use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
@@ -131,14 +130,15 @@ impl RestTable {
         format!("{}.{}", self.namespace.join("."), self.name)
     }
 
-    fn namespace_key(&self) -> String {
-        self.namespace.join("\u{1f}")
+    fn namespace_key(&self) -> exn::Result<String, IoError> {
+        rest_protocol::encode_namespace_key(&self.namespace)
+            .map_err(|e| IoError::invalid_sql(e.to_string()).into())
     }
 
     /// Loads the current revision, or `None` when the catalog has no such table.
     pub fn load(&self) -> exn::Result<Option<LoadedRestTable>, IoError> {
         let client = self.client.clone();
-        let (namespace, name) = (self.namespace_key(), self.name.clone());
+        let (namespace, name) = (self.namespace_key()?, self.name.clone());
         let response = match run_io(async move { client.load_table(&namespace, &name).await }) {
             Ok(response) => response,
             Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
@@ -154,7 +154,7 @@ impl RestTable {
                 self.label()
             ))
         })?;
-        let metadata = IcebergTableMetadata::parse_and_validate(&json.to_string(), &self.label())?;
+        let metadata = IcebergTableMetadata::from_json(json.clone(), &self.label())?;
         let (metadata_location, credentials) = self.registration(response)?;
         Ok(LoadedRestTable {
             metadata_location,
@@ -169,28 +169,15 @@ impl RestTable {
         response: LoadTableResponse,
     ) -> exn::Result<(String, StorageCredentials), IoError> {
         self.client
-            .registration(response, &self.namespace_key(), &self.name)
+            .registration(response, &self.namespace_key()?, &self.name)
     }
 
     /// Asks the catalog where it would place this table, without creating it.
     fn stage(&self, location: Option<&str>) -> exn::Result<StagedRestTable, IoError> {
-        let request = CreateTableRequest {
-            name: self.name.clone(),
-            location: location.map(table_uri).transpose()?,
-            // The commit supplies the schema. Staging only assigns an identity, a location
-            // and grants, so any valid schema serves.
-            schema: json!({
-                "type": "struct",
-                "schema-id": 0,
-                "fields": [{"id": 1, "name": "staged", "type": "long", "required": false}],
-            }),
-            partition_spec: None,
-            write_order: None,
-            stage_create: true,
-            properties: BTreeMap::new(),
-        };
+        let request =
+            CreateTableRequest::staging_probe(&self.name, location.map(table_uri).transpose()?);
         let client = self.client.clone();
-        let namespace = self.namespace_key();
+        let namespace = self.namespace_key()?;
         let response = run_io(async move { client.create_table(&namespace, &request).await })?;
         let field = |key: &str| {
             let value = response.metadata.as_ref()?.get(key)?.as_str()?;
@@ -245,7 +232,7 @@ impl RestTable {
     pub fn assigned_location(&self, create_namespace: bool) -> exn::Result<String, IoError> {
         if self.client.is_s3_tables() {
             if !create_namespace {
-                let (client, namespace) = (self.client.clone(), self.namespace_key());
+                let (client, namespace) = (self.client.clone(), self.namespace_key()?);
                 run_io(async move { client.list_tables(&namespace).await })?;
             }
             return Ok(String::new());
@@ -382,12 +369,12 @@ impl RestTable {
     }
 
     fn create_empty(&self, next: &Value, located: bool) -> exn::Result<LoadTableResponse, IoError> {
-        let mut request = create_request(&self.name, next);
-        if !located {
-            request.location = None;
+        let mut request = CreateTableRequest::from_metadata_json(&self.name, next, located, false);
+        if located {
+            request.location = next["location"].as_str().map(str::to_owned);
         }
         let create = || {
-            let (client, namespace) = (self.client.clone(), self.namespace_key());
+            let (client, namespace) = (self.client.clone(), self.namespace_key()?);
             let request = request.clone();
             run_io(async move { client.create_table(&namespace, &request).await })
         };
@@ -432,7 +419,7 @@ impl RestTable {
     /// Drops the table. Returns false when the catalog has no such table.
     pub fn drop_table(&self, purge: bool) -> exn::Result<bool, IoError> {
         let client = self.client.clone();
-        let (namespace, name) = (self.namespace_key(), self.name.clone());
+        let (namespace, name) = (self.namespace_key()?, self.name.clone());
         match run_io(async move { client.drop_table(&namespace, &name, purge).await }) {
             Ok(()) => Ok(true),
             Err(error) if error.code == ErrorCode::TableNotFound => Ok(false),
@@ -705,10 +692,10 @@ impl RestCommit {
 
     fn send(&self, next: &Value) -> exn::Result<String, IoError> {
         let client = self.table.client.clone();
-        let (namespace, name) = (self.table.namespace_key(), self.table.name.clone());
+        let (namespace, name) = (self.table.namespace_key()?, self.table.name.clone());
         let base = match &self.previous {
             // An empty table needs no data files, so the catalog can create it directly.
-            None if items(next, "snapshots").next().is_none() => {
+            None if next["snapshots"].as_array().is_none_or(Vec::is_empty) => {
                 let created = self.table.create_empty(next, self.located)?;
                 return self
                     .table
@@ -722,9 +709,23 @@ impl RestCommit {
                 &loaded.json,
             )),
         };
+        let requirements =
+            rest_protocol::build_table_commit_requirements(base.as_ref().map(|(_, raw)| *raw));
+        let updates = rest_protocol::build_table_commit_updates(
+            base.as_ref().map_or(&Value::Null, |(base, _)| base),
+            next,
+            Vec::new(),
+            rest_protocol::TableUpdateDiffOptions {
+                use_last_added_id_sentinel: true,
+                strict_immutable_collections: false,
+                trim_location_slash: false,
+            },
+        )
+        .map_err(|e| IoError::internal(format!("Invalid Iceberg REST commit diff: {e}")))?;
         let request = CommitTableRequest {
-            requirements: requirements(base.as_ref().map(|(_, raw)| *raw)),
-            updates: updates(base.as_ref().map_or(&Value::Null, |(base, _)| base), next)?,
+            identifier: None,
+            requirements,
+            updates,
         };
         run_io(async move { client.commit_table(&namespace, &name, &request).await })
             .map(|committed| committed.metadata_location)
@@ -751,212 +752,8 @@ impl RestCommit {
 fn parse_next(bytes: &[u8]) -> exn::Result<Value, IoError> {
     let parsed = goose_iceberg_spec::TableMetadata::parse(bytes).map_err(|e| {
         IoError::data_corruption(format!(
-            "Invalid Iceberg metadata for a catalog commit: {e:#}"
+            "Invalid Iceberg metadata for a catalog commit: {e}"
         ))
     })?;
     Ok(parsed.json().clone())
-}
-
-fn items<'a>(metadata: &'a Value, collection: &str) -> impl Iterator<Item = &'a Value> {
-    metadata[collection].as_array().into_iter().flatten()
-}
-
-fn refs(metadata: &Value) -> Map<String, Value> {
-    let mut refs = metadata["refs"].as_object().cloned().unwrap_or_default();
-    if let Some(id) = metadata["current-snapshot-id"]
-        .as_i64()
-        .filter(|id| *id >= 0)
-    {
-        refs.entry("main")
-            .or_insert_with(|| json!({"type": "branch", "snapshot-id": id}));
-    }
-    refs
-}
-
-fn create_request(name: &str, next: &Value) -> CreateTableRequest {
-    let active = |collection: &str, id: &str, current: &str| {
-        items(next, collection)
-            .find(|item| item[id] == next[current])
-            .cloned()
-    };
-    let mut properties: BTreeMap<String, String> = next["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
-        .collect();
-    // The catalog reads the format version of a new table from this reserved property.
-    properties.insert("format-version".into(), next["format-version"].to_string());
-    CreateTableRequest {
-        name: name.to_owned(),
-        location: next["location"].as_str().map(str::to_owned),
-        schema: active("schemas", "schema-id", "current-schema-id").unwrap_or_default(),
-        partition_spec: active("partition-specs", "spec-id", "default-spec-id"),
-        write_order: active("sort-orders", "order-id", "default-sort-order-id"),
-        stage_create: false,
-        properties,
-    }
-}
-
-/// Pins every identifier and reference of the base revision, so a commit never applies to a
-/// table state the writer has not seen.
-fn requirements(base: Option<&Value>) -> Vec<Value> {
-    let Some(base) = base else {
-        return vec![json!({"type": "assert-create"})];
-    };
-    let mut requirements = vec![json!({"type": "assert-table-uuid", "uuid": base["table-uuid"]})];
-    for (kind, field, key) in [
-        (
-            "assert-current-schema-id",
-            "current-schema-id",
-            "current-schema-id",
-        ),
-        (
-            "assert-last-assigned-field-id",
-            "last-assigned-field-id",
-            "last-column-id",
-        ),
-        (
-            "assert-default-spec-id",
-            "default-spec-id",
-            "default-spec-id",
-        ),
-        (
-            "assert-last-assigned-partition-id",
-            "last-assigned-partition-id",
-            "last-partition-id",
-        ),
-        (
-            "assert-default-sort-order-id",
-            "default-sort-order-id",
-            "default-sort-order-id",
-        ),
-    ] {
-        if let Some(value) = base.get(key).filter(|value| !value.is_null()) {
-            requirements.push(json!({"type": kind, (field): value}));
-        }
-    }
-    let refs = refs(base);
-    let names: BTreeSet<&str> = refs.keys().map(String::as_str).chain(["main"]).collect();
-    for name in names {
-        let snapshot = refs.get(name).map(|reference| &reference["snapshot-id"]);
-        requirements.push(json!({
-            "type": "assert-ref-snapshot-id",
-            "ref": name,
-            "snapshot-id": snapshot,
-        }));
-    }
-    requirements
-}
-
-/// The metadata updates that turn `base` into `next`. A null `base` describes a new table.
-fn updates(base: &Value, next: &Value) -> exn::Result<Vec<Value>, IoError> {
-    let mut updates = Vec::new();
-    if base.is_null() {
-        updates.push(json!({"action": "assign-uuid", "uuid": next["table-uuid"]}));
-    }
-    if base["format-version"] != next["format-version"] {
-        updates.push(json!({
-            "action": "upgrade-format-version",
-            "format-version": next["format-version"],
-        }));
-    }
-    if base["location"] != next["location"] {
-        updates.push(json!({"action": "set-location", "location": next["location"]}));
-    }
-    // The ID of the last definition added of each kind, by the field that selects it.
-    let mut added = BTreeMap::new();
-    for (collection, id, action, field, selector) in [
-        ("schemas", "schema-id", "add-schema", "schema", "schema-id"),
-        ("partition-specs", "spec-id", "add-spec", "spec", "spec-id"),
-        (
-            "sort-orders",
-            "order-id",
-            "add-sort-order",
-            "sort-order",
-            "sort-order-id",
-        ),
-    ] {
-        for item in items(next, collection) {
-            match items(base, collection).find(|prior| prior[id] == item[id]) {
-                None => {
-                    updates.push(json!({"action": action, (field): item}));
-                    added.insert(selector, &item[id]);
-                }
-                Some(prior) if prior == item => {}
-                Some(_) => exn::bail!(IoError::internal(format!(
-                    "Iceberg commit changes the definition of an existing {id}"
-                ))),
-            }
-        }
-    }
-    for (key, action, field) in [
-        ("current-schema-id", "set-current-schema", "schema-id"),
-        ("default-spec-id", "set-default-spec", "spec-id"),
-        (
-            "default-sort-order-id",
-            "set-default-sort-order",
-            "sort-order-id",
-        ),
-    ] {
-        if base[key] != next[key] {
-            // A catalog may file an added definition under the ID of an equal earlier one.
-            // It resolves -1 to whatever ID it gave the last definition of this kind.
-            let id = if added.get(field) == Some(&&next[key]) {
-                json!(-1)
-            } else {
-                next[key].clone()
-            };
-            updates.push(json!({"action": action, (field): id}));
-        }
-    }
-    let empty = Map::new();
-    let before = base["properties"].as_object().unwrap_or(&empty);
-    let after = next["properties"].as_object().unwrap_or(&empty);
-    let changed: Map<String, Value> = after
-        .iter()
-        .filter(|(key, value)| before.get(*key) != Some(*value))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    if !changed.is_empty() {
-        updates.push(json!({"action": "set-properties", "updates": changed}));
-    }
-    let removed: Vec<&String> = before
-        .keys()
-        .filter(|key| !after.contains_key(*key))
-        .collect();
-    if !removed.is_empty() {
-        updates.push(json!({"action": "remove-properties", "removals": removed}));
-    }
-    let ids = |metadata| -> BTreeSet<i64> {
-        items(metadata, "snapshots")
-            .filter_map(|snapshot| snapshot["snapshot-id"].as_i64())
-            .collect()
-    };
-    let (known, kept) = (ids(base), ids(next));
-    for snapshot in items(next, "snapshots") {
-        if !snapshot["snapshot-id"]
-            .as_i64()
-            .is_some_and(|id| known.contains(&id))
-        {
-            updates.push(json!({"action": "add-snapshot", "snapshot": snapshot}));
-        }
-    }
-    let (before, after) = (refs(base), refs(next));
-    for (name, reference) in &after {
-        if before.get(name) != Some(reference) {
-            let mut update = reference.clone();
-            update["action"] = json!("set-snapshot-ref");
-            update["ref-name"] = json!(name);
-            updates.push(update);
-        }
-    }
-    for name in before.keys().filter(|name| !after.contains_key(*name)) {
-        updates.push(json!({"action": "remove-snapshot-ref", "ref-name": name}));
-    }
-    let expired: Vec<i64> = known.difference(&kept).copied().collect();
-    if !expired.is_empty() {
-        updates.push(json!({"action": "remove-snapshots", "snapshot-ids": expired}));
-    }
-    Ok(updates)
 }

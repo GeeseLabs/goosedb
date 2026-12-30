@@ -1125,9 +1125,8 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-catalog"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=0d67e88a88a7866628592ae4f273838a2e5be94a#0d67e88a88a7866628592ae4f273838a2e5be94a"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=9361256f93cd66443feef940947a680fb01c5ee5#9361256f93cd66443feef940947a680fb01c5ee5"
 dependencies = [
- "anyhow",
  "goose-iceberg-spec",
  "percent-encoding",
  "serde",
@@ -1138,9 +1137,8 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-spec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=0d67e88a88a7866628592ae4f273838a2e5be94a#0d67e88a88a7866628592ae4f273838a2e5be94a"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=9361256f93cd66443feef940947a680fb01c5ee5#9361256f93cd66443feef940947a680fb01c5ee5"
 dependencies = [
- "anyhow",
  "apache-avro",
  "crc32fast",
  "percent-encoding",
@@ -1154,7 +1152,7 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-workspace"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=0d67e88a88a7866628592ae4f273838a2e5be94a#0d67e88a88a7866628592ae4f273838a2e5be94a"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=9361256f93cd66443feef940947a680fb01c5ee5#9361256f93cd66443feef940947a680fb01c5ee5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1165,7 +1163,6 @@ dependencies = [
 name = "goose-io"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",

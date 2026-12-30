@@ -45,6 +45,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::PartitionSpecExt;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_iceberg_location;
@@ -275,9 +276,9 @@ fn merge_candidates(
     let eligible = |m: &ManifestListEntry| {
         m.content == 0
             && m.partition_spec_id == metadata.default_spec_id
-            && m.deleted_files_count == 0
-            && m.added_files_count >= 0
-            && m.existing_files_count >= 0
+            && m.deleted_files_count == Some(0)
+            && m.added_files_count.is_some_and(|n| n >= 0)
+            && m.existing_files_count.is_some_and(|n| n >= 0)
             && (1..=512 * 1024).contains(&m.manifest_length)
             && (metadata.format_version < 3 || m.first_row_id.is_some())
     };
@@ -311,7 +312,8 @@ fn merge_candidates(
         )?;
         let key = crate::redact_uri(&key);
         if entries.len() as i64
-            != i64::from(m.added_files_count) + i64::from(m.existing_files_count)
+            != i64::from(m.added_files_count.unwrap_or(-1))
+                + i64::from(m.existing_files_count.unwrap_or(-1))
         {
             exn::bail!(IoError::data_corruption(format!(
                 "Invalid manifest counts in {key}"
@@ -368,12 +370,12 @@ fn read_prior_append_state(
     let missing: Vec<_> = mlist
         .iter_mut()
         .filter(|manifest| {
-            manifest.added_files_count < 0
-                || manifest.existing_files_count < 0
-                || manifest.deleted_files_count < 0
+            manifest.added_files_count.is_none_or(|n| n < 0)
+                || manifest.existing_files_count.is_none_or(|n| n < 0)
+                || manifest.deleted_files_count.is_none_or(|n| n < 0)
                 || manifest.added_rows_count.is_none_or(|n| n < 0)
                 || manifest.existing_rows_count.is_none_or(|n| n < 0)
-                || manifest.deleted_rows_count < 0
+                || manifest.deleted_rows_count.is_none_or(|n| n < 0)
         })
         .collect();
     let keys: Vec<String> = missing
@@ -434,17 +436,19 @@ fn read_prior_append_state(
             (added_files, added_rows),
             (deleted_files, deleted_rows),
         ] = totals;
-        if manifest.added_files_count < 0 {
-            manifest.added_files_count = added_files;
+        if manifest.added_files_count.is_none_or(|n| n < 0) {
+            manifest.added_files_count = Some(added_files);
         }
-        if manifest.existing_files_count < 0 {
-            manifest.existing_files_count = existing_files;
+        if manifest.existing_files_count.is_none_or(|n| n < 0) {
+            manifest.existing_files_count = Some(existing_files);
         }
-        if manifest.deleted_files_count < 0 || manifest.deleted_rows_count < 0 {
-            manifest.deleted_rows_count = deleted_rows;
+        if manifest.deleted_files_count.is_none_or(|n| n < 0)
+            || manifest.deleted_rows_count.is_none_or(|n| n < 0)
+        {
+            manifest.deleted_rows_count = Some(deleted_rows);
         }
-        if manifest.deleted_files_count < 0 {
-            manifest.deleted_files_count = deleted_files;
+        if manifest.deleted_files_count.is_none_or(|n| n < 0) {
+            manifest.deleted_files_count = Some(deleted_files);
         }
         if manifest.added_rows_count.is_none() {
             manifest.added_rows_count = Some(added_rows);
@@ -477,8 +481,8 @@ fn read_prior_append_state(
             .iter()
             .filter(|m| m.content == content)
             .try_fold(0_i64, |n, m| {
-                n.checked_add(i64::from(m.added_files_count))?
-                    .checked_add(i64::from(m.existing_files_count))
+                n.checked_add(i64::from(m.added_files_count.unwrap_or(-1)))?
+                    .checked_add(i64::from(m.existing_files_count.unwrap_or(-1)))
             })
             .ok_or_else(|| IoError::overflow("Iceberg snapshot file count overflow").into())
     };
@@ -512,7 +516,8 @@ fn read_prior_append_state(
             let live_manifests: Vec<&ManifestListEntry> = mlist
                 .iter()
                 .filter(|m| {
-                    let has_live = m.added_files_count > 0 || m.existing_files_count > 0;
+                    let has_live = m.added_files_count.is_some_and(|n| n > 0)
+                        || m.existing_files_count.is_some_and(|n| n > 0);
                     has_live && ((m.content == 0 && need_data) || (m.content == 1 && need_deletes))
                 })
                 .collect();
@@ -706,6 +711,7 @@ pub(crate) fn idempotent_commit_result(
         .first_row_id
         .zip(snap.added_rows)
         .and_then(|(first, added)| first.checked_add(added))
+        .and_then(|n| i64::try_from(n).ok())
         .or_else(|| {
             (metadata.current_snapshot_id == Some(snap.snapshot_id))
                 .then_some(metadata.next_row_id)
@@ -714,9 +720,9 @@ pub(crate) fn idempotent_commit_result(
     IcebergCommitResult {
         format_version: metadata.format_version as u8,
         snapshot_id: snap.snapshot_id,
-        sequence_number: snap.sequence_number,
+        sequence_number: snap.sequence_number as i64,
         metadata_version,
-        first_row_id: snap.first_row_id,
+        first_row_id: snap.first_row_id.map(|n| n as i64),
         next_row_id,
         committed_files: Vec::new(),
     }

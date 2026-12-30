@@ -27,12 +27,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use anyhow::Context;
 use aws_lc_rs::digest::SHA256;
 use aws_lc_rs::digest::digest;
 use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::CatalogStoreError;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::Result as StoreResult;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
 use goose_ir::ErrorCode;
@@ -41,7 +42,7 @@ use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
-use crate::iceberg::s3_cas_catalog::io_to_anyhow;
+use crate::iceberg::s3_cas_catalog::io_to_store_err;
 use crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri;
 use crate::object_store::run_cleanup_io;
 use crate::run_io;
@@ -119,20 +120,20 @@ impl OpenDalCasStore {
         }
     }
 
-    fn check_write_policy(&self, path: &str) -> anyhow::Result<()> {
+    fn check_write_policy(&self, path: &str) -> StoreResult<()> {
         let policy = self.credentials.location_policy();
         if self.maintain_only {
-            policy.check_maintain_path(path).map_err(io_to_anyhow)
+            policy.check_maintain_path(path).map_err(io_to_store_err)
         } else {
-            policy.check_write_path(path).map_err(io_to_anyhow)
+            policy.check_write_path(path).map_err(io_to_store_err)
         }
     }
 
-    fn verify_cas_support(&self) -> anyhow::Result<()> {
+    fn verify_cas_support(&self) -> StoreResult<()> {
         let store = self.store.clone();
         let warehouse = self.warehouse.clone();
         run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
-            .map_err(io_to_anyhow)
+            .map_err(io_to_store_err)
     }
 
     /// Decides a conditional write that did not report success. The client repeats a request
@@ -147,7 +148,7 @@ impl OpenDalCasStore {
         path: &str,
         payload: &[u8],
         outcome: exn::Result<Option<String>, IoError>,
-    ) -> anyhow::Result<ConditionalWrite> {
+    ) -> StoreResult<ConditionalWrite> {
         let failure = match outcome {
             Ok(Some(etag)) => return Ok(ConditionalWrite::Written { etag }),
             Ok(None) => None,
@@ -156,14 +157,14 @@ impl OpenDalCasStore {
         let target = json_str(payload, "metadata_location");
         if target.is_none() && !path.ends_with(".metadata.json") {
             return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), |error| {
-                Err(io_to_anyhow(error))
+                Err(io_to_store_err(error))
             });
         }
         match (self.landed(path, payload, target.as_deref()), failure) {
             (Ok(Some(etag)), _) => Ok(ConditionalWrite::Written { etag }),
             (Ok(None), None) => Ok(ConditionalWrite::PreconditionFailed),
             // The outcome stays unknown, so the caller keeps every file it may refer to.
-            (_, Some(failure)) => Err(io_to_anyhow(failure)),
+            (_, Some(failure)) => Err(io_to_store_err(failure)),
             (Err(error), None) => Err(error),
         }
     }
@@ -175,11 +176,11 @@ impl OpenDalCasStore {
         path: &str,
         payload: &[u8],
         target: Option<&str>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> StoreResult<Option<String>> {
         let store = self.store.clone();
         let key = path.to_owned();
         let current = run_cleanup_io(async move { store.read_with_etag(&key).await });
-        let Some((etag, current)) = current.map_err(io_to_anyhow)? else {
+        let Some((etag, current)) = current.map_err(io_to_store_err)? else {
             return Ok(None);
         };
         if current == payload {
@@ -199,12 +200,12 @@ impl OpenDalCasStore {
         let store = self.store.clone();
         let head_key = head.clone();
         let metadata = run_cleanup_io(async move { store.read_all(&head_key).await });
-        let metadata: serde_json::Value = serde_json::from_slice(&metadata.map_err(io_to_anyhow)?)
-            .map_err(|e| {
-                anyhow::anyhow!(
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&metadata.map_err(io_to_store_err)?).map_err(|e| {
+                CatalogStoreError::data_corruption(format!(
                     "Failed to parse Iceberg TableMetadata {}: {e}",
                     crate::redact_uri(&head)
-                )
+                ))
             })?;
         let mut log = metadata["metadata-log"].as_array().into_iter().flatten();
         if log.any(|entry| entry["metadata-file"] == target) {
@@ -215,26 +216,29 @@ impl OpenDalCasStore {
 }
 
 impl ObjectIO for OpenDalCasStore {
-    fn validate_object_path(&self, path: &str) -> anyhow::Result<()> {
+    fn validate_object_path(&self, path: &str) -> StoreResult<()> {
         if !is_s3_warehouse_uri(path) {
-            anyhow::bail!("invalid S3 object path: {}", crate::redact_uri(path));
+            return Err(CatalogStoreError::invalid_input(format!(
+                "invalid S3 object path: {}",
+                crate::redact_uri(path)
+            )));
         }
         self.credentials
             .location_policy()
             .check_read_path(path)
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
         Ok(())
     }
 
-    fn get(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+    fn get(&self, path: &str) -> StoreResult<Vec<u8>> {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
-        let bytes = run_io(async move { store.read_all(&key).await }).map_err(io_to_anyhow)?;
+        let bytes = run_io(async move { store.read_all(&key).await }).map_err(io_to_store_err)?;
         Ok(bytes.to_vec())
     }
 
-    fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+    fn get_many(&self, paths: &[&str]) -> StoreResult<Vec<Vec<u8>>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -272,7 +276,7 @@ impl ObjectIO for OpenDalCasStore {
                     .collect();
                 crate::object_store::JoinAllResults::new(reads).await
             })
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
             fetched.extend(batch.into_iter().map(|b| b.to_vec()));
         }
         if unique.len() == paths.len() {
@@ -281,13 +285,13 @@ impl ObjectIO for OpenDalCasStore {
         Ok(order.into_iter().map(|idx| fetched[idx].clone()).collect())
     }
 
-    fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    fn put(&self, path: &str, bytes: &[u8]) -> StoreResult<()> {
         self.validate_object_path(path)?;
         let policy = self.credentials.location_policy();
         if self.maintain_only {
-            policy.check_maintain_path(path).map_err(io_to_anyhow)?;
+            policy.check_maintain_path(path).map_err(io_to_store_err)?;
         } else {
-            policy.check_write_path(path).map_err(io_to_anyhow)?;
+            policy.check_write_path(path).map_err(io_to_store_err)?;
         }
         self.verify_cas_support()?;
         let store = self.store.clone();
@@ -300,10 +304,10 @@ impl ObjectIO for OpenDalCasStore {
                 if existing == bytes {
                     Ok(())
                 } else {
-                    Err(io_to_anyhow(err))
+                    Err(io_to_store_err(err))
                 }
             }
-            Err(err) => Err(io_to_anyhow(err)),
+            Err(err) => Err(io_to_store_err(err)),
         }
     }
 }
@@ -314,22 +318,22 @@ impl CasObjectStore for OpenDalCasStore {
         let store = self.store.clone();
         let key = key.to_owned();
         run_io(async move { store.object_exists(&key).await })
-            .map_err(|err| S3CasError::from(io_to_anyhow(err)))
+            .map_err(|err| S3CasError::from(io_to_store_err(err)))
     }
 
-    fn get_with_etag(&self, path: &str) -> anyhow::Result<Option<VersionedObject>> {
+    fn get_with_etag(&self, path: &str) -> StoreResult<Option<VersionedObject>> {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
         let found =
-            run_io(async move { store.read_with_etag(&key).await }).map_err(io_to_anyhow)?;
+            run_io(async move { store.read_with_etag(&key).await }).map_err(io_to_store_err)?;
         Ok(found.map(|(etag, bytes)| VersionedObject {
             etag,
             bytes: bytes.to_vec(),
         }))
     }
 
-    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
+    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> StoreResult<ConditionalWrite> {
         self.validate_object_path(path)?;
         self.check_write_policy(path)?;
         self.verify_cas_support()?;
@@ -350,7 +354,7 @@ impl CasObjectStore for OpenDalCasStore {
         path: &str,
         expected_etag: &str,
         bytes: &[u8],
-    ) -> anyhow::Result<ConditionalWrite> {
+    ) -> StoreResult<ConditionalWrite> {
         self.validate_object_path(path)?;
         self.check_write_policy(path)?;
         self.verify_cas_support()?;
@@ -367,26 +371,30 @@ impl CasObjectStore for OpenDalCasStore {
         self.settle(path, bytes, outcome)
     }
 
-    fn delete(&self, path: &str) -> anyhow::Result<()> {
+    fn delete(&self, path: &str) -> StoreResult<()> {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
         match run_io(async move { store.delete_object(&key).await }) {
             Ok(()) => Ok(()),
             Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
-            Err(err) => Err(io_to_anyhow(err)),
+            Err(err) => Err(io_to_store_err(err)),
         }
     }
 
-    fn delete_if_match(&self, path: &str, expected_etag: &str) -> anyhow::Result<ConditionalWrite> {
-        anyhow::ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> StoreResult<ConditionalWrite> {
+        if expected_etag.is_empty() {
+            return Err(CatalogStoreError::invalid_input(
+                "expected ETag cannot be empty",
+            ));
+        }
         self.validate_object_path(path)?;
         self.verify_cas_support()?;
         let store = self.store.clone();
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
         let deleted = run_io(async move { store.delete_if_match(&key, &etag).await })
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
         if deleted {
             Ok(ConditionalWrite::Written {
                 etag: expected_etag.to_owned(),
@@ -430,25 +438,25 @@ impl CasObjectStore for OpenDalCasStore {
                     .await
                     .map(|_| ())
             })
-            .map_err(|err| S3CasError::from(io_to_anyhow(err)))?;
+            .map_err(|err| S3CasError::from(io_to_store_err(err)))?;
         }
         Ok(())
     }
 
-    fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+    fn list_prefix(&self, prefix: &str) -> StoreResult<Vec<String>> {
         self.credentials
             .location_policy()
             .check_read_path(prefix)
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
         // The listing names objects by their canonical URI, also below an `s3a://` prefix.
-        let prefix = crate::canonicalize_remote_uri(prefix).map_err(io_to_anyhow)?
+        let prefix = crate::canonicalize_remote_uri(prefix).map_err(io_to_store_err)?
             + if prefix.ends_with('/') { "/" } else { "" };
         let store = self.store.clone();
         let key = prefix.clone();
         let entries = match run_io(async move { store.list_entries(&key, true).await }) {
             Ok(entries) => entries,
             Err(err) if err.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
-            Err(err) => return Err(io_to_anyhow(err)),
+            Err(err) => return Err(io_to_store_err(err)),
         };
         let mut paths: Vec<String> = entries
             .into_iter()
@@ -599,7 +607,7 @@ fn metadata_resilient(path: &Path) -> std::io::Result<fs::Metadata> {
     }
 }
 
-fn read(path: &Path) -> anyhow::Result<Option<VersionedObject>> {
+fn read(path: &Path) -> StoreResult<Option<VersionedObject>> {
     match read_bytes_resilient(path) {
         Ok(bytes) => Ok(Some(VersionedObject {
             etag: etag(&bytes),
@@ -637,9 +645,11 @@ fn local_cas_shard(path: &Path) -> usize {
 /// Acquires an exclusive advisory lock on `lock_path`, retrying on Unix if the locked inode was
 /// unlinked or replaced while waiting so cross-process `flock` mutual exclusion holds across
 /// lock-file cleanup.
-fn acquire_local_cas_lock(lock_path: &Path) -> anyhow::Result<File> {
+fn acquire_local_cas_lock(lock_path: &Path) -> StoreResult<File> {
     loop {
-        anyhow::ensure!(!lock_path.is_symlink(), "invalid catalog lock");
+        if lock_path.is_symlink() {
+            return Err(CatalogStoreError::access_denied("invalid catalog lock"));
+        }
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -660,7 +670,7 @@ fn acquire_local_cas_lock(lock_path: &Path) -> anyhow::Result<File> {
                     return Ok(lock);
                 }
                 Ok(path_meta) if path_meta.file_type().is_symlink() => {
-                    anyhow::bail!("invalid catalog lock");
+                    return Err(CatalogStoreError::access_denied("invalid catalog lock"));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -750,9 +760,9 @@ pub(crate) fn with_local_pointer_lock<T>(
     }
     let lock_path = parent.join(format!(".{name}.lock"));
     let lock = acquire_local_cas_lock(&lock_path)
-        .map_err(|e| IoError::access_denied(format!("Failed to lock catalog pointer: {e:#}")))?;
+        .map_err(|e| IoError::access_denied(format!("Failed to lock catalog pointer: {e}")))?;
     let current_etag = read(pointer_path)
-        .map_err(|e| IoError::internal(format!("Failed to read catalog pointer: {e:#}")))?
+        .map_err(|e| IoError::internal(format!("Failed to read catalog pointer: {e}")))?
         .map(|obj| obj.etag);
     let result = f(current_etag.as_deref());
     drop(lock);
@@ -796,28 +806,31 @@ impl LocalFsCasStore {
         Ok(store)
     }
 
-    fn path(&self, key: &str) -> anyhow::Result<PathBuf> {
+    fn path(&self, key: &str) -> StoreResult<PathBuf> {
         self.credentials
             .location_policy()
             .check_read_path(key)
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
         // Catalog segments are already encoded by the catalog. Keep a literal
         // percent escape distinct from a path separator or a parent component.
         let path = if let Some(tail) = key.strip_prefix(&self.catalog_uri) {
-            anyhow::ensure!(
-                tail.split('/').all(|part| !matches!(part, "." | "..")) && !tail.starts_with('/'),
-                "invalid catalog path"
-            );
+            if !(tail.split('/').all(|part| !matches!(part, "." | "..")) && !tail.starts_with('/'))
+            {
+                return Err(CatalogStoreError::invalid_input("invalid catalog path"));
+            }
             self.root.join("_catalog").join(tail)
         } else {
-            crate::local_path_from_location(key).map_err(io_to_anyhow)?
+            crate::local_path_from_location(key).map_err(io_to_store_err)?
         };
-        anyhow::ensure!(!path.is_symlink(), "invalid catalog symlink");
-        let resolved = LocalPathPolicy::resolve_path(&path).map_err(io_to_anyhow)?;
-        anyhow::ensure!(
-            resolved.starts_with(&self.root) && same_catalog_path(&path, &resolved),
-            "catalog path outside warehouse or through symbolic link"
-        );
+        if path.is_symlink() {
+            return Err(CatalogStoreError::access_denied("invalid catalog symlink"));
+        }
+        let resolved = LocalPathPolicy::resolve_path(&path).map_err(io_to_store_err)?;
+        if !(resolved.starts_with(&self.root) && same_catalog_path(&path, &resolved)) {
+            return Err(CatalogStoreError::access_denied(
+                "catalog path outside warehouse or through symbolic link",
+            ));
+        }
         Ok(resolved)
     }
 
@@ -826,21 +839,21 @@ impl LocalFsCasStore {
         key: &str,
         expected: Option<&str>,
         bytes: Option<&[u8]>,
-    ) -> anyhow::Result<ConditionalWrite> {
+    ) -> StoreResult<ConditionalWrite> {
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
         if self.maintain_only {
-            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+            policy.check_maintain_path(key).map_err(io_to_store_err)?;
         } else {
-            policy.check_write_path(key).map_err(io_to_anyhow)?;
+            policy.check_write_path(key).map_err(io_to_store_err)?;
         }
         let parent = path
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+            .ok_or_else(|| CatalogStoreError::invalid_input("missing parent"))?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| anyhow::anyhow!("invalid filename"))?;
+            .ok_or_else(|| CatalogStoreError::invalid_input("invalid filename"))?;
         let io = crate::IoGlobalContext::current();
         let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
@@ -859,16 +872,22 @@ impl LocalFsCasStore {
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             if expected.is_some() {
-                persist_temp_file(tmp, &path, true).with_context(|| {
-                    format!("failed to persist temporary file to {}", path.display())
-                })?;
+                persist_temp_file(tmp, &path, true)
+                    .map_err(CatalogStoreError::from)
+                    .map_err(|e| {
+                        e.with_context_msg(format!(
+                            "failed to persist temporary file to {}",
+                            path.display()
+                        ))
+                    })?;
             } else if let Err(e) = persist_temp_file(tmp, &path, false) {
                 if e.kind() == ErrorKind::AlreadyExists {
                     return Ok(ConditionalWrite::PreconditionFailed);
                 }
-                return Err(e).with_context(|| {
-                    format!("failed to persist temporary file to {}", path.display())
-                });
+                return Err(CatalogStoreError::from(e).with_context_msg(format!(
+                    "failed to persist temporary file to {}",
+                    path.display()
+                )));
             }
             etag(bytes)
         } else if let Some(obj) = current {
@@ -888,17 +907,17 @@ impl LocalFsCasStore {
     /// Writes an immutable write-once object (unique UUID data/manifest/metadata file) using
     /// atomic exclusive link (`persist_noclobber`) without emitting a persistent `.{name}.lock`
     /// sidecar file on disk.
-    fn put_immutable(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    fn put_immutable(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
         if self.maintain_only {
-            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+            policy.check_maintain_path(key).map_err(io_to_store_err)?;
         } else {
-            policy.check_write_path(key).map_err(io_to_anyhow)?;
+            policy.check_write_path(key).map_err(io_to_store_err)?;
         }
         let parent = path
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+            .ok_or_else(|| CatalogStoreError::invalid_input("missing parent"))?;
         let io = crate::IoGlobalContext::current();
         let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
@@ -911,14 +930,17 @@ impl LocalFsCasStore {
                 Ok(())
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                anyhow::ensure!(
-                    read_bytes_resilient(&path)? == bytes,
-                    "immutable catalog object exists"
-                );
+                if read_bytes_resilient(&path)? != bytes {
+                    return Err(CatalogStoreError::conflict(
+                        "immutable catalog object exists",
+                    ));
+                }
                 Ok(())
             }
-            Err(e) => Err(e)
-                .with_context(|| format!("failed to persist temporary file to {}", path.display())),
+            Err(e) => Err(CatalogStoreError::from(e).with_context_msg(format!(
+                "failed to persist temporary file to {}",
+                path.display()
+            ))),
         }
     }
 
@@ -930,7 +952,7 @@ impl LocalFsCasStore {
         key: &str,
         path: &Path,
         pointer_bytes: &[u8],
-    ) -> anyhow::Result<()> {
+    ) -> StoreResult<()> {
         let Some(tail) = key.strip_prefix(&self.catalog_uri) else {
             return Ok(());
         };
@@ -960,13 +982,13 @@ impl LocalFsCasStore {
         }
         let tombstone = parent.join(format!(".{table}.tombstone"));
         let tombstone_uri =
-            crate::iceberg::metadata::path_to_file_uri(&tombstone).map_err(io_to_anyhow)?;
+            crate::iceberg::metadata::path_to_file_uri(&tombstone).map_err(io_to_store_err)?;
         self.credentials
             .location_policy()
             .check_write_path(&tombstone_uri)
-            .map_err(io_to_anyhow)?;
+            .map_err(io_to_store_err)?;
         if tombstone.is_symlink() {
-            return Err(io_to_anyhow(
+            return Err(io_to_store_err(
                 IoError::access_denied("Invalid catalog tombstone").into(),
             ));
         }
@@ -976,18 +998,19 @@ impl LocalFsCasStore {
             .open(&tombstone)
         {
             Ok(_) => {
-                crate::local_io::sync_parent_dir(&tombstone)
-                    .map_err(|e| io_to_anyhow(crate::local_access_error(&tombstone, e).into()))?;
+                crate::local_io::sync_parent_dir(&tombstone).map_err(|e| {
+                    io_to_store_err(crate::local_access_error(&tombstone, e).into())
+                })?;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if tombstone.is_symlink() {
-                    return Err(io_to_anyhow(
+                    return Err(io_to_store_err(
                         IoError::access_denied("Invalid catalog tombstone").into(),
                     ));
                 }
             }
             Err(e) => {
-                return Err(io_to_anyhow(
+                return Err(io_to_store_err(
                     crate::local_access_error(&tombstone, e).into(),
                 ));
             }
@@ -997,13 +1020,13 @@ impl LocalFsCasStore {
 
     /// Unconditionally deletes an object without creating a new `.{name}.lock` sidecar, and
     /// safely sweeps any pre-existing `.{name}.lock` left by older versions under `flock`.
-    fn delete_unconditional(&self, key: &str) -> anyhow::Result<()> {
+    fn delete_unconditional(&self, key: &str) -> StoreResult<()> {
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
         if self.maintain_only {
-            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+            policy.check_maintain_path(key).map_err(io_to_store_err)?;
         } else {
-            policy.check_write_path(key).map_err(io_to_anyhow)?;
+            policy.check_write_path(key).map_err(io_to_store_err)?;
         }
         let io = crate::IoGlobalContext::current();
         let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
@@ -1040,16 +1063,18 @@ impl LocalFsCasStore {
 }
 
 impl ObjectIO for LocalFsCasStore {
-    fn validate_object_path(&self, key: &str) -> anyhow::Result<()> {
+    fn validate_object_path(&self, key: &str) -> StoreResult<()> {
         self.path(key).map(|_| ())
     }
 
-    fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
+    fn get(&self, key: &str) -> StoreResult<Vec<u8>> {
         let path = self.path(key)?;
-        read_bytes_resilient(&path).with_context(|| format!("Failed to read {}", path.display()))
+        read_bytes_resilient(&path)
+            .map_err(CatalogStoreError::from)
+            .map_err(|e| e.with_context_msg(format!("Failed to read {}", path.display())))
     }
 
-    fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+    fn get_many(&self, paths: &[&str]) -> StoreResult<Vec<Vec<u8>>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -1076,7 +1101,7 @@ impl ObjectIO for LocalFsCasStore {
         Ok(order.into_iter().map(|idx| unique[idx].clone()).collect())
     }
 
-    fn put(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    fn put(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
         self.put_immutable(key, bytes)
     }
 }
@@ -1087,44 +1112,46 @@ impl CasObjectStore for LocalFsCasStore {
         match metadata_resilient(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(S3CasError::from(io_to_anyhow(
+            Err(e) => Err(S3CasError::from(io_to_store_err(
                 crate::local_access_error(&path, e).into(),
             ))),
         }
     }
 
-    fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<VersionedObject>> {
+    fn get_with_etag(&self, key: &str) -> StoreResult<Option<VersionedObject>> {
         read(&self.path(key)?)
     }
 
-    fn put_if_not_exists(&self, key: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
+    fn put_if_not_exists(&self, key: &str, bytes: &[u8]) -> StoreResult<ConditionalWrite> {
         self.change(key, None, Some(bytes))
     }
 
-    fn put_if_match(&self, key: &str, tag: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
+    fn put_if_match(&self, key: &str, tag: &str, bytes: &[u8]) -> StoreResult<ConditionalWrite> {
         self.change(key, Some(tag), Some(bytes))
     }
 
-    fn delete_if_match(&self, key: &str, tag: &str) -> anyhow::Result<ConditionalWrite> {
+    fn delete_if_match(&self, key: &str, tag: &str) -> StoreResult<ConditionalWrite> {
         self.change(key, Some(tag), None)
     }
 
-    fn delete(&self, key: &str) -> anyhow::Result<()> {
+    fn delete(&self, key: &str) -> StoreResult<()> {
         self.delete_unconditional(key)
     }
 
-    fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+    fn list_prefix(&self, prefix: &str) -> StoreResult<Vec<String>> {
         let path = self.path(prefix)?;
         let mut pending = vec![if prefix.ends_with('/') || path.is_dir() {
             path
         } else {
             path.parent()
-                .ok_or_else(|| anyhow::anyhow!("missing parent"))?
+                .ok_or_else(|| CatalogStoreError::invalid_input("missing parent"))?
                 .to_owned()
         }];
         let mut out = Vec::new();
         while let Some(dir) = pending.pop() {
-            anyhow::ensure!(dir.starts_with(&self.root), "invalid catalog prefix");
+            if !dir.starts_with(&self.root) {
+                return Err(CatalogStoreError::access_denied("invalid catalog prefix"));
+            }
             let entries = match fs::read_dir(dir) {
                 Ok(e) => e,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -1144,14 +1171,16 @@ impl CasObjectStore for LocalFsCasStore {
                         let suffix = child
                             .strip_prefix(self.root.join("_catalog"))?
                             .to_str()
-                            .ok_or_else(|| anyhow::anyhow!("invalid catalog key"))?;
+                            .ok_or_else(|| {
+                                CatalogStoreError::invalid_input("invalid catalog key")
+                            })?;
                         // Catalog keys always use URI separators and keep encoded segments literal.
                         #[cfg(windows)]
                         let suffix = suffix.replace('\\', "/");
                         format!("{}{suffix}", self.catalog_uri)
                     } else if prefix.starts_with("file://") {
                         crate::iceberg::metadata::path_to_file_uri(&entry.path())
-                            .map_err(io_to_anyhow)?
+                            .map_err(io_to_store_err)?
                     } else {
                         entry.path().to_string_lossy().into_owned()
                     };

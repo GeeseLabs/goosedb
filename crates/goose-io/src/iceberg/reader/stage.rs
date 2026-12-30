@@ -136,7 +136,7 @@ impl IcebergTableSource {
             None
         };
 
-        let mut active_snapshot_summary = HashMap::new();
+        let mut active_snapshot_summary = goose_iceberg_spec::Summary::new();
         if let Some(rows) = total_records {
             active_snapshot_summary.insert("total-records".to_string(), rows.to_string());
         }
@@ -161,12 +161,12 @@ impl IcebergTableSource {
                 sequence_number: 0,
                 min_sequence_number: 0,
                 added_snapshot_id: scan.current_snapshot_id.unwrap_or(0),
-                added_files_count: data.len() as i32,
-                existing_files_count: 0,
-                deleted_files_count: 0,
+                added_files_count: Some(data.len() as i32),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
                 added_rows_count: total_records,
                 existing_rows_count: Some(0),
-                deleted_rows_count: 0,
+                deleted_rows_count: Some(0),
                 partitions: None,
                 first_row_id: None,
             });
@@ -189,12 +189,12 @@ impl IcebergTableSource {
                     sequence_number: 0,
                     min_sequence_number: 0,
                     added_snapshot_id: scan.current_snapshot_id.unwrap_or(0),
-                    added_files_count: (pos_deletes.len() + eq_deletes.len()) as i32,
-                    existing_files_count: 0,
-                    deleted_files_count: 0,
+                    added_files_count: Some((pos_deletes.len() + eq_deletes.len()) as i32),
+                    existing_files_count: Some(0),
+                    deleted_files_count: Some(0),
                     added_rows_count: Some(0),
                     existing_rows_count: Some(0),
-                    deleted_rows_count: 0,
+                    deleted_rows_count: Some(0),
                     partitions: None,
                     first_row_id: None,
                 });

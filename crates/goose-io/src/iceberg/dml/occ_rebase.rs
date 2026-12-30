@@ -134,7 +134,7 @@ pub(crate) fn validate_dml_rebase_chain(
             intervening_ordered.reverse();
             return Ok(RebaseContext {
                 base_snapshot_id,
-                base_seq: base_snap.sequence_number,
+                base_seq: base_snap.sequence_number as i64,
                 intervening_snaps: intervening,
                 intervening_ordered,
                 allow_intervening_deletes: policy == DmlConflictPolicy::Disjoint,
@@ -399,7 +399,7 @@ pub(crate) fn missing_targets_replaced_solely_by_pure_replace(
                 .into_iter()
                 .filter(|d| {
                     d.entry.snapshot_id == Some(snap.snapshot_id)
-                        || d.effective_seq == snap.sequence_number
+                        || d.effective_seq == snap.sequence_number as i64
                 })
                 .collect();
             if !snap_new_deletes.is_empty() {

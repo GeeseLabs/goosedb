@@ -35,6 +35,7 @@ use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::compact::canonical_partition_key;
 use crate::iceberg::compact::validate_output_specs;
 use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;

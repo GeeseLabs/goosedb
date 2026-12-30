@@ -37,7 +37,7 @@ use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::metadata::IcebergField;
-use crate::iceberg::metadata::iceberg_type_to_ir;
+use crate::iceberg::metadata::typed_to_ir;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::TrackedFile;
 use crate::iceberg::reader::deletes::BoundEqualityDelete;
@@ -57,6 +57,7 @@ use crate::iceberg::reader::evolution::match_parquet_column;
 use crate::iceberg::reader::evolution::promote_vector;
 use crate::iceberg::reader::normalize_data_file_key;
 use crate::iceberg::reader::pos_delete_applies;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::check_parquet_column;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
@@ -75,13 +76,10 @@ fn struct_field(
     if field.id == id {
         return Ok(Some(field.clone()));
     }
-    if field.field_type["type"] == "struct" {
-        let children: Vec<IcebergField> =
-            serde_json::from_value(field.field_type["fields"].clone())
-                .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg struct: {e}")))?;
+    if let goose_iceberg_spec::IcebergType::Struct { fields: children } = &field.ty {
         for child in children {
             path.push(child.name.clone());
-            if let Some(found) = struct_field(&child, id, path)? {
+            if let Some(found) = struct_field(child, id, path)? {
                 return Ok(Some(found));
             }
             path.pop();
@@ -113,17 +111,14 @@ pub fn bind_equality_deletes(
             if !path.is_empty() {
                 // A dropped member may share a physical root with a visible struct.
                 // Project its historical ID separately so it cannot leak into the output.
-                crate::iceberg::reader::variant_evolution::project_struct(
-                    &mut root.field_type,
-                    &[&path],
-                );
-                nested.push((columns.len(), path, iceberg_type_to_ir(&leaf.field_type)?));
+                crate::iceberg::reader::variant_evolution::project_struct(&mut root.ty, &[&path]);
+                nested.push((columns.len(), path, typed_to_ir(&leaf.ty)?));
             }
             let idx = *scan_indices.entry(id).or_insert(scan_schema.len());
             if idx == scan_schema.len() {
                 scan_schema.fields.push(goose_ir::Field::new(
                     format!("_iceberg_dropped_{id}"),
-                    iceberg_type_to_ir(&root.field_type)?,
+                    typed_to_ir(&root.ty)?,
                     true,
                 ));
                 scan_fields.push(root);
@@ -600,7 +595,7 @@ impl IcebergTableSource {
             Vec::with_capacity(equality_ids.len());
         for &eq_id in equality_ids {
             let (_, ice_field, _) = self.resolve_iceberg_field_by_id(eq_id)?;
-            let target_dt = iceberg_type_to_ir(&ice_field.field_type)?;
+            let target_dt = typed_to_ir(&ice_field.ty)?;
             let file_col_idx = match_parquet_column(meta, &ice_field, self.name_mapping.as_deref())
                 .ok_or_else(|| {
                     IoError::internal(format!(

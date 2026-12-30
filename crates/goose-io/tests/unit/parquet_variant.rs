@@ -707,26 +707,27 @@ fn iceberg_and_parquet_leaf_projection_skip_untouched_siblings_with_filters_and_
                 id: 1,
                 name: "id".into(),
                 required: true,
-                field_type: serde_json::json!("long"),
+                ty: "long".into(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 2,
                 name: "s".into(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "struct",
                     "fields": [
                         {"id": 3, "name": "b", "required": false, "type": "int"},
                         {"id": 4, "name": "a", "required": false, "type": "string"},
                         {"id": 5, "name": "unused_blob", "required": false, "type": "string"}
                     ]
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
         ],
     };
@@ -779,12 +780,12 @@ fn iceberg_and_parquet_leaf_projection_skip_untouched_siblings_with_filters_and_
             sequence_number: 1,
             min_sequence_number: 1,
             added_snapshot_id: 1,
-            added_files_count: 1,
-            existing_files_count: 0,
-            deleted_files_count: 0,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
             added_rows_count: Some(3),
             existing_rows_count: Some(0),
-            deleted_rows_count: 0,
+            deleted_rows_count: Some(0),
             partitions: Some(Vec::new()),
             first_row_id: None,
         }],

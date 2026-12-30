@@ -14,25 +14,30 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::io::Read;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use asyncband::mutex::Mutex as AsyncMutex;
 use fastant::Instant;
+use goose_iceberg_catalog::CatalogStoreError;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::ReplaceViewRequest;
-use goose_iceberg_spec::Schema;
+pub use goose_iceberg_catalog::rest_protocol::CommitTableResponse;
+pub use goose_iceberg_catalog::rest_protocol::CreateTableRequest;
+pub use goose_iceberg_catalog::rest_protocol::ListNamespacesResponse;
+pub use goose_iceberg_catalog::rest_protocol::ListTablesResponse;
+pub use goose_iceberg_catalog::rest_protocol::OAuthClientCredentials;
+pub use goose_iceberg_catalog::rest_protocol::RestCatalogConfig;
+use goose_iceberg_catalog::rest_protocol::RestHttpRequest;
+pub use goose_iceberg_catalog::rest_protocol::RestTableIdentifier as TableIdentifier;
+use goose_iceberg_catalog::rest_protocol::{self};
 use goose_iceberg_spec::ViewMetadata;
-use goose_iceberg_spec::ViewVersion;
 use goose_ir::ErrorCode;
+pub use rest_protocol::CommitTableRequest;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
-use serde_json::json;
 
 use crate::IoError;
 use crate::RestErrorDetail;
@@ -42,140 +47,17 @@ use crate::aws_credentials::sigv4::rejection;
 use crate::http_client::catalog_request;
 use crate::http_client::validate_http_url;
 use crate::iceberg::writer::publish::is_definite_publish_rejection;
-
-const OAUTH_EXPIRY_SKEW: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RestCatalogConfig {
-    #[serde(default)]
-    pub defaults: HashMap<String, String>,
-    #[serde(default)]
-    pub overrides: HashMap<String, String>,
-}
-
-impl std::fmt::Debug for RestCatalogConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RestCatalogConfig([redacted])")
-    }
-}
-
-#[derive(Deserialize)]
-struct ListPage<T> {
-    #[serde(flatten)]
-    items: T,
-    #[serde(rename = "next-page-token")]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListNamespacesResponse {
-    #[serde(default)]
-    pub namespaces: Vec<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TableIdentifier {
-    pub namespace: Vec<String>,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListTablesResponse {
-    #[serde(default)]
-    pub identifiers: Vec<TableIdentifier>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct LoadTableResponse {
-    #[serde(rename = "storage-credentials", default)]
-    pub storage_credentials: Vec<crate::credentials::ScopedGrant>,
-    #[serde(rename = "metadata-location")]
-    pub metadata_location: Option<String>,
-    pub metadata: Option<Value>,
-    #[serde(default)]
-    pub config: crate::credentials::CredentialProperties,
-}
-
-impl std::fmt::Debug for LoadTableResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LoadTableResponse([redacted])")
-    }
-}
-
-/// Body of a table creation. With `stage_create` the catalog assigns an identity, a location
-/// and storage credentials without creating the table; a commit that asserts creation
-/// publishes it.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct CreateTableRequest {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
-    pub schema: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub partition_spec: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub write_order: Option<Value>,
-    pub stage_create: bool,
-    pub properties: BTreeMap<String, String>,
-}
-
-/// Preconditions and metadata changes of one table commit, in the catalog's JSON form.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct CommitTableRequest {
-    pub requirements: Vec<Value>,
-    pub updates: Vec<Value>,
-}
-
-/// The table state a commit published.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct CommitTableResponse {
-    pub metadata_location: String,
-    pub metadata: Value,
-}
+pub type LoadTableResponse = rest_protocol::LoadTableResponse<
+    crate::credentials::ScopedGrant,
+    crate::credentials::CredentialProperties,
+>;
 
 /// A view returned by the REST view endpoints. The metadata location identifies the
 /// version a replacement is based on.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct LoadViewResponse {
-    #[serde(rename = "metadata-location")]
     pub metadata_location: String,
     pub metadata: ViewMetadata,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct CreateViewPayload<'a> {
-    name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    location: Option<&'a str>,
-    schema: &'a Schema,
-    view_version: &'a ViewVersion,
-    properties: &'a BTreeMap<String, String>,
-}
-
-/// OAuth2 `client_credentials` configuration for Iceberg REST token acquisition & refresh.
-#[derive(Clone)]
-pub struct OAuthClientCredentials {
-    pub client_id: String,
-    pub client_secret: String,
-    pub scope: Option<String>,
-    pub token_endpoint: Option<String>,
-    pub audience: Option<String>,
-}
-
-impl std::fmt::Debug for OAuthClientCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OAuthClientCredentials([redacted])")
-    }
-}
-
-#[derive(Deserialize)]
-struct OAuthTokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
 }
 
 /// Authentication for a catalog endpoint. Credential material is kept out of diagnostics.
@@ -336,7 +218,6 @@ impl IcebergRestClient {
             RestCatalogAuth::OAuth2(creds) => creds,
             RestCatalogAuth::None | RestCatalogAuth::SigV4(_) => return Ok((None, false)),
         };
-        const MAX_OAUTH_TTL_SECS: u64 = 365 * 24 * 3600;
         let mut session = self.oauth_token.lock().await;
         let now = Instant::now();
         // Only force-refresh on 401 if no concurrent caller already rotated the token while we
@@ -344,59 +225,34 @@ impl IcebergRestClient {
         let force_refresh =
             failed_token.is_some() && session.bearer_token.as_deref() == failed_token;
         if force_refresh || session.needs_refresh(now) {
-            let endpoint = creds
-                .token_endpoint
-                .clone()
-                .unwrap_or_else(|| format!("{}/v1/oauth/tokens", self.base_url));
-            let mut form = format!(
-                "grant_type=client_credentials&client_id={}&client_secret={}",
-                percent_encode_form(&creds.client_id),
-                percent_encode_form(&creds.client_secret)
-            );
-            if let Some(ref audience) = creds.audience {
-                form.push_str("&audience=");
-                form.push_str(&percent_encode_form(audience));
-            }
-            if let Some(ref scope) = creds.scope {
-                form.push_str("&scope=");
-                form.push_str(&percent_encode_form(scope));
-            }
+            let (endpoint, req) = creds.build_token_request(&self.base_url);
+            let owned = req.headers(None);
+            let headers: Vec<_> = owned
+                .iter()
+                .map(|(key, value)| (*key, value.as_str()))
+                .collect();
             let resp = catalog_request(
-                "POST",
+                req.method,
                 &endpoint,
-                Some(form.as_bytes()),
-                &[
-                    ("Accept", "application/json"),
-                    ("Content-Type", "application/x-www-form-urlencoded"),
-                ],
+                req.body.as_deref(),
+                &headers,
                 None,
                 self.http_policy,
-                true,
+                req.idempotent_read,
             )
             .await?;
-            if resp.status < 200 || resp.status >= 300 {
-                let code = match resp.status {
-                    400 | 401 | 403 => ErrorCode::AuthRequired,
-                    _ => ErrorCode::Transport,
-                };
-                exn::bail!(IoError::new(
-                    code,
-                    format!(
-                        "Iceberg REST OAuth2 token request returned HTTP {}",
-                        resp.status
-                    )
-                ));
-            }
-            let parsed: OAuthTokenResponse = serde_json::from_slice(&resp.body).map_err(|_| {
-                exn::Exn::new(IoError::auth_required(
-                    "Invalid Iceberg REST OAuth2 token response",
-                ))
+            let parsed = rest_protocol::parse_oauth_token_response(
+                resp.status,
+                &resp.body,
+                rest_protocol::DEFAULT_OAUTH_EXPIRY_SKEW,
+            )
+            .map_err(|err| {
+                let code = crate::iceberg::s3_cas_catalog::store_kind_to_error_code(err.kind());
+                exn::Exn::new(IoError::new(code, err.message()))
             })?;
-            let expires_at = parsed.expires_in.map(|secs| {
-                let ttl = Duration::from_secs(secs.min(MAX_OAUTH_TTL_SECS));
-                let effective = ttl.saturating_sub(OAUTH_EXPIRY_SKEW);
-                Instant::now() + effective
-            });
+            let expires_at = parsed
+                .effective_ttl
+                .and_then(|ttl| Instant::now().checked_add(ttl));
             session.bearer_token = Some(parsed.access_token.clone());
             session.expires_at = expires_at;
             return Ok((Some(parsed.access_token), true));
@@ -409,38 +265,29 @@ impl IcebergRestClient {
         path: &str,
         delegate: bool,
     ) -> exn::Result<T, IoError> {
-        let body = self.send("GET", path, None, delegate).await?;
+        let body = self.send(RestHttpRequest::get(path, delegate)).await?;
         parse_response(&body)
     }
 
     /// Sends one catalog request and returns the body of a successful response. Only reads
     /// are retried by the transport: a mutation may take effect before its response is lost.
-    async fn send(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&[u8]>,
-        delegate: bool,
-    ) -> exn::Result<Vec<u8>, IoError> {
+    async fn send(&self, request: RestHttpRequest) -> exn::Result<Vec<u8>, IoError> {
+        let method = request.method;
+        let path = &request.path;
+        let body = request.body.as_deref();
         self.validate_endpoint()?;
-        let url = format!("{}{path}", self.base_url);
+        let url = rest_protocol::RestRoutes::full_url(&self.base_url, path);
         let (mut token, has_oauth) = self.resolve_bearer_token(None).await?;
         let mut signer = match self.auth.as_ref() {
             RestCatalogAuth::SigV4(auth) => Some((auth, auth.lease().await?)),
             _ => None,
         };
         for attempt in 0..2 {
-            let mut headers = vec![("Accept", "application/json")];
-            if body.is_some() {
-                headers.push(("Content-Type", "application/json"));
-            }
-            if delegate {
-                headers.push(("X-Iceberg-Access-Delegation", "vended-credentials"));
-            }
-            let auth_val = token.as_ref().map(|t| format!("Bearer {t}"));
-            if let Some(ref auth) = auth_val {
-                headers.push(("Authorization", auth.as_str()));
-            }
+            let owned = request.headers(token.as_deref());
+            let mut headers: Vec<_> = owned
+                .iter()
+                .map(|(key, value)| (*key, value.as_str()))
+                .collect();
             let signature = match &signer {
                 Some((auth, lease)) => {
                     auth.sign(method, &url, &headers, body.unwrap_or_default(), lease)
@@ -460,7 +307,7 @@ impl IcebergRestClient {
                 &headers,
                 None,
                 self.http_policy,
-                method == "GET",
+                request.idempotent_read,
             )
             .await?;
             if resp.status == 401 && has_oauth && attempt == 0 {
@@ -482,25 +329,23 @@ impl IcebergRestClient {
                     _ if rejected.is_some_and(|(_, r)| r != Rejection::Final) => {
                         ErrorCode::AuthRequired
                     }
-                    // 405, 406 and 501 refuse an operation the catalog does not offer.
-                    400 | 405 | 406 | 422 | 501 => ErrorCode::InvalidSql,
-                    401 => ErrorCode::AuthRequired,
-                    403 => ErrorCode::AccessDenied,
-                    404 => ErrorCode::TableNotFound,
-                    409 => ErrorCode::CasConflict,
-                    410 | 419 => ErrorCode::Expired,
-                    _ => ErrorCode::Transport,
+                    // Unsupported catalog operations are definite rejections.
+                    405 | 501 => ErrorCode::InvalidSql,
+                    status => crate::iceberg::s3_cas_catalog::store_kind_to_error_code(
+                        rest_protocol::classify_rest_http_status(status),
+                    ),
                 };
                 let mut message = format!("Iceberg REST returned HTTP {}", resp.status);
                 if let Some((reason, _)) = rejected {
                     message.push_str(&format!(" ({reason})"));
                 }
                 if let Some(detail) = (token.is_none() && signer.is_none())
-                    .then(|| iceberg_error_detail(&resp.body))
+                    .then(|| rest_protocol::extract_safe_iceberg_error_detail(&resp.body))
                     .flatten()
                 {
+                    let redacted = crate::redact_uri_in_text(&detail);
                     message.push_str(": ");
-                    message.push_str(&detail);
+                    message.push_str(&redacted);
                 }
                 let detail = RestErrorDetail {
                     status: resp.status,
@@ -516,27 +361,19 @@ impl IcebergRestClient {
     }
 
     async fn fetch_config(&self) -> exn::Result<RestCatalogConfig, IoError> {
-        let path = self.warehouse.as_ref().map_or_else(
-            || "/v1/config".to_owned(),
-            |warehouse| {
-                format!(
-                    "/v1/config?warehouse={}",
-                    encode_uri_segment(warehouse.as_bytes())
-                )
-            },
-        );
+        let path = rest_protocol::config_path(self.warehouse.as_deref());
         self.get_json(&path, false).await
     }
 
     pub async fn get_config(&self) -> exn::Result<RestCatalogConfig, IoError> {
         let config = self.fetch_config().await?;
         if self.prefix.is_none() {
-            *self.discovered_prefix.lock().await = Some(advertised_prefix(&config));
+            *self.discovered_prefix.lock().await = Some(config.advertised_prefix());
         }
         Ok(config)
     }
 
-    async fn namespaces_path(&self) -> exn::Result<String, IoError> {
+    async fn routes(&self) -> exn::Result<rest_protocol::RestRoutes, IoError> {
         let prefix = if let Some(prefix) = &self.prefix {
             prefix.clone()
         } else {
@@ -545,25 +382,18 @@ impl IcebergRestClient {
                 prefix.clone()
             } else {
                 let prefix = match self.fetch_config().await {
-                    Ok(config) => advertised_prefix(&config),
-                    Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => String::new(),
+                    Ok(config) => config.advertised_prefix(),
+                    Err(err) if err.code == ErrorCode::TableNotFound => String::new(),
                     Err(err) => return Err(err),
                 };
                 *cached = Some(prefix.clone());
                 prefix
             }
         };
-        if prefix.is_empty() {
-            Ok("/v1/namespaces".into())
-        } else {
-            let prefix = match self.auth.as_ref() {
-                // S3 Tables advertises a percent-encoded ARN, and Glue a path of two segments.
-                // Both route on the prefix as it is.
-                RestCatalogAuth::SigV4(_) => encode_uri(prefix.as_bytes(), b"-_.~/:%"),
-                _ => encode_uri_segment(prefix.as_bytes()),
-            };
-            Ok(format!("/v1/{prefix}/namespaces"))
-        }
+        // S3 Tables advertises a percent-encoded ARN, and Glue a path of two segments.
+        // Both route on the prefix as it is.
+        let preserve_structured = matches!(self.auth.as_ref(), RestCatalogAuth::SigV4(_));
+        Ok(rest_protocol::RestRoutes::new(&prefix, preserve_structured))
     }
 
     async fn list_pages<T: for<'de> Deserialize<'de>, I>(
@@ -572,33 +402,26 @@ impl IcebergRestClient {
         items: impl Fn(T) -> Vec<I>,
     ) -> exn::Result<Vec<I>, IoError> {
         let mut result = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         let mut request = path.to_owned();
         loop {
-            let page: ListPage<T> = self.get_json(&request, false).await?;
+            let page: rest_protocol::RestPage<T> = self.get_json(&request, false).await?;
             result.extend(items(page.items));
-            let Some(token) = page.next_page_token.filter(|s| !s.is_empty()) else {
+            let Some(next_req) =
+                rest_protocol::next_page_path(path, &mut seen, page.next_page_token)
+                    .map_err(|e| IoError::data_corruption(e.to_string()))?
+            else {
                 return Ok(result);
             };
-            // A page may be empty. Only the token controls continuation.
-            let separator = if path.contains('?') { '&' } else { '?' };
-            request = format!(
-                "{path}{separator}pageToken={}",
-                encode_uri_segment(token.as_bytes())
-            );
-            if !seen.insert(token) {
-                exn::bail!(IoError::data_corruption(
-                    "Iceberg REST repeated a page token"
-                ));
-            }
+            request = next_req;
         }
     }
 
     pub async fn list_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
-        self.list_pages(
-            &self.namespaces_path().await?,
-            |page: ListNamespacesResponse| page.namespaces,
-        )
+        let routes = self.routes().await?;
+        self.list_pages(&routes.namespaces_path(), |page: ListNamespacesResponse| {
+            page.namespaces
+        })
         .await
     }
 
@@ -607,20 +430,18 @@ impl IcebergRestClient {
         &self,
         parent: &str,
     ) -> exn::Result<Vec<Vec<String>>, IoError> {
-        let path = self.namespaces_path().await?;
-        let parent = encode_uri_segment(parent.as_bytes());
+        let routes = self.routes().await?;
         self.list_pages(
-            &format!("{path}?parent={parent}"),
+            &routes.child_namespaces_path(parent),
             |page: ListNamespacesResponse| page.namespaces,
         )
         .await
     }
 
     pub async fn list_tables(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        let routes = self.routes().await?;
         self.list_pages(
-            &format!("{path}/{enc_ns}/tables"),
+            &routes.tables_path(namespace),
             |page: ListTablesResponse| page.identifiers,
         )
         .await
@@ -631,15 +452,9 @@ impl IcebergRestClient {
         namespace: &str,
         table: &str,
     ) -> exn::Result<LoadTableResponse, IoError> {
-        self.get_json(&self.table_path(namespace, table).await?, true)
+        let routes = self.routes().await?;
+        self.get_json(&routes.table_path(namespace, table), true)
             .await
-    }
-
-    async fn table_path(&self, namespace: &str, table: &str) -> exn::Result<String, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        let enc_tbl = encode_uri_segment(table.as_bytes());
-        Ok(format!("{path}/{enc_ns}/tables/{enc_tbl}"))
     }
 
     /// Creates a namespace from its levels. An existing namespace is a conflict.
@@ -648,18 +463,24 @@ impl IcebergRestClient {
         levels: &[String],
         properties: &BTreeMap<String, String>,
     ) -> exn::Result<(), IoError> {
-        let path = self.namespaces_path().await?;
-        let body = encode_payload(&json!({"namespace": levels, "properties": properties}))?;
-        self.send("POST", &path, Some(&body), false).await?;
+        let routes = self.routes().await?;
+        let payload = rest_protocol::CreateNamespaceRequest {
+            namespace: levels.to_vec(),
+            properties: properties.clone(),
+        };
+        self.send(post(routes.namespaces_path(), &payload, false, false)?)
+            .await?;
         Ok(())
     }
 
     /// Drops an empty namespace.
     pub async fn drop_namespace(&self, namespace: &str) -> exn::Result<(), IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        self.send("DELETE", &format!("{path}/{enc_ns}"), None, false)
-            .await?;
+        let routes = self.routes().await?;
+        self.send(RestHttpRequest::delete(
+            routes.namespace_path(namespace),
+            false,
+        ))
+        .await?;
         Ok(())
     }
 
@@ -670,14 +491,14 @@ impl IcebergRestClient {
         namespace: &str,
         request: &CreateTableRequest,
     ) -> exn::Result<LoadTableResponse, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        let body = encode_payload(request)?;
-        let path = format!("{path}/{enc_ns}/tables");
-        if request.stage_create {
-            return parse_response(&self.send("POST", &path, Some(&body), true).await?);
+        let routes = self.routes().await?;
+        let path = routes.tables_path(namespace);
+        let http = post(path, request, true, !request.stage_create)?;
+        if http.is_publication {
+            self.publish(http).await
+        } else {
+            parse_response(&self.send(http).await?)
         }
-        self.publish(&path, &body, true).await
     }
 
     /// Sends one table commit. A failed requirement is an [`ErrorCode::CasConflict`]: the
@@ -690,22 +511,27 @@ impl IcebergRestClient {
         table: &str,
         request: &CommitTableRequest,
     ) -> exn::Result<CommitTableResponse, IoError> {
-        let path = self.table_path(namespace, table).await?;
-        let levels: Vec<&str> = namespace.split('\u{1f}').collect();
-        let body = encode_payload(&json!({
-            "identifier": {"namespace": levels, "name": table},
-            "requirements": request.requirements,
-            "updates": request.updates,
-        }))?;
-        self.publish(&path, &body, false).await
+        let routes = self.routes().await?;
+        let path = routes.table_path(namespace, table);
+        let levels: Vec<String> = rest_protocol::split_namespace_key(namespace)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let wire = rest_protocol::CommitTableRequest {
+            identifier: Some(TableIdentifier {
+                namespace: levels,
+                name: table.to_owned(),
+            }),
+            requirements: request.requirements.clone(),
+            updates: request.updates.clone(),
+        };
+        self.publish(post(path, &wire, false, true)?).await
     }
 
     /// Posts a change that takes effect at most once and classifies its failures.
     async fn publish<T: for<'de> Deserialize<'de>>(
         &self,
-        path: &str,
-        body: &[u8],
-        delegate: bool,
+        request: RestHttpRequest,
     ) -> exn::Result<T, IoError> {
         // Obtain the credential first: a failure to do so sends no change.
         self.resolve_bearer_token(None).await?;
@@ -713,7 +539,7 @@ impl IcebergRestClient {
             auth.lease().await?;
         }
         let response = self
-            .send("POST", path, Some(body), delegate)
+            .send(request)
             .await
             .and_then(|body| parse_response(&body));
         response.map_err(|error| {
@@ -734,13 +560,11 @@ impl IcebergRestClient {
         table: &str,
         purge: bool,
     ) -> exn::Result<(), IoError> {
-        let path = self.table_path(namespace, table).await?;
-        self.send(
-            "DELETE",
-            &format!("{path}?purgeRequested={purge}"),
-            None,
+        let routes = self.routes().await?;
+        self.send(RestHttpRequest::delete(
+            routes.drop_table_path(namespace, table, purge),
             false,
-        )
+        ))
         .await?;
         Ok(())
     }
@@ -750,21 +574,21 @@ impl IcebergRestClient {
         source: &TableIdentifier,
         destination: &TableIdentifier,
     ) -> exn::Result<(), IoError> {
-        let namespaces = self.namespaces_path().await?;
-        let root = namespaces.trim_end_matches("/namespaces");
-        let body = encode_payload(&json!({"source": source, "destination": destination}))?;
-        self.send("POST", &format!("{root}/tables/rename"), Some(&body), false)
+        let routes = self.routes().await?;
+        let payload = rest_protocol::RenameTableRequest {
+            source: source.clone(),
+            destination: destination.clone(),
+        };
+        self.send(post(routes.rename_table_path(), &payload, false, false)?)
             .await?;
         Ok(())
     }
 
     pub async fn list_views(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        self.list_pages(
-            &format!("{path}/{enc_ns}/views"),
-            |page: ListTablesResponse| page.identifiers,
-        )
+        let routes = self.routes().await?;
+        self.list_pages(&routes.views_path(namespace), |page: ListTablesResponse| {
+            page.identifiers
+        })
         .await
     }
 
@@ -773,8 +597,13 @@ impl IcebergRestClient {
         namespace: &str,
         view: &str,
     ) -> exn::Result<LoadViewResponse, IoError> {
-        let path = self.view_path(namespace, view).await?;
-        let body = self.send("GET", &path, None, false).await?;
+        let routes = self.routes().await?;
+        let body = self
+            .send(RestHttpRequest::get(
+                routes.view_path(namespace, view),
+                false,
+            ))
+            .await?;
         parse_view_response(&body)
     }
 
@@ -786,37 +615,24 @@ impl IcebergRestClient {
         view: &str,
         request: CreateViewRequest,
     ) -> exn::Result<LoadViewResponse, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        let draft = ViewMetadata::create(
+        let routes = self.routes().await?;
+        let draft = rest_protocol::build_validated_view_draft(
             crate::iceberg::writer::prepare::new_table_uuid(),
-            request
-                .location
-                .clone()
-                .unwrap_or_else(|| self.base_url.clone()),
-            request.schema.clone(),
-            request.representations,
-            request.default_catalog,
-            request.default_namespace,
-            request.properties.clone(),
-            request.timestamp_ms,
+            &self.base_url,
+            &request,
         )
         .map_err(invalid_view)?;
-        let payload = CreateViewPayload {
+        let payload = rest_protocol::CreateViewPayload {
             name: view,
             location: request.location.as_deref(),
             schema: &request.schema,
-            view_version: draft.current_version().map_err(invalid_view)?,
+            view_version: draft
+                .current_version()
+                .map_err(|e| invalid_view(e.into()))?,
             properties: &request.properties,
         };
-        let body = encode_payload(&payload)?;
         let response = self
-            .send(
-                "POST",
-                &format!("{path}/{enc_ns}/views"),
-                Some(&body),
-                false,
-            )
+            .send(post(routes.views_path(namespace), &payload, false, false)?)
             .await?;
         parse_view_response(&response)
     }
@@ -830,87 +646,49 @@ impl IcebergRestClient {
         request: ReplaceViewRequest,
     ) -> exn::Result<LoadViewResponse, IoError> {
         let current = self.load_view(namespace, view).await?;
-        if let Some(expected) = request.expected_etag.as_deref()
-            && expected != current.metadata_location
-        {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg REST view '{namespace}.{view}' changed since it was loaded"
-            )));
-        }
-        let prior = &current.metadata;
-        let next = prior
-            .replace(
-                request.schema,
-                request.representations,
-                request.default_catalog,
-                request.default_namespace,
-                request.properties,
-                request.timestamp_ms,
-            )
-            .map_err(invalid_view)?;
-        next.validate_transition(prior).map_err(invalid_view)?;
-
-        // `-1` refers to the schema or version added earlier in the same request.
-        const LAST_ADDED: i32 = -1;
-        let prior_schemas: BTreeSet<i32> = prior.schemas.iter().map(|s| s.schema_id).collect();
-        let mut updates = Vec::new();
-        let mut added_schema = None;
-        for schema in next
-            .schemas
-            .iter()
-            .filter(|s| !prior_schemas.contains(&s.schema_id))
-        {
-            added_schema = Some(schema.schema_id);
-            updates.push(json!({"action": "add-schema", "schema": schema}));
-        }
-        let mut version = next.current_version().map_err(invalid_view)?.clone();
-        if added_schema == Some(version.schema_id) {
-            version.schema_id = LAST_ADDED;
-        }
-        updates.push(json!({"action": "add-view-version", "view-version": version}));
-        updates.push(json!({
-            "action": "set-current-view-version",
-            "view-version-id": LAST_ADDED,
-        }));
-        let changed: BTreeMap<&String, &String> = next
-            .properties
-            .iter()
-            .filter(|(key, value)| prior.properties.get(*key) != Some(*value))
+        let levels: Vec<String> = rest_protocol::split_namespace_key(namespace)
+            .into_iter()
+            .map(str::to_owned)
             .collect();
-        if !changed.is_empty() {
-            updates.push(json!({"action": "set-properties", "updates": changed}));
-        }
-        let removed: Vec<&String> = prior
-            .properties
-            .keys()
-            .filter(|key| !next.properties.contains_key(*key))
-            .collect();
-        if !removed.is_empty() {
-            updates.push(json!({"action": "remove-properties", "removals": removed}));
-        }
-        let levels: Vec<&str> = namespace.split('\u{1f}').collect();
-        let payload = json!({
-            "identifier": {"namespace": levels, "name": view},
-            "requirements": [{"type": "assert-view-uuid", "uuid": prior.view_uuid}],
-            "updates": updates,
-        });
-        let body = encode_payload(&payload)?;
-        let path = self.view_path(namespace, view).await?;
-        let response = self.send("POST", &path, Some(&body), false).await?;
+        let ident = TableIdentifier {
+            namespace: levels,
+            name: view.to_owned(),
+        };
+        let (_, payload) = rest_protocol::build_replace_view_commit(
+            &ident,
+            &current.metadata,
+            Some(&current.metadata_location),
+            request,
+        )
+        .map_err(|err| {
+            if err.is_conflict() {
+                IoError::cas_conflict(format!(
+                    "Iceberg REST view '{namespace}.{view}' changed since it was loaded"
+                ))
+            } else {
+                invalid_view(err)
+            }
+        })?;
+        let routes = self.routes().await?;
+        let response = self
+            .send(post(
+                routes.view_path(namespace, view),
+                &payload,
+                false,
+                false,
+            )?)
+            .await?;
         parse_view_response(&response)
     }
 
     pub async fn drop_view(&self, namespace: &str, view: &str) -> exn::Result<(), IoError> {
-        let path = self.view_path(namespace, view).await?;
-        self.send("DELETE", &path, None, false).await?;
+        let routes = self.routes().await?;
+        self.send(RestHttpRequest::delete(
+            routes.view_path(namespace, view),
+            false,
+        ))
+        .await?;
         Ok(())
-    }
-
-    async fn view_path(&self, namespace: &str, view: &str) -> exn::Result<String, IoError> {
-        let path = self.namespaces_path().await?;
-        let enc_ns = encode_uri_segment(namespace.as_bytes());
-        let enc_view = encode_uri_segment(view.as_bytes());
-        Ok(format!("{path}/{enc_ns}/views/{enc_view}"))
     }
 
     pub async fn load_registration(
@@ -973,31 +751,13 @@ impl IcebergRestClient {
 }
 
 pub(crate) fn derive_table_prefix(location: &str) -> Option<String> {
-    if crate::is_remote_uri(location) {
-        let trimmed = location.trim_end_matches('/');
-        if let Some((parent, _file)) = trimmed.rsplit_once('/') {
-            if let Some((table_root, last)) = parent.rsplit_once('/')
-                && last == "metadata"
-            {
-                return Some(table_root.to_owned());
-            }
-            return Some(parent.to_owned());
+    if !crate::is_remote_uri(location) {
+        let path = Path::new(location);
+        if path.is_dir() {
+            return Some(path.to_string_lossy().into_owned());
         }
-        return Some(trimmed.to_owned());
     }
-    let path = PathBuf::from(location);
-    if path.is_dir() {
-        return Some(path.to_string_lossy().into_owned());
-    }
-    path.parent()
-        .and_then(|p| {
-            if p.ends_with("metadata") {
-                p.parent()
-            } else {
-                None
-            }
-        })
-        .map(|p| p.to_string_lossy().into_owned())
+    rest_protocol::derive_table_prefix(location)
 }
 
 /// The exception name in an error response. Anything that is not a plain name is dropped.
@@ -1006,20 +766,6 @@ fn iceberg_error_type(body: &[u8]) -> Option<String> {
     let name = json.get("error")?.get("type")?.as_str()?;
     (!name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
         .then(|| name.to_owned())
-}
-
-fn iceberg_error_detail(body: &[u8]) -> Option<String> {
-    let json = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let detail = json.get("error")?.get("message")?.as_str()?;
-    let safe = crate::redact_uri_in_text(detail);
-    let lower = safe.to_ascii_lowercase();
-    if ["token", "secret", "password", "authorization", "credential"]
-        .iter()
-        .any(|field| lower.contains(field))
-    {
-        return None;
-    }
-    Some(safe.chars().filter(|c| !c.is_control()).take(256).collect())
 }
 
 pub(crate) fn normalize_metadata_location(location: &str) -> exn::Result<String, IoError> {
@@ -1054,56 +800,31 @@ pub(crate) fn normalize_metadata_location(location: &str) -> exn::Result<String,
 }
 
 fn parse_response<T: for<'de> Deserialize<'de>>(body: &[u8]) -> exn::Result<T, IoError> {
-    serde_json::from_slice(body)
-        .map_err(|_| IoError::data_corruption("Invalid Iceberg REST response").into())
+    rest_protocol::decode_json_response(body)
+        .map_err(|e| IoError::data_corruption(e.to_string()).into())
 }
 
 fn parse_view_response(body: &[u8]) -> exn::Result<LoadViewResponse, IoError> {
-    let response: LoadViewResponse = parse_response(body)?;
-    response.metadata.validate().map_err(|e| {
-        IoError::data_corruption(format!("Invalid Iceberg REST view metadata: {e:#}"))
-    })?;
-    Ok(response)
+    let (metadata_location, metadata) = rest_protocol::decode_validated_view_response(body)
+        .map_err(|e| IoError::data_corruption(e.to_string()))?;
+    Ok(LoadViewResponse {
+        metadata_location,
+        metadata,
+    })
 }
 
-fn encode_payload<T: Serialize>(payload: &T) -> exn::Result<Vec<u8>, IoError> {
-    serde_json::to_vec(payload)
-        .map_err(|e| IoError::internal(format!("Cannot encode Iceberg REST request: {e}")).into())
+fn post<T: Serialize>(
+    path: String,
+    payload: &T,
+    delegate: bool,
+    publication: bool,
+) -> exn::Result<RestHttpRequest, IoError> {
+    RestHttpRequest::post_json(path, payload, delegate, publication)
+        .map_err(|e| IoError::internal(e.to_string()).into())
 }
 
-fn invalid_view(error: anyhow::Error) -> IoError {
-    IoError::invalid_sql(format!("Invalid Iceberg view: {error:#}"))
-}
-
-/// The route prefix of a catalog. A default applies unless the catalog overrides it.
-fn advertised_prefix(config: &RestCatalogConfig) -> String {
-    let prefix = config.overrides.get("prefix");
-    let prefix = prefix.or_else(|| config.defaults.get("prefix"));
-    prefix.cloned().unwrap_or_default()
-}
-
-fn encode_uri_segment(bytes: &[u8]) -> String {
-    encode_uri(bytes, b"-_.~")
-}
-
-/// Percent-encodes everything but ASCII letters, digits and the `literal` bytes.
-fn encode_uri(bytes: &[u8], literal: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut result = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if byte.is_ascii_alphanumeric() || literal.contains(&byte) {
-            result.push(byte as char);
-        } else {
-            result.push('%');
-            result.push(HEX[(byte >> 4) as usize] as char);
-            result.push(HEX[(byte & 15) as usize] as char);
-        }
-    }
-    result
-}
-
-fn percent_encode_form(s: &str) -> String {
-    encode_uri_segment(s.as_bytes())
+fn invalid_view(error: CatalogStoreError) -> IoError {
+    IoError::invalid_sql(format!("Invalid Iceberg view: {error}"))
 }
 
 fn read_bearer_file(path: &std::path::Path) -> exn::Result<String, IoError> {

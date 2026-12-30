@@ -25,9 +25,11 @@ use goose_vector::DataRange;
 
 use crate::iceberg::manifest::PartitionFieldSummary;
 use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::iceberg::partition::MICROS_PER_HOUR;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::transform_stored_value;
 

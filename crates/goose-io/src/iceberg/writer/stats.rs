@@ -37,8 +37,10 @@ use crate::IoError;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::nested_parquet::ExpectedIcebergLeaf;
@@ -46,6 +48,7 @@ use crate::iceberg::nested_parquet::collect_all_field_ids;
 use crate::iceberg::nested_parquet::collect_expected_leaves;
 use crate::iceberg::nested_parquet::has_nested_fields;
 use crate::iceberg::partition::MICROS_PER_DAY;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::pread::PreadFile;
@@ -570,7 +573,7 @@ fn staged_leaf_columns(
         if !matches_storage {
             exn::bail!(IoError::data_corruption(format!(
                 "Incorrect Parquet storage for staged Iceberg column '{}' of type {}",
-                leaf.field.name, leaf.field.field_type
+                leaf.field.name, leaf.field.ty
             )));
         }
         let actual_dt = map_parquet_type(col)?;

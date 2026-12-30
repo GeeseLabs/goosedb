@@ -96,7 +96,7 @@ mod optional_schema_serde {
 
     use crate::stage_scan::WireSchema;
 
-    pub(super) fn serialize<S: serde::Serializer>(
+    pub(crate) fn serialize<S: serde::Serializer>(
         value: &Option<Schema>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -106,7 +106,7 @@ mod optional_schema_serde {
         }
     }
 
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Schema>, D::Error> {
         <Option<WireSchema> as serde::Deserialize>::deserialize(deserializer)?

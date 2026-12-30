@@ -34,20 +34,23 @@ use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogCommit;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionField;
+use crate::iceberg::metadata::PartitionFieldExt;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::read_write_options;
+use crate::iceberg::metadata::typed_to_ir;
 use crate::iceberg::metadata::validate_iceberg_write_options;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
 use crate::iceberg::rest_table::commit_backoff;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::writer::prepare::check_write_origin;
 use crate::iceberg::writer::prepare::upgrade_table_format;
 use crate::iceberg::writer::publish::current_timestamp_ms;
@@ -225,16 +228,10 @@ pub fn apply_table_change(
                 .checked_add(1)
                 .ok_or_else(|| IoError::overflow("Iceberg field ID overflow"))?;
             meta.last_column_id = id;
-            schema.fields.push(IcebergField {
-                id,
-                name: name.name.clone(),
-                // Files written before this change have no value for the column.
-                required: false,
-                field_type: field_type.into(),
-                doc: comment.clone(),
-                initial_default: None,
-                write_default: None,
-            });
+            // Files written before this change have no value for the column.
+            let mut field = IcebergField::new(id, name.name.clone(), field_type, false);
+            field.doc = comment.clone();
+            schema.fields.push(field);
             map_column_name(meta, id, &name.name)?;
         }
         TableChange::DropColumn { name, if_exists } => {
@@ -286,7 +283,7 @@ pub fn apply_table_change(
                     let Some(promoted) = promoted_type(field, ty)? else {
                         return Ok(false);
                     };
-                    field.field_type = promoted.into();
+                    field.ty = promoted.into();
                 }
                 ColumnChange::DropNotNull => {
                     if !field.required {
@@ -365,8 +362,8 @@ fn iceberg_type(ty: &ColumnType) -> exn::Result<String, IoError> {
 /// leave every stored value readable are valid.
 fn promoted_type(field: &IcebergField, ty: &ColumnType) -> exn::Result<Option<String>, IoError> {
     let target = iceberg_type(ty)?;
-    let current = field.primitive_type().unwrap_or("nested");
-    let from = iceberg_type_to_ir(&field.field_type)?;
+    let current = field.ty.as_primitive().unwrap_or("nested");
+    let from = typed_to_ir(&field.ty)?;
     let same_temporal = IcebergTemporalType::parse(current) == ty.temporal;
     // Such a type reads as a SQL type that also has an Iceberg type of its own.
     let stored = field.stored_type().is_some();
@@ -410,8 +407,7 @@ fn check_partition_name(meta: &IcebergTableMetadata, column: &str) -> exn::Resul
 }
 
 fn contains_identifier(field: &IcebergField, identifiers: &[i32]) -> bool {
-    !identifiers.is_empty()
-        && field.any_field(|id, _| id.is_some_and(|id| identifiers.contains(&id)))
+    !identifiers.is_empty() && field.any_field(|id, _| identifiers.contains(&id))
 }
 
 fn check_droppable(
@@ -580,9 +576,9 @@ fn add_partition_field(
         name,
         transform: transform.to_string(),
     };
-    if source.primitive_type().is_none()
+    if source.ty.as_primitive().is_none()
         || !source.supports_transform(transform)
-        || field.resolve(&schema.fields).is_none()
+        || field.resolve_field(&schema.fields).is_none()
     {
         return invalid(format!(
             "Partition transform {transform} does not support column '{}'",

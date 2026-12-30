@@ -90,7 +90,7 @@ fn explain_analyze_keeps_execution_counts_with_cold_manifests() {
         version,
         snapshot.snapshot_id,
         snapshot.parent_snapshot_id,
-        snapshot.sequence_number,
+        snapshot.sequence_number.try_into().unwrap(),
     )
     .unwrap();
 

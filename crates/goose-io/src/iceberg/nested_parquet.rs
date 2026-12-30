@@ -39,18 +39,19 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Field as ArrowField;
 use arrow_schema::Fields as ArrowFields;
 use arrow_schema::TimeUnit;
+use goose_iceberg_spec::IcebergType;
 use goose_ir::DataType;
 use goose_ir::variant::VariantRef;
 use goose_vector::Bitmap;
 use goose_vector::VariantSlice;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use serde_json::Value;
 
 use crate::IoError;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::IcebergSchema;
-use crate::iceberg::metadata::iceberg_type_to_ir;
+use crate::iceberg::metadata::typed_to_ir;
 use crate::iceberg::nested_parquet::map_keys::encode_map_keys;
 use crate::iceberg::nested_parquet::primitives::encode_primitive_array;
 use crate::iceberg::stored_type::StoredType;
@@ -66,20 +67,7 @@ pub(crate) struct ExpectedIcebergLeaf {
 }
 
 pub(crate) fn has_nested_fields(fields: &[IcebergField]) -> bool {
-    fields.iter().any(|f| f.primitive_type().is_none())
-}
-
-fn parse_i32_member(ty: &Value, key: &str) -> exn::Result<i32, IoError> {
-    ty.get(key)
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| {
-            IoError::data_corruption(format!("Missing or invalid Iceberg '{key}' in {ty}")).into()
-        })
-}
-
-fn parse_bool_member(ty: &Value, key: &str, default: bool) -> bool {
-    ty.get(key).and_then(Value::as_bool).unwrap_or(default)
+    fields.iter().any(|f| f.ty.as_primitive().is_none())
 }
 
 pub(crate) const VARIANT_EXTENSION: &str = "parquet.variant";
@@ -118,16 +106,16 @@ fn with_field_id(mut field: ArrowField, id: i32) -> ArrowField {
 pub(crate) fn iceberg_field_to_arrow_field(
     field: &IcebergField,
 ) -> exn::Result<ArrowField, IoError> {
-    iceberg_type_to_arrow_field(&field.name, field.id, !field.required, &field.field_type)
+    iceberg_type_to_arrow_field(&field.name, field.id, !field.required, &field.ty)
 }
 
 fn iceberg_type_to_arrow_field(
     name: &str,
     id: i32,
     nullable: bool,
-    ty: &Value,
+    ty: &IcebergType,
 ) -> exn::Result<ArrowField, IoError> {
-    if let Some(prim) = ty.as_str() {
+    if let Some(prim) = ty.as_primitive() {
         let lower = prim.to_ascii_lowercase();
         let mut ext: Option<&'static str> = None;
         let arrow_dt = match lower.as_str() {
@@ -144,7 +132,7 @@ fn iceberg_type_to_arrow_field(
             "timestamptz" => ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             "variant" => return Ok(with_field_id(variant_field(name, nullable), id)),
             d if d.starts_with("decimal(") && d.ends_with(')') => {
-                let DataType::Decimal(p, s) = iceberg_type_to_ir(ty)? else {
+                let DataType::Decimal(p, s) = typed_to_ir(ty)? else {
                     unreachable!("decimal parses to DataType::Decimal");
                 };
                 ArrowDataType::Decimal128(p, s)
@@ -175,17 +163,10 @@ fn iceberg_type_to_arrow_field(
         return Ok(field);
     }
 
-    match ty.get("type").and_then(Value::as_str) {
-        Some("struct") => {
-            let children_val = ty.get("fields").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg struct '{name}' missing 'fields'"))
-            })?;
-            let children: Vec<IcebergField> = serde_json::from_value(children_val.clone())
-                .map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Iceberg struct '{name}': {e}"))
-                })?;
+    match ty {
+        IcebergType::Struct { fields: children } => {
             let mut arrow_children = Vec::with_capacity(children.len());
-            for child in &children {
+            for child in children {
                 arrow_children.push(Arc::new(iceberg_field_to_arrow_field(child)?));
             }
             Ok(with_field_id(
@@ -197,32 +178,30 @@ fn iceberg_type_to_arrow_field(
                 id,
             ))
         }
-        Some("list") => {
-            let elem_id = parse_i32_member(ty, "element-id")?;
-            let elem_required = parse_bool_member(ty, "element-required", false);
-            let elem_ty = ty.get("element").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg list '{name}' missing 'element'"))
-            })?;
+        IcebergType::List {
+            element_id: elem_id,
+            element_required: elem_required,
+            element: elem_ty,
+            ..
+        } => {
             let elem_field =
-                iceberg_type_to_arrow_field("element", elem_id, !elem_required, elem_ty)?;
+                iceberg_type_to_arrow_field("element", *elem_id, !elem_required, elem_ty)?;
             Ok(with_field_id(
                 ArrowField::new(name, ArrowDataType::List(Arc::new(elem_field)), nullable),
                 id,
             ))
         }
-        Some("map") => {
-            let key_id = parse_i32_member(ty, "key-id")?;
-            let val_id = parse_i32_member(ty, "value-id")?;
-            let val_required = parse_bool_member(ty, "value-required", false);
-            let key_ty = ty.get("key").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg map '{name}' missing 'key'"))
-            })?;
-            let val_ty = ty.get("value").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg map '{name}' missing 'value'"))
-            })?;
+        IcebergType::Map {
+            key_id,
+            value_id: val_id,
+            value_required: val_required,
+            key: key_ty,
+            value: val_ty,
+            ..
+        } => {
             // Iceberg map keys are always required (non-nullable).
-            let key_field = iceberg_type_to_arrow_field("key", key_id, false, key_ty)?;
-            let val_field = iceberg_type_to_arrow_field("value", val_id, !val_required, val_ty)?;
+            let key_field = iceberg_type_to_arrow_field("key", *key_id, false, key_ty)?;
+            let val_field = iceberg_type_to_arrow_field("value", *val_id, !val_required, val_ty)?;
             let entries = ArrowField::new(
                 "key_value",
                 ArrowDataType::Struct(ArrowFields::from(vec![
@@ -246,50 +225,12 @@ fn iceberg_type_to_arrow_field(
 pub(crate) fn collect_all_field_ids(schema: &IcebergSchema) -> exn::Result<HashSet<i32>, IoError> {
     let mut ids = HashSet::new();
     for field in &schema.fields {
-        collect_ids_in_type(field.id, &field.field_type, &mut ids)?;
+        field.any_field(|id, _| {
+            ids.insert(id);
+            false
+        });
     }
     Ok(ids)
-}
-
-fn collect_ids_in_type(id: i32, ty: &Value, ids: &mut HashSet<i32>) -> exn::Result<(), IoError> {
-    ids.insert(id);
-    if ty.is_string() {
-        return Ok(());
-    }
-    match ty.get("type").and_then(Value::as_str) {
-        Some("struct") => {
-            if let Some(children) = ty.get("fields").and_then(Value::as_array) {
-                for child in children {
-                    let cid = parse_i32_member(child, "id")?;
-                    let cty = child.get("type").ok_or_else(|| {
-                        IoError::data_corruption("Iceberg struct child missing 'type'")
-                    })?;
-                    collect_ids_in_type(cid, cty, ids)?;
-                }
-            }
-        }
-        Some("list") => {
-            let elem_id = parse_i32_member(ty, "element-id")?;
-            let elem_ty = ty
-                .get("element")
-                .ok_or_else(|| IoError::data_corruption("Iceberg list missing 'element'"))?;
-            collect_ids_in_type(elem_id, elem_ty, ids)?;
-        }
-        Some("map") => {
-            let key_id = parse_i32_member(ty, "key-id")?;
-            let val_id = parse_i32_member(ty, "value-id")?;
-            let key_ty = ty
-                .get("key")
-                .ok_or_else(|| IoError::data_corruption("Iceberg map missing 'key'"))?;
-            let val_ty = ty
-                .get("value")
-                .ok_or_else(|| IoError::data_corruption("Iceberg map missing 'value'"))?;
-            collect_ids_in_type(key_id, key_ty, ids)?;
-            collect_ids_in_type(val_id, val_ty, ids)?;
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Collects every expected primitive Parquet leaf column for `schema` in schema traversal order.
@@ -308,8 +249,8 @@ fn collect_leaves_in_field(
     repeated: bool,
     out: &mut Vec<ExpectedIcebergLeaf>,
 ) -> exn::Result<(), IoError> {
-    if field.primitive_type().is_some() {
-        let ir_type = iceberg_type_to_ir(&field.field_type)?;
+    if field.ty.as_primitive().is_some() {
+        let ir_type = typed_to_ir(&field.ty)?;
         out.push(ExpectedIcebergLeaf {
             id: field.id,
             field: field.clone(),
@@ -318,78 +259,44 @@ fn collect_leaves_in_field(
         });
         return Ok(());
     }
-    match field.field_type.get("type").and_then(Value::as_str) {
-        Some("struct") => {
-            let children_val = field.field_type.get("fields").ok_or_else(|| {
-                IoError::data_corruption(format!(
-                    "Iceberg struct '{}' missing 'fields'",
-                    field.name
-                ))
-            })?;
-            let children: Vec<IcebergField> = serde_json::from_value(children_val.clone())
-                .map_err(|e| {
-                    IoError::data_corruption(format!(
-                        "Invalid Iceberg struct '{}': {e}",
-                        field.name
-                    ))
-                })?;
-            for child in &children {
+
+    match &field.ty {
+        IcebergType::Struct { fields } => {
+            for child in fields {
                 collect_leaves_in_field(child, repeated, out)?;
             }
             Ok(())
         }
-        Some("list") => {
-            let elem_id = parse_i32_member(&field.field_type, "element-id")?;
-            let elem_required = parse_bool_member(&field.field_type, "element-required", false);
-            let elem_ty = field.field_type.get("element").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg list '{}' missing 'element'", field.name))
-            })?;
-            let elem_field = IcebergField {
-                id: elem_id,
-                name: "element".to_owned(),
-                required: elem_required,
-                field_type: elem_ty.clone(),
-                doc: None,
-                initial_default: None,
-                write_default: None,
-            };
-            collect_leaves_in_field(&elem_field, true, out)
+        IcebergType::List {
+            element_id,
+            element,
+            element_required,
+            ..
+        } => collect_leaves_in_field(
+            &IcebergField::new(*element_id, "element", *element.clone(), *element_required),
+            true,
+            out,
+        ),
+        IcebergType::Map {
+            key_id,
+            key,
+            value_id,
+            value,
+            value_required,
+            ..
+        } => {
+            collect_leaves_in_field(
+                &IcebergField::new(*key_id, "key", *key.clone(), true),
+                true,
+                out,
+            )?;
+            collect_leaves_in_field(
+                &IcebergField::new(*value_id, "value", *value.clone(), *value_required),
+                true,
+                out,
+            )
         }
-        Some("map") => {
-            let key_id = parse_i32_member(&field.field_type, "key-id")?;
-            let val_id = parse_i32_member(&field.field_type, "value-id")?;
-            let val_required = parse_bool_member(&field.field_type, "value-required", false);
-            let key_ty = field.field_type.get("key").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg map '{}' missing 'key'", field.name))
-            })?;
-            let val_ty = field.field_type.get("value").ok_or_else(|| {
-                IoError::data_corruption(format!("Iceberg map '{}' missing 'value'", field.name))
-            })?;
-            let key_field = IcebergField {
-                id: key_id,
-                name: "key".to_owned(),
-                required: true,
-                field_type: key_ty.clone(),
-                doc: None,
-                initial_default: None,
-                write_default: None,
-            };
-            let val_field = IcebergField {
-                id: val_id,
-                name: "value".to_owned(),
-                required: val_required,
-                field_type: val_ty.clone(),
-                doc: None,
-                initial_default: None,
-                write_default: None,
-            };
-            collect_leaves_in_field(&key_field, true, out)?;
-            collect_leaves_in_field(&val_field, true, out)
-        }
-        _ => exn::bail!(IoError::data_corruption(format!(
-            "Unsupported Iceberg complex type for field '{}': {}",
-            field.name, field.field_type
-        ))),
+        IcebergType::Primitive(_) => unreachable!(),
     }
 }
 

@@ -48,7 +48,9 @@ use crate::iceberg::manifest::write_manifest_list_with_meta;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::PartitionFieldExt;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::PartitionSpecExt;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::reject_nanosecond_fields;
@@ -411,7 +413,7 @@ impl CompactBackend {
                 .fields
                 .iter()
                 .filter_map(|field| {
-                    let (_, _, ty) = field.resolve(&lookup_schema.fields)?;
+                    let (_, _, ty) = field.resolve_field(&lookup_schema.fields)?;
                     Some((&field.name, ty))
                 })
                 .collect();
@@ -1047,12 +1049,12 @@ pub(crate) fn write_snapshot_manifests(
                         sequence_number: ctx.next_seq,
                         min_sequence_number: min_seq,
                         added_snapshot_id: ctx.next_snap,
-                        added_files_count: added_files,
-                        existing_files_count: existing_files,
-                        deleted_files_count: 0,
+                        added_files_count: Some(added_files),
+                        existing_files_count: Some(existing_files),
+                        deleted_files_count: Some(0),
                         added_rows_count: Some(added_rows),
                         existing_rows_count: Some(existing_rows),
-                        deleted_rows_count: 0,
+                        deleted_rows_count: Some(0),
                         partitions: part_summaries,
                         first_row_id: None,
                     },

@@ -406,7 +406,7 @@ impl IcebergDiffTableSource {
             let mut cache = crate::parquet_variant::ArrowScanCache::default();
             for (source, field) in column_sources.iter_mut().zip(&self.to_source.ice_fields) {
                 if let FileColumnSource::Nested { root, leaves } = source
-                    && field.field_type.is_object()
+                    && field.ty.as_primitive().is_none()
                 {
                     let first = leaves.first().copied().ok_or_else(|| {
                         IoError::data_corruption("Iceberg nested root has no leaves")

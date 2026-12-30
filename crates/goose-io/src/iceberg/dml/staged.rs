@@ -46,7 +46,9 @@ use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::PartitionSpecExt;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::transform_stored_value;
 use crate::iceberg::writer::IcebergStagedFile;
@@ -494,15 +496,7 @@ fn staging_writer<'a>(
     };
     let write_ice_fields: Vec<IcebergField> = if write_row_id {
         let mut fields = meta.ice_fields.clone();
-        fields.push(IcebergField {
-            id: ROW_ID,
-            name: "_row_id".into(),
-            required: false,
-            field_type: serde_json::json!("long"),
-            doc: None,
-            initial_default: None,
-            write_default: None,
-        });
+        fields.push(IcebergField::new(ROW_ID, "_row_id", "long", false));
         fields
     } else {
         meta.ice_fields.clone()

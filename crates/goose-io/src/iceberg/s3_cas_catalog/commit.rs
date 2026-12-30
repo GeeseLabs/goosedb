@@ -33,7 +33,7 @@ use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::build_ident;
-use crate::iceberg::s3_cas_catalog::errors::ensure_commit_unknown;
+use crate::iceberg::s3_cas_catalog::ensure_commit_unknown;
 use crate::iceberg::s3_cas_catalog::map_cas_error;
 use crate::iceberg::writer::prepare::advanced_by_pure_replace;
 use crate::iceberg::writer::prepare::find_idempotent_snapshot;
@@ -356,7 +356,7 @@ impl S3CasCommit {
     }
 
     pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
-        let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
+        let next = TableMetadata::parse(&bytes).map_err(|e| map_cas_error(e.into()))?;
         let metadata_location = match &self.previous {
             Some(loaded) => {
                 // Replayed or rebased writes may reference worker files that an earlier attempt
@@ -390,13 +390,10 @@ impl S3CasCommit {
 }
 
 pub(crate) fn goose_metadata(loaded: &LoadedTable) -> exn::Result<IcebergTableMetadata, IoError> {
-    let raw = std::str::from_utf8(&loaded.raw_metadata).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Iceberg TableMetadata {} is not UTF-8: {e}",
-            crate::redact_uri(&loaded.pointer.metadata_location)
-        ))
-    })?;
-    IcebergTableMetadata::parse_and_validate(raw, &loaded.pointer.metadata_location)
+    IcebergTableMetadata::from_json(
+        loaded.metadata.json().clone(),
+        &loaded.pointer.metadata_location,
+    )
 }
 
 /// Data files staged for the revision `bound` can join `latest` only in the same table with the
@@ -415,10 +412,7 @@ fn check_rebase(
     let (before, after) = (bound.current_schema()?, latest.current_schema()?);
     let unchanged = before.fields.len() == after.fields.len()
         && before.fields.iter().zip(&after.fields).all(|(a, b)| {
-            a.id == b.id
-                && a.name == b.name
-                && a.field_type == b.field_type
-                && a.required == b.required
+            a.id == b.id && a.name == b.name && a.ty == b.ty && a.required == b.required
         });
     if !unchanged {
         exn::bail!(IoError::cas_conflict(

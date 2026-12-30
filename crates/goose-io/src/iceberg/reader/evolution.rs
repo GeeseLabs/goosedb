@@ -35,6 +35,7 @@ use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::child_mapping_key;
 use crate::iceberg::stored_type::StoredType;
@@ -526,8 +527,9 @@ pub fn absent_column_source(
     let part_const = identity_partition_value(field, ice_field, df, part_spec).transpose()?;
     if let Some(sv) = part_const {
         Ok(FileColumnSource::Constant(sv))
-    } else if let Some(default_json) = &ice_field.initial_default {
-        let sv = ice_field.parse_default(default_json)?;
+    } else if !ice_field.initial_default.is_null() {
+        let default_json = &ice_field.initial_default;
+        let sv = ice_field.scalar_default(default_json)?;
         Ok(FileColumnSource::Constant(sv))
     } else if !ice_field.required {
         Ok(FileColumnSource::Constant(ScalarValue::Null(

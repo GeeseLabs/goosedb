@@ -487,6 +487,7 @@ fn table_request(stage_create: bool) -> CreateTableRequest {
 
 fn commit_request() -> CommitTableRequest {
     CommitTableRequest {
+        identifier: None,
         requirements: vec![json!({"type": "assert-table-uuid", "uuid": "u1"})],
         updates: vec![json!({"action": "set-location", "location": "s3://lake/orders"})],
     }

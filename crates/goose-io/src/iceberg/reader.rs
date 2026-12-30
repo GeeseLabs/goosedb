@@ -84,6 +84,7 @@ use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::PartitionSpecExt;
 use crate::iceberg::metadata::resolve_checked_iceberg_location;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
@@ -146,8 +147,8 @@ pub(crate) use test_internal::ParsedManifest;
 pub(crate) use test_internal::TrackedFile;
 
 fn live_entries(manifest: &ManifestListEntry) -> Option<usize> {
-    let added = usize::try_from(manifest.added_files_count).ok()?;
-    let existing = usize::try_from(manifest.existing_files_count).ok()?;
+    let added = usize::try_from(manifest.added_files_count?).ok()?;
+    let existing = usize::try_from(manifest.existing_files_count?).ok()?;
     if manifest.added_rows_count.is_some_and(|rows| rows < 0)
         || manifest.existing_rows_count.is_some_and(|rows| rows < 0)
     {
@@ -257,7 +258,7 @@ pub struct IcebergTableSource {
     current_snapshot_id: Option<i64>,
     active_snapshot_id: Option<i64>,
     pub(crate) snapshots: Vec<IcebergSnapshot>,
-    pub(crate) active_snapshot_summary: HashMap<String, String>,
+    pub(crate) active_snapshot_summary: goose_iceberg_spec::Summary,
     next_row_id: Option<i64>,
     pub(crate) schema: Schema,
     pub(crate) ice_fields: Vec<IcebergField>,
@@ -469,15 +470,8 @@ impl IcebergTableSource {
             self.schema
                 .fields
                 .push(goose_ir::Field::new(name, dt, nullable));
-            self.ice_fields.push(IcebergField {
-                id,
-                name: name.into(),
-                required: !nullable,
-                field_type: serde_json::json!(ice_ty),
-                doc: None,
-                initial_default: None,
-                write_default: None,
-            });
+            self.ice_fields
+                .push(IcebergField::new(id, name, ice_ty, !nullable));
             self.id_to_col_idx.insert(id, idx);
         }
         Ok(self)

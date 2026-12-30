@@ -638,64 +638,64 @@ fn initial_columns(has_nested: bool) -> (Vec<GoldenCol>, Vec<IcebergField>, i32)
             id: 1,
             name: "id".to_owned(),
             required: true,
-            field_type: serde_json::json!("long"),
+            ty: "long".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 2,
             name: "val".to_owned(),
             required: false,
-            field_type: serde_json::json!("int"),
+            ty: "int".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 3,
             name: "flt".to_owned(),
             required: false,
-            field_type: serde_json::json!("float"),
+            ty: "float".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 4,
             name: "tag".to_owned(),
             required: false,
-            field_type: serde_json::json!("string"),
+            ty: "string".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 5,
             name: "dt".to_owned(),
             required: false,
-            field_type: serde_json::json!("date"),
+            ty: "date".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 6,
             name: "ts".to_owned(),
             required: false,
-            field_type: serde_json::json!("timestamp"),
+            ty: "timestamp".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
         IcebergField {
             id: 7,
             name: "dec".to_owned(),
             required: false,
-            field_type: serde_json::json!("decimal(9, 2)"),
+            ty: "decimal(9, 2)".into(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         },
     ];
     let mut last_col_id = 7;
@@ -723,7 +723,7 @@ fn initial_columns(has_nested: bool) -> (Vec<GoldenCol>, Vec<IcebergField>, i32)
             id: 8,
             name: "s".to_owned(),
             required: false,
-            field_type: serde_json::json!({
+            ty: serde_json::from_value(serde_json::json!({
                 "type": "struct",
                 "fields": [
                     {"id": 9, "name": "b", "required": false, "type": "int"},
@@ -742,40 +742,43 @@ fn initial_columns(has_nested: bool) -> (Vec<GoldenCol>, Vec<IcebergField>, i32)
                         }
                     }
                 ]
-            }),
+            }))
+            .unwrap(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         });
         ifields.push(IcebergField {
             id: 15,
             name: "m".to_owned(),
             required: false,
-            field_type: serde_json::json!({
+            ty: serde_json::from_value(serde_json::json!({
                 "type": "map",
                 "key-id": 16,
                 "key": "int",
                 "value-id": 17,
                 "value": "string",
                 "value-required": false
-            }),
+            }))
+            .unwrap(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         });
         ifields.push(IcebergField {
             id: 18,
             name: "l".to_owned(),
             required: false,
-            field_type: serde_json::json!({
+            ty: serde_json::from_value(serde_json::json!({
                 "type": "list",
                 "element-id": 19,
                 "element": "int",
                 "element-required": true
-            }),
+            }))
+            .unwrap(),
             doc: None,
-            initial_default: None,
-            write_default: None,
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         });
         last_col_id = 19;
     }
@@ -1379,7 +1382,7 @@ fn rows_match_bool(
 fn verify_manifest_invariants(env: &Env, meta: &IcebergTableMetadata, ctx: &str) {
     let snap_by_id: BTreeMap<i64, &goose_io::iceberg::metadata::IcebergSnapshot> =
         meta.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
-    let mut prev_seq = 0i64;
+    let mut prev_seq = 0u64;
     for snap in &meta.snapshots {
         assert!(
             snap.sequence_number > prev_seq,
@@ -1406,7 +1409,8 @@ fn verify_manifest_invariants(env: &Env, meta: &IcebergTableMetadata, ctx: &str)
         );
     }
     assert_eq!(
-        meta.last_sequence_number, prev_seq,
+        meta.last_sequence_number,
+        i64::try_from(prev_seq).unwrap(),
         "{ctx}: last_sequence_number mismatch"
     );
 
@@ -2289,7 +2293,8 @@ fn verify_state_and_sync_lineage(
             .find(|s| s.snapshot_id == pick)
             .unwrap_or_else(|| panic!("{ctx}: historical snapshot {pick} vanished from metadata!"));
         assert_eq!(
-            meta_snap.sequence_number, golden_snap.sequence_number,
+            meta_snap.sequence_number,
+            u64::try_from(golden_snap.sequence_number).unwrap(),
             "{ctx}: historical snapshot {pick} sequence_number mutated!"
         );
         assert_eq!(

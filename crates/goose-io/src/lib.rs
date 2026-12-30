@@ -81,7 +81,6 @@ mod uring;
 mod windows_file;
 pub mod workspace;
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 
@@ -201,10 +200,8 @@ pub use object_store::ObjectStore;
 pub use object_store::ObjectStoreMetrics;
 pub use object_store::ObjectStoreMetricsSnapshot;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use object_store::SimulatedObjectStore;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use object_store::io_runtime;
 pub use object_store::run_io;
@@ -260,7 +257,6 @@ pub use spill::governor::ShedVictim;
 pub use spill::governor::SpillCapacityPolicy;
 pub use spill::governor::SpillExtentReservation;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use spill::governor::SpillFaultHook;
 pub use spill::governor::SpillGovernor;
 pub use spill::governor::SpillPressureState;
