@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use goose_ir::BinaryOp;
-use goose_ir::DataType;
+use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_ir::hash::xxh64;
+use goose_vector::runtime_filter::SBBF_BLOCK_BYTES;
+use goose_vector::runtime_filter::Sbbf256;
 use parquet::DecodeResult;
 use parquet::basic::Type;
-use parquet::bloom_filter::Sbbf;
 use parquet::bloom_filter::SbbfPushDecoder;
 
 pub use super::ADAPTIVE_BAILOUT_PROBES;
@@ -33,10 +34,6 @@ use crate::decoder::EarlyPredicate;
 /// and length are untrusted, so a larger region is treated as absent rather
 /// than read.
 const MAX_BLOOM_FILTER_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Largest IN list probed against an on-disk filter. Each value is hashed once
-/// per surviving group while planning.
-const MAX_BLOOM_PROBES: usize = 64;
 
 /// Shared adaptive state tracking whether on-disk Bloom filter reads are pruning
 /// row groups for each predicate column.
@@ -108,18 +105,9 @@ pub fn excludes(
             continue;
         }
         let dtype = &file.file_schema.field(*root).data_type;
-        let candidates = tests.iter().filter_map(|test| match test {
-            EarlyPredicate::Cmp {
-                op: BinaryOp::Eq,
-                lit,
-            } => Some(std::slice::from_ref(lit)),
-            EarlyPredicate::InSet(values)
-                if !values.is_empty() && values.len() <= MAX_BLOOM_PROBES =>
-            {
-                Some(values.as_slice())
-            }
-            _ => None,
-        });
+        let candidates = tests
+            .iter()
+            .filter_map(|test| test.bloom_probes(dtype, MAX_BLOOM_PROBES));
         let mut filter = None;
         for values in candidates {
             if filter.is_none() {
@@ -130,7 +118,7 @@ pub fn excludes(
             };
             if values
                 .iter()
-                .all(|v| may_contain(filter, dtype, column.column_type(), v) == Some(false))
+                .all(|v| !may_contain(filter, column.column_type(), v))
             {
                 state.record_probe(*root, true);
                 return Ok(true);
@@ -147,7 +135,7 @@ fn read_filter(
     file: &IndexFile<'_>,
     column: &parquet::file::metadata::ColumnChunkMetaData,
     load: &mut impl FnMut(&[ByteRange]) -> exn::Result<Vec<Bytes>, IoError>,
-) -> exn::Result<Option<Sbbf>, IoError> {
+) -> exn::Result<Option<Sbbf256<Bytes>>, IoError> {
     match decode_filter(file, column, load) {
         Ok(filter) => Ok(filter),
         // A filter only skips work, so a failed read or a malformed header keeps
@@ -162,14 +150,23 @@ fn decode_filter(
     file: &IndexFile<'_>,
     column: &parquet::file::metadata::ColumnChunkMetaData,
     load: &mut impl FnMut(&[ByteRange]) -> exn::Result<Vec<Bytes>, IoError>,
-) -> exn::Result<Option<Sbbf>, IoError> {
+) -> exn::Result<Option<Sbbf256<Bytes>>, IoError> {
     let Some(mut decoder) = SbbfPushDecoder::try_new(column).map_err(crate::parquet_error_to_io)?
     else {
         return Ok(None);
     };
+    let mut last = Bytes::new();
     loop {
         match decoder.try_decode().map_err(crate::parquet_error_to_io)? {
-            DecodeResult::Data(filter) => return Ok((filter.num_blocks() != 0).then_some(filter)),
+            DecodeResult::Data(filter) => {
+                // The decoder validates the header and exact length. Its last request is
+                // either the entire filter or just its bitset when the length was omitted.
+                let len = filter.num_blocks() * SBBF_BLOCK_BYTES;
+                let Some(start) = last.len().checked_sub(len) else {
+                    return Ok(None);
+                };
+                return Ok(Sbbf256::new(last.slice(start..)));
+            }
             DecodeResult::Finished => return Ok(None),
             DecodeResult::NeedsData(ranges) => {
                 let mut requests = Vec::with_capacity(ranges.len());
@@ -186,6 +183,10 @@ fn decode_filter(
                     ));
                 }
                 let bytes = load(&requests)?;
+                let [chunk] = bytes.as_slice() else {
+                    return Ok(None);
+                };
+                last = chunk.clone();
                 decoder
                     .push_ranges(ranges, bytes)
                     .map_err(crate::parquet_error_to_io)?;
@@ -194,59 +195,28 @@ fn decode_filter(
     }
 }
 
-// Hash the physical plain-encoded value. A literal with a different representation
-// cannot prove absence until its comparison semantics have been established.
-fn may_contain(
-    filter: &Sbbf,
-    dtype: &DataType,
-    physical: Type,
-    value: &ScalarValue,
-) -> Option<bool> {
-    match (dtype, physical, value) {
-        (DataType::Utf8, Type::BYTE_ARRAY, ScalarValue::Utf8(s)) => {
-            Some(filter.check(s.as_bytes()))
+/// Parquet uses seed-zero XXH64 of the physical plain encoding. Keep the group
+/// when the column has no supported encoding for the normalized probe.
+fn may_contain(filter: &Sbbf256<Bytes>, physical: Type, value: &ScalarValue) -> bool {
+    let check = |bytes: &[u8]| filter.might_contain(xxh64(bytes, 0));
+    match (physical, value) {
+        (Type::BYTE_ARRAY, ScalarValue::Utf8(s)) => check(s.as_bytes()),
+        (Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY, ScalarValue::Binary(s)) => check(s),
+        (Type::INT32, ScalarValue::Int8(n)) => check(&i32::from(*n).to_le_bytes()),
+        (Type::INT32, ScalarValue::Int16(n)) => check(&i32::from(*n).to_le_bytes()),
+        (Type::INT32, ScalarValue::Int32(n) | ScalarValue::Date32(n)) => check(&n.to_le_bytes()),
+        (Type::INT64, ScalarValue::Int64(n)) => check(&n.to_le_bytes()),
+        (Type::INT32, ScalarValue::UInt8(n)) => check(&u32::from(*n).to_le_bytes()),
+        (Type::INT32, ScalarValue::UInt16(n)) => check(&u32::from(*n).to_le_bytes()),
+        (Type::INT32, ScalarValue::UInt32(n)) => check(&n.to_le_bytes()),
+        (Type::INT64, ScalarValue::UInt64(n)) => check(&n.to_le_bytes()),
+        // Writers can store either sign even though the probe is canonical.
+        (Type::FLOAT, ScalarValue::Float32(f)) => {
+            check(&f.to_le_bytes()) || (*f == 0.0 && check(&(-0.0f32).to_le_bytes()))
         }
-        (
-            DataType::Binary,
-            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY,
-            ScalarValue::Binary(s),
-        ) => Some(filter.check(s.as_slice())),
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, Type::INT32, v) => {
-            Some(filter.check(&i32::try_from(v.as_integer()?).ok()?.to_le_bytes()[..]))
+        (Type::DOUBLE, ScalarValue::Float64(d)) => {
+            check(&d.to_le_bytes()) || (*d == 0.0 && check(&(-0.0f64).to_le_bytes()))
         }
-        (DataType::Int64, Type::INT64, v) => {
-            Some(filter.check(&i64::try_from(v.as_integer()?).ok()?.to_le_bytes()[..]))
-        }
-        (DataType::UInt8, Type::INT32, ScalarValue::UInt8(n)) => {
-            Some(filter.check(&u32::from(*n).to_le_bytes()[..]))
-        }
-        (DataType::UInt16, Type::INT32, ScalarValue::UInt16(n)) => {
-            Some(filter.check(&u32::from(*n).to_le_bytes()[..]))
-        }
-        (DataType::UInt32, Type::INT32, ScalarValue::UInt32(n)) => {
-            Some(filter.check(&n.to_le_bytes()[..]))
-        }
-        (DataType::UInt64, Type::INT64, ScalarValue::UInt64(n)) => {
-            Some(filter.check(&n.to_le_bytes()[..]))
-        }
-        (DataType::Date32, Type::INT32, ScalarValue::Date32(d)) => {
-            Some(filter.check(&d.to_le_bytes()[..]))
-        }
-        // Equal floats share one encoding except for the two zeros, so probe both.
-        // NaN payloads differ in their bits, so a NaN literal never proves absence.
-        (DataType::Float32, Type::FLOAT, ScalarValue::Float32(f)) if !f.is_nan() => Some(
-            filter.check(&f.to_le_bytes()[..])
-                || (*f == 0.0 && filter.check(&(-f).to_le_bytes()[..])),
-        ),
-        (DataType::Float32, Type::FLOAT, ScalarValue::Float64(d))
-            if !d.is_nan() && f64::from(*d as f32) == *d =>
-        {
-            may_contain(filter, dtype, physical, &ScalarValue::Float32(*d as f32))
-        }
-        (DataType::Float64, Type::DOUBLE, ScalarValue::Float64(d)) if !d.is_nan() => Some(
-            filter.check(&d.to_le_bytes()[..])
-                || (*d == 0.0 && filter.check(&(-d).to_le_bytes()[..])),
-        ),
-        _ => None,
+        _ => true,
     }
 }

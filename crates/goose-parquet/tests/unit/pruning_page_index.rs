@@ -21,6 +21,8 @@ use goose_parquet::ByteRange;
 use goose_parquet::decoder::EarlyPredicate;
 use goose_parquet::pruning::page_index::test_utils::*;
 use goose_parquet::pruning::page_index::*;
+use goose_vector::runtime_filter::Sbbf256;
+use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 
@@ -195,6 +197,26 @@ fn truncated_nan_counts_do_not_panic_and_reject_unsafe_column_index() {
             .filter(|&c| c >= 0)
             .is_none()
     );
+}
+
+#[test]
+fn split_blocks_match_parquet_salts_and_block_selection() {
+    for count in [1, 2, 3, 17] {
+        let mut bytes = vec![0; count * 32];
+        let mut standard = Sbbf::new(&bytes);
+        let mut filter = Sbbf256::new(&mut bytes).unwrap();
+        let hashes = [0, 1, 0x5555_5555_1234_5678, 0x8000_0000_dead_beef, u64::MAX];
+        for hash in hashes {
+            standard.insert_hash(hash);
+            filter.insert(hash);
+        }
+        let mut expected = Vec::new();
+        standard.write_bitset(&mut expected).unwrap();
+        assert_eq!(bytes, expected);
+        let reader = Sbbf256::new(&expected).unwrap();
+        assert!(hashes.into_iter().all(|hash| reader.might_contain(hash)));
+        assert!(!reader.might_contain(42));
+    }
 }
 
 #[test]
@@ -449,6 +471,36 @@ fn bloom_filter_pruning_covers_types_signed_zero_nan_cancellation_and_adaptive_b
         );
     }
 
+    // Invalid lists must not even fetch a filter or count against adaptive probing.
+    for (root, list) in [
+        (
+            0,
+            vec![ScalarValue::Int32(1), ScalarValue::Null(DataType::Int32)],
+        ),
+        (
+            0,
+            vec![ScalarValue::Int32(1), ScalarValue::Utf8("10".into())],
+        ),
+        (
+            3,
+            vec![ScalarValue::Float64(1.0), ScalarValue::Float64(f64::NAN)],
+        ),
+    ] {
+        let fresh = BloomProbeState::for_columns(7);
+        assert!(
+            !excludes(
+                &index_file,
+                &leaf_ranges,
+                0,
+                &[(root, vec![EarlyPredicate::InSet(list)])],
+                |_| panic!("ineligible Bloom read"),
+                &fresh,
+            )
+            .unwrap()
+        );
+        assert_eq!(fresh.probes(root), 0);
+    }
+
     // 3. Truncated file_size, non-cancelled I/O errors, and corrupted Bloom payloads keep the row
     //    group (`Ok(false)`), whereas `ErrorCode::Cancelled` propagates immediately.
     let pred_absent = [(
@@ -495,6 +547,43 @@ fn bloom_filter_pruning_covers_types_signed_zero_nan_cancellation_and_adaptive_b
     )
     .unwrap_err();
     assert_eq!(cancel_err.code, ErrorCode::Cancelled);
+
+    // Without a footer length the decoder requests the header and bitset separately.
+    let mut group = meta.row_group(0).clone();
+    group.columns_mut()[0] = group
+        .column(0)
+        .clone()
+        .into_builder()
+        .set_bloom_filter_length(None)
+        .build()
+        .unwrap();
+    let split = meta
+        .clone()
+        .into_builder()
+        .set_row_groups(vec![group])
+        .build();
+    let split_file = IndexFile {
+        metadata: &split,
+        ..index_file
+    };
+    for (value, absent) in [(10, false), (999, true)] {
+        let pred = EarlyPredicate::Cmp {
+            op: BinaryOp::Eq,
+            lit: ScalarValue::Int32(value),
+        };
+        assert_eq!(
+            excludes(
+                &split_file,
+                &leaf_ranges,
+                0,
+                &[(0, vec![pred])],
+                loader,
+                &BloomProbeState::for_columns(7),
+            )
+            .unwrap(),
+            absent
+        );
+    }
 
     // 4. Adaptive bailout stops probing a column after ADAPTIVE_BAILOUT_PROBES (16) misses.
     let bailout_state = BloomProbeState::for_columns(7);

@@ -21,6 +21,8 @@ pub use hashcrew::xxhash::Xxh3_64;
 use hashcrew::xxhash::Xxh3_64Builder;
 pub use hashcrew::xxhash::xxh3_64 as hash_bytes;
 pub use hashcrew::xxhash::xxh3_64_with_seed as hash_bytes_with_seed;
+/// XXH64 for wire formats that specify the original hash algorithm.
+pub use hashcrew::xxhash::xxh64;
 
 /// Workers encode integer keys identically regardless of host endianness.
 #[inline]

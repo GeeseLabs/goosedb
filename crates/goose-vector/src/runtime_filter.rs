@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Join filters shared by in-memory probes and storage scans.
+//! Join filters and on-disk Bloom filters shared by storage scans.
 mod bloom;
 mod exact_bitset;
 
@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 pub use bloom::BloomFilter;
 pub use bloom::RangeBlock;
+pub use bloom::SBBF_BLOCK_BYTES;
+pub use bloom::Sbbf256;
 pub use bloom::probe_mask_for_hash;
 pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;

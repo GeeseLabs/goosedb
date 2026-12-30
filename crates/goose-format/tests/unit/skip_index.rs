@@ -143,6 +143,38 @@ mod tests {
     }
 
     #[test]
+    fn bloom_v1_int32_wire_bytes_and_conservative_probes() {
+        // Version 1 widens Int32 to little-endian i64 before XXH3. The 32 distinct
+        // even keys occupy two blocks, independent of row order and multiplicity.
+        let expected = [
+            1, 1, 0, 0, 2, 0, 0, 0, 147, 35, 32, 131, 0, 69, 36, 119, 192, 170, 141, 16, 4, 199,
+            32, 65, 130, 96, 182, 0, 140, 0, 24, 83, 49, 65, 170, 40, 66, 136, 97, 10, 178, 181,
+            151, 58, 141, 182, 69, 187, 200, 25, 147, 171, 232, 142, 154, 177, 0, 220, 63, 201,
+            171, 48, 69, 210, 65, 42, 66, 219, 42, 110, 184, 89,
+        ];
+        let ty = DataType::Int32;
+        let values: Vec<_> = (0..1024)
+            .map(|i| ScalarValue::Int32(2 * (i % 32)))
+            .collect();
+        let bytes = build_flat_bloom(&ty, &flat_of(&ty, &values), None).unwrap();
+        assert_eq!(&bytes[..], &expected);
+        for v in &values[..32] {
+            assert!(!bloom_excludes(&expected, &ty, &eq(v.clone())));
+        }
+        assert!(bloom_excludes(&expected, &ty, &eq(ScalarValue::Int32(1))));
+        for invalid in [
+            ScalarValue::Null(ty.clone()),
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Int64(i64::MAX),
+            ScalarValue::Utf8("1".into()),
+        ] {
+            let list = [EarlyPredicate::InSet(vec![ScalarValue::Int32(1), invalid])];
+            assert!(!bloom_can_prune(&ty, &list));
+            assert!(!bloom_excludes(&expected, &ty, &list));
+        }
+    }
+
+    #[test]
     fn bloom_has_no_false_negatives_and_rejects_absent_keys() {
         let present: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int64(i * 2)).collect();
         let flat = flat_of(&DataType::Int64, &present);

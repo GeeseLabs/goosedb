@@ -32,16 +32,19 @@
 //! Both are advisory: readers that predate them read files identically, and a reader that finds an
 //! entry whose size or checksum does not match falls back to reading every page or stripe.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use bytes::Bytes;
 use goose_function::predicate::EarlyPredicate;
-use goose_ir::BinaryOp;
+use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
+use goose_vector::runtime_filter::SBBF_BLOCK_BYTES;
+use goose_vector::runtime_filter::Sbbf256;
 
 /// Largest dictionary that receives a page-level inverted bitmap.
 pub(crate) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
@@ -55,9 +58,7 @@ const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
 const BLOOM_VERSION: u8 = 1;
 const BLOOM_HASH_XXH3_64: u8 = 1;
 const BLOOM_HEADER_BYTES: usize = 8;
-const BLOOM_WORDS_PER_BLOCK: usize = 8;
-const BLOOM_BLOCK_BYTES: usize = BLOOM_WORDS_PER_BLOCK * 4;
-const BLOOM_BLOCK_BITS: usize = BLOOM_BLOCK_BYTES * 8;
+const BLOOM_BLOCK_BITS: usize = SBBF_BLOCK_BYTES * 8;
 /// Sizing target for a new filter.
 const BLOOM_BITS_PER_KEY: usize = 10;
 /// A filter that would fall below this density after hitting `MAX_BLOOM_BLOCKS` is not written.
@@ -68,24 +69,11 @@ pub(crate) const MAX_BLOOM_KEYS: usize =
     MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
 /// Largest encoded filter: the header and `MAX_BLOOM_BLOCKS` blocks.
 pub(crate) const MAX_BLOOM_FILTER_BYTES: usize =
-    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BYTES;
+    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * SBBF_BLOCK_BYTES;
 /// Smaller chunks are cheap to scan and their zone maps are already tight.
 const MIN_BLOOM_VALUES: usize = 1_024;
 /// Smaller dictionaries already provide a cheap exact membership test.
 const MIN_BLOOM_DICT_KEYS: usize = 32;
-/// `IN` lists longer than this are not probed.
-const MAX_BLOOM_PROBES: usize = 64;
-/// Odd multipliers that pick one bit in each 32-bit word of a block.
-const BLOOM_SALT: [u32; BLOOM_WORDS_PER_BLOCK] = [
-    0x47b6_137b,
-    0x4497_4d91,
-    0x8824_ad5b,
-    0xa2b7_289d,
-    0x7054_95c7,
-    0x2df1_424b,
-    0x9efc_4947,
-    0x5c6b_fb31,
-];
 
 /// Number of bitmap rows for a dictionary of `dict_len` codes over pages of `stride` bitmap bytes:
 /// one row per code when that fits the size bounds, otherwise the largest power-of-two bucket
@@ -196,17 +184,6 @@ pub fn predicates_reject_nulls(preds: &[EarlyPredicate]) -> bool {
         })
 }
 
-#[inline]
-fn bloom_block_index(hash: u64, num_blocks: usize) -> usize {
-    (((hash >> 32) * num_blocks as u64) >> 32) as usize
-}
-
-#[inline]
-fn bloom_word_bits(hash: u64) -> [u32; BLOOM_WORDS_PER_BLOCK] {
-    let key = hash as u32;
-    BLOOM_SALT.map(|salt| 1u32 << (key.wrapping_mul(salt) >> 27))
-}
-
 fn bloom_supported(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -248,31 +225,15 @@ fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> 
     })
 }
 
-/// Hashes a predicate literal exactly as [`hash_row`] hashes an equal column value, or returns
-/// `None` when the literal cannot be represented losslessly in the column type.
-fn hash_literal(data_type: &DataType, lit: &ScalarValue) -> Option<u64> {
-    if lit.is_null() {
-        return None;
-    }
-    let owned;
-    let value = if lit.data_type() == *data_type {
-        lit
-    } else {
-        owned = lit.cast_to(data_type).ok()?;
-        if !owned.sql_partial_cmp(lit)?.is_eq() {
-            return None;
-        }
-        &owned
-    };
-    Some(match (data_type, value) {
-        (DataType::Int32, ScalarValue::Int32(v)) | (DataType::Date32, ScalarValue::Date32(v)) => {
-            hash_bytes(&i64::from(*v).to_le_bytes())
-        }
-        (DataType::Int64, ScalarValue::Int64(v)) => hash_bytes(&v.to_le_bytes()),
-        (DataType::UInt64, ScalarValue::UInt64(v)) => hash_bytes(&v.to_le_bytes()),
-        (DataType::Decimal(..), ScalarValue::Decimal128(v, ..)) => hash_bytes(&v.to_le_bytes()),
-        (DataType::Utf8, ScalarValue::Utf8(s)) => hash_bytes(s.as_bytes()),
-        (DataType::Binary, ScalarValue::Binary(b)) => hash_bytes(b),
+/// Hashes a normalized probe exactly as [`hash_row`] hashes an equal column value.
+fn hash_literal(value: &ScalarValue) -> Option<u64> {
+    Some(match value {
+        ScalarValue::Int32(v) | ScalarValue::Date32(v) => hash_bytes(&i64::from(*v).to_le_bytes()),
+        ScalarValue::Int64(v) => hash_bytes(&v.to_le_bytes()),
+        ScalarValue::UInt64(v) => hash_bytes(&v.to_le_bytes()),
+        ScalarValue::Decimal128(v, ..) => hash_bytes(&v.to_le_bytes()),
+        ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
+        ScalarValue::Binary(b) => hash_bytes(b),
         _ => return None,
     })
 }
@@ -323,80 +284,57 @@ fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     let num_blocks = (hashes.len() * BLOOM_BITS_PER_KEY)
         .div_ceil(BLOOM_BLOCK_BITS)
         .clamp(1, MAX_BLOOM_BLOCKS);
-    let mut blocks = vec![[0u32; BLOOM_WORDS_PER_BLOCK]; num_blocks];
+    let mut out = vec![0; BLOOM_HEADER_BYTES + num_blocks * SBBF_BLOCK_BYTES];
+    out[0] = BLOOM_VERSION;
+    out[1] = BLOOM_HASH_XXH3_64;
+    out[4..8].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+    let mut filter = Sbbf256::new(&mut out[BLOOM_HEADER_BYTES..]).expect("bounded whole blocks");
     for hash in hashes {
-        let block = &mut blocks[bloom_block_index(hash, num_blocks)];
-        for (word, bit) in block.iter_mut().zip(bloom_word_bits(hash)) {
-            *word |= bit;
-        }
-    }
-    let mut out = Vec::with_capacity(BLOOM_HEADER_BYTES + num_blocks * BLOOM_BLOCK_BYTES);
-    out.extend_from_slice(&[BLOOM_VERSION, BLOOM_HASH_XXH3_64, 0, 0]);
-    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
-    for word in blocks.iter().flatten() {
-        out.extend_from_slice(&word.to_le_bytes());
+        filter.insert(hash);
     }
     Bytes::from(out)
 }
 
-/// Returns `Some(false)` only when `hash` is definitely absent; `None` for an unrecognized or
-/// malformed filter.
-fn bloom_may_contain(filter: &[u8], hash: u64) -> Option<bool> {
+fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
     let (header, body) = filter.split_first_chunk::<BLOOM_HEADER_BYTES>()?;
     if header[0] != BLOOM_VERSION || header[1] != BLOOM_HASH_XXH3_64 {
         return None;
     }
     let num_blocks = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    if num_blocks == 0
-        || num_blocks > MAX_BLOOM_BLOCKS
-        || body.len() != num_blocks * BLOOM_BLOCK_BYTES
-    {
+    if num_blocks > MAX_BLOOM_BLOCKS || body.len() != num_blocks * SBBF_BLOCK_BYTES {
         return None;
     }
-    let start = bloom_block_index(hash, num_blocks) * BLOOM_BLOCK_BYTES;
-    let block = &body[start..start + BLOOM_BLOCK_BYTES];
-    let (words, _) = block.as_chunks::<4>();
-    Some(
-        words
-            .iter()
-            .zip(bloom_word_bits(hash))
-            .all(|(word, bit)| u32::from_le_bytes(*word) & bit != 0),
-    )
+    Sbbf256::new(body)
 }
 
-/// Literals of an equality or bounded `IN` conjunct a Bloom filter can probe.
-fn probed_literals(pred: &EarlyPredicate) -> Option<&[ScalarValue]> {
-    match pred {
-        EarlyPredicate::Cmp {
-            op: BinaryOp::Eq,
-            lit,
-        } => Some(std::slice::from_ref(lit)),
-        EarlyPredicate::InSet(values) if (1..=MAX_BLOOM_PROBES).contains(&values.len()) => {
-            Some(values.as_slice())
-        }
-        _ => None,
-    }
+fn bloom_candidates<'a>(
+    data_type: &'a DataType,
+    preds: &'a [EarlyPredicate],
+) -> impl Iterator<Item = Cow<'a, [ScalarValue]>> {
+    let eligible = bloom_supported(data_type) && predicates_reject_nulls(preds);
+    let candidates = if eligible { preds } else { &[] };
+    candidates
+        .iter()
+        .filter_map(move |pred| pred.bloom_probes(data_type, MAX_BLOOM_PROBES))
 }
 
 /// True when a filter of a `data_type` column could prune a stripe for `preds`: the type is
 /// supported, no predicate can select NULL rows, and some conjunct is an equality or a bounded
 /// `IN` list. Planning reads a stripe's filter only when this holds.
 pub fn bloom_can_prune(data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
-    bloom_supported(data_type)
-        && predicates_reject_nulls(preds)
-        && preds.iter().any(|pred| probed_literals(pred).is_some())
+    bloom_candidates(data_type, preds).next().is_some()
 }
 
 /// True when some conjunct is an equality or `IN` list whose every literal is definitely absent
 /// from the stripe. Never prunes when a predicate can select NULL rows, the type is unsupported,
 /// a literal does not convert exactly, or the filter is malformed.
 pub fn bloom_excludes(filter: &[u8], data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
-    if !bloom_can_prune(data_type, preds) {
+    let Some(filter) = decode_bloom(filter) else {
         return false;
-    }
-    preds.iter().filter_map(probed_literals).any(|values| {
-        values.iter().all(|v| {
-            hash_literal(data_type, v).and_then(|h| bloom_may_contain(filter, h)) == Some(false)
-        })
+    };
+    bloom_candidates(data_type, preds).any(|values| {
+        values
+            .iter()
+            .all(|v| hash_literal(v).is_some_and(|h| !filter.might_contain(h)))
     })
 }

@@ -14,6 +14,7 @@
 
 use goose_ir::hash::hash_u64;
 use goose_vector::runtime_filter::RangeBlock;
+use goose_vector::runtime_filter::Sbbf256;
 use goose_vector::*;
 const RANGE_BLOCK_MIN_BLOCKS: usize = 4096;
 
@@ -77,4 +78,19 @@ fn range_blocks_healthy_accepts_uniform_and_rejects_skewed() {
     skewed[0] = u64::MAX;
     skewed[RANGE_BLOCK_MIN_BLOCKS - 1] = 0x7;
     assert!(!BloomFilter::range_blocks_healthy(&skewed));
+}
+
+#[test]
+fn split_blocks_require_complete_nonempty_storage() {
+    for len in [0, 1, 31, 33, 63, 65] {
+        assert!(Sbbf256::new(vec![0; len]).is_none());
+    }
+    let mut bytes = [0; 97];
+    let mut filter = Sbbf256::new(&mut bytes[1..]).unwrap();
+    for hash in [0, 1 << 63, u64::MAX] {
+        assert!(!filter.might_contain(hash));
+        filter.insert(hash);
+        assert!(filter.might_contain(hash));
+    }
+    assert_eq!(bytes[0], 0);
 }

@@ -384,3 +384,53 @@ fn a_set_compiled_for_another_type_adapts_to_the_vector() {
     let narrow = Vector::from_scalars(&DataType::Int32, &narrow).unwrap();
     assert_eq!(rows(&set.select(&narrow, None).unwrap(), 3), [1, 2]);
 }
+
+#[test]
+fn bloom_probes_require_a_complete_exact_bounded_set() {
+    use ScalarValue::*;
+
+    let eq = |lit| EarlyPredicate::Cmp {
+        op: BinaryOp::Eq,
+        lit,
+    };
+    let ty = DataType::Int32;
+    assert!(eq(Int32(1)).bloom_probes(&ty, 0).is_none());
+    assert!(EarlyPredicate::InSet(vec![]).bloom_probes(&ty, 1).is_none());
+    let list = EarlyPredicate::InSet(vec![Int64(1), Int32(2)]);
+    assert!(list.bloom_probes(&ty, 1).is_none());
+    assert_eq!(&*list.bloom_probes(&ty, 2).unwrap(), &[Int32(1), Int32(2)]);
+    for invalid in [
+        Null(ty.clone()),
+        Float64(1.5),
+        Utf8("1".into()),
+        Int64(i64::MAX),
+    ] {
+        assert!(eq(invalid.clone()).bloom_probes(&ty, 1).is_none());
+        let mixed = EarlyPredicate::InSet(vec![Int32(1), invalid]);
+        assert!(mixed.bloom_probes(&ty, 2).is_none());
+    }
+    assert!(
+        eq(Int64((1 << 53) + 1))
+            .bloom_probes(&DataType::Float64, 1)
+            .is_none()
+    );
+    for ty in [DataType::Float32, DataType::Float64] {
+        for zero in [Float32(-0.0), Float64(-0.0), Float64(0.0)] {
+            let pred = eq(zero);
+            let probes = pred.bloom_probes(&ty, 1).unwrap();
+            assert_eq!(probes[0].data_type(), ty);
+            match probes[0] {
+                Float32(f) => assert_eq!(f.to_bits(), 0),
+                Float64(f) => assert_eq!(f.to_bits(), 0),
+                _ => unreachable!(),
+            }
+        }
+        for nan in [
+            Float32(f32::NAN),
+            Float64(f64::from_bits(0xfff8_0000_0000_0001)),
+        ] {
+            let mixed = EarlyPredicate::InSet(vec![Float64(1.0), nan]);
+            assert!(mixed.bloom_probes(&ty, 2).is_none());
+        }
+    }
+}
