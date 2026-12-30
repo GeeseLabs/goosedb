@@ -252,6 +252,7 @@ impl Coordinator {
         cancel: Option<Arc<AtomicBool>>,
         pull_config: Option<PullShuffleConfig>,
     ) -> exn::Result<PagedQueryResult, DistributedError> {
+        let host = self.resolve_host();
         if matches!(
             config.execution_mode,
             ExecutionMode::DistributedInProcess { .. }
@@ -261,6 +262,7 @@ impl Coordinator {
             let _deadline = deadline.enter();
             goose_exec::operators::check_cancelled(cancel.as_deref(), None, "Job cancelled")?;
             let coordinator = Coordinator {
+                host: Some(Arc::clone(&host)),
                 sink_runtime: self.sink_runtime.clone(),
                 ..Default::default()
             };
@@ -275,8 +277,8 @@ impl Coordinator {
             });
             let parent = cancel.clone();
             let budget = goose_vector::ScanByteBudget::current();
-            let workers = goose_ir::GlobalContext::current()
-                .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
+            let workers =
+                host.extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let producer = workers
                 .start(goose_exec::global::with_current(move || {
                     let _deadline = deadline.enter();
@@ -332,7 +334,7 @@ impl Coordinator {
         if is_cancelled() {
             exn::bail!(DistributedError::cancelled("Job cancelled"));
         }
-        let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let start_ns = host.monotonic_ns();
         let job_id = NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed);
         let ExecutionMode::DistributedTcp { worker_addrs } = &config.execution_mode else {
             unreachable!()
@@ -353,22 +355,28 @@ impl Coordinator {
             self.sink_runtime.as_ref(),
             cancel.clone(),
         )?;
+        let mut stages = StageExchanges::with_workers_for_host(
+            Arc::clone(&host),
+            catalog,
+            paged_cfg.memory_limit_bytes,
+            worker_addrs.len(),
+        );
         let shuffle_cleanup = ShuffleJobCleanupGuard {
+            host: Arc::clone(&host),
+            distributed: Arc::clone(&stages.distributed),
             store: shuffle_cleanup_store,
             job_id,
             used: shuffle_used.clone(),
             overflow_dispatched: overflow_dispatched.clone(),
             completed_cleanly: completed_cleanly.clone(),
         };
-        let mut stages =
-            StageExchanges::with_workers(catalog, paged_cfg.memory_limit_bytes, worker_addrs.len());
         stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
         stages.shuffle_used = shuffle_used;
         stages.overflow_dispatched = overflow_dispatched;
         stages.parent_cancelled = cancel.as_deref();
 
         let credit_server = if goose_vector::ScanByteBudget::current().requires_scan_credit() {
-            self.register_credit_job(job_id, worker_addrs)?
+            self.register_credit_job_for_host(&host, job_id, worker_addrs)?
         } else {
             None
         };
@@ -498,9 +506,7 @@ impl Coordinator {
         } else {
             ResultPartitionPager::open(job_id, &dir, pool, fetcher, None, cancelled_arc, pull_cfg)
         };
-        let wall_ns = goose_ir::GlobalContext::current()
-            .monotonic_ns()
-            .saturating_sub(start_ns);
+        let wall_ns = host.monotonic_ns().saturating_sub(start_ns);
         let profile = finalize_execution_profile_ns(wall_ns, prof_root, None, stages);
         Ok(PagedQueryResult {
             inner: PagedResultInner::Distributed {

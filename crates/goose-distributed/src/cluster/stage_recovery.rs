@@ -27,7 +27,6 @@ use goose_exec::metrics::SpeculationCounters;
 use goose_exec::planner::PhysicalPlan;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::GlobalContext;
 use goose_ir::Partitioning;
 use goose_vector::QueryDeadline;
 use parking_lot::Mutex;
@@ -895,7 +894,7 @@ impl<'a> StageRoster<'a> {
             if overflow_write {
                 env.stages.shuffle_used.store(true, Ordering::Release);
             }
-            let time = GlobalContext::current().now_unix_millis().max(0) as u64;
+            let time = env.stages.host.now_unix_millis().max(0) as u64;
             if object_write {
                 error.message = format!(
                     "{} (attempt {attempt} failed at {time} ms since epoch)",
@@ -1214,7 +1213,7 @@ impl<'a> StageRoster<'a> {
                     _ => Ok(()),
                 });
             let result = refreshed.and_then(|()| {
-                let context = crate::DistributedGlobalContext::current();
+                let context = &env.stages.distributed;
                 let count = |record: fn(&mut SpeculationCounters)| {
                     record(&mut env.stages.speculation.lock());
                     context.record_speculation(record);

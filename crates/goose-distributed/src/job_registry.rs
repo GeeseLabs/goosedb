@@ -42,9 +42,14 @@ use crate::partition_store::ShufflePartitionStore;
 // transfers and stage completion all renew the job.
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Use the worker's monotonic epoch, including under a simulated clock.
+/// Use `host`'s monotonic epoch, including under a simulated clock.
+pub(crate) fn lease_now_for_host(host: &GlobalContext) -> Instant {
+    Instant::ZERO + Duration::from_nanos(host.monotonic_ns())
+}
+
+/// Use the active driver/worker's monotonic epoch, including under a simulated clock.
 pub(crate) fn lease_now() -> Instant {
-    Instant::ZERO + Duration::from_nanos(GlobalContext::current().monotonic_ns())
+    lease_now_for_host(&goose_exec::pool::active_driver_host())
 }
 
 struct PipelineSeat {
@@ -70,12 +75,15 @@ struct Job {
 }
 
 impl Job {
-    fn new(spill_runtime: Option<Arc<dyn SpillRuntime>>) -> Self {
+    fn new(host: &Arc<GlobalContext>, spill_runtime: Option<Arc<dyn SpillRuntime>>) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let static_progress =
-            goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancelled.clone()));
+        let static_progress = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+            Arc::clone(host),
+            None,
+            Some(cancelled.clone()),
+        );
         Self {
-            last_activity: lease_now(),
+            last_activity: lease_now_for_host(host),
             cancelled,
             attempts: HashMap::new(),
             deadline: None,
@@ -144,11 +152,17 @@ impl JobsInner {
 
 /// Per-worker registry tracking open distributed jobs, cancellation flags, active stages,
 /// shared spill arbiters, resource snapshots, and pipelined-stage admission leases.
-#[derive(Default)]
 pub struct WorkerJobRegistry {
+    host: Arc<GlobalContext>,
     pipeline_changed: Condvar,
     inner: Mutex<JobsInner>,
     stage_done_cv: Condvar,
+}
+
+impl Default for WorkerJobRegistry {
+    fn default() -> Self {
+        Self::for_host(goose_exec::pool::active_driver_host())
+    }
 }
 
 pub struct WorkerStageGuard<'a> {
@@ -161,7 +175,7 @@ impl Drop for WorkerStageGuard<'_> {
         let mut inner = self.inbox.inner.lock();
         let job = inner.jobs.get_mut(&self.job_id).expect("active job");
         job.active_stages -= 1;
-        job.last_activity = lease_now();
+        job.last_activity = lease_now_for_host(&self.inbox.host);
         if job.active_stages == 0 {
             if job.cancelled.load(Ordering::Acquire) {
                 let drain = inner.clear(self.job_id);
@@ -199,6 +213,19 @@ impl Drop for AttemptGuard<'_> {
 }
 
 impl WorkerJobRegistry {
+    pub fn for_host(host: Arc<GlobalContext>) -> Self {
+        Self {
+            host,
+            pipeline_changed: Condvar::new(),
+            inner: Mutex::default(),
+            stage_done_cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn host(&self) -> &Arc<GlobalContext> {
+        &self.host
+    }
+
     /// Registers a fragment execution of an open job. An execution without an identity stops
     /// only with its job.
     pub(crate) fn enter_attempt(
@@ -270,8 +297,9 @@ impl WorkerJobRegistry {
                 "Stage already reserved",
             ));
         };
-        let ttl = deadline.cap(crate::transport::FRAME_TIMEOUT);
-        let expires_ns = GlobalContext::current()
+        let ttl = deadline.cap_for_host(&self.host, crate::transport::FRAME_TIMEOUT);
+        let expires_ns = self
+            .host
             .monotonic_ns()
             .saturating_add(ttl.as_nanos().min(u128::from(u64::MAX)) as u64);
         entry.insert(PipelineSeat {
@@ -294,7 +322,7 @@ impl WorkerJobRegistry {
     fn start_reaper(self: &Arc<Self>, inner: &mut JobsInner) -> Result<(), DistributedError> {
         if !inner.reaping_pipeline {
             let inbox = self.clone();
-            let context = GlobalContext::current();
+            let context = Arc::clone(&self.host);
             std::thread::Builder::new()
                 .name("goose-worker-leases".into())
                 .spawn(move || {
@@ -311,7 +339,7 @@ impl WorkerJobRegistry {
 
     /// Reclaim an idle generation only after both stage and shuffle activity stop.
     pub fn reap_idle(&self) {
-        let now = lease_now();
+        let now = lease_now_for_host(&self.host);
         let mut inner = self.inner.lock();
         let Some(store) = inner.store.upgrade() else {
             return;
@@ -345,7 +373,7 @@ impl WorkerJobRegistry {
         loop {
             self.reap_idle();
             let mut inner = self.inner.lock();
-            let now_ns = GlobalContext::current().monotonic_ns();
+            let now_ns = self.host.monotonic_ns();
             let mut next_ns = inner
                 .store
                 .upgrade()
@@ -386,7 +414,7 @@ impl WorkerJobRegistry {
             return Ok(None);
         };
         self.pipeline_changed.notify_one();
-        let now_ns = GlobalContext::current().monotonic_ns();
+        let now_ns = self.host.monotonic_ns();
         seat.ticket
             .filter(|_| now_ns < seat.expires_ns)
             .map(Some)
@@ -407,7 +435,7 @@ impl WorkerJobRegistry {
 
     pub fn static_progress(&self, id: u64) -> Option<goose_vector::ScanByteBudget> {
         self.inner.lock().jobs.get_mut(&id).map(|j| {
-            j.last_activity = lease_now();
+            j.last_activity = lease_now_for_host(&self.host);
             j.static_progress.clone()
         })
     }
@@ -506,9 +534,9 @@ impl WorkerJobRegistry {
         let job = guard
             .jobs
             .entry(job_id)
-            .or_insert_with(|| Job::new(spill_runtime));
+            .or_insert_with(|| Job::new(&self.host, spill_runtime));
         job.static_progress.set_read_limits(limits)?;
-        job.last_activity = lease_now();
+        job.last_activity = lease_now_for_host(&self.host);
         if profile_shuffle {
             job.shuffle_profile.get_or_insert_with(Default::default);
         }
@@ -530,14 +558,18 @@ impl WorkerJobRegistry {
     /// expiry stands; a stage without a deadline lifts it.
     pub(crate) fn record_deadline(&self, job_id: u64, deadline: goose_vector::QueryDeadline) {
         if let Some(job) = self.inner.lock().jobs.get_mut(&job_id) {
-            job.deadline = Some(match (job.deadline, deadline.remaining_ms()) {
-                (Some(recorded), Some(ms))
-                    if recorded.remaining_ms().is_none_or(|current| current >= ms) =>
-                {
-                    recorded
-                }
-                _ => deadline,
-            });
+            job.deadline = Some(
+                match (job.deadline, deadline.remaining_ms_for_host(&self.host)) {
+                    (Some(recorded), Some(ms))
+                        if recorded
+                            .remaining_ms_for_host(&self.host)
+                            .is_none_or(|current| current >= ms) =>
+                    {
+                        recorded
+                    }
+                    _ => deadline,
+                },
+            );
         }
     }
 
@@ -548,7 +580,7 @@ impl WorkerJobRegistry {
     ) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> {
         let mut inner = self.inner.lock();
         let job = inner.jobs.get_mut(&job_id)?;
-        job.last_activity = lease_now();
+        job.last_activity = lease_now_for_host(&self.host);
         Some((Arc::clone(&job.cancelled), job.deadline.unwrap_or_default()))
     }
 
@@ -597,7 +629,7 @@ impl WorkerJobRegistry {
         let cancelled = Arc::clone(&job.cancelled);
         job.cancel();
         self.stage_done_cv.notify_all();
-        let start_ns = GlobalContext::current().monotonic_ns();
+        let start_ns = self.host.monotonic_ns();
         let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
         loop {
             let Some(job) = inner.jobs.get(&job_id) else {
@@ -609,9 +641,7 @@ impl WorkerJobRegistry {
             if job.active_stages == 0 {
                 break;
             }
-            let elapsed_ns = GlobalContext::current()
-                .monotonic_ns()
-                .saturating_sub(start_ns);
+            let elapsed_ns = self.host.monotonic_ns().saturating_sub(start_ns);
             if elapsed_ns >= timeout_ns {
                 return Err(DistributedError::transport(
                     "Timed out draining worker stages",

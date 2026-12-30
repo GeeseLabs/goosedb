@@ -104,9 +104,9 @@ impl ControlPlane {
                 Arc::clone(&global),
                 ids,
             )),
-            global,
+            global: Arc::clone(&global),
             coordinator: Arc::new(
-                Coordinator::with_sink_runtime(sink_runtime)
+                Coordinator::with_sink_runtime_for_host(global, sink_runtime)
                     .with_worker_activity(cluster.clone())
                     .with_advertise_host(cfg.coordinator_advertise_host),
             ),

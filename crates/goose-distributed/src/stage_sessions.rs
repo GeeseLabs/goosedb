@@ -106,6 +106,14 @@ impl<T: Send + 'static> StageSessions<T> {
     }
 
     pub fn push(self: &Arc<Self>, item: T) -> Result<(), QueuePushError<T>> {
+        self.push_for_host(goose_exec::pool::active_driver_host(), item)
+    }
+
+    pub fn push_for_host(
+        self: &Arc<Self>,
+        host: Arc<goose_ir::GlobalContext>,
+        item: T,
+    ) -> Result<(), QueuePushError<T>> {
         let mut state = self.state.lock();
         if state.stopped {
             return Err(QueuePushError::Closed(item));
@@ -126,9 +134,7 @@ impl<T: Send + 'static> StageSessions<T> {
             state.handles.retain(|h| !h.is_finished());
             state.handles.push(handle);
         }
-        state
-            .queued
-            .push_back((goose_ir::GlobalContext::current(), item));
+        state.queued.push_back((host, item));
         self.changed.notify_one();
         Ok(())
     }

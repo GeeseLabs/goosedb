@@ -40,22 +40,23 @@ pub(crate) const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
 pub(crate) const PREFETCH_MIN_CHUNKS: u64 = 8;
 const STORE_PREFETCH_MAX_CHUNKS: usize = 2048;
 
-fn store_prefetch_workers() -> usize {
-    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 8).clamp(1, 128)
+fn store_prefetch_workers(host: &goose_ir::GlobalContext) -> usize {
+    (goose_vector::io_scheduler::HostIoScheduler::current_for_host(host).object_capacity() / 8)
+        .clamp(1, 128)
 }
 
-pub(crate) fn segment_open_concurrency() -> usize {
-    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(2, 256)
+pub(crate) fn segment_open_concurrency(host: &goose_ir::GlobalContext) -> usize {
+    (goose_vector::io_scheduler::HostIoScheduler::current_for_host(host).object_capacity() / 2)
+        .clamp(2, 256)
 }
 
-fn store_prefetch_max_bytes(pool: &MemoryPool) -> usize {
-    let cores = goose_ir::GlobalContext::current().available_parallelism();
+fn store_prefetch_max_bytes(host: &goose_ir::GlobalContext, pool: &MemoryPool) -> usize {
+    let cores = host.available_parallelism();
     let core_bytes = cores.saturating_mul(8 << 20).clamp(8 << 20, 1024 << 20);
     if pool.is_bounded() {
         core_bytes.min((pool.limit_bytes() / 8).max(1))
     } else {
-        goose_ir::GlobalContext::current()
-            .memory_capacity_bytes()
+        host.memory_capacity_bytes()
             .map_or(core_bytes, |mem| core_bytes.min((mem / 8).max(1)))
     }
 }
@@ -278,6 +279,7 @@ impl ChunkSource {
 }
 
 pub struct CommittedInner {
+    pub host: Arc<goose_ir::GlobalContext>,
     pub peers: HashMap<u32, shuffle::PeerCounters>,
     pub pool: Arc<MemoryPool>,
     pub source: ChunkSource,
@@ -370,7 +372,7 @@ impl Drop for PrefetchGuard<'_> {
 }
 
 pub fn run_prefetch_worker(inner: Arc<CommittedInner>) {
-    let store_max_bytes = store_prefetch_max_bytes(&inner.pool);
+    let store_max_bytes = store_prefetch_max_bytes(&inner.host, &inner.pool);
     loop {
         let claimed = {
             let mut cur = inner.cursor.lock();
@@ -531,8 +533,8 @@ impl CommittedStream {
             return;
         }
 
-        let store_max_bytes = store_prefetch_max_bytes(&inner.pool);
-        let max_store_pending = store_prefetch_workers();
+        let store_max_bytes = store_prefetch_max_bytes(&inner.host, &inner.pool);
+        let max_store_pending = store_prefetch_workers(&inner.host);
 
         loop {
             if async_store.pending.lock().1.len() >= max_store_pending {
@@ -651,7 +653,7 @@ impl CommittedStream {
             });
             if let Some(prefetcher) = first_seg
                 .store()
-                .open_range_prefetcher(store_prefetch_workers(), notify)
+                .open_range_prefetcher(store_prefetch_workers(&self.inner.host), notify)
             {
                 *runtime = PrefetchRuntime::AsyncStore(Arc::new(AsyncStorePrefetch {
                     prefetcher,
@@ -660,8 +662,8 @@ impl CommittedStream {
                 return;
             }
         }
-        let num_workers = store_prefetch_workers();
-        let host = goose_ir::GlobalContext::current();
+        let num_workers = store_prefetch_workers(&self.inner.host);
+        let host = Arc::clone(&self.inner.host);
         let deadline = goose_vector::QueryDeadline::current();
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {

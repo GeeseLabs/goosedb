@@ -157,6 +157,8 @@ impl CompletedExchange {
 }
 
 pub struct StageExchanges<'a> {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) distributed: Arc<crate::DistributedGlobalContext>,
     pub(crate) local_parent: Option<Arc<AtomicBool>>,
     pub(crate) local_spill: Option<Arc<dyn goose_vector::SpillRuntime>>,
     pub(crate) coordinator_pool: Arc<MemoryPool>,
@@ -196,19 +198,38 @@ impl<'a> StageExchanges<'a> {
         Self::with_workers(catalog, limit, 1)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn with_workers(
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
         limit: Option<usize>,
         workers: usize,
     ) -> Self {
-        let coordinator_pool = MemoryPool::new(limit.unwrap_or(usize::MAX));
+        Self::with_workers_for_host(
+            goose_exec::pool::active_driver_host(),
+            catalog,
+            limit,
+            workers,
+        )
+    }
+
+    pub fn with_workers_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+        limit: Option<usize>,
+        workers: usize,
+    ) -> Self {
+        let coordinator_pool = MemoryPool::for_host(limit.unwrap_or(usize::MAX), Arc::clone(&host));
+        let distributed = crate::DistributedGlobalContext::of(&host);
         let max_filter_bytes = crate::protocol::KeyRange::MAX_WORDS * std::mem::size_of::<u64>();
         let desired = max_filter_bytes
             .saturating_mul(workers.max(1).saturating_mul(2).saturating_add(4))
             .saturating_mul(2)
             .max(32 << 20);
         let filter_pool = coordinator_pool.child((coordinator_pool.limit_bytes() / 4).min(desired));
+        let task_details = host.env_var("GOOSE_PROFILE_TASK_DETAILS").as_deref() == Some("1");
         Self {
+            host,
+            distributed,
             filter_state: Mutex::new(MemoryReservation::new(
                 Some(filter_pool),
                 "Exchange filters",
@@ -222,10 +243,7 @@ impl<'a> StageExchanges<'a> {
             next_stage: 1.into(),
             task_origin: goose_exec::engine::ProfileStart::now(),
             task_tails: shuffle::enabled().then(Mutex::default),
-            task_details: goose_ir::GlobalContext::current()
-                .env_var("GOOSE_PROFILE_TASK_DETAILS")
-                .as_deref()
-                == Some("1"),
+            task_details,
             single: Mutex::default(),
             replicated: Mutex::default(),
             single_reader_outputs: Mutex::default(),

@@ -59,7 +59,8 @@ impl WorkerTunnelDispatcher {
         shutdown: Arc<AtomicBool>,
         send_tx: TunnelSender,
     ) -> Self {
-        let (stage_threads, _) = crate::transport::pool_sizes(crate::transport::host_cpus());
+        let (stage_threads, _) =
+            crate::transport::pool_sizes(state.host.available_parallelism().max(1));
         let active_streams: Arc<Mutex<HashMap<u64, Arc<PendingCall>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -166,7 +167,10 @@ impl WorkerTunnelDispatcher {
                     }
                 };
                 if msg.lane() == RpcLane::Data {
-                    if let Err(err) = self.data.push((call_id, msg)) {
+                    if let Err(err) = self
+                        .data
+                        .push_for_host(Arc::clone(&self.state.host), (call_id, msg))
+                    {
                         let (_, reply) = err.into_item_and_wire_error("Worker data queue");
                         let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                         let _ = (self.send_tx)(out);
@@ -189,13 +193,19 @@ impl WorkerTunnelDispatcher {
                     } else {
                         None
                     };
-                    if let Err(err) = self.stages.push((call_id, msg, stream_rx)) {
+                    if let Err(err) = self
+                        .stages
+                        .push_for_host(Arc::clone(&self.state.host), (call_id, msg, stream_rx))
+                    {
                         self.active_streams.lock().remove(&call_id);
                         let (_, reply) = err.into_item_and_wire_error("Worker request queue");
                         let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                         let _ = (self.send_tx)(out);
                     }
-                } else if let Err(err) = self.control.push((call_id, msg)) {
+                } else if let Err(err) = self
+                    .control
+                    .push_for_host(Arc::clone(&self.state.host), (call_id, msg))
+                {
                     let (_, reply) = err.into_item_and_wire_error("Worker control queue");
                     let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                     let _ = (self.send_tx)(out);

@@ -29,24 +29,48 @@ use goose_vector::QueryDeadline;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-/// Stage admission is bounded by the handler pool and the worker's execution memory budget.
-pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
-    let transport = crate::transport::pool_sizes(drivers.min(crate::transport::host_cpus())).0;
-    match (worker_memory_budget(stage_memory_bytes), stage_memory_bytes) {
+/// Stage admission is bounded by the handler pool and `host`'s execution memory budget.
+pub fn worker_capacity_for_host(
+    host: &goose_ir::GlobalContext,
+    drivers: usize,
+    stage_memory_bytes: Option<usize>,
+) -> usize {
+    let transport =
+        crate::transport::pool_sizes(drivers.min(host.available_parallelism().max(1))).0;
+    match (
+        worker_memory_budget_for_host(host, stage_memory_bytes),
+        stage_memory_bytes,
+    ) {
         (Some(bytes), Some(per_stage)) => transport.min((bytes / per_stage.max(1)).max(1)),
         _ => transport,
     }
 }
 
-pub fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
+/// Stage admission is bounded by the handler pool and the worker's execution memory budget.
+pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
+    worker_capacity_for_host(
+        &goose_exec::pool::active_driver_host(),
+        drivers,
+        stage_memory_bytes,
+    )
+}
+
+pub fn worker_memory_budget_for_host(
+    host: &goose_ir::GlobalContext,
+    stage_memory_bytes: Option<usize>,
+) -> Option<usize> {
     // Default the shared worker root pool to 80% of usable host/cgroup capacity.
     // An operator who explicitly budgets more than 80% for a single stage also opts
     // into that shared pool size, while still admitting one slot and never exceeding
     // the usable capacity.
-    let host = goose_ir::GlobalContext::current();
     let capacity = host.memory_capacity_bytes()?;
     let default_budget = host.default_memory_limit_bytes()?;
     Some(default_budget.max(stage_memory_bytes.unwrap_or(0).min(capacity)))
+}
+
+#[cfg(feature = "test-utils")]
+pub fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
+    worker_memory_budget_for_host(&goose_exec::pool::active_driver_host(), stage_memory_bytes)
 }
 
 pub(crate) const EVENT_HISTORY: usize = 4096;
@@ -196,15 +220,22 @@ impl State {
 
 /// A single allocator is shared by all incoming coordinator connections to this worker.
 pub struct WorkerSlots {
+    host: Arc<goose_ir::GlobalContext>,
     capacity: usize,
     pub state: Mutex<State>,
     changed: Condvar,
 }
 
 impl WorkerSlots {
+    #[cfg(feature = "test-utils")]
     pub fn new(capacity: usize) -> Self {
+        Self::for_host(goose_exec::pool::active_driver_host(), capacity)
+    }
+
+    pub fn for_host(host: Arc<goose_ir::GlobalContext>, capacity: usize) -> Self {
         let now = Instant::now();
         Self {
+            host,
             capacity: capacity.max(1),
             state: Mutex::new(State {
                 clock: WfqClock::new(0),
@@ -245,9 +276,7 @@ impl WorkerSlots {
             drivers: Vec::new(),
             remote_payload_bytes: 0,
             remote_read_ns: 0,
-            thread_cpu_clock: goose_ir::GlobalContext::current()
-                .thread_cpu_time_ns()
-                .is_some(),
+            thread_cpu_clock: self.host.thread_cpu_time_ns().is_some(),
             events: state
                 .events
                 .iter()
@@ -338,7 +367,9 @@ impl Drop for SlotDemand {
 
 impl SlotDemand {
     fn check(&self) -> Result<(), ExecError> {
-        if self.cancelled.load(Ordering::Acquire) || self.deadline.remaining_ms() == Some(0) {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.deadline.remaining_ms_for_host(&self.slots.host) == Some(0)
+        {
             return Err(ExecError::new(
                 ErrorCode::Cancelled,
                 "Worker slot request cancelled",
@@ -378,9 +409,11 @@ impl SlotDemand {
         let mut state = self.slots.state.lock();
         while !state.tickets[&ticket.id].granted {
             self.check()?;
-            self.slots
-                .changed
-                .wait_for(&mut state, self.deadline.cap(Duration::from_millis(50)));
+            self.slots.changed.wait_for(
+                &mut state,
+                self.deadline
+                    .cap_for_host(&self.slots.host, Duration::from_millis(50)),
+            );
         }
         self.check()?;
         ticket.start(&mut state);

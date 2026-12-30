@@ -189,6 +189,7 @@ impl UnclearedJobs {
 /// Distributed query coordinator supporting both `DistributedInProcess` and `DistributedTcp`.
 #[derive(Default)]
 pub struct Coordinator {
+    pub(crate) host: Option<Arc<goose_ir::GlobalContext>>,
     #[cfg(feature = "test-utils")]
     observed_pools: Option<std::sync::mpsc::Sender<Arc<goose_exec::MemoryPool>>>,
     worker_activity: Option<Arc<dyn crate::cluster::WorkerActivityObserver>>,
@@ -236,6 +237,8 @@ impl WorkerProfiles {
 }
 
 struct ShuffleJobCleanupGuard {
+    host: Arc<goose_ir::GlobalContext>,
+    distributed: Arc<crate::DistributedGlobalContext>,
     store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     job_id: u64,
     used: Arc<AtomicBool>,
@@ -252,8 +255,11 @@ impl Drop for ShuffleJobCleanupGuard {
             && let Some(ref store) = self.store
             && store.cleanup_job(self.job_id).is_err()
         {
-            crate::DistributedGlobalContext::current()
-                .defer_shuffle_cleanup(Arc::clone(store), self.job_id);
+            self.distributed.defer_shuffle_cleanup_for_host(
+                &self.host,
+                Arc::clone(store),
+                self.job_id,
+            );
         }
     }
 }
@@ -597,6 +603,19 @@ fn run_with_watchers<T>(
 pub(crate) type StageFilterSummaries = (Vec<(u32, KeyRange)>, Vec<(Vec<u32>, KeyRange)>);
 
 impl Coordinator {
+    pub fn for_host(host: Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn resolve_host(&self) -> Arc<goose_ir::GlobalContext> {
+        self.host
+            .clone()
+            .unwrap_or_else(goose_exec::pool::active_driver_host)
+    }
+
     pub fn with_worker_activity(
         mut self,
         observer: Arc<dyn crate::cluster::WorkerActivityObserver>,
@@ -628,6 +647,17 @@ impl Coordinator {
 
     pub fn with_sink_runtime(sink_runtime: Arc<dyn SinkRuntime>) -> Self {
         Self {
+            sink_runtime: Some(sink_runtime),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_sink_runtime_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        sink_runtime: Arc<dyn SinkRuntime>,
+    ) -> Self {
+        Self {
+            host: Some(host),
             sink_runtime: Some(sink_runtime),
             ..Self::default()
         }
@@ -773,9 +803,14 @@ impl Coordinator {
                 .map_err(job_error)
             }
             ExecutionMode::DistributedInProcess { num_workers } => {
+                let host = self.resolve_host();
                 let nw = (*num_workers).max(1);
-                let mut stages =
-                    StageExchanges::with_workers(catalog, config.memory_limit_bytes, nw);
+                let mut stages = StageExchanges::with_workers_for_host(
+                    host,
+                    catalog,
+                    config.memory_limit_bytes,
+                    nw,
+                );
                 stages.local_spill = open_local_spill()?;
                 stages.parent_cancelled = cancel.as_deref();
                 stages.local_parent = cancel.clone();
@@ -818,6 +853,7 @@ impl Coordinator {
                         "DistributedTcp requires at least one worker address"
                     ));
                 }
+                let host = self.resolve_host();
                 let resolved_shuffle = resolve_object_store_shuffle(config, worker_addrs)?;
                 let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
                 let overflow_dispatched = Arc::new(AtomicBool::new(false));
@@ -831,18 +867,21 @@ impl Coordinator {
                     internal_runtime,
                     cancel.clone(),
                 )?;
+                let mut stages = StageExchanges::with_workers_for_host(
+                    Arc::clone(&host),
+                    catalog,
+                    config.memory_limit_bytes,
+                    worker_addrs.len(),
+                );
                 let _shuffle_cleanup = ShuffleJobCleanupGuard {
+                    host: Arc::clone(&host),
+                    distributed: Arc::clone(&stages.distributed),
                     store: shuffle_cleanup_store,
                     job_id,
                     used: shuffle_used.clone(),
                     overflow_dispatched: overflow_dispatched.clone(),
                     completed_cleanly: completed_cleanly.clone(),
                 };
-                let mut stages = StageExchanges::with_workers(
-                    catalog,
-                    config.memory_limit_bytes,
-                    worker_addrs.len(),
-                );
                 #[cfg(feature = "test-utils")]
                 if let Some(pools) = &self.observed_pools {
                     let _ = pools.send(stages.coordinator_pool.clone());
@@ -854,7 +893,7 @@ impl Coordinator {
 
                 let credit_server =
                     if goose_vector::ScanByteBudget::current().requires_scan_credit() {
-                        self.register_credit_job(job_id, worker_addrs)?
+                        self.register_credit_job_for_host(&host, job_id, worker_addrs)?
                     } else {
                         None
                     };
@@ -1238,7 +1277,7 @@ impl Coordinator {
                 for try_idx in 0..MAX_COALESCE_GROUP_ATTEMPTS {
                     env.stages.check_aborted()?;
                     if try_idx > 0 {
-                        crate::DistributedGlobalContext::current().record_coalesce_retry();
+                        env.stages.distributed.record_coalesce_retry();
                         group_attempt = crate::cluster::next_distributed_job_id();
                         if let Some(store) = env.shuffle_store {
                             store.register_attempt(goose_vector::ShuffleSegmentId {

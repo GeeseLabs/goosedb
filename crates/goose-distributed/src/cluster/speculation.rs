@@ -93,19 +93,24 @@ struct State {
 }
 
 pub struct StageRace {
+    host: Arc<GlobalContext>,
     config: SpeculationConfig,
     created: Duration,
     state: Mutex<State>,
     changed: Condvar,
 }
 
-fn now() -> Duration {
-    Duration::from_nanos(GlobalContext::current().monotonic_ns())
-}
-
 impl StageRace {
+    fn now(&self) -> Duration {
+        Duration::from_nanos(self.host.monotonic_ns())
+    }
+
     /// `None` when a stage of `width` fragments can never satisfy the trigger.
-    pub fn new(config: SpeculationConfig, width: usize) -> Option<Arc<Self>> {
+    pub fn new(
+        host: Arc<GlobalContext>,
+        config: SpeculationConfig,
+        width: usize,
+    ) -> Option<Arc<Self>> {
         if !config.enabled || config.required_completions(width) >= width {
             return None;
         }
@@ -121,9 +126,11 @@ impl StageRace {
         })
         .take(width)
         .collect();
+        let created = Duration::from_nanos(host.monotonic_ns());
         Some(Arc::new(Self {
+            host,
             config,
-            created: now(),
+            created,
             state: Mutex::new(State {
                 shards,
                 completed: 0,
@@ -139,7 +146,7 @@ impl StageRace {
         let mut state = self.state.lock();
         let entry = &mut state.shards[shard];
         entry.phase = Phase::Alone(request);
-        entry.started = now();
+        entry.started = self.now();
         drop(state);
         self.changed.notify_all();
         Entrant {
@@ -233,7 +240,7 @@ impl StageRace {
                     state.shards.iter().filter_map(|s| s.completed).collect();
                 self.config.threshold(&mut durations)
             });
-            let now = now();
+            let now = self.now();
             let mut wake: Option<Duration> = None;
             let mut wake_at = |at: Duration| {
                 wake = Some(wake.map_or(at, |earlier| earlier.min(at)));
@@ -356,8 +363,9 @@ impl Entrant {
         if owned {
             state.completed += 1;
             if self.role == Role::Primary {
+                let now = self.race.now();
                 let entry = &mut state.shards[self.shard];
-                entry.completed = Some(now().saturating_sub(entry.started));
+                entry.completed = Some(now.saturating_sub(entry.started));
             }
         }
         drop(state);
