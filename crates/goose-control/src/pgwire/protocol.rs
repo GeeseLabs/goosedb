@@ -24,11 +24,13 @@ use bytes::BytesMut;
 use goose_ir::ErrorCode;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
+use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 use super::types::Column;
 use crate::ControlError;
 use crate::ErrorEnvelope;
+use crate::http_server::http_delay;
 use crate::http_server::http_timeout;
 use crate::http_server::timeout_after;
 
@@ -398,7 +400,19 @@ impl Wire {
         loop {
             let room = MAX_LOOKAHEAD_BYTES.saturating_sub(self.input.len());
             if room == 0 {
-                std::future::pending::<()>().await;
+                // Readiness can report a FIN behind unread data. Throttle repeated readable
+                // events without consuming the next frame or spinning on a live pipeline.
+                while let Ok(ready) = self
+                    .stream
+                    .ready(Interest::READABLE | Interest::ERROR)
+                    .await
+                {
+                    if ready.is_read_closed() || ready.is_error() {
+                        break;
+                    }
+                    http_delay(Duration::from_millis(50)).await;
+                }
+                return;
             }
             let take = room.min(buf.len());
             match self.stream.read(&mut buf[..take]).await {
