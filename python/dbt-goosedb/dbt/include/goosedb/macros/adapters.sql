@@ -61,6 +61,11 @@
 {%- endmacro %}
 
 
+{% macro goosedb__make_temp_relation(base_relation, suffix) %}
+  {{ return(default__make_temp_relation(base_relation, suffix ~ '_' ~ invocation_id | replace('-', ''))) }}
+{% endmacro %}
+
+
 {# `temporary` marks staging relations. The coordinator has no session temporaries, so outside
    the memory catalog these are ordinary tables that the materializations drop when done.
    OR REPLACE is used only for a table that exists. It is rejected where a dropped table left
@@ -68,7 +73,7 @@
 {% macro goosedb__create_table_as(temporary, relation, sql) -%}
   {%- set sql_header = config.get('sql_header', none) -%}
   {%- set grows = config.get('materialized') in ['incremental', 'snapshot'] and not temporary -%}
-  {%- set existing = load_cached_relation(relation) -%}
+  {%- set existing = none if temporary else load_cached_relation(relation) -%}
   {%- set contract = config.get('contract') -%}
   {%- set columns = '' -%}
   {%- if contract and contract.enforced and not temporary -%}

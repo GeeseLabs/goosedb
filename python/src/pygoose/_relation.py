@@ -19,13 +19,14 @@ from __future__ import annotations
 import atexit
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import count
 from threading import RLock
 from typing import TYPE_CHECKING, Any, TextIO
 
 from .dbapi import NotSupportedError
-from ._params import _SQL_TOKEN, _comment_end, _tokens, statements as _statements
+from ._params import _SQL_TOKEN, _comment_end, _source_tokens, _tokens, statements as _statements
 
 if TYPE_CHECKING:
     from ._stream import QueryResult, SchemaField
@@ -34,10 +35,6 @@ _OPTION_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _QUOTED_IDENT_RE = re.compile(r'^"(?:""|[^"])+"$')
 _PARAM_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
-_IDENT_SCAN_RE = re.compile(
-    r"""--[^\r\n]*|/\*|(?<!\w)[eE]'(?:\\.|''|[^'\\])*'|(?:'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`)|"""
-    r"""(?<![\w$])(?:\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)|[A-Za-z_][A-Za-z0-9_]*"""
-)
 
 _JOIN_KINDS = {
     "inner": "INNER JOIN",
@@ -297,6 +294,12 @@ def _table_fn_from(func: str, path: str | os.PathLike[str], options: Mapping[str
     return f"{func}({', '.join(args)})"
 
 
+def _sql_fragment(value: str, name: str) -> str:
+    """Terminate a possible line comment before appending SQL, including commas and parentheses."""
+    text = _validate_text(value, name).strip()
+    return text + "\n" if "--" in text.rpartition("\n")[2] else text
+
+
 def _normalize_exprs(
     exprs: tuple[Any, ...],
     method: str,
@@ -311,7 +314,7 @@ def _normalize_exprs(
         raise ValueError(f"{method}() requires at least one expression")
     result: list[str] = []
     for item in items:
-        result.append(_validate_text(item, f"{method}() expression").strip())
+        result.append(_sql_fragment(item, f"{method}() expression"))
     return tuple(result)
 
 
@@ -415,12 +418,8 @@ def _rename_sql_params(sql: str, mapping: Mapping[str, str]) -> str:
 def _merge_params(
     left_params: Mapping[str, Any],
     right_params: Mapping[str, Any],
-    right_sqls: Sequence[str],
-) -> tuple[dict[str, Any], list[str]]:
-    if not right_params:
-        return dict(left_params), list(right_sqls)
-    if not left_params:
-        return dict(right_params), list(right_sqls)
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Return the merged bindings and the renames needed in the right input."""
     merged = dict(left_params)
     used = set(merged) | set(right_params)
     rename: dict[str, str] = {}
@@ -441,41 +440,7 @@ def _merge_params(
         used.add(fresh)
         rename[key] = fresh
         merged[fresh] = value
-    if not rename:
-        return merged, list(right_sqls)
-    return merged, [_rename_sql_params(sql, rename) for sql in right_sqls]
-
-
-def _replace_unquoted_idents(sql: str, mapping: Mapping[str, str]) -> str:
-    if not mapping:
-        return sql
-    parts: list[str] = []
-    copied = 0
-    pos = 0
-    while match := _IDENT_SCAN_RE.search(sql, pos):
-        token = match.group()
-        pos = match.end()
-        if token == "/*":
-            pos = _comment_end(sql, pos)
-        elif token.startswith("--"):
-            continue
-        elif token.startswith("$") and token.endswith("$"):
-            end = sql.find(token, pos)
-            if end < 0:
-                break
-            pos = end + len(token)
-        elif token[0] in ("'", '"', "`") or (len(token) > 1 and token[0] in ("e", "E") and token[1] == "'"):
-            continue
-        else:
-            replacement = mapping.get(token)
-            if replacement is not None:
-                parts.append(sql[copied : match.start()])
-                parts.append(replacement)
-                copied = match.end()
-    if copied == 0:
-        return sql
-    parts.append(sql[copied:])
-    return "".join(parts)
+    return merged, rename
 
 
 def _has_top_level_as(expr: str) -> bool:
@@ -504,19 +469,25 @@ def _has_top_level_as(expr: str) -> bool:
     return False
 
 
-def _next_cte_index(ctes: Sequence[tuple[str, str]]) -> int:
-    highest = 0
-    for name, _ in ctes:
-        if name.startswith("_cte_"):
-            tail = name[5:]
-            if tail.isdigit():
-                highest = max(highest, int(tail))
-    return highest + 1
+@dataclass(frozen=True)
+class _Join:
+    left: _QuerySpec
+    right: _QuerySpec
+    operator: str
+    constraint: str | tuple[tuple[str, str], ...]
+    right_renames: Mapping[str, str]
+
+    def render(self, left: str, right: str) -> str:
+        constraint = self.constraint
+        if not isinstance(constraint, str):
+            constraint = "ON " + " AND ".join(f"{left}.{a} = {right}.{b}" for a, b in constraint)
+        source = f"{left} {self.operator} {right}"
+        return f"{source} {constraint}" if constraint else source
 
 
 @dataclass(frozen=True)
 class _QuerySpec:
-    ctes: tuple[tuple[str, str], ...] = ()
+    join: _Join | None = None
     from_clause: str = ""
     distinct: str | None = None
     select: tuple[str, ...] = ("*",)
@@ -530,7 +501,7 @@ class _QuerySpec:
     is_summary: bool = False
     depth: int = 0
 
-    def body_sql(self) -> str:
+    def body_sql(self, source: str | None = None) -> str:
         if self.is_raw:
             assert self.raw_sql is not None
             return self.raw_sql
@@ -548,7 +519,7 @@ class _QuerySpec:
         if self.distinct is not None:
             parts.append(self.distinct)
         parts.append(", ".join(self.select))
-        parts.append("FROM " + self.from_clause)
+        parts.append("FROM " + (source or self.from_clause))
         if self.where:
             if len(self.where) == 1:
                 parts.append("WHERE " + self.where[0])
@@ -564,12 +535,43 @@ class _QuerySpec:
             parts.append(f"OFFSET {self.offset}")
         return " ".join(parts)
 
+    def _fragments(self) -> Iterator[str]:
+        if self.join:
+            yield from self.join.left._fragments()
+            yield from self.join.right._fragments()
+            if isinstance(self.join.constraint, str):
+                yield self.join.constraint
+            else:
+                for pair in self.join.constraint:
+                    yield from pair
+        yield self.raw_sql or self.from_clause
+        yield self.distinct or ""
+        yield from self.select
+        yield from self.where
+        yield from self.group_by
+        yield from self.order_by
+
+    def _compile(self, names: Iterator[str]) -> tuple[list[str], str]:
+        join = self.join
+        if not join:
+            return [], self.body_sql()
+        ctes, left = join.left._compile(names)
+        right_ctes, right = join.right._compile(names)
+        ctes.extend(_rename_sql_params(sql, join.right_renames) for sql in right_ctes)
+        right = _rename_sql_params(right, join.right_renames)
+        a, b = next(names), next(names)
+        ctes.extend((f"{a} AS ({left})", f"{b} AS ({right})"))
+        return ctes, self.body_sql(join.render(a, b))
+
     def to_sql(self) -> str:
-        body = self.body_sql()
-        if not self.ctes:
-            return body
-        cte_sql = ", ".join(f"{name} AS ({sql})" for name, sql in self.ctes)
-        return f"WITH {cte_sql}\n{body}"
+        if not self.join:
+            return self.body_sql()
+        # Allocate names once for the whole join tree. Only generated references use them.
+        used = {token.strip('"`').lower() for sql in self._fragments() for token in _source_tokens(sql)
+                if token.startswith(("_", '"', "`"))}
+        candidates = (f"_cte_{i}" for i in count(1))
+        ctes, body = self._compile(name for name in candidates if name not in used)
+        return f"WITH {', '.join(ctes)}\n{body}"
 
     def wrapped(self) -> _QuerySpec:
         if self.is_summary:
@@ -579,8 +581,7 @@ class _QuerySpec:
             )
         alias = f"_q{self.depth + 1}"
         return _QuerySpec(
-            ctes=self.ctes,
-            from_clause=f"({self.body_sql()}) AS {alias}",
+            from_clause=f"({self.to_sql()}) AS {alias}",
             select=("*",),
             depth=self.depth + 1,
         )
@@ -611,7 +612,7 @@ class GroupedRelation:
         pos = _normalize_exprs(aggs, "agg", allow_empty=bool(named_aggs))
         extra: list[str] = []
         for col, expr in named_aggs.items():
-            extra.append(f"{_validate_text(expr, f'agg({col}=...)').strip()} AS {_quote_ident(col)}")
+            extra.append(f"{_sql_fragment(expr, f'agg({col}=...)')} AS {_quote_ident(col)}")
         agg_items = pos + tuple(extra)
         if not agg_items:
             raise ValueError("agg() requires at least one aggregate expression")
@@ -662,7 +663,7 @@ class Relation:
         stmts = _statements(text)
         if len(stmts) != 1 or not stmts[0].strip():
             raise ValueError("relation() expects a single non-empty SQL statement")
-        body = stmts[0].strip()
+        body = _sql_fragment(stmts[0], "SQL")
         return cls(
             session,
             _QuerySpec(is_raw=True, raw_sql=body),
@@ -691,12 +692,13 @@ class Relation:
 
     def filter(self, predicate: str, params: Any = None) -> Relation:
         """Filter rows matching the SQL boolean predicate."""
-        pred = _validate_text(predicate, "filter() predicate").strip()
+        pred = _sql_fragment(predicate, "filter() predicate")
         extra = _normalize_params(params, sql=pred)
         spec = self._spec
         if not spec.is_plain_star():
             spec = spec.wrapped()
-        merged_params, (pred,) = _merge_params(self._params, extra, (pred,))
+        merged_params, rename = _merge_params(self._params, extra)
+        pred = _rename_sql_params(pred, rename)
         return Relation(self._session, replace(spec, where=spec.where + (pred,)), merged_params)
 
     def where(self, predicate: str, params: Any = None) -> Relation:
@@ -715,7 +717,7 @@ class Relation:
         if not combined:
             raise ValueError("with_columns() requires at least one column expression")
         additions = tuple(
-            f"{_validate_text(expr, f'with_columns({name}=...)').strip()} AS {_quote_ident(name)}"
+            f"{_sql_fragment(expr, f'with_columns({name}=...)')} AS {_quote_ident(name)}"
             for name, expr in combined.items()
         )
         spec = self._spec
@@ -803,52 +805,12 @@ class Relation:
             if on is None and (left_on is None or right_on is None):
                 raise ValueError("Non-cross join requires on or both left_on and right_on")
 
-        # Merge bound SQL parameters cleanly without colliding names/positions.
-        right_cte_bodies = [body for _, body in other._spec.ctes]
-        right_body = other._spec.body_sql()
-        merged_params, rewritten = _merge_params(
-            self._params, other._params, [*right_cte_bodies, right_body]
-        )
-        rewritten_right_ctes = [
-            (name, body) for (name, _), body in zip(other._spec.ctes, rewritten[:-1])
-        ]
-        rewritten_right_body = rewritten[-1]
-
-        # Hoist left & right CTEs with collision-free internal names.
-        ctes: list[tuple[str, str]] = list(self._spec.ctes)
-        next_idx = _next_cte_index(ctes)
-
-        left_names = {name for name, _ in ctes}
-        cte_rename: dict[str, str] = {}
-        for name, body in rewritten_right_ctes:
-            target = name
-            if target in left_names:
-                target = f"_cte_{next_idx}"
-                next_idx += 1
-                cte_rename[name] = target
-            left_names.add(target)
-            ctes.append((target, _replace_unquoted_idents(body, cte_rename)))
-        rewritten_right_body = _replace_unquoted_idents(rewritten_right_body, cte_rename)
-
-        next_idx = max(next_idx, _next_cte_index(ctes))
-        left_alias = f"_cte_{next_idx}"
-        right_alias = f"_cte_{next_idx + 1}"
-        ctes.append((left_alias, self._spec.body_sql()))
-        ctes.append((right_alias, rewritten_right_body))
-
         constraint = self._build_join_constraint(
-            left_alias, right_alias, is_cross=is_cross, on=on, left_on=left_on, right_on=right_on
+            is_cross=is_cross, on=on, left_on=left_on, right_on=right_on
         )
-        from_clause = (
-            f"{left_alias} {join_sql} {right_alias}"
-            if not constraint
-            else f"{left_alias} {join_sql} {right_alias} {constraint}"
-        )
-        return Relation(
-            session,
-            _QuerySpec(ctes=tuple(ctes), from_clause=from_clause),
-            merged_params,
-        )
+        merged_params, rename = _merge_params(self._params, other._params)
+        join = _Join(self._spec, other._spec, join_sql, constraint, rename)
+        return Relation(session, _QuerySpec(join=join), merged_params)
 
     def _resolve_join_session(self, other: Relation) -> Any:
         if self._session is other._session:
@@ -861,14 +823,12 @@ class Relation:
 
     @staticmethod
     def _build_join_constraint(
-        left_alias: str,
-        right_alias: str,
         *,
         is_cross: bool,
         on: str | Sequence[str] | Mapping[str, str] | None,
         left_on: str | Sequence[str] | None,
         right_on: str | Sequence[str] | None,
-    ) -> str:
+    ) -> str | tuple[tuple[str, str], ...]:
         if is_cross:
             return ""
         if left_on is not None or right_on is not None:
@@ -876,21 +836,13 @@ class Relation:
             r_cols = [right_on] if isinstance(right_on, str) else list(right_on or ())
             if not l_cols or len(l_cols) != len(r_cols):
                 raise ValueError("left_on and right_on must be non-empty and have the same length")
-            preds = [
-                f"{left_alias}.{_quote_ident(left)} = {right_alias}.{_quote_ident(right)}"
-                for left, right in zip(l_cols, r_cols)
-            ]
-            return "ON " + " AND ".join(preds)
+            return tuple((_quote_ident(a), _quote_ident(b)) for a, b in zip(l_cols, r_cols))
         if isinstance(on, Mapping):
             if not on:
                 raise ValueError("join() on mapping must be non-empty")
-            preds = [
-                f"{left_alias}.{_quote_ident(left)} = {right_alias}.{_quote_ident(right)}"
-                for left, right in on.items()
-            ]
-            return "ON " + " AND ".join(preds)
+            return tuple((_quote_ident(a), _quote_ident(b)) for a, b in on.items())
         if isinstance(on, str):
-            text = _validate_text(on, "join() on").strip()
+            text = _sql_fragment(on, "join() on")
             if _SIMPLE_IDENT_RE.fullmatch(text):
                 return f"USING ({_quote_ident(text)})"
             if _QUOTED_IDENT_RE.fullmatch(text):
@@ -954,10 +906,10 @@ class Relation:
         """Return a lazy column statistics summary using GooseDB SUMMARIZE."""
         if self._spec.is_summary:
             return self
-        summary_body = f"SUMMARIZE ({self._spec.body_sql()}) AS _goose_summary"
+        summary_body = f"SUMMARIZE ({self._spec.to_sql()}) AS _goose_summary"
         return Relation(
             self._session,
-            _QuerySpec(ctes=self._spec.ctes, is_summary=True, raw_sql=summary_body),
+            _QuerySpec(is_summary=True, raw_sql=summary_body),
             self._params,
         )
 

@@ -132,23 +132,26 @@
 {% endmacro %}
 
 
-{# The derived table exposes only key aliases, so key expressions in the join condition refer to
-   the target. Rows whose predicate is null are kept, as a DELETE would keep them. #}
+{# Evaluate key expressions in separate scopes before correlating the two projections. #}
 {% macro goosedb__replace_matching_rows(target, source, keys, dest_columns, predicates, null_safe=false) -%}
   {%- set insert = goosedb__insert_columns(target, dest_columns) -%}
+  {%- set prefix = '__dbt_key_' ~ (invocation_id | replace('-', '')) ~ '_' -%}
+  {%- set projection = [] -%}
+  {%- for key in keys -%}
+    {%- do projection.append(key ~ ' as ' ~ prefix ~ loop.index) -%}
+  {%- endfor -%}
   insert overwrite {{ target }} ({{ insert.columns }})
   select {{ insert.columns }}
-  from {{ target }} as DBT_INTERNAL_DEST
+  from (select *, {{ projection | join(', ') }} from {{ target }}) as DBT_INTERNAL_DEST
   where not exists (
     select 1
     from (
-      select distinct
-        {%- for key in keys %} {{ key }} as __dbt_key_{{ loop.index }}{{ ',' if not loop.last }}{% endfor %}
+      select distinct {{ projection | join(', ') }}
       from {{ source }} as DBT_INTERNAL_SOURCE
     ) as __dbt_keys
     where
       {%- for key in keys %}
-      __dbt_keys.__dbt_key_{{ loop.index }} {{ 'is not distinct from' if null_safe else '=' }} ({{ key }}){{ ' and' if not loop.last }}
+      __dbt_keys.{{ prefix }}{{ loop.index }} {{ 'is not distinct from' if null_safe else '=' }} DBT_INTERNAL_DEST.{{ prefix }}{{ loop.index }}{{ ' and' if not loop.last }}
       {%- endfor %}
   )
   {%- if predicates %}

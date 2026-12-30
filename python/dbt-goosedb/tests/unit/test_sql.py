@@ -86,17 +86,6 @@ def writes(statements):
     ("materialized='incremental'", {},
      ['create table "lake"."main"."m" as ( select * from ( select 1 as id ) as __dbt_source '
       'union all select null, null where false )']),
-    ("materialized='incremental'", {"tables": ["m"]},
-     ['create table "lake"."main"."m__dbt_tmp" as ( select 1 as id )',
-      'insert into "lake"."main"."m" ("id", "Name") select "id", "Name" from "lake"."main"."m__dbt_tmp"',
-      'drop table if exists "lake"."main"."m__dbt_tmp" purge']),
-    ("materialized='incremental', unique_key='id'", {"tables": ["m", "m__dbt_tmp"]},
-     ['create or replace table "lake"."main"."m__dbt_tmp" as ( select 1 as id )',
-      'insert overwrite "lake"."main"."m" ("id", "Name") select "id", "Name" from "lake"."main"."m" '
-      'as DBT_INTERNAL_DEST where not exists ( select 1 from ( select distinct id as __dbt_key_1 from '
-      '"lake"."main"."m__dbt_tmp" as DBT_INTERNAL_SOURCE ) as __dbt_keys where '
-      '__dbt_keys.__dbt_key_1 = (id) ) union all select "id", "Name" from "lake"."main"."m__dbt_tmp"',
-      'drop table if exists "lake"."main"."m__dbt_tmp" purge']),
 ])
 def test_materializations(dbt, config, state, expected):
     model = "{{ config(" + config + ") }} select 1 as id"
@@ -104,6 +93,51 @@ def test_materializations(dbt, config, state, expected):
     assert result.success, result.exception or [r.message for r in result.result]
     assert writes(statements) == expected
     assert not {"begin", "commit", "rollback"} & {s.strip("; ").lower() for s in statements}
+
+
+@pytest.mark.parametrize("key", [None, "__dbt_key_1"])
+def test_incremental_staging_and_key_scope(dbt, tmp_path, key):
+    model = "{{ config(materialized='incremental', unique_key=" + repr(key) + ") }} select 1 as __dbt_key_1"
+    columns = [("__dbt_key_1", "BIGINT", True, False)]
+    result, statements = dbt("run", files={"models/m.sql": model}, tables=["m", "m__dbt_tmp"],
+                             replies=[("describe", (DESCRIBE, columns))])
+    assert result.success, result.exception or [r.message for r in result.result]
+    run = json.loads((tmp_path / "target/run_results.json").read_text())
+    suffix = run["metadata"]["invocation_id"].replace("-", "")
+    stage = f'"lake"."main"."m__dbt_tmp_{suffix}"'
+    create, insert, drop = writes(statements)
+    assert create == f"create table {stage} as ( select 1 as __dbt_key_1 )"
+    assert drop == f"drop table if exists {stage} purge"
+    assert insert.endswith(f'select "__dbt_key_1" from {stage}')
+    if key:
+        alias = f"__dbt_key_{suffix}_1"
+        assert insert.count(f"{key} as {alias}") == 2
+        assert f"__dbt_keys.{alias} = DBT_INTERNAL_DEST.{alias}" in insert
+    else:
+        assert insert.startswith('insert into "lake"."main"."m" ("__dbt_key_1")')
+
+
+def test_snapshot_reactivation(dbt, tmp_path):
+    (tmp_path / "snapshots").mkdir()
+    snapshot = """
+    {% snapshot history %}
+    {{ config(target_schema='main', unique_key='id', strategy='timestamp', updated_at='at',
+              invalidate_hard_deletes=true) }}
+    select id, at from events
+    {% endsnapshot %}
+    """
+    columns = [(name, dtype, True, False) for name, dtype in [
+        ("id", "BIGINT"), ("at", "TIMESTAMP"), ("dbt_scd_id", "VARCHAR"),
+        ("dbt_valid_from", "TIMESTAMP"), ("dbt_valid_to", "TIMESTAMP"), ("dbt_updated_at", "TIMESTAMP")]]
+    result, statements = dbt("snapshot", files={"snapshots/history.sql": snapshot}, tables=["history"],
+                             replies=[("describe", (DESCRIBE, columns))])
+    assert result.success, result.exception or [r.message for r in result.result]
+    merge, = [s for s in statements if s.startswith("insert overwrite")]
+    assert 'present."dbt_valid_to" is null' in merge
+    assert "coalesce(history.is_open, 0) = 0" in merge
+    assert 'then added."dbt_scd_id" else md5(' in merge
+    run = json.loads((tmp_path / "target/run_results.json").read_text())
+    assert run["metadata"]["invocation_id"] in merge
 
 
 def test_failed_check_keeps_the_table(dbt):
