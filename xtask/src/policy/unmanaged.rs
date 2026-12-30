@@ -16,23 +16,23 @@
 
 use std::collections::BTreeSet;
 
-use super::allowlists::MANAGED_CRATES;
-use super::allowlists::MANAGED_HARNESS;
-use super::allowlists::RUNTIME_ADAPTERS;
-use super::allowlists::Ratchet;
-use super::allowlists::TEST_WALL_CLOCK_SLEEP_ALLOWLIST;
-use super::allowlists::UNMANAGED_ALLOWLIST;
-use super::tokens::Imports;
-use super::tokens::Token;
-use super::tokens::after_pair;
-use super::tokens::call_open;
-use super::tokens::inert_macro_end;
-use super::tokens::is_async_test_attribute;
-use super::tokens::is_word;
-use super::tokens::source_violation;
-use super::tokens::starts_with;
-use super::tokens::text_at;
-use super::tokens::use_item_end;
+use crate::policy::allowlists::MANAGED_CRATES;
+use crate::policy::allowlists::MANAGED_HARNESS;
+use crate::policy::allowlists::RUNTIME_ADAPTERS;
+use crate::policy::allowlists::Ratchet;
+use crate::policy::allowlists::TEST_WALL_CLOCK_SLEEP_ALLOWLIST;
+use crate::policy::allowlists::UNMANAGED_ALLOWLIST;
+use crate::policy::tokens::Imports;
+use crate::policy::tokens::Token;
+use crate::policy::tokens::after_pair;
+use crate::policy::tokens::call_open;
+use crate::policy::tokens::inert_macro_end;
+use crate::policy::tokens::is_async_test_attribute;
+use crate::policy::tokens::is_word;
+use crate::policy::tokens::source_violation;
+use crate::policy::tokens::starts_with;
+use crate::policy::tokens::text_at;
+use crate::policy::tokens::use_item_end;
 
 /// A host service that a simulation runtime cannot replay unless it is read through
 /// `GlobalContext`, the cooperative morsel pool, or the simulation runtime.

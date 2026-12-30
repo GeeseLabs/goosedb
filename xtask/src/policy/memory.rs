@@ -16,18 +16,18 @@
 
 use std::collections::BTreeSet;
 
-use super::allowlists::DISCARDED_RESERVATION_ALLOWLIST;
-use super::allowlists::Ratchet;
-use super::allowlists::SPILL_DATA_POOL_CHARGE_ALLOWLIST;
-use super::tokens::Imports;
-use super::tokens::Token;
-use super::tokens::after_pair;
-use super::tokens::call_open;
-use super::tokens::inert_macro_end;
-use super::tokens::source_violation;
-use super::tokens::starts_with;
-use super::tokens::text_at;
-use super::tokens::use_item_end;
+use crate::policy::allowlists::DISCARDED_RESERVATION_ALLOWLIST;
+use crate::policy::allowlists::Ratchet;
+use crate::policy::allowlists::SPILL_DATA_POOL_CHARGE_ALLOWLIST;
+use crate::policy::tokens::Imports;
+use crate::policy::tokens::Token;
+use crate::policy::tokens::after_pair;
+use crate::policy::tokens::call_open;
+use crate::policy::tokens::inert_macro_end;
+use crate::policy::tokens::source_violation;
+use crate::policy::tokens::starts_with;
+use crate::policy::tokens::text_at;
+use crate::policy::tokens::use_item_end;
 
 pub const DISCARDED_RESERVATIONS: Ratchet<'_> = Ratchet {
     name: "DISCARDED_RESERVATION_ALLOWLIST",

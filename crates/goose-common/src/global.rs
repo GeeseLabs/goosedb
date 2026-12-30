@@ -1228,8 +1228,8 @@ pub mod runtime {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicU64;
 
-    pub use super::Slot;
-    pub use super::simulation::*;
+    pub use crate::global::Slot;
+    pub use crate::global::simulation::*;
 
     /// Each downstream type selects one field at compile time. The host cannot
     /// depend on the crates that define those concrete types.
@@ -1252,15 +1252,15 @@ pub mod runtime {
 
     #[derive(Default)]
     pub struct GlobalServices {
-        pub(super) limits: OnceLock<RuntimeLimits>,
+        pub(crate) limits: OnceLock<RuntimeLimits>,
         pub io: Slot,
         pub exec: Slot,
-        pub(super) next_id: AtomicU64,
+        pub(crate) next_id: AtomicU64,
     }
 
     #[derive(Default)]
     pub struct InstanceServices {
-        pub(super) runtime: Arc<GlobalServices>,
+        pub(crate) runtime: Arc<GlobalServices>,
         pub io: Slot,
         pub exec: Slot,
         pub scheduler: Slot,
@@ -1276,7 +1276,7 @@ pub mod runtime {
     }
 
     impl InstanceServices {
-        pub(super) fn fork(&self) -> Self {
+        pub(crate) fn fork(&self) -> Self {
             Self {
                 runtime: self.runtime.clone(),
                 ..Self::default()

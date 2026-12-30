@@ -17,19 +17,19 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::allowlists::CORE_NET_ALLOWLIST;
-use super::allowlists::Ratchet;
-use super::tokens::Imports;
-use super::tokens::Token;
-use super::tokens::after_pair;
-use super::tokens::cfg_arguments;
-use super::tokens::inert_macro_end;
-use super::tokens::is_word;
-use super::tokens::rust_tokens;
-use super::tokens::source_violation;
-use super::tokens::starts_with;
-use super::tokens::test_cfg;
-use super::tokens::text_at;
+use crate::policy::allowlists::CORE_NET_ALLOWLIST;
+use crate::policy::allowlists::Ratchet;
+use crate::policy::tokens::Imports;
+use crate::policy::tokens::Token;
+use crate::policy::tokens::after_pair;
+use crate::policy::tokens::cfg_arguments;
+use crate::policy::tokens::inert_macro_end;
+use crate::policy::tokens::is_word;
+use crate::policy::tokens::rust_tokens;
+use crate::policy::tokens::source_violation;
+use crate::policy::tokens::starts_with;
+use crate::policy::tokens::test_cfg;
+use crate::policy::tokens::text_at;
 
 pub fn has_string_error(tokens: &[Token<'_>]) -> bool {
     if !starts_with(tokens, &["Result", "<"]) {
