@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::RefCell;
-use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
@@ -60,9 +58,9 @@ impl ControlPlane {
         let refreshed = {
             let staged = staged.clone();
             let tables = Arc::clone(&tables);
-            refresh_tables(tables.len(), remote, move |index| {
+            refresh_tables(tables.len(), remote, self.tenant(), move |index, probes| {
                 let previous = &tables[index];
-                let fresh = staged.refresh_source(previous)?;
+                let fresh = staged.refresh_source(previous, Some(probes))?;
                 let record = fresh.as_ref().unwrap_or(previous);
                 let credentials = record.storage_credentials();
                 if !credentials.is_empty() {
@@ -119,39 +117,15 @@ impl goose_ir::runtime::Service for RefreshHelpers {
 
 struct RefreshHelpers(Arc<Semaphore>);
 
-thread_local! {
-    static PROBE_LIMIT: RefCell<Option<Arc<Semaphore>>> = const { RefCell::new(None) };
-}
-
-/// Makes the listings and version probes issued from this thread share `limit` until dropped.
-struct ProbeScope(Option<Arc<Semaphore>>, PhantomData<*mut ()>);
-
-impl ProbeScope {
-    fn enter(limit: Arc<Semaphore>) -> Self {
-        Self(PROBE_LIMIT.replace(Some(limit)), PhantomData)
-    }
-}
-
-impl Drop for ProbeScope {
-    fn drop(&mut self) {
-        PROBE_LIMIT.set(self.0.take());
-    }
-}
-
-/// The limit of the enclosing refresh, or a new one for a caller outside of any refresh.
 fn probe_limit() -> Arc<Semaphore> {
-    PROBE_LIMIT
-        .with_borrow(Clone::clone)
-        .unwrap_or_else(|| Arc::new(Semaphore::new(stamp_probe_concurrency())))
+    Arc::new(Semaphore::new(stamp_probe_concurrency()))
 }
 
-/// Waits for the permit of one listing. Release it before probing versions, which take their
-/// own permits.
-fn listing_permit() -> OwnedSemaphorePermit {
-    let limit = probe_limit();
-    match Arc::clone(&limit).try_acquire_owned(1) {
+/// Release the listing permit before probing versions, which take their own permits.
+fn listing_permit(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    match limit.clone().try_acquire_owned(1) {
         Some(permit) => permit,
-        None => goose_io::run_io(limit.acquire_owned(1)),
+        None => goose_io::run_io(limit.clone().acquire_owned(1)),
     }
 }
 
@@ -165,14 +139,15 @@ struct Progress<T> {
 struct RefreshPass<T, F> {
     refresh: F,
     probes: Arc<Semaphore>,
+    tenant: goose_ir::TenantTag,
     progress: Mutex<Progress<T>>,
     settled: Condvar,
 }
 
-impl<T, F: Fn(usize) -> exn::Result<T, ControlError>> RefreshPass<T, F> {
+impl<T, F: Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError>> RefreshPass<T, F> {
     /// Refreshes unclaimed tables until none remain or one fails.
     fn run(&self) {
-        let _probes = ProbeScope::enter(Arc::clone(&self.probes));
+        let _tenant = self.tenant.enter();
         loop {
             let index = {
                 let mut progress = self.progress.lock();
@@ -183,7 +158,7 @@ impl<T, F: Fn(usize) -> exn::Result<T, ControlError>> RefreshPass<T, F> {
                 progress.running += 1;
                 progress.next - 1
             };
-            let outcome = catch_unwind(AssertUnwindSafe(|| (self.refresh)(index)));
+            let outcome = catch_unwind(AssertUnwindSafe(|| (self.refresh)(index, &self.probes)));
             let mut progress = self.progress.lock();
             progress.stopped |= !matches!(outcome, Ok(Ok(_)));
             progress.outcomes[index] = Some(outcome);
@@ -204,11 +179,13 @@ impl<T, F: Fn(usize) -> exn::Result<T, ControlError>> RefreshPass<T, F> {
 pub fn refresh_tables<T: Send + 'static>(
     count: usize,
     workers: usize,
-    refresh: impl Fn(usize) -> exn::Result<T, ControlError> + Send + Sync + 'static,
+    tenant: goose_ir::TenantTag,
+    refresh: impl Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError> + Send + Sync + 'static,
 ) -> exn::Result<Vec<T>, ControlError> {
     let pass = Arc::new(RefreshPass {
         refresh,
-        probes: Arc::new(Semaphore::new(stamp_probe_concurrency())),
+        probes: probe_limit(),
+        tenant,
         progress: Mutex::new(Progress {
             next: 0,
             running: 0,
@@ -279,12 +256,13 @@ pub(crate) fn metadata_stamp(location: &Path) -> exn::Result<(String, u64, u64),
     file_stamp(path)
 }
 pub(crate) fn metadata_stamp_location(
+    probes: Option<&Arc<Semaphore>>,
     location: &str,
     store: Option<&Arc<dyn goose_io::ObjectStore>>,
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<(String, u64, u64)>, ControlError> {
     if goose_io::is_remote_uri(location) {
-        let _permit = listing_permit();
+        let _permit = probes.map(listing_permit);
         let meta_key = if location.trim_end_matches('/').ends_with(".json") {
             location.to_owned()
         } else {
@@ -347,7 +325,15 @@ pub(crate) fn parquet_location_stamps(
     locations: &[String],
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
-    location_stamps(locations, |first| {
+    parquet_stamps_with_limit(None, locations, credentials)
+}
+
+pub(crate) fn parquet_stamps_with_limit(
+    probes: Option<&Arc<Semaphore>>,
+    locations: &[String],
+    credentials: &goose_io::credentials::StorageCredentials,
+) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
+    location_stamps_with_limit(probes, locations, |first| {
         goose_io::open_store_for_location(first, credentials.clone()).map_err(ControlError::from_io)
     })
 }
@@ -358,13 +344,25 @@ pub fn location_stamps(
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
+    location_stamps_with_limit(None, locations, open_store)
+}
+
+pub fn location_stamps_with_limit(
+    probes: Option<&Arc<Semaphore>>,
+    locations: &[String],
+    open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
+) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
     let remote: Vec<String> = locations
         .iter()
         .filter(|loc| goose_io::is_remote_uri(loc))
         .cloned()
         .collect();
     let versions = match remote.first() {
-        Some(first) => object_versions(open_store(first)?, remote),
+        Some(first) => object_versions(
+            probes.cloned().unwrap_or_else(probe_limit),
+            open_store(first)?,
+            remote,
+        ),
         None => Vec::new(),
     };
     let mut versions = versions.into_iter();
@@ -390,10 +388,10 @@ pub fn location_stamps(
 /// holds a permit of [`probe_limit`], so a dataset of many files waits for a few round trips
 /// instead of one per file and tables refreshed together stay within one limit.
 fn object_versions(
+    limit: Arc<Semaphore>,
     store: Arc<dyn goose_io::ObjectStore>,
     locations: Vec<String>,
 ) -> Vec<ObjectVersion> {
-    let limit = probe_limit();
     let window = stamp_probe_concurrency();
     goose_io::run_io(async move {
         let (store, limit) = (&store, &limit);
@@ -489,6 +487,7 @@ impl ControlCatalog {
     pub(crate) fn refresh_source(
         &self,
         r: &TableRecord,
+        probes: Option<&Arc<Semaphore>>,
     ) -> exn::Result<Option<TableRecord>, ControlError> {
         match &r.registration {
             Registration::Other
@@ -505,11 +504,11 @@ impl ControlCatalog {
                     .any(|loc| goose_io::is_remote_uri(loc) || goose_io::contains_glob(loc))
                 {
                     let expanded = {
-                        let _permit = listing_permit();
+                        let _permit = probes.map(listing_permit);
                         goose_io::expand_parquet_locations(roots, credentials)
                             .map_err(ControlError::from_io)?
                     };
-                    let current = parquet_location_stamps(&expanded, credentials)?;
+                    let current = parquet_stamps_with_limit(probes, &expanded, credentials)?;
                     if current.is_some() && current == *files {
                         return Ok(None);
                     }
@@ -519,6 +518,7 @@ impl ControlCatalog {
                             roots.clone(),
                             credentials.clone(),
                             r.sink_options.clone(),
+                            probes,
                         )
                         .map(Some);
                 }
@@ -559,13 +559,23 @@ impl ControlCatalog {
                 } else {
                     None
                 };
-                let current_stamp =
-                    metadata_stamp_location(&r.location, probe_store.as_ref(), credentials)?;
+                let current_stamp = metadata_stamp_location(
+                    probes,
+                    &r.location,
+                    probe_store.as_ref(),
+                    credentials,
+                )?;
                 if current_stamp.is_some() && current_stamp == *metadata {
                     return Ok(None);
                 }
-                self.register_iceberg_location(&r.name, &r.location, None, credentials.clone())
-                    .map(Some)
+                self.register_iceberg_with_limit(
+                    &r.name,
+                    &r.location,
+                    None,
+                    credentials.clone(),
+                    probes,
+                )
+                .map(Some)
             }
         }
     }

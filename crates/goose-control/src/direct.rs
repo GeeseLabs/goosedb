@@ -91,8 +91,9 @@ impl ControlPlane {
         }
         let control = self.clone();
         spawn_blocking(move || {
+            let _context = control.global.enter();
             let _maintain = WorkloadClass::Maintain
-                .scheduling_tenant(&goose_ir::TenantTag::current())
+                .scheduling_tenant(&control.tenant())
                 .enter();
             let busy = || {
                 control.is_draining()
@@ -215,7 +216,7 @@ impl ControlPlane {
                 break read;
             }
         };
-        let _active = snapshot.cluster.begin_query();
+        let _active = snapshot.cluster.begin_query_for(snapshot.tenant());
         let table = match snapshot.resolve_catalog_table(name) {
             Ok(table) => table,
             Err(err) if err.code == ErrorCode::TableNotFound => {
@@ -808,7 +809,7 @@ impl ControlPlane {
         let unpinned_names: Vec<String> = unpinned.iter().map(|r| r.name.clone()).collect();
         let mut refreshed = Vec::new();
         for record in &unpinned {
-            match staged.refresh_source(record) {
+            match staged.refresh_source(record, None) {
                 Ok(Some(fresh)) => {
                     refreshed.push((
                         record.location.clone(),

@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goose_ir::GlobalContext;
+use goose_ir::TenantTag;
 use parking_lot::Mutex;
 
 use super::CANCELLED;
@@ -165,21 +167,14 @@ impl QueryExecutionPool {
         }
     }
 
-    pub(super) fn submit(
-        &self,
-        job_id: Option<String>,
-        task: impl FnOnce() + Send + 'static,
-    ) -> Result<(), std::io::Error> {
-        self.submit_with_class(job_id, WorkloadClass::Interactive, task)
-    }
-
     pub(super) fn submit_with_class(
         &self,
         job_id: Option<String>,
         class: WorkloadClass,
+        tenant: TenantTag,
         task: impl FnOnce() + Send + 'static,
     ) -> Result<(), std::io::Error> {
-        let sched_tenant = class.scheduling_tenant(&goose_ir::TenantTag::current());
+        let sched_tenant = class.scheduling_tenant(&tenant);
         let mut q = self.state.queue.lock();
         q.next_seq = q.next_seq.wrapping_add(1);
         let seq = q.next_seq;
@@ -189,7 +184,10 @@ impl QueryExecutionPool {
             job_id,
             class,
             sched_tenant,
-            run: Box::new(task),
+            run: Box::new(move || {
+                let _tenant = tenant.enter();
+                task();
+            }),
         });
         let demand = q.runnable_demand(self.state.max_workers);
         let should_spawn = q.live_workers < self.state.max_workers && demand > q.live_workers;
@@ -254,10 +252,11 @@ impl QueryExecutionPool {
     pub(super) fn acquire_sync_slot_with_class(
         &self,
         class: WorkloadClass,
+        tenant: &TenantTag,
         flag: Option<&AtomicBool>,
         deadline: goose_vector::QueryDeadline,
     ) -> exn::Result<SyncExecSlotGuard, ControlError> {
-        let sched_tenant = class.scheduling_tenant(&goose_ir::TenantTag::current());
+        let sched_tenant = class.scheduling_tenant(tenant);
         let mut q = self.state.queue.lock();
         q.sync_waiters = q.sync_waiters.saturating_add(1);
         q.clock.activate(&sched_tenant);
@@ -354,70 +353,59 @@ impl Drop for QueryExecutionPool {
     }
 }
 
-fn control_cancel_pool() -> &'static QueryExecutionPool {
-    static POOL: std::sync::OnceLock<QueryExecutionPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| QueryExecutionPool::named(4, "goose-control-cancel"))
+/// A control queue with a bounded worker count and its own host context. Dropping the
+/// last handle closes the queue and wakes workers to drain accepted tasks.
+pub(crate) struct ControlPool {
+    global: Arc<GlobalContext>,
+    pool: QueryExecutionPool,
 }
 
-fn control_io_pool() -> &'static QueryExecutionPool {
-    static POOL: std::sync::OnceLock<QueryExecutionPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| QueryExecutionPool::named(8, "goose-control-io"))
-}
+impl ControlPool {
+    pub(crate) fn cancel(global: &Arc<GlobalContext>) -> Arc<Self> {
+        Arc::new(Self {
+            global: global.clone(),
+            pool: QueryExecutionPool::named(4, "goose-control-cancel"),
+        })
+    }
 
-async fn run_on_pool<F, T>(pool: &'static QueryExecutionPool, run: F) -> Result<T, &'static str>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-    let (tx, mut rx) = asyncband::mpsc::bounded::<Result<T, &'static str>>(1);
-    if pool
-        .submit(None, move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _tenant = tenant.enter();
+    pub(crate) fn io(global: &Arc<GlobalContext>) -> Arc<Self> {
+        Arc::new(Self {
+            global: global.clone(),
+            pool: QueryExecutionPool::named(8, "goose-control-io"),
+        })
+    }
+
+    fn dispatch(
+        &self,
+        tenant: TenantTag,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let global = self.global.clone();
+        self.pool
+            .submit_with_class(None, WorkloadClass::Interactive, tenant, move || {
                 let _context = global.enter();
-                run()
-            }))
-            .map_err(|_| "control task panicked");
+                run();
+            })
+    }
+
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        tenant: TenantTag,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, &'static str> {
+        let (tx, mut rx) = asyncband::mpsc::bounded(1);
+        self.dispatch(tenant, move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .map_err(|_| "control task panicked");
             let _ = tx.try_send(outcome);
         })
-        .is_err()
-    {
-        return Err("control worker spawn failed");
+        .map_err(|_| "control worker spawn failed")?;
+        rx.recv().await.map_err(|_| "control task cancelled")?
     }
-    rx.recv()
-        .await
-        .map_err(|_| "control task cancelled")
-        .and_then(|res| res)
-}
 
-pub(crate) async fn spawn_control_cancel<F, T>(run: F) -> Result<T, &'static str>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    run_on_pool(control_cancel_pool(), run).await
-}
-
-pub(crate) async fn spawn_control_io_blocking<F, T>(run: F) -> Result<T, &'static str>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    run_on_pool(control_io_pool(), run).await
-}
-
-pub(crate) fn submit_control_cancel(run: impl FnOnce() + Send + 'static) {
-    let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-    if let Err(err) = control_cancel_pool().submit(None, move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _tenant = tenant.enter();
-            let _context = global.enter();
-            run();
-        }));
-    }) {
-        log::warn!("Failed to schedule background control cancellation: {err}");
+    pub(crate) fn submit(&self, tenant: TenantTag, run: impl FnOnce() + Send + 'static) {
+        if let Err(err) = self.dispatch(tenant, run) {
+            log::warn!("Failed to schedule background control cancellation: {err}");
+        }
     }
 }

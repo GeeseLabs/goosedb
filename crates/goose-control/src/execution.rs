@@ -88,8 +88,8 @@ impl ControlPlane {
         job_id: Option<&str>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = self.global.enter();
-        let _tenant = self.enter_tenant();
-        let caller_tenant = goose_ir::TenantTag::current();
+        let caller_tenant = self.tenant();
+        let _tenant = caller_tenant.enter();
         self.validate_stateless_sql(sql)?;
         let (session_read_only, sandbox) = {
             let session = self.catalog.read_session();
@@ -135,7 +135,7 @@ impl ControlPlane {
         let _scan_scope = scan_budget.enter();
         let started_at_ms = now_epoch_ms();
         let started_ns = monotonic_now_ns();
-        let _active_guard = self.cluster.begin_query();
+        let _active_guard = self.cluster.begin_query_for(caller_tenant.clone());
         let phases = PlanningPhases::default();
 
         let mut chosen_route = RoutingMode::LocalScaleUp;
@@ -230,7 +230,8 @@ impl ControlPlane {
             let _exclusive = (!read_only && !stage_create && !defer_write_lock)
                 .then(|| self.catalog_update.snapshot.write());
             let workload = classify_prepared_workload(&prepared, read_only, stage_mode);
-            let _workload_scope = workload.scheduling_tenant(&caller_tenant).enter();
+            let scheduling_tenant = workload.scheduling_tenant(&caller_tenant);
+            let _workload_scope = scheduling_tenant.enter();
             let json_plan = matches!(
                 &prepared,
                 PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
@@ -246,6 +247,7 @@ impl ControlPlane {
                 prepared,
                 SqlExecContext {
                     query_id: job_id,
+                    scheduling_tenant: &scheduling_tenant,
                     max_rows,
                     started_ns,
                     chosen_route: chosen,
@@ -401,8 +403,10 @@ impl ControlPlane {
                                  oom_retry: bool,
                                  chosen_route: &mut RoutingMode| {
                 let leasing = phases.enter(PlanningPhase::WorkerLease);
-                let _pool_workload_scope = pool_workload.scheduling_tenant(&caller_tenant).enter();
-                let (lease, reason) = match pool.try_publish_warm(
+                let tenant = pool_workload.scheduling_tenant(&caller_tenant);
+                let _pool_workload_scope = tenant.enter();
+                let (lease, reason) = match pool.try_publish_warm_for(
+                    &tenant,
                     &self.cluster,
                     job_id,
                     &demand,
@@ -412,6 +416,7 @@ impl ControlPlane {
                     pool::WarmAdmission::Published(lease) => (Some(lease), "warm_lease"),
                     pool::WarmAdmission::Local => (None, "local_cost"),
                     pool::WarmAdmission::Unavailable => match pool.acquire_outcome_with_demand(
+                        tenant,
                         &self.cluster,
                         job_id,
                         pool::PoolAcquireRequest {
@@ -789,6 +794,7 @@ impl ControlPlane {
                 prepared,
                 SqlExecContext {
                     query_id: ctx.query_id,
+                    scheduling_tenant: ctx.scheduling_tenant,
                     max_rows: None,
                     started_ns: ctx.started_ns,
                     chosen_route: &mut route,

@@ -378,6 +378,26 @@ async fn duplicate_tenant_headers_are_bad_requests() {
 }
 
 #[test]
+fn portal_budget_follows_the_instance_and_its_host() {
+    let host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(64 << 20))
+        .build();
+    let control = ControlPlane::new(Default::default());
+    let original = control.portal_pool_for_test();
+    let other = control.clone().with_global_context(host);
+    let overlay = other.session_overlay_with_tenant(goose_ir::TenantTag::new("a", 100).unwrap());
+    let pool = other.portal_pool_for_test();
+    assert!(pool.limit_bytes() <= 64 << 20);
+    assert!(Arc::ptr_eq(pool, overlay.portal_pool_for_test()));
+    assert!(!Arc::ptr_eq(pool, original));
+    let weak = Arc::downgrade(pool);
+    drop(other);
+    assert!(weak.upgrade().is_some());
+    drop(overlay);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
     let host = goose_ir::GlobalContext::isolated().build();
     host.set_extension(Arc::new(
@@ -387,11 +407,10 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
     let _host = host.enter();
     let a = goose_ir::TenantTag::new("a", 100).unwrap();
     let b = goose_ir::TenantTag::new("b", 300).unwrap();
-    let hold = |tag: &goose_ir::TenantTag| {
-        let _t = tag.enter();
-        control.cluster.begin_query()
-    };
-    let active = (hold(&a), hold(&b));
+    let active = (
+        control.cluster.begin_query_for(a.clone()),
+        control.cluster.begin_query_for(b.clone()),
+    );
     let rows = goose_control::metrics::tenant_utilizations(&control.cluster);
     assert_eq!(
         rows.iter()
@@ -400,7 +419,8 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
         [25.0, 75.0]
     );
     drop(active);
-    let ctrl = control.with_tenant(a.clone());
+    let ctrl = control.clone().with_tenant(a.clone());
+    assert!(std::ptr::eq(&*control, &*ctrl));
     assert!(ctrl.execute_sql("SELECT missing_column", None).is_err());
     assert_eq!(
         ctrl.execute_sql_with_cancel(
@@ -418,6 +438,7 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
             .all(|r| r.active_queries == 0)
     );
     let _ambient = b.enter();
+    assert_eq!(control.tenant(), goose_ir::TenantTag::default());
     let default = ctrl.with_tenant(goose_ir::TenantTag::default());
     default.execute_sql("SELECT 1", None).unwrap();
     assert_eq!(default.history.list(1)[0].tenant_id, "default");

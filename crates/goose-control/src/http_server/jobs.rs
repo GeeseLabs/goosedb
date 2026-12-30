@@ -476,7 +476,11 @@ pub(super) async fn route(
             Some(hot_job)
         } else if durable {
             let id = id.to_owned();
-            match crate::spawn_control_io_blocking(move || store.get(&id)).await {
+            match control
+                .io_pool
+                .run(tenant.clone(), move || store.get(&id))
+                .await
+            {
                 Ok(job) => job,
                 Err(e) => return error(500, e),
             }
@@ -515,9 +519,9 @@ pub(super) async fn route(
                 }
             }
             Operation::Cancel => {
-                let ctrl = control.clone();
-                match spawn_control_checked("Cancel task failed", move || {
-                    ctrl.jobs.cancel_job(&j.job_id)
+                let jobs = control.jobs.clone();
+                match spawn_control_checked(control, tenant, "Cancel task failed", move || {
+                    jobs.cancel_job(&j.job_id)
                 })
                 .await
                 {

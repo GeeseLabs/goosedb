@@ -20,6 +20,7 @@ use asyncband::event::ManualResetEvent;
 use bytes::Bytes;
 use goose_control::ControlError;
 use goose_control::catalog_refresh::location_stamps;
+use goose_control::catalog_refresh::location_stamps_with_limit;
 use goose_control::catalog_refresh::refresh_tables;
 use goose_control::catalog_refresh::stamp_probe_concurrency;
 use goose_io::BoxFuture;
@@ -159,12 +160,14 @@ async fn tables_probe_concurrently_under_one_shared_limit() {
     let probed = Arc::clone(&store);
     let stamps = tokio::task::spawn_blocking(move || {
         let _host = GlobalContext::builder_from_host().build().enter();
-        refresh_tables(TABLES, TABLES, move |table| {
+        let tenant = goose_ir::TenantTag::new("refresh", 150).unwrap();
+        refresh_tables(TABLES, TABLES, tenant.clone(), move |table, probes| {
+            assert_eq!(goose_ir::TenantTag::current(), tenant);
             let files: Vec<_> = (0..stamp_probe_concurrency() / 2)
                 .map(|file| format!("s3://fixture/{table}/{file}"))
                 .collect();
             let store = Arc::clone(&probed);
-            location_stamps(&files, |_| Ok(store as Arc<dyn ObjectStore>))
+            location_stamps_with_limit(Some(probes), &files, |_| Ok(store as Arc<dyn ObjectStore>))
         })
     })
     .await
@@ -195,20 +198,25 @@ async fn the_first_failing_table_decides_the_error() {
         let _host = GlobalContext::builder_from_host().build().enter();
         let claimed = parking_lot::Mutex::new(0);
         let both_claimed = parking_lot::Condvar::new();
-        refresh_tables(64, 2, move |table| -> exn::Result<(), ControlError> {
-            seen.fetch_add(1, Ordering::AcqRel);
-            // Both workers hold a table before either fails.
-            let mut claimed = claimed.lock();
-            *claimed += 1;
-            both_claimed.notify_all();
-            let wait = both_claimed.wait_while_for(
-                &mut claimed,
-                |claimed| *claimed < 2,
-                std::time::Duration::from_secs(10),
-            );
-            assert!(!wait.timed_out(), "two tables refresh together");
-            exn::bail!(ControlError::internal(format!("table {table}")))
-        })
+        refresh_tables(
+            64,
+            2,
+            Default::default(),
+            move |table, _| -> exn::Result<(), ControlError> {
+                seen.fetch_add(1, Ordering::AcqRel);
+                // Both workers hold a table before either fails.
+                let mut claimed = claimed.lock();
+                *claimed += 1;
+                both_claimed.notify_all();
+                let wait = both_claimed.wait_while_for(
+                    &mut claimed,
+                    |claimed| *claimed < 2,
+                    std::time::Duration::from_secs(10),
+                );
+                assert!(!wait.timed_out(), "two tables refresh together");
+                exn::bail!(ControlError::internal(format!("table {table}")))
+            },
+        )
     })
     .await
     .unwrap()
@@ -221,7 +229,7 @@ async fn the_first_failing_table_decides_the_error() {
 fn tables_refresh_in_order_without_a_runtime() {
     let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let seen = Arc::clone(&order);
-    let refreshed = refresh_tables(5, 5, move |table| {
+    let refreshed = refresh_tables(5, 5, Default::default(), move |table, _| {
         seen.lock().push(table);
         Ok(table * 10)
     })

@@ -40,7 +40,6 @@ use tokio::net::TcpListener;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::HttpControlServer;
-use crate::JobManager;
 use crate::http_server;
 
 /// Connections accepted beyond the session limit, so a cancel request can still arrive when
@@ -48,6 +47,27 @@ use crate::http_server;
 const SPARE_CONNECTIONS: usize = 16;
 /// How long shutdown waits for sessions to tell their clients.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+impl crate::ControlInstance {
+    // Register a memory limit only when the first portal is suspended.
+    pub(crate) fn portal_pool(&self) -> &Arc<goose_exec::MemoryPool> {
+        self.portal_pool.get_or_init(|| {
+            let _context = self.global.enter();
+            // Allow up to eight fully pinned sessions within this host's memory ceiling.
+            let cap = 8 * session::MAX_PINNED_BYTES;
+            goose_exec::MemoryPool::new(self.global.memory_capacity_bytes().unwrap_or(cap).min(cap))
+        })
+    }
+
+    fn cancel_abandoned(&self, id: String, tenant: goose_ir::TenantTag) {
+        let jobs = self.jobs.clone();
+        self.cancel_pool.submit(tenant, move || {
+            if let Err(e) = jobs.cancel_job(&id) {
+                log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
+            }
+        });
+    }
+}
 
 /// Accepts PostgreSQL clients for a [`ControlPlane`].
 pub struct PgWireServer {
@@ -176,7 +196,7 @@ enum Running {
     Idle,
     Active {
         cancelled: bool,
-        job: Option<String>,
+        job: Option<(String, goose_ir::TenantTag)>,
     },
 }
 
@@ -215,16 +235,20 @@ impl Shared {
                 job.clone()
             }
         });
-        if let Some(id) = job.flatten() {
-            cancel_job(self.control.jobs.clone(), id).await;
+        if let Some((id, tenant)) = job.flatten() {
+            cancel_job(&self.control, id, tenant).await;
         }
     }
 }
 
-async fn cancel_job(jobs: Arc<JobManager>, id: String) {
-    let cancelled = crate::http_protocol::spawn_control_checked("Cancellation failed", move || {
-        jobs.cancel_job(&id).map(drop)
-    });
+async fn cancel_job(control: &ControlPlane, id: String, tenant: goose_ir::TenantTag) {
+    let jobs = control.jobs.clone();
+    let cancelled = crate::http_protocol::spawn_control_checked(
+        control,
+        tenant,
+        "Cancellation failed",
+        move || jobs.cancel_job(&id).map(drop),
+    );
     if let Err(e) = cancelled.await {
         log::warn!("PostgreSQL query cancellation failed: {e}");
     }
@@ -265,14 +289,14 @@ struct ActiveCommand {
 
 impl ActiveCommand {
     /// Associates the submitted job and reports whether cancellation was already requested.
-    fn started(&self, job: &str) -> bool {
+    fn started(&self, job: &str, tenant: goose_ir::TenantTag) -> bool {
         self.shared
             .update(self.key, |running| match running {
                 Running::Active {
                     cancelled,
                     job: slot,
                 } => {
-                    *slot = Some(job.to_owned());
+                    *slot = Some((job.to_owned(), tenant));
                     *cancelled
                 }
                 Running::Idle => false,
@@ -311,13 +335,8 @@ impl Drop for ActiveCommand {
                 Running::Active { job, .. } => job,
                 Running::Idle => None,
             });
-        if let Some(id) = job.flatten() {
-            let jobs = self.shared.control.jobs.clone();
-            crate::submit_control_cancel(move || {
-                if let Err(e) = jobs.cancel_job(&id) {
-                    log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
-                }
-            });
+        if let Some((id, tenant)) = job.flatten() {
+            self.shared.control.cancel_abandoned(id, tenant);
         }
     }
 }

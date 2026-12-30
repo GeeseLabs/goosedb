@@ -24,9 +24,9 @@ use goose_vector::RowVector;
 use super::*;
 use crate::catalog_refresh::metadata_stamp;
 use crate::catalog_refresh::metadata_stamp_location;
-use crate::catalog_refresh::parquet_location_stamps;
 use crate::catalog_refresh::parquet_paths;
 use crate::catalog_refresh::parquet_stamps;
+use crate::catalog_refresh::parquet_stamps_with_limit;
 
 fn primary_location(locations: &[String]) -> String {
     if locations.len() == 1 {
@@ -147,6 +147,7 @@ impl ControlCatalog {
             locations,
             credentials,
             Default::default(),
+            None,
         )
     }
 
@@ -156,6 +157,7 @@ impl ControlCatalog {
         locations: Vec<String>,
         credentials: StorageCredentials,
         options: goose_ir::SinkOptions,
+        probes: Option<&Arc<asyncband::semaphore::Semaphore>>,
     ) -> exn::Result<TableRecord, ControlError> {
         let _context = self.read_session().global_context().enter();
         let credentials = self.scope_credentials(credentials);
@@ -191,7 +193,7 @@ impl ControlCatalog {
             _ => None,
         };
         let keys = src.keys().to_vec();
-        let files = parquet_location_stamps(&keys, &credentials)?;
+        let files = parquet_stamps_with_limit(probes, &keys, &credentials)?;
         let location = primary_location(&locations);
         let partition_by = src.partition_columns();
         let record = TableRecord::new(
@@ -275,6 +277,17 @@ impl ControlCatalog {
         snapshot_id: Option<i64>,
         credentials: goose_io::credentials::StorageCredentials,
     ) -> exn::Result<TableRecord, ControlError> {
+        self.register_iceberg_with_limit(name, location, snapshot_id, credentials, None)
+    }
+
+    pub(crate) fn register_iceberg_with_limit(
+        &self,
+        name: impl Into<String>,
+        location: &str,
+        snapshot_id: Option<i64>,
+        credentials: goose_io::credentials::StorageCredentials,
+        probes: Option<&Arc<asyncband::semaphore::Semaphore>>,
+    ) -> exn::Result<TableRecord, ControlError> {
         let _context = self.read_session().global_context().enter();
         let credentials = self.scope_credentials(credentials);
         self.check_read_location(location)?;
@@ -294,7 +307,7 @@ impl ControlCatalog {
             .map_err(ControlError::from_io)?,
         );
         let metadata = match src.metadata_location() {
-            Some(path) => metadata_stamp_location(path, src.object_store(), &credentials)?,
+            Some(path) => metadata_stamp_location(probes, path, src.object_store(), &credentials)?,
             None => None,
         };
         self.commit_iceberg_source(
@@ -510,6 +523,7 @@ impl ControlCatalog {
                 vec![trimmed.to_owned()],
                 credentials,
                 options,
+                None,
             ),
             SinkFormat::Jsonl | SinkFormat::Csv => {
                 self.register_text_locations(canonical_name, vec![trimmed.to_owned()], credentials)

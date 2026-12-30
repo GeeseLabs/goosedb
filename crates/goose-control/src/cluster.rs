@@ -254,10 +254,13 @@ impl ClusterState {
     }
 
     pub fn begin_query(self: &Arc<Self>) -> ActiveQueryGuard {
+        self.begin_query_for(Default::default())
+    }
+
+    pub fn begin_query_for(self: &Arc<Self>, tenant: goose_ir::TenantTag) -> ActiveQueryGuard {
         self.active_queries.fetch_add(1, Ordering::Relaxed);
         self.last_activity_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
-        let tenant = goose_ir::TenantTag::current();
         self.tenant_queries.lock().activate(&tenant);
         ActiveQueryGuard {
             tenant,

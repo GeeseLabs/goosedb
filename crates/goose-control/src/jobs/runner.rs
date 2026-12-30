@@ -537,17 +537,19 @@ impl JobManager {
             let m = self.clone();
             let workload =
                 WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral);
-            if let Err(err) =
-                self.exec_pool
-                    .submit_with_class(Some(id.clone()), workload, move || {
-                        let _reservation = (guard, pins);
-                        if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
-                            log::debug!("Job {id}: {e}");
-                        }
-                        drop(_reservation);
-                        m.maybe_run_throttled_prune(&control);
-                    })
-            {
+            if let Err(err) = self.exec_pool.submit_with_class(
+                Some(id.clone()),
+                workload,
+                req.tenant.clone(),
+                move || {
+                    let _reservation = (guard, pins);
+                    if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
+                        log::debug!("Job {id}: {e}");
+                    }
+                    drop(_reservation);
+                    m.maybe_run_throttled_prune(&control);
+                },
+            ) {
                 return Err(ControlError::transport(format!(
                     "Failed to spawn query execution worker: {err}"
                 ))
@@ -586,9 +588,12 @@ impl JobManager {
             .unwrap_or((None, goose_vector::QueryDeadline::current()));
         let workload =
             WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral);
-        let _slot =
-            self.exec_pool
-                .acquire_sync_slot_with_class(workload, flag.as_deref(), deadline)?;
+        let _slot = self.exec_pool.acquire_sync_slot_with_class(
+            workload,
+            &req.tenant,
+            flag.as_deref(),
+            deadline,
+        )?;
         let res = self.run(control, &record.job_id, req, max_rows, false);
         drop(_slot);
         drop(_reservation);
