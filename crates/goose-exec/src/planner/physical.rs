@@ -37,8 +37,8 @@ use goose_vector::TableSource;
 pub use verify::VerifyError;
 pub use verify::VerifyErrorKind;
 
-use super::BuildSide;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::BuildSide;
 
 /// Extend an explicit scan projection with any columns referenced by pushed filters.
 pub(crate) fn extend_projection_with_filters(spec: &TableScanSpec) -> Option<Vec<usize>> {

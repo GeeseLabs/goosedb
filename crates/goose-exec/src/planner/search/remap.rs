@@ -34,7 +34,7 @@ use crate::planner::properties::inline_projection;
 use crate::planner::properties::remap_columns;
 
 #[stacksafe::stacksafe]
-pub(super) fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
+pub(crate) fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
     let mut best = None;
     let mut record = |id: u64| {
         if let Some(base) = goose_ir::ordinary_cte_id(id) {
@@ -57,7 +57,7 @@ pub(super) fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn remap_logical_cte_ids(plan: &LogicalPlan, map: &HashMap<u64, u64>) -> LogicalPlan {
+pub(crate) fn remap_logical_cte_ids(plan: &LogicalPlan, map: &HashMap<u64, u64>) -> LogicalPlan {
     if map.is_empty() {
         return plan.clone();
     }
@@ -97,7 +97,7 @@ pub(super) fn remap_logical_cte_ids(plan: &LogicalPlan, map: &HashMap<u64, u64>)
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn collect_free_ctes(plan: &LogicalPlan, bound: &mut HashSet<u64>, out: &mut Vec<u64>) {
+pub(crate) fn collect_free_ctes(plan: &LogicalPlan, bound: &mut HashSet<u64>, out: &mut Vec<u64>) {
     match plan {
         LogicalPlan::CteRef { id, .. } => {
             if !bound.contains(id) {
@@ -125,7 +125,7 @@ pub(super) fn collect_free_ctes(plan: &LogicalPlan, bound: &mut HashSet<u64>, ou
     }
 }
 
-pub(super) fn logical_op_name(plan: &LogicalPlan) -> &'static str {
+pub(crate) fn logical_op_name(plan: &LogicalPlan) -> &'static str {
     match plan {
         LogicalPlan::TableScan(_) => "Scan",
         LogicalPlan::Values { .. } => "Values",
@@ -146,7 +146,7 @@ pub(super) fn logical_op_name(plan: &LogicalPlan) -> &'static str {
 /// Moving aggregation or row pruning below a projection can suppress errors
 /// even in unused outputs. Rewrite only a candidate's private expressions,
 /// which the caller discards if any binding fails.
-pub(super) fn inline_infallible_project<'a>(
+pub(crate) fn inline_infallible_project<'a>(
     input: &LogicalPlan,
     output: &Schema,
     columns: &[Expr],
@@ -170,7 +170,7 @@ pub(super) fn inline_infallible_project<'a>(
 
 /// A hash preference follows expressions through direct aliases only. Losing
 /// any referenced column drops the preference for the whole key list.
-pub(super) fn remap_preference(
+pub(crate) fn remap_preference(
     preferred: &[Expr],
     output: &Schema,
     source: impl Fn(usize) -> Option<Expr>,
@@ -197,7 +197,7 @@ fn map_prop_key_through_project(
     }
 }
 
-pub(super) fn remap_req_through_project(
+pub(crate) fn remap_req_through_project(
     req: &RequiredProps,
     exprs: &[Expr],
     input_schema: &Schema,
@@ -254,7 +254,7 @@ pub(super) fn remap_req_through_project(
     }
 }
 
-pub(super) fn remap_req_through_unnest(
+pub(crate) fn remap_req_through_unnest(
     req: &RequiredProps,
     input_schema: &Schema,
 ) -> RequiredProps {
@@ -296,7 +296,7 @@ pub(super) fn remap_req_through_unnest(
     }
 }
 
-pub(super) fn remap_dist_by_position(
+pub(crate) fn remap_dist_by_position(
     dist: &DistributionReq,
     union_schema: &Schema,
     branch_schema: &Schema,
@@ -333,7 +333,7 @@ pub(super) fn remap_dist_by_position(
     }
 }
 
-pub(super) fn req_to_preferred_exprs(req: &RequiredProps, schema: &Schema) -> Vec<Expr> {
+pub(crate) fn req_to_preferred_exprs(req: &RequiredProps, schema: &Schema) -> Vec<Expr> {
     match &req.dist {
         DistributionReq::HashExact { keys, .. } | DistributionReq::HashSubset { keys, .. } => {
             keys.iter().filter_map(|k| k.to_expr(schema)).collect()
@@ -342,7 +342,7 @@ pub(super) fn req_to_preferred_exprs(req: &RequiredProps, schema: &Schema) -> Ve
     }
 }
 
-pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
+pub(crate) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
     let mut found = false;
     plan.visit(&mut |p| {
         if matches!(p, PhysicalPlan::Exchange { .. }) {
@@ -352,7 +352,7 @@ pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
     found
 }
 
-pub(super) fn plan_contains_sort_or_exchange(plan: &PhysicalPlan) -> bool {
+pub(crate) fn plan_contains_sort_or_exchange(plan: &PhysicalPlan) -> bool {
     let mut found = false;
     plan.visit(&mut |p| {
         if matches!(

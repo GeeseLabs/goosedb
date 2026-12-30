@@ -34,11 +34,11 @@ use goose_ir::properties::sum_bound;
 use goose_vector::RuntimeFilter;
 use goose_vector::TableSource;
 
-use super::PhysicalPlan;
-use super::cardinality::estimated_filter_rows;
-use super::cardinality::plan_base_rows;
-use super::cardinality::plan_has_filter_or_reduction;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::PhysicalPlan;
+use crate::planner::cardinality::estimated_filter_rows;
+use crate::planner::cardinality::plan_base_rows;
+use crate::planner::cardinality::plan_has_filter_or_reduction;
 
 pub(crate) fn join_input_slots(
     slot: usize,

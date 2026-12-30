@@ -48,44 +48,44 @@ use keys::should_flip_local_join;
 use keys::should_flip_semi_join;
 pub(crate) use keys::swap_build_side;
 
-use super::PhysicalCost;
-use super::PhysicalPlan;
-use super::PhysicalPlanner;
-use super::RequiredProps;
-use super::properties;
-use super::properties::KeyFacts;
-use super::properties::OutputLayout;
-use super::search;
-use super::search::HashPreference;
-use super::search::SearchCtx;
-use super::size;
-use super::wrap_single_exchange;
 use crate::error::ExecError;
+use crate::planner::PhysicalCost;
+use crate::planner::PhysicalPlan;
+use crate::planner::PhysicalPlanner;
+use crate::planner::RequiredProps;
+use crate::planner::properties;
+use crate::planner::properties::KeyFacts;
+use crate::planner::properties::OutputLayout;
+use crate::planner::search;
+use crate::planner::search::HashPreference;
+use crate::planner::search::SearchCtx;
+use crate::planner::size;
+use crate::planner::wrap_single_exchange;
 
 /// Borrowed logical join specification passed to join candidate planning.
 #[derive(Clone, Copy)]
-pub(super) struct JoinNode<'a> {
-    pub(super) logical: &'a LogicalPlan,
-    pub(super) left: &'a LogicalPlan,
-    pub(super) right: &'a LogicalPlan,
-    pub(super) join_type: JoinType,
-    pub(super) on: &'a [(Expr, Expr)],
-    pub(super) filter: &'a Option<Expr>,
-    pub(super) schema: &'a Schema,
+pub(crate) struct JoinNode<'a> {
+    pub(crate) logical: &'a LogicalPlan,
+    pub(crate) left: &'a LogicalPlan,
+    pub(crate) right: &'a LogicalPlan,
+    pub(crate) join_type: JoinType,
+    pub(crate) on: &'a [(Expr, Expr)],
+    pub(crate) filter: &'a Option<Expr>,
+    pub(crate) schema: &'a Schema,
 }
 
 /// Borrowed logical ASOF join specification.
 #[derive(Clone, Copy)]
-pub(super) struct AsofJoinNode<'a> {
-    pub(super) left: &'a LogicalPlan,
-    pub(super) right: &'a LogicalPlan,
-    pub(super) asof: &'a AsofJoinSpec,
-    pub(super) on: &'a [(Expr, Expr)],
-    pub(super) schema: &'a Schema,
+pub(crate) struct AsofJoinNode<'a> {
+    pub(crate) left: &'a LogicalPlan,
+    pub(crate) right: &'a LogicalPlan,
+    pub(crate) asof: &'a AsofJoinSpec,
+    pub(crate) on: &'a [(Expr, Expr)],
+    pub(crate) schema: &'a Schema,
 }
 
 impl PhysicalPlanner<'_> {
-    pub(super) fn plan_asof_join(
+    pub(crate) fn plan_asof_join(
         &self,
         node: AsofJoinNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
@@ -313,7 +313,7 @@ impl PhysicalPlanner<'_> {
     /// Generate competing physical join candidates (`BroadcastRight`, `BroadcastLeft`,
     /// `Repartition`, `Single`, or local orientations) priced by cumulative [`PhysicalCost`]
     /// without pre-guessing broadcast vs repartition before inspecting child plans.
-    pub(super) fn generate_join_candidates(
+    pub(crate) fn generate_join_candidates(
         &self,
         node: JoinNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,

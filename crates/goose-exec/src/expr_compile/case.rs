@@ -28,16 +28,16 @@ use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
-use super::dag::Block;
-use super::eval::Frame;
-use super::eval::Mask;
-use super::eval::Value;
-use super::eval::bitmap_bytes;
 use crate::ExecError;
+use crate::expr_compile::dag::Block;
+use crate::expr_compile::eval::Frame;
+use crate::expr_compile::eval::Mask;
+use crate::expr_compile::eval::Value;
+use crate::expr_compile::eval::bitmap_bytes;
 
 /// Admit the decoded concat peak before materializing any branch. Reordering
 /// shares its slabs and arena, so only their retained payload outlives concat.
-pub(super) fn assemble_case(
+pub(crate) fn assemble_case(
     target: &DataType,
     parts: &[Vector],
     order: &[u32],
@@ -73,7 +73,7 @@ pub(super) fn assemble_case(
     Ok(out)
 }
 
-pub(super) fn simple_case(
+pub(crate) fn simple_case(
     frame: Frame<'_>,
     ty: &DataType,
     then: &Block,

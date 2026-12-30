@@ -301,7 +301,7 @@ pub(crate) fn small_preserved(rows: f64, base: f64) -> bool {
     base >= 4096.0 && selective(rows, base)
 }
 
-pub(in crate::planner) fn prepare_grouped_probe(
+pub(crate) fn prepare_grouped_probe(
     plan: &mut PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     groups: f64,

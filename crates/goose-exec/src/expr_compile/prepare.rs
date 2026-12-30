@@ -29,10 +29,10 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::CompileHints;
-use super::CompiledProgram;
-use super::eval;
 use crate::ExecError;
+use crate::expr_compile::CompileHints;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::eval;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BoundSlot {
@@ -44,7 +44,7 @@ pub struct BoundSlot {
 }
 
 impl BoundSlot {
-    pub(super) fn name_bytes(&self) -> usize {
+    pub(crate) fn name_bytes(&self) -> usize {
         self.name.capacity() + self.qualifier.as_ref().map_or(0, String::capacity)
     }
 }
@@ -77,7 +77,7 @@ fn node_computes_decimal(node: &Expr) -> bool {
     }
 }
 
-pub(super) fn expr_may_compute_decimal(expr: &Expr) -> bool {
+pub(crate) fn expr_may_compute_decimal(expr: &Expr) -> bool {
     let mut found = false;
     expr.any_expr(&mut |node| {
         if node_computes_decimal(node) {
@@ -163,7 +163,7 @@ pub fn simple_predicate(expr: &Expr) -> bool {
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn collect_decimal_compute_slots(
+pub(crate) fn collect_decimal_compute_slots(
     expr: &Expr,
     schema: &Schema,
     in_decimal_compute: bool,
@@ -644,7 +644,7 @@ pub fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, Ex
     }
 }
 
-pub(super) fn collect_bound_slots(
+pub(crate) fn collect_bound_slots(
     expr: &Expr,
     schema: &Schema,
     slots: &mut Vec<BoundSlot>,
@@ -712,7 +712,7 @@ fn validate_physical_column(
     Ok(())
 }
 
-pub(super) fn resolve_active<'a>(
+pub(crate) fn resolve_active<'a>(
     batch: &'a RowVector,
     active: Option<&'a SelectivityVector>,
 ) -> exn::Result<Option<Cow<'a, SelectivityVector>>, ExecError> {
@@ -758,7 +758,7 @@ pub(super) fn resolve_active<'a>(
     })
 }
 
-pub(super) fn validate_inputs(
+pub(crate) fn validate_inputs(
     exprs: &[Expr],
     schema: &Schema,
     hints: Option<&CompileHints>,
@@ -924,7 +924,7 @@ impl CompiledProgram {
         })
     }
 
-    pub(super) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    pub(crate) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
         let schema = &batch.schema;
         if schema.fields.len() != self.input_schema.len()
             || batch.columns.len() != self.input_schema.len()

@@ -22,21 +22,21 @@ use goose_ir::SortExpr;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
 
-use super::DeliveredDist;
-use super::DeliveredProps;
-use super::DistributionReq;
-use super::OrderKeyProp;
-use super::OrderReq;
-use super::PhysicalLayout;
-use super::RequiredProps;
-use super::delivered_distribution;
-use super::keys::row_partitioning;
-use super::order_satisfies;
-use super::partition_keys_of;
-use super::rows_already_distinct;
 use crate::error::ExecError;
 use crate::planner::PhysicalPlan;
 use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::OrderReq;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::delivered_distribution;
+use crate::planner::properties::keys::row_partitioning;
+use crate::planner::properties::order_satisfies;
+use crate::planner::properties::partition_keys_of;
+use crate::planner::properties::rows_already_distinct;
 
 /// Single-point enforcer action computed between a candidate's `DeliveredProps`
 /// and its parent's `RequiredProps`.
@@ -62,7 +62,7 @@ pub enum EnforceAction {
 }
 
 impl EnforceAction {
-    pub(in crate::planner) fn from_steps(
+    pub(crate) fn from_steps(
         partitioning: Option<Partitioning>,
         order: Option<Vec<SortExpr>>,
     ) -> Self {
@@ -89,7 +89,7 @@ impl EnforceAction {
     }
 
     /// Pricing and delivered properties must account for the same steps.
-    pub(in crate::planner) fn partitioning(&self) -> Option<&Partitioning> {
+    pub(crate) fn partitioning(&self) -> Option<&Partitioning> {
         match self {
             Self::Exchange(part)
             | Self::ExchangeThenSort {
@@ -99,7 +99,7 @@ impl EnforceAction {
         }
     }
 
-    pub(in crate::planner) fn ordering(&self) -> Option<&[SortExpr]> {
+    pub(crate) fn ordering(&self) -> Option<&[SortExpr]> {
         match self {
             Self::Sort(keys) | Self::ExchangeThenSort { sort: keys, .. } => Some(keys),
             _ => None,
@@ -275,7 +275,7 @@ pub fn apply_enforcer(
     Ok((action.apply(plan), delivered))
 }
 
-pub(in crate::planner) fn sort(plan: P, exprs: Vec<SortExpr>) -> P {
+pub(crate) fn sort(plan: P, exprs: Vec<SortExpr>) -> P {
     P::Sort {
         input: Box::new(plan),
         exprs,
@@ -360,7 +360,7 @@ impl OutputLayout {
 
     /// Some operators insert a local reduction just before a required shuffle.
     /// Decide once on the original input and carry the bound partition keys.
-    pub(in crate::planner) fn required_exchange(self, plan: &PhysicalPlan) -> Option<Partitioning> {
+    pub(crate) fn required_exchange(self, plan: &PhysicalPlan) -> Option<Partitioning> {
         self.needs_exchange(plan).then_some(self.partition)
     }
 

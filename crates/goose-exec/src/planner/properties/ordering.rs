@@ -23,11 +23,11 @@ use goose_ir::WindowExpr;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::OrderKey;
 
-use super::OrderKeyProp;
-use super::OrderReq;
-use super::keys_equivalent;
 use crate::planner::PhysicalPlan;
 use crate::planner::SortedJoinPlan;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::OrderReq;
+use crate::planner::properties::keys_equivalent;
 
 /// Checks whether `delivered` ordering satisfies `req` using proven constants,
 /// equivalence classes, functional dependencies, and `max_rows <= 1`.
@@ -97,7 +97,7 @@ pub fn order_satisfies(
 
 /// Each window stage can reorder its input. Only a common, unpartitioned
 /// sort survives all stages of a complete single-stream window.
-pub(super) fn window_order(
+pub(crate) fn window_order(
     exprs: &[WindowExpr],
     partial: bool,
     single: bool,
@@ -284,7 +284,7 @@ impl PhysicalPlan {
         })
     }
 
-    pub(in crate::planner) fn preserves_order(&self, keys: &[SortExpr]) -> bool {
+    pub(crate) fn preserves_order(&self, keys: &[SortExpr]) -> bool {
         self.ordered_on(keys) && !self.order_depends_on_merge_join()
     }
 
@@ -292,7 +292,7 @@ impl PhysicalPlan {
         if self.preserves_order(keys) {
             self
         } else {
-            super::sort(self, keys.to_vec())
+            crate::planner::properties::sort(self, keys.to_vec())
         }
     }
 }

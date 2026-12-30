@@ -114,7 +114,7 @@ pub(crate) fn split_equality_rows(
     source?.estimated_equality_rows(column, value)
 }
 
-pub(super) fn scan(
+pub(crate) fn scan(
     spec: &TableScanSpec,
     filters: &[Expr],
     catalog: &Catalog,

@@ -23,13 +23,13 @@ use goose_ir::stats::Estimate;
 use goose_ir::timeline::OperatorCost;
 use goose_vector::source::PlannedFilePruning;
 
-use super::ExecutionProfile;
-use super::ExecutionProfileNode;
-use super::MetricsSnapshot;
-use super::ProfileOperatorKind;
-use super::cardinality::q_error;
+use crate::metrics::ExecutionProfile;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::MetricsSnapshot;
+use crate::metrics::ProfileOperatorKind;
+use crate::metrics::cardinality::q_error;
 
-pub(super) type Estimates<'a> = HashMap<
+pub(crate) type Estimates<'a> = HashMap<
     *const ExecutionProfileNode,
     (
         Option<Estimate<f64>>,

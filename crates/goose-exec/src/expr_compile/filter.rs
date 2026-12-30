@@ -32,18 +32,18 @@ use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 use parking_lot::RwLock;
 
-use super::dag::Block;
-use super::dag::DagBlock;
-use super::dag::NodeId;
-use super::dag::Op;
-use super::eval::EvalRollback;
-use super::eval::Frame;
-use super::eval::bitmap_bytes;
-use super::eval::selection_alloc;
-use super::prepare::resolve_active;
 use crate::ExecError;
+use crate::expr_compile::dag::Block;
+use crate::expr_compile::dag::DagBlock;
+use crate::expr_compile::dag::NodeId;
+use crate::expr_compile::dag::Op;
+use crate::expr_compile::eval::EvalRollback;
+use crate::expr_compile::eval::Frame;
+use crate::expr_compile::eval::bitmap_bytes;
+use crate::expr_compile::eval::selection_alloc;
+use crate::expr_compile::prepare::resolve_active;
 
-pub(super) type FilterId = usize;
+pub(crate) type FilterId = usize;
 
 #[derive(Debug, Clone)]
 pub struct CompiledFilter {
@@ -532,9 +532,11 @@ fn null_selection(
     }
     if matches!(input, Vector::Dictionary(d) if d.values.may_have_nulls()) {
         return selection(bitmap_bytes(len), || {
-            Ok(super::matchers::selected(len, active, |row| {
-                input.is_null(row) != negated
-            }))
+            Ok(crate::expr_compile::matchers::selected(
+                len,
+                active,
+                |row| input.is_null(row) != negated,
+            ))
         });
     }
     let valid = SelectivityVector::from_bitmap(input.null_bitmap().expect("nullable input"));
@@ -773,7 +775,7 @@ impl CompiledFilter {
         Ok(out)
     }
 
-    pub(super) fn eval_frame(
+    pub(crate) fn eval_frame(
         &self,
         frame: Frame<'_>,
         active: Option<&SelectivityVector>,

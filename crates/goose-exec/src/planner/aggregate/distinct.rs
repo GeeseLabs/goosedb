@@ -24,28 +24,28 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 
-use super::partial;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
+use crate::planner::aggregate::partial;
 use crate::planner::hash_or_single_partitioning;
 use crate::planner::properties::OutputLayout;
 use crate::planner::properties::exchange;
 
 /// Below this many keys or pairs, merging local distinct sets is cheaper
 /// than a second aggregation pass.
-pub(super) const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
+pub(crate) const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
 
-pub(super) struct PairDistinctSpec {
+pub(crate) struct PairDistinctSpec {
     /// Expression deduplicated per outer group (`arg`, or `CASE WHEN pred THEN arg ELSE NULL END`
     /// when every aggregate shares the same `FILTER` predicate).
-    pub(super) key: Expr,
+    pub(crate) key: Expr,
     /// Unfiltered argument expression used for NDV estimation; filtering never increases NDV.
-    pub(super) ndv_key: Expr,
+    pub(crate) ndv_key: Expr,
     /// Decomposable aggregate functions and output types evaluated after deduplication.
     aggs: Vec<(AggFunc, DataType)>,
     /// True when every aggregate is `COUNT(DISTINCT ...)`, which has a compact native local set.
-    pub(super) count_only: bool,
+    pub(crate) count_only: bool,
 }
 
 // Decomposable distinct aggregates ignore NULL. CASE also keeps rejected arguments unevaluated.
@@ -66,7 +66,7 @@ fn distinct_key(arg: &Expr, filter: Option<&Expr>, data_type: DataType) -> Expr 
 // The inner grouping retains the NULL pair, so a group containing only NULL
 // still reaches the outer aggregates with the correct result (0 for COUNT,
 // NULL for SUM/AVG/STDDEV/etc.).
-pub(super) fn pair_distinct_spec(
+pub(crate) fn pair_distinct_spec(
     groups: &[Expr],
     aggregates: &[Expr],
     input_schema: &Schema,
@@ -138,7 +138,7 @@ pub(super) fn pair_distinct_spec(
     }))
 }
 
-pub(super) fn plan_pair_distinct(
+pub(crate) fn plan_pair_distinct(
     input: PhysicalPlan,
     groups: &[Expr],
     spec: &PairDistinctSpec,
@@ -210,7 +210,7 @@ pub(super) fn plan_pair_distinct(
     })
 }
 
-pub(super) fn contains_sample_priority(expr: &Expr) -> bool {
+pub(crate) fn contains_sample_priority(expr: &Expr) -> bool {
     expr.any_expr(&mut |node| {
         matches!(
             node,
@@ -240,7 +240,7 @@ fn is_decomposable_distinct_func(func: AggFunc) -> bool {
     )
 }
 
-pub(super) fn is_lightweight_expand_plain_func(func: AggFunc) -> bool {
+pub(crate) fn is_lightweight_expand_plain_func(func: AggFunc) -> bool {
     matches!(
         func,
         AggFunc::Count
@@ -275,8 +275,8 @@ enum DistinctAggItem {
     },
 }
 
-pub(super) struct NonDistinctAggSpec {
-    pub(super) func: AggFunc,
+pub(crate) struct NonDistinctAggSpec {
+    pub(crate) func: AggFunc,
     args: Vec<PlainAggArg>,
     ignore_nulls: bool,
     limit: Option<u64>,
@@ -289,9 +289,9 @@ enum PlainAggArg {
     Literal(ScalarValue),
 }
 
-pub(super) struct DistributedDistinctSpec {
+pub(crate) struct DistributedDistinctSpec {
     /// Unique distinct argument expressions (`0..m`).
-    pub(super) distinct_exprs: Vec<Expr>,
+    pub(crate) distinct_exprs: Vec<Expr>,
     /// Distinct value slot types (deduplicated by exact `DataType`).
     distinct_slot_types: Vec<DataType>,
     /// Slot index in `distinct_slot_types` for each distinct expression.
@@ -301,7 +301,7 @@ pub(super) struct DistributedDistinctSpec {
     /// Unique filter expressions referenced by non-distinct aggregates.
     plain_filter_exprs: Vec<Expr>,
     /// Non-distinct aggregates computed on branch `m`.
-    pub(super) non_distinct: Vec<NonDistinctAggSpec>,
+    pub(crate) non_distinct: Vec<NonDistinctAggSpec>,
     /// Per-output-aggregate dispatch matching `aggr_exprs` order.
     items: Vec<DistinctAggItem>,
 }
@@ -312,7 +312,7 @@ pub(super) struct DistributedDistinctSpec {
 /// distributed plan (`Expand + Filter + HashAgg(Partial)` -> `HashAgg(Final)`
 /// -> `HashAgg(Partial) -> HashAgg(Final)`) instead of gathering raw rows via
 /// `ShuffleExchangeExec: Single`.
-pub(super) fn analyze_distributed_distinct(
+pub(crate) fn analyze_distributed_distinct(
     group_exprs: &[Expr],
     aggr_exprs: &[Expr],
     input_schema: &Schema,
@@ -455,7 +455,7 @@ pub(super) fn analyze_distributed_distinct(
     }))
 }
 
-pub(super) fn plan_distributed_distinct(
+pub(crate) fn plan_distributed_distinct(
     input: PhysicalPlan,
     group_exprs: &[Expr],
     spec: DistributedDistinctSpec,

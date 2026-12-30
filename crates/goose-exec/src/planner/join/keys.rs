@@ -36,29 +36,29 @@ use crate::planner::size;
 
 /// Complete physical join fields preserved across [`flip_join`].
 #[derive(Clone, Copy)]
-pub(super) struct FlipJoinSpec<'a> {
-    pub(super) kind: JoinType,
-    pub(super) on: &'a [(Expr, Expr)],
-    pub(super) null_equals_null: &'a [bool],
-    pub(super) filter: &'a Option<Expr>,
-    pub(super) schema: &'a Schema,
-    pub(super) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
-    pub(super) broadcast_workers: Option<usize>,
+pub(crate) struct FlipJoinSpec<'a> {
+    pub(crate) kind: JoinType,
+    pub(crate) on: &'a [(Expr, Expr)],
+    pub(crate) null_equals_null: &'a [bool],
+    pub(crate) filter: &'a Option<Expr>,
+    pub(crate) schema: &'a Schema,
+    pub(crate) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
+    pub(crate) broadcast_workers: Option<usize>,
 }
 
 /// Shared join schema and worker metadata for preference mapping helpers.
 #[derive(Clone, Copy)]
-pub(super) struct JoinPrefCtx<'a> {
-    pub(super) join_type: JoinType,
-    pub(super) l_schema: &'a Schema,
-    pub(super) r_schema: &'a Schema,
-    pub(super) out_schema: &'a Schema,
-    pub(super) num_workers: usize,
+pub(crate) struct JoinPrefCtx<'a> {
+    pub(crate) join_type: JoinType,
+    pub(crate) l_schema: &'a Schema,
+    pub(crate) r_schema: &'a Schema,
+    pub(crate) out_schema: &'a Schema,
+    pub(crate) num_workers: usize,
 }
 
-type JoinKeyExtraction = (Vec<(Expr, Expr)>, Option<Expr>, Vec<bool>);
+pub(crate) type JoinKeyExtraction = (Vec<(Expr, Expr)>, Option<Expr>, Vec<bool>);
 
-pub(super) fn is_broadcast_cte_subtree(
+pub(crate) fn is_broadcast_cte_subtree(
     mut plan: &LogicalPlan,
     engine: &search::PhysicalSearchEngine<'_, '_>,
     cte_env: search::CteEnvId,
@@ -74,7 +74,7 @@ pub(super) fn is_broadcast_cte_subtree(
     }
 }
 
-pub(super) fn extract_null_join_keys(
+pub(crate) fn extract_null_join_keys(
     join_type: JoinType,
     original: &[(Expr, Expr)],
     filter: &Expr,
@@ -229,7 +229,7 @@ pub(crate) fn distribution_keys<'a>(
 /// integers above 2^53 can share a cast, so the join that consumes these keys also
 /// checks the original pairs. That residual has key semantics only for joins whose
 /// filter belongs to the match condition and whose mixed keys reject NULLs.
-pub(super) fn float_hash_keys(
+pub(crate) fn float_hash_keys(
     join_type: JoinType,
     keys: &[(Expr, Expr)],
     null_equals_null: &[bool],
@@ -313,7 +313,7 @@ pub(super) fn float_hash_keys(
     Some((hashed, combine_conjunction(exact)?))
 }
 
-pub(super) fn coerce_join_keys(
+pub(crate) fn coerce_join_keys(
     on: &[(Expr, Expr)],
     left_schema: &Schema,
     right_schema: &Schema,
@@ -364,7 +364,7 @@ pub(super) fn coerce_join_keys(
 }
 
 /// A filtered grouping can supply a distinct lookup domain for its peer.
-pub(super) fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
+pub(crate) fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
     let LogicalPlan::Filter { input, .. } = input else {
         return false;
     };
@@ -389,7 +389,7 @@ pub(super) fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> b
 
 /// Apply a diagnostic distribution override where the join type admits it. A forced
 /// broadcast replicates the smaller legal input, so an inner or right join may flip.
-pub(super) fn forced_join_distribution(
+pub(crate) fn forced_join_distribution(
     policy: JoinDistribution,
     join_type: JoinType,
     can_hash: bool,
@@ -414,10 +414,10 @@ pub(super) fn forced_join_distribution(
 /// Minimum estimated build size on the right side before overriding a bushy
 /// join-on-join orientation from `JoinReorder`. Flipping away from an already
 /// L2-resident build side has negligible upside and high misestimation risk.
-pub(super) const MIN_BUSHY_FLIP_RIGHT_BYTES: u64 = 256 * 1024;
+pub(crate) const MIN_BUSHY_FLIP_RIGHT_BYTES: u64 = 256 * 1024;
 
 /// Returns `true` when stripping passthrough projections/filters reveals a nested join.
-pub(super) fn is_join_subtree(mut plan: &LogicalPlan) -> bool {
+pub(crate) fn is_join_subtree(mut plan: &LogicalPlan) -> bool {
     loop {
         match plan {
             LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => {
@@ -429,7 +429,7 @@ pub(super) fn is_join_subtree(mut plan: &LogicalPlan) -> bool {
     }
 }
 
-pub(super) fn should_flip_local_join(
+pub(crate) fn should_flip_local_join(
     join_type: JoinType,
     compact_groups: bool,
     left_plan: &LogicalPlan,
@@ -476,7 +476,7 @@ const SEMI_BUILD_ROW_RATIO: f64 = 4.0;
 
 /// A residual predicate keeps the left orientation, where a probe row stops at its first
 /// qualifying pair and the build-side witness summary remains available.
-pub(super) fn should_flip_semi_join(
+pub(crate) fn should_flip_semi_join(
     join_type: JoinType,
     filter: &Option<Expr>,
     left: size::PlanSizeEstimate,
@@ -490,7 +490,7 @@ pub(super) fn should_flip_semi_join(
 
 // A flipped join evaluates residuals against probe followed by build. Give colliding
 // names distinct internal slots, then restore the caller's exact positional schema.
-pub(super) fn flip_join(
+pub(crate) fn flip_join(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
     spec: FlipJoinSpec<'_>,
@@ -747,7 +747,7 @@ pub(crate) fn swap_build_side(join: &PhysicalPlan) -> Option<PhysicalPlan> {
 /// Resolve a parent's preferred distribution keys onto the probe side of a join
 /// when the opposite side is expected to broadcast, so the probe's partitioning
 /// passes straight through to the parent without an extra exchange.
-pub(super) fn map_preferred_to_join_side(
+pub(crate) fn map_preferred_to_join_side(
     preferred: &[Expr],
     to_left: bool,
     ctx: JoinPrefCtx<'_>,
@@ -853,7 +853,7 @@ pub(super) fn map_preferred_to_join_side(
 /// Resolve the ordered equi-join key indices whose join output columns match the
 /// parent's preferred partitioning, along with whether repartitioning onto that
 /// subset is safe from key-skew (`true` for full-width matches or high-NDV subsets).
-pub(super) fn preferred_join_indices(
+pub(crate) fn preferred_join_indices(
     preferred: &[Expr],
     exchange_keys: &[(Expr, Expr)],
     ctx: JoinPrefCtx<'_>,

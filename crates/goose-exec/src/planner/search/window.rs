@@ -22,13 +22,6 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
 
-use super::HashPreference;
-use super::NodeSearchReq;
-use super::PhysWinner;
-use super::PhysicalSearchEngine;
-use super::RawCandidate;
-use super::SearchCtx;
-use super::remap::inline_infallible_project;
 use crate::error::ExecError;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
@@ -44,6 +37,13 @@ use crate::planner::properties::derive_delivered;
 use crate::planner::properties::exchange;
 use crate::planner::properties::order_satisfies;
 use crate::planner::search;
+use crate::planner::search::HashPreference;
+use crate::planner::search::NodeSearchReq;
+use crate::planner::search::PhysWinner;
+use crate::planner::search::PhysicalSearchEngine;
+use crate::planner::search::RawCandidate;
+use crate::planner::search::SearchCtx;
+use crate::planner::search::remap::inline_infallible_project;
 
 impl PhysicalPlanner<'_> {
     /// When a distributed pure ranking `Window` with `partition_limit` sits directly
@@ -325,7 +325,7 @@ fn window_input_presorted(
 
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
-    pub(super) fn search_window(
+    pub(crate) fn search_window(
         &mut self,
         logical: &LogicalPlan,
         input: &LogicalPlan,

@@ -15,13 +15,13 @@
 //! Search requirements and delivered properties. Search may use logical
 //! proofs. Stage layouts can only use keys backed by physical input columns.
 
-mod alignment;
-mod derive;
-mod distribution;
-mod enforcer;
-mod keys;
-mod layout;
-mod ordering;
+pub(crate) mod alignment;
+pub(crate) mod derive;
+pub(crate) mod distribution;
+pub(crate) mod enforcer;
+pub(crate) mod keys;
+pub(crate) mod layout;
+pub(crate) mod ordering;
 
 use std::fmt;
 use std::hash::Hash;
@@ -32,7 +32,7 @@ pub use alignment::LookaheadSpec;
 pub use derive::CteDeliveredMap;
 pub use derive::derive_delivered;
 pub use derive::derive_delivered_from_children;
-pub(in crate::planner) use derive::remap_cte_delivered;
+pub(crate) use derive::remap_cte_delivered;
 #[cfg(feature = "test-utils")]
 pub use derive::remap_delivered_by_position;
 pub use distribution::DeliveredDist;
@@ -42,7 +42,7 @@ pub use enforcer::OutputLayout;
 pub use enforcer::apply_enforcer;
 pub use enforcer::exchange;
 pub use enforcer::plan_enforcer;
-pub(in crate::planner) use enforcer::sort;
+pub(crate) use enforcer::sort;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -56,18 +56,18 @@ use goose_ir::properties::column_slot;
 pub use keys::KeyFacts;
 #[cfg(feature = "test-utils")]
 pub use keys::complete_rows;
-pub(in crate::planner) use keys::partition_keys_of;
+pub(crate) use keys::partition_keys_of;
 pub use keys::rows_already_distinct;
 pub use layout::delivered_distribution;
 pub(crate) use layout::distribution_from_children;
 pub use layout::hash_partitioning;
-pub(in crate::planner) use layout::inline_projection;
+pub(crate) use layout::inline_projection;
 pub(crate) use layout::input_layout_requirement;
-pub(in crate::planner) use layout::remap_columns;
-pub(in crate::planner) use layout::remap_cte_partitioning;
+pub(crate) use layout::remap_columns;
+pub(crate) use layout::remap_cte_partitioning;
 pub use ordering::order_satisfies;
 
-pub(crate) use super::filter_lineage::join_input_slots;
+pub(crate) use crate::planner::filter_lineage::join_input_slots;
 
 /// Bit-exact expression key for non-column property keys (e.g. `COALESCE`/`CAST`/arithmetic).
 ///
@@ -193,7 +193,7 @@ impl fmt::Display for PropKey {
 /// Top-down distribution requirement.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DistributionReq {
-    /// Any non-replicated distribution (explicitly rejects [`DeliveredDist::Broadcast`]).
+    /// Any non-replicated distribution (explicitly rejects `DeliveredDist::Broadcast`).
     Any,
     /// Must be gathered to a single partition.
     Single,
@@ -407,7 +407,7 @@ impl RequiredProps {
         }
     }
 
-    pub(in crate::planner) fn grouped(keys: &[Expr], schema: &Schema, workers: usize) -> Self {
+    pub(crate) fn grouped(keys: &[Expr], schema: &Schema, workers: usize) -> Self {
         let keys = keys.iter().map(|e| PropKey::from_expr(e, schema)).collect();
         Self::hash_subset(keys, workers)
     }
@@ -600,7 +600,7 @@ pub fn hash_types_compatible(a: &DataType, b: &DataType) -> bool {
         || matches!((a, b), (DataType::Decimal(..), DataType::Decimal(..)))
 }
 
-pub(super) fn keys_equivalent(
+pub(crate) fn keys_equivalent(
     a: &PropKey,
     b: &PropKey,
     schema: &Schema,
@@ -620,7 +620,7 @@ pub(super) fn keys_equivalent(
         .is_some_and(|cls| cls.binary_search(&sb).is_ok())
 }
 
-pub(super) fn expand_equiv_class(
+pub(crate) fn expand_equiv_class(
     key: PropKey,
     schema: &Schema,
     lprops: Option<&LogicalProperties>,

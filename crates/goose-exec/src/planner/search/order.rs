@@ -21,10 +21,6 @@ use goose_ir::SortExpr;
 use goose_ir::col_ref;
 use goose_ir::properties::column_slot;
 
-use super::NodeSearchReq;
-use super::PhysWinner;
-use super::PhysicalSearchEngine;
-use super::RawCandidate;
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
 use crate::planner::DeliveredDist;
@@ -40,6 +36,10 @@ use crate::planner::properties::RequiredProps;
 use crate::planner::properties::derive_delivered;
 use crate::planner::properties::derive_delivered_from_children;
 use crate::planner::properties::order_satisfies;
+use crate::planner::search::NodeSearchReq;
+use crate::planner::search::PhysWinner;
+use crate::planner::search::PhysicalSearchEngine;
+use crate::planner::search::RawCandidate;
 use crate::planner::size;
 
 #[derive(Clone, Copy)]
@@ -270,7 +270,7 @@ fn trim_union(
 
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
-    pub(super) fn search_sort(
+    pub(crate) fn search_sort(
         &mut self,
         logical: &LogicalPlan,
         input: &LogicalPlan,
@@ -359,7 +359,7 @@ impl PhysicalSearchEngine<'_, '_> {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn search_limit(
+    pub(crate) fn search_limit(
         &mut self,
         logical: &LogicalPlan,
         input: &LogicalPlan,

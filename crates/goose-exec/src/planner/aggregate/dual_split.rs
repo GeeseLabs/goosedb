@@ -32,38 +32,38 @@ use goose_ir::next_column_id;
 use goose_ir::stats::reduction::ReductionInput;
 use goose_vector::TableSource;
 
-use super::eager::EagerCostCtx;
-use super::eager::agg_expr;
-use super::eager::total_argument;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
 use crate::planner::aggregate;
+use crate::planner::aggregate::eager::EagerCostCtx;
+use crate::planner::aggregate::eager::agg_expr;
+use crate::planner::aggregate::eager::total_argument;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
 use crate::planner::cardinality::selectivity;
 use crate::planner::properties;
 
 /// Join inputs and specification evaluated by [`try_dual_side_split`].
-pub(in crate::planner) struct DualSplitJoin<'a> {
-    pub(in crate::planner) left: PhysicalPlan,
-    pub(in crate::planner) right: PhysicalPlan,
-    pub(in crate::planner) left_cost: PhysicalCost,
-    pub(in crate::planner) right_cost: PhysicalCost,
-    pub(in crate::planner) join_type: JoinType,
-    pub(in crate::planner) on: &'a [(Expr, Expr)],
+pub(crate) struct DualSplitJoin<'a> {
+    pub(crate) left: PhysicalPlan,
+    pub(crate) right: PhysicalPlan,
+    pub(crate) left_cost: PhysicalCost,
+    pub(crate) right_cost: PhysicalCost,
+    pub(crate) join_type: JoinType,
+    pub(crate) on: &'a [(Expr, Expr)],
 }
 
 /// Aggregate target specification evaluated by [`try_dual_side_split`].
 #[derive(Clone, Copy)]
-pub(in crate::planner) struct DualSplitAgg<'a> {
-    pub(in crate::planner) groups: &'a [Expr],
-    pub(in crate::planner) args: &'a [Expr],
-    pub(in crate::planner) out_schema: &'a Schema,
-    pub(in crate::planner) default_groups: &'a [Vec<ScalarValue>],
-    pub(in crate::planner) workers: usize,
-    pub(in crate::planner) broadcast_threshold: u64,
+pub(crate) struct DualSplitAgg<'a> {
+    pub(crate) groups: &'a [Expr],
+    pub(crate) args: &'a [Expr],
+    pub(crate) out_schema: &'a Schema,
+    pub(crate) default_groups: &'a [Vec<ScalarValue>],
+    pub(crate) workers: usize,
+    pub(crate) broadcast_threshold: u64,
 }
 
 fn coalesce_i64(expr: Expr, fallback: i64) -> Expr {
@@ -94,7 +94,7 @@ fn mul_expr(left: Expr, right: Expr, data_type: DataType) -> Expr {
     }
 }
 
-pub(super) fn side_key_ndv(
+pub(crate) fn side_key_ndv(
     side: &PhysicalPlan,
     id: ColumnId,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -297,7 +297,7 @@ fn classify_split_side(expr: &Expr, join_type: JoinType, ls: &Schema, rs: &Schem
 /// Returns `Ok(Some((plan, total_cost, note)))` when structurally valid and estimable;
 /// the caller (`search::search_aggregate`) competes it against standard aggregate plans
 /// via weighted scalar [`PhysicalCost`].
-pub(in crate::planner) fn try_dual_side_split(
+pub(crate) fn try_dual_side_split(
     join: DualSplitJoin<'_>,
     agg: DualSplitAgg<'_>,
     ctx: EagerCostCtx<'_>,

@@ -24,18 +24,18 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::UniqueKeySet;
 use goose_ir::properties::column_slot;
 
-use super::PhysicalLayout;
-use super::delivered_distribution;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 use crate::planner::PhysicalPlan as P;
 use crate::planner::filter_lineage::LineageUse;
 use crate::planner::filter_lineage::filter_origin;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::delivered_distribution;
 
 /// Uniqueness of rows already materialized by one physical partition. Multiple
 /// partitions may still publish the same group. Streaming partial aggregates
 /// may flush a key more than once, even within a single worker.
-pub(in crate::planner) fn partition_keys_of(plan: &PhysicalPlan) -> UniqueKeySet {
+pub(crate) fn partition_keys_of(plan: &PhysicalPlan) -> UniqueKeySet {
     match plan {
         P::HashAgg {
             group_exprs,

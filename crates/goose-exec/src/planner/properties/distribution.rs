@@ -22,11 +22,11 @@ use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::properties::LogicalProperties;
 
-use super::DistributionReq;
-use super::PropKey;
-use super::expand_equiv_class;
-use super::hash_types_compatible;
-use super::keys_equivalent;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::PropKey;
+use crate::planner::properties::expand_equiv_class;
+use crate::planner::properties::hash_types_compatible;
+use crate::planner::properties::keys_equivalent;
 
 /// Bottom-up delivered data distribution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ pub type PhysicalLayout = Distribution<(Expr, DataType)>;
 impl<K: PartialEq> Distribution<K> {
     /// Hash positions are ordered and may repeat. Co-location allows any
     /// nonempty subset, while an exact request must match position by position.
-    pub(super) fn matches_hash(
+    pub(crate) fn matches_hash(
         &self,
         required: &[K],
         workers: usize,
@@ -85,7 +85,7 @@ impl<K: PartialEq> Distribution<K> {
 
     /// Remapping can add or lose aliases. Losing every representative of
     /// even one hash position invalidates the layout of the entire row.
-    pub(super) fn remap(self, mut map: impl FnMut(K, &mut Vec<K>)) -> Self {
+    pub(crate) fn remap(self, mut map: impl FnMut(K, &mut Vec<K>)) -> Self {
         let Self::Hash { keys, workers } = self else {
             return self;
         };
@@ -108,7 +108,7 @@ impl<K: PartialEq> Distribution<K> {
 
     /// UNION retains only hash keys available at the same position in every
     /// branch. Replicas and arbitrary round-robin streams have no shared owner.
-    pub(super) fn common(mut branches: impl Iterator<Item = Self>) -> Self {
+    pub(crate) fn common(mut branches: impl Iterator<Item = Self>) -> Self {
         let Some(first) = branches.next() else {
             return Self::Any;
         };

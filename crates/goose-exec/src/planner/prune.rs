@@ -27,11 +27,11 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_vector::TableSource;
 
-use super::PhysicalPlan;
-use super::all_field_keys;
-use super::properties::inline_projection;
-use super::properties::remap_columns;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::PhysicalPlan;
+use crate::planner::all_field_keys;
+use crate::planner::properties::inline_projection;
+use crate::planner::properties::remap_columns;
 
 /// Join reordering can insert a projection that only swaps column positions.
 /// Compose references through it after pruning, retaining the outer names and IDs.
