@@ -34,6 +34,8 @@ mod memo;
 mod plan;
 #[path = "unit/properties.rs"]
 mod properties;
+#[path = "unit/relation_ref.rs"]
+mod relation_ref;
 #[path = "unit/stats.rs"]
 mod stats;
 #[path = "unit/tests.rs"]

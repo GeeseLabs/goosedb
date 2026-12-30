@@ -374,8 +374,14 @@ fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
 
 fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let scope = || {
-        rule! { ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }
-            .map(|(_, catalog, schema)| (Some(catalog), schema.map(|(_, schema)| schema)))
+        rule! { ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)* }.map(|(_, catalog, rest)| {
+            (
+                Some(catalog),
+                rest.into_iter()
+                    .map(|(_, schema)| schema)
+                    .collect::<Vec<_>>(),
+            )
+        })
     };
     let catalogs = rule! { "CATALOGS" }.map(|_| ShowStatement::Catalogs);
     let schemas = rule! { "SCHEMAS" ~ (("FROM" | "IN") ~ ^#ident)? }.map(|(_, catalog)| {

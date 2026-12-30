@@ -84,11 +84,11 @@ pub enum ShowStatement {
     },
     Tables {
         catalog: Option<Ident>,
-        schema: Option<Ident>,
+        schema: Vec<Ident>,
     },
     Views {
         catalog: Option<Ident>,
-        schema: Option<Ident>,
+        schema: Vec<Ident>,
     },
     Properties(ObjectName),
     Settings,
