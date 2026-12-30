@@ -194,7 +194,7 @@ pub fn residual_bounds(
 /// Price a second join after a committed domain has reduced its scan. A wide
 /// Bloom may admit extra keys: use its bit occupancy as a conservative floor
 /// on the fraction of rows priced. No execution decision treats this as exact.
-pub(super) fn committed_scan_rows(
+pub(crate) fn committed_scan_rows(
     producer: &PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<f64> {
@@ -207,7 +207,7 @@ pub(super) fn committed_scan_rows(
     filtered_scan_rows(spec, catalog)
 }
 
-pub(super) fn applied_scan_rows<'a>(
+pub(crate) fn applied_scan_rows<'a>(
     spec: &TableScanSpec,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     mut domains: impl Iterator<Item = &'a ScanDomain>,
@@ -259,7 +259,7 @@ pub fn grouped_target(
     on: &[(Expr, Expr)],
     null_safe: &[bool],
     catalog: &HashMap<String, Arc<dyn TableSource>>,
-) -> Option<super::stage_join::JoinEdge> {
+) -> Option<crate::distributed::cluster::stage_join::JoinEdge> {
     let (ls, rs) = (left.schema(), right.schema());
     if !on
         .iter()
@@ -307,14 +307,14 @@ pub fn grouped_target(
                 })
         {
             let slot = u32::try_from(l).ok()?;
-            let mut edge = super::stage_join::JoinEdge::new(
+            let mut edge = crate::distributed::cluster::stage_join::JoinEdge::new(
                 true,
-                vec![super::stage_join::FilterKeySpec {
+                vec![crate::distributed::cluster::stage_join::FilterKeySpec {
                     slot,
                     want_membership: true,
                 }],
-                vec![super::stage_join::ScanTarget {
-                    scan_id: super::stage_join::scan_id(target),
+                vec![crate::distributed::cluster::stage_join::ScanTarget {
+                    scan_id: crate::distributed::cluster::stage_join::scan_id(target),
                     column,
                     producer_slot: slot,
                     kind: FilterKind::Equality,
@@ -372,13 +372,15 @@ fn earlier_columns<'a>(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Vec<(&'a mut TableScanSpec, usize)> {
     let mut found = probe_columns(plan, slot, true, false, catalog);
-    found.retain(|(spec, _)| earlier.contains(&super::stage_join::scan_id(spec)));
+    found.retain(|(spec, _)| {
+        earlier.contains(&crate::distributed::cluster::stage_join::scan_id(spec))
+    });
     found
 }
 
 /// Only scans in an `earlier` probe-side stage need a broadcast producer's committed key
 /// summary. A scan in the same stage already gets the worker's local filter.
-pub(super) fn broadcast_targets(
+pub(crate) fn broadcast_targets(
     left: &mut PhysicalPlan,
     earlier: &HashSet<usize>,
     right: &PhysicalPlan,
@@ -387,8 +389,8 @@ pub(super) fn broadcast_targets(
     filter: Option<&Expr>,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<(
-    Vec<super::stage_join::FilterKeySpec>,
-    Vec<super::stage_join::ScanTarget>,
+    Vec<crate::distributed::cluster::stage_join::FilterKeySpec>,
+    Vec<crate::distributed::cluster::stage_join::ScanTarget>,
 )> {
     if !crate::planner::cardinality::plan_has_filter_or_reduction(right) {
         return None;
@@ -409,10 +411,12 @@ pub(super) fn broadcast_targets(
             .map_or(rows, |k| k.min(rows));
         let mut found = earlier_columns(left, l, earlier, catalog);
         retain_selective_targets(&mut found, build_rows, catalog);
-        if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, true) {
+        if !found.is_empty()
+            && crate::distributed::cluster::stage_join::register_filter_key(&mut keys, prod, true)
+        {
             for (spec, column) in found {
-                targets.push(super::stage_join::ScanTarget {
-                    scan_id: super::stage_join::scan_id(spec),
+                targets.push(crate::distributed::cluster::stage_join::ScanTarget {
+                    scan_id: crate::distributed::cluster::stage_join::scan_id(spec),
                     column,
                     producer_slot: prod,
                     kind: FilterKind::Equality,
@@ -425,10 +429,12 @@ pub(super) fn broadcast_targets(
             continue;
         };
         let found = earlier_columns(left, l, earlier, catalog);
-        if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, false) {
+        if !found.is_empty()
+            && crate::distributed::cluster::stage_join::register_filter_key(&mut keys, prod, false)
+        {
             for (spec, column) in found {
-                targets.push(super::stage_join::ScanTarget {
-                    scan_id: super::stage_join::scan_id(spec),
+                targets.push(crate::distributed::cluster::stage_join::ScanTarget {
+                    scan_id: crate::distributed::cluster::stage_join::scan_id(spec),
                     column,
                     producer_slot: prod,
                     kind: FilterKind::RangeBound(op),
@@ -441,7 +447,7 @@ pub(super) fn broadcast_targets(
 
 /// A statically broadcast build can contain expensive earlier shuffles. Price
 /// their reachable scans before adding a stage for a much smaller probe.
-pub(super) fn reversed_broadcast_targets(
+pub(crate) fn reversed_broadcast_targets(
     probe: &PhysicalPlan,
     build: &mut PhysicalPlan,
     on: &[(Expr, Expr)],
@@ -451,8 +457,8 @@ pub(super) fn reversed_broadcast_targets(
     min_shuffle_bytes: u64,
 ) -> Option<(
     u32,
-    Vec<super::stage_join::FilterKeySpec>,
-    Vec<super::stage_join::ScanTarget>,
+    Vec<crate::distributed::cluster::stage_join::FilterKeySpec>,
+    Vec<crate::distributed::cluster::stage_join::ScanTarget>,
 )> {
     if !ProbeScope::Sharded.safe(probe)
         || !crate::planner::cardinality::plan_has_filter_or_reduction(probe)
@@ -494,10 +500,12 @@ pub(super) fn reversed_broadcast_targets(
                 && crate::planner::build_side::selective(probe_bytes, shuffle_bytes)
                 && shuffle_bytes >= min_shuffle_bytes as f64
         });
-        if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, true) {
+        if !found.is_empty()
+            && crate::distributed::cluster::stage_join::register_filter_key(&mut keys, prod, true)
+        {
             for (spec, column) in found {
-                targets.push(super::stage_join::ScanTarget {
-                    scan_id: super::stage_join::scan_id(spec),
+                targets.push(crate::distributed::cluster::stage_join::ScanTarget {
+                    scan_id: crate::distributed::cluster::stage_join::scan_id(spec),
                     column,
                     producer_slot: prod,
                     kind: FilterKind::Equality,
@@ -514,10 +522,12 @@ pub(super) fn reversed_broadcast_targets(
         };
         let flipped = op.flip_comparison().expect("inequality");
         let found = probe_columns(input, r, true, true, catalog);
-        if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, false) {
+        if !found.is_empty()
+            && crate::distributed::cluster::stage_join::register_filter_key(&mut keys, prod, false)
+        {
             for (spec, column) in found {
-                targets.push(super::stage_join::ScanTarget {
-                    scan_id: super::stage_join::scan_id(spec),
+                targets.push(crate::distributed::cluster::stage_join::ScanTarget {
+                    scan_id: crate::distributed::cluster::stage_join::scan_id(spec),
                     column,
                     producer_slot: prod,
                     kind: FilterKind::RangeBound(flipped),

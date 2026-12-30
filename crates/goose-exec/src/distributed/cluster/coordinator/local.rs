@@ -67,7 +67,7 @@ impl LocalStages<'_> {
     pub fn execute(
         &self,
         plan: &PhysicalPlan,
-        layouts: &super::super::stage_layout::Layouts,
+        layouts: &crate::distributed::cluster::stage_layout::Layouts,
         runtime: Option<&Arc<dyn SinkRuntime>>,
     ) -> Result<QueryRows, DistributedError> {
         let sink = runtime_for_sink(plan, runtime)?;

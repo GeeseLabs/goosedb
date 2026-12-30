@@ -28,22 +28,22 @@ use goose_vector::RowVectorChunkEncoder;
 use goose_vector::row_vector_chunk_decode_reservation;
 use parking_lot::Mutex;
 
-use super::DistributedError;
-use super::partition_store::ExchangeDirectory;
-use super::partition_store::ShufflePartitionStore;
-use super::protocol::ChunkPayload;
-use super::protocol::WireMessage;
-use super::pull_stream::PullShuffleConfig;
-use super::pull_stream::PullShuffleStats;
-use super::pull_stream::PullShuffleStream;
-use super::pull_stream::ShuffleChunkFetcher;
-use super::transport::framing::write_frame_for;
-use super::transport::read_frame_bounded;
-use super::transport::tunnel::TunnelResultChannel;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
+use crate::distributed::DistributedError;
 use crate::distributed::decode_wire_chunk;
+use crate::distributed::partition_store::ExchangeDirectory;
+use crate::distributed::partition_store::ShufflePartitionStore;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::pull_stream::PullShuffleConfig;
+use crate::distributed::pull_stream::PullShuffleStats;
+use crate::distributed::pull_stream::PullShuffleStream;
+use crate::distributed::pull_stream::ShuffleChunkFetcher;
+use crate::distributed::transport::framing::write_frame_for;
+use crate::distributed::transport::read_frame_bounded;
+use crate::distributed::transport::tunnel::TunnelResultChannel;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::RootOutput;
 
@@ -63,7 +63,7 @@ pub fn deliver(
     Ok(())
 }
 
-pub(super) fn decode(
+pub(crate) fn decode(
     pool: Arc<MemoryPool>,
     bytes: ChunkPayload,
 ) -> exn::Result<(Vec<RowVector>, MemoryReservation), DistributedError> {

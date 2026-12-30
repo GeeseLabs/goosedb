@@ -27,21 +27,21 @@ use goose_vector::RowVector;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
-use super::super::NEXT_DISTRIBUTED_ID;
-use super::super::TcpExecEnv;
-use super::super::exchange_stream::StageExchanges;
-use super::rpc::run_workers;
 use crate::Coordinator;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::NEXT_DISTRIBUTED_ID;
+use crate::distributed::cluster::TcpExecEnv;
 use crate::distributed::cluster::coordinator::FragmentDispatchSpec;
 use crate::distributed::cluster::coordinator::ShuffleJobCleanupGuard;
 use crate::distributed::cluster::coordinator::UnclearedJobs;
 use crate::distributed::cluster::coordinator::finalize_execution_profile_ns;
 use crate::distributed::cluster::coordinator::open_shuffle_cleanup_store;
 use crate::distributed::cluster::coordinator::resolve_object_store_shuffle;
+use crate::distributed::cluster::coordinator::rpc::run_workers;
 use crate::distributed::cluster::coordinator::run_with_watchers;
+use crate::distributed::cluster::exchange_stream::StageExchanges;
 use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::pull_stream::PullShuffleConfig;
@@ -63,16 +63,16 @@ struct PagedTcpJobGuard {
     job_id: u64,
     workers: Vec<String>,
     auth: Option<RpcAuthToken>,
-    worker_activity: Option<Arc<dyn super::super::WorkerActivityObserver>>,
+    worker_activity: Option<Arc<dyn crate::distributed::cluster::WorkerActivityObserver>>,
     uncleared: Arc<UnclearedJobs>,
-    _credit_server: Option<super::super::scan_credit::CreditJob>,
+    _credit_server: Option<crate::distributed::cluster::scan_credit::CreditJob>,
     _shuffle_cleanup: ShuffleJobCleanupGuard,
 }
 
 impl Drop for PagedTcpJobGuard {
     fn drop(&mut self) {
         let _auth = RpcAuthScope::enter(self.auth.as_ref());
-        super::super::broadcast_job_control_observed(
+        crate::distributed::cluster::broadcast_job_control_observed(
             &self.workers,
             &WireMessage::ClearJob {
                 job_id: self.job_id,
@@ -280,7 +280,7 @@ impl Coordinator {
                 .start(crate::global::with_current(move || {
                     let _deadline = deadline.enter();
                     let _budget = budget.enter();
-                    let options = super::ExecuteOptions {
+                    let options = crate::distributed::cluster::coordinator::ExecuteOptions {
                         output: Some(&output),
                         cancel: parent,
                         ..Default::default()
@@ -379,7 +379,7 @@ impl Coordinator {
             worker_addrs.len(),
             |_, addr| match send_rpc(
                 addr,
-                &super::super::scan_credit::CreditJob::open_message(
+                &crate::distributed::cluster::scan_credit::CreditJob::open_message(
                     job_id,
                     credit_server.as_ref(),
                     addr,
@@ -394,7 +394,8 @@ impl Coordinator {
                 _ => Err(DistributedError::transport("Unexpected OpenJob response")),
             },
         );
-        let roster = super::super::stage_recovery::StageRoster::new(worker_addrs, None);
+        let roster =
+            crate::distributed::cluster::stage_recovery::StageRoster::new(worker_addrs, None);
         // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
         // or directory construction always broadcasts `ClearJob` to every opened worker.
         let mut guard = PagedTcpJobGuard {
@@ -410,7 +411,7 @@ impl Coordinator {
             workers: &'a mut Vec<String>,
             uncleared: &'a UnclearedJobs,
             job_id: u64,
-            roster: &'a super::super::stage_recovery::StageRoster<'b>,
+            roster: &'a crate::distributed::cluster::stage_recovery::StageRoster<'b>,
         }
         impl Drop for SyncOpenedOnDrop<'_, '_> {
             fn drop(&mut self) {
@@ -449,7 +450,7 @@ impl Coordinator {
             };
             run_with_watchers(job_id, cancel.as_deref(), None, &stages, &roster, || {
                 start?;
-                let root = super::super::stage_dag::StageDag::resolve_tcp(
+                let root = crate::distributed::cluster::stage_dag::StageDag::resolve_tcp(
                     plan,
                     &tcp_env,
                     Self::can_overlap_pipeline(&tcp_env),

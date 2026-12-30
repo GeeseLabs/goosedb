@@ -32,8 +32,8 @@ use goose_vector::SpillRuntime;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::DistributedError;
-use super::partition_store::ShufflePartitionStore;
+use crate::distributed::DistributedError;
+use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::shuffle::ShuffleRecorder;
 use crate::spill_arbiter::SpillArbiter;
@@ -43,13 +43,13 @@ use crate::spill_arbiter::SpillArbiter;
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Use the worker's monotonic epoch, including under a simulated clock.
-pub(super) fn lease_now() -> Instant {
+pub(crate) fn lease_now() -> Instant {
     Instant::ZERO + Duration::from_nanos(GlobalContext::current().monotonic_ns())
 }
 
 struct PipelineSeat {
     expires_ns: u64,
-    ticket: Option<super::slots::SlotTicket>,
+    ticket: Option<crate::distributed::slots::SlotTicket>,
 }
 
 struct Job {
@@ -174,7 +174,7 @@ impl Drop for WorkerStageGuard<'_> {
 }
 
 /// Keeps one attempt addressable by `CancelAttempt` while its stage runs.
-pub(super) struct AttemptGuard<'a> {
+pub(crate) struct AttemptGuard<'a> {
     inbox: &'a WorkerJobRegistry,
     job_id: u64,
     attempt: Option<u64>,
@@ -183,7 +183,7 @@ pub(super) struct AttemptGuard<'a> {
 
 impl AttemptGuard<'_> {
     /// Set when either this attempt or its whole job is cancelled.
-    pub(super) fn cancelled(&self) -> &Arc<AtomicBool> {
+    pub(crate) fn cancelled(&self) -> &Arc<AtomicBool> {
         &self.cancelled
     }
 }
@@ -201,7 +201,7 @@ impl Drop for AttemptGuard<'_> {
 impl WorkerJobRegistry {
     /// Registers a fragment execution of an open job. An execution without an identity stops
     /// only with its job.
-    pub(super) fn enter_attempt(
+    pub(crate) fn enter_attempt(
         &self,
         job_id: u64,
         attempt: Option<u64>,
@@ -234,7 +234,7 @@ impl WorkerJobRegistry {
     }
 
     /// Stops one attempt. If its stage has yet to arrive, the stage is refused on arrival.
-    pub(super) fn cancel_attempt(&self, job_id: u64, attempt: u64) {
+    pub(crate) fn cancel_attempt(&self, job_id: u64, attempt: u64) {
         if let Some(job) = self.inner.lock().jobs.get_mut(&job_id) {
             job.attempts
                 .entry(attempt)
@@ -243,12 +243,12 @@ impl WorkerJobRegistry {
         }
     }
 
-    pub(super) fn set_pipeline_ticket(
+    pub(crate) fn set_pipeline_ticket(
         self: &Arc<Self>,
         job: u64,
         stage: u64,
         generation: &Arc<AtomicBool>,
-        ticket: super::slots::SlotTicket,
+        ticket: crate::distributed::slots::SlotTicket,
         deadline: goose_vector::QueryDeadline,
     ) -> Result<(), DistributedError> {
         let mut inner = self.inner.lock();
@@ -270,7 +270,7 @@ impl WorkerJobRegistry {
                 "Stage already reserved",
             ));
         };
-        let ttl = deadline.cap(super::transport::FRAME_TIMEOUT);
+        let ttl = deadline.cap(crate::distributed::transport::FRAME_TIMEOUT);
         let expires_ns = GlobalContext::current()
             .monotonic_ns()
             .saturating_add(ttl.as_nanos().min(u128::from(u64::MAX)) as u64);
@@ -282,7 +282,7 @@ impl WorkerJobRegistry {
         Ok(())
     }
 
-    pub(super) fn watch_shuffle(
+    pub(crate) fn watch_shuffle(
         self: &Arc<Self>,
         store: &Arc<ShufflePartitionStore>,
     ) -> Result<(), DistributedError> {
@@ -346,10 +346,10 @@ impl WorkerJobRegistry {
             self.reap_idle();
             let mut inner = self.inner.lock();
             let now_ns = GlobalContext::current().monotonic_ns();
-            let mut next_ns = inner
-                .store
-                .upgrade()
-                .map(|_| now_ns.saturating_add(super::transport::FRAME_TIMEOUT.as_nanos() as u64));
+            let mut next_ns = inner.store.upgrade().map(|_| {
+                now_ns
+                    .saturating_add(crate::distributed::transport::FRAME_TIMEOUT.as_nanos() as u64)
+            });
             for seat in inner
                 .jobs
                 .values_mut()
@@ -372,11 +372,11 @@ impl WorkerJobRegistry {
         }
     }
 
-    pub(super) fn take_pipeline_ticket(
+    pub(crate) fn take_pipeline_ticket(
         &self,
         job: u64,
         stage: u64,
-    ) -> Result<Option<super::slots::SlotTicket>, DistributedError> {
+    ) -> Result<Option<crate::distributed::slots::SlotTicket>, DistributedError> {
         let mut inner = self.inner.lock();
         let Some(seat) = inner
             .jobs
@@ -401,7 +401,7 @@ impl WorkerJobRegistry {
             .and_then(|j| j.scan_charge.clone())
     }
 
-    pub(super) fn shuffle_profile(&self, id: u64) -> Option<Arc<ShuffleRecorder>> {
+    pub(crate) fn shuffle_profile(&self, id: u64) -> Option<Arc<ShuffleRecorder>> {
         self.inner.lock().jobs.get(&id)?.shuffle_profile.clone()
     }
 
@@ -528,11 +528,7 @@ impl WorkerJobRegistry {
     /// Records the query deadline that a stage of an open job carries. Every stage of a query
     /// carries the same one, apart from the skew of its transmission, so the latest recorded
     /// expiry stands; a stage without a deadline lifts it.
-    pub(in crate::distributed) fn record_deadline(
-        &self,
-        job_id: u64,
-        deadline: goose_vector::QueryDeadline,
-    ) {
+    pub(crate) fn record_deadline(&self, job_id: u64, deadline: goose_vector::QueryDeadline) {
         if let Some(job) = self.inner.lock().jobs.get_mut(&job_id) {
             job.deadline = Some(match (job.deadline, deadline.remaining_ms()) {
                 (Some(recorded), Some(ms))
@@ -546,7 +542,7 @@ impl WorkerJobRegistry {
     }
 
     /// The cancellation flag and query deadline that bound a shuffle transfer of an open job.
-    pub(in crate::distributed) fn transfer_scope(
+    pub(crate) fn transfer_scope(
         &self,
         job_id: u64,
     ) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> {
@@ -559,7 +555,7 @@ impl WorkerJobRegistry {
     /// Returns the arbiter shared by all stages of an open job, so a shuffle decoder
     /// can spill aggregation or join state held by a sibling or overlapped stage. The
     /// first caller sets the forced-spill budget; a job opened after clearing starts afresh.
-    pub(super) fn job_spill_arbiter(
+    pub(crate) fn job_spill_arbiter(
         &self,
         job_id: u64,
         budget: usize,

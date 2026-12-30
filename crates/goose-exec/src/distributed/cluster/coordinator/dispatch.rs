@@ -23,15 +23,12 @@ use goose_vector::RowVector;
 use goose_vector::SinkRuntime;
 use parking_lot::Mutex;
 
-use super::super::SHARED_EXCHANGE;
-use super::super::StageInputPlan;
-use super::super::TcpExecEnv;
-use super::super::aqe::plan_stage_inputs;
-use super::super::encode_stage_scans_for_plan;
-use super::super::speculation::StageRace;
-use super::super::worker_stage_sample;
 use crate::Coordinator;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::SHARED_EXCHANGE;
+use crate::distributed::cluster::StageInputPlan;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::aqe::plan_stage_inputs;
 use crate::distributed::cluster::coordinator::ExchangeRunSpec;
 use crate::distributed::cluster::coordinator::FragmentDispatchSpec;
 use crate::distributed::cluster::coordinator::QueryRows;
@@ -47,6 +44,9 @@ use crate::distributed::cluster::coordinator::rpc::build_stage_outgoing_exchange
 use crate::distributed::cluster::coordinator::rpc::key_words;
 use crate::distributed::cluster::coordinator::rpc::loopback_endpoints;
 use crate::distributed::cluster::coordinator::run_staged_sink;
+use crate::distributed::cluster::encode_stage_scans_for_plan;
+use crate::distributed::cluster::speculation::StageRace;
+use crate::distributed::cluster::worker_stage_sample;
 use crate::distributed::dispatch::StageScanBloom;
 use crate::distributed::dispatch::WorkLeaseSpec;
 use crate::distributed::partition_store::ExchangeDirectory;
@@ -63,9 +63,9 @@ use crate::memory_pool::MemoryReservation;
 use crate::planner::PhysicalPlan;
 
 impl Coordinator {
-    pub(super) fn run_tcp_fragment(
+    pub(crate) fn run_tcp_fragment(
         plan: &PhysicalPlan,
-        pipeline: Option<super::super::stage_dag::PipelineEdge>,
+        pipeline: Option<crate::distributed::cluster::stage_dag::PipelineEdge>,
         env: &TcpExecEnv<'_>,
         outgoing: Option<&mut OutgoingExchange>,
         sink: Option<TcpSink<'_>>,
@@ -85,9 +85,9 @@ impl Coordinator {
         )
     }
 
-    pub(super) fn run_tcp_fragment_raw(
+    pub(crate) fn run_tcp_fragment_raw(
         plan: &PhysicalPlan,
-        pipeline: Option<super::super::stage_dag::PipelineEdge>,
+        pipeline: Option<crate::distributed::cluster::stage_dag::PipelineEdge>,
         env: &TcpExecEnv<'_>,
         spec: FragmentDispatchSpec<'_>,
     ) -> Result<TcpStageResult, DistributedError> {
@@ -198,10 +198,12 @@ impl Coordinator {
                 .contains(&out.exchange_id)
         });
         // Every input of this stage is committed here, so observed sizes may reverse a join.
-        let swapped = super::super::aqe::swap_committed_build_sides(plan, &env);
+        let swapped = crate::distributed::cluster::aqe::swap_committed_build_sides(plan, &env);
         let mut active_plan = swapped.as_ref().unwrap_or(plan);
         let agg_split_stage2;
-        if let Some(agg_split) = super::super::aqe::try_plan_agg_skew_split(active_plan, &env) {
+        if let Some(agg_split) =
+            crate::distributed::cluster::aqe::try_plan_agg_skew_split(active_plan, &env)
+        {
             let mid_out = build_stage_outgoing_exchange(
                 agg_split.mid_eid,
                 agg_split.mid_partitioning.clone(),
@@ -267,7 +269,7 @@ impl Coordinator {
         )
     }
 
-    pub(super) fn dispatch_tcp(
+    pub(crate) fn dispatch_tcp(
         stage_plan: &PhysicalPlan,
         env: &TcpExecEnv<'_>,
         input_plan: StageInputPlan,
@@ -303,7 +305,9 @@ impl Coordinator {
                 .affinity_ring(&env.worker_addrs[..active_workers]);
         }
         split_policy.extended_scan_blooms = scan_blooms.to_vec();
-        super::super::join_filter::cap_extended_scan_blooms(&mut split_policy.extended_scan_blooms);
+        crate::distributed::cluster::join_filter::cap_extended_scan_blooms(
+            &mut split_policy.extended_scan_blooms,
+        );
         let stream_results =
             !ordered_workers && sink.is_none() && outgoing.is_none() && env.output.is_some();
         if outgoing.is_none() && sink.is_none() && !stream_results {
@@ -331,9 +335,10 @@ impl Coordinator {
                 if *words == 0 {
                     continue;
                 }
-                if let Some(eid) =
-                    super::super::join_filter::key_source_exchange(stage_plan, *slot as usize)
-                    && let Some(source) = env.stages.completed_exchanges.lock().get(&eid)
+                if let Some(eid) = crate::distributed::cluster::join_filter::key_source_exchange(
+                    stage_plan,
+                    *slot as usize,
+                ) && let Some(source) = env.stages.completed_exchanges.lock().get(&eid)
                 {
                     let rows = Some(source.total_rows as f64);
                     *words = key_words(stage_plan, *slot, rows, env.stages.catalog);
@@ -477,7 +482,7 @@ impl Coordinator {
                 {
                     out.attempt = Some(pre);
                 } else if !materialized && out.attempt.is_none() {
-                    let attempt = super::super::next_distributed_job_id();
+                    let attempt = crate::distributed::cluster::next_distributed_job_id();
                     if let Some(store) = env.shuffle_store {
                         store.register_attempt(goose_vector::ShuffleSegmentId {
                             job: env.job_id,
@@ -551,7 +556,7 @@ impl Coordinator {
             macro_rules! request {
                 ($kind:ident, $($name:ident : $value:expr),+) => { WireMessage::$kind {
                 job_id: env.job_id,
-                stage_id: if pinned.is_some() { stage_id | super::super::PREPARED_STAGE } else { stage_id },
+                stage_id: if pinned.is_some() { stage_id | crate::distributed::cluster::PREPARED_STAGE } else { stage_id },
                 worker_id: wid,
                 num_workers: active_workers,
                 plan: Arc::clone(&shared_plan),
@@ -850,18 +855,18 @@ impl Coordinator {
         ))
     }
 
-    pub(super) fn exec_tcp_sink_stage(
+    pub(crate) fn exec_tcp_sink_stage(
         plan: &PhysicalPlan,
         env: &TcpExecEnv<'_>,
         sink_runtime: &Arc<dyn SinkRuntime>,
     ) -> Result<QueryRows, DistributedError> {
         let plan = constrain_custom_sink_stage(plan, sink_runtime.as_ref(), env.worker_addrs.len());
-        let super::super::stage_dag::ResolvedRoot {
+        let crate::distributed::cluster::stage_dag::ResolvedRoot {
             plan: stage_plan,
             pipeline,
             scan_blooms,
             ..
-        } = super::super::stage_dag::StageDag::resolve_tcp(
+        } = crate::distributed::cluster::stage_dag::StageDag::resolve_tcp(
             &plan,
             env,
             Self::can_overlap_pipeline(env),

@@ -21,9 +21,9 @@ use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
-use super::Coordinator;
-use super::NEXT_DISTRIBUTED_ID;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::Coordinator;
+use crate::distributed::cluster::NEXT_DISTRIBUTED_ID;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::CallbackServer;
@@ -49,7 +49,7 @@ pub struct CreditServer {
 
 pub struct CreditJob {
     pub server: Arc<CreditServer>,
-    pub(super) stage_limit: Option<u64>,
+    pub(crate) stage_limit: Option<u64>,
     id: u64,
     pub job: Arc<ScanLedger>,
 }

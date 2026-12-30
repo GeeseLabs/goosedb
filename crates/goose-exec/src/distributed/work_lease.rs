@@ -42,13 +42,13 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
-use super::DistributedError;
-use super::protocol::WireMessage;
-use super::stage_sessions::StageSessions;
-use super::transport::CallbackServer;
-use super::transport::RpcAuthScope;
-use super::transport::RpcAuthToken;
-use super::transport::send_control_rpc;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::stage_sessions::StageSessions;
+use crate::distributed::transport::CallbackServer;
+use crate::distributed::transport::RpcAuthScope;
+use crate::distributed::transport::RpcAuthToken;
+use crate::distributed::transport::send_control_rpc;
 use crate::error::ExecError;
 
 /// Maximum split/slice count assigned statically in the initial stage launch (0 Lease RPCs).

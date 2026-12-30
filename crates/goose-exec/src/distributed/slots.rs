@@ -32,7 +32,10 @@ use crate::pool::DriverUsage;
 
 /// Stage admission is bounded by the handler pool and the worker's execution memory budget.
 pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
-    let transport = super::transport::pool_sizes(drivers.min(super::transport::host_cpus())).0;
+    let transport = crate::distributed::transport::pool_sizes(
+        drivers.min(crate::distributed::transport::host_cpus()),
+    )
+    .0;
     match (worker_memory_budget(stage_memory_bytes), stage_memory_bytes) {
         (Some(bytes), Some(per_stage)) => transport.min((bytes / per_stage.max(1)).max(1)),
         _ => transport,
@@ -225,7 +228,7 @@ impl WorkerSlots {
         }
     }
 
-    pub(super) fn has_demand(&self) -> bool {
+    pub(crate) fn has_demand(&self) -> bool {
         !self.state.lock().tenants.is_empty()
     }
 

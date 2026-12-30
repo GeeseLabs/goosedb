@@ -43,16 +43,16 @@ use goose_vector::RowVector;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::partition_store::DEFAULT_FETCH_BATCH_BYTES;
-use super::partition_store::FetchChunkRequest;
-use super::partition_store::FetchChunkResponse;
-use super::partition_store::FetchStatus;
-use super::partition_store::LocalFetchItem;
-use super::partition_store::PartitionByteSlice;
-use super::partition_store::ShufflePartitionStore;
-use super::protocol::ChunkPayload;
-use super::stage_sessions::StageSessions;
 use crate::distributed::decode_wire_chunk;
+use crate::distributed::partition_store::DEFAULT_FETCH_BATCH_BYTES;
+use crate::distributed::partition_store::FetchChunkRequest;
+use crate::distributed::partition_store::FetchChunkResponse;
+use crate::distributed::partition_store::FetchStatus;
+use crate::distributed::partition_store::LocalFetchItem;
+use crate::distributed::partition_store::PartitionByteSlice;
+use crate::distributed::partition_store::ShufflePartitionStore;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::stage_sessions::StageSessions;
 use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
 use crate::global::PullPrefetchTask;
@@ -621,7 +621,7 @@ impl PullInner {
                         .and_then(|()| store.segment_range(seg_id, false, 0, len).map_err(ExecError::from_io))
                         .and_then(|bytes| {
                             charge.try_resize(bytes.capacity())?;
-                            super::partition_store::decode_remote_block_slice(
+                            crate::distributed::partition_store::decode_remote_block_slice(
                                 bytes, charge, batch[0].cursor, batch[0].slice.end_offset,
                             ).map_err(exn::Exn::new)
                         })
@@ -808,8 +808,10 @@ impl PullInner {
                 }
                 let _host = inner.host_context.enter();
                 let _deadline = inner.deadline.enter();
-                let _interrupt =
-                    super::transport::InterruptScope::enter(&[&inner.stopped, &inner.cancelled]);
+                let _interrupt = crate::distributed::transport::InterruptScope::enter(&[
+                    &inner.stopped,
+                    &inner.cancelled,
+                ]);
                 if inner.stopped.load(Ordering::Acquire) || inner.cancelled.load(Ordering::Acquire)
                 {
                     let mut st = inner.state.lock();

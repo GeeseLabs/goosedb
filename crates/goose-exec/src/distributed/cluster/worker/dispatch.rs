@@ -25,13 +25,13 @@ use goose_vector::IoError;
 use goose_vector::WorkerStorageProvider;
 use parking_lot::Mutex;
 
-use super::super::ActiveTaskGuard;
-use super::super::open_worker_shuffle_store;
-use super::super::open_worker_spill_runtime;
-use super::stage_exec::execute_worker_stage;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::ActiveTaskGuard;
+use crate::distributed::cluster::open_worker_shuffle_store;
+use crate::distributed::cluster::open_worker_spill_runtime;
 use crate::distributed::cluster::worker::WorkerScanCreditLease;
 use crate::distributed::cluster::worker::WorkerState;
+use crate::distributed::cluster::worker::stage_exec::execute_worker_stage;
 use crate::distributed::job_registry::WorkerJobRegistry;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
@@ -60,7 +60,7 @@ pub fn handle_stage_request(
 }
 
 /// The transport holds the root payload reservation through the reply write.
-pub(super) fn stage_reply(
+pub(crate) fn stage_reply(
     msg: WireMessage,
     state: &WorkerState,
     shutdown: &AtomicBool,
@@ -79,7 +79,7 @@ pub(super) fn stage_reply(
             },
         ) => Some(observe(
             *job_id,
-            *stage_id & !super::super::PREPARED_STAGE,
+            *stage_id & !crate::distributed::cluster::PREPARED_STAGE,
             *worker_id,
             outgoing.as_ref().and_then(|out| out.attempt),
         )),
@@ -93,7 +93,7 @@ pub(super) fn stage_reply(
             },
         ) => Some(observe(
             *job_id,
-            *stage_id & !super::super::PREPARED_STAGE,
+            *stage_id & !crate::distributed::cluster::PREPARED_STAGE,
             *worker_id,
             None,
         )),
@@ -111,7 +111,7 @@ pub(super) fn stage_reply(
 
 /// The listener bounds each shuffle transfer by its job's cancellation and query deadline
 /// through the reply write.
-pub(in super::super) fn transfer_scopes(inbox: &Arc<WorkerJobRegistry>) -> TransferScopes {
+pub(crate) fn transfer_scopes(inbox: &Arc<WorkerJobRegistry>) -> TransferScopes {
     let inbox = Arc::clone(inbox);
     Arc::new(move |job| inbox.transfer_scope(job))
 }
@@ -153,7 +153,7 @@ fn dispatch_worker_request(
         | WireMessage::RunSinkStage {
             job_id, stage_id, ..
         } => {
-            let require_open = stage_id & super::super::PREPARED_STAGE != 0;
+            let require_open = stage_id & crate::distributed::cluster::PREPARED_STAGE != 0;
             match state.inbox.enter_stage(*job_id, require_open) {
                 Ok(guard) => Some(guard),
                 Err(e) => return WireMessage::error(e.code, e.message),
@@ -183,7 +183,7 @@ fn dispatch_worker_request(
             .as_ref()
             .map_or_else(Arc::default, |attempt| Arc::clone(attempt.cancelled()));
         let reserved = match state.inbox.take_pipeline_ticket(work.0, work.1) {
-            Ok(None) if work.1 & super::super::PREPARED_STAGE != 0 => {
+            Ok(None) if work.1 & crate::distributed::cluster::PREPARED_STAGE != 0 => {
                 return WireMessage::error(
                     ErrorCode::Transport,
                     "Prepared stage missing on worker",
@@ -327,7 +327,10 @@ fn dispatch_worker_request(
                 .slots
                 .demand(
                     tenant,
-                    (job_id, stage_id & !super::super::PREPARED_STAGE),
+                    (
+                        job_id,
+                        stage_id & !crate::distributed::cluster::PREPARED_STAGE,
+                    ),
                     flag.clone(),
                     deadline,
                 )
@@ -338,7 +341,7 @@ fn dispatch_worker_request(
                         .inbox
                         .set_pipeline_ticket(job_id, stage_id, &flag, ticket, deadline)
                     {
-                        Ok(()) if stage_id & super::super::PREPARED_STAGE != 0 => {
+                        Ok(()) if stage_id & crate::distributed::cluster::PREPARED_STAGE != 0 => {
                             state.status_reply(state.active_tasks())
                         }
                         Ok(()) => WireMessage::Ack,
@@ -572,7 +575,7 @@ fn dispatch_worker_request(
 
 /// The completion frame and its partitions share an attempt ID, allowing lost-reply recovery
 /// to fetch the exact `StageResult` without re-executing the producer.
-pub(super) fn retain_completion(
+pub(crate) fn retain_completion(
     state: &WorkerState,
     job: u64,
     sealed: Option<crate::distributed::packed::SealedSegment>,

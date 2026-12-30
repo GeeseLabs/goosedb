@@ -28,16 +28,16 @@ use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 use parking_lot::Mutex;
 
-use super::super::exchange_stream::StageStreamParams;
-use super::super::exchange_stream::build_stage_exchange_stream_override;
-use super::super::exchange_stream::virtual_bucket_assignments;
-use super::super::open_worker_shuffle_store;
-use super::super::open_worker_spill_runtime;
-use super::dispatch::retain_completion;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::exchange_stream::StageStreamParams;
+use crate::distributed::cluster::exchange_stream::build_stage_exchange_stream_override;
+use crate::distributed::cluster::exchange_stream::virtual_bucket_assignments;
+use crate::distributed::cluster::open_worker_shuffle_store;
+use crate::distributed::cluster::open_worker_spill_runtime;
 use crate::distributed::cluster::worker::WorkerState;
+use crate::distributed::cluster::worker::dispatch::retain_completion;
 use crate::distributed::cluster::worker::join_working_set;
 use crate::distributed::cluster::worker::replay_spill_target;
 use crate::distributed::cluster::worker::shuffle_overlap;
@@ -319,7 +319,7 @@ fn prepare_worker_stage_env(
     })
 }
 
-pub(super) fn execute_worker_stage(
+pub(crate) fn execute_worker_stage(
     state: &WorkerState,
     mut message: WireMessage,
     socket: Option<ResultChannel>,
@@ -490,7 +490,7 @@ pub(super) fn execute_worker_stage(
         };
         // Allocate on receipt so even a repeated delivery of the same request has
         // distinct writers and cleanup. Only the returned manifest can publish files.
-        let attempt = super::super::next_distributed_job_id();
+        let attempt = crate::distributed::cluster::next_distributed_job_id();
         let staging_dir = runtime
             .staging_dir_for(&spec.target_path, &run_id)
             .join(format!("w{worker_id}-a{attempt}"));
@@ -535,7 +535,7 @@ pub(super) fn execute_worker_stage(
             if let Some(socket) = socket {
                 let _result_socket_guard = match &socket {
                     ResultChannel::Tcp(stream) => stream.try_clone().ok().map(|cloned| {
-                        let id = super::super::next_distributed_job_id();
+                        let id = crate::distributed::cluster::next_distributed_job_id();
                         state.active_result_sockets.lock().insert(id, cloned);
                         if state.shutdown.load(Ordering::Acquire)
                             && let Some(sock) = state.active_result_sockets.lock().remove(&id)
@@ -829,7 +829,8 @@ fn execute_paged_root_stage(
             if threshold > 0 && st.inline_bytes <= threshold {
                 return st.push(&batch);
             }
-            let attempt = attempt.unwrap_or_else(super::super::next_distributed_job_id);
+            let attempt =
+                attempt.unwrap_or_else(crate::distributed::cluster::next_distributed_job_id);
             let writer = partition_store.begin_attempt(
                 job_id,
                 attempt,

@@ -27,11 +27,11 @@ use goose_vector::QueryDeadline;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::CONNECT_TIMEOUT;
-use super::MAX_FRAME_BYTES;
-use super::client::ResultReceiver;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::CONNECT_TIMEOUT;
+use crate::distributed::transport::MAX_FRAME_BYTES;
+use crate::distributed::transport::client::ResultReceiver;
 
 /// Logical address scheme for workers connected via an outbound control-plane channel.
 const TUNNEL_ADDR_PREFIX: &str = "tunnel://";
@@ -339,13 +339,13 @@ impl TunnelSession {
     }
 
     /// Sends a `WireMessage::ping()` over the tunnel and waits for `WireMessage::Pong`.
-    pub(super) fn probe(&self, addr: &str) -> exn::Result<(), DistributedError> {
+    pub(crate) fn probe(&self, addr: &str) -> exn::Result<(), DistributedError> {
         let payload = WireMessage::ping().encode();
         let reply = self.call_rpc(addr, &payload, CONNECT_TIMEOUT, None, None)?;
-        super::client::check_probe_reply(reply)
+        crate::distributed::transport::client::check_probe_reply(reply)
     }
 
-    pub(super) fn call_rpc(
+    pub(crate) fn call_rpc(
         &self,
         addr: &str,
         payload: &[u8],
@@ -405,28 +405,32 @@ impl TunnelSession {
                 reservation,
             } = pending
                 .recv_before(deadline, None, None)
-                .map_err(|e| super::client::prefix_worker_error(addr, e))?;
+                .map_err(|e| crate::distributed::transport::client::prefix_worker_error(addr, e))?;
             if raw.len() > MAX_FRAME_BYTES {
                 exn::bail!(DistributedError::transport(format!(
                     "Worker {addr}: tunnel reply exceeds {MAX_FRAME_BYTES} bytes"
                 )));
             }
             let reply = WireMessage::decode(&raw)
-                .map_err(|e| super::client::prefix_worker_error(addr, e))?;
+                .map_err(|e| crate::distributed::transport::client::prefix_worker_error(addr, e))?;
             drop(raw);
             drop(reservation);
             let WireMessage::StageResultBatch { bytes } = reply else {
                 return Ok(reply);
             };
-            super::client::deliver_stream_batch(&mut output, bytes, |ctrl| {
-                let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &ctrl.encode());
-                if !(self.send_tx)(frame) {
-                    exn::bail!(DistributedError::transport(format!(
-                        "Worker {addr}: control tunnel closed while streaming results"
-                    )));
-                }
-                Ok(())
-            })?;
+            crate::distributed::transport::client::deliver_stream_batch(
+                &mut output,
+                bytes,
+                |ctrl| {
+                    let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &ctrl.encode());
+                    if !(self.send_tx)(frame) {
+                        exn::bail!(DistributedError::transport(format!(
+                            "Worker {addr}: control tunnel closed while streaming results"
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
         }
     }
 }

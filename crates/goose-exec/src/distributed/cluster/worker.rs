@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 
 pub use self::dispatch::handle_stage_request;
 pub use self::dispatch::handle_worker_request;
-pub(super) use self::dispatch::transfer_scopes;
+pub(crate) use self::dispatch::transfer_scopes;
 pub use self::tunnel_dispatch::FragmentObserver;
 pub use self::tunnel_dispatch::WorkerTunnelDispatcher;
 use crate::config::ExecutionConfig;
@@ -383,7 +383,7 @@ impl WorkerNode {
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
         let memory = MemoryPool::worker_root(
-            super::super::slots::worker_memory_budget(config.memory_limit_bytes)
+            crate::distributed::slots::worker_memory_budget(config.memory_limit_bytes)
                 .unwrap_or(usize::MAX),
         );
         let stage_shuffle_cap = config
@@ -416,7 +416,9 @@ impl WorkerNode {
         };
         let addr = listener.as_ref().map(|(_, addr)| *addr);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
+        let cpu_workers = config
+            .num_drivers
+            .min(crate::distributed::transport::host_cpus());
         let local_addr = addr.map_or_else(String::new, |a| a.to_string());
         let state = Arc::new(WorkerState {
             tunnel_jobs: Mutex::default(),
@@ -429,7 +431,7 @@ impl WorkerNode {
                 config.memory_limit_bytes,
             ))),
             cpu_pool: Arc::new(MorselThreadPool::for_worker(cpu_workers)),
-            instance_id: super::next_distributed_job_id(),
+            instance_id: crate::distributed::cluster::next_distributed_job_id(),
             auth: auth.clone(),
             storage,
             config,

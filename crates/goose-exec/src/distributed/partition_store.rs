@@ -69,9 +69,9 @@ use self::wire::encode_hot_local_payload;
 pub(crate) use self::wire::encode_remote_block;
 use self::wire::encode_row_vector_wire;
 pub use self::writer::ShuffleAttemptWriter;
-use super::DistributedError;
-use super::protocol::ChunkPayload;
-use super::shuffle_reservoir::WorkerShuffleReservoir;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::shuffle_reservoir::WorkerShuffleReservoir;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
@@ -90,11 +90,11 @@ pub const DEFAULT_FETCH_BATCH_BYTES: u32 = 4 * 1024 * 1024;
 /// Maximum poll wait accepted by a server handling a pipelined-over-pull `FetchChunk`.
 pub const MAX_PIPELINED_WAIT_MS: u64 = 50;
 
-pub(super) struct HotMemGuard {
-    pub(super) reservoir: Arc<WorkerShuffleReservoir>,
-    pub(super) pool: Arc<MemoryPool>,
-    pub(super) bytes: usize,
-    pub(super) transferred: AtomicBool,
+pub(crate) struct HotMemGuard {
+    pub(crate) reservoir: Arc<WorkerShuffleReservoir>,
+    pub(crate) pool: Arc<MemoryPool>,
+    pub(crate) bytes: usize,
+    pub(crate) transferred: AtomicBool,
 }
 
 impl HotMemGuard {
@@ -112,10 +112,10 @@ impl Drop for HotMemGuard {
     }
 }
 
-pub(super) struct ChargedWireBytes {
-    pub(super) bytes: Arc<Vec<u8>>,
-    pub(super) _reservation: MemoryReservation,
-    pub(super) _hot_guard: Arc<HotMemGuard>,
+pub(crate) struct ChargedWireBytes {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) _reservation: MemoryReservation,
+    pub(crate) _hot_guard: Arc<HotMemGuard>,
 }
 
 impl AsRef<[u8]> for ChargedWireBytes {
@@ -124,14 +124,14 @@ impl AsRef<[u8]> for ChargedWireBytes {
     }
 }
 
-pub(super) struct OwnedSpan {
+pub(crate) struct OwnedSpan {
     bytes: Vec<u8>,
     _reservation: MemoryReservation,
     replays: Arc<ReplayWaiters>,
 }
 
 impl OwnedSpan {
-    pub(super) fn new(
+    pub(crate) fn new(
         bytes: Vec<u8>,
         reservation: MemoryReservation,
         replays: Arc<ReplayWaiters>,
@@ -144,7 +144,7 @@ impl OwnedSpan {
         }
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 }
@@ -159,9 +159,9 @@ impl Drop for OwnedSpan {
     }
 }
 
-pub(super) struct SpanSlice {
-    pub(super) span: Arc<OwnedSpan>,
-    pub(super) range: std::ops::Range<usize>,
+pub(crate) struct SpanSlice {
+    pub(crate) span: Arc<OwnedSpan>,
+    pub(crate) range: std::ops::Range<usize>,
 }
 
 impl AsRef<[u8]> for SpanSlice {
@@ -170,9 +170,9 @@ impl AsRef<[u8]> for SpanSlice {
     }
 }
 
-pub(super) struct LazyWirePayload {
-    pub(super) bytes: Arc<Vec<u8>>,
-    pub(super) _reservation: Arc<Mutex<MemoryReservation>>,
+pub(crate) struct LazyWirePayload {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) _reservation: Arc<Mutex<MemoryReservation>>,
 }
 
 impl AsRef<[u8]> for LazyWirePayload {
@@ -182,7 +182,7 @@ impl AsRef<[u8]> for LazyWirePayload {
 }
 
 #[derive(Clone)]
-pub(super) enum ChunkLoc {
+pub(crate) enum ChunkLoc {
     HotWire {
         payload: ChunkPayload,
         hot_guard: Arc<HotMemGuard>,
@@ -210,24 +210,24 @@ pub(super) enum ChunkLoc {
     RemoteOverflow,
 }
 
-pub(super) struct PartitionChunk {
-    pub(super) byte_offset: u64,
-    pub(super) byte_len: u32,
-    pub(super) loc: ChunkLoc,
+pub(crate) struct PartitionChunk {
+    pub(crate) byte_offset: u64,
+    pub(crate) byte_len: u32,
+    pub(crate) loc: ChunkLoc,
 }
 
-type SelectedChunk = (u64, u32, ChunkLoc);
-type ChunkSelection = (Vec<SelectedChunk>, u64, FetchStatus);
-type SpilledReadGroup = (Arc<dyn SpillFileReader>, Vec<(usize, usize, usize)>);
+pub(crate) type SelectedChunk = (u64, u32, ChunkLoc);
+pub(crate) type ChunkSelection = (Vec<SelectedChunk>, u64, FetchStatus);
+pub(crate) type SpilledReadGroup = (Arc<dyn SpillFileReader>, Vec<(usize, usize, usize)>);
 
 #[derive(Default)]
-pub(super) struct PartitionState {
-    pub(super) chunks: VecDeque<PartitionChunk>,
-    pub(super) total_bytes: u64,
-    pub(super) readable_bytes: u64,
-    pub(super) hot_bytes: usize,
-    pub(super) pending_spill_count: usize,
-    pub(super) sealed: bool,
+pub(crate) struct PartitionState {
+    pub(crate) chunks: VecDeque<PartitionChunk>,
+    pub(crate) total_bytes: u64,
+    pub(crate) readable_bytes: u64,
+    pub(crate) hot_bytes: usize,
+    pub(crate) pending_spill_count: usize,
+    pub(crate) sealed: bool,
 }
 
 impl PartitionState {
@@ -256,7 +256,7 @@ impl PartitionState {
     }
 
     /// Advances `readable_bytes` to `total_bytes` once all pending/draining spill chunks settle.
-    pub(super) fn refresh_readable(&mut self) -> bool {
+    pub(crate) fn refresh_readable(&mut self) -> bool {
         if self.pending_spill_count == 0 && self.readable_bytes < self.total_bytes {
             self.readable_bytes = self.total_bytes;
             true
@@ -294,36 +294,36 @@ impl PartitionState {
 }
 
 #[derive(Default)]
-pub(super) struct InflightDrains {
-    pub(super) count: Mutex<usize>,
-    pub(super) done_cv: Condvar,
+pub(crate) struct InflightDrains {
+    pub(crate) count: Mutex<usize>,
+    pub(crate) done_cv: Condvar,
 }
 
-pub(super) struct AttemptPartitions {
-    pub(super) job_id: u64,
-    pub(super) attempt_id: u64,
-    pub(super) producer_id: u32,
-    pub(super) num_partitions: u16,
-    pub(super) consume_once: bool,
-    pub(super) partitions: Vec<Mutex<PartitionState>>,
-    pub(super) completion: Mutex<Option<Arc<Vec<u8>>>>,
-    pub(super) ready_cv: Condvar,
-    pub(super) wait_mu: Mutex<()>,
-    pub(super) sealed: AtomicBool,
-    pub(super) aborted: Mutex<Option<DistributedError>>,
-    pub(super) total_rows: AtomicU64,
-    pub(super) cancelled: Arc<AtomicBool>,
+pub(crate) struct AttemptPartitions {
+    pub(crate) job_id: u64,
+    pub(crate) attempt_id: u64,
+    pub(crate) producer_id: u32,
+    pub(crate) num_partitions: u16,
+    pub(crate) consume_once: bool,
+    pub(crate) partitions: Vec<Mutex<PartitionState>>,
+    pub(crate) completion: Mutex<Option<Arc<Vec<u8>>>>,
+    pub(crate) ready_cv: Condvar,
+    pub(crate) wait_mu: Mutex<()>,
+    pub(crate) sealed: AtomicBool,
+    pub(crate) aborted: Mutex<Option<DistributedError>>,
+    pub(crate) total_rows: AtomicU64,
+    pub(crate) cancelled: Arc<AtomicBool>,
     /// Attempt-private cancellation flag set by [`ShufflePartitionStore::clear_job`] so clearing
     /// a completed job interrupts in-flight drains without mutating a caller-shared `cancelled`
     /// flag that may still be live for subsequent stages.
-    pub(super) cleared: Arc<AtomicBool>,
-    pub(super) spill: Option<Arc<dyn SpillRuntime>>,
-    pub(super) overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
-    pub(super) remote_extents: Mutex<Vec<RemoteBlockExtent>>,
-    pub(super) inflight_drains: Arc<InflightDrains>,
-    pub(super) drain_error: Mutex<Option<DistributedError>>,
-    pub(super) async_spilled_bytes: AtomicU64,
-    pub(super) async_spill_files: AtomicU64,
+    pub(crate) cleared: Arc<AtomicBool>,
+    pub(crate) spill: Option<Arc<dyn SpillRuntime>>,
+    pub(crate) overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
+    pub(crate) remote_extents: Mutex<Vec<RemoteBlockExtent>>,
+    pub(crate) inflight_drains: Arc<InflightDrains>,
+    pub(crate) drain_error: Mutex<Option<DistributedError>>,
+    pub(crate) async_spilled_bytes: AtomicU64,
+    pub(crate) async_spill_files: AtomicU64,
 }
 
 /// Specification for opening a producer attempt in [`ShufflePartitionStore`].
@@ -376,7 +376,7 @@ impl AttemptPartitions {
         }
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cleared.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
 
@@ -417,34 +417,34 @@ impl AttemptPartitions {
 }
 
 #[derive(Default)]
-pub(super) struct SpillShardState {
-    pub(super) writer: Option<Box<dyn SpillFileWriter>>,
-    pub(super) chunk_count: usize,
+pub(crate) struct SpillShardState {
+    pub(crate) writer: Option<Box<dyn SpillFileWriter>>,
+    pub(crate) chunk_count: usize,
 }
 
 #[derive(Default)]
-pub(super) struct ReplayWaitState {
-    pub(super) active: usize,
-    pub(super) active_spans: usize,
-    pub(super) epoch: u64,
+pub(crate) struct ReplayWaitState {
+    pub(crate) active: usize,
+    pub(crate) active_spans: usize,
+    pub(crate) epoch: u64,
 }
 
 #[derive(Default)]
-pub(super) struct ReplayWaiters {
-    pub(super) state: Mutex<ReplayWaitState>,
-    pub(super) changed: Condvar,
+pub(crate) struct ReplayWaiters {
+    pub(crate) state: Mutex<ReplayWaitState>,
+    pub(crate) changed: Condvar,
 }
 
 impl ReplayWaiters {
-    pub(super) fn notify_all(&self) {
+    pub(crate) fn notify_all(&self) {
         let _guard = self.state.lock();
         self.changed.notify_all();
     }
 }
 
-pub(super) struct ReplayLease {
-    pub(super) memory: MemoryReservation,
-    pub(super) waiters: Arc<ReplayWaiters>,
+pub(crate) struct ReplayLease {
+    pub(crate) memory: MemoryReservation,
+    pub(crate) waiters: Arc<ReplayWaiters>,
 }
 
 impl Drop for ReplayLease {

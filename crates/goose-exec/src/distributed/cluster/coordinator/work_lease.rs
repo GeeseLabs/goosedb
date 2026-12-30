@@ -16,10 +16,10 @@
 
 use std::sync::Arc;
 
-use super::super::TcpExecEnv;
 use crate::Coordinator;
 use crate::config::ExecutionConfig;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::TcpExecEnv;
 use crate::distributed::dispatch::WorkLeaseUnitKind;
 use crate::distributed::transport::is_tunnel_addr;
 use crate::distributed::work_lease::LeaseConfig;
@@ -28,17 +28,17 @@ use crate::distributed::work_lease::WorkLeaseQueue;
 use crate::distributed::work_lease::WorkLeaseServer;
 use crate::planner::PhysicalPlan;
 
-pub(super) struct ActiveStageWorkLease {
-    pub(super) _guard: WorkLeaseGuard,
-    pub(super) server_addr: String,
-    pub(super) unit_kind: WorkLeaseUnitKind,
-    pub(super) total_units: u32,
-    pub(super) initial_grants: Vec<Vec<u32>>,
-    pub(super) is_static: bool,
+pub(crate) struct ActiveStageWorkLease {
+    pub(crate) _guard: WorkLeaseGuard,
+    pub(crate) server_addr: String,
+    pub(crate) unit_kind: WorkLeaseUnitKind,
+    pub(crate) total_units: u32,
+    pub(crate) initial_grants: Vec<Vec<u32>>,
+    pub(crate) is_static: bool,
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn replace_exchange_source(node: &mut PhysicalPlan, from_eid: u64, to_eid: u64) {
+pub(crate) fn replace_exchange_source(node: &mut PhysicalPlan, from_eid: u64, to_eid: u64) {
     match node {
         PhysicalPlan::ExchangeSource { exchange_id, .. } if *exchange_id == from_eid => {
             *exchange_id = to_eid;
@@ -47,7 +47,7 @@ pub(super) fn replace_exchange_source(node: &mut PhysicalPlan, from_eid: u64, to
     }
 }
 
-pub(super) fn maybe_build_stage_work_lease(
+pub(crate) fn maybe_build_stage_work_lease(
     stage_plan: &PhysicalPlan,
     stage_id: u64,
     active_workers: usize,
@@ -267,7 +267,7 @@ pub(super) fn maybe_build_stage_work_lease(
 }
 
 impl Coordinator {
-    pub(super) fn lease_server(
+    pub(crate) fn lease_server(
         &self,
         worker_addrs: &[String],
     ) -> exn::Result<Option<Arc<WorkLeaseServer>>, DistributedError> {

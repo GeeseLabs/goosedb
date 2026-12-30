@@ -59,12 +59,12 @@ pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 pub use worker::WorkerTunnelDispatcher;
 
-use super::DistributedError;
-use super::protocol::EncodedStageScan;
-use super::protocol::ObjectStoreShuffleSpec;
-use super::protocol::WireMessage;
-use super::transport::send_rpc;
-use super::transport::spawn_rpc;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::EncodedStageScan;
+use crate::distributed::protocol::ObjectStoreShuffleSpec;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::send_rpc;
+use crate::distributed::transport::spawn_rpc;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::WorkerStageSample;
 use crate::planner::PhysicalPlan;

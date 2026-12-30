@@ -43,7 +43,7 @@ use crate::metrics::shuffle;
 // Hash, permutation and optional selection index per staged row.
 const SCATTER_ROW_BYTES: usize = size_of::<u64>() + 2 * size_of::<u32>();
 
-pub(super) fn check_shuffle(
+pub(crate) fn check_shuffle(
     cancelled: &AtomicBool,
     failed: &AtomicBool,
 ) -> Result<(), DistributedError> {
@@ -577,7 +577,7 @@ impl DriverShuffleWriter<'_> {
         Ok(())
     }
 
-    pub(super) fn append(
+    pub(crate) fn append(
         &mut self,
         bucket: usize,
         batch: RowVector,
@@ -726,7 +726,7 @@ impl DriverShuffleWriter<'_> {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self, bucket: usize) -> Result<(), DistributedError> {
+    pub(crate) fn flush(&mut self, bucket: usize) -> Result<(), DistributedError> {
         let s = self.shuffle;
         if self.chunks[bucket].rows == 0 {
             return Ok(());

@@ -42,7 +42,7 @@ pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Once a transfer body is admitted and arriving, a wait this long for its next byte fails
 /// the transfer as stalled, well before [`TRANSFER_TIMEOUT`] runs out.
-pub(super) const TRANSFER_IDLE_TIMEOUT: Duration = FRAME_TIMEOUT;
+pub(crate) const TRANSFER_IDLE_TIMEOUT: Duration = FRAME_TIMEOUT;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_QUEUED_CONNECTIONS: usize = 2048;
 const MAX_QUEUED_STAGES: usize = 1024;
@@ -53,25 +53,25 @@ pub(crate) use client::ConnectionPool;
 pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
-pub(super) use client::clear_credit_connections;
+pub(crate) use client::clear_credit_connections;
 pub(crate) use client::current_rpc_auth;
 pub use client::probe_worker;
-pub(super) use client::read_static_progress;
+pub(crate) use client::read_static_progress;
 #[cfg(feature = "test-utils")]
 pub use client::send_control_rpc;
 #[cfg(feature = "test-utils")]
 pub use client::send_data_rpc;
-pub(super) use client::send_result_stage;
+pub(crate) use client::send_result_stage;
 pub use client::send_rpc;
-pub(super) use client::send_rpc_typed_in_pool;
-pub(super) use client::send_scan_charge;
+pub(crate) use client::send_rpc_typed_in_pool;
+pub(crate) use client::send_scan_charge;
 pub use client::spawn_rpc;
-pub(super) use framing::InterruptScope;
-pub(super) use framing::TimeoutCache;
+pub(crate) use framing::InterruptScope;
+pub(crate) use framing::TimeoutCache;
 #[cfg(feature = "test-utils")]
 pub use framing::connect;
-pub(super) use framing::host_cpus;
-pub(super) use framing::pool_sizes;
+pub(crate) use framing::host_cpus;
+pub(crate) use framing::pool_sizes;
 #[cfg(feature = "test-utils")]
 pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;

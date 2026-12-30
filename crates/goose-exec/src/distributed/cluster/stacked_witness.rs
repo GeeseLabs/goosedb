@@ -41,16 +41,16 @@ use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 
-use super::TcpExecEnv;
-use super::join_filter;
-use super::stage_join;
 use crate::HashAggMode;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::join_filter;
+use crate::distributed::cluster::stage_join;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
 use crate::planner::WitnessSpec;
 
-pub(super) struct StackedWitnessRewrite {
+pub(crate) struct StackedWitnessRewrite {
     pub candidate_plan: PhysicalPlan,
     pub candidate_partition: Option<Partitioning>,
     pub candidate_key_slot: u32,
@@ -59,7 +59,7 @@ pub(super) struct StackedWitnessRewrite {
     pub finish: StackedWitnessConsumer,
 }
 
-pub(super) struct StackedWitnessConsumer {
+pub(crate) struct StackedWitnessConsumer {
     cand_schema: Schema,
     cand_key_slot: usize,
     partial_key_field: Field,
@@ -72,7 +72,7 @@ pub(super) struct StackedWitnessConsumer {
 }
 
 impl StackedWitnessConsumer {
-    pub(super) fn build(
+    pub(crate) fn build(
         self,
         candidate_source: PhysicalPlan,
         witness_source: PhysicalPlan,
@@ -130,7 +130,7 @@ impl StackedWitnessConsumer {
 
 /// Returns the compile-time `scan_id` of the single `PhysicalPlan::Scan` inside a fused witness
 /// stage so `stage_dag` can attach a `FilterEdge` from the candidate stage before emitting it.
-pub(super) fn find_scan_id(plan: &PhysicalPlan) -> Option<usize> {
+pub(crate) fn find_scan_id(plan: &PhysicalPlan) -> Option<usize> {
     let mut found = None;
     plan.visit(&mut |p| {
         if found.is_none()
@@ -378,7 +378,7 @@ fn build_branch_predicate(
 /// same join key, hash partitioning, and underlying witness table into a single witness scan.
 ///
 /// Leaves `node` completely untouched when returning `Ok(None)`.
-pub(super) fn try_match_stacked_witness(
+pub(crate) fn try_match_stacked_witness(
     node: &mut PhysicalPlan,
     env: &TcpExecEnv<'_>,
 ) -> Result<Option<StackedWitnessRewrite>, DistributedError> {

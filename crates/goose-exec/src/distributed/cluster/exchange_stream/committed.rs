@@ -36,15 +36,15 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
-pub(super) const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
-pub(super) const PREFETCH_MIN_CHUNKS: u64 = 8;
+pub(crate) const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
+pub(crate) const PREFETCH_MIN_CHUNKS: u64 = 8;
 const STORE_PREFETCH_MAX_CHUNKS: usize = 2048;
 
 fn store_prefetch_workers() -> usize {
     (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 8).clamp(1, 128)
 }
 
-pub(super) fn segment_open_concurrency() -> usize {
+pub(crate) fn segment_open_concurrency() -> usize {
     (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(2, 256)
 }
 

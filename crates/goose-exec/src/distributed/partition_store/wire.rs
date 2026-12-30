@@ -20,10 +20,10 @@ use goose_vector::RowVector;
 use goose_vector::RowVectorChunkEncoder;
 use parking_lot::Mutex;
 
-use super::super::DistributedError;
-use super::super::protocol::BufReader;
-use super::super::protocol::BufWriter;
-use super::super::protocol::ChunkPayload;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::BufReader;
+use crate::distributed::protocol::BufWriter;
+use crate::distributed::protocol::ChunkPayload;
 
 /// Status returned with a `FetchChunk` response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -128,9 +128,9 @@ pub struct RemoteBlockExtent {
 }
 
 impl RemoteBlockExtent {
-    pub(super) const WIRE_BYTES: usize = 2 + 8 + 8 + 8 + 4 + 4;
+    pub(crate) const WIRE_BYTES: usize = 2 + 8 + 8 + 8 + 4 + 4;
 
-    pub(super) fn encode_into(&self, w: &mut BufWriter) {
+    pub(crate) fn encode_into(&self, w: &mut BufWriter) {
         w.u16(self.partition_id);
         w.u64(self.start_offset);
         w.u64(self.end_offset);
@@ -139,7 +139,7 @@ impl RemoteBlockExtent {
         w.u32(self.wire_len);
     }
 
-    pub(super) fn decode(r: &mut BufReader<'_>) -> exn::Result<Self, DistributedError> {
+    pub(crate) fn decode(r: &mut BufReader<'_>) -> exn::Result<Self, DistributedError> {
         Ok(Self {
             partition_id: r.u16()?,
             start_offset: r.u64()?,
@@ -298,7 +298,7 @@ impl CompactPartitionTable {
     }
 }
 
-pub(super) fn encode_row_vector_wire(batch: &RowVector) -> Result<Vec<u8>, DistributedError> {
+pub(crate) fn encode_row_vector_wire(batch: &RowVector) -> Result<Vec<u8>, DistributedError> {
     let mut encoder = RowVectorChunkEncoder::default();
     encoder
         .try_push(batch)
@@ -306,7 +306,7 @@ pub(super) fn encode_row_vector_wire(batch: &RowVector) -> Result<Vec<u8>, Distr
     Ok(encoder.finish_maybe_compressed(false))
 }
 
-pub(super) fn encode_hot_local_payload(
+pub(crate) fn encode_hot_local_payload(
     batch: &RowVector,
     wire: &Mutex<Option<Arc<Vec<u8>>>>,
 ) -> Result<ChunkPayload, DistributedError> {

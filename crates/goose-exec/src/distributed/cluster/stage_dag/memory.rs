@@ -43,7 +43,7 @@ pub struct StageMemoryEstimate {
     pub low_confidence: bool,
 }
 
-pub(super) fn stage_active_workers(
+pub(crate) fn stage_active_workers(
     inputs: &Inputs,
     stages: &[StageSpec],
     cluster_workers: usize,

@@ -26,12 +26,12 @@ use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
 
-use super::DistributedError;
-use super::protocol::ChunkPayload;
-use super::protocol::ChunkRun;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::protocol::ChunkRun;
 
 pub const MAGIC: &[u8; 8] = b"GOOSSEG1";
 pub const HEADER: usize = 24;
@@ -89,11 +89,11 @@ fn staged_charge(len: usize) -> usize {
 
 /// Multipart backends may hold `concurrency` in-flight parts plus the current block while an
 /// encoder copies a slice from a larger frame into the next owned write.
-pub(super) fn writer_workspace(block: usize) -> usize {
+pub(crate) fn writer_workspace(block: usize) -> usize {
     writer_workspace_for(block, 1)
 }
 
-pub(super) fn writer_workspace_for(block: usize, concurrency: usize) -> usize {
+pub(crate) fn writer_workspace_for(block: usize, concurrency: usize) -> usize {
     block.saturating_mul(concurrency.max(1).saturating_add(2))
 }
 
@@ -102,7 +102,7 @@ pub fn directory_budget(limit: usize) -> usize {
     (limit / 16).min(8 * WINDOW)
 }
 
-pub(super) fn read_workspace(len: usize) -> usize {
+pub(crate) fn read_workspace(len: usize) -> usize {
     // The primary, a possible hedge and conversion to contiguous bytes can
     // overlap. Oversized frames also own their destination across window reads.
     let request = len.min(WINDOW).saturating_mul(3);
@@ -712,19 +712,19 @@ impl Segment {
             _reservation: reservation,
         })
     }
-    pub(super) fn id(&self) -> ShuffleSegmentId {
+    pub(crate) fn id(&self) -> ShuffleSegmentId {
         self.id
     }
-    pub(super) fn store(&self) -> &Arc<dyn ShuffleStore> {
+    pub(crate) fn store(&self) -> &Arc<dyn ShuffleStore> {
         &self.store
     }
-    pub(super) fn request_observer(&self) -> Option<goose_vector::source::ShuffleRequestObserver> {
+    pub(crate) fn request_observer(&self) -> Option<goose_vector::source::ShuffleRequestObserver> {
         self.store.request_observer()
     }
-    pub(super) fn coalesce_gap_bytes(&self) -> u64 {
+    pub(crate) fn coalesce_gap_bytes(&self) -> u64 {
         self.store.segment_coalesce_gap_bytes() as u64
     }
-    pub(super) fn coalesce_max_amplification_pct(&self) -> u64 {
+    pub(crate) fn coalesce_max_amplification_pct(&self) -> u64 {
         self.store.segment_coalesce_max_amplification_pct().max(100)
     }
     fn index_range(&self, at: u64, len: usize) -> exn::Result<Vec<u8>, ExecError> {
@@ -791,7 +791,7 @@ impl Segment {
         reservation.try_grow(read_workspace(len))?;
         self.read_charged(ranges, reservation)
     }
-    pub(super) fn read_charged(
+    pub(crate) fn read_charged(
         &self,
         ranges: &[Range<u64>],
         reservation: MemoryReservation,
@@ -819,7 +819,7 @@ impl Segment {
         self.store.record_coalesced_ranges(ranges.len() - 1);
         self.finish_prefetched_read(ranges, bytes, reservation)
     }
-    pub(super) fn finish_prefetched_read(
+    pub(crate) fn finish_prefetched_read(
         &self,
         ranges: &[Range<u64>],
         bytes: Vec<u8>,

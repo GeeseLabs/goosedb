@@ -18,29 +18,29 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 use goose_ir::ErrorReport;
 
-use super::buf::BufReader;
-use super::buf::BufWriter;
-pub use super::exchange::BucketStat;
-pub use super::exchange::COMPLETION_BUCKET;
-pub use super::exchange::ChunkRun;
-pub use super::exchange::EncodedStageScan;
-pub use super::exchange::IncomingExchangeSpec;
-pub use super::exchange::ObjectStoreShuffleSpec;
-pub use super::exchange::OutgoingExchange;
-use super::exchange::RedactedGrants;
-pub use super::exchange::ScanCreditEndpoint;
-pub use super::exchange::SkewChunkSlice;
-use super::exchange::StageSplitPolicy;
-pub use super::key_range::KeyRange;
-pub(crate) use super::key_range::TypedBounds;
-use super::plan_codec::decode_rkyv_bytes;
-use super::plan_codec::encode_rkyv_bytes;
-use super::validate::validate_wire_message;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
 use crate::distributed::partition_store::FetchStatus;
+use crate::distributed::protocol::buf::BufReader;
+use crate::distributed::protocol::buf::BufWriter;
+pub use crate::distributed::protocol::exchange::BucketStat;
+pub use crate::distributed::protocol::exchange::COMPLETION_BUCKET;
+pub use crate::distributed::protocol::exchange::ChunkRun;
+pub use crate::distributed::protocol::exchange::EncodedStageScan;
+pub use crate::distributed::protocol::exchange::IncomingExchangeSpec;
+pub use crate::distributed::protocol::exchange::ObjectStoreShuffleSpec;
+pub use crate::distributed::protocol::exchange::OutgoingExchange;
+use crate::distributed::protocol::exchange::RedactedGrants;
+pub use crate::distributed::protocol::exchange::ScanCreditEndpoint;
+pub use crate::distributed::protocol::exchange::SkewChunkSlice;
+use crate::distributed::protocol::exchange::StageSplitPolicy;
+pub use crate::distributed::protocol::key_range::KeyRange;
+pub(crate) use crate::distributed::protocol::key_range::TypedBounds;
+use crate::distributed::protocol::plan_codec::decode_rkyv_bytes;
+use crate::distributed::protocol::plan_codec::encode_rkyv_bytes;
+use crate::distributed::protocol::validate::validate_wire_message;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 
@@ -51,7 +51,7 @@ pub struct ChunkPayload {
     owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
     offset: usize,
     len: usize,
-    pub(in crate::distributed) reserved: bool,
+    pub(crate) reserved: bool,
 }
 
 impl ChunkPayload {
@@ -75,9 +75,7 @@ impl ChunkPayload {
         }
     }
 
-    pub(in crate::distributed) fn from_reserved(
-        owner: impl AsRef<[u8]> + Send + Sync + 'static,
-    ) -> Self {
+    pub(crate) fn from_reserved(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
         Self {
             reserved: true,
             ..Self::from_owner(owner)
@@ -85,7 +83,7 @@ impl ChunkPayload {
     }
 
     // The transport owns the receive reservation until the last frame slice drops.
-    pub(in crate::distributed) fn from_arc_slice(
+    pub(crate) fn from_arc_slice(
         owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
         offset: usize,
         len: usize,
@@ -852,7 +850,7 @@ impl WireMessage {
     }
 
     /// These leaf handlers can wait for a bulk transfer.
-    pub(in crate::distributed) fn transfers_shuffle(&self) -> bool {
+    pub(crate) fn transfers_shuffle(&self) -> bool {
         matches!(
             self,
             Self::FetchShuffleChunk { .. } | Self::FetchShuffleBatch { .. }
@@ -860,7 +858,7 @@ impl WireMessage {
     }
 
     /// The job of a pull-shuffle transfer request.
-    pub(in crate::distributed) fn transfer_job(&self) -> Option<u64> {
+    pub(crate) fn transfer_job(&self) -> Option<u64> {
         match self {
             Self::FetchShuffleChunk { req } => Some(req.job_id),
             Self::FetchShuffleBatch { reqs, .. } => reqs.first().map(|r| r.job_id),
@@ -868,11 +866,11 @@ impl WireMessage {
         }
     }
 
-    pub(in crate::distributed) fn drains_job(&self) -> bool {
+    pub(crate) fn drains_job(&self) -> bool {
         matches!(self, Self::CancelJob { .. } | Self::ClearJob { .. })
     }
 
-    pub(in crate::distributed) fn stage_identity(&self) -> Option<(u64, u64)> {
+    pub(crate) fn stage_identity(&self) -> Option<(u64, u64)> {
         match self {
             Self::RunCompactionTaskV2 {
                 job_id, group_id, ..
@@ -888,7 +886,7 @@ impl WireMessage {
         }
     }
 
-    pub(in crate::distributed) fn is_blocking_stage_message(&self) -> bool {
+    pub(crate) fn is_blocking_stage_message(&self) -> bool {
         self.stage_identity().is_some()
     }
 
@@ -960,7 +958,7 @@ impl WireMessage {
     const STOP_RESULT_STREAM_TAG: u8 = 78;
     pub(crate) const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = 91;
     pub(crate) const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8 = 95;
-    pub(super) const MAX_FETCH_BATCH_REQS: usize = 256;
+    pub(crate) const MAX_FETCH_BATCH_REQS: usize = 256;
 
     /// Returns `true` when `tag` identifies a bulk shuffle/result-batch data frame.
     pub(crate) fn is_data_bulk_tag(tag: u8) -> bool {

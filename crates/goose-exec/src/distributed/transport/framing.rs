@@ -26,14 +26,14 @@ use std::time::Duration;
 use exn::Exn;
 use fastant::Instant;
 
-use super::CONNECT_TIMEOUT;
-use super::FRAME_TIMEOUT;
-use super::MAX_FRAME_BYTES;
-use super::MAX_SPLIT_FRAME_BYTES;
-use super::TRANSFER_IDLE_TIMEOUT;
-use super::TRANSFER_TIMEOUT;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::CONNECT_TIMEOUT;
+use crate::distributed::transport::FRAME_TIMEOUT;
+use crate::distributed::transport::MAX_FRAME_BYTES;
+use crate::distributed::transport::MAX_SPLIT_FRAME_BYTES;
+use crate::distributed::transport::TRANSFER_IDLE_TIMEOUT;
+use crate::distributed::transport::TRANSFER_TIMEOUT;
 
 /// RPC/stage threads and bulk transfer threads for a host with `cpus` threads.
 /// Scales down cleanly on 1-2 vCPU containers without oversubscription and scales up on
@@ -58,9 +58,9 @@ pub fn frame_timeout(tag: Option<u8>) -> Duration {
     }
 }
 
-pub(in super::super) use goose_vector::io_scheduler::INTERRUPT_POLL;
-pub(in super::super) use goose_vector::io_scheduler::InterruptScope;
-pub(in super::super) use goose_vector::io_scheduler::interrupted;
+pub(crate) use goose_vector::io_scheduler::INTERRUPT_POLL;
+pub(crate) use goose_vector::io_scheduler::InterruptScope;
+pub(crate) use goose_vector::io_scheduler::interrupted;
 use goose_vector::io_scheduler::interruptible;
 
 /// The longest single blocking wait before rechecking the deadline and interrupt flags.
@@ -109,7 +109,7 @@ pub fn host_cpus() -> usize {
     goose_ir::GlobalContext::current().available_parallelism()
 }
 
-pub(in super::super) fn rpc_timeout(max: Duration) -> exn::Result<Duration, DistributedError> {
+pub(crate) fn rpc_timeout(max: Duration) -> exn::Result<Duration, DistributedError> {
     let timeout = goose_vector::QueryDeadline::current().cap(max);
     if timeout.is_zero() {
         exn::bail!(DistributedError::cancelled("Query deadline expired"));
@@ -143,7 +143,7 @@ pub fn link_error(context: &str, error: io::Error) -> Exn<DistributedError> {
     }
 }
 
-pub(in super::super) fn time_remaining(deadline: Instant) -> io::Result<Duration> {
+pub(crate) fn time_remaining(deadline: Instant) -> io::Result<Duration> {
     if interrupted() {
         return Err(io::Error::other("Transfer interrupted"));
     }
@@ -241,7 +241,7 @@ impl TimeoutCache {
         Ok(())
     }
 
-    pub(in super::super) fn read_exact_before(
+    pub(crate) fn read_exact_before(
         &mut self,
         stream: &mut TcpStream,
         mut buf: &mut [u8],
@@ -490,7 +490,7 @@ impl TimeoutCache {
         }
     }
 
-    pub(in super::super) fn discard_frame_body(
+    pub(crate) fn discard_frame_body(
         &mut self,
         stream: &mut TcpStream,
         header: FrameHeader,
@@ -554,7 +554,7 @@ impl TimeoutCache {
         self.read_admitted_body(stream, header, charge, tenant)
     }
 
-    pub(super) fn read_admitted_body(
+    pub(crate) fn read_admitted_body(
         &mut self,
         stream: &mut TcpStream,
         header: FrameHeader,
@@ -592,7 +592,7 @@ impl TimeoutCache {
         self.read_frame_bounded_in(stream, max_bytes, timeout, None, &Default::default())
     }
 
-    pub(in super::super) fn read_frame_bounded_in(
+    pub(crate) fn read_frame_bounded_in(
         &mut self,
         stream: &mut TcpStream,
         max_bytes: usize,
@@ -620,7 +620,7 @@ impl TimeoutCache {
 
     /// Writes a frame whose transfer admission the caller holds. `disconnected_before_write`
     /// tells whether the peer had closed the socket before any byte was written.
-    pub(super) fn write_admitted_payload_parts(
+    pub(crate) fn write_admitted_payload_parts(
         &mut self,
         stream: &mut TcpStream,
         prefix: &[u8],
@@ -768,7 +768,7 @@ impl TimeoutCache {
     }
 
     /// Writes `msg`, including its transfer admission, before `deadline`.
-    pub(in super::super) fn write_frame_before(
+    pub(crate) fn write_frame_before(
         &mut self,
         stream: &mut TcpStream,
         msg: &WireMessage,
@@ -811,7 +811,7 @@ impl TimeoutCache {
 }
 
 /// The length of a frame of `prefix` and `body`, which must fit [`MAX_FRAME_BYTES`].
-pub(super) fn payload_length(
+pub(crate) fn payload_length(
     prefix: &[u8],
     body: &[&[u8]],
 ) -> exn::Result<usize, DistributedError> {
@@ -830,20 +830,20 @@ pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(),
     TimeoutCache::default().write_frame(stream, msg)
 }
 
-pub(in super::super) fn write_frame_for(
+pub(crate) fn write_frame_for(
     tenant: &goose_ir::TenantTag,
     stream: &mut TcpStream,
     msg: &WireMessage,
 ) -> exn::Result<(), DistributedError> {
     if tenant.is_default() {
-        return super::write_frame(stream, msg);
+        return crate::distributed::transport::write_frame(stream, msg);
     }
     TimeoutCache::default().write_frame_within(stream, msg, None, tenant)
 }
 
 /// Admits and runs a bulk write before `deadline`, which bounds both the wait for
 /// admission and the write.
-pub(in super::super) fn with_scheduled_write<T>(
+pub(crate) fn with_scheduled_write<T>(
     tenant: &goose_ir::TenantTag,
     tag: Option<u8>,
     bytes: usize,
@@ -853,17 +853,17 @@ pub(in super::super) fn with_scheduled_write<T>(
     with_scheduled_transfer(tenant, tag, bytes, Direction::Send, deadline, write)
 }
 
-pub(super) fn is_bulk_tag(tag: u8) -> bool {
+pub(crate) fn is_bulk_tag(tag: u8) -> bool {
     WireMessage::is_data_bulk_tag(tag)
 }
 
 /// Shuffle data frames, whose bodies may be produced from or admitted behind spill files.
 /// Other frames keep the deadline their caller chose.
-pub(super) fn is_shuffle_transfer_tag(tag: u8) -> bool {
+pub(crate) fn is_shuffle_transfer_tag(tag: u8) -> bool {
     is_bulk_tag(tag) && tag != WireMessage::RESULT_BATCH_TAG
 }
 
-pub(super) fn admit_receive(
+pub(crate) fn admit_receive(
     charge: &mut crate::MemoryReservation,
     len: usize,
     tag: u8,
@@ -886,7 +886,7 @@ pub(super) fn admit_receive(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Direction {
+pub(crate) enum Direction {
     Send,
     Receive,
 }
@@ -894,7 +894,7 @@ pub(super) enum Direction {
 /// Admits a bulk transfer in its direction's queue, then runs it. One absolute `deadline`
 /// bounds the admission wait and the transfer. Receive admission is independent, so a
 /// worker can drain incoming data while every outbound transfer is busy.
-pub(super) fn with_scheduled_transfer<T>(
+pub(crate) fn with_scheduled_transfer<T>(
     tenant: &goose_ir::TenantTag,
     tag: Option<u8>,
     bytes: usize,
@@ -968,7 +968,7 @@ impl FrameHeader {
     }
 }
 
-pub(super) struct ReceivedFrame {
+pub(crate) struct ReceivedFrame {
     bytes: Vec<u8>,
     _charge: crate::MemoryReservation,
 }
@@ -983,7 +983,7 @@ impl AsRef<[u8]> for ReceivedFrame {
 /// connections behind NAT, proxies, or abruptly crashed hosts fail promptly instead of
 /// stalling until the full stage timeout.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(in crate::distributed::transport) fn configure_tcp_keepalive(stream: &TcpStream) {
+pub(crate) fn configure_tcp_keepalive(stream: &TcpStream) {
     use std::ffi::c_int;
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
@@ -1066,7 +1066,7 @@ pub(in crate::distributed::transport) fn configure_tcp_keepalive(stream: &TcpStr
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(in crate::distributed::transport) fn configure_tcp_keepalive(_stream: &TcpStream) {}
+pub(crate) fn configure_tcp_keepalive(_stream: &TcpStream) {}
 
 pub fn connect(addr: &str) -> io::Result<TcpStream> {
     connect_before(addr, Instant::now() + CONNECT_TIMEOUT)
@@ -1075,7 +1075,7 @@ pub fn connect(addr: &str) -> io::Result<TcpStream> {
 /// Connects within [`CONNECT_TIMEOUT`], `deadline` and the query deadline, whichever ends
 /// first. Resolving a host name and, under an [`InterruptScope`], connecting run on a helper
 /// thread, so both end at the deadline or an interrupt even when the system call does not.
-pub(in super::super) fn connect_before(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
+pub(crate) fn connect_before(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
     let deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
     time_remaining(deadline)?;
     let addresses: Vec<std::net::SocketAddr> = match addr.parse() {

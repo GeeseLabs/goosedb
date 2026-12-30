@@ -30,10 +30,10 @@ use goose_ir::SinkSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
 
-use super::buf::BufReader;
-use super::buf::BufWriter;
-use super::wire::KeyRange;
 use crate::distributed::DistributedError;
+use crate::distributed::protocol::buf::BufReader;
+use crate::distributed::protocol::buf::BufWriter;
+use crate::distributed::protocol::wire::KeyRange;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
@@ -41,7 +41,7 @@ use crate::planner::PhysicalPlan;
 const MAX_ARCHIVE_DEPTH: usize = 256;
 const MAX_TREE_DEPTH: usize = 96;
 
-pub(super) fn encode_rkyv_bytes<T>(value: &T) -> Vec<u8>
+pub(crate) fn encode_rkyv_bytes<T>(value: &T) -> Vec<u8>
 where
     T: for<'a> rkyv::Serialize<
             rkyv::api::high::HighSerializer<
@@ -56,7 +56,7 @@ where
         .into_vec()
 }
 
-pub(super) fn decode_rkyv_bytes<T>(bytes: &[u8]) -> exn::Result<T, DistributedError>
+pub(crate) fn decode_rkyv_bytes<T>(bytes: &[u8]) -> exn::Result<T, DistributedError>
 where
     T: rkyv::Archive,
     T::Archived: rkyv::Portable
@@ -108,7 +108,7 @@ where
     decode_rkyv_bytes(slice)
 }
 
-pub(super) fn validate_datatype(dt: &DataType) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_datatype(dt: &DataType) -> exn::Result<(), DistributedError> {
     if let DataType::Decimal(p, s) = dt {
         goose_ir::decimal::decimal_type(i32::from(*p), i32::from(*s))
             .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
@@ -116,14 +116,14 @@ pub(super) fn validate_datatype(dt: &DataType) -> exn::Result<(), DistributedErr
     Ok(())
 }
 
-pub(super) fn validate_schema(schema: &Schema) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_schema(schema: &Schema) -> exn::Result<(), DistributedError> {
     for field in &schema.fields {
         validate_datatype(&field.data_type)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedError> {
     match sv {
         ScalarValue::Decimal128(v, p, s) => {
             goose_ir::decimal::checked(*v, *p, *s)
@@ -137,7 +137,7 @@ pub(super) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedEr
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), DistributedError> {
     if depth >= MAX_TREE_DEPTH {
         exn::bail!(DistributedError::data_corruption(
             "Wire nesting depth exceeds the decode limit"
@@ -258,7 +258,7 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
     }
 }
 
-pub(super) fn validate_partitioning(p: &Partitioning) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_partitioning(p: &Partitioning) -> exn::Result<(), DistributedError> {
     if let Partitioning::Hash(exprs, _) = p {
         for expr in exprs {
             validate_expr(expr, 0)?;
@@ -337,7 +337,7 @@ fn validate_scan_key_sets(
     Ok(())
 }
 
-pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), DistributedError> {
     if let SinkFormat::Custom(name) = &spec.format {
         let len = name.len();
         if !(1..=64).contains(&len)
@@ -469,7 +469,7 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn validate_physical_plan(
+pub(crate) fn validate_physical_plan(
     plan: &PhysicalPlan,
     depth: usize,
 ) -> exn::Result<(), DistributedError> {
@@ -868,7 +868,7 @@ pub(super) fn validate_physical_plan(
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn validate_profile_node(
+pub(crate) fn validate_profile_node(
     node: &ExecutionProfileNode,
     depth: usize,
 ) -> exn::Result<(), DistributedError> {

@@ -16,29 +16,29 @@
 
 use std::sync::Arc;
 
-use super::DIRECT_BLOOM_MIN_WORDS;
-use super::EXACT_REPLAY_KEYS;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::KeyRange;
 use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::shuffle::DIRECT_BLOOM_MIN_WORDS;
+use crate::distributed::shuffle::EXACT_REPLAY_KEYS;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
-pub(super) struct ShuffleFilterSummary {
-    pub(super) shared_words: Vec<Vec<u64>>,
-    pub(super) membership_words: Vec<usize>,
-    pub(super) observed_keys: Vec<Option<Vec<i64>>>,
-    pub(super) initial_ranges: Vec<(u32, KeyRange)>,
-    pub(super) composite_shared_words: Vec<Vec<u64>>,
-    pub(super) composite_membership_words: Vec<usize>,
-    pub(super) initial_composites: Vec<(Vec<u32>, KeyRange)>,
+pub(crate) struct ShuffleFilterSummary {
+    pub(crate) shared_words: Vec<Vec<u64>>,
+    pub(crate) membership_words: Vec<usize>,
+    pub(crate) observed_keys: Vec<Option<Vec<i64>>>,
+    pub(crate) initial_ranges: Vec<(u32, KeyRange)>,
+    pub(crate) composite_shared_words: Vec<Vec<u64>>,
+    pub(crate) composite_membership_words: Vec<usize>,
+    pub(crate) initial_composites: Vec<(Vec<u32>, KeyRange)>,
     _charge: MemoryReservation,
 }
 
 impl ShuffleFilterSummary {
     /// Allocates and charges single-key and composite runtime-filter summary buffers once per
     /// producer stage. Declined keys still report min/max bounds and residue masks without words.
-    pub(super) fn allocate(exchange: &OutgoingExchange, pool: &Arc<MemoryPool>) -> Self {
+    pub(crate) fn allocate(exchange: &OutgoingExchange, pool: &Arc<MemoryPool>) -> Self {
         let mut charge = MemoryReservation::new(Some(pool.clone()), "Shuffle key summary");
         let granted: Vec<usize> = exchange
             .filter_keys
@@ -121,7 +121,7 @@ impl ShuffleFilterSummary {
         }
     }
 
-    pub(super) fn finalize_into_stats(
+    pub(crate) fn finalize_into_stats(
         self,
         stats: &mut [BucketStat],
         observed: Vec<Option<Vec<i64>>>,

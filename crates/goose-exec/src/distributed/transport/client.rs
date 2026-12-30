@@ -26,11 +26,6 @@ use fastant::Instant;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
-use super::CONNECT_TIMEOUT;
-use super::FRAME_TIMEOUT;
-use super::MAX_FRAME_BYTES;
-use super::STAGE_TIMEOUT;
-use super::TRANSFER_TIMEOUT;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
@@ -39,6 +34,11 @@ use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::pull_stream::ShuffleChunkFetcher;
 use crate::distributed::result_stream;
+use crate::distributed::transport::CONNECT_TIMEOUT;
+use crate::distributed::transport::FRAME_TIMEOUT;
+use crate::distributed::transport::MAX_FRAME_BYTES;
+use crate::distributed::transport::STAGE_TIMEOUT;
+use crate::distributed::transport::TRANSFER_TIMEOUT;
 use crate::distributed::transport::TimeoutCache;
 use crate::distributed::transport::framing::connect;
 use crate::distributed::transport::framing::connect_before;
@@ -110,7 +110,7 @@ impl RpcAuthToken {
         std::hint::black_box(diff) == 0
     }
 
-    pub(super) fn accepts(&self, presented: &Self) -> bool {
+    pub(crate) fn accepts(&self, presented: &Self) -> bool {
         let mut matched = presented.matches_value(&self.value);
         for value in self.additional.iter() {
             matched |= presented.matches_value(value);
@@ -224,7 +224,7 @@ impl ConnectionScope {
         Self::current_lane(credit, RpcLane::Control)
     }
 
-    pub(super) fn current_lane(credit: Option<u64>, lane: RpcLane) -> Self {
+    pub(crate) fn current_lane(credit: Option<u64>, lane: RpcLane) -> Self {
         Self {
             credit,
             lane,
@@ -232,7 +232,7 @@ impl ConnectionScope {
         }
     }
 
-    pub(super) fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         self.credit == other.credit
             && self.lane == other.lane
             && self.auth.as_ref().map(|auth| auth.fingerprint)
@@ -242,8 +242,8 @@ impl ConnectionScope {
 }
 
 pub struct PooledStream {
-    pub(super) stream: TcpStream,
-    pub(super) timeouts: TimeoutCache,
+    pub(crate) stream: TcpStream,
+    pub(crate) timeouts: TimeoutCache,
 }
 
 impl std::ops::Deref for PooledStream {
@@ -342,19 +342,23 @@ pub(crate) type TunnelCreditHandler = Arc<dyn Fn(WireMessage) -> WireMessage + S
 #[derive(Default)]
 pub struct ConnectionPool {
     idle: Mutex<Vec<IdleConnection>>,
-    tunnels: RwLock<HashMap<String, Arc<super::tunnel::TunnelSession>>>,
+    tunnels: RwLock<HashMap<String, Arc<crate::distributed::transport::tunnel::TunnelSession>>>,
     credit_handlers: RwLock<HashMap<u64, TunnelCreditHandler>>,
 }
 
 impl ConnectionPool {
-    pub(super) fn register_tunnel(&self, addr: String, session: Arc<super::tunnel::TunnelSession>) {
+    pub(crate) fn register_tunnel(
+        &self,
+        addr: String,
+        session: Arc<crate::distributed::transport::tunnel::TunnelSession>,
+    ) {
         self.tunnels.write().insert(addr, session);
     }
 
-    pub(super) fn unregister_tunnel(
+    pub(crate) fn unregister_tunnel(
         &self,
         addr: &str,
-        session: &Arc<super::tunnel::TunnelSession>,
+        session: &Arc<crate::distributed::transport::tunnel::TunnelSession>,
     ) {
         let mut tunnels = self.tunnels.write();
         if tunnels
@@ -365,23 +369,22 @@ impl ConnectionPool {
         }
     }
 
-    pub(super) fn get_tunnel(&self, addr: &str) -> Option<Arc<super::tunnel::TunnelSession>> {
+    pub(crate) fn get_tunnel(
+        &self,
+        addr: &str,
+    ) -> Option<Arc<crate::distributed::transport::tunnel::TunnelSession>> {
         self.tunnels.read().get(addr).cloned()
     }
 
-    pub(in super::super) fn register_tunnel_credit(
-        &self,
-        job_id: u64,
-        handler: TunnelCreditHandler,
-    ) {
+    pub(crate) fn register_tunnel_credit(&self, job_id: u64, handler: TunnelCreditHandler) {
         self.credit_handlers.write().insert(job_id, handler);
     }
 
-    pub(in super::super) fn unregister_tunnel_credit(&self, job_id: u64) {
+    pub(crate) fn unregister_tunnel_credit(&self, job_id: u64) {
         self.credit_handlers.write().remove(&job_id);
     }
 
-    pub(super) fn dispatch_tunnel_credit(&self, job_id: u64, msg: WireMessage) -> WireMessage {
+    pub(crate) fn dispatch_tunnel_credit(&self, job_id: u64, msg: WireMessage) -> WireMessage {
         let handler = self.credit_handlers.read().get(&job_id).cloned();
         match handler {
             Some(handler) => handler(msg),
@@ -399,7 +402,7 @@ impl ConnectionPool {
 
     /// Checks out a connection, connecting and authenticating a fresh one before `deadline`.
     #[cfg(feature = "test-utils")]
-    pub(super) fn checkout_before(
+    pub(crate) fn checkout_before(
         &self,
         addr: &str,
         scope: &ConnectionScope,
@@ -534,7 +537,7 @@ impl ConnectionPool {
 
 // A scan credit listener belongs to one job. Its port can be rebound before the
 // previous accepted socket has observed shutdown.
-pub(in super::super) fn clear_credit_connections(job: u64) {
+pub(crate) fn clear_credit_connections(job: u64) {
     crate::ExecGlobalContext::current()
         .rpc_pool()
         .idle
@@ -542,7 +545,7 @@ pub(in super::super) fn clear_credit_connections(job: u64) {
         .retain(|(_, owner, _, _)| owner.credit != Some(job));
 }
 
-pub(super) fn prefix_worker_error(addr: &str, err: Exn<DistributedError>) -> Exn<DistributedError> {
+pub(crate) fn prefix_worker_error(addr: &str, err: Exn<DistributedError>) -> Exn<DistributedError> {
     let code = err.code;
     let msg = format!("Worker {addr}: {}", err.message);
     err.raise(DistributedError::new(code, msg))
@@ -579,10 +582,10 @@ pub fn unwrap_rpc_response(
     }
 }
 
-pub(super) struct ResultReceiver<'a> {
-    pub(super) sink: &'a crate::engine::RootOutput,
-    pub(super) pool: Arc<crate::MemoryPool>,
-    pub(super) on_failure: &'a mut dyn FnMut(&DistributedError),
+pub(crate) struct ResultReceiver<'a> {
+    pub(crate) sink: &'a crate::engine::RootOutput,
+    pub(crate) pool: Arc<crate::MemoryPool>,
+    pub(crate) on_failure: &'a mut dyn FnMut(&DistributedError),
 }
 
 /// Sends `msg` and reads its reply within `timeout`. Writing the request, including
@@ -597,7 +600,7 @@ fn exchange_payload_typed(
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    if super::tunnel::is_tunnel_addr(addr) {
+    if crate::distributed::transport::tunnel::is_tunnel_addr(addr) {
         let session = pool.get_tunnel(addr).ok_or_else(|| {
             DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
         })?;
@@ -650,7 +653,7 @@ fn exchange_payload_typed(
 
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
-    if super::tunnel::is_tunnel_addr(addr) {
+    if crate::distributed::transport::tunnel::is_tunnel_addr(addr) {
         let session = crate::ExecGlobalContext::current()
             .rpc_pool()
             .get_tunnel(addr)
@@ -679,7 +682,7 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     )?)?)
 }
 
-pub(super) fn deliver_stream_batch(
+pub(crate) fn deliver_stream_batch(
     output: &mut Option<ResultReceiver<'_>>,
     bytes: crate::distributed::protocol::ChunkPayload,
     send_ctrl: impl FnOnce(&WireMessage) -> exn::Result<(), DistributedError>,
@@ -699,7 +702,7 @@ pub(super) fn deliver_stream_batch(
     send_ctrl(&WireMessage::ResultCredit)
 }
 
-pub(super) fn check_probe_reply(reply: WireMessage) -> exn::Result<(), DistributedError> {
+pub(crate) fn check_probe_reply(reply: WireMessage) -> exn::Result<(), DistributedError> {
     match reply {
         WireMessage::Pong { .. } => Ok(()),
         WireMessage::Error {
@@ -941,7 +944,7 @@ pub fn send_scan_charge(
     }
 }
 
-pub(in super::super) fn read_static_progress(
+pub(crate) fn read_static_progress(
     addr: &str,
     job_id: u64,
 ) -> exn::Result<WireMessage, DistributedError> {

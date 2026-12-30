@@ -21,21 +21,21 @@ use std::sync::atomic::Ordering;
 
 use goose_ir::Partitioning;
 
-use super::super::StageInputPlan;
-use super::super::TcpExecEnv;
-use super::super::aqe::plan_stage_inputs;
-use super::super::broadcast_job_control;
-use super::super::encode_stage_scans_for_plan;
-use super::super::exchange_stream::CompletedExchange;
-use super::rpc::run_workers;
 use crate::Coordinator;
 use crate::config::StageExecutionMode;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::StageInputPlan;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::aqe::plan_stage_inputs;
+use crate::distributed::cluster::broadcast_job_control;
 use crate::distributed::cluster::coordinator::TcpDispatchSpec;
 use crate::distributed::cluster::coordinator::TcpSink;
 use crate::distributed::cluster::coordinator::TcpStageResult;
 use crate::distributed::cluster::coordinator::replace_exchange_source;
 use crate::distributed::cluster::coordinator::rpc::build_stage_outgoing_exchange;
+use crate::distributed::cluster::coordinator::rpc::run_workers;
+use crate::distributed::cluster::encode_stage_scans_for_plan;
+use crate::distributed::cluster::exchange_stream::CompletedExchange;
 use crate::distributed::dispatch::StageScanBloom;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::OutgoingExchange;
@@ -52,7 +52,7 @@ fn overlap_producer_panicked() -> DistributedError {
 struct OverlapStageGuard<'a> {
     job_id: u64,
     workers: &'a [String],
-    roster: &'a super::super::stage_recovery::StageRoster<'a>,
+    roster: &'a crate::distributed::cluster::stage_recovery::StageRoster<'a>,
     finished: bool,
 }
 
@@ -88,7 +88,7 @@ impl Drop for OverlapStageGuard<'_> {
 }
 
 impl Coordinator {
-    pub(super) fn can_overlap_pipeline(env: &TcpExecEnv<'_>) -> bool {
+    pub(crate) fn can_overlap_pipeline(env: &TcpExecEnv<'_>) -> bool {
         (match env.config.stage_execution_mode {
             StageExecutionMode::Auto => env.config.pipeline_overlap_enabled,
             StageExecutionMode::Interactive => true,
@@ -98,8 +98,8 @@ impl Coordinator {
             && !env.worker_addrs.iter().any(|addr| is_tunnel_addr(addr))
     }
 
-    pub(super) fn run_with_overlap_producer(
-        producer: super::super::stage_dag::PipelineEdge,
+    pub(crate) fn run_with_overlap_producer(
+        producer: crate::distributed::cluster::stage_dag::PipelineEdge,
         cons_plan: &PhysicalPlan,
         outgoing: Option<OutgoingExchange>,
         env: &TcpExecEnv<'_>,
@@ -109,15 +109,16 @@ impl Coordinator {
     ) -> Result<TcpStageResult, DistributedError> {
         let single_file_consumer = sink.is_some_and(|s| s.single_file);
         let terminal = outgoing.is_none();
-        let super::super::stage_dag::PipelineEdge {
+        let crate::distributed::cluster::stage_dag::PipelineEdge {
             plan: resolved_prod,
             partition: part,
             exchange: eid,
             scan_blooms: prod_scan_blooms,
         } = producer;
         // The live edge starts at this producer; its own inputs are already committed.
-        let resolved_prod = super::super::aqe::swap_committed_build_sides(&resolved_prod, env)
-            .unwrap_or(resolved_prod);
+        let resolved_prod =
+            crate::distributed::cluster::aqe::swap_committed_build_sides(&resolved_prod, env)
+                .unwrap_or(resolved_prod);
         let consumer_workers = if matches!(part, Partitioning::Single) || single_file_consumer {
             1
         } else {
@@ -210,7 +211,7 @@ impl Coordinator {
                 }
             }
             if compatible {
-                super::super::aqe::attach_committed_runs(
+                crate::distributed::cluster::aqe::attach_committed_runs(
                     &mut per_worker,
                     &completed,
                     env.worker_addrs,
@@ -252,7 +253,7 @@ impl Coordinator {
                         }
                         let request = WireMessage::PreparePipelineStage {
                             job_id: env.job_id,
-                            stage_id: stage_id | super::super::PREPARED_STAGE,
+                            stage_id: stage_id | crate::distributed::cluster::PREPARED_STAGE,
                             reserve,
                             tenant: env.config.tenant.clone(),
                             deadline: env.config.query_deadline,
@@ -347,7 +348,7 @@ impl Coordinator {
             return run_consumer(inputs);
         };
         let attempt_ids: Vec<u64> = (0..producer_workers)
-            .map(|_| super::super::next_distributed_job_id())
+            .map(|_| crate::distributed::cluster::next_distributed_job_id())
             .collect();
         let num_parts = if matches!(part, Partitioning::Broadcast) {
             1
@@ -502,9 +503,9 @@ impl Coordinator {
         cons_res
     }
 
-    pub(super) fn run_sampled_range_global_sort(
+    pub(crate) fn run_sampled_range_global_sort(
         root_plan: &PhysicalPlan,
-        spec: &super::super::stage_dag::ParallelGlobalSortSpec,
+        spec: &crate::distributed::cluster::stage_dag::ParallelGlobalSortSpec,
         env: &TcpExecEnv<'_>,
         scan_blooms: &[StageScanBloom],
         drain_paged_root: bool,
@@ -544,7 +545,7 @@ impl Coordinator {
                     (0..num_buckets.max(1)).collect(),
                 )]],
             };
-            super::super::aqe::attach_committed_runs(
+            crate::distributed::cluster::aqe::attach_committed_runs(
                 &mut single_inputs.per_worker_specs,
                 &env.stages.completed_exchanges.lock(),
                 env.worker_addrs,
@@ -565,7 +566,7 @@ impl Coordinator {
         }
 
         let num_parts = (splitters.len() + 1).min(workers);
-        let range_eid = super::super::next_distributed_job_id();
+        let range_eid = crate::distributed::cluster::next_distributed_job_id();
         let range_part = Partitioning::RoundRobin(num_parts);
         let mut range_out = build_stage_outgoing_exchange(
             range_eid,
@@ -595,12 +596,12 @@ impl Coordinator {
         };
         let mut repart_inputs = {
             let guard = env.stages.completed_exchanges.lock();
-            let mut plan = super::super::aqe::build_default_stage_inputs(
+            let mut plan = crate::distributed::cluster::aqe::build_default_stage_inputs(
                 &[spec.upstream_eid],
                 workers,
                 &guard,
             );
-            super::super::aqe::attach_committed_runs(
+            crate::distributed::cluster::aqe::attach_committed_runs(
                 &mut plan.per_worker_specs,
                 &guard,
                 env.worker_addrs,
@@ -653,7 +654,7 @@ impl Coordinator {
                 })
                 .collect(),
         };
-        super::super::aqe::attach_committed_runs(
+        crate::distributed::cluster::aqe::attach_committed_runs(
             &mut sort_inputs.per_worker_specs,
             &env.stages.completed_exchanges.lock(),
             env.worker_addrs,
