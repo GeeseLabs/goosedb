@@ -636,6 +636,55 @@ async fn commit_failures_tell_conflicts_rejections_and_unknown_outcomes_apart() 
 }
 
 #[tokio::test]
+async fn only_a_refusal_of_staged_creation_falls_back_to_a_plain_creation() {
+    let cases = [
+        (400, "BadRequestException", None),
+        (405, "", None),
+        (406, "UnsupportedOperationException", None),
+        (501, "", None),
+        (400, "NoSuchNamespaceException", Some(ErrorCode::InvalidSql)),
+        (400, "ValidationException", Some(ErrorCode::InvalidSql)),
+        (403, "ForbiddenException", Some(ErrorCode::AccessDenied)),
+        (
+            403,
+            "UnsupportedOperationException",
+            Some(ErrorCode::AccessDenied),
+        ),
+        (
+            404,
+            "NoSuchNamespaceException",
+            Some(ErrorCode::TableNotFound),
+        ),
+        (409, "AlreadyExistsException", Some(ErrorCode::CasConflict)),
+    ];
+    for (status, kind, expected) in cases {
+        let body = json!({"error": {"message": "refused", "type": kind, "code": status}});
+        let (client, server) =
+            exchange_server(vec![(format!("POST {TABLES}"), status, body.to_string())]).await;
+        let assigned = tokio::task::spawn_blocking(move || {
+            let namespace = vec!["sales".to_owned(), "eu".to_owned()];
+            goose_io::iceberg::rest_table::RestTable::new(client, namespace, "orders")
+                .assigned_location(false)
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        match (assigned, expected) {
+            (Ok(location), None) => assert_eq!(location, ""),
+            (Err(error), Some(code)) => {
+                assert_eq!(error.code, code, "{status} {kind}: {error}");
+                let detail = goose_io::error_detail::<goose_io::RestErrorDetail>(&error).unwrap();
+                assert_eq!(
+                    (detail.status, detail.error_type.as_deref()),
+                    (status, Some(kind))
+                );
+            }
+            (outcome, _) => panic!("{status} {kind}: {outcome:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_token_is_refreshed_once_before_a_commit_is_refused() {
     let token = |name: &str| json!({"access_token": name, "expires_in": 3600}).to_string();
     let committed = json!({"metadata-location": "s3://lake/v2.json", "metadata": {}}).to_string();

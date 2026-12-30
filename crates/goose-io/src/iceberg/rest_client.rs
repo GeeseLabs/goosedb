@@ -35,6 +35,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::IoError;
+use crate::RestErrorDetail;
 use crate::aws_credentials::sigv4::Rejection;
 pub use crate::aws_credentials::sigv4::SigV4Auth;
 use crate::aws_credentials::sigv4::rejection;
@@ -481,7 +482,8 @@ impl IcebergRestClient {
                     _ if rejected.is_some_and(|(_, r)| r != Rejection::Final) => {
                         ErrorCode::AuthRequired
                     }
-                    400 | 406 | 422 => ErrorCode::InvalidSql,
+                    // 405, 406 and 501 refuse an operation the catalog does not offer.
+                    400 | 405 | 406 | 422 | 501 => ErrorCode::InvalidSql,
                     401 => ErrorCode::AuthRequired,
                     403 => ErrorCode::AccessDenied,
                     404 => ErrorCode::TableNotFound,
@@ -500,7 +502,11 @@ impl IcebergRestClient {
                     message.push_str(": ");
                     message.push_str(&detail);
                 }
-                exn::bail!(IoError::new(code, message));
+                let detail = RestErrorDetail {
+                    status: resp.status,
+                    error_type: iceberg_error_type(&resp.body),
+                };
+                return Err(exn::Exn::new(detail).raise(IoError::new(code, message)));
             }
             return Ok(resp.body);
         }
@@ -992,6 +998,14 @@ pub(crate) fn derive_table_prefix(location: &str) -> Option<String> {
             }
         })
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The exception name in an error response. Anything that is not a plain name is dropped.
+fn iceberg_error_type(body: &[u8]) -> Option<String> {
+    let json = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let name = json.get("error")?.get("type")?.as_str()?;
+    (!name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| name.to_owned())
 }
 
 fn iceberg_error_detail(body: &[u8]) -> Option<String> {

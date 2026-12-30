@@ -208,8 +208,7 @@ pub(crate) fn remote_metadata_names(
             Ok(entries) => entries,
             Err(e)
                 if e.code == goose_ir::ErrorCode::TableNotFound
-                    && !e.message.contains("NoSuchBucket")
-                    && !e.message.contains("ContainerNotFound") =>
+                    && !crate::is_missing_bucket_or_container(&e) =>
             {
                 Vec::new()
             }

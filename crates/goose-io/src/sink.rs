@@ -17,6 +17,7 @@ mod driver;
 mod hive;
 pub(crate) mod lock;
 pub(crate) mod memory;
+mod outcome;
 mod text;
 mod wire;
 
@@ -58,6 +59,7 @@ pub(crate) use lock::validate_staging_dir_location;
 pub(crate) use memory::GOOSE_STRIPE_ENCODE_COPIES;
 #[cfg(feature = "test-utils")]
 pub(crate) use memory::shared_iceberg_write_layout;
+pub use outcome::CommitOutcome;
 use serde::Deserialize;
 use serde::Serialize;
 pub use wire::SortFieldWire;
@@ -977,6 +979,14 @@ fn sweep_uncommitted_remote_run_objects(
             }
             (prefix.clone(), true, format!("{prefix}/"), false)
         }
+        _ if {
+            let ctx = crate::IoGlobalContext::current();
+            ctx.take_uncertain_uploads(&child_uri(trimmed, &format!("part-{run_id}")))
+                || ctx.take_uncertain_uploads(trimmed)
+        } =>
+        {
+            return;
+        }
         _ if config.is_single_file_target() => {
             let Ok(prefix) = remote_single_file_staging_prefix(trimmed, run_id) else {
                 return;
@@ -1120,15 +1130,39 @@ pub fn commit_sink(
             &cas.warehouse,
             config.credentials.clone(),
         )?;
-        catalog.publish_generic_sink_with_layout(
+        match catalog.publish_generic_sink_outcome(
             cas,
             config.format.as_str(),
             &target_loc,
             Some(schema),
             &config.partition_by,
             &config.table_properties,
+            false,
             &config.write_origin,
-        )?;
+        ) {
+            CommitOutcome::Committed(()) => {}
+            CommitOutcome::NotCommitted(err) => return Err(err),
+            CommitOutcome::Unknown(err) => {
+                if remote {
+                    let trimmed = target_loc.trim_end_matches('/');
+                    let ctx = crate::IoGlobalContext::current();
+                    let mut retained_any = false;
+                    for dir in &cleanup.staging_dirs {
+                        if let Some(run_id) = staging_run_id(dir) {
+                            ctx.retain_uncertain_prefix(&child_uri(
+                                trimmed,
+                                &format!("part-{run_id}"),
+                            ));
+                            retained_any = true;
+                        }
+                    }
+                    if !retained_any {
+                        ctx.retain_uncertain_prefix(trimmed);
+                    }
+                }
+                return CommitOutcome::<SinkCommitSummary>::Unknown(err).into_result();
+            }
+        }
     }
     if remote {
         committed_uris.extend(

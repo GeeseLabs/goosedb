@@ -28,6 +28,7 @@ use super::s3_cas_catalog::S3CasCatalogAdapter;
 use super::s3_cas_catalog::S3CasCommit;
 use super::s3_cas_catalog::S3CasTableTarget;
 use super::writer::serialize_iceberg_metadata_json;
+use crate::CommitOutcome;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 
@@ -139,6 +140,25 @@ impl CatalogCommit {
         match self {
             Self::S3Cas(commit) => commit.publish(bytes),
             Self::Rest(commit) => commit.publish(&bytes),
+        }
+    }
+
+    /// Like [`Self::publish`], and on an error decides whether the metadata was published.
+    pub(crate) fn publish_outcome(
+        &self,
+        bytes: Vec<u8>,
+        snapshot_id: Option<i64>,
+    ) -> CommitOutcome<String> {
+        match self {
+            Self::S3Cas(commit) => commit.publish_outcome(bytes, snapshot_id),
+            // The REST commit already looks for its snapshot after a conflict or a lost response.
+            Self::Rest(commit) => match commit.publish(&bytes) {
+                Ok(location) => CommitOutcome::Committed(location),
+                Err(error) if error.code == goose_ir::ErrorCode::CommitUnknown => {
+                    CommitOutcome::Unknown(error)
+                }
+                Err(error) => CommitOutcome::NotCommitted(error),
+            },
         }
     }
 }

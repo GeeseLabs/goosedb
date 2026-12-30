@@ -105,6 +105,34 @@ impl UncertainPublishes {
             self.saturated_at = None;
         }
     }
+
+    /// Drops what expired and returns the time of a new entry.
+    fn refresh(&mut self) -> Instant {
+        let now = Instant::now();
+        self.expire(now);
+        now
+    }
+
+    /// Records `prefix`, or returns `false` when no more prefixes can be tracked.
+    fn retain(&mut self, prefix: &str, now: Instant) -> bool {
+        let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
+        if let Some((_, retained_at)) = self
+            .prefixes
+            .iter_mut()
+            .find(|(candidate, _)| candidate == &prefix)
+        {
+            *retained_at = now;
+            return true;
+        }
+        if self.prefixes.len() == MAX_UNCERTAIN_PUBLISHES {
+            // Until the outstanding guards have had time to run, suppress cleanup of untracked
+            // prefixes as well. Keep the fallback finite.
+            self.saturated_at = Some(now);
+            return false;
+        }
+        self.prefixes.push_back((prefix, now));
+        true
+    }
 }
 
 const MAX_DEFERRED_SEGMENT_ABORTS: usize = 1024;
@@ -332,10 +360,15 @@ impl IoGlobalContext {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(crate) fn retain_uncertain_prefix(&self, prefix: &str) {
+        let mut pending = self.uncertain_publishes.lock();
+        let now = pending.refresh();
+        pending.retain(prefix.trim_end_matches('/'), now);
+    }
+
     pub(crate) fn retain_uncertain_uploads<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let mut pending = self.uncertain_publishes.lock();
-        let now = Instant::now();
-        pending.expire(now);
+        let now = pending.refresh();
         for key in keys {
             // Extract the cleanup directory before any partition subdirectories.
             for (at, _) in key.match_indices("/data/") {
@@ -346,24 +379,9 @@ impl IoGlobalContext {
                 if !run.starts_with("staged-") && !run.starts_with("compact-") {
                     continue;
                 }
-                let prefix = &key[..start + run.len()];
-                let prefix =
-                    crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
-                if let Some((_, retained_at)) = pending
-                    .prefixes
-                    .iter_mut()
-                    .find(|(candidate, _)| candidate == &prefix)
-                {
-                    *retained_at = now;
-                    continue;
-                }
-                if pending.prefixes.len() == MAX_UNCERTAIN_PUBLISHES {
-                    // Until the outstanding guards have had time to run, suppress cleanup of
-                    // untracked prefixes as well. Keep the fallback finite.
-                    pending.saturated_at = Some(now);
+                if !pending.retain(&key[..start + run.len()], now) {
                     return;
                 }
-                pending.prefixes.push_back((prefix, now));
             }
         }
     }

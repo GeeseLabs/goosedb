@@ -17,11 +17,15 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::fs::{self};
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use aws_lc_rs::digest::SHA256;
@@ -49,31 +53,79 @@ pub(super) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
     value.get(field)?.as_str().map(str::to_owned)
 }
 
+/// Striped counter recording every conditional pointer write sent to the backing store, so
+/// post-error settlement can tell pre-write rejections apart from errors raised after the pointer
+/// `PUT` was attempted.
+#[derive(Clone)]
+pub(super) struct PointerWriteTracker(Arc<[AtomicU64; 64]>);
+
+impl Default for PointerWriteTracker {
+    fn default() -> Self {
+        Self(Arc::new([const { AtomicU64::new(0) }; 64]))
+    }
+}
+
+impl PointerWriteTracker {
+    fn slot(key: &str) -> usize {
+        (digest(&SHA256, key.as_bytes()).as_ref()[0] & 63) as usize
+    }
+
+    pub(super) fn record(&self, key: &str) {
+        if key.contains("/_catalog/tables/") {
+            self.0[Self::slot(key)].fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn count(&self, key: &str) -> u64 {
+        self.0[Self::slot(key)].load(Ordering::Acquire)
+    }
+}
+
 pub(super) struct OpenDalCasStore {
     warehouse: String,
     store: OpenDalObjectStore,
     credentials: StorageCredentials,
     maintain_only: bool,
+    pointer_writes: PointerWriteTracker,
 }
 
 impl OpenDalCasStore {
-    pub(super) fn new(warehouse: String, credentials: StorageCredentials) -> Self {
+    pub(super) fn new(
+        warehouse: String,
+        credentials: StorageCredentials,
+        pointer_writes: PointerWriteTracker,
+    ) -> Self {
         let store = OpenDalObjectStore::with_credentials(credentials.clone());
         Self {
             warehouse,
             store,
             credentials,
             maintain_only: false,
+            pointer_writes,
         }
     }
 
-    pub(super) fn new_for_maintain(warehouse: String, credentials: StorageCredentials) -> Self {
+    pub(super) fn new_for_maintain(
+        warehouse: String,
+        credentials: StorageCredentials,
+        pointer_writes: PointerWriteTracker,
+    ) -> Self {
         let store = OpenDalObjectStore::with_credentials_for_maintain(credentials.clone());
         Self {
             warehouse,
             store,
             credentials,
             maintain_only: true,
+            pointer_writes,
+        }
+    }
+
+    fn check_write_policy(&self, path: &str) -> anyhow::Result<()> {
+        let policy = self.credentials.location_policy();
+        if self.maintain_only {
+            policy.check_maintain_path(path).map_err(io_to_anyhow)
+        } else {
+            policy.check_write_path(path).map_err(io_to_anyhow)
         }
     }
 
@@ -100,17 +152,20 @@ impl OpenDalCasStore {
         let failure = match outcome {
             Ok(Some(etag)) => return Ok(ConditionalWrite::Written { etag }),
             Ok(None) => None,
-            Err(error) => Some(io_to_anyhow(error)),
+            Err(error) => Some(error),
         };
         let target = json_str(payload, "metadata_location");
         if target.is_none() && !path.ends_with(".metadata.json") {
-            return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), Err);
+            return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), |error| {
+                Err(io_to_anyhow(error))
+            });
         }
         match (self.landed(path, payload, target.as_deref()), failure) {
             (Ok(Some(etag)), _) => Ok(ConditionalWrite::Written { etag }),
             (Ok(None), None) => Ok(ConditionalWrite::PreconditionFailed),
             // The outcome stays unknown, so the caller keeps every file it may refer to.
-            (_, Some(failure)) | (Err(failure), None) => Err(failure),
+            (_, Some(failure)) => Err(io_to_anyhow(failure)),
+            (Err(error), None) => Err(error),
         }
     }
 
@@ -277,7 +332,9 @@ impl CasObjectStore for OpenDalCasStore {
 
     fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
+        self.check_write_policy(path)?;
         self.verify_cas_support()?;
+        self.pointer_writes.record(path);
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
@@ -296,7 +353,9 @@ impl CasObjectStore for OpenDalCasStore {
         bytes: &[u8],
     ) -> anyhow::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
+        self.check_write_policy(path)?;
         self.verify_cas_support()?;
+        self.pointer_writes.record(path);
         let store = self.store.clone();
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
@@ -382,8 +441,11 @@ impl CasObjectStore for OpenDalCasStore {
             .location_policy()
             .check_read_path(prefix)
             .map_err(io_to_anyhow)?;
+        // The listing names objects by their canonical URI, also below an `s3a://` prefix.
+        let prefix = crate::canonicalize_remote_uri(prefix).map_err(io_to_anyhow)?
+            + if prefix.ends_with('/') { "/" } else { "" };
         let store = self.store.clone();
-        let key = prefix.to_owned();
+        let key = prefix.clone();
         let entries = match run_io(async move { store.list_entries(&key, true).await }) {
             Ok(entries) => entries,
             Err(err) if err.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
@@ -391,7 +453,7 @@ impl CasObjectStore for OpenDalCasStore {
         };
         let mut paths: Vec<String> = entries
             .into_iter()
-            .filter(|e| !e.is_dir && e.uri.starts_with(prefix))
+            .filter(|e| !e.is_dir && e.uri.starts_with(&prefix))
             .map(|e| e.uri)
             .collect();
         paths.sort();
@@ -405,6 +467,7 @@ pub struct LocalFsCasStore {
     catalog_uri: String,
     credentials: StorageCredentials,
     maintain_only: bool,
+    pointer_writes: PointerWriteTracker,
 }
 
 fn etag(bytes: &[u8]) -> String {
@@ -670,8 +733,47 @@ pub(super) fn cleanup_local_pointer_lock(path: &Path) {
     try_cleanup_local_lock_file(path, &lock_path);
 }
 
+/// Runs `f` while holding the per-pointer shard mutex and flock for `pointer_path`, passing the
+/// pointer file's current SHA-256 etag (`None` when the pointer file does not exist). Cleans up
+/// the lock file afterward if the pointer file does not exist.
+pub(super) fn with_local_pointer_lock<T>(
+    pointer_path: &Path,
+    f: impl FnOnce(Option<&str>) -> exn::Result<T, IoError>,
+) -> exn::Result<T, IoError> {
+    let Some(parent) = pointer_path.parent() else {
+        return f(None);
+    };
+    let Some(name) = pointer_path.file_name().and_then(|n| n.to_str()) else {
+        return f(None);
+    };
+    let _guard = local_cas_shard_guard(pointer_path);
+    if !parent.exists() {
+        return f(None);
+    }
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let lock = acquire_local_cas_lock(&lock_path)
+        .map_err(|e| IoError::access_denied(format!("Failed to lock catalog pointer: {e:#}")))?;
+    let current_etag = read(pointer_path)
+        .map_err(|e| IoError::internal(format!("Failed to read catalog pointer: {e:#}")))?
+        .map(|obj| obj.etag);
+    let result = f(current_etag.as_deref());
+    drop(lock);
+    if !pointer_path.exists() {
+        try_cleanup_local_lock_file(pointer_path, &lock_path);
+    }
+    result
+}
+
 impl LocalFsCasStore {
     pub fn new(root: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
+        Self::new_with_tracker(root, credentials, PointerWriteTracker::default())
+    }
+
+    pub(super) fn new_with_tracker(
+        root: &str,
+        credentials: StorageCredentials,
+        pointer_writes: PointerWriteTracker,
+    ) -> exn::Result<Self, IoError> {
         let root = LocalPathPolicy::resolve_path(&crate::local_path_from_location(root)?)?;
         let catalog_uri = format!(
             "{}/_catalog/",
@@ -682,14 +784,16 @@ impl LocalFsCasStore {
             credentials,
             catalog_uri,
             maintain_only: false,
+            pointer_writes,
         })
     }
 
-    pub(crate) fn new_for_maintain(
+    pub(super) fn new_for_maintain_with_tracker(
         root: &str,
         credentials: StorageCredentials,
+        pointer_writes: PointerWriteTracker,
     ) -> exn::Result<Self, IoError> {
-        let mut store = Self::new(root, credentials)?;
+        let mut store = Self::new_with_tracker(root, credentials, pointer_writes)?;
         store.maintain_only = true;
         Ok(store)
     }
@@ -742,7 +846,7 @@ impl LocalFsCasStore {
         let _guard = local_cas_shard_guard(&path);
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
-        let _lock = acquire_local_cas_lock(&lock_path)?;
+        let lock = acquire_local_cas_lock(&lock_path)?;
         // Never unlink the lock while a live CAS pointer may have concurrent waiters.
         let current = read(&path)?;
         if (expected.is_some() || bytes.is_some())
@@ -751,6 +855,7 @@ impl LocalFsCasStore {
             return Ok(ConditionalWrite::PreconditionFailed);
         }
         let tag = if let Some(bytes) = bytes {
+            self.pointer_writes.record(key);
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
@@ -768,8 +873,12 @@ impl LocalFsCasStore {
             }
             etag(bytes)
         } else if let Some(obj) = current {
+            self.ensure_tombstone_before_unlink(key, &path, &obj.bytes)?;
             remove_file_resilient(&path)?;
-            obj.etag
+            crate::local_io::sync_parent_dir(&path)?;
+            drop(lock);
+            try_cleanup_local_lock_file(&path, &lock_path);
+            return Ok(ConditionalWrite::Written { etag: obj.etag });
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
         };
@@ -813,6 +922,79 @@ impl LocalFsCasStore {
         }
     }
 
+    /// Creates and fsyncs `.{table}.tombstone` inside the active pointer lock before unlinking
+    /// a local table pointer whose files still exist on disk, closing any crash or delayed-unbury
+    /// window where legacy discovery could resurrect the dropped or renamed table.
+    fn ensure_tombstone_before_unlink(
+        &self,
+        key: &str,
+        path: &Path,
+        pointer_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let Some(tail) = key.strip_prefix(&self.catalog_uri) else {
+            return Ok(());
+        };
+        let Some(table_rel) = tail.strip_prefix("tables/") else {
+            return Ok(());
+        };
+        let Some(rel_stem) = table_rel.strip_suffix(".json") else {
+            return Ok(());
+        };
+        let Some((parent, name)) = path.parent().zip(path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(());
+        };
+        let Some(table) = name.strip_suffix(".json") else {
+            return Ok(());
+        };
+        let table_dir = self.root.join(rel_stem);
+        let data_dir = json_str(pointer_bytes, "metadata_location")
+            .and_then(|loc| crate::local_path_from_location(&loc).ok())
+            .and_then(|p| Some(p.parent()?.parent()?.to_path_buf()))
+            .or_else(|| {
+                json_str(pointer_bytes, "location")
+                    .and_then(|loc| crate::local_path_from_location(&loc).ok())
+            });
+        if !table_dir.exists() && !data_dir.is_some_and(|dir| dir.exists()) {
+            return Ok(());
+        }
+        let tombstone = parent.join(format!(".{table}.tombstone"));
+        let tombstone_uri =
+            crate::iceberg::metadata::path_to_file_uri(&tombstone).map_err(io_to_anyhow)?;
+        self.credentials
+            .location_policy()
+            .check_write_path(&tombstone_uri)
+            .map_err(io_to_anyhow)?;
+        if tombstone.is_symlink() {
+            return Err(io_to_anyhow(
+                IoError::access_denied("Invalid catalog tombstone").into(),
+            ));
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tombstone)
+        {
+            Ok(_) => {
+                crate::local_io::sync_parent_dir(&tombstone)
+                    .map_err(|e| io_to_anyhow(crate::local_access_error(&tombstone, e).into()))?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if tombstone.is_symlink() {
+                    return Err(io_to_anyhow(
+                        IoError::access_denied("Invalid catalog tombstone").into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(io_to_anyhow(
+                    crate::local_access_error(&tombstone, e).into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Unconditionally deletes an object without creating a new `.{name}.lock` sidecar, and
     /// safely sweeps any pre-existing `.{name}.lock` left by older versions under `flock`.
     fn delete_unconditional(&self, key: &str) -> anyhow::Result<()> {
@@ -824,16 +1006,23 @@ impl LocalFsCasStore {
             policy.check_write_path(key).map_err(io_to_anyhow)?;
         }
         let _guard = local_cas_shard_guard(&path);
+        let is_table_pointer = key
+            .strip_prefix(&self.catalog_uri)
+            .and_then(|tail| tail.strip_prefix("tables/"))
+            .is_some_and(|rel| rel.ends_with(".json"));
         let existing_lock_path = path
             .parent()
             .zip(path.file_name().and_then(|n| n.to_str()))
             .map(|(parent, name)| parent.join(format!(".{name}.lock")));
         let existing_lock = match existing_lock_path.as_deref() {
-            Some(lock_path) if lock_path.exists() || lock_path.is_symlink() => {
+            Some(lock_path) if is_table_pointer || lock_path.exists() || lock_path.is_symlink() => {
                 Some(acquire_local_cas_lock(lock_path)?)
             }
             _ => None,
         };
+        if is_table_pointer && let Some(obj) = read(&path)? {
+            self.ensure_tombstone_before_unlink(key, &path, &obj.bytes)?;
+        }
         match remove_file_resilient(&path) {
             Ok(()) => {
                 let _ = crate::local_io::sync_parent_dir(&path);
@@ -897,7 +1086,9 @@ impl CasObjectStore for LocalFsCasStore {
         match metadata_resilient(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(S3CasError::Operation(e.to_string())),
+            Err(e) => Err(S3CasError::from(io_to_anyhow(
+                crate::local_access_error(&path, e).into(),
+            ))),
         }
     }
 

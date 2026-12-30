@@ -29,6 +29,7 @@ use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogWrite;
 
+use crate::CommitOutcome;
 use crate::IoError;
 use crate::LocationPolicy;
 use crate::credentials::StorageCredentials;
@@ -1096,32 +1097,29 @@ fn check_existing_destination(
     })
 }
 
+/// Publishes the clone. `guard` deletes the manifests only when the catalog provably did not
+/// commit them.
 fn publish_via_catalog_guarded(
     catalog: &CatalogCommit,
     bytes: Vec<u8>,
+    snapshot_id: Option<i64>,
     guard: &mut ManifestWriteGuard<'_>,
 ) -> exn::Result<String, IoError> {
-    match catalog.publish(bytes) {
-        Ok(published) => {
-            match guard {
-                ManifestWriteGuard::Local { artifacts, .. } => artifacts.paths.clear(),
-                ManifestWriteGuard::Remote { artifacts, .. } => artifacts.keys.clear(),
-            }
-            Ok(published)
-        }
-        Err(err) if err.code == goose_ir::ErrorCode::CommitUnknown => {
-            match guard {
-                ManifestWriteGuard::Local { artifacts, .. } => artifacts.paths.clear(),
-                ManifestWriteGuard::Remote { artifacts, .. } => {
-                    crate::IoGlobalContext::current()
-                        .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
-                    artifacts.keys.clear();
-                }
-            }
-            Err(err)
-        }
-        Err(err) => Err(err),
+    let outcome = catalog.publish_outcome(bytes, snapshot_id);
+    if matches!(outcome, CommitOutcome::NotCommitted(_)) {
+        return outcome.into_result();
     }
+    match guard {
+        ManifestWriteGuard::Local { artifacts, .. } => artifacts.paths.clear(),
+        ManifestWriteGuard::Remote { artifacts, .. } => {
+            if matches!(outcome, CommitOutcome::Unknown(_)) {
+                crate::IoGlobalContext::current()
+                    .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
+            }
+            artifacts.keys.clear();
+        }
+    }
+    outcome.into_result()
 }
 
 /// Publish the pin before exposing destination metadata. Replacement preserves destination
@@ -1495,7 +1493,7 @@ pub fn clone_iceberg_table(
             };
             let bytes = serialize_iceberg_metadata_json(&dst_meta, prior_log)?;
             pin_source(&dst_meta)?;
-            let published = publish_via_catalog_guarded(&catalog, bytes, &mut guard)?;
+            let published = publish_via_catalog_guarded(&catalog, bytes, snap_id, &mut guard)?;
             (snap_id, rows, published)
         } else {
             let dst_dir = local_path_from_location(dst_location)?;
@@ -1542,7 +1540,7 @@ pub fn clone_iceberg_table(
             }
             let bytes = serialize_iceberg_metadata_json(&dst_meta, prior_log)?;
             pin_source(&dst_meta)?;
-            let published = publish_via_catalog_guarded(&catalog, bytes, &mut guard)?;
+            let published = publish_via_catalog_guarded(&catalog, bytes, snap_id, &mut guard)?;
             (snap_id, rows, published)
         };
         return Ok(IcebergCloneReport {

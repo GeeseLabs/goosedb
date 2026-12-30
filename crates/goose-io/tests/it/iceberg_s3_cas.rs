@@ -34,7 +34,9 @@ use goose_io::IcebergTableWriter;
 use goose_io::OpenDalObjectStore;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::iceberg::writer::IcebergCommitResult;
 use goose_io::iceberg::writer::IcebergStagedFile;
 use goose_io::run_io;
@@ -1838,4 +1840,454 @@ async fn s3_cas_conditional_write_probe_rejects_broken_gateways_and_caches_compl
         .unwrap();
         s1_handle.abort();
     }
+}
+
+/// The manifests of a commit are deleted only when the catalog proves that nothing refers to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_creations_delete_manifests_only_after_a_proven_failure() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        /// The pointer write succeeds, but the check that follows it does not.
+        Landed,
+        /// The pointer write gets no usable answer.
+        Unanswered,
+        /// The catalog fails before the pointer write.
+        NotSent,
+    }
+    with_rebase_table(|table| {
+        table.append(1).unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let source = CatalogTableTarget::S3Cas(S3CasTableTarget {
+            warehouse: format!("s3://{BUCKET}/rebase"),
+            namespace: table.ns.clone(),
+            name: "events".into(),
+        });
+        let mut destination = 0;
+        for clone in [false, true] {
+            for fault in [Fault::Landed, Fault::Unanswered, Fault::NotSent] {
+                destination += 1;
+                let name = format!("copy{destination}");
+                let location = format!("s3://{BUCKET}/rebase/ns/{name}");
+                let prefix = format!("rebase/ns/{name}/");
+                let bound = table
+                    .catalog
+                    .bind_write(&table.ns, &name, &location, false)
+                    .unwrap();
+                let schema = RebaseTable::schema("id");
+                let staged = table.stage(&schema, 2);
+                let create = || {
+                    if clone {
+                        return goose_io::iceberg::clone_iceberg_table(
+                            &table.location,
+                            Some(source.clone()),
+                            &table.creds,
+                            &location,
+                            &table.creds,
+                            goose_io::iceberg::IcebergCloneRequest {
+                                target_catalog: Some(bound.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .map(drop);
+                    }
+                    IcebergTableWriter::commit_parquet_files_location_with_options(
+                        &location,
+                        &schema,
+                        &[],
+                        std::slice::from_ref(&staged),
+                        SinkWriteMode::Append,
+                        &SinkOptions {
+                            iceberg_catalog: Some(Box::new(bound.clone())),
+                            ..SinkOptions::default()
+                        },
+                        &table.creds,
+                    )
+                    .map(drop)
+                };
+                let pointer = format!("rebase/_catalog/tables/ns/{name}.json");
+                let gate = match fault {
+                    Fault::NotSent => table.state.pause_next("PUT", format!("{prefix}metadata/")),
+                    _ => table.state.pause_next("PUT", &pointer),
+                };
+                let result = std::thread::scope(|scope| {
+                    let writer = scope.spawn(create);
+                    runtime.block_on(gate.wait());
+                    if fault == Fault::Unanswered {
+                        let suffix: &'static str = pointer.clone().leak();
+                        table
+                            .state
+                            .put_errors
+                            .lock()
+                            .push((suffix, Some("403 Forbidden")));
+                    } else {
+                        let suffix: &'static str = format!("views/ns/{name}.json").leak();
+                        table
+                            .state
+                            .head_errors
+                            .lock()
+                            .push((suffix, "403 Forbidden"));
+                    }
+                    gate.release.set();
+                    writer.join().unwrap()
+                });
+                assert!(
+                    table.state.put_errors.lock().is_empty(),
+                    "{clone} {fault:?}"
+                );
+                assert!(
+                    table.state.head_errors.lock().is_empty(),
+                    "{clone} {fault:?}"
+                );
+                let kept = table.state.keys_with_prefix(&prefix);
+                let manifests = kept.iter().filter(|key| key.ends_with(".avro")).count();
+                match fault {
+                    Fault::Landed => {
+                        result.unwrap();
+                        assert!(manifests > 0, "{clone}: {kept:?}");
+                        let loaded = table.catalog.load_table(&table.ns, &name).unwrap();
+                        assert_eq!(loaded.unwrap().metadata.snapshots().len(), 1);
+                    }
+                    Fault::Unanswered => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::CommitUnknown, "{clone}: {error}");
+                        assert!(manifests > 0, "{clone}: {kept:?}");
+                    }
+                    Fault::NotSent => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::AuthRequired, "{clone}: {error}");
+                        assert_eq!(kept, Vec::<String>::new(), "{clone}");
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Errors keep the code and message of the request that failed, also through catalog calls that
+/// flatten them to text and while other requests fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_cas_errors_keep_their_own_code_and_message() {
+    with_rebase_table(|table| {
+        let clean = |error: &goose_io::IoError| {
+            assert!(!error.message.contains(char::is_control), "{error:?}");
+            assert!(!error.message.contains("goose-io-error"), "{error:?}");
+        };
+        // Two callers fail at the same time for different reasons.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..32 {
+                    let denied = ("denied/_namespace.json", "403 Forbidden");
+                    table.state.head_errors.lock().push(denied);
+                    let error = table
+                        .catalog
+                        .namespace_exists(&["denied".to_owned()])
+                        .unwrap_err();
+                    assert_eq!(error.code, ErrorCode::AuthRequired, "{error}");
+                    clean(&error);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..32 {
+                    let missing = table.catalog.drop_table(&table.ns, "missing", false);
+                    let error = missing.unwrap_err();
+                    assert_eq!(error.code, ErrorCode::TableNotFound, "{error}");
+                    clean(&error);
+                }
+            });
+        });
+
+        // The check after a rejected pointer write fails as well. The report names the write.
+        table.append(1).unwrap();
+        let garbage = format!("s3://{BUCKET}/rebase/garbage.json");
+        table
+            .state
+            .insert("rebase/garbage.json", b"not json".to_vec());
+        let error = table
+            .append_against(2, || {
+                let pointer = serde_json::json!({ "metadata_location": garbage });
+                table
+                    .state
+                    .insert(REBASE_POINTER, serde_json::to_vec(&pointer).unwrap());
+                *table.state.put_errors.lock() = vec![(REBASE_POINTER, Some("403 Forbidden"))];
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CommitUnknown, "{error}");
+        assert!(error.message.contains("write rejected"), "{error}");
+        assert!(!error.message.contains("Failed to parse"), "{error}");
+        clean(&error);
+    })
+    .await;
+}
+
+/// Only a missing bucket carries the marker. A missing object does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_bucket_is_told_apart_from_a_missing_object() {
+    for (served, bucket_missing) in [(BUCKET, false), ("another-bucket", true)] {
+        let state = Arc::new(MockS3Server::new(HashMap::new()));
+        let (addr, shutdown, handle) = mock_s3::start(state, served, None).await;
+        let error = tokio::task::spawn_blocking(move || {
+            let store = OpenDalObjectStore::with_credentials(s3_credentials(addr));
+            let uri = format!("s3://{BUCKET}/none.json");
+            run_io(async move { store.read_all(&uri).await }).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.code, ErrorCode::TableNotFound, "{error}");
+        let marked = goose_io::is_missing_bucket_or_container(&error);
+        assert_eq!(marked, bucket_missing, "{error}");
+        shutdown.request_shutdown();
+        let _ = handle.await;
+    }
+}
+
+#[test]
+fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
+    // 1. StorageLocation normalizes s3a://, s3n://, trailing slashes, and child containment.
+    let s3 = goose_io::StorageLocation::parse_s3_warehouse("s3://bucket/wh/").unwrap();
+    let s3a = goose_io::StorageLocation::parse_s3_warehouse("s3a://bucket/wh").unwrap();
+    let s3n = goose_io::StorageLocation::parse_s3_warehouse("s3n://bucket/wh/").unwrap();
+    assert_eq!(s3, s3a);
+    assert_eq!(s3, s3n);
+    let child = goose_io::StorageLocation::parse("s3a://bucket/wh/ns/tbl/").unwrap();
+    assert!(child.is_child_of(&s3));
+    assert!(!s3.is_child_of(&child));
+    #[cfg(unix)]
+    {
+        let root_fs = goose_io::StorageLocation::parse("/").unwrap();
+        assert_eq!(root_fs.as_str(), "file:///");
+        assert_eq!(
+            goose_io::StorageLocation::parse("file:///").unwrap(),
+            root_fs
+        );
+        let child_fs = goose_io::StorageLocation::parse("/tmp/goose-root-child").unwrap();
+        assert!(child_fs.is_child_of(&root_fs));
+        assert!(!root_fs.is_child_of(&child_fs));
+    }
+
+    // 2. Text dataset purge deletes owned part files (including .ndjson.gz) or refuses everything
+    //    if a foreign file (including notes$folder$.gz) sits inside the directory.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("csv_tbl");
+    let part = root.join("p=A/part-00000.csv");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "id\n1\n").unwrap();
+    let foreign = root.join("notes.txt");
+    std::fs::write(&foreign, "keep me").unwrap();
+
+    let loc = root.to_str().unwrap();
+    let source = goose_io::TextTableSource::open_locations(
+        "csv_tbl",
+        vec![loc.to_owned()],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    assert!(goose_io::is_text_dataset(loc, source.keys(), "csv").unwrap());
+    let err = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(part.exists() && foreign.exists());
+
+    std::fs::remove_file(&foreign).unwrap();
+    let fake_marker = root.join("notes$folder$.gz");
+    std::fs::write(&fake_marker, b"not a benign marker").unwrap();
+    let err = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(part.exists() && fake_marker.exists());
+
+    std::fs::remove_file(&fake_marker).unwrap();
+    let outcome = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome, goose_io::PurgeOutcome::Purged { files_deleted: 1 });
+    assert!(!root.exists());
+
+    // 3. Generic CAS purge handles .ndjson.gz, enforces DatasetInventory via drop_table(), blocks
+    //    symlink/ancestor escapes, avoids tombstone side-effects on denied drops, and keeps legacy
+    //    `.json.lock` discovery compatibility.
+    let wh = dir.path().join("wh");
+    let catalog =
+        S3CasCatalogAdapter::open(wh.to_str().unwrap(), StorageCredentials::default()).unwrap();
+    let ns = vec!["db".to_owned()];
+    catalog.ensure_namespace_path(&ns).unwrap();
+
+    // 3a. .ndjson + .ndjson.gz purge succeeds, is_text_dataset accepts .ndjson.gz under "jsonl",
+    //     and drop_table(..., true) on generic refuses foreign files.
+    let ndjson_dir = wh.join("db/events");
+    std::fs::create_dir_all(&ndjson_dir).unwrap();
+    let run_id = goose_io::new_run_id();
+    let ndjson_part = ndjson_dir.join(format!("part-{run_id}-w0-d0-00000.ndjson"));
+    let ndjson_gz = ndjson_dir.join(format!("part-{run_id}-w0-d0-00001.ndjson.gz"));
+    std::fs::write(&ndjson_part, "{\"id\":1}\n").unwrap();
+    std::fs::write(&ndjson_gz, b"gz-bytes").unwrap();
+    assert!(
+        goose_io::is_text_dataset(
+            ndjson_dir.to_str().unwrap(),
+            &[
+                ndjson_part.to_str().unwrap().to_owned(),
+                ndjson_gz.to_str().unwrap().to_owned(),
+            ],
+            "jsonl",
+        )
+        .unwrap()
+    );
+    let ndjson_foreign = ndjson_dir.join("keep.txt");
+    std::fs::write(&ndjson_foreign, "foreign").unwrap();
+    let ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "jsonl",
+        goose_io::StorageLocation::parse(ndjson_dir.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "events", &ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let err = catalog
+        .drop_table_with_origin(&ns, "events", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CasConflict, "{err}");
+    assert!(ndjson_foreign.exists());
+    assert!(catalog.load_generic_table(&ns, "events").unwrap().is_some());
+
+    std::fs::remove_file(&ndjson_foreign).unwrap();
+    catalog
+        .drop_table_with_origin(&ns, "events", true, &WriteOriginWire::Adhoc)
+        .unwrap();
+    assert!(!ndjson_dir.exists());
+
+    // 3b. Unauthorized drop/rename on a managed generic table leaves zero `.tombstone`.
+    let managed_dir = wh.join("db/managed_tbl");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    std::fs::write(managed_dir.join("part-00000.csv"), "id\n1\n").unwrap();
+    let mut managed_props = BTreeMap::new();
+    managed_props.insert("goose.managed_by".to_owned(), "etl".to_owned());
+    let managed_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(managed_dir.to_str().unwrap()).unwrap(),
+        managed_props,
+    )
+    .unwrap();
+    let etl = WriteOriginWire::Managed("etl".to_owned());
+    catalog
+        .create_generic_table_with_origin(&ns, "managed_tbl", &managed_ptr, &etl)
+        .unwrap();
+    let tombstone = wh.join("_catalog/tables/db/.managed_tbl.tombstone");
+    let denied_drop = catalog
+        .drop_generic_table_with_origin(&ns, "managed_tbl", false, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(denied_drop.code, ErrorCode::AccessDenied, "{denied_drop}");
+    assert!(!tombstone.exists(), "denied drop must not write tombstone");
+    let denied_rename = catalog
+        .rename_generic_table_with_origin(
+            &ns,
+            "managed_tbl",
+            &ns,
+            "managed_renamed",
+            &WriteOriginWire::Adhoc,
+        )
+        .unwrap_err();
+    assert_eq!(
+        denied_rename.code,
+        ErrorCode::AccessDenied,
+        "{denied_rename}"
+    );
+    assert!(
+        !tombstone.exists(),
+        "denied rename must not write tombstone"
+    );
+    // Authorized self-rename (`from == to`) remains a no-op instead of returning CasConflict.
+    let same = catalog
+        .rename_generic_table_with_origin(&ns, "managed_tbl", &ns, "managed_tbl", &etl)
+        .unwrap();
+    assert_eq!(same.ident.name, "managed_tbl");
+
+    // External local path outside the warehouse returns InvalidSql (not AccessDenied) on PURGE.
+    let external_dir = dir.path().join("external_csv");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    std::fs::write(external_dir.join("part-00000.csv"), "id\n7\n").unwrap();
+    let ext_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(external_dir.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "ext_tbl", &ext_ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let ext_err = catalog
+        .drop_generic_table_with_outcome(&ns, "ext_tbl", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(ext_err.code, ErrorCode::InvalidSql, "{ext_err}");
+    assert!(external_dir.join("part-00000.csv").exists());
+
+    // 3c. Hive partition subdir registered as a generic table is blocked by ancestor validation.
+    let parent_ds = wh.join("db/parent_ds");
+    let child_part = parent_ds.join("p=1");
+    std::fs::create_dir_all(&child_part).unwrap();
+    std::fs::write(child_part.join("part-00000.csv"), "id\n1\n").unwrap();
+    let child_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(child_part.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "child_part", &child_ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let err = catalog
+        .drop_generic_table_with_outcome(&ns, "child_part", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(child_part.join("part-00000.csv").exists());
+
+    // 3d. Replacing a registered local generic directory with a symlink is refused by PURGE.
+    #[cfg(unix)]
+    {
+        let victim = wh.join("db/victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("part-00000.csv"), "id\n9\n").unwrap();
+        let link_tbl = wh.join("db/link_tbl");
+        std::fs::create_dir_all(&link_tbl).unwrap();
+        std::fs::write(link_tbl.join("part-00000.csv"), "id\n2\n").unwrap();
+        let link_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+            "csv",
+            goose_io::StorageLocation::parse(link_tbl.to_str().unwrap()).unwrap(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        catalog
+            .create_generic_table_with_origin(&ns, "link_tbl", &link_ptr, &WriteOriginWire::Adhoc)
+            .unwrap();
+        std::fs::remove_dir_all(&link_tbl).unwrap();
+        std::os::unix::fs::symlink(&victim, &link_tbl).unwrap();
+        let err = catalog
+            .drop_generic_table_with_outcome(&ns, "link_tbl", true, &WriteOriginWire::Adhoc)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+        assert!(victim.join("part-00000.csv").exists());
+    }
+
+    // 3e. Legacy warehouse upgraded with `.<table>.json.lock` still blocks `discover()`.
+    let legacy_meta = wh.join("db/legacy_dropped/metadata");
+    std::fs::create_dir_all(&legacy_meta).unwrap();
+    std::fs::write(legacy_meta.join("v1.metadata.json"), "{}").unwrap();
+    let legacy_lock = wh.join("_catalog/tables/db/.legacy_dropped.json.lock");
+    std::fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_lock, b"").unwrap();
+    assert!(
+        catalog.discover(&ns, "legacy_dropped").unwrap().is_none(),
+        "legacy lock sidecar must suppress discovery after upgrade"
+    );
 }
