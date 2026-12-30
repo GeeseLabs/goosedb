@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use arrow_array::Array;
-use arrow_array::BinaryArray;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType as ArrowType;
@@ -157,7 +156,7 @@ pub(super) fn decode_row(
 ) -> exn::Result<(), IoError> {
     let metadata = data
         .column_by_name("metadata")
-        .and_then(|a| a.as_any().downcast_ref::<BinaryArray>())
+        .and_then(|a| a.as_binary_opt::<i32>())
         .filter(|a| a.is_valid(row))
         .ok_or_else(invalid)?;
     let dictionary = Dictionary::read(metadata.value(row))?;
@@ -182,11 +181,7 @@ fn decode_shredded(
     }
     let raw = data
         .column_by_name("value")
-        .map(|col| {
-            col.as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(invalid)
-        })
+        .map(|col| col.as_binary_opt::<i32>().ok_or_else(invalid))
         .transpose()?;
     let typed_index = data.fields().find("typed_value").map(|(i, _)| i);
     if raw.is_none() && typed_index.is_none() {
@@ -222,11 +217,7 @@ fn decode_shredded(
             }
         }
         for (i, field) in object.fields().iter().enumerate() {
-            let wrapper = object
-                .column(i)
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(invalid)?;
+            let wrapper = object.column(i).as_struct_opt().ok_or_else(invalid)?;
             // Examine null slots before writing the key so absent members leave no entry.
             if wrapper.is_valid(row) && wrapper.columns().iter().any(|c| c.is_valid(row)) {
                 out.add_string(field.name()).map_err(IoError::from)?;
@@ -254,10 +245,7 @@ fn decode_shredded(
             _ => None,
         };
         if let Some(elements) = elements {
-            let wrappers = elements
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(invalid)?;
+            let wrappers = elements.as_struct_opt().ok_or_else(invalid)?;
             out.begin_array();
             for i in 0..wrappers.len() {
                 if !decode_shredded(

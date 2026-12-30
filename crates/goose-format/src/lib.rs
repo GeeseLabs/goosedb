@@ -34,13 +34,13 @@ pub use paged::FormatWireColumnCodec;
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 
 fn io_error(e: io::Error) -> IoError {
-    if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
-        return cause.clone();
-    }
-    match e.kind() {
-        io::ErrorKind::NotFound => IoError::table_not_found(format!("Goose file: {e}")),
-        io::ErrorKind::PermissionDenied => IoError::auth_required(format!("Goose file: {e}")),
-        _ => IoError::transport(format!("Goose file: {e}")),
+    match e.downcast::<IoError>() {
+        Ok(cause) => cause,
+        Err(e) => match e.kind() {
+            io::ErrorKind::NotFound => IoError::table_not_found(format!("Goose file: {e}")),
+            io::ErrorKind::PermissionDenied => IoError::auth_required(format!("Goose file: {e}")),
+            _ => IoError::transport(format!("Goose file: {e}")),
+        },
     }
 }
 

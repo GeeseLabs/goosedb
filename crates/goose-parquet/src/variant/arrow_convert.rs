@@ -18,13 +18,7 @@ use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef;
-use arrow_array::BooleanArray;
-use arrow_array::FixedSizeListArray;
-use arrow_array::LargeListArray;
-use arrow_array::ListArray;
-use arrow_array::MapArray;
 use arrow_array::RecordBatch;
-use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Date32Type;
 use arrow_array::types::Decimal128Type;
@@ -131,8 +125,7 @@ fn arrow_array_to_vector(
         DataType::Variant => arrow_array_to_variant(arr.as_ref(), parse_json_strings, uuid),
         DataType::Boolean => {
             let b = arr
-                .as_any()
-                .downcast_ref::<BooleanArray>()
+                .as_boolean_opt()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow BooleanArray"))?;
             let mut vals = MutableBitmap::with_capacity(len);
             for i in 0..len {
@@ -145,8 +138,7 @@ fn arrow_array_to_vector(
         }
         DataType::Int8 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::Int8Array>()
+                .as_primitive_opt::<Int8Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::Int8 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -155,8 +147,7 @@ fn arrow_array_to_vector(
         }
         DataType::Int16 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::Int16Array>()
+                .as_primitive_opt::<Int16Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::Int16 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -165,8 +156,7 @@ fn arrow_array_to_vector(
         }
         DataType::UInt8 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::UInt8Array>()
+                .as_primitive_opt::<UInt8Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt8 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -175,8 +165,7 @@ fn arrow_array_to_vector(
         }
         DataType::UInt16 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::UInt16Array>()
+                .as_primitive_opt::<UInt16Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt16 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -185,8 +174,7 @@ fn arrow_array_to_vector(
         }
         DataType::UInt32 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::UInt32Array>()
+                .as_primitive_opt::<UInt32Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt32 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -195,8 +183,7 @@ fn arrow_array_to_vector(
         }
         DataType::UInt64 => {
             let source = arr
-                .as_any()
-                .downcast_ref::<arrow_array::UInt64Array>()
+                .as_primitive_opt::<UInt64Type>()
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt64 {
                 values: AlignedBuffer::from_slice(source.values()),
@@ -706,8 +693,7 @@ fn encode_selected_row(
             .map_err(IoError::from)?,
         ArrowDataType::Struct(fields) => {
             let sa = arr
-                .as_any()
-                .downcast_ref::<StructArray>()
+                .as_struct_opt()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow StructArray"))?;
             if matches!(uuid, Some(LogicalLayout::Variant(_))) {
                 return binary_variant::decode_row(sa, row, vb, uuid);
@@ -739,8 +725,7 @@ fn encode_selected_row(
         }
         ArrowDataType::List(_) => {
             let la = arr
-                .as_any()
-                .downcast_ref::<ListArray>()
+                .as_list_opt::<i32>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow ListArray"))?;
             let values = la.values();
             let offsets = la.value_offsets();
@@ -761,8 +746,7 @@ fn encode_selected_row(
         }
         ArrowDataType::LargeList(_) => {
             let la = arr
-                .as_any()
-                .downcast_ref::<LargeListArray>()
+                .as_list_opt::<i64>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow LargeListArray"))?;
             let values = la.values();
             let offsets = la.value_offsets();
@@ -783,8 +767,7 @@ fn encode_selected_row(
         }
         ArrowDataType::FixedSizeList(_, size) => {
             let la = arr
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
+                .as_fixed_size_list_opt()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow FixedSizeListArray"))?;
             let values = la.values();
             let start = la.value_offset_at(row);
@@ -804,8 +787,7 @@ fn encode_selected_row(
         }
         ArrowDataType::Map(_, _) => {
             let ma = arr
-                .as_any()
-                .downcast_ref::<MapArray>()
+                .as_map_opt()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow MapArray"))?;
             let keys = ma.keys();
             let vals = ma.values();
