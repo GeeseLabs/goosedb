@@ -925,7 +925,7 @@ impl WorkspaceSpec {
             && matches!(self.catalogs.get(name), Some(CatalogSpec::Iceberg { .. }))
     }
 
-    #[doc(hidden)]
+    /// Forces every catalog and table in this workspace specification to read-only mode.
     pub fn downgrade_untrusted_writes(&mut self) {
         let mut shared_spec = shared::WorkspaceSpec::from(&*self);
         shared_spec.downgrade_untrusted_writes();

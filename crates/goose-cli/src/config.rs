@@ -865,7 +865,6 @@ fn validate_role_list(
 
 fn insert_catalog_rules(
     dest: &mut BTreeMap<String, goose_control::CatalogAccessRule>,
-    origins: &mut BTreeMap<String, String>,
     specs: &BTreeMap<String, CatalogAccessSpec>,
     source: &str,
 ) -> exn::Result<(), CliError> {
@@ -876,9 +875,9 @@ fn insert_catalog_rules(
                 "Invalid catalog name in access policy ({source})"
             )));
         }
-        if let Some(previous) = origins.get(name) {
+        if dest.contains_key(name) {
             exn::bail!(CliError::invalid_arg(format!(
-                "Duplicate catalog access rule for '{name}' in {source} (already defined in {previous})"
+                "Duplicate catalog access rule for '{name}' in {source} (already defined in {source})"
             )));
         }
         let allow_roles = validate_role_list(&spec.allow_roles, name, source)?;
@@ -896,7 +895,6 @@ fn insert_catalog_rules(
             },
             allow_roles,
         };
-        origins.insert(name.to_owned(), source.to_owned());
         dest.insert(name.to_owned(), rule);
     }
     Ok(())
@@ -909,8 +907,7 @@ pub fn load_access_policy(
     auth: &AuthSection,
 ) -> exn::Result<Option<goose_control::CatalogAccessPolicy>, CliError> {
     let mut catalogs = BTreeMap::new();
-    let mut origins = BTreeMap::new();
-    insert_catalog_rules(&mut catalogs, &mut origins, &auth.catalogs, "goose.toml")?;
+    insert_catalog_rules(&mut catalogs, &auth.catalogs, "goose.toml")?;
 
     if catalogs.is_empty() && auth.default_deny != Some(true) {
         return Ok(None);

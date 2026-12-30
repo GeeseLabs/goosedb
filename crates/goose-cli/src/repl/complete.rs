@@ -89,12 +89,45 @@ pub struct Completion {
     pub expandable: bool,
 }
 
-/// Extract `(referenced_tables, alias_or_table_lowercase -> canonical_table_name)` from
-/// `FROM`/`JOIN` clauses.
-fn extract_query_tables(
-    sql: &str,
-    catalog: &CatalogSnapshot,
-) -> (Vec<String>, BTreeMap<String, String>) {
+#[derive(Clone, Debug, Default)]
+struct TableAlias {
+    alias_lower: String,
+    target_table: String,
+}
+
+/// Referenced tables and `FROM`/`JOIN` table aliases visible in the active query prefix.
+#[derive(Clone, Debug, Default)]
+struct QueryTableScope {
+    referenced_tables: Vec<String>,
+    aliases: Vec<TableAlias>,
+}
+
+impl QueryTableScope {
+    fn insert_alias(&mut self, alias_lower: String, target_table: String) {
+        if let Some(existing) = self
+            .aliases
+            .iter_mut()
+            .find(|entry| entry.alias_lower == alias_lower)
+        {
+            existing.target_table = target_table;
+        } else {
+            self.aliases.push(TableAlias {
+                alias_lower,
+                target_table,
+            });
+        }
+    }
+
+    fn resolve_alias(&self, qualifier: &str) -> Option<&str> {
+        self.aliases
+            .iter()
+            .find(|entry| entry.alias_lower.eq_ignore_ascii_case(qualifier))
+            .map(|entry| entry.target_table.as_str())
+    }
+}
+
+/// Extract referenced tables and `FROM`/`JOIN` aliases from `sql`.
+fn extract_query_tables(sql: &str, catalog: &CatalogSnapshot) -> QueryTableScope {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     for (start, end, token) in tokens(sql) {
@@ -126,16 +159,15 @@ fn extract_query_tables(
             .cloned()
     };
 
-    let mut referenced = Vec::new();
-    let mut aliases = BTreeMap::new();
+    let mut scope = QueryTableScope::default();
     let mut i = 0;
     while i < words.len() {
         if (words[i].eq_ignore_ascii_case("FROM") || words[i].eq_ignore_ascii_case("JOIN"))
             && let Some(table_tok) = words.get(i + 1)
             && let Some(resolved) = resolve_table(table_tok)
         {
-            if !referenced.contains(&resolved) {
-                referenced.push(resolved.clone());
+            if !scope.referenced_tables.contains(&resolved) {
+                scope.referenced_tables.push(resolved.clone());
             }
             let mut alias_idx = i + 2;
             if words
@@ -149,12 +181,12 @@ fn extract_query_tables(
                 && !matches!(cand.as_str(), "," | "(" | ")" | ";")
                 && !KEYWORDS.iter().any(|kw| cand.eq_ignore_ascii_case(kw))
             {
-                aliases.insert(cand.to_ascii_lowercase(), resolved);
+                scope.insert_alias(cand.to_ascii_lowercase(), resolved);
             }
         }
         i += 1;
     }
-    (referenced, aliases)
+    scope
 }
 
 fn contains_ci(candidate: &str, needle: &str) -> bool {
@@ -260,7 +292,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
                             CompletionKind::Table,
                         )
                     } else if let Some((qualifier, tail)) = value.rsplit_once('.') {
-                        complete_qualified(qualifier, tail, catalog, &BTreeMap::new(), false)
+                        complete_qualified(qualifier, tail, catalog, None)
                     } else {
                         catalog.table_completions(value)
                     };
@@ -308,11 +340,11 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
     ]
     .iter()
     .any(|word| previous.eq_ignore_ascii_case(word));
-    let (referenced_tables, aliases) = extract_query_tables(before, catalog);
+    let table_scope = extract_query_tables(before, catalog);
     if let Some((qualifier, tail)) = prefix.rsplit_once('.') {
         return (
             start,
-            complete_qualified(qualifier, tail, catalog, &aliases, true),
+            complete_qualified(qualifier, tail, catalog, Some(&table_scope)),
         );
     }
     if previous.eq_ignore_ascii_case("UNMOUNT") {
@@ -352,7 +384,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
     let mut result = Vec::new();
     let is_pipeline = is_scope_pipeline_query(before);
     let (pipeline_cols, dropped_cols) = if is_pipeline {
-        extract_pipeline_columns(&before[..start], &referenced_tables, catalog)
+        extract_pipeline_columns(&before[..start], &table_scope.referenced_tables, catalog)
     } else {
         (Vec::new(), BTreeSet::new())
     };
@@ -389,7 +421,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
             }
         }
     } else {
-        for table in &referenced_tables {
+        for table in &table_scope.referenced_tables {
             if let Some(cols) = catalog.columns_by_table.get(table) {
                 result.extend(matches(
                     cols.iter().map(String::as_str),
@@ -446,7 +478,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
                 }
             }
         } else {
-            for table in &referenced_tables {
+            for table in &table_scope.referenced_tables {
                 if let Some(cols) = catalog.columns_by_table.get(table) {
                     for col in cols {
                         if contains_ci(col, prefix) {
@@ -464,7 +496,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
     }
     let mut seen = BTreeSet::new();
     result.retain(|item| seen.insert(item.replacement.clone()));
-    let primary_table = referenced_tables.first().map(String::as_str);
+    let primary_table = table_scope.referenced_tables.first().map(String::as_str);
     for item in &mut result {
         if item.kind == CompletionKind::Column && item.detail.is_empty() {
             item.detail = catalog.column_type(primary_table, &item.replacement);
@@ -541,22 +573,21 @@ pub(super) fn completion_with_detail(
 }
 
 /// Completes one hierarchical level below `qualifier.` — direct child namespaces (`NS`),
-/// direct child tables (`TBL`), and (when `include_columns` is true) columns of a matching
+/// direct child tables (`TBL`), and (when `column_scope` is provided) columns of a matching
 /// table or alias (`COL`).
 fn complete_qualified(
     qualifier: &str,
     tail: &str,
     catalog: &CatalogSnapshot,
-    aliases: &BTreeMap<String, String>,
-    include_columns: bool,
+    column_scope: Option<&QueryTableScope>,
 ) -> Vec<Completion> {
     let mut child_namespaces: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut direct_tables: BTreeMap<String, Completion> = BTreeMap::new();
     let mut columns: BTreeMap<String, Completion> = BTreeMap::new();
-    let alias_target = aliases.get(&qualifier.to_ascii_lowercase());
+    let alias_target = column_scope.and_then(|scope| scope.resolve_alias(qualifier));
 
     for (table, cols) in &catalog.columns_by_table {
-        if include_columns
+        if column_scope.is_some()
             && (alias_target.is_some_and(|target| target == table)
                 || table.eq_ignore_ascii_case(qualifier)
                 || catalog.short_name(table).eq_ignore_ascii_case(qualifier))

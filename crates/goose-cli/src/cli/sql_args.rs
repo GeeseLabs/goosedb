@@ -64,7 +64,7 @@ pub enum CopyFormat {
 }
 
 impl CopyFormat {
-    fn from_format_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_format_name(name: &str) -> Option<Self> {
         match name {
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
@@ -73,6 +73,15 @@ impl CopyFormat {
             "parquet" => Some(Self::Parquet),
             "goose" => Some(Self::Goose),
             _ => None,
+        }
+    }
+
+    pub(crate) fn text_format(self) -> Option<goose_io::TextFormat> {
+        match self {
+            Self::Csv => Some(goose_io::TextFormat::Csv),
+            Self::Tsv => Some(goose_io::TextFormat::Tsv),
+            Self::Json | Self::Jsonl => Some(goose_io::TextFormat::Jsonl),
+            Self::Parquet | Self::Goose => None,
         }
     }
 

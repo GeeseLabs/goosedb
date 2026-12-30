@@ -203,10 +203,10 @@ pub(crate) fn prepare(dir: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn add_inputs(
     spec: &mut WorkspaceSpec,
-    inputs: BTreeMap<String, String>,
+    inputs: crate::sql::InputBindings,
     scratch: Option<&Path>,
 ) -> exn::Result<(), CliError> {
-    for (alias, input) in inputs {
+    for (alias, input) in inputs.into_entries() {
         if spec
             .views
             .keys()
@@ -218,13 +218,31 @@ pub(crate) fn add_inputs(
                 "Input alias conflicts with workspace"
             ));
         }
-        let path = if goose_control::jobs::is_valid_job_id(&input) {
-            let dir = scratch.ok_or_else(|| {
-                CliError::invalid_arg("A local result ID requires --scratch-dir. For remote jobs select a coordinator.")
-            })?;
-            dir.join(format!("{input}.goose"))
-        } else {
-            PathBuf::from(input)
+        let path = match input {
+            crate::sql::InputTarget::JobId(job_id) => {
+                let dir = scratch.ok_or_else(|| {
+                    CliError::invalid_arg(
+                        "A local result ID requires --scratch-dir. For remote jobs select a coordinator.",
+                    )
+                })?;
+                dir.join(format!("{job_id}.goose"))
+            }
+            crate::sql::InputTarget::LocalSource(raw)
+                if goose_control::jobs::is_valid_job_id(&raw) =>
+            {
+                let dir = scratch.ok_or_else(|| {
+                    CliError::invalid_arg(
+                        "A local result ID requires --scratch-dir. For remote jobs select a coordinator.",
+                    )
+                })?;
+                dir.join(format!("{raw}.goose"))
+            }
+            crate::sql::InputTarget::LocalSource(raw) => PathBuf::from(raw),
+            crate::sql::InputTarget::StagedUpload { .. } => {
+                exn::bail!(CliError::internal(
+                    "Staged remote upload cannot be bound into a local workspace",
+                ));
+            }
         };
         let path =
             local_path(&path).map_err(|_| CliError::invalid_arg("Invalid local input path"))?;

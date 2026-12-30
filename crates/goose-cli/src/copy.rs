@@ -50,6 +50,38 @@ pub struct CopySqlPlan {
     pub dst_format: CopyFormat,
 }
 
+/// Parsed text formatting options for delimited and JSON copy readers and writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyTextFormatOptions {
+    pub(crate) delimiter: Option<u8>,
+    pub(crate) include_headers: bool,
+}
+
+impl CopyTextFormatOptions {
+    pub(crate) fn from_args(args: &CopyArgs) -> exn::Result<Self, CliError> {
+        Ok(Self {
+            delimiter: args.delimiter.as_deref().map(parse_delimiter).transpose()?,
+            include_headers: !args.no_header,
+        })
+    }
+
+    pub(crate) fn effective_delimiter(self, format: CopyFormat) -> u8 {
+        if format == CopyFormat::Tsv {
+            b'\t'
+        } else {
+            self.delimiter.unwrap_or(b',')
+        }
+    }
+}
+
+/// Resolved file or stdout destination target for `goose copy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyFileTarget {
+    pub(crate) location: Option<String>,
+    pub(crate) format: CopyFormat,
+    pub(crate) is_remote: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyDest {
     Stdout(CopyFormat),
@@ -97,8 +129,7 @@ fn parse_delimiter(raw: &str) -> exn::Result<u8, CliError> {
 fn format_reader_expr(
     location: &str,
     format: Option<CopyFormat>,
-    delimiter: Option<u8>,
-    no_header: bool,
+    text_opts: CopyTextFormatOptions,
 ) -> RelationSource {
     let Some(fmt) = format else {
         return RelationSource::file(location, None);
@@ -106,15 +137,14 @@ fn format_reader_expr(
     RelationSource::reader(
         location,
         fmt.reader_fn(),
-        delimiter.filter(|_| fmt == CopyFormat::Csv),
-        no_header && matches!(fmt, CopyFormat::Csv | CopyFormat::Tsv),
+        text_opts.delimiter.filter(|_| fmt == CopyFormat::Csv),
+        !text_opts.include_headers && matches!(fmt, CopyFormat::Csv | CopyFormat::Tsv),
     )
 }
 
 fn build_copy_options(
     dst_format: CopyFormat,
-    delimiter: Option<u8>,
-    no_header: bool,
+    text_opts: CopyTextFormatOptions,
     compression: Option<&str>,
     overwrite: bool,
     for_copy_to: bool,
@@ -136,17 +166,17 @@ fn build_copy_options(
         CopyFormat::Json | CopyFormat::Jsonl => parts.push("FORMAT JSONL".to_owned()),
         CopyFormat::Csv => {
             parts.push("FORMAT CSV".to_owned());
-            if let Some(delim) = delimiter {
+            if let Some(delim) = text_opts.delimiter {
                 parts.push(format!("DELIMITER {}", delimiter_literal(delim)));
             }
-            if no_header {
+            if !text_opts.include_headers {
                 parts.push("HEADER false".to_owned());
             }
         }
         CopyFormat::Tsv => {
             parts.push("FORMAT CSV".to_owned());
             parts.push("DELIMITER '\\t'".to_owned());
-            if no_header {
+            if !text_opts.include_headers {
                 parts.push("HEADER false".to_owned());
             }
         }
@@ -195,13 +225,12 @@ pub fn compile_copy_sql(
     dst_location: Option<&str>,
     dst_format: CopyFormat,
 ) -> exn::Result<CopySqlPlan, CliError> {
-    let delimiter = args.delimiter.as_deref().map(parse_delimiter).transpose()?;
+    let text_opts = CopyTextFormatOptions::from_args(args)?;
     let select_sql = build_select_sql(source_expr, args.filter.as_deref(), args.limit)?;
     let copy_sql = if let Some(dst) = dst_location {
         let opts = build_copy_options(
             dst_format,
-            delimiter,
-            args.no_header,
+            text_opts,
             args.compression.as_deref(),
             args.overwrite,
             true,
@@ -212,8 +241,7 @@ pub fn compile_copy_sql(
         // Still validate compression / delimiter compatibility for stdout mode.
         let _ = build_copy_options(
             dst_format,
-            delimiter,
-            args.no_header,
+            text_opts,
             args.compression.as_deref(),
             args.overwrite,
             false,
@@ -464,41 +492,36 @@ fn classify_copy_source(args: &CopyArgs, bias: CopySourceBias) -> CopySourceKind
 
 fn resolve_source_dry_run(
     args: &CopyArgs,
-    delimiter: Option<u8>,
+    text_opts: CopyTextFormatOptions,
     bias: CopySourceBias,
 ) -> exn::Result<RelationSource, CliError> {
     match classify_copy_source(args, bias) {
-        CopySourceKind::Stdin => Ok(format_reader_expr(
-            "-",
-            args.from_format,
-            delimiter,
-            args.no_header,
-        )),
-        CopySourceKind::RemoteUri => Ok(file_reader_expr(args, delimiter)),
-        CopySourceKind::LocalDir => local_source_expr(args, delimiter),
+        CopySourceKind::Stdin => Ok(format_reader_expr("-", args.from_format, text_opts)),
+        CopySourceKind::RemoteUri => Ok(file_reader_expr(args, text_opts)),
+        CopySourceKind::LocalDir => local_source_expr(args, text_opts),
         CopySourceKind::LocalFile => {
             if Path::new(&args.source).exists() {
-                return local_source_expr(args, delimiter);
+                return local_source_expr(args, text_opts);
             }
             if crate::dataset::has_glob_chars(&args.source) {
                 exn::bail!(CliError::invalid_arg(
                     "Expected a data path without glob characters"
                 ));
             }
-            Ok(file_reader_expr(args, delimiter))
+            Ok(file_reader_expr(args, text_opts))
         }
         CopySourceKind::Table => RelationSource::table(&args.source),
     }
 }
 
 /// Reads the file or URI `args.source` in the format given by the options or its extension.
-fn file_reader_expr(args: &CopyArgs, delimiter: Option<u8>) -> RelationSource {
+fn file_reader_expr(args: &CopyArgs, text_opts: CopyTextFormatOptions) -> RelationSource {
     let format = args
         .from_format
         .or_else(|| CopyFormat::from_location(&args.source));
     match format {
         None => crate::dataset::uri_sql(&args.source),
-        format => format_reader_expr(&args.source, format, delimiter, args.no_header),
+        format => format_reader_expr(&args.source, format, text_opts),
     }
 }
 
@@ -558,17 +581,12 @@ fn local_dataset(args: &CopyArgs) -> exn::Result<Dataset, CliError> {
 
 fn local_source_expr(
     args: &CopyArgs,
-    delimiter: Option<u8>,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<RelationSource, CliError> {
     let data = local_dataset(args)?;
     match CopyFormat::from_reader_fn(data.reader) {
         None => data.sql(),
-        format => Ok(format_reader_expr(
-            &data.sql_path()?,
-            format,
-            delimiter,
-            args.no_header,
-        )),
+        format => Ok(format_reader_expr(&data.sql_path()?, format, text_opts)),
     }
 }
 
@@ -615,7 +633,7 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
     {
         exn::bail!(CliError::invalid_arg("--idempotency-key cannot be empty"));
     }
-    let delimiter = args.delimiter.as_deref().map(parse_delimiter).transpose()?;
+    let text_opts = CopyTextFormatOptions::from_args(&args)?;
     let settings = config::layers::Settings::load(&args.remote.files, false)?.file;
     let has_remote_connect = args.remote.connect.is_some()
         || config::non_empty_env("GOOSE_CONNECT").is_some()
@@ -634,22 +652,34 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
     let dest = classify_destination(&args, has_table_context)?;
 
     match dest {
-        CopyDest::Table { quoted } => run_copy_to_table(args, quoted, delimiter).await,
-        CopyDest::Stdout(dst_format) => {
-            run_copy_to_file_or_stdout(args, None, dst_format, false, delimiter).await
+        CopyDest::Table { quoted } => run_copy_to_table(args, quoted, text_opts).await,
+        CopyDest::Stdout(format) => {
+            let target = CopyFileTarget {
+                location: None,
+                format,
+                is_remote: false,
+            };
+            run_copy_to_file_or_stdout(args, target, text_opts).await
         }
         CopyDest::File {
             location,
             format,
             is_remote,
-        } => run_copy_to_file_or_stdout(args, Some(location), format, is_remote, delimiter).await,
+        } => {
+            let target = CopyFileTarget {
+                location: Some(location),
+                format,
+                is_remote,
+            };
+            run_copy_to_file_or_stdout(args, target, text_opts).await
+        }
     }
 }
 
 async fn run_copy_to_table(
     mut args: CopyArgs,
     quoted_target: String,
-    delimiter: Option<u8>,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
     if args.compression.is_some() {
         exn::bail!(CliError::invalid_arg(
@@ -671,7 +701,7 @@ async fn run_copy_to_table(
     let source_kind = classify_copy_source(&args, source_bias);
 
     if args.show_sql {
-        let src_expr = resolve_source_dry_run(&args, delimiter, source_bias)?;
+        let src_expr = resolve_source_dry_run(&args, text_opts, source_bias)?;
         let select = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
         return crate::output::stdout_line(format_args!("{prefix} {select};"));
     }
@@ -694,9 +724,9 @@ async fn run_copy_to_table(
                 args.source
             )));
         }
-        let explicit_fmt = args.from_format.map(CopyFormat::as_str);
 
-        if remote_target.is_some() && (delimiter.is_some() || args.no_header) {
+        if remote_target.is_some() && (text_opts.delimiter.is_some() || !text_opts.include_headers)
+        {
             exn::bail!(CliError::invalid_arg(
                 "--delimiter and --no-header are not supported when uploading a local file to a remote coordinator; convert locally first or copy via SQL"
             ));
@@ -717,7 +747,10 @@ async fn run_copy_to_table(
         // dataset, or a local Avro file (including stdin), read directly via SQL table functions
         // so options and directory/Avro semantics are preserved faithfully.
         if remote_target.is_none()
-            && (delimiter.is_some() || args.no_header || source_is_local_dir || is_avro_file)
+            && (text_opts.delimiter.is_some()
+                || !text_opts.include_headers
+                || source_is_local_dir
+                || is_avro_file)
         {
             let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
             let reader = if args.source == "-" {
@@ -731,8 +764,7 @@ async fn run_copy_to_table(
                 let expr = format_reader_expr(
                     &staged.path().to_string_lossy(),
                     Some(detected_fmt),
-                    delimiter,
-                    args.no_header,
+                    text_opts,
                 );
                 _staged_stdin = Some(staged);
                 expr
@@ -741,7 +773,7 @@ async fn run_copy_to_table(
                     .absolute_path(Path::new(&args.source))
                     .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
                 args.source = abs.to_string_lossy().into_owned();
-                local_source_expr(&args, delimiter)?
+                local_source_expr(&args, text_opts)?
             };
             let select = build_select_sql(&reader, args.filter.as_deref(), args.limit)?;
             let sql = SqlArgs {
@@ -769,36 +801,36 @@ async fn run_copy_to_table(
                 // Keep raw CSV/TSV directory so `run_sql_with_upload` describes the remote target
                 // table and stages a typed Parquet file preserving VARCHAR/DECIMAL columns.
                 let text_fmt = if data.reader == "read_tsv" {
-                    "tsv"
+                    CopyFormat::Tsv
                 } else {
-                    "csv"
+                    CopyFormat::Csv
                 };
-                (args.source.clone(), text_fmt.to_owned())
+                (args.source.clone(), text_fmt)
             } else {
                 let file = data.pack()?;
                 let upload = file.path().to_string_lossy().into_owned();
                 _packed = Some(file);
-                (upload, "goose".to_owned())
+                (upload, CopyFormat::Goose)
             }
         } else if is_avro_file {
             let data = local_data.expect("local avro file validated above");
             let file = data.pack()?;
             let upload = file.path().to_string_lossy().into_owned();
             _packed = Some(file);
-            (upload, "goose".to_owned())
+            (upload, CopyFormat::Goose)
         } else if args.source == "-" {
             let staged = stdin_sniff::stage_stdin_data(
                 args.from_format.map(CopyFormat::to_input_format),
                 None,
             )?;
-            let detected_fmt = explicit_fmt
-                .unwrap_or_else(|| staged.format.label())
-                .to_owned();
+            let detected_fmt = args
+                .from_format
+                .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
             let staged_path = staged.path().to_string_lossy().into_owned();
             _staged_stdin = Some(staged);
             (staged_path, detected_fmt)
         } else {
-            let fmt = crate::sql::copy_upload_input_format(&args.source, explicit_fmt)?;
+            let fmt = crate::sql::copy_upload_input_format(&args.source, args.from_format)?;
             (args.source.clone(), fmt)
         };
 
@@ -824,7 +856,7 @@ async fn run_copy_to_table(
         };
         return crate::sql::run_sql_with_upload(
             sql,
-            Some(&fmt),
+            Some(fmt),
             args.append.then_some(quoted_target.as_str()),
         )
         .await;
@@ -832,7 +864,7 @@ async fn run_copy_to_table(
 
     // Table -> Table or Remote URI -> Table (local or via --connect)
     let src_expr = if is_remote_src {
-        file_reader_expr(&args, delimiter)
+        file_reader_expr(&args, text_opts)
     } else {
         RelationSource::table(&args.source)?
     };
@@ -856,23 +888,21 @@ async fn run_copy_to_table(
 
 async fn run_copy_to_file_or_stdout(
     args: CopyArgs,
-    dst_location: Option<String>,
-    dst_format: CopyFormat,
-    dst_is_remote: bool,
-    delimiter: Option<u8>,
+    dst: CopyFileTarget,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
-    let to_stdout = dst_location.is_none();
+    let to_stdout = dst.location.is_none();
 
-    if let Some(ref dst) = dst_location
-        && matches!(dst_format, CopyFormat::Tsv | CopyFormat::Json)
-        && has_text_compression_suffix(dst)
+    if let Some(ref dst_loc) = dst.location
+        && matches!(dst.format, CopyFormat::Tsv | CopyFormat::Json)
+        && has_text_compression_suffix(dst_loc)
     {
         exn::bail!(CliError::invalid_arg(
             "Compressed .gz/.zst output is supported for csv and jsonl destinations (or use --compression with parquet/goose)"
         ));
     }
 
-    if dst_is_remote && dst_format == CopyFormat::Json {
+    if dst.is_remote && dst.format == CopyFormat::Json {
         exn::bail!(CliError::invalid_arg(
             "Remote JSON array output is not supported; use a .jsonl destination or pass --to-format jsonl"
         ));
@@ -917,38 +947,30 @@ async fn run_copy_to_file_or_stdout(
     }
 
     if args.show_sql {
-        let src_expr = resolve_source_dry_run(&args, delimiter, source_bias)?;
-        let plan = compile_copy_sql(&args, &src_expr, dst_location.as_deref(), dst_format)?;
+        let src_expr = resolve_source_dry_run(&args, text_opts, source_bias)?;
+        let plan = compile_copy_sql(&args, &src_expr, dst.location.as_deref(), dst.format)?;
         let sql = plan.copy_sql.unwrap_or(plan.select_sql);
         return crate::output::stdout_line(format_args!("{sql};"));
     }
 
-    if to_stdout && dst_format.is_binary() && io::stdout().is_terminal() && !args.force {
+    if to_stdout && dst.format.is_binary() && io::stdout().is_terminal() && !args.force {
         exn::bail!(CliError::invalid_arg(
             "Refusing to write raw binary output to a terminal; redirect stdout or pass --force"
         ));
     }
 
-    if let Some(ref dst) = dst_location
-        && !dst_is_remote
+    if let Some(ref dst_loc) = dst.location
+        && !dst.is_remote
         && !args.overwrite
-        && Path::new(dst).exists()
+        && Path::new(dst_loc).exists()
     {
         exn::bail!(CliError::invalid_arg(format!(
-            "Destination '{dst}' already exists; pass --overwrite to replace it"
+            "Destination '{dst_loc}' already exists; pass --overwrite to replace it"
         )));
     }
 
     if let Some(target) = remote_target {
-        return run_remote_copy_to_file(
-            args,
-            target,
-            dst_location,
-            dst_format,
-            dst_is_remote,
-            delimiter,
-        )
-        .await;
+        return run_remote_copy_to_file(args, target, dst, text_opts).await;
     }
 
     if args.idempotency_key.is_some() {
@@ -960,7 +982,7 @@ async fn run_copy_to_file_or_stdout(
     // Pure local file / stdin / stdout copies that do not reference a workspace catalog relation
     // or remote URI must not auto-discover an untrusted `./Goosefile.toml` in the working
     // directory (which would confine paths to CWD, reject stdin, and mark the session read-only).
-    let pure_local_file_or_stdio = !dst_is_remote && args.catalog.is_none() && src_is_local;
+    let pure_local_file_or_stdio = !dst.is_remote && args.catalog.is_none() && src_is_local;
     let selection = crate::workspace::WorkspaceSelection {
         files: &args.remote.files,
         workspace: args.workspace.as_deref(),
@@ -989,27 +1011,22 @@ async fn run_copy_to_file_or_stdout(
             let fmt = args
                 .from_format
                 .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
-            let expr = if delimiter.is_some() || args.no_header {
-                format_reader_expr(
-                    &staged.path().to_string_lossy(),
-                    Some(fmt),
-                    delimiter,
-                    args.no_header,
-                )
+            let expr = if text_opts.delimiter.is_some() || !text_opts.include_headers {
+                format_reader_expr(&staged.path().to_string_lossy(), Some(fmt), text_opts)
             } else {
                 staged.source_sql.clone()
             };
             _staged_stdin = Some(staged);
             expr
         }
-        CopySourceKind::RemoteUri => file_reader_expr(&args, delimiter),
+        CopySourceKind::RemoteUri => file_reader_expr(&args, text_opts),
         CopySourceKind::LocalDir => {
-            if let Some(ref dst) = dst_location
-                && let Some(dst_local) = local_path_or_file_uri(dst)
+            if let Some(ref dst_loc) = dst.location
+                && let Some(dst_local) = local_path_or_file_uri(dst_loc)
             {
                 reject_overlapping_dir_destination(Path::new(&args.source), &dst_local)?;
             }
-            local_source_expr(&args, delimiter)?
+            local_source_expr(&args, text_opts)?
         }
         CopySourceKind::LocalFile => {
             let exists = Path::new(&args.source)
@@ -1021,7 +1038,7 @@ async fn run_copy_to_file_or_stdout(
                     args.source
                 )));
             }
-            local_source_expr(&args, delimiter)?
+            local_source_expr(&args, text_opts)?
         }
         CopySourceKind::Table => RelationSource::table(&args.source)?,
     };
@@ -1037,24 +1054,14 @@ async fn run_copy_to_file_or_stdout(
     let db = Database::open(warehouse.as_deref().unwrap_or(":memory:"), opts)
         .map_err(CliError::from_dataframe)?;
 
-    execute_local_db_copy(
-        &db,
-        &args,
-        &source_expr,
-        dst_location.as_deref(),
-        dst_format,
-        dst_is_remote,
-        delimiter,
-    )
+    execute_local_db_copy(&db, &args, &source_expr, &dst, text_opts)
 }
 
 async fn run_remote_copy_to_file(
     args: CopyArgs,
     target: config::CoordinatorTarget,
-    dst_location: Option<String>,
-    dst_format: CopyFormat,
-    dst_is_remote: bool,
-    delimiter: Option<u8>,
+    dst: CopyFileTarget,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
     let selection = crate::workspace::WorkspaceSelection {
         files: &args.remote.files,
@@ -1080,13 +1087,13 @@ async fn run_remote_copy_to_file(
         ));
     }
     let src_expr = if source_kind == CopySourceKind::RemoteUri {
-        file_reader_expr(&args, delimiter)
+        file_reader_expr(&args, text_opts)
     } else {
         RelationSource::table(&args.source)?
     };
 
-    if dst_is_remote {
-        let plan = compile_copy_sql(&args, &src_expr, dst_location.as_deref(), dst_format)?;
+    if dst.is_remote {
+        let plan = compile_copy_sql(&args, &src_expr, dst.location.as_deref(), dst.format)?;
         let copy_sql = plan.copy_sql.expect("remote URI produces COPY SQL");
         let cancel = AtomicBool::new(false);
         remote
@@ -1097,7 +1104,7 @@ async fn run_remote_copy_to_file(
 
     // Fetch query results from the remote coordinator, then materialize locally in the requested
     // format (including binary Parquet/Goose, compressed text, TSV, JSON, JSONL, or stdout).
-    let plan = compile_copy_sql(&args, &src_expr, None, dst_format)?;
+    let plan = compile_copy_sql(&args, &src_expr, None, dst.format)?;
     let cancel = AtomicBool::new(false);
     let output = match remote
         .execute_structured(&plan.select_sql, &cancel, &mut |_, _, _| {})
@@ -1111,20 +1118,20 @@ async fn run_remote_copy_to_file(
         }
     };
 
-    let needs_engine_writer = dst_format.is_binary()
-        || dst_location
+    let needs_engine_writer = dst.format.is_binary()
+        || dst
+            .location
             .as_deref()
             .is_some_and(has_text_compression_suffix);
 
     if !needs_engine_writer {
-        if let Some(ref dst) = dst_location {
+        if let Some(ref dst_loc) = dst.location {
             write_batches_to_local_text_file(
-                Path::new(dst),
+                Path::new(dst_loc),
                 &output.schema,
                 &output.batches,
-                dst_format,
-                delimiter,
-                !args.no_header,
+                dst.format,
+                text_opts,
                 args.overwrite,
             )?;
         } else {
@@ -1133,9 +1140,8 @@ async fn run_remote_copy_to_file(
                 &mut out,
                 &output.schema,
                 &output.batches,
-                dst_format,
-                delimiter,
-                !args.no_header,
+                dst.format,
+                text_opts,
             )?;
             out.flush().map_err(CliError::from_output)?;
         }
@@ -1159,15 +1165,11 @@ async fn run_remote_copy_to_file(
         limit: None,
         ..args
     };
-    execute_local_db_copy(
-        &db,
-        &local_args,
-        &staged_src,
-        dst_location.as_deref(),
-        dst_format,
-        false,
-        delimiter,
-    )
+    let local_dst = CopyFileTarget {
+        is_remote: false,
+        ..dst
+    };
+    execute_local_db_copy(&db, &local_args, &staged_src, &local_dst, text_opts)
 }
 
 fn query_local_copy_db(
@@ -1188,17 +1190,15 @@ fn execute_local_db_copy(
     db: &std::sync::Arc<Database>,
     args: &CopyArgs,
     source_expr: &RelationSource,
-    dst_location: Option<&str>,
-    dst_format: CopyFormat,
-    dst_is_remote: bool,
-    delimiter: Option<u8>,
+    dst: &CopyFileTarget,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
-    if let Some(dst) = dst_location {
-        if !dst_is_remote && matches!(dst_format, CopyFormat::Tsv | CopyFormat::Json) {
-            let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
+    if let Some(ref dst_loc) = dst.location {
+        if !dst.is_remote && matches!(dst.format, CopyFormat::Tsv | CopyFormat::Json) {
+            let plan = compile_copy_sql(args, source_expr, None, dst.format)?;
             let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &plan.select_sql)?;
             let schema = stream.schema().clone();
-            let dst_path = Path::new(dst);
+            let dst_path = Path::new(dst_loc);
             let parent = dst_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -1209,14 +1209,7 @@ fn execute_local_db_copy(
                 .map_err(crate::repl::output_error)?;
             {
                 let mut writer = io::BufWriter::with_capacity(64 * 1024, temp.as_file());
-                stream_text_stdout(
-                    &mut writer,
-                    &schema,
-                    &mut stream,
-                    dst_format,
-                    delimiter,
-                    !args.no_header,
-                )?;
+                stream_text_stdout(&mut writer, &schema, &mut stream, dst.format, text_opts)?;
                 writer.flush().map_err(CliError::from_output)?;
             }
             if args.overwrite {
@@ -1228,7 +1221,7 @@ fn execute_local_db_copy(
             }
             return Ok(());
         }
-        let plan = compile_copy_sql(args, source_expr, Some(dst), dst_format)?;
+        let plan = compile_copy_sql(args, source_expr, Some(dst_loc), dst.format)?;
         let sql = plan.copy_sql.expect("destination path produces COPY SQL");
         let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &sql)?;
         while stream
@@ -1239,8 +1232,8 @@ fn execute_local_db_copy(
         return Ok(());
     }
 
-    if dst_format.is_binary() {
-        let suffix = match dst_format {
+    if dst.format.is_binary() {
+        let suffix = match dst.format {
             CopyFormat::Parquet => ".parquet",
             CopyFormat::Goose => ".goose",
             _ => unreachable!(),
@@ -1256,14 +1249,13 @@ fn execute_local_db_copy(
             .ok_or_else(|| CliError::invalid_arg("Temporary path is not valid UTF-8"))?
             .to_owned();
         let copy_opts = build_copy_options(
-            dst_format,
-            delimiter,
-            args.no_header,
+            dst.format,
+            text_opts,
             args.compression.as_deref(),
             true,
             true,
         )?;
-        let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
+        let plan = compile_copy_sql(args, source_expr, None, dst.format)?;
         let target = quote_string_literal(&temp_path);
         let copy_sql = format!("COPY ({}) TO {target} WITH ({copy_opts})", plan.select_sql);
         let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &copy_sql)?;
@@ -1279,18 +1271,11 @@ fn execute_local_db_copy(
         return Ok(());
     }
 
-    let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
+    let plan = compile_copy_sql(args, source_expr, None, dst.format)?;
     let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &plan.select_sql)?;
     let schema = stream.schema().clone();
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
-    stream_text_stdout(
-        &mut out,
-        &schema,
-        &mut stream,
-        dst_format,
-        delimiter,
-        !args.no_header,
-    )?;
+    stream_text_stdout(&mut out, &schema, &mut stream, dst.format, text_opts)?;
     out.flush().map_err(CliError::from_output)?;
     Ok(())
 }
@@ -1300,8 +1285,7 @@ fn write_batches_to_local_text_file(
     schema: &Schema,
     batches: &[RowVector],
     format: CopyFormat,
-    delimiter: Option<u8>,
-    headers: bool,
+    text_opts: CopyTextFormatOptions,
     overwrite: bool,
 ) -> exn::Result<(), CliError> {
     let parent = dst_path
@@ -1314,7 +1298,7 @@ fn write_batches_to_local_text_file(
         .map_err(crate::repl::output_error)?;
     {
         let mut writer = io::BufWriter::with_capacity(64 * 1024, temp.as_file());
-        write_batches_as_text(&mut writer, schema, batches, format, delimiter, headers)?;
+        write_batches_as_text(&mut writer, schema, batches, format, text_opts)?;
         writer.flush().map_err(CliError::from_output)?;
     }
     if overwrite {
@@ -1332,8 +1316,7 @@ fn write_batches_as_text(
     schema: &Schema,
     batches: &[RowVector],
     format: CopyFormat,
-    delimiter: Option<u8>,
-    headers: bool,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
     match format {
         CopyFormat::Jsonl => {
@@ -1363,12 +1346,8 @@ fn write_batches_as_text(
             Ok(())
         }
         CopyFormat::Csv | CopyFormat::Tsv => {
-            let delim = if format == CopyFormat::Tsv {
-                b'\t'
-            } else {
-                delimiter.unwrap_or(b',')
-            };
-            if headers {
+            let delim = text_opts.effective_delimiter(format);
+            if text_opts.include_headers {
                 for (i, field) in schema.fields.iter().enumerate() {
                     if i > 0 {
                         out.write_all(&[delim]).map_err(CliError::from_output)?;
@@ -1392,8 +1371,7 @@ fn stream_text_stdout(
     schema: &Schema,
     stream: &mut goose_dataframe::QueryStream,
     format: CopyFormat,
-    delimiter: Option<u8>,
-    headers: bool,
+    text_opts: CopyTextFormatOptions,
 ) -> exn::Result<(), CliError> {
     match format {
         CopyFormat::Jsonl => {
@@ -1425,12 +1403,8 @@ fn stream_text_stdout(
             Ok(())
         }
         CopyFormat::Csv | CopyFormat::Tsv => {
-            let delim = if format == CopyFormat::Tsv {
-                b'\t'
-            } else {
-                delimiter.unwrap_or(b',')
-            };
-            if headers {
+            let delim = text_opts.effective_delimiter(format);
+            if text_opts.include_headers {
                 for (i, field) in schema.fields.iter().enumerate() {
                     if i > 0 {
                         out.write_all(&[delim]).map_err(CliError::from_output)?;
