@@ -87,10 +87,27 @@ pub(super) fn run_sink_driver_tasks_quanta<'a, S: Send>(
         }
         advance(state)
     };
-    schedule_sink_drivers(sink_kind, count, &init, &more)
+    schedule_on(
+        || MorselThreadPool::global().for_tenant(&ctx.config.tenant),
+        sink_kind,
+        count,
+        &init,
+        &more,
+    )
 }
 
 pub fn schedule_sink_drivers<'a, S: Send>(
+    sink_kind: &PipelineSinkKind<'a>,
+    count: usize,
+    init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
+    more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    schedule_on(MorselThreadPool::global, sink_kind, count, init, more)
+}
+
+// Resolve the pool lazily so an inline pull never starts worker threads.
+fn schedule_on<'a, S: Send>(
+    pool: impl FnOnce() -> Arc<MorselThreadPool>,
     sink_kind: &PipelineSinkKind<'a>,
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
@@ -110,7 +127,7 @@ pub fn schedule_sink_drivers<'a, S: Send>(
         // instead, and the first error retires its siblings. Credit-paced sinks below
         // keep their continuations, which suspend as blocked simulated drivers. A
         // cancelled stream or query fails the driver instead of ending it as complete.
-        let result = run_driver_tasks_quanta(count, init, &|state| {
+        let result = run_driver_tasks_quanta(&pool(), count, init, &|state| {
             if let Some(sink) = pull
                 && sink.producer_retired()?
             {
@@ -130,6 +147,7 @@ pub fn schedule_sink_drivers<'a, S: Send>(
     | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) = sink_kind
     {
         return run_scoped_sink_drivers(
+            pool,
             count,
             "Missing pull driver outcome",
             &|| sink.cancel_producer(),
@@ -151,6 +169,7 @@ pub fn schedule_sink_drivers<'a, S: Send>(
                 | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
         )
     {
+        let _driver = pool().enter_driver();
         return crate::pool::credit::run(count, |d| {
             let mut state = init(d)?;
             while more(&mut state)? {
@@ -159,10 +178,11 @@ pub fn schedule_sink_drivers<'a, S: Send>(
             Ok(state.sink)
         });
     }
-    run_driver_tasks_quanta(count, init, more)
+    run_driver_tasks_quanta(&pool(), count, init, more)
 }
 
 pub fn run_driver_tasks_quanta<'a, S: Send>(
+    pool: &MorselThreadPool,
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     advance: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
@@ -173,7 +193,7 @@ pub fn run_driver_tasks_quanta<'a, S: Send>(
     let aborted = AtomicBool::new(false);
     let first_error = Mutex::new(None);
     let init = |d| (!aborted.load(Ordering::Acquire)).then(|| init(d));
-    MorselThreadPool::global().scope_quanta(count, &init, &|d, state, budget| {
+    pool.scope_quanta(count, &init, &|d, state, budget| {
         let Some(state) = state else {
             return QuantumStep::Done;
         };
@@ -212,6 +232,7 @@ pub fn run_driver_tasks_quanta<'a, S: Send>(
 /// Runs pull-stream drivers outside `MorselThreadPool::global()` so a paused consumer
 /// holding a channel-full pull stream cannot block a pool worker during nested scopes.
 fn run_scoped_sink_drivers<T: Send>(
+    pool: impl FnOnce() -> Arc<MorselThreadPool>,
     count: usize,
     missing_msg: &'static str,
     abort: &(dyn Fn() + Sync),
@@ -229,7 +250,7 @@ fn run_scoped_sink_drivers<T: Send>(
     let first_error = Mutex::new(None);
     let outcomes: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
     let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let pool = pool();
     let deadline = goose_vector::QueryDeadline::current();
     let scan_budget = goose_vector::ScanByteBudget::current();
     let record_error = |error: exn::Exn<ExecError>| {
@@ -251,7 +272,7 @@ fn run_scoped_sink_drivers<T: Send>(
         let mut handles = Vec::with_capacity(count - 1);
         for driver in 1..count {
             let global = global.clone();
-            let tenant = tenant.clone();
+            let pool = pool.clone();
             let scan_budget = scan_budget.clone();
             let record_error = &record_error;
             let run_one = &run_one;
@@ -259,7 +280,7 @@ fn run_scoped_sink_drivers<T: Send>(
                 .name(format!("goose-pull-{driver}"))
                 .spawn_scoped(scope, move || {
                     let _global = global.enter();
-                    let _tenant = tenant.enter();
+                    let _query = pool.enter_driver();
                     let _deadline = deadline.enter();
                     let _scan_budget = scan_budget.enter();
                     run_one(driver);

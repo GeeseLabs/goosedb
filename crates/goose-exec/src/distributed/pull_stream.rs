@@ -71,6 +71,11 @@ const MAX_FETCH_BATCH_SLICES: usize = 64;
 
 /// Remote chunk fetch backend for [`PullShuffleStream`].
 pub trait ShuffleChunkFetcher: Send + Sync {
+    /// Identity used for prefetch work and network admission.
+    fn tenant(&self) -> goose_ir::TenantTag {
+        Default::default()
+    }
+
     /// Fetches framed wire chunks from producer `addr` according to `req`.
     fn fetch_remote(
         &self,
@@ -985,6 +990,7 @@ impl PullShuffleStream {
             job_id,
             config,
             pool,
+            tenant: fetcher.tenant(),
             fetcher,
             local,
             overflow_store,
@@ -1005,7 +1011,6 @@ impl PullShuffleStream {
             prefetch_pool,
             host_context: goose_ir::GlobalContext::current(),
             deadline: QueryDeadline::current(),
-            tenant: goose_ir::TenantTag::current(),
         });
 
         inner.schedule_prefetch();

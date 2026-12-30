@@ -175,10 +175,10 @@ fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
         )
         .unwrap();
         let tenant = goose_ir::TenantTag::new("stage-test", 375).unwrap();
-        let _tag = tenant.enter();
+        let _tag = goose_ir::TenantTag::new("unrelated", 1).unwrap().enter();
         let (started, rx) = mpsc::channel();
         let source = Arc::new(PacedScan {
-            expected_tenant: tenant,
+            expected_tenant: tenant.clone(),
             expected_cap: None,
             source: MemoryTableSource::new("paced", schema.clone(), vec![batch; 256]),
             reads: 0.into(),
@@ -227,6 +227,7 @@ fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
                 workers.push(worker);
             }
         }
+        let cfg = cfg.with_tenant(tenant);
         let cfg = if tcp {
             cfg.with_execution_mode(ExecutionMode::DistributedTcp {
                 worker_addrs: addrs,

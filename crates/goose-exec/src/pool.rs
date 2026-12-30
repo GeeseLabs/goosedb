@@ -584,6 +584,7 @@ impl Driver0Path {
 /// Live query resources shared by worker claims and shuffle continuations.
 /// Capture once at submission, independently of driver tuning and scheduling state.
 struct QueryExecutionScope {
+    node: Option<Arc<MorselThreadPool>>,
     context: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
     deadline: goose_vector::QueryDeadline,
@@ -591,10 +592,20 @@ struct QueryExecutionScope {
 }
 
 impl QueryExecutionScope {
+    // Simulation and credit continuations run on the query's bound pool.
     fn capture() -> Self {
+        let node = NODE_POOL.with_borrow(Clone::clone);
+        let tenant = node
+            .as_ref()
+            .map_or_else(Default::default, |p| p.tenant.clone());
+        Self::new(tenant, node)
+    }
+
+    fn new(tenant: goose_ir::TenantTag, node: Option<Arc<MorselThreadPool>>) -> Self {
         Self {
             context: goose_ir::GlobalContext::current(),
-            tenant: goose_ir::TenantTag::current(),
+            tenant,
+            node,
             deadline: goose_vector::QueryDeadline::current(),
             scan_budget: goose_vector::ScanByteBudget::current(),
         }
@@ -602,12 +613,13 @@ impl QueryExecutionScope {
 
     /// Install the submitting query for synchronous APIs that still read ambient state.
     #[must_use]
-    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, impl Drop) {
+    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, impl Drop, NodePoolScope) {
+        let node = MorselThreadPool::enter_worker(self.node.clone());
         let context = self.context.enter();
         let tenant = self.tenant.enter();
         let deadline = self.deadline.replace();
         let scan = self.scan_budget.enter();
-        (scan, deadline, tenant, context)
+        (scan, deadline, tenant, context, node)
     }
 }
 
@@ -622,7 +634,6 @@ struct ScopeTask {
     func: ErasedFn,
     nested: bool,
     worker_node: bool,
-    node: Option<Arc<MorselThreadPool>>,
     completion: Mutex<Completion>,
     done_cv: Condvar,
 }
@@ -800,9 +811,51 @@ pub struct MorselThreadPool {
     state: Arc<PoolState>,
     num_workers: usize,
     worker_node: bool,
+    tenant: goose_ir::TenantTag,
+    // Bound handles share the original pool's workers and shutdown lifetime.
+    owner: Option<Arc<Self>>,
 }
 
 impl MorselThreadPool {
+    /// Resolve the host's shared pool, including its simulation runtime.
+    pub fn for_host(host: &goose_ir::GlobalContext) -> Arc<Self> {
+        host.service_or_init(crate::ExecGlobalContext::for_host)
+            .morsel_pool(host)
+    }
+
+    /// Submit work under this identity without changing other users of the pool.
+    pub fn for_tenant(self: &Arc<Self>, tenant: &goose_ir::TenantTag) -> Arc<Self> {
+        if &self.tenant == tenant {
+            return self.clone();
+        }
+        let owner = self.owner.as_ref().unwrap_or(self);
+        Arc::new(owner.bound(tenant))
+    }
+
+    fn bound(self: &Arc<Self>, tenant: &goose_ir::TenantTag) -> Self {
+        Self {
+            state: self.state.clone(),
+            num_workers: self.num_workers,
+            worker_node: self.worker_node,
+            tenant: tenant.clone(),
+            owner: Some(self.clone()),
+        }
+    }
+
+    /// Older operator entry points obtain their pool through `global`.
+    pub(crate) fn enter_query(
+        tenant: &goose_ir::TenantTag,
+    ) -> (goose_ir::tenant::TenantScope, Option<NodePoolScope>) {
+        let tag = tenant.enter();
+        let node = (!tenant.is_default() || NODE_POOL.with_borrow(Option::is_some))
+            .then(|| Self::enter_worker(Some(Self::global().for_tenant(tenant))));
+        (tag, node)
+    }
+
+    pub(crate) fn enter_driver(self: &Arc<Self>) -> (NodePoolScope, goose_ir::tenant::TenantScope) {
+        (Self::enter_worker(Some(self.clone())), self.tenant.enter())
+    }
+
     pub fn global() -> Arc<Self> {
         Self::current_or_global()
     }
@@ -811,12 +864,22 @@ impl MorselThreadPool {
     pub fn current_or_global() -> Arc<Self> {
         // A simulation runtime on the current context outranks a worker node's pool:
         // its drivers must never reach host threads.
-        if simulation_active() {
-            return crate::ExecGlobalContext::current().morsel_pool();
+        let node = NODE_POOL.with_borrow(Clone::clone);
+        if let Some(pool) = node.as_ref()
+            && !pool.is_simulated()
+            && !simulation_active()
+        {
+            return pool.clone();
         }
-        NODE_POOL
-            .with_borrow(Clone::clone)
-            .unwrap_or_else(|| crate::ExecGlobalContext::current().morsel_pool())
+        let host = goose_ir::GlobalContext::current();
+        if let Some(pool) = node
+            && host
+                .simulation()
+                .is_some_and(|runtime| pool.simulates(runtime))
+        {
+            return pool;
+        }
+        Self::for_host(&host)
     }
 
     pub(crate) fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
@@ -858,6 +921,8 @@ impl MorselThreadPool {
             state: Arc::new(PoolState::new(Some(runtime))),
             num_workers: logical_workers.max(1),
             worker_node: false,
+            tenant: Default::default(),
+            owner: None,
         }
     }
 
@@ -898,6 +963,8 @@ impl MorselThreadPool {
             state,
             num_workers: spawned,
             worker_node: false,
+            tenant: Default::default(),
+            owner: None,
         }
     }
 
@@ -918,8 +985,7 @@ impl MorselThreadPool {
             if !self.state.contended()
                 && CURRENT_DRIVER.with_borrow(|driver| {
                     driver.as_ref().is_some_and(|(pool, tenant)| {
-                        std::ptr::eq(*pool, Arc::as_ptr(&self.state))
-                            && tenant == &goose_ir::TenantTag::current()
+                        std::ptr::eq(*pool, Arc::as_ptr(&self.state)) && tenant == &self.tenant
                     })
                 })
             {
@@ -986,12 +1052,25 @@ impl MorselThreadPool {
         if num_drivers == 0 {
             return;
         }
+        let node = NODE_POOL
+            .with_borrow(|node| {
+                node.as_ref()
+                    .filter(|p| std::ptr::eq(p.as_ref(), self))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.owner
+                    .as_ref()
+                    .map(|owner| Arc::new(owner.bound(&self.tenant)))
+            });
+        let _node = Self::enter_worker(node.clone());
+        let _tenant = self.tenant.enter();
         if let Some(runtime) = &self.state.sim {
             return sim::scope_quanta(self, runtime, num_drivers, init, step);
         }
         let path = goose_ir::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
-        let query = QueryExecutionScope::capture();
+        let query = QueryExecutionScope::new(self.tenant.clone(), node);
         let tenant = &query.tenant;
         let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
         let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
@@ -1149,7 +1228,6 @@ impl MorselThreadPool {
             func: erased,
             nested,
             worker_node: self.worker_node,
-            node: NODE_POOL.with_borrow(Clone::clone),
             completion: Mutex::new(Completion {
                 remaining: num_drivers,
                 in_flight: 0,
@@ -1290,6 +1368,9 @@ fn with_driver<T>(
 
 impl Drop for MorselThreadPool {
     fn drop(&mut self) {
+        if self.owner.is_some() {
+            return;
+        }
         self.state.queue.lock().shutdown = true;
         self.state.changed.notify_all();
     }
@@ -1319,7 +1400,6 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         task,
         settled: false,
     };
-    let _node = MorselThreadPool::enter_worker(task.node.clone());
     let _query = task.query.enter();
     let _flow_op = (task.flow_op != goose_vector::NO_FLOW_OP)
         .then(|| goose_vector::enter_thread_flow_op(task.flow_op));
@@ -1469,7 +1549,6 @@ impl DetachedScopeFixture {
             func: std::ptr::from_ref(func),
             nested: false,
             worker_node: false,
-            node: None,
             completion: Mutex::new(Completion {
                 remaining,
                 in_flight,

@@ -38,9 +38,9 @@ use super::pull_stream::PullShuffleConfig;
 use super::pull_stream::PullShuffleStats;
 use super::pull_stream::PullShuffleStream;
 use super::pull_stream::ShuffleChunkFetcher;
+use super::transport::framing::write_frame_for;
 use super::transport::read_frame_bounded;
 use super::transport::tunnel::TunnelResultChannel;
-use super::transport::write_frame;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
@@ -86,9 +86,13 @@ pub enum ResultChannel {
 }
 
 impl ResultChannel {
-    fn send_batch(&mut self, msg: &WireMessage) -> exn::Result<(), DistributedError> {
+    fn send_batch(
+        &mut self,
+        tenant: &goose_ir::TenantTag,
+        msg: &WireMessage,
+    ) -> exn::Result<(), DistributedError> {
         match self {
-            Self::Tcp(socket) => write_frame(socket, msg).inspect_err(|_| {
+            Self::Tcp(socket) => write_frame_for(tenant, socket, msg).inspect_err(|_| {
                 // The length prefix or any prefix of the body may be on the
                 // wire. Forbid the stage handler from appending a terminal frame.
                 let _ = socket.shutdown(Shutdown::Both);
@@ -122,7 +126,18 @@ pub fn sender(
 
 /// Variant of [`sender`] that also observes a worker-wide shutdown flag so
 /// worker shutdown interrupts stalled result credit waits without hanging.
+#[cfg(feature = "test-utils")]
 pub fn sender_with_shutdown(
+    channel: ResultChannel,
+    cancelled: Arc<AtomicBool>,
+    shutdown: Option<Arc<AtomicBool>>,
+    pool: Arc<MemoryPool>,
+) -> RootOutput {
+    sender_for_tenant(Default::default(), channel, cancelled, shutdown, pool)
+}
+
+pub(crate) fn sender_for_tenant(
+    tenant: goose_ir::TenantTag,
     channel: ResultChannel,
     cancelled: Arc<AtomicBool>,
     shutdown: Option<Arc<AtomicBool>>,
@@ -174,9 +189,12 @@ pub fn sender_with_shutdown(
             offset += count;
             let Some(bytes) = bytes else { continue };
             let result = channel
-                .send_batch(&WireMessage::StageResultBatch {
-                    bytes: bytes.into(),
-                })
+                .send_batch(
+                    &tenant,
+                    &WireMessage::StageResultBatch {
+                        bytes: bytes.into(),
+                    },
+                )
                 .and_then(|()| channel.wait_credit(&cancelled, shutdown.as_deref()));
             if let Err(error) = result {
                 cancelled.store(true, Ordering::Release);

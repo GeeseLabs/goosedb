@@ -24,6 +24,7 @@ use std::thread;
 use std::time::Duration;
 
 use fastant::Instant;
+use goose_exec::distributed::pull_stream::ShuffleChunkFetcher;
 use goose_exec::test_utils::distributed::StoreTestExt;
 use goose_exec::test_utils::ext::ReceivePoolTestExt;
 use goose_exec::test_utils::ext::*;
@@ -854,6 +855,19 @@ fn worker_serves_control_requests_while_bulk_replies_wait_for_network_admission(
             read_frame(&mut stream).unwrap(),
             WireMessage::FetchShuffleChunkReply { resp } if resp.chunks.len() == 1 && resp.chunks[0].len() == 4096
         ));
+    }
+    // Reusing a data connection must not reuse the previous query's tenant.
+    let WireMessage::FetchShuffleChunk { req } = request else {
+        unreachable!()
+    };
+    for id in ["read-a", "read-b"] {
+        let tenant = goose_ir::TenantTag::new(id, 250).unwrap();
+        let fetcher = DataLaneShuffleFetcher::for_tenant(None, None, tenant.clone());
+        fetcher.fetch_remote(&addr.to_string(), req).unwrap();
+        let usage = scheduler.network_receive.snapshot();
+        let row = usage.iter().find(|row| row.tenant_id == id).unwrap();
+        assert_eq!(row.weight, tenant.weight());
+        assert_eq!(row.completed_ops, 1);
     }
     shutdown.store(true, Ordering::Release);
     node.join().unwrap();

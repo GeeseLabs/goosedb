@@ -278,6 +278,7 @@ impl Coordinator {
                 .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let producer = workers
                 .start(crate::global::with_current(move || {
+                    let _tenant = config.tenant.enter();
                     let _deadline = deadline.enter();
                     let _budget = budget.enter();
                     let options = super::ExecuteOptions {
@@ -479,26 +480,23 @@ impl Coordinator {
             .unwrap_or_else(|| stages.cancelled.clone());
         let dir = ExchangeDirectory::from_tables(0, 1, pull_tables).map_err(Exn::new)?;
         let pull_cfg = pull_config.unwrap_or_else(|| PullShuffleConfig::for_pool(&pool, 2, false));
+        let fetcher = DataLaneShuffleFetcher::for_tenant(
+            auth_snapshot,
+            Some(pool.clone()),
+            config.tenant.clone(),
+        );
         let pager = if ordered_paged {
             ResultPartitionPager::open_ordered(
                 job_id,
                 &dir,
-                pool.clone(),
-                DataLaneShuffleFetcher::new(auth_snapshot, Some(pool)),
+                pool,
+                fetcher,
                 None,
                 cancelled_arc,
                 pull_cfg,
             )
         } else {
-            ResultPartitionPager::open(
-                job_id,
-                &dir,
-                pool.clone(),
-                DataLaneShuffleFetcher::new(auth_snapshot, Some(pool)),
-                None,
-                cancelled_arc,
-                pull_cfg,
-            )
+            ResultPartitionPager::open(job_id, &dir, pool, fetcher, None, cancelled_arc, pull_cfg)
         };
         let wall_ns = goose_ir::GlobalContext::current()
             .monotonic_ns()

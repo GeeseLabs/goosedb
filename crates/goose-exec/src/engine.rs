@@ -118,6 +118,7 @@ pub fn execute_physical_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
+    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
     let started = ProfileStart::now();
     // The configured deadline covers the whole execution, merged with any tighter one
     // already active, so a driver parked on I/O still wakes when it expires.
@@ -182,6 +183,7 @@ pub(crate) fn execute_streaming_stage(
     ctx: &ExecutionContext<'_>,
     stream: &StreamingShuffle<'_>,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
+    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
     execute_streaming_stage_inner(plan, ctx, stream).map_err(|err| spill_guidance(err, ctx))
 }
 

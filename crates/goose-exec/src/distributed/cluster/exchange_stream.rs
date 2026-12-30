@@ -66,6 +66,7 @@ pub enum LocalExchange {
 pub type StageInboxes = Arc<Mutex<HashMap<(usize, u64), LocalExchange>>>;
 
 pub(super) struct StageStreamParams<'a> {
+    pub(super) tenant: goose_ir::TenantTag,
     pub(super) worker_id: u32,
     pub(super) local_addr: String,
     pub(super) pool: Arc<MemoryPool>,
@@ -121,6 +122,10 @@ impl ProfiledShuffleFetcher {
 }
 
 impl crate::distributed::pull_stream::ShuffleChunkFetcher for ProfiledShuffleFetcher {
+    fn tenant(&self) -> goose_ir::TenantTag {
+        self.inner.tenant()
+    }
+
     fn fetch_remote(
         &self,
         addr: &str,
@@ -153,6 +158,7 @@ pub(super) fn build_stage_exchange_stream_override(
     params: StageStreamParams<'_>,
 ) -> Result<ExchangeStreamOverride, DistributedError> {
     let StageStreamParams {
+        tenant,
         worker_id,
         local_addr,
         pool,
@@ -183,7 +189,7 @@ pub(super) fn build_stage_exchange_stream_override(
     let cancelled_arc = Arc::clone(cancelled);
     let spec_map_arc = Arc::new(spec_map);
     let store_exchanges_arc: Arc<[u64]> = Arc::from(incoming_object_store_exchanges);
-    let fetcher = DataLaneShuffleFetcher::new(auth, Some(Arc::clone(&pool)));
+    let fetcher = DataLaneShuffleFetcher::for_tenant(auth, Some(Arc::clone(&pool)), tenant);
     let prefetch_workers =
         (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(1, 32);
     Ok(Arc::new(move |node| {

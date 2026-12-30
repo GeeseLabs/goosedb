@@ -65,7 +65,7 @@ fn execution_config_defaults_scale_with_host_memory_capacity() {
     const MIB: usize = 1 << 20;
     const GIB: usize = 1 << 30;
 
-    let unknown = goose_ir::GlobalContext::isolated().parallelism(4).build();
+    let unknown = goose_ir::GlobalContext::isolated().parallelism(1).build();
     {
         let _guard = unknown.enter();
         let cfg = ExecutionConfig::default();
@@ -79,11 +79,18 @@ fn execution_config_defaults_scale_with_host_memory_capacity() {
 
     let small_host = goose_ir::GlobalContext::isolated()
         .parallelism(4)
+        .env("GOOSE_AQE_DISABLE", "1")
+        .env("GOOSE_AQE_SWAP_BUILD", "0")
+        .env("GOOSE_SPECULATION_DISABLE", "1")
         .cgroup_memory_limit_bytes(Some(512 * MIB))
         .build();
     {
-        let _guard = small_host.enter();
-        let cfg = ExecutionConfig::default();
+        let _guard = unknown.enter();
+        let cfg = goose_exec::config::EngineConfig::for_host(&small_host);
+        assert_eq!(cfg.num_drivers, 4);
+        assert!(!cfg.aqe_enabled);
+        assert!(!cfg.speculation.enabled);
+        assert_eq!(cfg.aqe_swap_build_ratio, 0);
         assert_eq!(
             cfg.worker_inbox_limit_bytes,
             512 * MIB / 100 * 15 + (512 * MIB % 100) * 15 / 100

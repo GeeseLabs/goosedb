@@ -22,7 +22,6 @@ use std::sync::mpsc;
 
 use goose_ir::GlobalContext;
 use goose_ir::Schema;
-use goose_ir::TenantTag;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
@@ -691,6 +690,7 @@ pub fn execute_to_output(
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     ctx.check_cancelled()?;
     let started = ProfileStart::now();
+    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
     let _deadline = ctx.config.query_deadline.enter();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
@@ -758,7 +758,6 @@ pub struct LocalStreamContext {
     parent_cancelled: Option<Arc<AtomicBool>>,
     cancelled: Arc<AtomicBool>,
     global: Arc<GlobalContext>,
-    tenant: TenantTag,
     ctes: CteResults,
 }
 
@@ -770,7 +769,7 @@ impl LocalStreamContext {
         work: impl FnOnce(&ExecutionContext<'_>) -> exn::Result<T, ExecError>,
     ) -> exn::Result<T, ExecError> {
         let _global = self.global.enter();
-        let _tenant = self.tenant.enter();
+        let _query = crate::pool::MorselThreadPool::enter_query(&self.config.tenant);
         // The captured deadline already includes the one active at capture. An inline
         // pull may run under another query's deadline or clock, so it is not merged.
         let _deadline = self.config.query_deadline.replace();
@@ -872,7 +871,6 @@ impl LocalStreamContext {
             parent_cancelled: context.shared_cancelled(),
             cancelled: Arc::new(AtomicBool::new(false)),
             global: GlobalContext::current(),
-            tenant: TenantTag::current(),
             ctes: CteResults::default(),
         })
     }

@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goose_ir::GlobalContext;
 pub use goose_ir::StageExecutionMode;
 
 pub use crate::distributed::DispatchEvent;
@@ -437,8 +438,15 @@ impl SpeculationConfig {
     }
 }
 
+/// Engine settings used by planning and execution.
+pub type EngineConfig = ExecutionConfig;
+
 #[derive(Clone)]
 pub struct ExecutionConfig {
+    /// Query identity shared by local drivers and remote stages.
+    pub tenant: goose_ir::TenantTag,
+    /// Capacity used to size morsels when no query limit is set.
+    pub host_memory_bytes: Option<usize>,
     /// Correlate an external job with each distributed execution, including restarts.
     pub dispatch_observer: Option<DispatchObserver>,
     pub num_drivers: usize,
@@ -525,6 +533,8 @@ pub struct ExecutionConfig {
 impl std::fmt::Debug for ExecutionConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionConfig")
+            .field("tenant", &self.tenant)
+            .field("host_memory_bytes", &self.host_memory_bytes)
             .field("dispatch_observer", &self.dispatch_observer)
             .field("num_drivers", &self.num_drivers)
             .field("morsel_size", &self.morsel_size)
@@ -624,7 +634,11 @@ const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 /// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
 /// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
 pub(crate) fn default_worker_inbox_limit_bytes() -> usize {
-    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+    inbox_limit(GlobalContext::current().memory_capacity_bytes())
+}
+
+fn inbox_limit(capacity: Option<usize>) -> usize {
+    match capacity {
         Some(bytes) => {
             let pct = bytes / 100 * 15 + bytes % 100 * 15 / 100;
             pct.clamp(1, MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES)
@@ -649,17 +663,27 @@ pub const DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
 /// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
 /// adaptive stage planning, `GOOSE_AQE_SWAP_BUILD=0` disables the committed-input build swap and
 /// `GOOSE_SPECULATION_DISABLE=1` turns off backup execution of straggling fragments.
-fn env_flag(name: &str) -> bool {
-    goose_ir::GlobalContext::current().env_var(name).as_deref() == Some("1")
+fn env_flag(host: &GlobalContext, name: &str) -> bool {
+    host.env_var(name).as_deref() == Some("1")
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
-        let cpus = goose_ir::GlobalContext::current().available_parallelism();
-        let worker_inbox_limit_bytes = default_worker_inbox_limit_bytes();
+        Self::for_host(&GlobalContext::current())
+    }
+}
+
+impl ExecutionConfig {
+    /// Resolve hardware defaults and experiment flags from one host.
+    pub fn for_host(host: &GlobalContext) -> Self {
+        let cpus = host.available_parallelism();
+        let host_memory_bytes = host.memory_capacity_bytes();
+        let worker_inbox_limit_bytes = inbox_limit(host_memory_bytes);
         let exchange_credit_window_bytes =
             default_exchange_credit_window_bytes(worker_inbox_limit_bytes);
         Self {
+            tenant: Default::default(),
+            host_memory_bytes,
             dispatch_observer: None,
             num_drivers: cpus,
             morsel_size: 65_536,
@@ -672,16 +696,12 @@ impl Default for ExecutionConfig {
             worker_inbox_limit_bytes,
             shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
-            aqe_enabled: !env_flag("GOOSE_AQE_DISABLE"),
+            aqe_enabled: !env_flag(host, "GOOSE_AQE_DISABLE"),
             aqe_broadcast_join_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
             aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
             aqe_skew_factor: 8,
-            aqe_swap_build_ratio: if goose_ir::GlobalContext::current()
-                .env_var("GOOSE_AQE_SWAP_BUILD")
-                .as_deref()
-                == Some("0")
-            {
+            aqe_swap_build_ratio: if host.env_var("GOOSE_AQE_SWAP_BUILD").as_deref() == Some("0") {
                 0
             } else {
                 DEFAULT_AQE_SWAP_BUILD_RATIO
@@ -706,7 +726,7 @@ impl Default for ExecutionConfig {
             object_store_coalesce_min_producers: 16,
             object_store_coalesce_max_cell_bytes: 4 * 1024 * 1024,
             speculation: SpeculationConfig {
-                enabled: !env_flag("GOOSE_SPECULATION_DISABLE"),
+                enabled: !env_flag(host, "GOOSE_SPECULATION_DISABLE"),
                 ..SpeculationConfig::default()
             },
             query_hash: None,
@@ -719,9 +739,12 @@ impl Default for ExecutionConfig {
             fast_paths: FastPathSwitches::default(),
         }
     }
-}
 
-impl ExecutionConfig {
+    pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
     /// Override the empirically calibrated physical [`CostProfile`](crate::planner::CostProfile).
     pub fn with_cost_profile(mut self, cost_profile: crate::planner::CostProfile) -> Self {
         self.cost_profile = cost_profile;
@@ -757,7 +780,7 @@ impl ExecutionConfig {
                     .max(1)
                     .saturating_mul(PER_DRIVER_BUDGET_DIVISOR))
             .clamp(MIN_TARGET_MORSEL_BYTES, DEFAULT_TARGET_MORSEL_BYTES),
-            None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+            None => match self.host_memory_bytes {
                 Some(capacity) => (capacity
                     / self
                         .num_drivers

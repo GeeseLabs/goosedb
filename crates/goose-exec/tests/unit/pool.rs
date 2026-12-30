@@ -117,10 +117,9 @@ fn suspended_parent_driver_drops_out_of_runnable_demand() {
     // Directly submitted worker scopes also own a slot, without a thread-local override.
     let parent = goose_ir::TenantTag::new("parent", 1).unwrap();
     let child = goose_ir::TenantTag::new("child", 1).unwrap();
-    let _tag = parent.enter();
-    pool.scope(1, &|_| {
-        let _tag = child.enter();
-        pool.scope(1, &|_| {
+    let _unrelated = child.enter();
+    pool.for_tenant(&parent).scope(1, &|_| {
+        pool.for_tenant(&child).scope(1, &|_| {
             let usage = pool.worker_usage();
             assert_eq!(
                 usage
@@ -149,11 +148,10 @@ fn suspended_parent_driver_drops_out_of_runnable_demand() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn worker_drivers_share_the_node_pool_and_charge_thread_cpu() {
-    let pool = Arc::new(MorselThreadPool::for_worker(2));
+    let tag = goose_ir::TenantTag::new("stage", 4).unwrap();
+    let pool = Arc::new(MorselThreadPool::for_worker(2)).for_tenant(&tag);
     let _node = MorselThreadPool::enter_worker(Some(pool.clone()));
     let gate = std::sync::Barrier::new(2);
-    let tag = goose_ir::TenantTag::new("stage", 4).unwrap();
-    let _tag = tag.enter();
     pool.scope(2, &|_| {
         assert!(Arc::ptr_eq(&MorselThreadPool::global(), &pool));
         assert!(
@@ -210,20 +208,54 @@ use goose_exec::test_utils::pool::*;
 use parking_lot::Mutex;
 
 #[test]
+fn explicit_host_and_tenant_survive_nested_submissions() {
+    let ambient = goose_ir::GlobalContext::isolated().parallelism(1).build();
+    let _host = ambient.enter();
+    let tenant = goose_ir::TenantTag::new("query", 275).unwrap();
+    let unrelated = goose_ir::TenantTag::new("other", 100).unwrap();
+    for simulated in [false, true] {
+        let host = goose_ir::GlobalContext::isolated()
+            .independent_runtime()
+            .parallelism(2);
+        let host = if simulated {
+            host.simulation(goose_ir::runtime::SimRuntime::from_seed(72))
+        } else {
+            host
+        }
+        .build();
+        let pool = MorselThreadPool::for_host(&host);
+        assert_eq!(pool.num_workers(), 2);
+        assert_eq!(pool.is_simulated(), simulated);
+        let _host = host.enter();
+        let _ambient = unrelated.enter();
+        pool.for_tenant(&tenant).scope(2, &|_| {
+            let _unrelated = unrelated.enter();
+            MorselThreadPool::global().scope(2, &|_| {});
+        });
+        let usage = pool.snapshot();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].tenant_id, tenant.id());
+        assert_eq!(usage[0].weight, tenant.weight());
+        assert_eq!(usage[0].completed_ops, 6);
+        assert_eq!(goose_ir::TenantTag::current(), unrelated);
+    }
+}
+
+#[test]
 fn single_item_maps_only_reuse_a_matching_grant() {
-    let pool = MorselThreadPool::new(1);
+    let pool = Arc::new(MorselThreadPool::new(1));
     let other = MorselThreadPool::new(1);
     let a = goose_ir::TenantTag::new("a", 100).unwrap();
     let b = goose_ir::TenantTag::new("b", 300).unwrap();
-    let _a = a.enter();
+    let pool = pool.for_tenant(&a);
+    let _unrelated = b.enter();
     assert!(pool.map(0, 4, |_| 1).is_empty());
     assert!(pool.snapshot().is_empty());
     assert_eq!(pool.map(1, 4, |_| 10), [10]);
     pool.scope(1, &|_| {
         assert_eq!(pool.map(1, 4, |_| 11), [11]);
         assert_eq!(other.map(1, 4, |_| 12), [12]);
-        let _b = b.enter();
-        assert_eq!(pool.map(1, 4, |_| 13), [13]);
+        assert_eq!(pool.for_tenant(&b).map(1, 4, |_| 13), [13]);
     });
     let usage = pool.snapshot();
     assert_eq!(
@@ -284,12 +316,12 @@ fn blocked_driver_releases_its_only_cpu_and_observes_early_or_late_notification(
 #[test]
 fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
     use std::sync::atomic::AtomicBool;
-    let pool = MorselThreadPool::new(1);
+    let pool = Arc::new(MorselThreadPool::new(1));
     let (begun, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
-            let _scope = goose_ir::TenantTag::new("batch", 100).unwrap().enter();
+            let pool = pool.for_tenant(&goose_ir::TenantTag::new("batch", 100).unwrap());
             pool.scope_quanta(
                 2,
                 &|_| {
@@ -311,15 +343,9 @@ fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
         for _ in 0..2 {
             rx.recv_timeout(Duration::from_secs(2)).unwrap();
         }
-        let _scope = goose_ir::TenantTag::new("interactive", 300)
-            .unwrap()
-            .enter();
         let (tx, done) = mpsc::channel();
-        let pool = &pool;
+        let pool = pool.for_tenant(&goose_ir::TenantTag::new("interactive", 300).unwrap());
         s.spawn(move || {
-            let _scope = goose_ir::TenantTag::new("interactive", 300)
-                .unwrap()
-                .enter();
             pool.scope(1, &|_| {
                 assert_eq!(goose_ir::TenantTag::current().weight(), 300);
                 assert!(
@@ -345,7 +371,7 @@ fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
 #[test]
 fn cpu_service_converges_with_many_connections_for_one_tenant() {
     use std::sync::atomic::AtomicBool;
-    let pool = MorselThreadPool::for_worker(1);
+    let pool = Arc::new(MorselThreadPool::for_worker(1));
     let (gate_tx, gate_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let finished = AtomicBool::new(false);
@@ -353,7 +379,7 @@ fn cpu_service_converges_with_many_connections_for_one_tenant() {
     // can accrue service while the host is still spawning its competitors.
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let _tag = goose_ir::TenantTag::new("gate", 100).unwrap().enter();
+            let pool = pool.for_tenant(&goose_ir::TenantTag::new("gate", 100).unwrap());
             let release = Mutex::new(release_rx);
             pool.scope(1, &|_| {
                 gate_tx.send(()).unwrap();
@@ -370,7 +396,7 @@ fn cpu_service_converges_with_many_connections_for_one_tenant() {
                 } else {
                     ("light", 100)
                 };
-                let _scope = goose_ir::TenantTag::new(id, weight).unwrap().enter();
+                let pool = pool.for_tenant(&goose_ir::TenantTag::new(id, weight).unwrap());
                 pool.scope_quanta(1, &|_| (), &|_, (), budget| {
                     while !finished.load(Ordering::Acquire) {
                         if budget.should_yield() {
