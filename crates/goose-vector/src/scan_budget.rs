@@ -84,9 +84,9 @@ pub struct FragmentAttempt {
     pub output_chunks: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ScanProgress {
-    cpu: Arc<Mutex<cpu::CpuState>>,
+    cpu: Arc<cpu::QueryCpuLedger>,
     cancelled: Option<Arc<AtomicBool>>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,
     work: Mutex<work::ScanWork>,
@@ -104,6 +104,26 @@ struct ScanProgress {
 }
 
 impl ScanProgress {
+    fn new(host: Arc<goose_ir::GlobalContext>, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            cpu: Arc::new(cpu::QueryCpuLedger::new(host)),
+            cancelled,
+            attempts: Mutex::default(),
+            work: Mutex::default(),
+            completed_scan_bytes: AtomicU64::new(0),
+            distributed_execution_id: AtomicU64::new(0),
+            stages: AtomicU64::new(0),
+            finished_stages: AtomicU64::new(0),
+            spilled: AtomicU64::new(0),
+            planned: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            prefetch_resident_bytes: AtomicU64::new(0),
+            s3_bytes_read: AtomicU64::new(0),
+        }
+    }
+
     fn counters(&self) -> [&AtomicU64; 9] {
         [
             &self.distributed_execution_id,
@@ -400,24 +420,47 @@ impl ScanByteBudget {
         Self::tracked_with_cancellation(limit, None)
     }
 
+    pub fn tracked_for_host(host: Arc<goose_ir::GlobalContext>, limit: Option<u64>) -> Self {
+        Self::tracked_with_cancellation_for_host(host, limit, None)
+    }
+
     /// Share the execution flag with storage reads on asynchronous I/O threads.
     pub fn tracked_with_cancellation(
         limit: Option<u64>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
+        Self::tracked_with_cancellation_for_host(
+            goose_ir::GlobalContext::current(),
+            limit,
+            cancelled,
+        )
+    }
+
+    /// Share the execution flag with storage reads on asynchronous I/O threads, binding query
+    /// CPU clock reads directly to `host`.
+    pub fn tracked_with_cancellation_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        limit: Option<u64>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let mut budget = Self::new(limit);
         budget.read_admission = Some(Arc::default());
-        budget.progress = Some(Arc::new(ScanProgress {
-            cancelled,
-            ..ScanProgress::default()
-        }));
+        budget.progress = Some(Arc::new(ScanProgress::new(host, cancelled)));
         budget
     }
 
     /// Track a separate operation while charging the caller's ledger and remote reader.
     #[cfg(feature = "test-utils")]
     pub fn tracked_child(&self, limit: Option<u64>, cancelled: Option<Arc<AtomicBool>>) -> Self {
-        Self::tracked_with_cancellation(None, cancelled).with_parent_limits(limit, &[self])
+        let child = match &self.progress {
+            Some(progress) => Self::tracked_with_cancellation_for_host(
+                Arc::clone(progress.cpu.host()),
+                None,
+                cancelled,
+            ),
+            None => Self::tracked_with_cancellation(None, cancelled),
+        };
+        child.with_parent_limits(limit, &[self])
     }
 
     /// Keep this operation's progress observer. The first ledger is private to

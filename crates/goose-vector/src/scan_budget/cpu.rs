@@ -56,12 +56,39 @@ struct ThreadCpuEntry {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct CpuState {
+struct CpuState {
     retired_ns: u64,
     supported: bool,
     capacity: u64,
     threads: BTreeMap<Arc<str>, ThreadCpuEntry>,
     workers: Option<BTreeMap<String, WorkerCpu>>,
+}
+
+pub(crate) struct QueryCpuLedger {
+    host: Arc<goose_ir::GlobalContext>,
+    state: Mutex<CpuState>,
+}
+
+impl std::fmt::Debug for QueryCpuLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryCpuLedger")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QueryCpuLedger {
+    pub(crate) fn new(host: Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            host,
+            state: Mutex::new(CpuState::default()),
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn host(&self) -> &Arc<goose_ir::GlobalContext> {
+        &self.host
+    }
 }
 
 #[derive(Debug, Default)]
@@ -75,16 +102,17 @@ const FLUSH_INTERVAL_NS: u64 = 10_000_000;
 /// Upper bound on adaptive sampling stride between periodic CPU clock checks.
 const MAX_FLUSH_STRIDE: u32 = 64;
 
-type Ledger = Arc<Mutex<CpuState>>;
-struct ActiveScope {
+type Ledger = Arc<QueryCpuLedger>;
+struct CpuSample {
     ledger: Ledger,
+    host: Arc<goose_ir::GlobalContext>,
     start: u64,
     label: Arc<str>,
     until_sample: u32,
     stride: u32,
 }
 thread_local! {
-    static ACTIVE: RefCell<Option<ActiveScope>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<CpuSample>> = const { RefCell::new(None) };
     static THREAD_INFO: (Arc<str>, Arc<ThreadFlowSlot>) = {
         let label = std::thread::current()
             .name()
@@ -154,20 +182,20 @@ fn retire_delta(ledger: &Ledger, label: &Arc<str>, delta: u64) {
     if delta == 0 {
         return;
     }
-    let mut state = ledger.lock().expect("CPU ledger");
+    let mut state = ledger.state.lock().expect("CPU ledger");
     state.retired_ns = state.retired_ns.saturating_add(delta);
     if let Some(entry) = state.threads.get_mut(label) {
         entry.retired_ns = entry.retired_ns.saturating_add(delta);
     }
 }
 
-fn begin(ledger: Ledger) -> Option<ActiveScope> {
-    let start = goose_ir::GlobalContext::current().thread_cpu_time_ns()?;
+fn begin(ledger: Ledger, host: Arc<goose_ir::GlobalContext>) -> Option<CpuSample> {
+    let start = host.thread_cpu_time_ns()?;
     let (label, slot) = current_thread_info();
     if slot.active_op.load(Ordering::Relaxed) == NO_FLOW_OP {
         slot.last_op.store(NO_FLOW_OP, Ordering::Relaxed);
     }
-    let mut state = ledger.lock().expect("CPU ledger");
+    let mut state = ledger.state.lock().expect("CPU ledger");
     state.supported = true;
     let entry = state
         .threads
@@ -179,8 +207,9 @@ fn begin(ledger: Ledger) -> Option<ActiveScope> {
         });
     entry.active_count += 1;
     drop(state);
-    Some(ActiveScope {
+    Some(CpuSample {
         ledger,
+        host,
         start,
         label,
         until_sample: 1,
@@ -188,11 +217,12 @@ fn begin(ledger: Ledger) -> Option<ActiveScope> {
     })
 }
 
-fn finish(active: ActiveScope) -> Ledger {
-    let delta = goose_ir::GlobalContext::current()
+fn finish(active: CpuSample) -> (Ledger, Arc<goose_ir::GlobalContext>) {
+    let delta = active
+        .host
         .thread_cpu_time_ns()
         .map(|end| end.saturating_sub(active.start));
-    let mut state = active.ledger.lock().expect("CPU ledger");
+    let mut state = active.ledger.state.lock().expect("CPU ledger");
     if let Some(delta) = delta {
         state.retired_ns = state.retired_ns.saturating_add(delta);
     }
@@ -203,7 +233,7 @@ fn finish(active: ActiveScope) -> Ledger {
         }
     }
     drop(state);
-    active.ledger
+    (active.ledger, active.host)
 }
 
 /// Flushes accumulated CPU time for the calling thread's active query scope into its ledger.
@@ -215,7 +245,7 @@ pub fn flush_active_query_cpu() {
         let Some(active) = slot.as_mut() else {
             return;
         };
-        let Some(now) = goose_ir::GlobalContext::current().thread_cpu_time_ns() else {
+        let Some(now) = active.host.thread_cpu_time_ns() else {
             return;
         };
         let delta = now.saturating_sub(active.start);
@@ -239,7 +269,7 @@ pub fn maybe_flush_active_query_cpu() {
             active.until_sample -= 1;
             return;
         }
-        let Some(now) = goose_ir::GlobalContext::current().thread_cpu_time_ns() else {
+        let Some(now) = active.host.thread_cpu_time_ns() else {
             active.until_sample = MAX_FLUSH_STRIDE;
             return;
         };
@@ -265,7 +295,7 @@ pub fn maybe_flush_active_query_cpu() {
 enum CpuRestore {
     Unchanged,
     Clear,
-    Restore(Ledger),
+    Restore(Ledger, Arc<goose_ir::GlobalContext>),
 }
 
 /// Restores the previous query when the pool executes a nested driver on this thread.
@@ -284,11 +314,11 @@ impl Drop for QueryCpuScope {
                 }
                 ACTIVE.set(None);
             }
-            CpuRestore::Restore(previous) => {
+            CpuRestore::Restore(previous, host) => {
                 if let Some(current) = ACTIVE.take() {
                     finish(current);
                 }
-                ACTIVE.set(begin(previous));
+                ACTIVE.set(begin(previous, host));
             }
         }
     }
@@ -296,10 +326,21 @@ impl Drop for QueryCpuScope {
 
 impl ScanByteBudget {
     pub fn enter_query_cpu(&self) -> QueryCpuScope {
-        let ledger = self.progress.as_ref().map(|s| &s.cpu);
-        let same = ACTIVE.with_borrow(|active| match (active, ledger) {
+        let target = self.progress.as_ref().map(|s| (&s.cpu, &s.cpu.host));
+        Self::enter_cpu_target(target)
+    }
+
+    pub fn enter_query_cpu_for_host(&self, host: &Arc<goose_ir::GlobalContext>) -> QueryCpuScope {
+        let target = self.progress.as_ref().map(|s| (&s.cpu, host));
+        Self::enter_cpu_target(target)
+    }
+
+    fn enter_cpu_target(target: Option<(&Ledger, &Arc<goose_ir::GlobalContext>)>) -> QueryCpuScope {
+        let same = ACTIVE.with_borrow(|active| match (active, target) {
             (None, None) => true,
-            (Some(old), Some(new)) => Arc::ptr_eq(&old.ledger, new),
+            (Some(old), Some((new_ledger, new_host))) => {
+                Arc::ptr_eq(&old.ledger, new_ledger) && Arc::ptr_eq(&old.host, new_host)
+            }
             _ => false,
         });
         if same {
@@ -309,10 +350,10 @@ impl ScanByteBudget {
             };
         }
         let restore = match ACTIVE.take().map(finish) {
-            Some(previous) => CpuRestore::Restore(previous),
+            Some((previous, prev_host)) => CpuRestore::Restore(previous, prev_host),
             None => CpuRestore::Clear,
         };
-        ACTIVE.set(ledger.cloned().and_then(begin));
+        ACTIVE.set(target.and_then(|(ledger, host)| begin(Arc::clone(ledger), Arc::clone(host))));
         QueryCpuScope {
             restore,
             _nosend: std::marker::PhantomData,
@@ -321,17 +362,29 @@ impl ScanByteBudget {
 
     pub fn set_cpu_capacity(&self, capacity: usize) {
         if let Some(s) = &self.progress {
-            let mut state = s.cpu.lock().expect("CPU ledger");
-            state.capacity = capacity as u64;
-            state.supported = goose_ir::GlobalContext::current()
-                .thread_cpu_time_ns()
-                .is_some();
+            Self::apply_cpu_capacity(&s.cpu, &s.cpu.host, capacity);
         }
+    }
+
+    pub fn set_cpu_capacity_for_host(&self, host: &goose_ir::GlobalContext, capacity: usize) {
+        if let Some(s) = &self.progress {
+            Self::apply_cpu_capacity(&s.cpu, host, capacity);
+        }
+    }
+
+    fn apply_cpu_capacity(
+        ledger: &QueryCpuLedger,
+        host: &goose_ir::GlobalContext,
+        capacity: usize,
+    ) {
+        let mut state = ledger.state.lock().expect("CPU ledger");
+        state.capacity = capacity as u64;
+        state.supported = host.thread_cpu_time_ns().is_some();
     }
 
     pub fn set_cpu_workers(&self, workers: &[String]) {
         if let Some(s) = &self.progress {
-            s.cpu.lock().expect("CPU ledger").workers = Some(
+            s.cpu.state.lock().expect("CPU ledger").workers = Some(
                 workers
                     .iter()
                     .map(|k| (k.clone(), WorkerCpu::default()))
@@ -342,7 +395,7 @@ impl ScanByteBudget {
 
     pub fn observe_worker_cpu(&self, addr: &str, usage: Option<(u64, u64)>) {
         let Some(s) = &self.progress else { return };
-        let mut state = s.cpu.lock().expect("CPU ledger");
+        let mut state = s.cpu.state.lock().expect("CPU ledger");
         if let Some(workers) = &mut state.workers {
             let sample = workers.entry(addr.to_owned()).or_default();
             sample.available = usage.is_some();
@@ -353,7 +406,13 @@ impl ScanByteBudget {
     }
 
     pub fn query_cpu(&self) -> Option<(u64, u64)> {
-        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self
+            .progress
+            .as_ref()?
+            .cpu
+            .state
+            .lock()
+            .expect("CPU ledger");
         if let Some(workers) = &state.workers {
             if workers.is_empty() {
                 return None;
@@ -377,7 +436,13 @@ impl ScanByteBudget {
     /// Sums cumulative CPU observed from all reporting workers, even if some leased workers
     /// never reported or disconnected mid-query.
     pub fn observed_query_cpu(&self) -> Option<(u64, u64)> {
-        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self
+            .progress
+            .as_ref()?
+            .cpu
+            .state
+            .lock()
+            .expect("CPU ledger");
         if let Some(workers) = &state.workers {
             let mut seen = false;
             let mut total = (0u64, 0u64);
@@ -397,7 +462,13 @@ impl ScanByteBudget {
     }
 
     pub fn query_thread_cpus(&self) -> Option<Vec<ThreadCpuSnapshot>> {
-        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self
+            .progress
+            .as_ref()?
+            .cpu
+            .state
+            .lock()
+            .expect("CPU ledger");
         if state.workers.is_some() || !state.supported || state.capacity == 0 {
             return None;
         }

@@ -206,7 +206,7 @@ impl QueryExecutionScope {
     pub(crate) fn enter(&self) -> (impl Drop, impl Drop, impl Drop, NodePoolScope) {
         let node = MorselThreadPool::enter_worker(self.node.clone());
         let context = self.context.enter();
-        let deadline = self.deadline.replace();
+        let deadline = self.deadline.replace_for_host(Arc::clone(&self.context));
         let scan = self.scan_budget.enter();
         (scan, deadline, context, node)
     }
