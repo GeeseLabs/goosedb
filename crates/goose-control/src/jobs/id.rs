@@ -125,7 +125,8 @@ pub fn new_job_id_for_host(context: &goose_ir::GlobalContext) -> String {
 }
 
 pub fn new_job_id() -> String {
-    new_job_id_for_host(goose_ir::GlobalContext::global())
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    new_job_id_for_host(&host)
 }
 
 pub(crate) fn encode_job_id(bits: u128) -> String {

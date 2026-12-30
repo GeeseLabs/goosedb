@@ -34,12 +34,20 @@ use crate::history::QueryRecord;
 impl QueryHistory {
     /// Recover a private, single-writer directory before accepting queries.
     pub fn open(dir: &Path, max_entries: usize) -> io::Result<Self> {
-        Self::open_with_global_and_ids(
+        Self::open_for_host(
             dir,
             max_entries,
-            Arc::clone(goose_ir::GlobalContext::global()),
-            Arc::default(),
+            goose_ir::GlobalContext::builder_from_host().build(),
         )
+    }
+
+    /// Recover a private, single-writer directory bound to an explicit [`goose_ir::GlobalContext`].
+    pub fn open_for_host(
+        dir: &Path,
+        max_entries: usize,
+        global: Arc<goose_ir::GlobalContext>,
+    ) -> io::Result<Self> {
+        Self::open_with_global_and_ids(dir, max_entries, global, Arc::default())
     }
 
     pub(crate) fn open_with_global_and_ids(
