@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use arrow_buffer::ArrowNativeType;
 use goose_ir::DataType;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
@@ -42,8 +41,10 @@ use crate::arrow_ffi::import_schema::import_arrow_schema_internal;
 use crate::arrow_ffi::raw::ArrowArrayView;
 use crate::arrow_ffi::raw::ArrowSchemaView;
 use crate::arrow_ffi::raw::ArrowStreamReader;
+use crate::arrow_ffi::raw::FfiScalar;
+use crate::arrow_ffi::raw::borrow_schema_and_array;
 
-fn decode_dictionary_indices<T: ArrowNativeType + TryInto<u32>>(
+fn decode_dictionary_indices<T: FfiScalar + TryInto<u32>>(
     array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     count: usize,
@@ -335,12 +336,11 @@ pub unsafe fn import_arrow_batch(
     schema: &ArrowSchema,
     array: &ArrowArray,
 ) -> exn::Result<RowVector, IoError> {
-    // SAFETY: The caller guarantees readable descriptors and schema storage.
-    let schema_view = unsafe { ArrowSchemaView::new(schema)? };
+    // SAFETY: Caller guarantees both descriptor trees and backing buffers remain live for this
+    // call.
+    let (schema_view, array_view) = unsafe { borrow_schema_and_array(schema, array)? };
     let (goose_schema, kinds) = import_arrow_schema_internal(schema_view, false)?;
-    // SAFETY: The caller supplies the entire array tree and buffers for the parsed schema.
-    let array = unsafe { ArrowArrayView::new(array)? };
-    import_arrow_array_with_schema(&goose_schema, &kinds, array)
+    import_arrow_array_with_schema(&goose_schema, &kinds, array_view)
 }
 
 /// One statement-local Arrow table with its independently owned batches.
@@ -368,19 +368,19 @@ pub unsafe fn import_arrow_parameter_row(
             "Expected one non-null Arrow parameter struct row"
         ));
     }
-    // SAFETY: The parameter schema and all its children are borrowed for this call.
-    let schema_view = unsafe { ArrowSchemaView::new(schema)? };
-    let (schema, kinds) = import_arrow_schema_internal(schema_view, true)?;
     if !(0..isize::MAX as i64).contains(&row.offset) {
         exn::bail!(IoError::invalid_sql("Invalid Arrow parameter offset"));
     }
+    // SAFETY: Caller supplies live borrowed parameter schema and 1-row struct array descriptors.
+    let (schema_view, row_res) =
+        unsafe { (ArrowSchemaView::new(schema)?, ArrowArrayView::new(row)) };
+    let (schema, kinds) = import_arrow_schema_internal(schema_view, true)?;
     if usize::try_from(row.n_children).ok() != Some(kinds.len())
         || (!kinds.is_empty() && row.children.is_null())
     {
         exn::bail!(IoError::invalid_sql("Arrow parameter field count mismatch"));
     }
-    // SAFETY: The caller supplies the parameter row and all its scalar fields.
-    let row = unsafe { ArrowArrayView::new(row)? };
+    let row = row_res?;
     let validity = row.bitmap(0)?;
     if validity.is_none() && row.null_count() == -1 {
         exn::bail!(IoError::invalid_sql(

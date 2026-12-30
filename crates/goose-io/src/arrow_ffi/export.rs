@@ -15,7 +15,6 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::os::raw::c_char;
 use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::ptr;
@@ -33,120 +32,57 @@ use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
 use crate::arrow_ffi::ArrowSchema;
-use crate::arrow_ffi::ERRNO_EIO;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
-use crate::arrow_ffi::catch_ffi_panic;
-use crate::arrow_ffi::raw::release_owned_slot;
-use crate::arrow_ffi::raw::with_exported_stream_out;
-use crate::arrow_ffi::raw::with_exported_stream_ref;
-
-/// A descriptor owns its payload, pointer tables and child descriptors together.
-/// Dropping the boxed slice invokes each child's own release callback.
-pub struct PrivateData<T, Payload, Buffers> {
-    pub _kept_alive: Payload,
-    pub _buffer_ptrs: Buffers,
-    pub _children_ptrs: Vec<*mut T>,
-    pub _children: Box<[T]>,
-}
-
-type SchemaPrivateData = PrivateData<ArrowSchema, (CString, CString, Option<Vec<u8>>), ()>;
-pub type ArrayPrivateData = PrivateData<ArrowArray, Vec<Box<dyn Any>>, Vec<*const c_void>>;
-
-impl<T, Payload, Buffers> PrivateData<T, Payload, Buffers> {
-    fn new(payload: Payload, buffers: Buffers, children: Vec<T>) -> Box<Self> {
-        Box::new(Self {
-            _kept_alive: payload,
-            _buffer_ptrs: buffers,
-            _children_ptrs: Vec::with_capacity(children.len()),
-            _children: children.into_boxed_slice(),
-        })
-    }
-
-    fn children(&mut self) -> *mut *mut T {
-        self._children_ptrs
-            .extend(self._children.iter_mut().map(ptr::from_mut));
-        table_ptr(&mut self._children_ptrs)
-    }
-}
-
-fn table_ptr<T>(entries: &mut [T]) -> *mut T {
-    if entries.is_empty() {
-        ptr::null_mut()
-    } else {
-        entries.as_mut_ptr()
-    }
-}
-
-unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
-    // SAFETY: This callback is installed only with a boxed SchemaPrivateData.
-    unsafe {
-        release_owned_slot(schema, |s| {
-            s.release
-                .take()
-                .map(|_| s.private_data.cast::<SchemaPrivateData>())
-        })
-    }
-}
+#[cfg(feature = "test-utils")]
+pub use crate::arrow_ffi::raw::ArrayPrivateData;
+use crate::arrow_ffi::raw::ExportedStreamSource;
+use crate::arrow_ffi::raw::exported_stream_get_next;
+use crate::arrow_ffi::raw::into_exported_array;
+use crate::arrow_ffi::raw::into_exported_schema;
+use crate::arrow_ffi::raw::into_exported_stream;
+use crate::arrow_ffi::raw::release_exported_array;
 
 /// # Safety
 /// `array` must be null or point to a valid `ArrowArray` produced by Goose's Arrow C Data exporter.
 pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
-    // SAFETY: This callback is installed only with a boxed ArrayPrivateData.
-    unsafe {
-        release_owned_slot(array, |a| {
-            a.release
-                .take()
-                .map(|_| a.private_data.cast::<ArrayPrivateData>())
-        })
-    }
+    // SAFETY: Caller upholds the Arrow C Data `release` pointer contract for an exported array.
+    unsafe { release_exported_array(array) }
 }
 
-struct StreamPrivateData {
+struct StreamSource {
     schema: Schema,
     pending: VecDeque<RowVector>,
     source: Option<Box<dyn Iterator<Item = exn::Result<RowVector, IoError>> + Send>>,
-    last_error: Option<CString>,
 }
 
-impl StreamPrivateData {
-    fn set_error(&mut self, msg: impl Into<String>) {
-        let source = self.source.take();
-        catch_ffi_panic(|| drop(source), |_| ());
+impl ExportedStreamSource for StreamSource {
+    fn export_schema(&mut self) -> exn::Result<ArrowSchema, IoError> {
+        export_arrow_schema(&self.schema)
+    }
+
+    fn export_next(&mut self) -> exn::Result<ArrowArray, IoError> {
+        if let Some(batch) = self.pending.pop_front() {
+            return export_arrow_array(&batch);
+        }
+        let Some(batch) = self.source.as_mut().and_then(|source| source.next()) else {
+            self.source = None;
+            // A released empty array signals end of stream.
+            return Ok(ArrowArray::empty());
+        };
+        let batch = batch?;
+        validate_export(&batch, &self.schema)?;
+        self.pending = split_arrow_batch(batch, i32::MAX as usize)?;
+        let head = self
+            .pending
+            .pop_front()
+            .expect("split retains an empty batch");
+        export_arrow_array(&head)
+    }
+
+    fn clear_on_error(&mut self) {
+        self.source = None;
         self.pending.clear();
-        let s = msg.into().replace('\0', " ");
-        self.last_error = CString::new(s).ok();
     }
-}
-
-unsafe fn with_stream_out<T>(
-    stream: *mut ArrowArrayStream,
-    out: *mut T,
-    body: impl FnOnce(&mut StreamPrivateData) -> exn::Result<T, IoError>,
-) -> c_int {
-    // SAFETY: Caller provides `stream` exported with a boxed `StreamPrivateData` and a writable
-    // `out` slot.
-    unsafe {
-        with_exported_stream_out(
-            stream,
-            out,
-            |data: &mut StreamPrivateData| {
-                body(data).map_err(|e| {
-                    let report = goose_vector::report_from_exn_frame(e.code, &e.message, e.frame());
-                    let json = report.to_json_with_redactor(crate::redact_uri_in_text);
-                    (ERRNO_EIO, format!("GooseError:{json}"))
-                })
-            },
-            |data, msg| data.set_error(msg),
-        )
-    }
-}
-
-unsafe extern "C" fn stream_get_schema(
-    stream: *mut ArrowArrayStream,
-    out: *mut ArrowSchema,
-) -> c_int {
-    // SAFETY: Caller provides valid `stream` and `out` pointers per Arrow C Stream spec.
-    unsafe { with_stream_out(stream, out, |data| export_arrow_schema(&data.schema)) }
 }
 
 /// # Safety
@@ -156,49 +92,8 @@ pub unsafe extern "C" fn stream_get_next(
     stream: *mut ArrowArrayStream,
     out: *mut ArrowArray,
 ) -> c_int {
-    // SAFETY: Caller provides valid `stream` and `out` pointers per Arrow C Stream spec.
-    unsafe {
-        with_stream_out(stream, out, |data| {
-            if let Some(batch) = data.pending.pop_front() {
-                return export_arrow_array(&batch);
-            }
-            let Some(batch) = data.source.as_mut().and_then(|source| source.next()) else {
-                data.source = None;
-                // A released empty array signals end of stream.
-                return Ok(ArrowArray::empty());
-            };
-            let batch = batch?;
-            validate_export(&batch, &data.schema)?;
-            data.pending = split_arrow_batch(batch, i32::MAX as usize)?;
-            let head = data
-                .pending
-                .pop_front()
-                .expect("split retains an empty batch");
-            export_arrow_array(&head)
-        })
-    }
-}
-
-unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
-    // SAFETY: This callback is installed only with a boxed StreamPrivateData.
-    unsafe {
-        with_exported_stream_ref(stream, ptr::null(), |data: &StreamPrivateData| {
-            data.last_error
-                .as_ref()
-                .map_or(ptr::null(), |cs| cs.as_ptr())
-        })
-    }
-}
-
-unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
-    // SAFETY: This callback is installed only with a boxed StreamPrivateData.
-    unsafe {
-        release_owned_slot(stream, |s| {
-            s.release
-                .take()
-                .map(|_| s.private_data.cast::<StreamPrivateData>())
-        })
-    }
+    // SAFETY: Caller upholds the Arrow C Stream `get_next` pointer contract.
+    unsafe { exported_stream_get_next(stream, out) }
 }
 
 fn encode_arrow_metadata(pairs: &[(&str, &str)]) -> Vec<u8> {
@@ -255,27 +150,9 @@ fn build_arrow_schema(
         .map_err(|_| IoError::data_corruption("Arrow schema format contains interior NUL"))?;
     let c_name = CString::new(name)
         .map_err(|_| IoError::data_corruption("Arrow schema field name contains interior NUL"))?;
-
-    // Derive all exported pointers after the final move. The release callback reclaims the box.
-    let data = Box::leak(SchemaPrivateData::new(
-        (c_format, c_name, metadata),
-        (),
-        children,
-    ));
-    let (format, name, metadata) = &data._kept_alive;
-    Ok(ArrowSchema {
-        format: format.as_ptr(),
-        name: name.as_ptr(),
-        metadata: metadata
-            .as_ref()
-            .map_or(ptr::null(), |m| m.as_ptr().cast::<c_char>()),
-        flags,
-        n_children: data._children.len() as i64,
-        children: data.children(),
-        dictionary: ptr::null_mut(),
-        release: Some(release_arrow_schema),
-        private_data: ptr::from_mut(data).cast(),
-    })
+    Ok(into_exported_schema(
+        c_format, c_name, metadata, flags, children,
+    ))
 }
 
 /// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`).
@@ -346,19 +223,7 @@ fn build_arrow_array(
     kept_alive: Vec<Box<dyn Any>>,
     children: Vec<ArrowArray>,
 ) -> ArrowArray {
-    let data = Box::leak(ArrayPrivateData::new(kept_alive, buffer_ptrs, children));
-    ArrowArray {
-        length,
-        null_count,
-        offset: 0,
-        n_buffers: data._buffer_ptrs.len() as i64,
-        n_children: data._children.len() as i64,
-        buffers: table_ptr(&mut data._buffer_ptrs),
-        children: data.children(),
-        dictionary: ptr::null_mut(),
-        release: Some(release_arrow_array),
-        private_data: ptr::from_mut(data).cast(),
-    }
+    into_exported_array(length, null_count, buffer_ptrs, kept_alive, children)
 }
 
 fn is_null_field(schema: &Schema, idx: usize) -> bool {
@@ -745,17 +610,9 @@ pub fn export_arrow_stream_from_iter(
     schema: Schema,
     batches: impl Iterator<Item = exn::Result<RowVector, IoError>> + Send + 'static,
 ) -> ArrowArrayStream {
-    let priv_data = Box::new(StreamPrivateData {
+    into_exported_stream(Box::new(StreamSource {
         schema,
         pending: VecDeque::new(),
         source: Some(Box::new(batches)),
-        last_error: None,
-    });
-    ArrowArrayStream {
-        get_schema: Some(stream_get_schema),
-        get_next: Some(stream_get_next),
-        get_last_error: Some(stream_get_last_error),
-        release: Some(stream_release),
-        private_data: Box::into_raw(priv_data) as *mut c_void,
-    }
+    }))
 }
