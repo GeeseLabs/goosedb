@@ -54,12 +54,12 @@ impl SqlBinder<'_> {
                 "DROP TABLE requires exactly one table name"
             ));
         }
-        let name = self.resolve_table_reference(&names[0])?;
-        if name.is_empty() {
+        if names[0].0.is_empty() || names[0].0.iter().any(|id| id.value.is_empty()) {
             exn::bail!(SqlError::invalid_sql(
                 "DROP TABLE requires a non-empty table name"
             ));
         }
+        let name = self.resolve_table_reference(&names[0])?;
         self.provider.validate_table_write(&name, temporary)?;
         Ok(SqlStatement::DropTable {
             name,
@@ -216,7 +216,15 @@ impl SqlBinder<'_> {
         }
         // A warehouse name supplies one child component. Explicit locations are
         // resolved separately by commands that allow caller-selected destinations.
-        if table_name == "." || table_name == ".." || table_name.contains(['/', '\\', ':', '\0']) {
+        let valid_parts = goose_ir::RelationRef::parse(table_name).is_some_and(|rel| {
+            rel.parts().iter().all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && !part.contains(['/', '\\', ':', '\0'])
+            })
+        });
+        if !valid_parts {
             exn::bail!(SqlError::invalid_sql(
                 "Invalid table name for an implicit warehouse path"
             ));
@@ -283,13 +291,13 @@ impl SqlBinder<'_> {
             ));
         }
         let span = table_name.0.first().and_then(|id| id.span);
-        let table_name = fold_unquoted_parts(&table_name);
-        if table_name.is_empty() {
+        if table_name.0.is_empty() || table_name.0.iter().any(|id| id.value.is_empty()) {
             exn::bail!(
                 SqlError::invalid_sql("CREATE TABLE requires a non-empty table name")
                     .with_span(span)
             );
         }
+        let table_name = fold_unquoted_parts(&table_name);
         let mode = if or_replace {
             SinkWriteMode::Overwrite
         } else {

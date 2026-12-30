@@ -47,6 +47,7 @@ use crate::binder::scan::table_fn::bind_file_table_function;
 use crate::binder::scan::validate_column_aliases;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
+use crate::binder::scope::exact_relation_name;
 use crate::binder::scope::fold_unquoted_parts;
 use crate::binder::scope::ident_parts;
 use crate::binder::scope::relation_candidates;
@@ -807,7 +808,7 @@ impl SqlBinder<'_> {
                         &table,
                     ))
                 })?;
-            let folded = table != object_name_str(name);
+            let folded = table != exact_relation_name(name);
             if folded {
                 self.folded_relation.set(true);
             }
@@ -905,6 +906,7 @@ impl SqlBinder<'_> {
                     return self.bind_source_scan(location, schema.len(), alias.as_ref(), raw_name);
                 }
                 let parts = ident_parts(name);
+                let exact_name = exact_relation_name(name);
                 let lower = fold_unquoted_parts(name);
                 let alias_str = alias.as_ref().map(|a| declared_name(&a.name));
 
@@ -934,7 +936,7 @@ impl SqlBinder<'_> {
 
                 self.provider.validate_source_read()?;
                 let mut resolved = None;
-                for candidate in relation_candidates(&raw_name, &lower) {
+                for candidate in relation_candidates(&exact_name, &lower) {
                     if let Some(schema) = self
                         .provider
                         .binding_schema(candidate, false, self)?
@@ -950,10 +952,11 @@ impl SqlBinder<'_> {
                         let base = if path_literal {
                             format!("Table '{raw_name}' not found")
                         } else {
-                            self.provider.missing_table_message(&raw_name)
+                            self.provider.missing_table_message(&exact_name)
                         };
                         SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
-                            base, &raw_name,
+                            base,
+                            &exact_name,
                         ))
                     };
                     let dataset = self
@@ -967,7 +970,7 @@ impl SqlBinder<'_> {
                         .ok_or_else(missing)?;
                     return self.bind_resolved_source_scan(resolved, alias.as_ref(), lower);
                 };
-                let folded = resolved_name != raw_name;
+                let folded = resolved_name != exact_name;
                 if folded {
                     self.folded_relation.set(true);
                 }

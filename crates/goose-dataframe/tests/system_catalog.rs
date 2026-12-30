@@ -2228,3 +2228,150 @@ read_only = false
     assert_eq!(ctes.len(), 64);
     assert!(goose_sql::sql_to_plan("SELECT * FROM deep.s.v_2", &deep_ctx).is_err());
 }
+
+#[test]
+fn dotted_quoted_relations_nested_cas_namespaces_and_builtin_metadata_preflight() {
+    let root = tempfile::tempdir().unwrap();
+    let wh_dir = root.path().join("wh");
+    std::fs::create_dir_all(&wh_dir).unwrap();
+
+    let mut ctx = SessionContext::new();
+    apply_toml(
+        &mut ctx,
+        &format!(
+            "[defaults]\ncatalog = \"wh.default\"\n\
+             [catalogs.wh]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n",
+            escaped_path(&wh_dir)
+        ),
+    );
+
+    // 1. Built-in metadata tables never resolve against the active default catalog mount.
+    for builtin in [
+        "system.catalogs",
+        "information_schema.tables",
+        "pg_catalog.pg_namespace",
+        r#""system"."catalogs""#,
+    ] {
+        assert!(
+            ctx.runtime_mount_for_table(builtin).is_none(),
+            "built-in metadata view {builtin} must not resolve to a catalog mount"
+        );
+    }
+
+    // 2. Dotted quoted table name inside default schema.
+    ctx.execute_etl_sql(r#"CREATE TABLE wh.default."odd.tbl" USING parquet AS SELECT 1 AS x"#)
+        .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT x FROM wh.default."odd.tbl""#),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+    let desc_odd = query_rows(&mut ctx, r#"DESCRIBE wh.default."odd.tbl""#);
+    assert_eq!(desc_odd.len(), 1);
+    assert_eq!(desc_odd[0][0], utf8("x"));
+    assert_eq!(
+        query_rows(&mut ctx, r#"SHOW PROPERTIES FROM wh.default."odd.tbl""#),
+        Vec::<Vec<ScalarValue>>::new()
+    );
+    ctx.execute_etl_sql(r#"DROP TABLE wh.default."odd.tbl""#)
+        .unwrap();
+
+    // 3. Literal dotted quoted 1-level schema (`wh."a.b"`).
+    ctx.execute_etl_sql(r#"CREATE SCHEMA wh."a.b""#).unwrap();
+    ctx.execute_etl_sql(r#"CREATE TABLE wh."a.b".t1 USING parquet AS SELECT 42 AS x"#)
+        .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT x FROM wh."a.b".t1"#),
+        vec![vec![ScalarValue::Int64(42)]]
+    );
+    let desc_lit = query_rows(&mut ctx, r#"DESCRIBE wh."a.b".t1"#);
+    assert_eq!(desc_lit.len(), 1);
+    assert_eq!(desc_lit[0][0], utf8("x"));
+    assert_eq!(
+        query_rows(&mut ctx, r#"SHOW TABLES FROM wh."a.b""#),
+        vec![vec![utf8("t1"), utf8("a.b")]]
+    );
+    ctx.execute_etl_sql(r#"DROP TABLE wh."a.b".t1"#).unwrap();
+    ctx.execute_etl_sql(r#"DROP SCHEMA wh."a.b""#).unwrap();
+
+    // 4. Multi-level nested CAS namespace (`["nested1", "nested2"]`) via both 4-part SQL and 3-part
+    //    quoted SQLAlchemy-style `"wh"."nested1.nested2"."nested_tbl"`.
+    let cas = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        wh_dir.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    cas.ensure_namespace_path(&["nested1".into(), "nested2".into()])
+        .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TABLE wh.nested1.nested2.nested_tbl USING parquet AS SELECT 7 AS v",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, "SELECT v FROM wh.nested1.nested2.nested_tbl"),
+        vec![vec![ScalarValue::Int64(7)]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            r#"SELECT v FROM "wh"."nested1.nested2"."nested_tbl""#
+        ),
+        vec![vec![ScalarValue::Int64(7)]]
+    );
+    for describe_sql in [
+        "DESCRIBE wh.nested1.nested2.nested_tbl",
+        r#"DESCRIBE "wh"."nested1.nested2"."nested_tbl""#,
+    ] {
+        let rows = query_rows(&mut ctx, describe_sql);
+        assert_eq!(rows.len(), 1, "{describe_sql}");
+        assert_eq!(rows[0][0], utf8("v"), "{describe_sql}");
+    }
+    for show_sql in [
+        "SHOW TABLES FROM wh.nested1.nested2",
+        r#"SHOW TABLES FROM "wh"."nested1.nested2""#,
+    ] {
+        assert_eq!(
+            query_rows(&mut ctx, show_sql),
+            vec![vec![utf8("nested_tbl"), utf8("nested1.nested2")]],
+            "{show_sql}"
+        );
+    }
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "SHOW PROPERTIES FROM wh.nested1.nested2.nested_tbl"
+        ),
+        Vec::<Vec<ScalarValue>>::new()
+    );
+    ctx.execute_etl_sql("DROP TABLE wh.nested1.nested2.nested_tbl")
+        .unwrap();
+
+    // 5. Quoted single-segment temp and API-registered memory tables containing dots.
+    ctx.execute_etl_sql(r#"CREATE TEMP TABLE "temp.dotted" AS SELECT 9 AS n"#)
+        .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT n FROM "temp.dotted""#),
+        vec![vec![ScalarValue::Int64(9)]]
+    );
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT n FROM memory.default."temp.dotted""#),
+        vec![vec![ScalarValue::Int64(9)]]
+    );
+    let mem_schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let mem_batch = goose_vector::RowVector::new(
+        Arc::new(mem_schema.clone()),
+        vec![
+            goose_vector::Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(11)])
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    ctx.register_memory("api.dotted", mem_schema, vec![mem_batch]);
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT k FROM "api.dotted""#),
+        vec![vec![ScalarValue::Int64(11)]]
+    );
+    assert_eq!(
+        query_rows(&mut ctx, r#"SELECT k FROM memory.default."api.dotted""#),
+        vec![vec![ScalarValue::Int64(11)]]
+    );
+}
