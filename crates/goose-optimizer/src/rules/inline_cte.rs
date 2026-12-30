@@ -121,7 +121,7 @@ fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
             && if allow_registry {
                 expr_is_infallible(e, Some(schema))
             } else {
-                e.is_infallible()
+                crate::algebra::expr_is_structurally_infallible(e)
             }
     };
     loop {

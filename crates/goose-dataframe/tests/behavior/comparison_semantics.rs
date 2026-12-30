@@ -99,11 +99,21 @@ fn exact_join_comparison() {
 #[test]
 fn exact_natural_join_comparison() {
     join_count("NATURAL JOIN", "");
+    assert_scalar(
+        "SELECT COUNT(*) FROM (VALUES (CAST(9007199254740993 AS BIGINT))) l(k)
+         NATURAL JOIN (VALUES (CAST(9007199254740992.00 AS DECIMAL(20, 2)))) r(k)",
+        ScalarValue::Int64(0),
+    );
 }
 
 #[test]
 fn exact_using_join_comparison() {
     join_count("JOIN", "USING (k)");
+    assert_scalar(
+        "SELECT COUNT(*) FROM (VALUES (CAST(9007199254740993 AS BIGINT))) l(k)
+         JOIN (VALUES (CAST(9007199254740992.00 AS DECIMAL(20, 2)))) r(k) USING (k)",
+        ScalarValue::Int64(0),
+    );
 }
 
 #[test]

@@ -320,7 +320,9 @@ pub(super) fn push_filter_through(
                 // A new binding must not filter away a non-array input or
                 // suppress an error in the enclosing plan.
                 let allowed = if legacy {
-                    child_safe || (outer_on.is_none() && pred.is_infallible())
+                    child_safe
+                        || (outer_on.is_none()
+                            && crate::algebra::expr_is_structurally_infallible(pred))
                 } else {
                     allow_inverse && child_safe
                 };
