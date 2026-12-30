@@ -480,6 +480,34 @@ impl SessionContext {
         self.resolve_catalog_view_plan_with_binder(m, ns, leaf, name, binder)
     }
 
+    fn load_visible_catalog_view(
+        &self,
+        m: &MountSpec,
+        ns: Option<&str>,
+        leaf: &str,
+        display_name: &str,
+    ) -> exn::Result<Option<(ViewMetadata, TableIdentifier)>, IoError> {
+        let Some(store) = self.view_store(m)? else {
+            return Ok(None);
+        };
+        let id = directory_table_id(ns, leaf);
+        let Some((md, _)) = store.load(&id)? else {
+            return Ok(None);
+        };
+        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
+            exn::bail!(IoError::access_denied("View access denied"));
+        }
+        Ok(Some((md, id)))
+    }
+
+    pub(in crate::context) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
+        let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
+            return Ok(false);
+        };
+        Ok(self.load_visible_catalog_view(m, ns, leaf, name)?.is_some())
+    }
+
     pub(in crate::context) fn resolve_catalog_view_plan(
         &self,
         m: &MountSpec,
@@ -498,17 +526,12 @@ impl SessionContext {
         display_name: &str,
         binder: Option<&SqlBinder<'_>>,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        let Some(store) = self.view_store(m).map_err(DataFrameError::from_io)? else {
+        let Some((md, id)) = self
+            .load_visible_catalog_view(m, ns, leaf, display_name)
+            .map_err(DataFrameError::from_io)?
+        else {
             return Ok(None);
         };
-        let id = directory_table_id(ns, leaf);
-        let Some((md, _)) = store.load(&id).map_err(DataFrameError::from_io)? else {
-            return Ok(None);
-        };
-        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
-        if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
-            exn::bail!(DataFrameError::access_denied("View access denied"));
-        }
         let ver = md
             .current_version()
             .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;

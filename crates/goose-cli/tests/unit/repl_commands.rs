@@ -247,3 +247,45 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert!(!mid_decl[2].is_declaration);
     assert_eq!(mid_decl[2].sql, "SELECT 2");
 }
+
+#[test]
+fn quote_sql_identifier_preserves_quoted_spaces_and_never_treats_names_as_file_paths() {
+    use api::repl::commands::quote_sql_identifier;
+
+    assert_eq!(quote_sql_identifier("orders").unwrap(), "\"orders\"");
+    assert_eq!(
+        quote_sql_identifier("lake.sales.orders").unwrap(),
+        "\"lake\".\"sales\".\"orders\""
+    );
+    assert_eq!(
+        quote_sql_identifier("lake.a.b.orders").unwrap(),
+        "\"lake\".\"a\".\"b\".\"orders\""
+    );
+    assert_eq!(
+        quote_sql_identifier("\" a \".\"b\"\"c\"").unwrap(),
+        "\" a \".\"b\"\"c\""
+    );
+    assert_eq!(quote_sql_identifier("\"a.b\".c").unwrap(), "\"a.b\".\"c\"");
+    // Single-quoted file path literals are quoted as SQL identifiers, never file paths.
+    assert_eq!(
+        quote_sql_identifier("'/tmp/secret.csv'").unwrap(),
+        "\"'/tmp/secret\".\"csv'\""
+    );
+    for invalid in [
+        "",
+        "   ",
+        "a..b",
+        "a.",
+        ".a",
+        "\"\"",
+        "\"unclosed",
+        "\"a\" \"b\"",
+        "\"a\"b",
+        "foo\"bar\"",
+    ] {
+        assert!(
+            quote_sql_identifier(invalid).is_err(),
+            "expected error for {invalid:?}"
+        );
+    }
+}

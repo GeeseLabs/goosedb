@@ -480,7 +480,8 @@ impl SchemaProvider for SessionContext {
         }
         Ok(self.view_schema(name).is_some()
             || self.registered_source(name).is_some()
-            || self.mounted_table(name).map_err(io_to_sql)?.is_some())
+            || self.mounted_table(name).map_err(io_to_sql)?.is_some()
+            || self.catalog_view_exists(name).map_err(io_to_sql)?)
     }
 
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, goose_sql::SqlError> {

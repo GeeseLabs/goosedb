@@ -356,13 +356,12 @@ fn default_sample_rows() -> u8 {
     DEFAULT_SAMPLE_ROWS
 }
 
-fn quote_mcp_table(table: &str) -> exn::Result<String, CliError> {
-    if table.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        exn::bail!(CliError::invalid_arg(
-            "Table name cannot contain NUL or newline characters"
-        ));
-    }
-    crate::repl::quote_table(table)
+fn quote_sql_parts(parts: &[impl AsRef<str>]) -> String {
+    parts
+        .iter()
+        .map(|part| format!("\"{}\"", part.as_ref().replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn first_sql_token_starts_query(sql: &str) -> bool {
@@ -744,14 +743,14 @@ impl Server {
                 sql
             }
             Tool::DescribeTable { table, sample_rows } => {
-                let table = quote_mcp_table(&table)?;
+                let table = self.resolve_mcp_table(&table).await?;
                 format!("SELECT * FROM {table} LIMIT {sample_rows}")
             }
             Tool::SummarizeTable {
                 table,
                 max_scan_rows,
             } => {
-                let quoted = quote_mcp_table(&table)?;
+                let quoted = self.resolve_mcp_table(&table).await?;
                 let sql = format!(
                     "SUMMARIZE (SELECT * FROM {quoted} LIMIT {max_scan_rows}) AS _goose_summary"
                 );
@@ -787,7 +786,7 @@ impl Server {
                 }));
             }
             Tool::SampleTable { table, rows, seed } => {
-                let quoted = quote_mcp_table(&table)?;
+                let quoted = self.resolve_mcp_table(&table).await?;
                 let sample_sql = match seed {
                     Some(seed) => format!(
                         "SELECT * FROM {quoted} TABLESAMPLE BERNOULLI ({rows} ROWS) REPEATABLE ({seed}) LIMIT {rows}"
@@ -898,6 +897,295 @@ impl Server {
             json!({"columns":columns,"rows":rows,"row_count":rows.len(),"truncated":clipped || total > rows.len(),
             "elapsed_ms":clock.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
         )
+    }
+
+    async fn query_remote_rows(
+        &self,
+        remote: &Remote,
+        sql: &str,
+        limit: usize,
+    ) -> exn::Result<Vec<Vec<String>>, CliError> {
+        let result = remote.query_page(sql, self.scan, limit).await?;
+        let mut rows = Vec::new();
+        for batch in result.batches {
+            if rows.len() >= limit {
+                break;
+            }
+            let batch = batch.into_compact();
+            for row_idx in 0..batch.num_rows {
+                if rows.len() >= limit {
+                    break;
+                }
+                rows.push(
+                    batch
+                        .get_row(row_idx)
+                        .iter()
+                        .map(|val| match goose_control::scalar_to_json(val) {
+                            Value::String(s) => s,
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn lookup_remote_tables(
+        &self,
+        remote: &Remote,
+        predicate: &str,
+        limit: usize,
+    ) -> exn::Result<Vec<(String, String, String)>, CliError> {
+        let sql = format!(
+            "SELECT table_catalog, table_schema, table_name FROM information_schema.tables WHERE {predicate} LIMIT {limit}"
+        );
+        Ok(self
+            .query_remote_rows(remote, &sql, limit)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                (row.len() >= 3).then(|| (row[0].clone(), row[1].clone(), row[2].clone()))
+            })
+            .collect())
+    }
+
+    async fn remote_catalog_exists(
+        &self,
+        remote: &Remote,
+        catalog: &str,
+    ) -> exn::Result<bool, CliError> {
+        let lit = format!("'{}'", catalog.replace('\'', "''"));
+        let sql =
+            format!("SELECT catalog_name FROM system.catalogs WHERE catalog_name = {lit} LIMIT 1");
+        Ok(!self.query_remote_rows(remote, &sql, 1).await?.is_empty())
+    }
+
+    async fn resolve_remote_parts(
+        &self,
+        remote: &Remote,
+        parts: &[String],
+        raw_table: &str,
+    ) -> exn::Result<Option<String>, CliError> {
+        let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let format_resolved = |cat: &str, schema: &str, tbl: &str| {
+            if cat == "memory" && (schema.is_empty() || schema == "default") {
+                quote_sql_parts(&["memory", "default", tbl])
+            } else if schema.is_empty() {
+                quote_sql_parts(&[cat, tbl])
+            } else {
+                let mut segs = vec![cat];
+                segs.extend(schema.split('.'));
+                segs.push(tbl);
+                quote_sql_parts(&segs)
+            }
+        };
+        let active_cat_and_schema = async || -> (String, String) {
+            if let Ok(rows) = self
+                .query_remote_rows(remote, "SELECT current_database(), current_schema()", 1)
+                .await
+                && let Some(row) = rows.first()
+                && row.len() >= 2
+                && !row[0].is_empty()
+            {
+                let schema = if row[1].is_empty() {
+                    "default".to_owned()
+                } else {
+                    row[1].clone()
+                };
+                return (row[0].clone(), schema);
+            }
+            (self.active_default_catalog().await, "default".to_owned())
+        };
+
+        match parts {
+            [name] => {
+                let (cur_cat, cur_schema) = active_cat_and_schema().await;
+                let schema_pred = if cur_schema == "default" {
+                    "(table_schema = 'default' OR table_schema = '')".to_owned()
+                } else {
+                    format!("table_schema = {}", lit(&cur_schema))
+                };
+                let mut rows = self
+                    .lookup_remote_tables(
+                        remote,
+                        &format!(
+                            "table_catalog = {} AND {schema_pred} AND table_name = {}",
+                            lit(&cur_cat),
+                            lit(name),
+                        ),
+                        1,
+                    )
+                    .await?;
+                if rows.is_empty() && cur_cat != "memory" {
+                    rows = self
+                        .lookup_remote_tables(
+                            remote,
+                            &format!(
+                                "table_catalog = 'memory' AND table_schema = 'default' AND table_name = {}",
+                                lit(name),
+                            ),
+                            1,
+                        )
+                        .await?;
+                }
+                Ok(rows.first().map(|(_, _, tbl)| quote_sql_parts(&[tbl])))
+            }
+            [qualifier, name] => {
+                // Built-in `memory` uses 3-part `memory.default.<table>`; 2-part `memory.<table>`
+                // does not resolve to a temp table unless an explicit catalog is mounted there.
+                if qualifier.eq_ignore_ascii_case("memory") {
+                    return Ok(None);
+                }
+                if self.remote_catalog_exists(remote, qualifier).await? {
+                    let root_or_default = self
+                        .lookup_remote_tables(
+                            remote,
+                            &format!(
+                                "table_catalog = {} AND table_schema IN ('', 'default') AND table_name = {}",
+                                lit(qualifier),
+                                lit(name),
+                            ),
+                            1,
+                        )
+                        .await?;
+                    if let Some((cat, _, tbl)) = root_or_default.first() {
+                        return Ok(Some(quote_sql_parts(&[cat, tbl])));
+                    }
+                    let matches = self
+                        .lookup_remote_tables(
+                            remote,
+                            &format!(
+                                "table_catalog = {} AND table_name = {}",
+                                lit(qualifier),
+                                lit(name),
+                            ),
+                            2,
+                        )
+                        .await?;
+                    return match matches.as_slice() {
+                        [] => Ok(None),
+                        [(cat, schema, tbl)] => Ok(Some(format_resolved(cat, schema, tbl))),
+                        _ => exn::bail!(CliError::invalid_arg(format!(
+                            "Table '{raw_table}' is ambiguous across multiple schemas in catalog '{qualifier}'; specify catalog.schema.table"
+                        ))),
+                    };
+                }
+                let (cur_cat, _) = active_cat_and_schema().await;
+                let rows = self
+                    .lookup_remote_tables(
+                        remote,
+                        &format!(
+                            "table_catalog = {} AND table_schema = {} AND table_name = {}",
+                            lit(&cur_cat),
+                            lit(qualifier),
+                            lit(name),
+                        ),
+                        1,
+                    )
+                    .await?;
+                Ok(rows
+                    .first()
+                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl)))
+            }
+            [catalog, middle @ .., name] => {
+                let schema = middle.join(".");
+                let rows = self
+                    .lookup_remote_tables(
+                        remote,
+                        &format!(
+                            "table_catalog = {} AND table_schema = {} AND table_name = {}",
+                            lit(catalog),
+                            lit(&schema),
+                            lit(name),
+                        ),
+                        1,
+                    )
+                    .await?;
+                Ok(rows
+                    .first()
+                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl)))
+            }
+            [] => Ok(None),
+        }
+    }
+
+    /// Validates and resolves a catalog table reference for MCP table tools without ever falling
+    /// back to ad-hoc local file scanning (e.g. `labels.csv` or `system."labels.csv"`).
+    ///
+    /// Local backends delegate directly to [`Session::catalog_table_exists`], sharing the SQL
+    /// binder's single source of truth for exact-before-folded lookup, built-in metadata views,
+    /// `memory.default.<table>`, directory root precedence, and multi-level directory namespaces.
+    async fn resolve_mcp_table(&self, table: &str) -> exn::Result<String, CliError> {
+        if table.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            exn::bail!(CliError::invalid_arg(
+                "Table name cannot contain NUL or newline characters"
+            ));
+        }
+        let invalid =
+            || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
+        let segments = crate::repl::parse_dotted_segments(table.trim()).ok_or_else(invalid)?;
+        if segments.is_empty() || segments.iter().any(|segment| segment.text.is_empty()) {
+            exn::bail!(invalid());
+        }
+        let exact: Vec<String> = segments.iter().map(|s| s.text.clone()).collect();
+        let folded: Vec<String> = segments
+            .into_iter()
+            .map(|segment| {
+                if segment.was_quoted {
+                    segment.text
+                } else {
+                    segment.text.to_ascii_lowercase()
+                }
+            })
+            .collect();
+
+        match &self.backend {
+            Backend::Local(session) => {
+                let _budget = ScanByteBudget::new(self.scan).enter();
+                let exact_name = exact.join(".");
+                if session
+                    .catalog_table_exists(&exact_name)
+                    .map_err(CliError::from_dataframe)?
+                {
+                    return Ok(quote_sql_parts(&exact));
+                }
+                let folded_name = folded.join(".");
+                if folded_name != exact_name
+                    && session
+                        .catalog_table_exists(&folded_name)
+                        .map_err(CliError::from_dataframe)?
+                {
+                    return Ok(quote_sql_parts(&folded));
+                }
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::TableNotFound,
+                    format!("Table '{table}' not found in catalog"),
+                ));
+            }
+            Backend::Remote(remote) => {
+                if folded.len() == 2 {
+                    let candidate = format!("{}.{}", folded[0], folded[1]);
+                    if goose_dataframe::context::is_builtin_metadata_table(&candidate) {
+                        return Ok(quote_sql_parts(&folded));
+                    }
+                }
+                if let Some(resolved) = self.resolve_remote_parts(remote, &exact, table).await? {
+                    return Ok(resolved);
+                }
+                if folded != exact
+                    && let Some(resolved) =
+                        self.resolve_remote_parts(remote, &folded, table).await?
+                {
+                    return Ok(resolved);
+                }
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::TableNotFound,
+                    format!("Table '{table}' not found in catalog"),
+                ));
+            }
+        }
     }
 
     async fn active_default_catalog(&self) -> String {

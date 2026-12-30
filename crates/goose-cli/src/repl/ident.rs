@@ -25,37 +25,69 @@ pub(crate) struct DottedSegment {
 }
 
 /// Parses a dotted SQL identifier into segments while honoring `"..."` quotes and `""` escapes.
-/// Returns `None` when a double-quoted segment is unclosed.
+/// Returns `None` when a double-quoted segment is unclosed, a quote appears mid-segment, or
+/// non-whitespace characters follow a closing quote before the next `.`.
 pub(crate) fn parse_dotted_segments(value: &str) -> Option<Vec<DottedSegment>> {
     let mut parts = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    let mut was_quoted = false;
     let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
-            '"' => {
-                quoted = !quoted;
-                was_quoted = true;
+    loop {
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut text = String::new();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.next_if_eq(&'"').is_some() {
+                        text.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    text.push(ch);
+                }
             }
-            '.' if !quoted => {
-                parts.push(DottedSegment {
-                    text: std::mem::take(&mut part),
-                    was_quoted: std::mem::take(&mut was_quoted),
-                });
+            if !closed {
+                return None;
             }
-            ch => part.push(ch),
+            while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                chars.next();
+            }
+            parts.push(DottedSegment {
+                text,
+                was_quoted: true,
+            });
+            match chars.next() {
+                None => return Some(parts),
+                Some('.') => continue,
+                Some(_) => return None,
+            }
+        } else {
+            let mut text = String::new();
+            let mut saw_dot = false;
+            for ch in chars.by_ref() {
+                match ch {
+                    '"' => return None,
+                    '.' => {
+                        saw_dot = true;
+                        break;
+                    }
+                    _ => text.push(ch),
+                }
+            }
+            let trimmed = text.trim_end().to_owned();
+            parts.push(DottedSegment {
+                text: trimmed,
+                was_quoted: false,
+            });
+            if !saw_dot {
+                return Some(parts);
+            }
         }
     }
-    if quoted {
-        return None;
-    }
-    parts.push(DottedSegment {
-        text: part,
-        was_quoted,
-    });
-    Some(parts)
 }
 
 /// Splits a dotted identifier at its first unquoted `.`, returning `(head, tail)`.
@@ -211,18 +243,26 @@ pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
         let escaped = value.trim().replace('\'', "''");
         return Ok(format!("'{escaped}'"));
     }
+    quote_sql_identifier(value)
+}
+
+/// Quotes each segment of a possibly qualified table name. A name never stands for a file, and a
+/// double-quoted segment keeps its spaces.
+pub fn quote_sql_identifier(value: &str) -> exn::Result<String, CliError> {
     let invalid =
         || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
-    let parts = parse_dotted_segments(value).ok_or_else(invalid)?;
-    let mut formatted = Vec::with_capacity(parts.len());
-    for seg in parts {
-        let trimmed = seg.text.trim();
-        if trimmed.is_empty() {
+    let segments = parse_dotted_segments(value.trim()).ok_or_else(invalid)?;
+    if segments.is_empty() {
+        return Err(invalid().into());
+    }
+    let mut quoted = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if segment.text.is_empty() {
             return Err(invalid().into());
         }
-        formatted.push(format!("\"{}\"", trimmed.replace('"', "\"\"")));
+        quoted.push(format!("\"{}\"", segment.text.replace('"', "\"\"")));
     }
-    Ok(formatted.join("."))
+    Ok(quoted.join("."))
 }
 
 /// Wildcard table filter matching (`*`, `%`, `?`, `_`).
