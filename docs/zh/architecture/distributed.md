@@ -8,7 +8,7 @@ source: /architecture/distributed
 
 分布式分析引擎扩到数十台节点时常见三道坎：有状态 Worker 让扩缩容变成数据重平衡噩梦、脆弱的内存 Shuffle 一遇数据倾斜就 OOM、静态计划猜错 10× 基数却只能硬着头皮跑完。
 
-GooseDB 的分布式运行时（`goose-exec/src/distributed/`）坚持一条铁律：**Worker 在查询之间完全无状态**。每台 Worker 运行同一份二进制、不保存目录或会话状态、可承接任意阶段分片——节点亲和只为保缓存温热，节点故障只触发局部阶段重放。
+GooseDB 的分布式运行时（`crates/goose-distributed/`）坚持一条铁律：**Worker 在查询之间完全无状态**。每台 Worker 运行同一份二进制、不保存目录或会话状态、可承接任意阶段分片——节点亲和只为保缓存温热，节点故障只触发局部阶段重放。
 
 <ArchDiagram id="distributed-cluster" />
 
@@ -41,7 +41,7 @@ Coordinator 按 Exchange 边界将物理计划切为阶段图 `StageDag`，边�
 
 ## 代码入口与延伸阅读
 
-- `crates/goose-exec/src/distributed/`（`cluster/stage_dag.rs`、`coordinator.rs`、`worker.rs`、`stage_recovery.rs`、`aqe.rs`、`join_filter.rs`、`shuffle.rs`、`result_stream.rs`）
+- `crates/goose-distributed/src/`（`cluster/stage_dag.rs`、`coordinator.rs`、`worker.rs`、`stage_recovery.rs`、`aqe.rs`、`join_filter.rs`、`shuffle.rs`、`result_stream.rs`）
 - `crates/goose-exec/src/engine/affinity.rs`、`crates/goose-io/src/shuffle_store.rs`
 - 工程博客：[性能（下）：从单机扩展到 1 TB S3 集群](../blog/2026/scaling-to-one-terabyte.md) · [Shuffle 压缩还划算吗？](../blog/2026/shuffle-compression.md)
 - **上一章：** [← 9. 存储与缓存](./storage.md) · **下一章：** [12. Flock 算力控制面 →](./compute-control-plane.md)

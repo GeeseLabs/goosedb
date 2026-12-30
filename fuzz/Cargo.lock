@@ -1035,6 +1035,7 @@ dependencies = [
  "bytes",
  "exn",
  "fastant",
+ "goose-distributed",
  "goose-exec",
  "goose-io",
  "goose-ir",
@@ -1067,6 +1068,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-distributed"
+version = "0.1.0"
+dependencies = [
+ "exn",
+ "fastant",
+ "goose-exec",
+ "goose-format",
+ "goose-function",
+ "goose-ir",
+ "goose-vector",
+ "parking_lot",
+ "rkyv",
+ "stacksafe",
+]
+
+[[package]]
 name = "goose-exec"
 version = "0.1.0"
 dependencies = [
@@ -1074,7 +1091,6 @@ dependencies = [
  "datasketches",
  "exn",
  "fastant",
- "goose-format",
  "goose-function",
  "goose-ir",
  "goose-vector",
@@ -1278,6 +1294,7 @@ name = "goose-session"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-distributed",
  "goose-exec",
  "goose-io",
  "goose-ir",
@@ -1315,6 +1332,7 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "goose-dataframe",
+ "goose-distributed",
  "goose-exec",
  "goose-function",
  "goose-io",

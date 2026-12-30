@@ -8,17 +8,17 @@ source: /architecture/crates
 
 只写在文档里的架构图很快就会腐烂。在大型 Rust 工作区里，只要某个算子随手引入一次 `tokio` 或调用一次 `std::env::var`，核心执行层就会悄无声息地耦合进宿主操作系统，确定性单测随即瓦解，编译依赖图也会雪崩。
 
-GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作区由 `crates/` 下的 24 个 Crate 加 `xtask` 构建辅助工具组成（共 25 个工作区包，另含独立的 `fuzz/` 工作区），由 `cargo x lint`（`xtask/src/policy/`）在每次 CI 中机械化校验——任何越界依赖、依赖环、特性泄漏、宿主直调、状态型 TLS 或新增全局单例都会直接导致构建失败。最低支持 Rust 版本（MSRV）为 **1.98**。
+GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作区由 `crates/` 下的 25 个 Crate 加 `xtask` 构建辅助工具组成（共 26 个工作区包，另含独立的 `fuzz/` 工作区），由 `cargo x lint`（`xtask/src/policy/`）在每次 CI 中机械化校验——任何越界依赖、依赖环、特性泄漏、宿主直调、状态型 TLS 或新增全局单例都会直接导致构建失败。最低支持 Rust 版本（MSRV）为 **1.98**。
 
 <ArchDiagram id="crate-boundaries" />
 
 ## 核心设计赌注：一道不可逾越的依赖隔离围墙
 
-图中红线以下的十个核心 Crate 全部**隔离外部存储与异步 I/O 依赖**（禁用 `tokio`、`opendal`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`）：其中纯 CPU 核心 Crate（`goose-types`、`goose-variant`、`goose-value`、`goose-ir`、`goose-vector`、`goose-function`、`goose-optimizer`、`goose-parser`）严格零宿主 I/O；`goose-common` 集中承载显式宿主 OS 边界（`System` vs `Hermetic` 时钟、环境变量与 cgroup 探测）；`goose-exec` 承载同步 Morsel 执行引擎及分布式运行时/传输接口，但不引入异步运行时或存储客户端。
+图中红线以下的十个核心 Crate 全部**隔离外部存储与异步 I/O 依赖**（禁用 `tokio`、`opendal`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`）且**零文件系统与套接字调用**（`CORE_NET_ALLOWLIST = &[]`）：纯 CPU 核心 Crate（`goose-types`、`goose-variant`、`goose-value`、`goose-ir`、`goose-vector`、`goose-function`、`goose-optimizer`、`goose-parser`、`goose-exec`）严格零宿主文件/网络 I/O；`goose-common` 集中承载显式宿主 OS 边界（`System` vs `Hermetic` 时钟、环境变量与 cgroup 探测）；`goose-distributed` 在 `goose-exec` 之上单向承载分布式 `StageDag`、AQE、三级蓄水池 Shuffle 与帧化 TCP/隧道传输，同样不引入异步运行时或外部存储客户端。
 
-1. **无需 Mock 套接字的确定性测试**：核心层无法引入 `tokio`、`opendal` 或真实系统时钟，测试可直接喂入内存数据源、固定时钟与极小内存预算，在任意机器上百分百复现并发与落盘边界。
+1. **无需 Mock 套接字的确定性测试**：核心层无法引入 `tokio`、`opendal`、网络套接字或真实系统时钟，测试可直接喂入内存数据源、固定时钟与极小内存预算，在任意机器上百分百复现并发与落盘边界。
 2. **一套内核驱动全部接入面**：无论调用来自 `pygoose`、C11 `goose.h`、`goose sql` 还是 HTTP Coordinator，运行的都是同一套 `goose-parser → goose-sql → goose-optimizer → goose-exec` 内核。
-3. **编译与二进制体积隔离**：修改 HTTP 路由、Parquet 解码或 OpenDAL 传输不会触发优化器与执行内核重编；`goose-cli` 绝不直接拉入 Arrow、Parquet、`goose-format` 或示例数据 Crate。同时，纯内存无 I/O 的基础包保持合理开放（如 `goose-exec → goose-format`、`goose-control`/`goose-cli → goose-parser` 以及直连 `goose-types`/`goose-value`/`goose-variant`），避免为了绕过围墙而复制编解码器、复制词法器或注入运行期回调。
+3. **编译与二进制体积隔离**：修改 HTTP 路由、分布式 TCP 帧传输、Parquet 解码或 OpenDAL 传输不会触发优化器与本地执行内核重编；`goose-cli` 绝不直接拉入 Arrow、Parquet、`goose-format` 或示例数据 Crate。同时，纯内存无 I/O 的基础包保持合理开放（如 `goose-distributed → goose-format`、`goose-control`/`goose-cli → goose-parser` 以及直连 `goose-types`/`goose-value`/`goose-variant`），避免为了绕过围墙而复制编解码器、复制词法器或注入运行期回调。
 
 ## 策略校验机制
 
@@ -34,8 +34,9 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 ## 禁止依赖与各层边界
 
 - **10 个 I/O 专属依赖（仅限 `goose-io`）**：`arrow-ipc`、`cache2`、`crc32fast`、`flate2`、`lz4_flex`、`opendal`、`opendal-http-transport-reqwest`、`roaring`、`snap`、`zstd`（窄豁免：`goose-format` 可用 `crc32fast`/`lz4_flex`/`zstd`；`goose-parquet` 可用 `lz4_flex`/`snap`/`zstd`）。
-- **十个核心 Crate 额外禁用**：`goose-io`、`goose-parquet`、`goose-sample`、`tokio`、`serde`、`arrow-array`、`arrow-buffer`、`arrow-schema`、`parquet`（除 `goose-exec` 可直接依赖纯内存 `goose-format` 外，其余核心 Crate 亦禁用 `goose-format`）。
-- **`goose-io` 严禁反向依赖上层**：可使用核心数据词汇与编解码 Crate（`goose-ir`、`goose-vector`、`goose-function`、`goose-format`、`goose-parquet`、`goose-sample`），但绝不可依赖 `goose-parser`、`goose-sql`、`goose-optimizer`、`goose-exec`、`goose-session`、`goose-dataframe`、`goose-control` 或 `goose-cli`。
+- **十个核心 Crate 额外禁用**：`goose-distributed`、`goose-format`、`goose-io`、`goose-parquet`、`goose-sample`、`tokio`、`serde`、`arrow-array`、`arrow-buffer`、`arrow-schema`、`parquet`。
+- **`goose-distributed` 单向承上启下**：依赖纯本地内核 `goose-exec` 与纯内存编解码 `goose-format`，禁止依赖 `goose-io`、`goose-parquet`、`goose-sample`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`、`tokio`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`。
+- **`goose-io` 严禁反向依赖上层**：可使用核心数据词汇与编解码 Crate（`goose-ir`、`goose-vector`、`goose-function`、`goose-format`、`goose-parquet`、`goose-sample`），但绝不可依赖 `goose-parser`、`goose-sql`、`goose-optimizer`、`goose-exec`、`goose-distributed`、`goose-session`、`goose-dataframe`、`goose-control` 或 `goose-cli`。
 - **上层单向分层**：
   - `goose-session` 不可依赖 `goose-dataframe`、`goose-control` 或 `goose-cli`；
   - `goose-dataframe` 不可依赖 `goose-control` 或 `goose-cli`；
@@ -50,7 +51,7 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 ## 库代码纯净度规则
 
-针对全部 19 个库 Crate（`LIBRARIES`）的 `src/`（非纯测试代码），`cargo x lint` 与工作区 Clippy 联合强制四条纪律：
+针对全部 20 个库 Crate（`LIBRARIES`）的 `src/`（非纯测试代码），`cargo x lint` 与工作区 Clippy 联合强制四条纪律：
 1. 禁止字符串错误（如 `Result<_, String>`），必须使用带结构化错误码的强类型错误；
 2. 禁止 `println!` / `eprintln!`，统一走返回值、流式结果或结构化日志；
 3. 禁止在非测试模块出现 `#[tokio::test]`；

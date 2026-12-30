@@ -22,10 +22,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::event::ManualResetEvent;
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::TunnelSender;
-use goose_exec::distributed::transport::TunnelSession;
-use goose_exec::distributed::transport::decode_tunnel_frame;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::TunnelSender;
+use goose_distributed::transport::TunnelSession;
+use goose_distributed::transport::decode_tunnel_frame;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::io::AsyncWrite;
@@ -285,7 +285,7 @@ fn is_priority_tunnel_frame(bytes: &[u8]) -> bool {
         return true;
     };
     kind == TUNNEL_FRAME_CONTROL
-        || (!goose_exec::distributed::protocol::WireMessage::is_bulk_payload(payload)
+        || (!goose_distributed::protocol::WireMessage::is_bulk_payload(payload)
             && payload.len() <= MAX_PRIORITY_CONTROL_PAYLOAD_BYTES)
 }
 

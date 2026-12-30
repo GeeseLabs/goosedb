@@ -404,7 +404,7 @@ impl ControlPlane {
             .unwrap_or_default();
         let threads = self.catalog.execution_config().num_drivers;
         let auth = self.cluster.rpc_auth();
-        let _auth = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
+        let _auth = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
         let execute = |workers: &[String], committed: &mut bool| {
             goose_session::context::optimize::execute_optimize_target_with_cancel(
                 target, options, workers, threads, &tenant, cancel, committed,

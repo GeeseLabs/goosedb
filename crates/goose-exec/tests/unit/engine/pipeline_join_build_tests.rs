@@ -73,7 +73,6 @@ fn computed_grace_drain_leaves_room_for_repeat_output() {
 #[test]
 fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
     use goose_exec::MemoryReservation;
-    use goose_exec::test_utils::memory_pool::MemoryPoolTestExt;
 
     let pool = MemoryPool::new(16 << 20);
     let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));

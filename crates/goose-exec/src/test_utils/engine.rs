@@ -133,7 +133,7 @@ pub fn execute_node(
 pub fn execute_streaming_stage(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-    stream: &crate::distributed::shuffle::StreamingShuffle<'_>,
+    stream: &dyn crate::stage::StageShuffleSink,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     crate::engine::execute_streaming_stage(plan, ctx, stream)
 }

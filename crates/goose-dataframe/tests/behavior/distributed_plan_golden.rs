@@ -35,12 +35,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use exn::Result;
+use goose_distributed::verify_plan_layouts;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
-use goose_exec::distributed::verify_plan_layouts;
 use goose_exec::planner::BuildSide;
 use goose_exec::planner::LeftBuild;
 use goose_ir::ColumnStatistics;

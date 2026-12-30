@@ -356,7 +356,7 @@ fn partitioned_vs_broadcast_not_in_parity_across_two_and_four_workers() {
                         }
                     });
                     assert_eq!(saw_mark_in, 1, "expected 1 LeftMarkIn in `{sql}`");
-                    goose_exec::distributed::verify_plan_layouts(
+                    goose_distributed::verify_plan_layouts(
                         &plan,
                         worker_count,
                         ctx.catalog(),
@@ -2048,7 +2048,7 @@ fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
             partitioning: Partitioning::Single,
         };
         let (rows, profile) =
-            goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+            goose_distributed::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
         assert_eq!(
             rows.iter().map(RowVector::active_rows).sum::<usize>(),
             wanted
@@ -2131,7 +2131,7 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
             schema: schema.clone(),
         };
         let (batches, profile) =
-            goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+            goose_distributed::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
         let mut values =
             format_rows(concat_batches_to_rows(Arc::new(schema.clone()), &batches).unwrap());
         values.sort();
@@ -2220,7 +2220,7 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
             let mut config = tcp.config().clone();
             config.aqe_broadcast_join_threshold_bytes = threshold;
             let (rows, profile) =
-                goose_exec::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
+                goose_distributed::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
             let values = concat_batches_to_rows(Arc::new(schema.clone()), &rows).unwrap();
             assert_eq!(format_rows(values), vec![vec!["1", "1"]; 8]);
             // One stage scatters the dimension, one publishes its filtered keys.
@@ -2242,7 +2242,8 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     let plan = join(hash(nested), hash(scan("peer")));
     let mut config = tcp.config().clone();
     config.aqe_broadcast_join_threshold_bytes = 0;
-    let (rows, profile) = goose_exec::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
+    let (rows, profile) =
+        goose_distributed::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
     let values = format_rows(concat_batches_to_rows(Arc::new(schema), &rows).unwrap());
     assert_eq!(values.len(), 16);
     for key in ["100", "1025"] {
@@ -2322,7 +2323,7 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     };
     let plan = join(lookup);
     let (batches, profile) =
-        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+        goose_distributed::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
     let mut rows = format_rows(concat_batches_to_rows(Arc::new(schema.clone()), &batches).unwrap());
     rows.sort();
     assert_eq!(
@@ -2363,7 +2364,7 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
             predicate: goose_ir::binary(col("k"), goose_ir::BinaryOp::Eq, goose_ir::lit(selected)),
         });
         let (batches, profile) =
-            goose_exec::Coordinator::execute(&chain, tcp.config(), tcp.catalog()).unwrap();
+            goose_distributed::Coordinator::execute(&chain, tcp.config(), tcp.catalog()).unwrap();
         assert_eq!(
             batches.iter().map(RowVector::active_rows).sum::<usize>(),
             count
@@ -2397,7 +2398,7 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
         ..tcp.config().clone()
     };
     let (rows, profile) =
-        goose_exec::Coordinator::execute(&chain(source), &config, tcp.catalog()).unwrap();
+        goose_distributed::Coordinator::execute(&chain(source), &config, tcp.catalog()).unwrap();
     assert_eq!(
         rows.iter().map(RowVector::active_rows).sum::<usize>(),
         (2048 - 2) * 8
@@ -2719,7 +2720,7 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
         schema: schema.clone(),
     };
     let (batches, profile) =
-        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+        goose_distributed::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
     let rows: usize = batches.iter().map(RowVector::active_rows).sum();
     assert_eq!(rows, 2);
     fn find_probe_op(node: &goose_exec::ExecutionProfileNode) -> Option<String> {
@@ -2865,7 +2866,7 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     let workers = TestWorkerCluster::start(WORKERS, &cfg);
     let tcp = tcp_with_catalog(&base, &workers, WORKERS);
     let (batches, profile) =
-        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+        goose_distributed::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
     let mut rows = format_rows(concat_batches_to_rows(Arc::new(lineitem), &batches).unwrap());
     rows.sort();
     assert_eq!(rows, expected);
@@ -4676,7 +4677,7 @@ fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
 
 #[test]
 fn f6_distributed_stage_topology_and_runtime_filter_differential_fuzzer() {
-    use goose_exec::distributed::WorkerNode;
+    use goose_distributed::WorkerNode;
     use goose_io::MemoryTableSource;
     use goose_io::io_storage_provider_with_spill_dir;
 
@@ -5085,9 +5086,9 @@ fn shuffle_direct_chunk_concurrent_slot_contention_regression_1129() {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicBool;
 
+    use goose_distributed::partition_store::ShufflePartitionStore;
+    use goose_distributed::shuffle_reservoir::ShuffleReservoirConfig;
     use goose_exec::MemoryPool;
-    use goose_exec::distributed::partition_store::ShufflePartitionStore;
-    use goose_exec::distributed::shuffle_reservoir::ShuffleReservoirConfig;
     use goose_io::spill::DiskSpillRuntime;
 
     let tmp = tempfile::tempdir().expect("tempdir");

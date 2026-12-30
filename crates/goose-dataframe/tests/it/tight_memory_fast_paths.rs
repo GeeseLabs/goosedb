@@ -17,11 +17,11 @@
 
 use std::path::Path;
 
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
-use goose_exec::WorkerNode;
 use goose_io::GooseFileWriter;
 use goose_io::GooseWriteOptions;
 use goose_ir::ScalarValue;

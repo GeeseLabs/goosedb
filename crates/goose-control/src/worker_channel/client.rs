@@ -21,15 +21,15 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::mpsc;
-use goose_exec::WorkerNode;
-use goose_exec::WorkerTunnelDispatcher;
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::TUNNEL_FRAME_REPLY;
-use goose_exec::distributed::transport::TunnelSession;
-use goose_exec::distributed::transport::decode_tunnel_frame;
-use goose_exec::distributed::transport::register_worker_tunnel;
-use goose_exec::distributed::transport::tunnel_coordinator_addr;
-use goose_exec::distributed::transport::unregister_worker_tunnel;
+use goose_distributed::WorkerNode;
+use goose_distributed::WorkerTunnelDispatcher;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::TUNNEL_FRAME_REPLY;
+use goose_distributed::transport::TunnelSession;
+use goose_distributed::transport::decode_tunnel_frame;
+use goose_distributed::transport::register_worker_tunnel;
+use goose_distributed::transport::tunnel_coordinator_addr;
+use goose_distributed::transport::unregister_worker_tunnel;
 use parking_lot::Mutex;
 
 use crate::ControlError;

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_exec::distributed::protocol::WireMessage;
-use goose_exec::distributed::transport;
+use goose_distributed::protocol::WireMessage;
+use goose_distributed::transport;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;

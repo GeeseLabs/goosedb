@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use goose_exec::ExecutionConfig;
-use goose_exec::test_utils::ext::*;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;

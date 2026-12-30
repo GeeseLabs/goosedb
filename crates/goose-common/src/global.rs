@@ -1255,6 +1255,7 @@ pub mod runtime {
         pub(crate) limits: OnceLock<RuntimeLimits>,
         pub io: Slot,
         pub exec: Slot,
+        pub distributed: Slot,
         pub(crate) next_id: AtomicU64,
     }
 
@@ -1263,6 +1264,7 @@ pub mod runtime {
         pub(crate) runtime: Arc<GlobalServices>,
         pub io: Slot,
         pub exec: Slot,
+        pub distributed: Slot,
         pub scheduler: Slot,
         pub memory: Slot,
         pub wire_chunks: Slot,

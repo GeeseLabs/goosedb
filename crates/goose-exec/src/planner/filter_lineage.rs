@@ -40,7 +40,7 @@ use crate::planner::cardinality::estimated_filter_rows;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::cardinality::plan_has_filter_or_reduction;
 
-pub(crate) fn join_input_slots(
+pub fn join_input_slots(
     slot: usize,
     left_width: usize,
     projection: Option<&(Vec<usize>, Vec<usize>)>,
@@ -58,7 +58,7 @@ pub(crate) fn join_input_slots(
     }
 }
 
-pub(crate) fn join_exprs_are_infallible(
+pub fn join_exprs_are_infallible(
     on: &[(Expr, Expr)],
     filter: Option<&Expr>,
     left: &Schema,
@@ -71,7 +71,7 @@ pub(crate) fn join_exprs_are_infallible(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum ProbeScope {
+pub enum ProbeScope {
     Group,
     Sharded,
 }
@@ -80,7 +80,7 @@ impl ProbeScope {
     /// Group filtering crosses only direct, equal-typed inner keys. An
     /// independently sharded probe additionally needs a complete broadcast
     /// build so every probe row has a single owner.
-    pub(crate) fn safe(self, plan: &PhysicalPlan) -> bool {
+    pub fn safe(self, plan: &PhysicalPlan) -> bool {
         let total = |e: &Expr, s: &Schema| match self {
             Self::Group => e.is_infallible(),
             Self::Sharded => goose_function::expr_is_infallible(e, Some(s)),
@@ -133,7 +133,7 @@ impl ProbeScope {
 
 /// Estimates may follow a preserved probe through an expression that can fail.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LineageUse {
+pub enum LineageUse {
     Estimate,
     ExchangeSource,
     Published { cross_joins: bool },
@@ -151,7 +151,7 @@ impl LineageUse {
         matches!(self, Self::Filter | Self::Published { .. })
     }
 
-    pub(crate) fn field(self, schema: &Schema, slot: usize) -> Option<&Field> {
+    pub fn field(self, schema: &Schema, slot: usize) -> Option<&Field> {
         let field = schema.fields.get(slot)?;
         (!self.prunes()
             || schema
@@ -163,7 +163,7 @@ impl LineageUse {
             .then_some(field)
     }
 
-    pub(crate) fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
+    pub fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
         if spec.limit.is_some()
             || self.prunes()
                 && !spec
@@ -180,7 +180,7 @@ impl LineageUse {
         self.field(&spec.schema, raw).map(|_| raw)
     }
 
-    pub(crate) fn project_slot(
+    pub fn project_slot(
         self,
         source: &Schema,
         exprs: &[Expr],
@@ -297,7 +297,7 @@ impl LineageUse {
 }
 
 /// Preserve the identity of the originating occurrence, including UNION inputs.
-pub(crate) fn filter_origin(
+pub fn filter_origin(
     mut plan: &PhysicalPlan,
     mut slot: usize,
     usage: LineageUse,
@@ -843,7 +843,7 @@ fn grouped_layout(
 /// A committed join-key domain may prune whole groups below a partial/final merge.
 /// Verify the final keys and aggregates still refer to the same partial state before
 /// using the single-stage aggregate safety proof on the raw input.
-pub(crate) fn partial_group_targets<'a>(
+pub fn partial_group_targets<'a>(
     mut plan: &'a mut PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<(&'a mut goose_ir::TableScanSpec, Vec<Option<usize>>)> {

@@ -33,9 +33,14 @@ name = "goose-dst"
 path = "src/main.rs"
 
 [features]
-fuzz = ["goose-exec/test-utils", "goose-io/test-utils"]
+fuzz = [
+  "goose-distributed/test-utils",
+  "goose-exec/test-utils",
+  "goose-io/test-utils",
+]
 test-utils = [
   "goose-dataframe/test-utils",
+  "goose-distributed/test-utils",
   "goose-exec/test-utils",
   "goose-session/test-utils",
 ]
@@ -43,6 +48,7 @@ test-utils = [
 [dependencies]
 exn = { workspace = true }
 goose-dataframe = { workspace = true }
+goose-distributed = { workspace = true }
 goose-exec = { workspace = true }
 goose-function = { workspace = true }
 goose-io = { workspace = true }

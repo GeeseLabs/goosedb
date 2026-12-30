@@ -48,7 +48,7 @@ pub use heap_topn::sort_candidates;
 #[cfg(feature = "test-utils")]
 pub use heap_topn::topn_batch_workspace;
 use heap_topn::topn_sort_fallback;
-pub(crate) use heap_topn::value_heap_bytes;
+pub use heap_topn::value_heap_bytes;
 pub use merge::FinishSortParams;
 pub use merge::LocalSortState;
 pub use merge::SortOutput;

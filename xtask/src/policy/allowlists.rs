@@ -56,6 +56,7 @@ pub const LIBRARIES: &[&str] = &[
     "goose-parquet",
     "goose-sample",
     "goose-exec",
+    "goose-distributed",
     "goose-session",
     "goose-dataframe",
     "goosedb",
@@ -70,27 +71,8 @@ pub const CORE_CRATES: &[&str] = &[
     "goose-exec",
 ];
 
-/// Existing distributed TCP references only. Each file must shrink its count as it migrates.
-pub const CORE_NET_ALLOWLIST: &[(&str, usize)] = &[
-    (
-        "crates/goose-exec/src/distributed/cluster/coordinator/rpc.rs",
-        2,
-    ),
-    ("crates/goose-exec/src/distributed/cluster/worker.rs", 5),
-    (
-        "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
-        2,
-    ),
-    ("crates/goose-exec/src/distributed/result_stream.rs", 2),
-    ("crates/goose-exec/src/distributed/transport/client.rs", 1),
-    (
-        "crates/goose-exec/src/distributed/transport/data_server.rs",
-        2,
-    ),
-    ("crates/goose-exec/src/distributed/transport/framing.rs", 3),
-    ("crates/goose-exec/src/distributed/transport/listener.rs", 6),
-    ("crates/goose-exec/src/distributed/transport/reactor.rs", 3),
-];
+/// Core crates perform zero network or filesystem I/O.
+pub const CORE_NET_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
 pub const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
@@ -113,6 +95,7 @@ pub const PORTABLE_CORE: &[&str] = &[
     "goose-parquet",
     "goose-sample",
     "goose-exec",
+    "goose-distributed",
 ];
 
 /// Files that implement a host service for everything else. They read the host
@@ -141,6 +124,7 @@ pub const MANAGED_CRATES: &[&str] = &[
     "goose-parquet",
     "goose-sample",
     "goose-exec",
+    "goose-distributed",
     "goose-session",
     "goose-dataframe",
     "goosedb",
@@ -187,93 +171,68 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-control/src/pgwire.rs", 0, 0, 1),
     ("crates/goose-control/src/worker_channel/client.rs", 0, 0, 1),
     ("crates/goose-control/src/worker_channel/queue.rs", 2, 0, 1),
-    ("crates/goose-exec/src/distributed/cluster.rs", 1, 1, 1),
+    ("crates/goose-distributed/src/cluster.rs", 1, 1, 1),
     (
-        "crates/goose-exec/src/distributed/cluster/coordinator.rs",
+        "crates/goose-distributed/src/cluster/coordinator.rs",
         5,
         0,
         2,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/coordinator/dispatch.rs",
+        "crates/goose-distributed/src/cluster/coordinator/dispatch.rs",
         4,
         0,
         0,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/coordinator/local.rs",
+        "crates/goose-distributed/src/cluster/coordinator/local.rs",
         2,
         0,
         0,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/coordinator/overlap.rs",
+        "crates/goose-distributed/src/cluster/coordinator/overlap.rs",
         0,
         0,
         1,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/coordinator/rpc.rs",
+        "crates/goose-distributed/src/cluster/coordinator/rpc.rs",
         0,
         0,
         1,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/exchange_stream/committed.rs",
+        "crates/goose-distributed/src/cluster/exchange_stream/committed.rs",
         0,
         0,
         1,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/stage_dag/scheduler.rs",
+        "crates/goose-distributed/src/cluster/stage_dag/scheduler.rs",
         0,
         0,
         1,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
+        "crates/goose-distributed/src/cluster/worker/stage_exec.rs",
         1,
         0,
         0,
     ),
-    ("crates/goose-exec/src/distributed/job_registry.rs", 0, 0, 1),
-    ("crates/goose-exec/src/distributed/slots.rs", 9, 0, 0),
+    ("crates/goose-distributed/src/job_registry.rs", 0, 0, 1),
+    ("crates/goose-distributed/src/slots.rs", 9, 0, 0),
+    ("crates/goose-distributed/src/stage_sessions.rs", 0, 0, 1),
+    ("crates/goose-distributed/src/transport/client.rs", 5, 0, 1),
+    ("crates/goose-distributed/src/transport/framing.rs", 8, 0, 1),
     (
-        "crates/goose-exec/src/distributed/stage_sessions.rs",
-        0,
-        0,
-        1,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/client.rs",
-        5,
-        0,
-        1,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/framing.rs",
-        8,
-        0,
-        1,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/listener.rs",
+        "crates/goose-distributed/src/transport/listener.rs",
         3,
         0,
         2,
     ),
-    (
-        "crates/goose-exec/src/distributed/transport/reactor.rs",
-        6,
-        0,
-        0,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/tunnel.rs",
-        3,
-        0,
-        0,
-    ),
+    ("crates/goose-distributed/src/transport/reactor.rs", 6, 0, 0),
+    ("crates/goose-distributed/src/transport/tunnel.rs", 3, 0, 0),
     ("crates/goose-exec/src/engine/context.rs", 1, 0, 0),
     (
         "crates/goose-exec/src/engine/grouping/dictionary.rs",
@@ -457,34 +416,34 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-dataframe/tests/it/ffi.rs", 2),
     ("crates/goose-dataframe/tests/it/session_metadata.rs", 1),
     (
-        "crates/goose-exec/tests/it/distributed_fault_recovery.rs",
+        "crates/goose-distributed/tests/it/distributed_fault_recovery.rs",
         1,
     ),
-    ("crates/goose-exec/tests/it/memory_pool.rs", 1),
-    ("crates/goose-exec/tests/it/work_lease_and_dag.rs", 2),
-    ("crates/goose-exec/tests/speculative_execution.rs", 3),
+    ("crates/goose-distributed/tests/it/memory_pool.rs", 1),
+    ("crates/goose-distributed/tests/it/work_lease_and_dag.rs", 2),
+    ("crates/goose-distributed/tests/speculative_execution.rs", 3),
     (
-        "crates/goose-exec/tests/unit/distributed/cluster_cancellation_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/cluster_cancellation_tests.rs",
         1,
     ),
     (
-        "crates/goose-exec/tests/unit/distributed/cluster_exchange_stream_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/cluster_exchange_stream_tests.rs",
         2,
     ),
     (
-        "crates/goose-exec/tests/unit/distributed/cluster_stage_dag_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/cluster_stage_dag_tests.rs",
         2,
     ),
     (
-        "crates/goose-exec/tests/unit/distributed/cluster_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/cluster_tests.rs",
         3,
     ),
     (
-        "crates/goose-exec/tests/unit/distributed/transport_reactor_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/transport_reactor_tests.rs",
         2,
     ),
     (
-        "crates/goose-exec/tests/unit/distributed/transport_tests.rs",
+        "crates/goose-distributed/tests/unit/distributed/transport_tests.rs",
         3,
     ),
     (
@@ -538,7 +497,7 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-common/src/hash.rs", 1),
     ("crates/goose-common/src/task_path.rs", 1),
     ("crates/goose-dataframe/src/ffi.rs", 2),
-    ("crates/goose-exec/src/distributed/transport/client.rs", 1),
+    ("crates/goose-distributed/src/transport/client.rs", 1),
     ("crates/goose-exec/src/operators/hash_agg/filtered.rs", 1),
     ("crates/goose-exec/src/pool.rs", 1),
     ("crates/goose-exec/src/pool/credit.rs", 1),
@@ -588,13 +547,13 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-common/src/simd.rs", 1),
     ("crates/goose-common/src/timeline.rs", 2),
     ("crates/goose-control/src/jobs/id.rs", 2),
-    ("crates/goose-exec/src/distributed/cluster.rs", 1),
+    ("crates/goose-distributed/src/cluster.rs", 1),
     (
-        "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
+        "crates/goose-distributed/src/cluster/worker/stage_exec.rs",
         1,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/worker/tunnel_dispatch.rs",
+        "crates/goose-distributed/src/cluster/worker/tunnel_dispatch.rs",
         1,
     ),
     ("crates/goose-exec/src/metrics.rs", 2),

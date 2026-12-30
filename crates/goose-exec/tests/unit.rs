@@ -13,7 +13,6 @@
 // limitations under the License.
 
 mod unit {
-    mod clear_job_and_keepalive;
     mod config;
     mod expr_compile;
     mod expr_eval;
@@ -30,16 +29,10 @@ mod unit {
     mod spill_buffer;
 }
 
-#[path = "unit/distributed/mod.rs"]
-mod distributed;
-
 #[path = "unit/engine/mod.rs"]
 mod engine;
 
 #[path = "unit/planner/mod.rs"]
 mod planner;
-
-#[path = "unit/layout_gen.rs"]
-mod layout_gen;
 use goose_exec::test_utils::operators;
 use goose_exec::test_utils::spill_buffer;

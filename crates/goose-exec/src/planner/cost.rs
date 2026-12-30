@@ -14,7 +14,7 @@
 
 //! Cumulative cost and the ordering used for candidate selection and pruning.
 
-pub(crate) mod cardinality;
+pub mod cardinality;
 pub mod profile;
 pub(crate) mod scan_work;
 pub(crate) mod size;

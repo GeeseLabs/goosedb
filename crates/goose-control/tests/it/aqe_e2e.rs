@@ -23,12 +23,12 @@ use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
 use goose_exec::ShuffleMode;
 use goose_exec::StageExecutionMode;
-use goose_exec::WorkerNode;
 use goose_exec::config::DispatchEvent;
 use goose_exec::config::DispatchObserver;
 use goose_exec::metrics::AqeCounters;

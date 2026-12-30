@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use goose_dataframe::Database;
+use goose_distributed::test_utils::ext::OperatorMetricsTestExt;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 use goose_exec::OperatorMetrics;
-use goose_exec::test_utils::ext::OperatorMetricsTestExt;
 use goose_exec::test_utils::operators::hash_join::HashJoinTable;
 use goose_exec::test_utils::operators::hash_join::JoinProbeScratch;
 use goose_exec::test_utils::operators::hash_join::ProbeSpec;

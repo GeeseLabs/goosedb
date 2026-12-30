@@ -38,11 +38,11 @@ use goose_control::worker_channel::ws::WsRole;
 use goose_control::worker_channel::ws::WsStream;
 use goose_control::worker_channel::ws::connect_websocket;
 use goose_control::worker_channel::ws::websocket_accept_key;
+use goose_distributed::WorkerNode;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::decode_tunnel_frame;
+use goose_distributed::transport::encode_tunnel_frame;
 use goose_exec::ExecutionConfig;
-use goose_exec::WorkerNode;
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::decode_tunnel_frame;
-use goose_exec::distributed::transport::encode_tunnel_frame;
 use goose_io::IoError;
 use goose_io::IoMorsel;
 use goose_io::MemoryTableSource;
@@ -767,8 +767,8 @@ fn prometheus_metrics_export_query_histogram_errors_slow_queries_and_governor() 
 #[tokio::test(flavor = "current_thread")]
 async fn worker_channel_client_close_does_not_deadlock_on_current_thread_with_saturated_queue() {
     use asyncband::event::ManualResetEvent;
-    use goose_exec::distributed::protocol::WireMessage;
-    use goose_exec::distributed::transport::TUNNEL_FRAME_REQUEST;
+    use goose_distributed::protocol::WireMessage;
+    use goose_distributed::transport::TUNNEL_FRAME_REQUEST;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -795,7 +795,7 @@ async fn worker_channel_client_close_does_not_deadlock_on_current_thread_with_sa
             1,
             TUNNEL_FRAME_REQUEST,
             &WireMessage::Ping {
-                version: goose_exec::distributed::protocol::PROTOCOL_VERSION,
+                version: goose_distributed::protocol::PROTOCOL_VERSION,
             }
             .encode(),
         );

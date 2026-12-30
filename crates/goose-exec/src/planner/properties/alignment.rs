@@ -70,7 +70,7 @@ impl JoinAlignment {
         )
     }
 
-    pub(crate) fn from_layouts(
+    pub fn from_layouts(
         (left, left_layout): (&P, PhysicalLayout),
         (right, right_layout): (&P, PhysicalLayout),
         on: &[(Expr, Expr)],

@@ -651,7 +651,7 @@ fn lower_grouping_sets_to_expand(
     Ok((expanded, expanded_group_exprs))
 }
 
-pub(crate) fn partial(
+pub fn partial(
     input: PhysicalPlan,
     keys: Vec<Expr>,
     args: &[Expr],

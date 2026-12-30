@@ -17,119 +17,20 @@ use std::sync::Arc;
 use goose_ir::SortExpr;
 
 use crate::ExecError;
-use crate::ExecGlobalContext;
 use crate::ExecutionContext;
-use crate::MemoryPool;
 use crate::OperatorMetrics;
 use crate::PhysicalPlan;
 use crate::ScanTiming;
-use crate::distributed::DistributedError;
-use crate::distributed::protocol::BufReader;
-use crate::distributed::protocol::ChunkPayload;
-use crate::distributed::protocol::KeyRange;
-use crate::distributed::protocol::WireMessage;
 use crate::metrics::OutputSchedule;
 use crate::planner::WitnessSpec;
-pub trait KeyRangeTestExt: Sized {
-    const MAX_FILTER_KEYS: usize;
-    const MAX_WORDS: usize;
-    fn capacity(rows: Option<f64>) -> usize;
-    fn insert_shared(words: &[std::sync::atomic::AtomicU64], value: i64);
-    fn from_shared(
-        min: i64,
-        max: i64,
-        mask: u64,
-        words: Vec<u64>,
-        observed: Option<Vec<i64>>,
-    ) -> Self;
-    fn insert(&mut self, value: i64, pool: Option<&Arc<MemoryPool>>);
-    fn merge(&mut self, other: Self, pool: Option<&Arc<MemoryPool>>);
-    fn into_scan_set(self, slot: usize) -> Option<goose_ir::ScanKeySet>;
-    fn with_words(self, words: Vec<u64>, is_bloom: bool) -> Self;
-    fn word_capacity(&self) -> usize;
-}
-impl KeyRangeTestExt for KeyRange {
-    const MAX_FILTER_KEYS: usize = KeyRange::MAX_FILTER_KEYS;
-    const MAX_WORDS: usize = KeyRange::MAX_WORDS;
-    fn capacity(rows: Option<f64>) -> usize {
-        KeyRange::capacity(rows)
-    }
-    fn insert_shared(words: &[std::sync::atomic::AtomicU64], value: i64) {
-        KeyRange::insert_shared(words, value)
-    }
-    fn from_shared(
-        min: i64,
-        max: i64,
-        mask: u64,
-        words: Vec<u64>,
-        observed: Option<Vec<i64>>,
-    ) -> Self {
-        KeyRange::from_shared(min, max, mask, words, observed)
-    }
-    fn insert(&mut self, value: i64, pool: Option<&Arc<MemoryPool>>) {
-        KeyRange::insert(self, value, pool)
-    }
-    fn merge(&mut self, other: Self, pool: Option<&Arc<MemoryPool>>) {
-        KeyRange::merge(self, other, pool)
-    }
-    fn into_scan_set(self, slot: usize) -> Option<goose_ir::ScanKeySet> {
-        KeyRange::into_scan_set(self, slot)
-    }
-    fn word_capacity(&self) -> usize {
-        self.words.capacity()
-    }
-    fn with_words(self, words: Vec<u64>, is_bloom: bool) -> Self {
-        Self {
-            words,
-            is_bloom,
-            ..self
-        }
-    }
-}
-pub trait WireMessageTestExt: Sized {
-    const RESULT_BATCH_TAG: u8;
-    const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8;
-    const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8;
-    fn stage_deadline(&self) -> goose_vector::QueryDeadline;
-    fn query_deadline(&self) -> goose_vector::QueryDeadline;
-    fn payload_parts(&self) -> (Vec<u8>, Vec<&[u8]>);
-    fn decode_owned(
-        owner: impl AsRef<[u8]> + Send + Sync + 'static,
-    ) -> exn::Result<Self, DistributedError>;
-}
-impl WireMessageTestExt for WireMessage {
-    const RESULT_BATCH_TAG: u8 = WireMessage::RESULT_BATCH_TAG;
-    const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG;
-    const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8 = WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG;
-    fn stage_deadline(&self) -> goose_vector::QueryDeadline {
-        WireMessage::stage_deadline(self)
-    }
-    fn query_deadline(&self) -> goose_vector::QueryDeadline {
-        WireMessage::query_deadline(self)
-    }
-    fn payload_parts(&self) -> (Vec<u8>, Vec<&[u8]>) {
-        WireMessage::payload_parts(self)
-    }
-    fn decode_owned(
-        owner: impl AsRef<[u8]> + Send + Sync + 'static,
-    ) -> exn::Result<Self, DistributedError> {
-        WireMessage::decode_owned(owner)
-    }
-}
-pub trait ChunkPayloadTestExt: Sized {
-    fn from_owner(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self;
-}
-impl ChunkPayloadTestExt for ChunkPayload {
-    fn from_owner(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
-        ChunkPayload::from_owner(owner)
-    }
-}
+use crate::wire_buf::BufReader;
+
 pub trait BufReaderTestExt<'a>: Sized {
     fn initial_capacity<T>(&self, len: usize) -> usize;
     fn read_opt<T>(
         &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
-    ) -> exn::Result<Option<T>, DistributedError>;
+        decode: impl FnOnce(&mut Self) -> exn::Result<T, ExecError>,
+    ) -> exn::Result<Option<T>, ExecError>;
 }
 impl<'a> BufReaderTestExt<'a> for BufReader<'a> {
     fn initial_capacity<T>(&self, len: usize) -> usize {
@@ -137,8 +38,8 @@ impl<'a> BufReaderTestExt<'a> for BufReader<'a> {
     }
     fn read_opt<T>(
         &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
-    ) -> exn::Result<Option<T>, DistributedError> {
+        decode: impl FnOnce(&mut Self) -> exn::Result<T, ExecError>,
+    ) -> exn::Result<Option<T>, ExecError> {
         BufReader::read_opt(self, decode)
     }
 }
@@ -172,14 +73,6 @@ impl WitnessSpecTestExt for WitnessSpec {
     }
     fn set_witness_rows(&mut self, rows: u64) {
         self.witness_rows = rows;
-    }
-}
-pub trait ReceivePoolTestExt: Sized {
-    fn receive_pool(&self) -> Arc<MemoryPool>;
-}
-impl ReceivePoolTestExt for ExecGlobalContext {
-    fn receive_pool(&self) -> Arc<MemoryPool> {
-        ExecGlobalContext::receive_pool(self)
     }
 }
 pub trait OperatorMetricsTestExt: Sized {
@@ -224,39 +117,3 @@ impl<'a> ExecutionContextTestExt<'a> for ExecutionContext<'a> {
 }
 #[derive(Default)]
 pub struct TestCteCache(crate::engine::CteResults);
-
-pub trait IncomingExchangeTestExt {
-    fn assigned(
-        exchange_id: u64,
-        total_buckets: u16,
-        is_broadcast: bool,
-        assigned_buckets: Vec<u16>,
-    ) -> Self;
-}
-impl IncomingExchangeTestExt for crate::distributed::protocol::IncomingExchangeSpec {
-    fn assigned(
-        exchange_id: u64,
-        total_buckets: u16,
-        is_broadcast: bool,
-        assigned_buckets: Vec<u16>,
-    ) -> Self {
-        Self::assigned(exchange_id, total_buckets, is_broadcast, assigned_buckets)
-    }
-}
-pub trait CoordinatorTestExt {
-    fn register_credit_job(
-        &self,
-        job_id: u64,
-        worker_addrs: &[String],
-    ) -> exn::Result<Option<crate::distributed::cluster::scan_credit::CreditJob>, DistributedError>;
-}
-impl CoordinatorTestExt for crate::Coordinator {
-    fn register_credit_job(
-        &self,
-        job_id: u64,
-        worker_addrs: &[String],
-    ) -> exn::Result<Option<crate::distributed::cluster::scan_credit::CreditJob>, DistributedError>
-    {
-        self.register_credit_job(job_id, worker_addrs)
-    }
-}

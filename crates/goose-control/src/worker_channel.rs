@@ -26,8 +26,8 @@ pub mod ws;
 
 use std::time::Duration;
 
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::encode_tunnel_frame;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::encode_tunnel_frame;
 use serde::Deserialize;
 use serde::Serialize;
 

@@ -38,7 +38,7 @@ impl HeartbeatAt {
     }
 }
 
-impl goose_exec::distributed::cluster::WorkerActivityObserver for ClusterState {
+impl goose_distributed::cluster::WorkerActivityObserver for ClusterState {
     fn observe(&self, addr: &str, instance: u64, sampled_after: Instant, active: usize) {
         // `sampled_after` is a host timestamp, so under a simulation runtime its order
         // against heartbeats would follow host timing. Load then follows heartbeats only.
@@ -87,7 +87,7 @@ impl ClusterState {
                 "Worker RPC address is required",
             )));
         }
-        if goose_exec::distributed::transport::is_tunnel_addr(rpc_addr) {
+        if goose_distributed::transport::is_tunnel_addr(rpc_addr) {
             return Err(exn::Exn::new(ControlError::invalid_sql(
                 "Tunnel workers must join via /api/v1/internal/worker/channel",
             )));
@@ -315,16 +315,16 @@ impl ClusterState {
         }
     }
 
-    pub(crate) fn rpc_auth(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
+    pub(crate) fn rpc_auth(&self) -> Option<goose_distributed::transport::RpcAuthToken> {
         self.generation.read().rpc_auth.clone()
     }
 
     /// Verify transport independently of the SQL error. A worker which replied
     /// with an application error (including a draining worker) is reachable.
-    fn check_transport(&self, addr: &str) -> exn::Result<(), goose_exec::DistributedError> {
+    fn check_transport(&self, addr: &str) -> exn::Result<(), goose_distributed::DistributedError> {
         let auth = self.rpc_auth();
-        let _scope = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
-        goose_exec::distributed::transport::probe_worker(addr)
+        let _scope = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
+        goose_distributed::transport::probe_worker(addr)
     }
 
     pub(crate) fn evict_unreachable_workers(&self, addrs: &[String]) -> usize {
@@ -334,7 +334,7 @@ impl ClusterState {
                 .iter()
                 .filter(|worker| addrs.contains(&worker.rpc_addr))
             {
-                goose_exec::distributed::transport::spawn_rpc(scope, move || {
+                goose_distributed::transport::spawn_rpc(scope, move || {
                     if let Err(e) = self.check_transport(&entry.rpc_addr) {
                         goose_io::execution_log::warning("worker_probe_failed", || {
                             serde_json::json!({
@@ -695,7 +695,7 @@ impl ClusterState {
         self.lease_warm_workers()
     }
 
-    pub fn rpc_auth_for_test(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
+    pub fn rpc_auth_for_test(&self) -> Option<goose_distributed::transport::RpcAuthToken> {
         self.rpc_auth()
     }
 

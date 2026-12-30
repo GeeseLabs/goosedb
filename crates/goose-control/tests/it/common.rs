@@ -22,8 +22,8 @@ pub mod worker_proxy;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
-use goose_exec::distributed::WorkerNode;
 pub use goose_test_utils::fixtures as test_dir;
 
 pub use crate::parquet_fixture::make_batch as row_batch;
@@ -38,7 +38,7 @@ pub fn registered_worker(control: &ControlPlane, name: &str, token: Option<&str>
         "127.0.0.1:0",
         ExecutionConfig::default().with_num_drivers(2),
         goose_io::io_storage_provider(),
-        token.map(goose_exec::distributed::transport::RpcAuthToken::new),
+        token.map(goose_distributed::transport::RpcAuthToken::new),
     )
     .unwrap();
     control

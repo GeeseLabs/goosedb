@@ -15,10 +15,10 @@
 use goose_ir::AggFunc;
 use goose_ir::ScalarValue;
 
-use crate::distributed::protocol::BufReader;
-use crate::distributed::protocol::BufWriter;
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::weighted_product;
+use crate::wire_buf::BufReader;
+use crate::wire_buf::BufWriter;
 
 #[derive(Clone, Copy, Debug)]
 struct Origin {

@@ -208,7 +208,7 @@ impl ReductionInput for PhysicalPlan {
     }
 }
 
-pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
+pub fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
     reduction::has_filter_or_reduction(plan)
 }
 
@@ -328,7 +328,7 @@ pub(crate) fn selectivity(
 
 /// Unfiltered rows of the scans below `plan`. Stage scheduling also prices the scans of
 /// blocking nodes.
-pub(crate) fn plan_base_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
+pub fn plan_base_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
     reduction::base_rows(plan, &CatalogStatsOverlay::new(catalog, None), false)
 }
 
@@ -336,6 +336,6 @@ pub(crate) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
     reduction::base_rows(plan, &CatalogStatsOverlay::new(catalog, None), true)
 }
 
-pub(crate) fn key_ndv(plan: &PhysicalPlan, id: ColumnId, catalog: &Catalog) -> Option<u64> {
+pub fn key_ndv(plan: &PhysicalPlan, id: ColumnId, catalog: &Catalog) -> Option<u64> {
     reduction::key_ndv(plan, id, &CatalogStatsOverlay::new(catalog, None))
 }

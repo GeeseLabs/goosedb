@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_exec::metrics::OperatorMetrics;
-use goose_exec::test_utils::ext::MemoryPoolTestExt;
 use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::operators::hash_agg::adaptive::AdaptiveState;
 use goose_exec::test_utils::operators::hash_agg::exec::compute_local_spill_threshold;

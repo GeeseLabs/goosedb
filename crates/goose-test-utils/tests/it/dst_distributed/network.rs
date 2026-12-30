@@ -28,9 +28,9 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use goose_distributed::WorkerNode;
+use goose_distributed::protocol::WireMessage;
 use goose_exec::ExecutionConfig;
-use goose_exec::WorkerNode;
-use goose_exec::distributed::protocol::WireMessage;
 use goose_vector::WorkerStorageProvider;
 use parking_lot::Condvar;
 use parking_lot::Mutex;

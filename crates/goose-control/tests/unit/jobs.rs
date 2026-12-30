@@ -988,7 +988,7 @@ async fn unattached_stream_releases_its_slot() {
 
 #[test]
 fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
-    use goose_exec::distributed::transport::RpcAuthToken;
+    use goose_distributed::transport::RpcAuthToken;
     use goose_io::workspace::WorkspaceSpec;
 
     let control = ControlPlane::new(Default::default());

@@ -1090,7 +1090,7 @@ impl HashJoinTable {
     }
 
     /// O(1) structural check returning `(original_right_key_col, key_data_type)` when this table
-    /// uses a single-integer lookup layout eligible for [`Self::unique_integer_key_col`].
+    /// uses a single-integer lookup layout eligible for `Self::unique_integer_key_col`.
     pub fn single_integer_key_col(&self) -> Option<(usize, DataType)> {
         let col = self.build_key_col?;
         let dt = self.index.as_ref()?.single_integer_type()?;

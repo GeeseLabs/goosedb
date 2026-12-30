@@ -13,7 +13,7 @@
 # limitations under the License.
 
 [package]
-description = "Synchronous morsel execution and distributed operators for Goose"
+description = "Pure local physical planning and morsel-driven vectorized execution kernel for Goose"
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
@@ -36,7 +36,6 @@ crossbeam-deque = { workspace = true }
 datasketches = { workspace = true, features = ["tdigest"] }
 exn = { workspace = true }
 fastant = { workspace = true }
-goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
@@ -59,7 +58,3 @@ tempfile = { workspace = true }
 harness = false
 name = "operators"
 required-features = ["bench-internals"]
-
-[[example]]
-name = "pull_shuffle_bench"
-required-features = ["test-utils"]

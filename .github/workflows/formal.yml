@@ -28,12 +28,12 @@ on:
       - "crates/goose-io/src/local_io.rs"
       - "crates/goose-io/src/shuffle_store.rs"
       - "crates/goose-exec/src/memory_pool.rs"
-      - "crates/goose-exec/src/distributed/shuffle_reservoir.rs"
-      - "crates/goose-exec/src/distributed/partition_store.rs"
-      - "crates/goose-exec/src/distributed/pull_stream.rs"
-      - "crates/goose-exec/src/distributed/cluster/stage_recovery.rs"
-      - "crates/goose-exec/src/distributed/cluster/coordinator.rs"
-      - "crates/goose-exec/tests/it/shuffle_reservoir.rs"
+      - "crates/goose-distributed/src/shuffle_reservoir.rs"
+      - "crates/goose-distributed/src/partition_store.rs"
+      - "crates/goose-distributed/src/pull_stream.rs"
+      - "crates/goose-distributed/src/cluster/stage_recovery.rs"
+      - "crates/goose-distributed/src/cluster/coordinator.rs"
+      - "crates/goose-distributed/tests/it/shuffle_reservoir.rs"
       - "crates/goose-control/src/lib.rs"
       - ".github/workflows/formal.yml"
   push:
@@ -50,12 +50,12 @@ on:
       - "crates/goose-io/src/local_io.rs"
       - "crates/goose-io/src/shuffle_store.rs"
       - "crates/goose-exec/src/memory_pool.rs"
-      - "crates/goose-exec/src/distributed/shuffle_reservoir.rs"
-      - "crates/goose-exec/src/distributed/partition_store.rs"
-      - "crates/goose-exec/src/distributed/pull_stream.rs"
-      - "crates/goose-exec/src/distributed/cluster/stage_recovery.rs"
-      - "crates/goose-exec/src/distributed/cluster/coordinator.rs"
-      - "crates/goose-exec/tests/it/shuffle_reservoir.rs"
+      - "crates/goose-distributed/src/shuffle_reservoir.rs"
+      - "crates/goose-distributed/src/partition_store.rs"
+      - "crates/goose-distributed/src/pull_stream.rs"
+      - "crates/goose-distributed/src/cluster/stage_recovery.rs"
+      - "crates/goose-distributed/src/cluster/coordinator.rs"
+      - "crates/goose-distributed/tests/it/shuffle_reservoir.rs"
       - "crates/goose-control/src/lib.rs"
       - ".github/workflows/formal.yml"
   workflow_dispatch:
@@ -145,7 +145,7 @@ jobs:
           TRACE_DIR="$(mktemp -d)"
           trap 'rm -rf "$TRACE_DIR"' EXIT
           GOOSE_LEAN_SHUFFLE_TRACE_DIR="$TRACE_DIR" \
-            cargo test --locked -p goose-exec --features test-utils --test it \
+            cargo test --locked -p goose-distributed --features test-utils --test it \
               shuffle_reservoir::dump_rust_shuffle_traces_for_lean_verifier -- --ignored --nocapture
 
           VERIFIER="formal/memory-protocol/.lake/build/bin/trace-verifier"

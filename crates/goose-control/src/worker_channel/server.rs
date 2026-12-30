@@ -18,14 +18,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::TUNNEL_FRAME_REPLY;
-use goose_exec::distributed::transport::TUNNEL_FRAME_REQUEST;
-use goose_exec::distributed::transport::TunnelSession;
-use goose_exec::distributed::transport::decode_tunnel_frame;
-use goose_exec::distributed::transport::dispatch_coordinator_tunnel_request;
-use goose_exec::distributed::transport::register_worker_tunnel;
-use goose_exec::distributed::transport::unregister_worker_tunnel;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::TUNNEL_FRAME_REPLY;
+use goose_distributed::transport::TUNNEL_FRAME_REQUEST;
+use goose_distributed::transport::TunnelSession;
+use goose_distributed::transport::decode_tunnel_frame;
+use goose_distributed::transport::dispatch_coordinator_tunnel_request;
+use goose_distributed::transport::register_worker_tunnel;
+use goose_distributed::transport::unregister_worker_tunnel;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -189,7 +189,7 @@ pub async fn accept_worker_channel_with_timeouts(
     let slots = if slot_capacity > 0 {
         slot_capacity
     } else {
-        goose_exec::distributed::worker_capacity(cpu_cores.max(1), None)
+        goose_distributed::worker_capacity(cpu_cores.max(1), None)
     };
 
     {

@@ -780,7 +780,6 @@ fn absorb_eval_scope_resize_releases_scope_bytes_on_untracked_or_cross_pool_mism
 
 #[test]
 fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
-    use goose_exec::test_utils::ext::MemoryReservationTestExt;
     use goose_exec::test_utils::operators::asof_join::Cursor;
     use goose_ir::BinaryOp;
     use goose_ir::col;

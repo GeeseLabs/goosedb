@@ -18,7 +18,7 @@ use api::flock::profile::NodeLimits;
 use api::flock::*;
 use goose_cli::test_utils as api;
 use goose_control::ControlPlane;
-use goose_exec::distributed::transport::RpcAuthToken;
+use goose_distributed::transport::RpcAuthToken;
 use goose_io::auth::generate_dev_token;
 use parking_lot::Mutex;
 

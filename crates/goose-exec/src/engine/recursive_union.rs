@@ -21,7 +21,6 @@ use std::sync::Arc;
 use goose_ir::Schema;
 
 use crate::ProfileOperatorKind as Kind;
-use crate::distributed::cluster::merge_profile_trees;
 use crate::engine::CteResults;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_node_stream;
@@ -29,6 +28,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
+use crate::metrics::merge_profile_trees;
 use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
 use crate::operators::distinct::SetResources;
