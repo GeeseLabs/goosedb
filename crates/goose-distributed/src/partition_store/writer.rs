@@ -625,7 +625,7 @@ impl ShuffleAttemptWriter {
                     start_offset,
                     end_offset,
                     items,
-                    host_ctx: GlobalContext::current(),
+                    host_ctx: Arc::clone(&self.store.host),
                     deadline: QueryDeadline::current(),
                 }),
                 _inflight_guard: InflightDrainGuard {
@@ -844,7 +844,8 @@ impl ShuffleAttemptWriter {
                 }
             });
 
-            let drain_pool = crate::DistributedGlobalContext::current().shuffle_drain_pool();
+            let drain_pool =
+                crate::DistributedGlobalContext::of(&self.store.host).shuffle_drain_pool();
             if let Err(err) = drain_pool.push(task) {
                 let (task, _) = err.into_item_and_wire_error("Shuffle drain pool");
                 task(true);

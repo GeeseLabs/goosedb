@@ -494,10 +494,6 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
     assert!(matches!(stream.poll_batch().unwrap(), Poll::Ready(None)));
 
     // Producer abort wakes a waiting pipelined consumer immediately with the exact error.
-    let writer_abort = store
-        .begin_pipelined_attempt(21, 2, 0, 1, None, cancelled.clone())
-        .unwrap();
-    let store_for_thread = store.clone();
     // Signal from the blocking fetch itself and freeze its deadline until the producer aborts.
     struct FetchClock(mpsc::Sender<()>);
     impl goose_ir::runtime::Clock for FetchClock {
@@ -507,11 +503,15 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
         }
     }
     let (waiting, ready) = mpsc::channel();
+    let host = goose_ir::GlobalContext::isolated()
+        .monotonic_clock(Arc::new(FetchClock(waiting)))
+        .build();
+    let store_abort = ShufflePartitionStore::new_for_host(host, pool.clone(), false);
+    let writer_abort = store_abort
+        .begin_pipelined_attempt(21, 2, 0, 1, None, cancelled.clone())
+        .unwrap();
+    let store_for_thread = store_abort.clone();
     let waiter = std::thread::spawn(move || {
-        let host = goose_ir::GlobalContext::isolated()
-            .monotonic_clock(Arc::new(FetchClock(waiting)))
-            .build();
-        let _guard = host.enter();
         store_for_thread.fetch_chunks(FetchChunkRequest {
             job_id: 21,
             exchange_id: 4,

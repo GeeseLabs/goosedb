@@ -953,6 +953,24 @@ impl PullShuffleStream {
         cancelled: Arc<AtomicBool>,
         config: PullShuffleConfig,
     ) -> Self {
+        let host = sources
+            .local
+            .as_ref()
+            .map(|(_, store)| Arc::clone(store.host()))
+            .unwrap_or_else(goose_exec::pool::active_driver_host);
+        Self::with_sources_for_host(host, job_id, slices, pool, sources, cancelled, config)
+    }
+
+    /// Creates a new hybrid pull stream bound to an explicit [`goose_ir::GlobalContext`].
+    pub fn with_sources_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        job_id: u64,
+        slices: Vec<PartitionByteSlice>,
+        pool: Arc<MemoryPool>,
+        sources: PullShuffleSources,
+        cancelled: Arc<AtomicBool>,
+        config: PullShuffleConfig,
+    ) -> Self {
         let PullShuffleSources {
             fetcher,
             local,
@@ -978,7 +996,7 @@ impl PullShuffleStream {
             && !config.preserve_order
             && !config.pipelined;
         let prefetch_pool =
-            use_prefetch.then(|| crate::DistributedGlobalContext::current().pull_prefetch_pool());
+            use_prefetch.then(|| crate::DistributedGlobalContext::of(&host).pull_prefetch_pool());
         let inner = Arc::new(PullInner {
             job_id,
             config,
@@ -1001,7 +1019,7 @@ impl PullShuffleStream {
             cv: Condvar::new(),
             signal: use_prefetch.then(|| Arc::new(goose_exec::pool::DriverSignal::default())),
             prefetch_pool,
-            host_context: goose_ir::GlobalContext::current(),
+            host_context: host,
             deadline: QueryDeadline::current(),
         });
 

@@ -65,8 +65,14 @@ pub struct ShuffleReservoirConfig {
 impl ShuffleReservoirConfig {
     /// Derives dual watermarks and bidirectionally scaled `(C_local, C_s3)` write slots from the
     /// worker's shuffle pool limit, effective host/cgroup CPU cores, and memory envelope.
+    #[cfg(feature = "test-utils")]
     pub fn for_host(pool_limit_bytes: usize) -> Self {
-        let host = GlobalContext::current();
+        let host = goose_exec::pool::active_driver_host();
+        Self::for_host_context(&host, pool_limit_bytes)
+    }
+
+    /// Derives dual watermarks and write slots from an explicit [`GlobalContext`].
+    pub fn for_host_context(host: &GlobalContext, pool_limit_bytes: usize) -> Self {
         let cores = host.available_parallelism().max(1);
         let host_mem = host.memory_capacity_bytes();
         let effective_mem = match (pool_limit_bytes == usize::MAX, host_mem) {
@@ -79,7 +85,7 @@ impl ShuffleReservoirConfig {
         let mem_local = (effective_mem / (64 << 20)).max(1);
         let local_slots = cpu_local.min(mem_local).max(1);
 
-        let io_cap = goose_vector::io_scheduler::HostIoScheduler::current()
+        let io_cap = goose_vector::io_scheduler::HostIoScheduler::current_for_host(host)
             .object_capacity()
             .div_ceil(2)
             .clamp(1, 128);
@@ -1058,6 +1064,7 @@ impl Drop for DrainSlotGuard {
 /// Shared worker-level synchronization wrapper over [`ShuffleReservoirCore`] tracking global
 /// bounded local/S3 write slots, dual-watermark drain state, and Prometheus gauges/counters.
 pub struct WorkerShuffleReservoir {
+    host: Arc<GlobalContext>,
     state: Mutex<ReservoirRuntimeState>,
     cv: Condvar,
     metrics: Arc<ShuffleReservoirMetrics>,
@@ -1086,8 +1093,13 @@ pub struct DrainSlotRequest {
 }
 
 impl WorkerShuffleReservoir {
-    pub fn new(cfg: ShuffleReservoirConfig, metrics: Arc<ShuffleReservoirMetrics>) -> Self {
+    pub fn new_for_host(
+        host: Arc<GlobalContext>,
+        cfg: ShuffleReservoirConfig,
+        metrics: Arc<ShuffleReservoirMetrics>,
+    ) -> Self {
         Self {
+            host,
             state: Mutex::new(ReservoirRuntimeState {
                 core: ShuffleReservoirCore::new(cfg, true, true, false),
                 local_disk_unhealthy_since_ns: None,
@@ -1166,7 +1178,7 @@ impl WorkerShuffleReservoir {
             from_hot,
             force_drain,
         } = req;
-        let now = GlobalContext::current().monotonic_ns();
+        let now = self.host.monotonic_ns();
         let mut st = self.state.lock();
         if !st.core.local_disk_healthy
             && st
@@ -1246,7 +1258,7 @@ impl WorkerShuffleReservoir {
     /// until the cooldown window elapses.
     #[cfg(feature = "test-utils")]
     pub fn mark_local_disk_failed(&self) {
-        let now = GlobalContext::current().monotonic_ns();
+        let now = self.host.monotonic_ns();
         let mut st = self.state.lock();
         st.core.local_disk_healthy = false;
         st.local_disk_unhealthy_since_ns = Some(now);
@@ -1260,8 +1272,7 @@ impl WorkerShuffleReservoir {
         outcome: SlotOutcome,
         pool_reserved_bytes: usize,
     ) {
-        let now = matches!(outcome, SlotOutcome::LocalDiskError)
-            .then(|| GlobalContext::current().monotonic_ns());
+        let now = matches!(outcome, SlotOutcome::LocalDiskError).then(|| self.host.monotonic_ns());
         let mut st = self.state.lock();
         st.core
             .release_drain_slot_runtime(route, block_bytes, outcome, pool_reserved_bytes);

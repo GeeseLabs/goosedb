@@ -474,7 +474,7 @@ pub(crate) fn start_stage_listener_with_data(
     } else {
         "goose-worker-listener"
     };
-    let context = goose_ir::GlobalContext::current();
+    let context = goose_exec::pool::active_driver_host();
     let thread = thread::Builder::new()
         .name(listener_name.into())
         .spawn(move || {
