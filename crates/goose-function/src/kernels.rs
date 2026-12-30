@@ -55,6 +55,7 @@ pub use cmp::eval_comparison_with_active;
 pub use cmp::eval_distinct;
 pub use cmp::eval_distinct_selection;
 pub use cmp::eval_is_null;
+pub use cmp::eval_is_null_with_active;
 pub(crate) use cmp::eval_not;
 pub use cmp::select_boolean;
 pub(crate) use cmp_words::eval_masked_words;
@@ -72,6 +73,8 @@ pub use goose_ir::types::canonicalize_f32_nan;
 pub use goose_ir::types::canonicalize_f64_nan;
 use goose_vector::bitmap::Bitmap;
 use goose_vector::bitmap::MutableBitmap;
+use goose_vector::bitmap::SelectedIter;
+use goose_vector::bitmap::SelectivityVector;
 use goose_vector::bitmap::combine_nulls;
 use goose_vector::buffer::MutableBuffer;
 use goose_vector::error::VectorError;
@@ -83,6 +86,8 @@ pub use hash::hash_key_column;
 pub use hash::hash_key_column_scoped;
 pub use hash::hash_key_row;
 pub use hash::hash_vector;
+
+use crate::vectorize::OutputRows;
 
 pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 
@@ -146,16 +151,26 @@ pub(crate) fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
             c.value()
         )));
     }
-    let FlatVector::Boolean { values, nulls } = vec.to_flat() else {
-        exn::bail!(VectorError::type_mismatch(format!(
-            "NOT requires Boolean, got {:?}",
-            vec.data_type()
-        )));
+    let negate = |flat: &FlatVector| match flat {
+        FlatVector::Boolean { values, nulls } => Some(FlatVector::Boolean {
+            values: values.bitwise_not(),
+            nulls: nulls.clone(),
+        }),
+        _ => None,
     };
-    Ok(Vector::Flat(FlatVector::Boolean {
-        values: values.bitwise_not(),
-        nulls,
-    }))
+    match vec {
+        Vector::Flat(f) => negate(f).map(Vector::Flat),
+        Vector::Dictionary(d) => negate(&d.values).map(|values| {
+            let mut result = d.clone();
+            result.values = values.into();
+            Vector::Dictionary(result)
+        }),
+        Vector::Constant(_) => unreachable!(),
+    }
+    .ok_or_else(|| {
+        VectorError::type_mismatch(format!("NOT requires Boolean, got {:?}", vec.data_type()))
+            .into()
+    })
 }
 
 pub(crate) fn reserve_string_scratch(
@@ -333,13 +348,17 @@ pub(crate) fn eval_string_upper_lower_with_active(
     if vec.data_type() != DataType::Utf8 {
         exn::bail!(VectorError::type_mismatch("Expected Utf8"));
     }
-    let mut builder = StringViewBuilder::try_with_capacity(len)?;
-    if let Vector::Flat(FlatVector::Utf8 {
-        views,
-        buffers,
-        nulls,
-        is_ascii: true,
-    }) = vec
+    let selected = active.cloned().map(SelectivityVector::from_bitmap);
+    let rows = OutputRows::new(len, selected.as_ref(), &DataType::Utf8);
+    rows.reserve_expansion(&DataType::Utf8)?;
+    let mut builder = StringViewBuilder::try_with_capacity(rows.capacity())?;
+    if rows.sparse().is_none()
+        && let Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+            is_ascii: true,
+        }) = vec
     {
         let views = views.as_slice();
         let valid = combine_nulls(nulls.as_ref(), active);
@@ -354,7 +373,11 @@ pub(crate) fn eval_string_upper_lower_with_active(
     }
     let mut scratch = String::new();
     let mut scratch_guard = EvalScratchGuard::default();
-    for row in 0..len {
+    let indices = rows.sparse().map_or(
+        SelectedIter::Range(0..len),
+        SelectivityVector::iter_selected,
+    );
+    for row in indices {
         if active.is_some_and(|mask| !mask.is_set(row)) {
             builder.append_null();
             continue;
@@ -392,7 +415,7 @@ pub(crate) fn eval_string_upper_lower_with_active(
         write_string_case_guarded(text, upper, &mut scratch, &mut scratch_guard)?;
         builder.try_append_str(&scratch)?;
     }
-    Ok(Vector::Flat(builder.finish()))
+    Ok(rows.finish(builder.finish()))
 }
 
 fn char_count(bytes: &[u8]) -> usize {
@@ -448,6 +471,30 @@ fn eval_byte_length(
         };
         let length = i32::try_from(length).map_err(|_| overflow())?;
         return Vector::new_constant(ScalarValue::Int32(length), len).with_active_rows(active);
+    }
+    if let Some(mask) = active
+        && mask.count_ones() <= len / 4
+    {
+        if vec.data_type() != DataType::Utf8 && !(octets && vec.data_type() == DataType::Binary) {
+            return Err(expected().into());
+        }
+        let mut out = MutableBuffer::zeroed(len);
+        let mut valid = MutableBitmap::new_all_unset(len);
+        for row in mask.iter_set_bits() {
+            if let Some(bytes) = cmp_words::byte_lane(vec, row) {
+                let n = if octets {
+                    bytes.len()
+                } else {
+                    char_count(bytes)
+                };
+                out[row] = i32::try_from(n).map_err(|_| overflow())?;
+                valid.set(row);
+            }
+        }
+        return Ok(Vector::Flat(FlatVector::Int32 {
+            values: out.freeze(),
+            nulls: Some(valid.freeze()),
+        }));
     }
     let Vector::Flat(flat) = vec else {
         // Preserve the flat Int32 result while avoiding repeated scans of shared dictionary

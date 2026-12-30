@@ -781,6 +781,9 @@ impl DagNode {
                 return if partial_active { 2 * bits } else { 0 };
             }
             Op::IsNull(negated) => {
+                if partial_active {
+                    return bits;
+                }
                 if !args[0].may_have_nulls() {
                     return 0;
                 }
@@ -957,7 +960,9 @@ impl DagNode {
                 (entry.eval)(entry.op, &args[0], active, ty).map_err(ExecError::from_function)?
             }
             Op::Binary(entry) => binary(entry, &args[0], &args[1], active, ty)?,
-            Op::IsNull(negated) => goose_function::eval_is_null(&args[0], *negated),
+            Op::IsNull(negated) => {
+                goose_function::kernels::eval_is_null_with_active(&args[0], *negated, active)
+            }
             Op::NullIfValidity(negated) => {
                 let valid = if let (Vector::Constant(left), Vector::Constant(right)) =
                     (&args[0], &args[1])

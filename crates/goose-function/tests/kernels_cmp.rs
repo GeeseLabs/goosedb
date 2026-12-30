@@ -1228,3 +1228,202 @@ fn predicate_selection_keeps_truth_separate_from_validity() {
     assert_eq!(cmp.len(), 64);
     assert!(cmp.is_null(0));
 }
+
+#[test]
+fn sliced_boolean_kernels_preserve_validity_without_decoding_whole_inputs() {
+    use goose_function::FuncRegistry;
+    use goose_function::kernels::eval_is_null_with_active;
+    use goose_ir::UnaryOp;
+
+    let len = 131;
+    let dt = DataType::Boolean;
+    let null = ScalarValue::Null(dt.clone());
+    let dict = Vector::from_dictionary(
+        AlignedBuffer::from_fn(len + 5, |i| (i % 3) as u32),
+        column(dt.clone(), &[true.into(), false.into(), null.clone()]),
+        Some(Bitmap::from_bools(
+            &(0..len + 5).map(|i| i % 7 != 0).collect::<Vec<_>>(),
+        )),
+    )
+    .unwrap();
+    let lhs = dict.slice(5, len);
+    let inputs = [
+        lhs.clone(),
+        dict.slice(1, len),
+        Vector::Flat(lhs.to_flat()),
+        Vector::new_constant(true.into(), len),
+        Vector::new_constant(false.into(), len),
+        Vector::new_null(dt.clone(), len),
+    ];
+    let flats = inputs.each_ref().map(|v| Vector::Flat(v.to_flat()));
+    let reg = FuncRegistry::get();
+    reset_dictionary_flatten_count();
+    for rows in [
+        SelectivityVector::all(len),
+        SelectivityVector::empty(len),
+        SelectivityVector::from_sorted_u32_indices(len, &[0, 1, 2, 63, 64, 65, 129, 130]),
+    ] {
+        let check = |result: Vector, reference: Vector| {
+            assert_eq!(result.len(), len);
+            for i in 0..len {
+                let expected = if rows.is_selected(i) {
+                    reference.get_scalar(i)
+                } else {
+                    null.clone()
+                };
+                assert_eq!(result.is_null(i), expected.is_null());
+                assert_eq!(result.get_scalar(i), expected);
+            }
+        };
+        for (l, lf) in inputs.iter().zip(&flats) {
+            for negated in [true, false] {
+                check(
+                    eval_is_null_with_active(l, negated, Some(&rows)),
+                    eval_is_null(lf, negated),
+                );
+            }
+            check(
+                reg.eval_unary(UnaryOp::Not, l, Some(&rows), &dt).unwrap(),
+                reg.eval_unary(UnaryOp::Not, lf, None, &dt).unwrap(),
+            );
+            for (r, rf) in inputs.iter().zip(&flats) {
+                for op in OPS.into_iter().chain([
+                    BinaryOp::And,
+                    BinaryOp::Or,
+                    BinaryOp::IsDistinctFrom,
+                    BinaryOp::IsNotDistinctFrom,
+                ]) {
+                    check(
+                        reg.eval_binary(op, l, r, Some(&rows), &dt).unwrap(),
+                        reg.eval_binary(op, lf, rf, None, &dt).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(dictionary_flatten_count(), 0);
+    assert!(matches!(
+        eval_is_null(&inputs[5], false),
+        Vector::Constant(_)
+    ));
+    assert!(matches!(
+        reg.eval_unary(UnaryOp::Not, &lhs, None, &dt).unwrap(),
+        Vector::Dictionary(_)
+    ));
+}
+
+#[test]
+fn sparse_callbacks_only_visit_selected_rows_in_input_order() {
+    use goose_function::FunctionError;
+    use goose_function::test_utils::vectorize_1_nullable_fallible;
+    use goose_function::test_utils::vectorize_2_fallible;
+    use goose_function::test_utils::vectorize_3_fallible;
+    use goose_vector::Int64;
+    use goose_vector::Int64Type;
+
+    let len = 137;
+    let indices = [1, 63, 64, 67, 136];
+    let rows = SelectivityVector::from_sorted_u32_indices(len, &indices);
+    let dict = Vector::from_dictionary(
+        AlignedBuffer::from_fn(len + 3, |i| match i {
+            4 | 139 => 1,
+            66 => 2,
+            67 => 3,
+            _ => 0,
+        }),
+        column(
+            DataType::Int64,
+            &[
+                0_i64.into(),
+                7_i64.into(),
+                3_i64.into(),
+                ScalarValue::Null(DataType::Int64),
+            ],
+        ),
+        Some(Bitmap::from_bools(
+            &(0..len + 3).map(|i| i != 70).collect::<Vec<_>>(),
+        )),
+    )
+    .unwrap()
+    .slice(3, len);
+    let flat = Vector::Flat(dict.to_flat());
+    let k = Vector::new_constant(10_i64.into(), len);
+    let c = k.view::<Int64Type>().unwrap();
+    for input in [&flat, &dict] {
+        let v = input.view::<Int64Type>().unwrap();
+        for active in [
+            &rows,
+            &SelectivityVector::from_bitmap(rows.clone().into_bitmap()),
+        ] {
+            let mut seen = Vec::new();
+            let unary = vectorize_1_nullable_fallible::<Int64Type, Int64Type, _>(
+                v,
+                Some(active),
+                (),
+                |x| {
+                    seen.push(x.map(|n| n.0));
+                    Ok(x)
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, [Some(7), Some(3), None, None, Some(7)]);
+            let checked = |x: Int64| {
+                if x.0 == 0 {
+                    exn::bail!(FunctionError::invalid_sql("inactive zero"));
+                }
+                Ok(x)
+            };
+            let binary = vectorize_2_fallible::<Int64Type, Int64Type, Int64Type, _>(
+                v,
+                c,
+                Some(active),
+                (),
+                |x, _| checked(x),
+            )
+            .unwrap();
+            let ternary = vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
+                v,
+                c,
+                v,
+                Some(active),
+                (),
+                |x, _, _| checked(x),
+            )
+            .unwrap();
+            let expected = flat.clone().with_active_rows(active.bitmap()).unwrap();
+            for out in [unary, binary, ternary] {
+                assert_eq!(out, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_byte_kernels_keep_shared_buffers_and_nulls() {
+    use goose_function::test_utils::eval_octet_length;
+    use goose_function::test_utils::eval_string_length_with_active;
+    use goose_function::test_utils::eval_string_upper_lower_with_active;
+
+    let input = dictionary(column(
+        DataType::Utf8,
+        &[
+            "".into(),
+            "long out-of-line Straße".into(),
+            "Σ".into(),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    ));
+    let flat = Vector::Flat(input.to_flat());
+    for pair in [[0, 1], [2, 3], [4, 5]] {
+        let rows = SelectivityVector::from_sorted_u32_indices(input.len(), &pair);
+        let mask = rows.bitmap();
+        let upper: fn(&Vector, Option<&Bitmap>) -> _ =
+            |v, active| eval_string_upper_lower_with_active(v, true, active);
+        for eval in [eval_string_length_with_active, eval_octet_length, upper] {
+            let expected = eval(&flat, None).unwrap().with_active_rows(mask).unwrap();
+            for v in [&flat, &input] {
+                assert_eq!(eval(v, mask).unwrap(), expected);
+            }
+        }
+    }
+}
