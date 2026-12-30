@@ -39,6 +39,7 @@ use goose_bench::suite::run_benchmark;
 use goose_bench::suite::save_baseline;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
+use goose_ir::GlobalContext;
 
 fn print_usage() {
     println!(
@@ -107,8 +108,10 @@ fn parse_u64_arg(s: &str) -> exn::Result<u64, BenchError> {
     }
 }
 
-fn parse_args() -> exn::Result<Option<(BenchConfig, Option<FastPathSet>)>, BenchError> {
-    let mut cfg = BenchConfig::default();
+fn parse_args(
+    host: &GlobalContext,
+) -> exn::Result<Option<(BenchConfig, Option<FastPathSet>)>, BenchError> {
+    let mut cfg = BenchConfig::for_host(host);
     let mut matrix = None;
     let mut explicit_rows = false;
     let mut explicit_iters = false;
@@ -222,7 +225,8 @@ fn run() -> exn::Result<ExitCode, BenchError> {
             ExitCode::FAILURE
         });
     }
-    let Some((cfg, matrix)) = parse_args()? else {
+    let host = GlobalContext::builder_from_host().build();
+    let Some((cfg, matrix)) = parse_args(&host)? else {
         return Ok(ExitCode::SUCCESS);
     };
     if let Some(paths) = matrix {

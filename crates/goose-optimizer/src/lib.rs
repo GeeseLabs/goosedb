@@ -324,18 +324,6 @@ const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
 const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
 
-fn verify_each_default() -> bool {
-    match GlobalContext::current()
-        .env_var("GOOSE_VERIFY_EACH_RULE")
-        .as_deref()
-        .map(str::trim)
-    {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-        _ => cfg!(debug_assertions),
-    }
-}
-
 impl Optimizer {
     pub fn new() -> Self {
         Self::for_worker_pool(1, 0)
@@ -372,9 +360,8 @@ impl Optimizer {
                 Box::new(RedundantElimination),
             ],
             max_iterations: 8,
-            verify_each: verify_each_default(),
+            verify_each: cfg!(debug_assertions),
         }
-        .with_env_rules()
     }
 
     pub fn with_rules(rules: Vec<Box<dyn OptimizerRule>>, max_iterations: usize) -> Self {
@@ -384,9 +371,8 @@ impl Optimizer {
             normalize_rules: Vec::new(),
             rules,
             max_iterations,
-            verify_each: verify_each_default(),
+            verify_each: cfg!(debug_assertions),
         }
-        .with_env_rules()
     }
 
     pub fn max_iterations(&self) -> usize {
@@ -442,8 +428,18 @@ impl Optimizer {
         self.with_disabled_rules([name.into()])
     }
 
-    fn with_env_rules(self) -> Self {
-        match GlobalContext::current().env_var("GOOSE_OPT_DISABLE") {
+    /// Applies `GOOSE_VERIFY_EACH_RULE` and `GOOSE_OPT_DISABLE` overrides from `host`.
+    pub fn with_host(mut self, host: &GlobalContext) -> Self {
+        match host
+            .env_var("GOOSE_VERIFY_EACH_RULE")
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.verify_each = true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.verify_each = false,
+            _ => {}
+        }
+        match host.env_var("GOOSE_OPT_DISABLE") {
             Some(names) => self.with_disabled_rules(names.split(',')),
             None => self,
         }

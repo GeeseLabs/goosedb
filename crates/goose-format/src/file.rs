@@ -865,6 +865,13 @@ impl<W> GooseFileWriter<W> {
     pub fn output(&self) -> &W {
         &self.out.inner
     }
+
+    /// Sets the maximum number of threads this writer may draw from the shared stripe-encoder
+    /// budget when flushing multi-column stripes (`>= 4,096` rows).
+    pub fn with_parallelism(mut self, parallelism: usize) -> Self {
+        self.stripes.set_parallelism(parallelism);
+        self
+    }
 }
 
 impl<W: Seek + Write> GooseFileWriter<W> {

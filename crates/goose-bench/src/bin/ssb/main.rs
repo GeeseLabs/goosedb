@@ -29,6 +29,7 @@ use goose_bench::write_json_pretty;
 use goose_exec::ExecutionConfig;
 use goose_exec::metrics::ExecutionProfile;
 use goose_exec::metrics::ExecutionProfileNode;
+use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_session::SessionContext;
 use goose_vector::RowVector;
@@ -179,9 +180,9 @@ pub(crate) struct Args {
     io_mode: IoBenchMode,
 }
 
-fn parse_args() -> exn::Result<Args, BenchError> {
+fn parse_args(host: &GlobalContext) -> exn::Result<Args, BenchError> {
     let mut sf = 1usize;
-    let mut threads = goose_ir::GlobalContext::current().available_parallelism();
+    let mut threads = host.available_parallelism();
     let mut data_dir: Option<PathBuf> = None;
     let mut row_group_size = 65_536usize;
     let mut morsel_size = 65_536usize;
@@ -289,7 +290,8 @@ fn parse_args() -> exn::Result<Args, BenchError> {
 }
 
 fn main() -> exn::Result<(), BenchError> {
-    let args = parse_args()?;
+    let host = GlobalContext::builder_from_host().build();
+    let args = parse_args(&host)?;
     let paths = ensure_ssb_dataset(
         &args.data_dir,
         args.sf,
@@ -302,7 +304,7 @@ fn main() -> exn::Result<(), BenchError> {
         return Ok(());
     }
 
-    let cfg = ExecutionConfig::default()
+    let cfg = ExecutionConfig::for_host(&host)
         .with_num_drivers(args.threads)
         .with_morsel_size(args.morsel_size)
         .with_batch_size(4_096);

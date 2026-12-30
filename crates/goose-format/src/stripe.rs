@@ -26,7 +26,6 @@ use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::Field;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::AlignedBuffer;
@@ -340,8 +339,9 @@ pub(crate) fn write_stripe(
     schema: &Schema,
     batch: &RowVector,
     options: &StripeOptions,
+    parallelism: usize,
 ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-    let budget = GlobalContext::current().available_parallelism();
+    let budget = parallelism.max(1);
     let want = if batch.num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.len() >= 2 {
         budget.min(schema.len())
     } else {
@@ -561,6 +561,7 @@ pub(crate) struct StripeWriter {
     pending_bytes: usize,
     widths: Vec<ColumnSize>,
     options: StripeOptions,
+    parallelism: usize,
 }
 
 impl StripeWriter {
@@ -572,7 +573,12 @@ impl StripeWriter {
             pending_bytes: 0,
             widths: vec![ColumnSize::default(); schema.len()],
             options,
+            parallelism: 1,
         }
+    }
+
+    pub(crate) fn set_parallelism(&mut self, parallelism: usize) {
+        self.parallelism = parallelism.max(1);
     }
 
     /// Estimated size of the rows buffered for the next stripe.
@@ -728,7 +734,8 @@ impl StripeWriter {
         if self.pending_rows > 0 {
             let batch = RowVector::concat(self.schema.clone(), &self.pending)
                 .map_err(IoError::from_vector)?;
-            let (stripe, hlls) = write_stripe(out, &self.schema, &batch, &self.options)?;
+            let (stripe, hlls) =
+                write_stripe(out, &self.schema, &batch, &self.options, self.parallelism)?;
             table.push_stripe(stripe, &hlls)?;
             self.pending.clear();
             self.pending_rows = 0;
@@ -765,7 +772,7 @@ pub(crate) mod test_utils {
         batch: &RowVector,
         options: &StripeOptions,
     ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-        crate::stripe::write_stripe(out, schema, batch, options)
+        crate::stripe::write_stripe(out, schema, batch, options, 1)
     }
 
     pub fn write_stripe_with_threads(

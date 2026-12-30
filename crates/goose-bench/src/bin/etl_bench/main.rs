@@ -29,6 +29,7 @@ use goose_bench::stats::median_f64;
 use goose_bench::write_json_pretty;
 use goose_exec::ExecutionConfig;
 use goose_io::discover_parquet_files;
+use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
@@ -132,13 +133,11 @@ struct Args {
     json_out: Option<PathBuf>,
 }
 
-fn parse_args() -> exn::Result<Args, BenchError> {
+fn parse_args(host: &GlobalContext) -> exn::Result<Args, BenchError> {
     let mut sf: usize = 1;
     let mut data_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut threads: usize = goose_ir::GlobalContext::current()
-        .available_parallelism()
-        .min(16);
+    let mut threads: usize = host.available_parallelism().min(16);
     let mut morsel_size: usize = 65_536;
     let mut query_runs: usize = 3;
     let mut keep_out = false;
@@ -276,10 +275,11 @@ struct FullEtlBenchReport {
 }
 
 fn main() -> exn::Result<(), BenchError> {
-    let args = parse_args()?;
+    let host = GlobalContext::builder_from_host().build();
+    let args = parse_args(&host)?;
     let guard = TempDirGuard::new(args.out_dir.clone(), args.keep_out)?;
 
-    let cfg = ExecutionConfig::default()
+    let cfg = ExecutionConfig::for_host(&host)
         .with_num_drivers(args.threads)
         .with_morsel_size(args.morsel_size)
         .with_batch_size(4_096);

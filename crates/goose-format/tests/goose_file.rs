@@ -804,4 +804,23 @@ fn large_page_rows_fsst_sub_blocks_stay_compressed() {
     let view = GooseFileView::open_bytes(&bytes_64k).unwrap();
     view.validate_all_stripes().unwrap();
     assert_eq!(view.options.page_rows, Some(65_536));
+
+    // Explicit encode parallelism produces byte-identical stripes across multi-column >= 4K
+    // batches.
+    let multi_schema = sample_schema();
+    let multi_batch = make_batch(&multi_schema, 0, 4_096);
+    let encode_parallel = |parallelism: usize| {
+        let mut writer = GooseFileWriter::new_stream(
+            Vec::new(),
+            &multi_schema,
+            WriteOptions::default(),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .unwrap()
+        .with_parallelism(parallelism);
+        writer.write_batch(&multi_batch).unwrap();
+        writer.finish().unwrap().0
+    };
+    assert_eq!(encode_parallel(1), encode_parallel(4));
 }
