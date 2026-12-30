@@ -85,7 +85,6 @@ fn io_requests_keep_distinct_tenants_across_polls_and_tasks() {
     use goose_ir::TenantTag;
 
     let tag = TenantTag::new("io/request", 750).unwrap();
-    let _ambient = tag.enter();
     let request = IoRequestContext::capture();
     assert_eq!(request.tenant(), &TenantTag::default());
 

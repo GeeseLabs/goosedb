@@ -153,8 +153,6 @@ pub(super) fn spawn_auto_compact(
 ) -> tokio::task::JoinHandle<()> {
     let interval = Duration::from_secs(interval_secs.max(1));
     tokio::spawn(async move {
-        let maintain_tenant = goose_control::WorkloadClass::Maintain
-            .scheduling_tenant(&goose_ir::TenantTag::default());
         loop {
             tokio::select! {
                 biased;
@@ -171,10 +169,7 @@ pub(super) fn spawn_auto_compact(
                     {
                         continue;
                     }
-                    if let Err(error) = maintain_tenant
-                        .clone()
-                        .scope(control.auto_compact_if_idle())
-                        .await
+                    if let Err(error) = control.auto_compact_if_idle().await
                         && !control.is_draining()
                     {
                         log::warn!("Auto-compact task failed: {error}");

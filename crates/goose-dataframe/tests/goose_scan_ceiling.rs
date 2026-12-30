@@ -412,12 +412,12 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         let exp = expected_payload.clone();
         let q_handle = s.spawn(|| {
             let _h = host2.enter();
-            let _t = TenantTag::new("scan_tenant", 100).unwrap().enter();
             let mut ctx = SessionContext::with_config(ExecutionConfig {
                 num_drivers: 1,
                 batch_size: 128,
                 ..ExecutionConfig::default()
-            });
+            })
+            .with_tenant(TenantTag::new("scan_tenant", 100).unwrap());
             ctx.register_table("t", Arc::new(src2));
             let got = collect_rows(&ctx, "SELECT payload FROM t WHERE k = 42000");
             assert_eq!(got, vec![vec![exp]]);
@@ -426,16 +426,17 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         p2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let _h = host2.enter();
-        let _t = TenantTag::new("peer_tenant", 300).unwrap().enter();
-        MorselThreadPool::global().scope(1, &|_| {
-            let name = std::thread::current().name().unwrap_or("").to_owned();
-            assert!(
-                name.starts_with("goose-worker-"),
-                "unexpected thread {name}"
-            );
-            peer_ran.store(true, Ordering::Release);
-            phase2_gate.open();
-        });
+        MorselThreadPool::global()
+            .for_tenant(&TenantTag::new("peer_tenant", 300).unwrap())
+            .scope(1, &|_| {
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                assert!(
+                    name.starts_with("goose-worker-"),
+                    "unexpected thread {name}"
+                );
+                peer_ran.store(true, Ordering::Release);
+                phase2_gate.open();
+            });
 
         q_handle.join().unwrap();
     });

@@ -117,7 +117,6 @@ fn suspended_parent_driver_drops_out_of_runnable_demand() {
     // Directly submitted worker scopes also own a slot, without a thread-local override.
     let parent = goose_ir::TenantTag::new("parent", 1).unwrap();
     let child = goose_ir::TenantTag::new("child", 1).unwrap();
-    let _unrelated = child.enter();
     pool.for_tenant(&parent).scope(1, &|_| {
         pool.for_tenant(&child).scope(1, &|_| {
             let usage = pool.worker_usage();

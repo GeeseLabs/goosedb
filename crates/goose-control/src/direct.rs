@@ -92,9 +92,6 @@ impl ControlPlane {
         let control = self.clone();
         spawn_blocking(move || {
             let _context = control.global.enter();
-            let _maintain = WorkloadClass::Maintain
-                .scheduling_tenant(&control.tenant())
-                .enter();
             let busy = || {
                 control.is_draining()
                     || control.cluster.active_queries() > 0

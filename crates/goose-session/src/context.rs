@@ -571,10 +571,9 @@ impl SessionContext {
         &self.tenant
     }
 
-    // Bridge the explicit identity to host and scheduler operations, including
-    // when a default session runs on a thread serving another tenant.
+    // Bridge the explicit host identity to operations on this session.
     pub fn enter_context(&self) -> impl Sized + use<> {
-        (self.global.enter(), self.tenant.enter())
+        self.global.enter()
     }
 
     /// Uses explicit host inputs for subsequent operations on this session.

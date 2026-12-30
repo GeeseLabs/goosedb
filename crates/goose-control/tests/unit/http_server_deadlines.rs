@@ -437,7 +437,6 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
             .iter()
             .all(|r| r.active_queries == 0)
     );
-    let _ambient = b.enter();
     assert_eq!(control.tenant(), goose_ir::TenantTag::default());
     let default = ctrl.with_tenant(goose_ir::TenantTag::default());
     default.execute_sql("SELECT 1", None).unwrap();

@@ -25,7 +25,6 @@ use goose_io::ArrowArrayStream;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::TenantTag;
 use goose_session::PlannedQuery;
 use goose_session::QueryExecution;
 use goose_session::RecordBatchStream;
@@ -335,7 +334,6 @@ impl Session {
             }
             *current = state.clone();
         }
-        let tenant = session.tenant().clone();
         state.set_phase(QueryPhase::Planning);
         let _scan = state.scans.enter();
         let mut query = QueryContext::begin(&session, self, &state, tables);
@@ -361,7 +359,6 @@ impl Session {
         *state.stream.lock() = Some(stream);
         Ok(QueryStream {
             schema,
-            tenant,
             pool: query
                 .execution
                 .query_pool
@@ -530,7 +527,6 @@ fn bind_params<'a>(
 
 pub struct QueryStream {
     pub(crate) tracks_progress: bool,
-    pub(crate) tenant: TenantTag,
     pub(crate) pool: Arc<goose_exec::MemoryPool>,
     pub(crate) schema: Schema,
     pub(crate) finished: bool,
@@ -646,7 +642,6 @@ impl Iterator for QueryStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         let _scope = self.db.global.enter();
-        let _tenant = self.tenant.enter();
         if self.finished {
             return None;
         }
