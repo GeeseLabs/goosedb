@@ -397,9 +397,8 @@ impl ControlPlane {
         } else {
             options
         };
-        let _maintain_scope = WorkloadClass::Maintain
-            .scheduling_tenant(&goose_ir::TenantTag::current())
-            .enter();
+        let tenant = WorkloadClass::Maintain.scheduling_tenant(&self.tenant());
+        let _maintain_scope = tenant.enter();
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
             && !catalog::is_relative_local_sink(&target.location);
@@ -413,7 +412,7 @@ impl ControlPlane {
         let _auth = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
         let execute = |workers: &[String], committed: &mut bool| {
             goose_dataframe::context::optimize::execute_optimize_target_with_cancel(
-                target, options, workers, threads, cancel, committed,
+                target, options, workers, threads, &tenant, cancel, committed,
             )
             .map_err(ControlError::from_dataframe)
         };

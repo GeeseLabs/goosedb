@@ -409,7 +409,7 @@ impl Database {
         ctx = ctx.with_session_read_only(opts.read_only);
         let restricted = ctx.is_restricted_runtime();
         if let Some(n) = opts.num_threads {
-            ctx.config = ctx.config.with_num_drivers(n);
+            ctx.config.num_drivers = n.max(1);
         }
         if let Some(bytes) = opts.memory_limit_bytes {
             ctx.config.memory_limit_bytes = Some(bytes);

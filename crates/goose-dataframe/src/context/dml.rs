@@ -152,13 +152,11 @@ pub struct DmlOutcome {
 struct TempCatalogGuard<'a> {
     ctx: &'a mut SessionContext,
     aliases: Vec<String>,
-    previous_pool: Option<Arc<MemoryPool>>,
 }
 
 impl<'a> TempCatalogGuard<'a> {
     fn new(ctx: &'a mut SessionContext) -> Self {
         Self {
-            previous_pool: ctx.query_pool.clone(),
             ctx,
             aliases: Vec::new(),
         }
@@ -175,7 +173,6 @@ impl Drop for TempCatalogGuard<'_> {
         for alias in self.aliases.drain(..) {
             self.ctx.catalog.remove(&alias);
         }
-        self.ctx.query_pool = self.previous_pool.take();
         self.ctx.flush_pending_tables();
     }
 }
@@ -391,9 +388,9 @@ impl SessionContext {
         Ok(outcome.output)
     }
 
-    /// Executes a bound `DELETE` or `UPDATE` (or its `EXPLAIN`) honoring `self.cancel_flag`
-    /// without mutating existing catalog registrations; callers commit-refresh their own catalog
-    /// when `outcome.committed` is true.
+    /// Executes a bound `DELETE` or `UPDATE` (or its `EXPLAIN`) honoring
+    /// `self.execution.cancel_flag` without mutating existing catalog registrations; callers
+    /// commit-refresh their own catalog when `outcome.committed` is true.
     ///
     /// When an intervening pure-physical `replace` (`OPTIMIZE`) compacts a targeted data file
     /// between the locator scan and commit, transparently refreshes the target snapshot and
@@ -420,6 +417,7 @@ impl SessionContext {
         let mut plan = Some(plan);
         for attempt in 0..max_attempts {
             if self
+                .execution
                 .cancel_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -626,9 +624,9 @@ impl SessionContext {
         } else {
             None
         };
-        let _deadline = self.config.query_deadline.enter();
+        let _deadline = self.deadline().enter();
         let mut budget = goose_vector::ScanByteBudget::current();
-        if let Some(cancel) = &self.cancel_flag {
+        if let Some(cancel) = &self.execution.cancel_flag {
             budget = budget.with_cancellation(cancel.clone());
         }
         let _budget = budget.enter();
@@ -670,12 +668,12 @@ impl SessionContext {
                 .available_parallelism()
                 .max(1),
         );
-        let pool = guard.ctx.query_pool.clone().unwrap_or_else(|| {
+        let pool = guard.ctx.execution.query_pool.clone().unwrap_or_else(|| {
             config
                 .memory_limit_bytes
                 .map_or_else(MemoryPool::unbounded, MemoryPool::new)
         });
-        guard.ctx.query_pool = Some(pool.clone());
+        let scan_pool = pool.clone();
         let memory = SinkMemoryReservations {
             target_work_bytes: (pool.limit_bytes() / drivers / 8).clamp(64 << 10, 8 << 20),
             create: Arc::new(move || {
@@ -699,7 +697,7 @@ impl SessionContext {
             plan: rewritten_plan,
             sink: None,
         }
-        .execute_stream()?;
+        .execute_stream(Some(scan_pool))?;
         drop(guard);
         let mut writer = staging_meta
             .as_ref()
@@ -847,6 +845,7 @@ impl SessionContext {
             None => (Vec::new(), None),
         };
         if self
+            .execution
             .cancel_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))

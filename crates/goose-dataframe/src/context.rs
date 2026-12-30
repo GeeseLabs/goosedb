@@ -199,7 +199,55 @@ enum TableStorageOwnership {
 type CatalogFilter = dyn Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Send + Sync;
 type FileSnapshotCache = HashMap<String, (u64, Arc<dyn TableSource>)>;
 
-pub struct SessionContext {
+type Sources = HashMap<String, Arc<dyn TableSource>>;
+
+/// Both the current catalog and the inherited names can pin a registration
+/// snapshot. A mutable catalog operation detaches only the map it updates.
+#[derive(Default)]
+struct Catalog(Arc<Sources>);
+
+impl Catalog {
+    fn share(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::ops::Deref for Catalog {
+    type Target = Sources;
+
+    fn deref(&self) -> &Sources {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Catalog {
+    fn deref_mut(&mut self) -> &mut Sources {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a Catalog {
+    type Item = (&'a String, &'a Arc<dyn TableSource>);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, Arc<dyn TableSource>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Catalog {
+    type Item = (String, Arc<dyn TableSource>);
+    type IntoIter = std::collections::hash_map::IntoIter<String, Arc<dyn TableSource>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+/// Session settings and registrations are shared until a catalog or setting changes.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SessionSnapshot {
     write_origin: goose_ir::WriteOriginWire,
     commit_idempotency_key: Option<String>,
     catalog_filter: Option<Arc<CatalogFilter>>,
@@ -208,28 +256,9 @@ pub struct SessionContext {
     tenant: goose_ir::TenantTag,
     global: Arc<goose_ir::GlobalContext>,
     pub(crate) config: ExecutionConfig,
-    pub(crate) query_pool: Option<Arc<goose_exec::MemoryPool>>,
-    pub(crate) spill_account: Option<Arc<goose_io::QuerySpillAccount>>,
-    pub(crate) cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    catalog: HashMap<String, Arc<dyn TableSource>>,
-    inherited_tables: HashMap<String, Arc<dyn TableSource>>,
-    catalog_revision: u64,
-    inherited_revision: Option<u64>,
-    // The baseline indexes the latest commit per location. Sessions need only
-    // a cursor and the destinations committed during the current statement.
-    storage_revisions: registration::StorageRevisions,
-    // Prepared writes run through &self. Until the next mutable catalog update,
-    // None hides a stale reader and Some supplies the new reader and sink together.
-    pending_tables: parking_lot::RwLock<HashMap<String, Option<registration::CommittedTable>>>,
+    pub(crate) catalog_revision: u64,
     storage_revision: u64,
-    committed_locations: Option<parking_lot::Mutex<Vec<String>>>,
     pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
-    // Statement readers overlay registrations without changing ownership or sink bindings.
-    file_snapshots: parking_lot::RwLock<FileSnapshotCache>,
-    adhoc_sources: parking_lot::RwLock<HashMap<String, Arc<dyn TableSource>>>,
-    // Statement in which each cached mounted catalog table last matched its catalog pointer.
-    adhoc_checked: parking_lot::Mutex<HashMap<String, u64>>,
-    statement_epoch: std::sync::atomic::AtomicU64,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
     location_policy: goose_io::LocationPolicy,
     max_recursion_ceiling: Option<u64>,
@@ -245,8 +274,73 @@ pub struct SessionContext {
     workspace_baseline: Option<Arc<RuntimeContext>>,
     spill_dir: Option<PathBuf>,
     remote_spill_uri: Option<String>,
-    optimizer: Optimizer,
+    optimizer: Arc<Optimizer>,
     filter_samples: Arc<filter_sample::FilterSampleCache>,
+}
+
+/// Execution inputs shared by the statements of one request. The physical
+/// stream retains only these inputs and the sources referenced by its plan.
+#[derive(Clone, Default)]
+pub(crate) struct QueryExecution {
+    pub(crate) query_pool: Option<Arc<goose_exec::MemoryPool>>,
+    spill_account: Option<Arc<goose_io::QuerySpillAccount>>,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) scan_byte_budget: Option<goose_vector::ScanByteBudget>,
+    pub(crate) query_deadline: goose_vector::QueryDeadline,
+    pub(crate) query_hash: Option<String>,
+}
+
+impl QueryExecution {
+    fn for_session(config: &ExecutionConfig) -> Self {
+        Self {
+            query_hash: config.query_hash.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn flow_enabled() -> bool {
+        match goose_exec::flow::resolve_config_checked() {
+            goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => true,
+            goose_exec::flow::FlowSampleConfigResolution::Disabled => false,
+            goose_exec::flow::FlowSampleConfigResolution::Invalid(msg) => {
+                goose_io::execution_log::warn_message("flow_sampling_disabled", &msg);
+                false
+            }
+        }
+    }
+}
+
+/// A provider for binding and execution. A statement view shares the session
+/// snapshot and starts with empty reader caches and its own execution inputs.
+pub struct SessionContext {
+    snapshot: Arc<SessionSnapshot>,
+    pub(crate) execution: QueryExecution,
+    inherited_revision: Option<u64>,
+    catalog: Catalog,
+    inherited_tables: Catalog,
+    // Only the database baseline indexes commits by location.
+    storage_revisions: registration::StorageRevisions,
+    committed_locations: Option<parking_lot::Mutex<Vec<String>>>,
+    // Prepared writes through &self overlay registrations until the next catalog update.
+    pending_tables: parking_lot::RwLock<HashMap<String, Option<registration::CommittedTable>>>,
+    file_snapshots: parking_lot::RwLock<FileSnapshotCache>,
+    adhoc_sources: parking_lot::RwLock<HashMap<String, Arc<dyn TableSource>>>,
+    adhoc_checked: parking_lot::Mutex<HashMap<String, u64>>,
+    statement_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl std::ops::Deref for SessionContext {
+    type Target = SessionSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
+impl std::ops::DerefMut for SessionContext {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.snapshot)
+    }
 }
 
 impl Default for SessionContext {
@@ -293,7 +387,7 @@ impl SessionContext {
         let optimizer = Self::optimizer_for(&config);
         let global = goose_ir::GlobalContext::current();
         global.extension_or_init(|_| FLOW_SINK);
-        Self {
+        let snapshot = Arc::new(SessionSnapshot {
             catalog_filter: None,
             catalog_suggestions: true,
             caller: None,
@@ -301,22 +395,9 @@ impl SessionContext {
             filter_samples: Arc::default(),
             global,
             config,
-            query_pool: None,
-            spill_account: None,
-            cancel_flag: None,
-            catalog: HashMap::new(),
-            inherited_tables: HashMap::new(),
             catalog_revision: 0,
-            inherited_revision: None,
-            storage_revisions: Default::default(),
-            pending_tables: Default::default(),
             storage_revision: 0,
-            committed_locations: None,
             format_registry: Arc::default(),
-            file_snapshots: Default::default(),
-            adhoc_sources: parking_lot::RwLock::new(HashMap::new()),
-            adhoc_checked: Default::default(),
-            statement_epoch: Default::default(),
             default_storage_credentials: Default::default(),
             location_policy: Default::default(),
             max_recursion_ceiling: None,
@@ -333,8 +414,103 @@ impl SessionContext {
             workspace_baseline: None,
             spill_dir: None,
             remote_spill_uri: None,
-            optimizer,
+            optimizer: Arc::new(optimizer),
+        });
+        let execution = QueryExecution::for_session(&snapshot.config);
+        Self::from_snapshot(snapshot, execution, Catalog::default(), Catalog::default())
+    }
+
+    fn from_snapshot(
+        snapshot: Arc<SessionSnapshot>,
+        execution: QueryExecution,
+        catalog: Catalog,
+        inherited_tables: Catalog,
+    ) -> Self {
+        Self {
+            snapshot,
+            execution,
+            catalog,
+            inherited_revision: None,
+            inherited_tables,
+            storage_revisions: Default::default(),
+            committed_locations: None,
+            pending_tables: Default::default(),
+            file_snapshots: Default::default(),
+            adhoc_sources: Default::default(),
+            adhoc_checked: Default::default(),
+            statement_epoch: Default::default(),
         }
+    }
+
+    fn scan_budget(&self) -> &goose_vector::ScanByteBudget {
+        self.execution
+            .scan_byte_budget
+            .as_ref()
+            .unwrap_or(&self.config.scan_byte_budget)
+    }
+
+    fn deadline(&self) -> goose_vector::QueryDeadline {
+        goose_vector::QueryDeadline::earliest(
+            self.config.query_deadline,
+            self.execution.query_deadline,
+        )
+    }
+
+    pub(crate) fn query_execution(
+        &self,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        scans: goose_vector::ScanByteBudget,
+    ) -> QueryExecution {
+        let pool = self.config.memory_limit_bytes.map_or_else(
+            goose_exec::MemoryPool::unbounded,
+            goose_exec::MemoryPool::new,
+        );
+        let spill_account =
+            (self.spill_dir.is_some() || self.remote_spill_uri.is_some()).then(|| {
+                goose_io::IoGlobalContext::current()
+                    .spill_governor()
+                    .open_query(Some(cancel.clone()))
+            });
+        QueryExecution {
+            query_pool: Some(pool),
+            spill_account,
+            cancel_flag: Some(cancel),
+            scan_byte_budget: Some(scans),
+            query_deadline: goose_vector::QueryDeadline::current(),
+            query_hash: None,
+        }
+    }
+
+    pub(crate) fn statement_context(&self, query: QueryExecution) -> Self {
+        let mut ctx = Self::from_snapshot(
+            self.snapshot.clone(),
+            query,
+            self.catalog.share(),
+            self.inherited_tables.share(),
+        );
+        ctx.inherited_revision = self.inherited_revision;
+        ctx
+    }
+
+    pub(crate) fn execute_and_publish<T>(
+        &mut self,
+        mut statement: Self,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        statement.committed_locations = self.committed_locations.take();
+        let result = run(&mut statement);
+        // Even a failed write can have committed storage or invalidated readers.
+        if !Arc::ptr_eq(&self.snapshot, &statement.snapshot) {
+            self.file_snapshots.get_mut().clear();
+            self.clear_adhoc_sources();
+        }
+        self.inherited_revision = statement.inherited_revision;
+        self.committed_locations = statement.committed_locations;
+        self.snapshot = statement.snapshot;
+        self.catalog = statement.catalog;
+        self.inherited_tables = statement.inherited_tables;
+        self.pending_tables = statement.pending_tables;
+        result
     }
 
     /// Filter SQL metadata and resolved mount locations. The final argument
@@ -402,16 +578,10 @@ impl SessionContext {
         &self.tenant
     }
 
-    pub(crate) fn enter_context(
-        &self,
-    ) -> (
-        goose_ir::GlobalContextGuard,
-        Option<goose_ir::tenant::TenantScope>,
-    ) {
-        (
-            self.global.enter(),
-            (!self.tenant.is_default()).then(|| self.tenant.enter()),
-        )
+    // Bridge the explicit identity to host and scheduler operations, including
+    // when a default session runs on a thread serving another tenant.
+    pub(crate) fn enter_context(&self) -> impl Sized + use<> {
+        (self.global.enter(), self.tenant.enter())
     }
 
     /// Uses explicit host inputs for subsequent operations on this session.
@@ -459,50 +629,11 @@ impl SessionContext {
 
     /// Clones registered tables and settings for an isolated request or connection.
     pub fn fork(&self) -> Self {
-        let mut fork = Self {
-            catalog_filter: self.catalog_filter.clone(),
-            catalog_suggestions: self.catalog_suggestions,
-            caller: self.caller.clone(),
-            tenant: self.tenant.clone(),
-            global: self.global.clone(),
-            config: self.config.clone(),
-            query_pool: None,
-            spill_account: None,
-            cancel_flag: None,
-            catalog: self.catalog.clone(),
-            inherited_tables: Default::default(),
-            catalog_revision: self.catalog_revision,
-            inherited_revision: Some(self.catalog_revision),
-            storage_revisions: Default::default(),
-            pending_tables: self.pending_tables.read().clone().into(),
-            storage_revision: self.storage_revision,
-            committed_locations: None,
-            format_registry: Arc::clone(&self.format_registry),
-            file_snapshots: Default::default(),
-            adhoc_sources: Default::default(),
-            adhoc_checked: Default::default(),
-            statement_epoch: Default::default(),
-            default_storage_credentials: self.default_storage_credentials.clone(),
-            location_policy: self.location_policy.clone(),
-            max_recursion_ceiling: self.max_recursion_ceiling,
-            sink_targets: self.sink_targets.clone(),
-            sink_origins: self.sink_origins.clone(),
-            table_storage: self.table_storage.clone(),
-            stdin_buffer: self.stdin_buffer.clone(),
-            read_only: self.read_only,
-            sandbox: self.sandbox,
-            runtime: self.runtime.clone(),
-            write_origin: self.write_origin.clone(),
-            commit_idempotency_key: self.commit_idempotency_key.clone(),
-            restricted_runtime: self.restricted_runtime,
-            workspace_baseline: self.workspace_baseline.clone(),
-            spill_dir: self.spill_dir.clone(),
-            remote_spill_uri: self.remote_spill_uri.clone(),
-            optimizer: Self::optimizer_for(&self.config),
-            filter_samples: Arc::clone(&self.filter_samples),
-        };
+        let mut fork = self.statement_context(QueryExecution::for_session(&self.config));
+        fork.inherited_revision = Some(self.catalog_revision);
+        *fork.pending_tables.get_mut() = self.pending_tables.read().clone();
         fork.flush_pending_tables();
-        fork.inherited_tables.clone_from(&fork.catalog);
+        fork.inherited_tables = fork.catalog.share();
         fork
     }
 
@@ -519,15 +650,14 @@ impl SessionContext {
     #[doc(hidden)]
     pub fn fork_for_discovery(&self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let mut session = self.fork();
-        session.query_pool = self.query_pool.clone();
-        session.spill_account = self.spill_account.clone();
-        let _deadline = self.config.query_deadline.enter();
-        session.config.query_deadline = goose_vector::QueryDeadline::current();
+        session.execution = self.execution.clone();
+        let _deadline = self.deadline().enter();
+        session.execution.query_deadline = goose_vector::QueryDeadline::current();
         if let Some(budget) = goose_vector::ScanByteBudget::current_entered() {
-            session.config.scan_byte_budget =
-                budget.with_parent_limits(None, &[&self.config.scan_byte_budget]);
+            session.execution.scan_byte_budget =
+                Some(budget.with_parent_limits(None, &[self.scan_budget()]));
         }
-        session.cancel_flag = cancel.or_else(|| self.cancel_flag.clone());
+        session.execution.cancel_flag = cancel.or_else(|| self.execution.cancel_flag.clone());
         session
     }
 

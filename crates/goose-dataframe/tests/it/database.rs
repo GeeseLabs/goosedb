@@ -116,6 +116,37 @@ fn streams_on_one_session_have_independent_lifetimes() {
 }
 
 #[test]
+fn lazy_stream_pins_only_its_bound_sources() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    let register = |name, value| {
+        let schema = Arc::new(Schema::new(vec![Field::non_null("x", DataType::Int64)]));
+        let owner = Arc::downgrade(&schema);
+        let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(value)]).unwrap();
+        session
+            .register(name, [RowVector::new(schema, vec![column]).unwrap()])
+            .unwrap();
+        owner
+    };
+    let unused = register("unused", 1);
+    register("bound", 2);
+    let pending = session.query("SELECT x FROM bound", &[]).unwrap();
+    assert!(unused.upgrade().is_some());
+    register("unused", 3);
+    register("bound", 4);
+    assert!(unused.upgrade().is_none());
+    assert_eq!(
+        rows(&session, "SELECT x FROM bound"),
+        [[ScalarValue::Int64(4)]]
+    );
+    drop(session);
+    assert_eq!(
+        pending.collect_with_profile().unwrap().0[0].get_row(0),
+        [ScalarValue::Int64(2)]
+    );
+}
+
+#[test]
 fn missing_tables_suggest_visible_neighbors() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let s = db.session(Default::default()).unwrap();
@@ -780,14 +811,14 @@ fn table_budget_follows_catalog_changes() {
         .unwrap();
     assert_eq!(s.progress().phase, "idle");
     assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
-    rows(
-        &s,
-        "CREATE TEMP TABLE kept AS SELECT * FROM sample.tpch.nation",
-    );
+    assert!(s.execute_sql_script(
+        "CREATE TEMP TABLE kept AS SELECT * FROM sample.tpch.nation; SELECT * FROM missing_table",
+    ).is_err());
+    assert_eq!(s.progress().phase, "failed");
     let retained = s.remaining_table_bytes_for_test().unwrap();
     assert!(retained < limit, "{retained}");
-    assert_eq!(s.progress().phase, "succeeded");
     rows(&s, "DROP TABLE kept");
+    assert_eq!(s.progress().phase, "succeeded");
     assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
     assert!(s.query("SELECT * FROM missing_table", &[]).is_err());
     assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));

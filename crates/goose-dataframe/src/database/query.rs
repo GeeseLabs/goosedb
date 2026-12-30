@@ -41,6 +41,7 @@ use super::Session;
 use super::TableBudget;
 use super::placement;
 use crate::DataFrameError;
+use crate::context::QueryExecution;
 use crate::context::SessionContext;
 use crate::context::SqlOutput;
 use crate::stream::PlannedQuery;
@@ -201,36 +202,45 @@ impl QueryState {
     }
 }
 
-struct QuerySetup<'a> {
-    ctx: &'a mut SessionContext,
+/// A generation of execution resources and bindings. Only durable session
+/// changes are published. Arrow arguments belong to a single read statement.
+struct QueryContext<'a> {
+    execution: QueryExecution,
     state: &'a QueryState,
-    /// Absent when the context is a fork that carries per-query table bindings.
-    table_budget: Option<&'a TableBudget>,
-    old_cancel: Option<Arc<AtomicBool>>,
-    old_budget: ScanByteBudget,
-    old_deadline: QueryDeadline,
-    old_query_hash: Option<String>,
-    armed: bool,
+    db: &'a Database,
+    table_budget: &'a TableBudget,
+    tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
 }
 
-impl Drop for QuerySetup<'_> {
+impl Drop for QueryContext<'_> {
     fn drop(&mut self) {
-        self.ctx.query_pool = None;
-        self.ctx.spill_account = None;
-        self.ctx.cancel_flag = self.old_cancel.take();
-        self.ctx.config.scan_byte_budget = std::mem::take(&mut self.old_budget);
-        self.ctx.config.query_deadline = self.old_deadline;
-        self.ctx.config.query_hash = self.old_query_hash.take();
-        if let Some(budget) = self.table_budget {
-            budget.publish(self.ctx);
+        // Publication transfers terminal progress to the stream. Binding or
+        // execution can fail (or unwind through the FFI) before that handoff.
+        if self.state.stream.lock().is_none() {
+            self.state
+                .set_phase(if self.state.cancel.load(Ordering::Acquire) {
+                    QueryPhase::Cancelled
+                } else {
+                    QueryPhase::Failed
+                });
         }
-        if self.armed {
-            let cancelled = self.state.cancel.load(Ordering::Acquire);
-            self.state.set_phase(if cancelled {
-                QueryPhase::Cancelled
-            } else {
-                QueryPhase::Failed
-            });
+    }
+}
+
+impl SessionContext {
+    fn begin_query<'a>(
+        &self,
+        session: &'a Session,
+        state: &'a QueryState,
+        tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
+    ) -> QueryContext<'a> {
+        state.scans.set_cpu_capacity(self.config.num_drivers);
+        QueryContext {
+            execution: self.query_execution(state.cancel.clone(), state.scans.clone()),
+            state,
+            db: &session.db,
+            table_budget: &session.table_budget,
+            tables,
         }
     }
 }
@@ -300,24 +310,11 @@ impl Session {
             ));
         }
         let mut session = self.ctx.lock();
-        let scoped = !tables.is_empty();
-        let mut local = scoped.then(|| {
-            let shared = self.db.baseline.lock();
-            session.refresh_shared_catalog(&shared);
-            self.table_budget.publish(&session);
-            session.fork()
-        });
-        let ctx = local.as_mut().unwrap_or(&mut session);
-        for table in tables {
-            // The fork owns this override. The session keeps its original table.
-            ctx.check_memory_table_size(&table.name, &table.batches)?;
-            ctx.register_memory(table.name, table.schema, table.batches);
-        }
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
-        let _scope = ctx.enter_context();
-        let limits = ctx.effective_execution_limits();
-        let _host = ctx.config.query_deadline.enter();
+        let _scope = session.enter_context();
+        let limits = session.effective_execution_limits();
+        let _host = session.config.query_deadline.enter();
         let timeout = limits
             .timeout_ms
             .into_iter()
@@ -326,7 +323,7 @@ impl Session {
             .min();
         let _deadline = QueryDeadline::after_ms(timeout).enter();
         let mut state = QueryState::default();
-        state.scans = ctx.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
+        state.scans = session.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
         let state = Arc::new(state);
         if prior.len() > 0 {
             state.scans.register_scan_plan(|| None);
@@ -338,71 +335,38 @@ impl Session {
             }
             *current = state.clone();
         }
-        let old_cancel = ctx.cancel_flag.replace(state.cancel.clone());
-        let tenant = ctx.tenant().clone();
-        let _tenant = tenant.enter();
+        let tenant = session.tenant().clone();
         state.set_phase(QueryPhase::Planning);
-        let budget = state.scans.clone();
-        let _scan = budget.enter();
-        budget.set_cpu_capacity(ctx.config.num_drivers);
-        if ctx.spill_dir().is_some() || ctx.remote_spill_uri().is_some() {
-            ctx.spill_account = Some(
-                goose_io::IoGlobalContext::current()
-                    .spill_governor()
-                    .open_query(Some(state.cancel.clone())),
-            );
-        }
-        let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);
-        let old_deadline =
-            std::mem::replace(&mut ctx.config.query_deadline, QueryDeadline::current());
-        let old_query_hash = ctx.config.query_hash.take();
-        let mut guard = QuerySetup {
-            ctx,
-            state: &state,
-            table_budget: (!scoped).then_some(&self.table_budget),
-            old_cancel,
-            old_budget,
-            old_deadline,
-            old_query_hash,
-            armed: true,
-        };
-        let pool = guard.ctx.config.memory_limit_bytes.map_or_else(
-            goose_exec::MemoryPool::unbounded,
-            goose_exec::MemoryPool::new,
-        );
-        guard.ctx.query_pool = Some(pool.clone());
-        let flow_active = match goose_exec::flow::resolve_config_checked() {
-            goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => true,
-            goose_exec::flow::FlowSampleConfigResolution::Disabled => false,
-            goose_exec::flow::FlowSampleConfigResolution::Invalid(msg) => {
-                goose_io::execution_log::warn_message("flow_sampling_disabled", &msg);
-                false
-            }
-        };
+        let _scan = state.scans.enter();
+        let mut query = session.begin_query(self, &state, tables);
+        let flow_active = QueryExecution::flow_enabled();
         let params = bind_params(params)?;
-        let mut execute = |range: std::ops::Range<usize>, scoped| {
+        let mut execute = |range: std::ops::Range<usize>| {
             let statement = &sql[range.clone()];
-            guard.ctx.config.query_hash =
+            query.execution.query_hash =
                 flow_active.then(|| goose_exec::flow::hash_query_text(statement));
-            self.execute_one(guard.ctx, &state, statement, &params, scoped)
+            query
+                .execute_one(&mut session, statement, &params)
                 .map_err(|e| DataFrameError::remap_sql(e, sql, |s| s.offset(range.start)))
         };
         for range in prior {
-            let (mut stream, _, _) = execute(range, false)?;
+            let (mut stream, _, _) = execute(range)?;
             stream.try_for_each(|batch| batch.map(drop))?;
         }
-        let (stream, explain, eager) = execute(last, scoped)?;
+        let (stream, explain, eager) = execute(last)?;
         if eager {
             state.set_phase(QueryPhase::Succeeded);
         }
-        let final_pool = guard.ctx.query_pool.clone().unwrap_or(pool);
-        guard.armed = false;
         let schema = stream.schema().clone();
         *state.stream.lock() = Some(stream);
         Ok(QueryStream {
             schema,
             tenant,
-            pool: final_pool,
+            pool: query
+                .execution
+                .query_pool
+                .clone()
+                .expect("begin_query installs a pool"),
             finished: false,
             profile: None,
             explain,
@@ -411,58 +375,70 @@ impl Session {
             tracks_progress: !eager,
         })
     }
+}
 
+impl QueryContext<'_> {
     fn execute_one(
-        &self,
-        ctx: &mut SessionContext,
-        state: &QueryState,
+        &mut self,
+        session: &mut SessionContext,
         sql: &str,
         params: &HashMap<&str, &ScalarValue>,
-        scoped: bool,
     ) -> exn::Result<(RecordBatchStream, Option<String>, bool), DataFrameError> {
+        let query = &mut self.execution;
+        let state = self.state;
         state.check_running()?;
         let shared = self.db.baseline.lock();
-        if !scoped {
-            ctx.refresh_shared_catalog(&shared);
+        let revision = session.catalog_revision;
+        session.refresh_shared_catalog(&shared);
+        if session.catalog_revision != revision {
+            self.table_budget.publish(session);
         }
-        ctx.clear_adhoc_sources();
-        if let Some(route) = placement::resolve(ctx, sql)? {
+        let _sandbox_scope = if session.sandbox().has_execution_limits() {
+            let limits = session.effective_execution_limits();
+            let tightened_deadline = QueryDeadline::earliest(
+                query.query_deadline,
+                QueryDeadline::after_ms(limits.timeout_ms),
+            );
+            query.query_deadline = tightened_deadline;
+            state.tighten_deadline(tightened_deadline);
+            let tightened_budget = session.workspace_budget(
+                &limits,
+                Some(state.cancel.clone()),
+                query.scan_byte_budget.as_ref(),
+            )?;
+            query.scan_byte_budget = Some(tightened_budget.clone());
+            Some((tightened_budget.enter(), tightened_deadline.enter()))
+        } else {
+            None
+        };
+        if let Some(mem) = session.sandbox().max_memory_bytes {
+            let cap = usize::try_from(mem).unwrap_or(usize::MAX);
+            let current = session
+                .config
+                .memory_limit_bytes
+                .map_or(cap, |c| c.min(cap));
+            let tighten_pool = query
+                .query_pool
+                .as_ref()
+                .is_none_or(|p| current < p.limit_bytes());
+            if tighten_pool {
+                query.query_pool = Some(goose_exec::MemoryPool::new(current));
+            }
+        }
+        let scoped = !self.tables.is_empty();
+        let mut ctx = session.statement_context(query.clone());
+        for table in self.tables.drain(..) {
+            ctx.check_memory_table_size(&table.name, &table.batches)?;
+            ctx.register_memory(table.name, table.schema, table.batches);
+        }
+        if let Some(route) = placement::resolve(&ctx, sql)? {
             exn::bail!(DataFrameError::invalid_sql(format!(
                 "Remote query requires coordinator '{}'. Run through the Goose CLI or a remote client",
                 route.endpoint
             )));
         }
-        let _sandbox_scope = if ctx.sandbox().has_execution_limits() {
-            let limits = ctx.effective_execution_limits();
-            let tightened_deadline = QueryDeadline::earliest(
-                ctx.config.query_deadline,
-                QueryDeadline::after_ms(limits.timeout_ms),
-            );
-            ctx.config.query_deadline = tightened_deadline;
-            state.tighten_deadline(tightened_deadline);
-            let tightened_budget = ctx.workspace_budget(
-                &limits,
-                Some(state.cancel.clone()),
-                Some(&ctx.config.scan_byte_budget),
-            )?;
-            ctx.config.scan_byte_budget = tightened_budget.clone();
-            Some((tightened_budget.enter(), tightened_deadline.enter()))
-        } else {
-            None
-        };
-        if let Some(mem) = ctx.sandbox().max_memory_bytes {
-            let cap = usize::try_from(mem).unwrap_or(usize::MAX);
-            let current = ctx.config.memory_limit_bytes.map_or(cap, |c| c.min(cap));
-            let tighten_pool = ctx
-                .query_pool
-                .as_ref()
-                .is_none_or(|p| current < p.limit_bytes());
-            if tighten_pool {
-                ctx.query_pool = Some(goose_exec::MemoryPool::new(current));
-            }
-        }
         let statement = ctx.bound_sql_with_params(sql, sql.contains('$').then_some(params))?;
-        let _reservation = if let Some(name) = new_registration(ctx, &statement)
+        let _reservation = if let Some(name) = new_registration(&ctx, &statement)
             && ctx.runtime_mount_for_table(name) == shared.runtime_mount_for_table(name)
         {
             if !self.db.creating.lock().insert(name.to_owned()) {
@@ -472,7 +448,7 @@ impl Session {
                 ));
             }
             Some(CreateReservation {
-                db: &self.db,
+                db: self.db,
                 name: name.to_owned(),
             })
         } else {
@@ -490,7 +466,7 @@ impl Session {
         match statement {
             SqlStatement::Query(plan) => {
                 let stream = PlannedQuery {
-                    ctx,
+                    ctx: &ctx,
                     plan,
                     sink: None,
                 }
@@ -508,11 +484,11 @@ impl Session {
                 Ok((stream, None, false))
             }
             statement => {
-                let output = ctx.execute_shared_statement(&self.db.baseline, statement)?;
-                if !scoped {
-                    self.table_budget.publish(ctx);
-                }
-                let (schema, batches, profile, explain) = match output {
+                let output = session.execute_and_publish(ctx, |ctx| {
+                    ctx.execute_shared_statement(&self.db.baseline, statement)
+                });
+                self.table_budget.publish(session);
+                let (schema, batches, profile, explain) = match output? {
                     SqlOutput::Rows {
                         batches,
                         schema,

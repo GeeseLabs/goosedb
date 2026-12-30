@@ -465,7 +465,7 @@ impl SessionContext {
                 "Restricted sessions cannot grant host trust"
             ));
         }
-        let _host = self.config.query_deadline.enter();
+        let _host = self.deadline().enter();
         let limits = workspace_limits(spec);
         let _deadline = QueryDeadline::after_ms(limits.timeout_ms).enter();
         let mut runtime = self.compile_declarations(spec, &posture, limits)?;
@@ -491,10 +491,10 @@ impl SessionContext {
             }
         }
         let mut staged = self.fork();
-        staged.inherited_tables.clone_from(&self.inherited_tables);
+        staged.inherited_tables = self.inherited_tables.share();
         staged.inherited_revision = self.inherited_revision;
-        staged.cancel_flag = Some(Arc::default());
-        staged.query_pool = self.query_pool.clone();
+        staged.execution.cancel_flag = Some(Arc::default());
+        staged.execution.query_pool = self.execution.query_pool.clone();
         staged.replace_runtime(Arc::new(runtime));
         // Outgoing workspace readers can shadow newly published durable tables.
         // Resolve retained names under the incoming mounts before checking conflicts.
@@ -518,7 +518,7 @@ impl SessionContext {
             staged.bound_mut().tables.insert(name.clone(), external);
         }
         staged.bind_views(spec, order)?;
-        staged.cancel_flag = self.cancel_flag.take();
+        staged.execution = std::mem::take(&mut self.execution);
         *self = staged;
         Ok(())
     }
@@ -616,7 +616,7 @@ impl SessionContext {
         previous: Option<&ScanByteBudget>,
     ) -> exn::Result<ScanByteBudget, DataFrameError> {
         let ambient = ScanByteBudget::current();
-        let host = &self.config.scan_byte_budget;
+        let host = self.scan_budget();
         let reads = self
             .runtime
             .read_limits()
@@ -632,7 +632,7 @@ impl SessionContext {
         } else {
             ScanByteBudget::tracked_with_cancellation(
                 None,
-                cancel.or_else(|| self.cancel_flag.clone()),
+                cancel.or_else(|| self.execution.cancel_flag.clone()),
             )
         };
         let budget = observer.with_parent_limits_and_reads(limits.max_scan_bytes, reads, parents);
