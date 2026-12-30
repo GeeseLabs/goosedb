@@ -16,6 +16,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
   schedule:
@@ -66,18 +67,31 @@ jobs:
           EVENT: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
           all_true() {
             for k in code docs python clients fuzz docker; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
           }
-          if [ "$EVENT" != "pull_request" ]; then
-            all_true
-            exit 0
-          fi
-          # If the file list cannot be read, fall back to the full PR suite.
-          if ! gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > files.txt; then
+          if [ "$EVENT" = "pull_request" ]; then
+            # If the file list cannot be read, fall back to the full PR suite.
+            if ! gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > files.txt; then
+              all_true
+              exit 0
+            fi
+          elif [ "$EVENT" = "merge_group" ]; then
+            # GitHub's compare API caps `.files` at 300 entries; fall back if compare fails or truncates.
+            if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || ! gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename' > files.txt; then
+              all_true
+              exit 0
+            fi
+            if [ "$(wc -l < files.txt)" -ge 300 ]; then
+              all_true
+              exit 0
+            fi
+          else
             all_true
             exit 0
           fi
@@ -261,20 +275,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk for Rust test binaries
         run: sudo sh -c 'rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc >/dev/null 2>&1' &
-      - name: Configure Forge paths (PR fast path)
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: Configure Forge paths (PR and merge queue fast path)
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         run: |
           echo "FORGE_HOME=${RUNNER_TEMP}/forge-home" >> "$GITHUB_ENV"
           echo "FORGE_STORE=${RUNNER_TEMP}/forge-store" >> "$GITHUB_ENV"
           echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "$GITHUB_ENV"
-      - name: Install Rust toolchain (PR Forge backend)
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: Install Rust toolchain (PR and merge queue Forge backend)
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         run: rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal
-      - name: Install verified Forge backend (PR fast path)
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: Install verified Forge backend (PR and merge queue fast path)
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         run: ./scripts/install-forge.sh
-      - name: Restore Forge store cache (read-only on PRs)
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: Restore Forge store cache (read-only on PRs and merge queue)
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -286,28 +300,28 @@ jobs:
           restore-keys: |
             forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Install Rust toolchain (LLVM golden baseline)
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         run: rustup toolchain install stable --profile minimal
-      - if: ${{ github.event_name != 'pull_request' }}
+      - if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
         with:
           tool: cargo-nextest
       - name: Workspace tests via Forge (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
         id: nextest-forge
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         run: forge +${{ env.RUST_TOOLCHAIN }} nextest run --workspace --tests --examples --locked --no-fail-fast --partition hash:${{ matrix.shard }}/2
       - name: Documentation tests via Forge
-        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.nextest-forge.outcome != 'skipped' && matrix.shard == 1 }}
+        if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled() && steps.nextest-forge.outcome != 'skipped' && matrix.shard == 1 }}
         run: forge +${{ env.RUST_TOOLCHAIN }} test --workspace --locked --doc
       - name: Workspace tests via LLVM (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
         id: nextest-llvm
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo nextest run --workspace --tests --examples --locked --no-fail-fast --partition hash:${{ matrix.shard }}/2
       - name: Documentation tests via LLVM
-        if: ${{ github.event_name != 'pull_request' && !cancelled() && steps.nextest-llvm.outcome != 'skipped' && matrix.shard == 1 }}
+        if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && !cancelled() && steps.nextest-llvm.outcome != 'skipped' && matrix.shard == 1 }}
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo test --workspace --locked --doc
@@ -317,7 +331,7 @@ jobs:
   # Main itself continues to gate on LLVM in the `test` job above.
   forge-cache-warm:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: Warm Forge store cache (main)
     runs-on: ubuntu-24.04
     env:
@@ -369,7 +383,7 @@ jobs:
   # pushes to main and manual dispatches so PRs get fast feedback without queue buildup.
   test-msrv:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: test (ubuntu-24.04, 1.98.0)
     runs-on: ubuntu-24.04
     env:
@@ -396,7 +410,7 @@ jobs:
 
   test-macos:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: test (macos-15, stable)
     runs-on: macos-15
     env:
@@ -421,7 +435,7 @@ jobs:
 
   allocator-arm64:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: Allocator policy on Linux arm64
     runs-on: ubuntu-24.04-arm
     steps:
@@ -437,7 +451,7 @@ jobs:
 
   windows-x64:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: Windows x64 MSVC build and unit tests
     runs-on: windows-latest
     env:
@@ -527,7 +541,7 @@ jobs:
 
   musl-static-cli:
     needs: changes
-    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
     name: Static musl CLI on Alpine
     runs-on: ubuntu-24.04
     steps:
