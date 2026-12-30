@@ -122,10 +122,6 @@ impl ProfiledShuffleFetcher {
 }
 
 impl crate::distributed::pull_stream::ShuffleChunkFetcher for ProfiledShuffleFetcher {
-    fn tenant(&self) -> goose_ir::TenantTag {
-        self.inner.tenant()
-    }
-
     fn fetch_remote(
         &self,
         addr: &str,

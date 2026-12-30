@@ -219,10 +219,7 @@ pub(super) async fn route(
         eof: false,
     };
     let (ctrl, key, fmt) = (control.clone(), id.clone(), format.clone());
-    let stage = crate::spawn_blocking(move || {
-        let _tenant = ctrl.enter_tenant();
-        ctrl.jobs.stage_upload(&ctrl, &key, &fmt, input)
-    });
+    let stage = crate::spawn_blocking(move || ctrl.jobs.stage_upload(&ctrl, &key, &fmt, input));
     let received = receive(req, socket, prefix, length, limit, tx).await;
     let result = stage.await;
     let (bytes, sha256) = match received {

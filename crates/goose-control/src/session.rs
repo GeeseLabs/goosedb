@@ -141,12 +141,7 @@ impl ControlPlane {
     }
 
     pub fn session_overlay_with_tenant(&self, tenant: goose_ir::TenantTag) -> Self {
-        let _tenant = tenant.enter();
         self.session_overlay().with_tenant(tenant)
-    }
-
-    pub(crate) fn enter_tenant(&self) -> goose_ir::TenantScope {
-        self.tenant().enter()
     }
 
     /// Uses an explicit host context for requests and new SQL session overlays.
@@ -579,7 +574,6 @@ impl ControlPlane {
         location: &str,
     ) -> exn::Result<Arc<dyn goose_vector::TableSource>, ControlError> {
         let _context = self.global.enter();
-        let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
         self.check_location(&self.catalog.read_session(), location, TableAccess::Select)?;
         self.catalog
@@ -629,7 +623,6 @@ impl ControlPlane {
     ) -> exn::Result<WorkerEntry, ControlError> {
         use goose_exec::distributed::protocol::WireMessage;
         let _context = self.global.enter();
-        let _tenant = self.enter_tenant();
         if !self.allows_remote_workers() {
             exn::bail!(ControlError::access_denied(
                 "Remote worker registration is disabled in ui mode"

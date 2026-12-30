@@ -207,7 +207,6 @@ fn dispatch_worker_request(
     } else {
         None
     };
-    let _tenant = msg.stage_tenant().enter();
     let deadline = msg.stage_deadline();
     let _scope = deadline.enter();
     if let Some((job, _)) = msg.stage_identity() {

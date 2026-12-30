@@ -470,7 +470,6 @@ impl JobManager {
     ) -> exn::Result<QueryPreview, ControlError> {
         let _context = control.global.enter();
         let control = Self::session_for_request(control, &mut req);
-        let _tenant = control.enter_tenant();
         let _limits = control.enter_inspection_limits(req.limits.timeout_ms);
         let deadline = goose_vector::QueryDeadline::current();
         if deadline.remaining_ms() == Some(0) {
@@ -507,7 +506,6 @@ impl JobManager {
     ) -> exn::Result<JobRecord, ControlError> {
         let _context = control.global.enter();
         let control = Self::session_for_request(&control, &mut req);
-        let _tenant = control.enter_tenant();
         let (bound, checks) = self.check_request(&control, &req)?;
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
         let capture_final_read = !result_mode.is_stream() && checks.last() == Some(&true);
@@ -567,7 +565,6 @@ impl JobManager {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let mut req = JobRequest::sql(sql);
         req.tenant = control.tenant();
-        let _tenant = req.tenant.enter();
         let (record, _reservation) = self.reserve(control, &req, |job| {
             job.stage_execution_mode = Some(
                 control
@@ -670,7 +667,6 @@ impl JobManager {
         capture_final_read: bool,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = control.global.enter();
-        let _tenant = req.tenant.enter();
         let (flag, deadline, budget, publish_lock) = {
             let active = self.active.lock();
             let mut r = self

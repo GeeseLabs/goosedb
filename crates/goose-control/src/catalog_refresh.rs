@@ -58,7 +58,7 @@ impl ControlPlane {
         let refreshed = {
             let staged = staged.clone();
             let tables = Arc::clone(&tables);
-            refresh_tables(tables.len(), remote, self.tenant(), move |index, probes| {
+            refresh_tables(tables.len(), remote, move |index, probes| {
                 let previous = &tables[index];
                 let fresh = staged.refresh_source(previous, Some(probes))?;
                 let record = fresh.as_ref().unwrap_or(previous);
@@ -139,7 +139,6 @@ struct Progress<T> {
 struct RefreshPass<T, F> {
     refresh: F,
     probes: Arc<Semaphore>,
-    tenant: goose_ir::TenantTag,
     progress: Mutex<Progress<T>>,
     settled: Condvar,
 }
@@ -147,7 +146,6 @@ struct RefreshPass<T, F> {
 impl<T, F: Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError>> RefreshPass<T, F> {
     /// Refreshes unclaimed tables until none remain or one fails.
     fn run(&self) {
-        let _tenant = self.tenant.enter();
         loop {
             let index = {
                 let mut progress = self.progress.lock();
@@ -179,13 +177,11 @@ impl<T, F: Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError>> RefreshPa
 pub fn refresh_tables<T: Send + 'static>(
     count: usize,
     workers: usize,
-    tenant: goose_ir::TenantTag,
     refresh: impl Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError> + Send + Sync + 'static,
 ) -> exn::Result<Vec<T>, ControlError> {
     let pass = Arc::new(RefreshPass {
         refresh,
         probes: probe_limit(),
-        tenant,
         progress: Mutex::new(Progress {
             next: 0,
             running: 0,

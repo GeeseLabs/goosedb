@@ -294,7 +294,6 @@ fn job_authorization_uses_resolved_tenant() {
             _: goose_control::TableAccess,
             _: &goose_control::TableResource<'_>,
         ) -> exn::Result<(), goose_control::ControlError> {
-            assert_eq!(TenantTag::current().id(), "research");
             Err(goose_control::ControlError::access_denied("denied during preflight").into())
         }
     }
@@ -306,6 +305,9 @@ fn job_authorization_uses_resolved_tenant() {
     let control = control.with_table_authorizer(Arc::new(CheckTenant));
     let mut request = JobRequest::sql("SELECT * FROM items");
     request.tenant = TenantTag::new("research", 2).unwrap();
+    let resolved = goose_control::JobManager::session_for_request_for_test(&control, &mut request);
+    assert_eq!(resolved.tenant().id(), "research");
+    assert_eq!(request.tenant.id(), "research");
     let error = control.jobs.submit(control.clone(), request).unwrap_err();
     assert_eq!(error.code, ErrorCode::AccessDenied);
 }

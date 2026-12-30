@@ -83,7 +83,10 @@ impl TableSource for PacedScan {
         m: &IoMorsel,
         b: usize,
     ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
-        assert_eq!(goose_ir::TenantTag::current(), self.expected_tenant);
+        assert_eq!(
+            goose_exec::pool::MorselThreadPool::current_or_global().tenant(),
+            &self.expected_tenant
+        );
         if let Some(cap) = self.expected_cap {
             let limits = goose_vector::ScanByteBudget::current();
             assert_eq!(
@@ -175,7 +178,6 @@ fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
         )
         .unwrap();
         let tenant = goose_ir::TenantTag::new("stage-test", 375).unwrap();
-        let _tag = goose_ir::TenantTag::new("unrelated", 1).unwrap().enter();
         let (started, rx) = mpsc::channel();
         let source = Arc::new(PacedScan {
             expected_tenant: tenant.clone(),

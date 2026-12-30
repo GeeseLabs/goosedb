@@ -71,11 +71,6 @@ const MAX_FETCH_BATCH_SLICES: usize = 64;
 
 /// Remote chunk fetch backend for [`PullShuffleStream`].
 pub trait ShuffleChunkFetcher: Send + Sync {
-    /// Identity used for prefetch work and network admission.
-    fn tenant(&self) -> goose_ir::TenantTag {
-        Default::default()
-    }
-
     /// Fetches framed wire chunks from producer `addr` according to `req`.
     fn fetch_remote(
         &self,
@@ -311,7 +306,6 @@ struct PullInner {
     prefetch_pool: Option<Arc<StageSessions<PullPrefetchTask>>>,
     host_context: Arc<goose_ir::GlobalContext>,
     deadline: QueryDeadline,
-    tenant: goose_ir::TenantTag,
 }
 
 impl PullInner {
@@ -813,7 +807,6 @@ impl PullInner {
                     return;
                 }
                 let _host = inner.host_context.enter();
-                let _tenant = inner.tenant.enter();
                 let _deadline = inner.deadline.enter();
                 let _interrupt =
                     super::transport::InterruptScope::enter(&[&inner.stopped, &inner.cancelled]);
@@ -990,7 +983,6 @@ impl PullShuffleStream {
             job_id,
             config,
             pool,
-            tenant: fetcher.tenant(),
             fetcher,
             local,
             overflow_store,

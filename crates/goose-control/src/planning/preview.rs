@@ -491,7 +491,6 @@ impl ControlPlane {
 
     /// Binds a statement and returns its result schema without executing a data scan.
     pub fn describe_sql_schema(&self, sql: &str) -> exn::Result<Option<Schema>, ControlError> {
-        let _tenant = self.enter_tenant();
         let _context = self.global.enter();
         let _limits = self.enter_inspection_limits(None);
         let (control, state) = self.inspection_snapshot()?;

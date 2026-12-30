@@ -955,7 +955,7 @@ fn data_fetch_server_interrupts_stalled_tcp_consumer_on_clear_job() {
                     deadline: qd,
                     query_deadline: qd,
                     max_scan_bytes: None,
-                    tenant: goose_ir::TenantTag::current(),
+                    tenant: goose_ir::TenantTag::default(),
                 },
             )
             .unwrap();
