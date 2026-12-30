@@ -307,7 +307,8 @@ impl LocationPolicy {
             .extend(iter);
     }
 
-    #[doc(hidden)]
+    /// Excludes specific local directory roots from any configured or subsequently added local
+    /// location grants.
     pub fn exclude_local_grant_roots(&mut self, excluded: &[PathBuf]) {
         if excluded.is_empty() {
             return;
@@ -326,7 +327,6 @@ impl LocationPolicy {
 
     /// Intersects `self`'s remote grant boundaries with `other`'s remote grant boundaries
     /// (without ever widening local filesystem access or existing remote grants).
-    #[doc(hidden)]
     pub fn inherit_remote_grants(&mut self, other: &Self) {
         let Some(src) = other.grants.as_deref() else {
             return;
@@ -343,7 +343,7 @@ impl LocationPolicy {
         self.grants.as_deref().map_or(&[], |g| g.entries.as_slice())
     }
 
-    #[doc(hidden)]
+    /// Local directory roots explicitly excluded from local location grants.
     pub fn excluded_local_grant_roots(&self) -> &[PathBuf] {
         self.grants
             .as_deref()
@@ -374,7 +374,8 @@ impl LocationPolicy {
                 .any(|g| matches!(g.target, grant::GrantTarget::Local(_)))
     }
 
-    #[doc(hidden)]
+    /// Denies local filesystem access under `roots`, overriding any enclosing local grants or
+    /// confined root allowances.
     pub fn with_denied_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
         if !roots.is_empty() {
             let mut normalized: Vec<PathBuf> = roots
@@ -388,7 +389,7 @@ impl LocationPolicy {
         self
     }
 
-    #[doc(hidden)]
+    /// Denies remote object-store access under `prefixes`, overriding any enclosing remote grants.
     pub fn with_denied_remote_prefixes(mut self, prefixes: Vec<String>) -> Self {
         if !prefixes.is_empty() {
             let mut normalized: Vec<String> = prefixes
@@ -405,7 +406,7 @@ impl LocationPolicy {
         self
     }
 
-    #[doc(hidden)]
+    /// Appends additional denied local directory roots and remote URI prefixes monotonically.
     pub fn extend_denied_locations(&mut self, local_roots: &[PathBuf], remote_prefixes: &[String]) {
         if local_roots.is_empty() && remote_prefixes.is_empty() {
             return;
@@ -430,7 +431,6 @@ impl LocationPolicy {
 
     /// Inherits already-normalized denial entries from `other` without re-normalizing
     /// percent-escapes or filesystem paths.
-    #[doc(hidden)]
     pub fn inherit_denied_locations(&mut self, other: &Self) {
         let Some(src) = other.denied.as_deref() else {
             return;
@@ -449,14 +449,14 @@ impl LocationPolicy {
         denied.remote_prefixes.dedup();
     }
 
-    #[doc(hidden)]
+    /// Normalized local directory roots explicitly denied by this policy.
     pub fn denied_local_roots(&self) -> &[PathBuf] {
         self.denied
             .as_deref()
             .map_or(&[], |d| d.local_roots.as_slice())
     }
 
-    #[doc(hidden)]
+    /// Normalized remote URI prefixes explicitly denied by this policy.
     pub fn denied_remote_prefixes(&self) -> &[String] {
         self.denied
             .as_deref()

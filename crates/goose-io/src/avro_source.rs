@@ -632,10 +632,7 @@ impl TableSource for AvroTableSource {
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        let IoMorsel::Custom(custom) = morsel else {
-            exn::bail!(IoError::invalid_sql("AvroTableSource requires AvroMorsel"));
-        };
-        let Some(avro) = custom.as_any().downcast_ref::<AvroMorsel>() else {
+        let Some(avro) = morsel.downcast_custom::<AvroMorsel>() else {
             exn::bail!(IoError::invalid_sql("AvroTableSource requires AvroMorsel"));
         };
         self.read_blocks(avro, batch_size, max_window_bytes, on_batch)

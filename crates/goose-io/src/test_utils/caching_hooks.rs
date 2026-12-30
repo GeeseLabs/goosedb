@@ -112,7 +112,7 @@ pub mod aws_credentials {
                     .ok()
                     .and_then(|time| jiff::tz::TimeZone::UTC.to_timestamp(time).ok())
                     .ok_or("date")?;
-                let now = goose_ir::GlobalContext::global().now_unix_secs();
+                let now = goose_ir::GlobalContext::current().now_unix_secs();
                 if (sent.as_second() - now).abs() > 300 {
                     return Err("clock skew");
                 }

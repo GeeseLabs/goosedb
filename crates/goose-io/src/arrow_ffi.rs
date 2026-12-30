@@ -233,7 +233,6 @@ impl Drop for ArrowArrayStream {
 }
 
 /// Stops Rust panics at C ABI boundaries and passes the panic text to the caller's error path.
-#[doc(hidden)]
 pub fn catch_ffi_panic<T>(body: impl FnOnce() -> T, on_panic: impl FnOnce(&str) -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => value,

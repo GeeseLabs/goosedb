@@ -45,10 +45,8 @@ pub(crate) mod wire_reads;
 pub use local::LocalFileStore;
 pub use local::file_version;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use sim::SimulatedObjectStore;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use sim::SimulatedObjectStoreConfig;
 pub use wire_reads::WireReadSnapshot;
 pub use wire_reads::WireReads;
