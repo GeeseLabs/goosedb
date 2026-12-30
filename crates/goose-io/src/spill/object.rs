@@ -84,25 +84,52 @@ pub trait RemoteSpillBackend: Send + Sync {
 
 /// OpenDAL-backed [`RemoteSpillBackend`] supporting S3, GCS, Azure Blob, and `file://` stores.
 pub struct OpenDalSpillBackend {
+    host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     store: Arc<OpenDalObjectStore>,
 }
 
 impl OpenDalSpillBackend {
     pub fn open(root_uri: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        let io = crate::IoGlobalContext::current();
-        let store = OpenDalObjectStore::from_uri(root_uri, credentials)?
-            .with_metrics(io.shuffle_metrics.clone());
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_host(host, io, root_uri, credentials)
+    }
+
+    pub fn open_for_host(
+        host: Arc<GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        root_uri: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let store = {
+            let _entered = host.enter();
+            OpenDalObjectStore::from_uri(root_uri, credentials)?
+                .with_metrics(io.shuffle_metrics.clone())
+        };
         Ok(Self {
+            host,
+            io,
             store: Arc::new(store),
         })
     }
 
     pub fn from_store(store: Arc<OpenDalObjectStore>) -> Self {
-        Self { store }
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::from_store_for_host(host, io, store)
+    }
+
+    pub fn from_store_for_host(
+        host: Arc<GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        store: Arc<OpenDalObjectStore>,
+    ) -> Self {
+        Self { host, io, store }
     }
 }
 
 struct OpenDalSpillUpload {
+    host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     key: String,
     writer: Option<opendal::Writer>,
 }
@@ -130,15 +157,16 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
             exn::bail!(IoError::internal("Remote spill upload already closed"));
         };
         let key = self.key.clone();
-        let (writer, res) = crate::run_io(async move {
-            let res = while_uploading(async {
-                writer.write(bytes).await.map_err(|e| {
-                    crate::opendal_store::map_opendal_error(e, "write remote spill part", &key)
+        let (writer, res) =
+            crate::object_store::run_io_for_host(&self.host, &self.io, async move {
+                let res = while_uploading(async {
+                    writer.write(bytes).await.map_err(|e| {
+                        crate::opendal_store::map_opendal_error(e, "write remote spill part", &key)
+                    })
                 })
-            })
-            .await;
-            (writer, res)
-        });
+                .await;
+                (writer, res)
+            });
         self.writer = Some(writer);
         res
     }
@@ -148,23 +176,24 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
             exn::bail!(IoError::internal("Remote spill upload already closed"));
         };
         let key = self.key.clone();
-        let (writer, result) = crate::run_io(async move {
-            let result = while_uploading(async {
-                writer
-                    .close()
-                    .await
-                    .map_err(|e| {
-                        crate::opendal_store::map_opendal_error(
-                            e,
-                            "complete remote spill upload",
-                            &key,
-                        )
-                    })
-                    .map(|_| ())
-            })
-            .await;
-            (writer, result)
-        });
+        let (writer, result) =
+            crate::object_store::run_io_for_host(&self.host, &self.io, async move {
+                let result = while_uploading(async {
+                    writer
+                        .close()
+                        .await
+                        .map_err(|e| {
+                            crate::opendal_store::map_opendal_error(
+                                e,
+                                "complete remote spill upload",
+                                &key,
+                            )
+                        })
+                        .map(|_| ())
+                })
+                .await;
+                (writer, result)
+            });
         if result.is_err() {
             self.writer = Some(writer);
         }
@@ -181,25 +210,33 @@ impl Drop for OpenDalSpillUpload {
         let Some(mut writer) = self.writer.take() else {
             return;
         };
-        let io = crate::IoGlobalContext::current();
+        let host = Arc::clone(&self.host);
+        let io = Arc::clone(&self.io);
         if on_io_thread() {
+            let _entered = host.enter();
             io.defer_segment_abort(writer, None);
             return;
         }
-        crate::object_store::run_cleanup_io(async move {
-            let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
-            if let Err(error) = crate::object_store::before_deadline(deadline, async {
-                writer
-                    .abort()
-                    .await
-                    .map_err(|e| IoError::transport(e.to_string()).into())
-            })
-            .await
-            {
-                log::warn!("Remote spill abort deferred: {}", error.code);
-                io.defer_segment_abort(writer, None);
-            }
-        });
+        let io_for_abort = Arc::clone(&io);
+        crate::object_store::run_cleanup_io_for_host(
+            &host,
+            &io,
+            goose_ir::TenantTag::default(),
+            async move {
+                let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
+                if let Err(error) = crate::object_store::before_deadline(deadline, async {
+                    writer
+                        .abort()
+                        .await
+                        .map_err(|e| IoError::transport(e.to_string()).into())
+                })
+                .await
+                {
+                    log::warn!("Remote spill abort deferred: {}", error.code);
+                    io_for_abort.defer_segment_abort(writer, None);
+                }
+            },
+        );
     }
 }
 
@@ -211,10 +248,12 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
     ) -> exn::Result<Box<dyn RemoteSpillUpload>, IoError> {
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        let writer = crate::run_io(async move {
+        let writer = crate::object_store::run_io_for_host(&self.host, &self.io, async move {
             while_uploading(store.segment_writer(&key_owned, part_bytes.max(1), 1)).await
         })?;
         Ok(Box::new(OpenDalSpillUpload {
+            host: Arc::clone(&self.host),
+            io: Arc::clone(&self.io),
             key: key.to_owned(),
             writer: Some(writer),
         }))
@@ -223,7 +262,9 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
     fn read_range(&self, key: &str, offset: u64, len: usize) -> exn::Result<Bytes, IoError> {
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        crate::run_io(async move { store.get_range(&key_owned, offset, len).await })
+        crate::object_store::run_io_for_host(&self.host, &self.io, async move {
+            store.get_range(&key_owned, offset, len).await
+        })
     }
 
     fn delete_object(&self, key: &str) -> exn::Result<(), IoError> {
@@ -235,9 +276,12 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
         }
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        let deadline =
-            QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS)).earliest(QueryDeadline::current());
-        crate::run_io(async move {
+        let deadline = {
+            let _entered = self.host.enter();
+            QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS))
+        }
+        .earliest(QueryDeadline::current());
+        crate::object_store::run_io_for_host(&self.host, &self.io, async move {
             crate::object_store::scope_request(
                 goose_vector::ScanByteBudget::default(),
                 deadline,
@@ -260,12 +304,12 @@ pub struct SpillUploadPolicy {
 
 impl Default for SpillUploadPolicy {
     fn default() -> Self {
-        Self::for_host(&GlobalContext::current())
+        Self::for_host(&crate::object_store::ambient_host())
     }
 }
 
 impl SpillUploadPolicy {
-    pub(crate) fn for_host(host: &GlobalContext) -> Self {
+    pub fn for_host(host: &GlobalContext) -> Self {
         let max_worker_uploads = crate::global::io_worker_count(host);
         let max_query_uploads = max_worker_uploads.div_ceil(2);
         // Allow independent staging across writers, but cap each query at
@@ -608,6 +652,7 @@ impl Drop for RemoteCleanupQueue {
 }
 
 struct ObjectSpillShared {
+    host: Arc<GlobalContext>,
     backend: Arc<dyn RemoteSpillBackend>,
     prefix: String,
     account: Arc<QuerySpillAccount>,
@@ -694,17 +739,31 @@ impl ObjectStoreSpillRuntime {
         credentials: StorageCredentials,
         account: Arc<QuerySpillAccount>,
     ) -> exn::Result<Self, IoError> {
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_host(host, io, root_uri, credentials, account)
+    }
+
+    /// Opens an OpenDAL-backed remote spill runtime bound explicitly to `host` and `io`.
+    pub fn open_for_host(
+        host: Arc<GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        root_uri: &str,
+        credentials: StorageCredentials,
+        account: Arc<QuerySpillAccount>,
+    ) -> exn::Result<Self, IoError> {
         let trimmed = root_uri.trim_end_matches('/');
         if trimmed.is_empty() {
             exn::bail!(IoError::invalid_sql("Remote spill URI must not be empty"));
         }
-        let backend = Arc::new(OpenDalSpillBackend::open(trimmed, credentials)?);
-        Ok(Self::with_backend(
+        let policy = SpillUploadPolicy::for_host(&host);
+        let backend = Arc::new(OpenDalSpillBackend::open_for_host(
+            Arc::clone(&host),
+            Arc::clone(&io),
             trimmed,
-            backend,
-            account,
-            SpillUploadPolicy::default(),
-            None,
+            credentials,
+        )?);
+        Ok(Self::with_backend_for_host(
+            host, io, trimmed, backend, account, policy, None,
         ))
     }
 
@@ -716,11 +775,25 @@ impl ObjectStoreSpillRuntime {
         policy: SpillUploadPolicy,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::with_backend_for_host(host, io, root_uri, backend, account, policy, cancelled)
+    }
+
+    /// Creates a remote spill runtime backed by an explicit `host`, `io`,
+    /// [`RemoteSpillBackend`], and policy.
+    pub fn with_backend_for_host(
+        host: Arc<GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        root_uri: &str,
+        backend: Arc<dyn RemoteSpillBackend>,
+        account: Arc<QuerySpillAccount>,
+        policy: SpillUploadPolicy,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Self {
         crate::storage_provider::ensure_wire_chunk_compression();
         let trimmed = root_uri.trim_end_matches('/');
-        let generation = crate::new_run_id();
+        let generation = crate::sink::lock::new_run_id_for_host(&host);
         let prefix = format!("{trimmed}/spill/v1/{generation}");
-        let io = crate::IoGlobalContext::current();
         let shared_slots = io.spill_upload_slots();
         let worker_slots = if policy.max_worker_uploads == shared_slots.limit {
             shared_slots
@@ -730,6 +803,7 @@ impl ObjectStoreSpillRuntime {
         let budget = Arc::new(QueryUploadBudget::new(policy, worker_slots));
         Self {
             shared: Arc::new(ObjectSpillShared {
+                host,
                 backend,
                 prefix,
                 account,
@@ -751,9 +825,11 @@ impl ObjectStoreSpillRuntime {
             shared.cancelled = cancelled;
             return self;
         }
+        let run_id = crate::sink::lock::new_run_id_for_host(&self.shared.host);
         let shared = Arc::new(ObjectSpillShared {
+            host: Arc::clone(&self.shared.host),
             backend: Arc::clone(&self.shared.backend),
-            prefix: format!("{}/{}", self.shared.prefix, crate::new_run_id()),
+            prefix: format!("{}/{run_id}", self.shared.prefix),
             account: Arc::clone(&self.shared.account),
             budget: Arc::clone(&self.shared.budget),
             cancelled,

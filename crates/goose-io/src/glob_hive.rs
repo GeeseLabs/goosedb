@@ -703,8 +703,15 @@ where
 
 /// Resolves a local path against the coordinator context directory for worker handoff.
 pub fn absolute_local_path(location: &str) -> exn::Result<PathBuf, IoError> {
+    absolute_local_path_for_host(&crate::object_store::ambient_host(), location)
+}
+
+pub fn absolute_local_path_for_host(
+    host: &goose_ir::GlobalContext,
+    location: &str,
+) -> exn::Result<PathBuf, IoError> {
     let path = local_path_from_location(location)?;
-    Ok(goose_ir::GlobalContext::current()
+    Ok(host
         .absolute_path(&path)
         .map_err(|e| crate::local_access_error(&path, e))?)
 }

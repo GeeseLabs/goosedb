@@ -820,4 +820,26 @@ fn auto_mode_promotes_repeated_cold_scan_to_buffered_when_file_fits_in_ram() {
             ScanStrategyCache::new().probe_and_record_with(&pread_huge, file_len / 2, |_, _| true);
         assert_eq!(s2, imp::FileIoStrategy::DirectUring);
     }
+
+    // Explicit host context on ScanStrategyCache::for_host bypasses an ambient tight context.
+    let ambient_tight = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(Some(16 * 1024 * 1024))
+        .build();
+    let explicit_roomy = goose_ir::GlobalContext::builder_from_host()
+        .independent_runtime()
+        .cgroup_memory_limit_bytes(Some(128 * 1024 * 1024))
+        .build();
+    let explicit_io = goose_io::IoGlobalContext::of(&explicit_roomy);
+    {
+        let _ambient = ambient_tight.enter();
+        let first = ScanStrategyCache::for_host(
+            std::sync::Arc::clone(&explicit_roomy),
+            std::sync::Arc::clone(&explicit_io),
+        )
+        .probe_and_record_with(&pread_huge, file_len / 2, |_, _| true);
+        assert_eq!(first, imp::FileIoStrategy::DirectUring);
+        let second = ScanStrategyCache::for_host(explicit_roomy, explicit_io)
+            .probe_and_record_with(&pread_huge, file_len / 2, |_, _| true);
+        assert_eq!(second, imp::FileIoStrategy::BufferedUring);
+    }
 }

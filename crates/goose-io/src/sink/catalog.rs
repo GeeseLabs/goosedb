@@ -566,8 +566,17 @@ impl GenericCatalogSink<'_> {
     }
 
     fn retain(&self, write_location: &str, active_run_id: Option<&str>) {
+        let io = crate::object_store::ambient_io();
+        self.retain_in(&io, write_location, active_run_id);
+    }
+
+    pub(crate) fn retain_in(
+        &self,
+        context: &crate::IoGlobalContext,
+        write_location: &str,
+        active_run_id: Option<&str>,
+    ) {
         if is_remote_uri(write_location) {
-            let context = crate::IoGlobalContext::current();
             let mut retained_any = false;
             for run_id in self.run_ids.iter().map(String::as_str).chain(active_run_id) {
                 context.retain_uncertain_prefix(&uncertain_run_marker(write_location, run_id));

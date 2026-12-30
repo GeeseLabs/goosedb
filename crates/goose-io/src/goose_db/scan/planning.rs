@@ -80,8 +80,8 @@ const MAX_BLOOM_READ_BATCH_BYTES: usize = 8 << 20;
 
 /// Batches of Bloom filter reads requested concurrently, which bounds the filter bytes held at
 /// once while a scan with many stripes is planned.
-fn bloom_read_batches_in_flight() -> usize {
-    (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(2, 16)
+fn bloom_read_batches_in_flight(parallelism: usize) -> usize {
+    (parallelism / 2).clamp(2, 16)
 }
 
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
@@ -155,7 +155,8 @@ impl GooseTableSource {
         }
         let mut buffers = Vec::with_capacity(reads.len());
         let mut rest = &reads[..];
-        let max_wave_bytes = MAX_BLOOM_READ_BATCH_BYTES * bloom_read_batches_in_flight();
+        let max_wave_bytes = MAX_BLOOM_READ_BATCH_BYTES
+            * bloom_read_batches_in_flight(self.host.available_parallelism());
         while !rest.is_empty() {
             let file_idx = rest[0].0;
             let mut wave_bytes = 0usize;
@@ -223,6 +224,7 @@ impl GooseTableSource {
         );
         let col_count = schema.len();
         Ok(Self {
+            host: Arc::clone(&self.host),
             name: self.name.clone(),
             keys: self.keys.clone(),
             files: self.files.clone(),
@@ -654,7 +656,7 @@ impl GooseTableSource {
                 })
             })
             .collect();
-        let memory = goose_vector::ContainerMemory::current();
+        let memory = goose_vector::ContainerMemory::current_for_host(&self.host);
         let max_col_prefetch_bytes = self
             .scan_options
             .effective_max_prefetch_bytes(memory.as_ref());

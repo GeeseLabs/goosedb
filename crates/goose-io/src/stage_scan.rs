@@ -207,7 +207,9 @@ pub fn decode_stage_source(
     payload: &[u8],
     credentials: Vec<WireGrantEntry>,
 ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+    let io = crate::object_store::ambient_io();
     decode_stage_source_with_registry(
+        &io,
         name,
         schema,
         payload,
@@ -218,6 +220,7 @@ pub fn decode_stage_source(
 }
 
 pub(crate) fn decode_stage_source_with_registry(
+    io: &crate::IoGlobalContext,
     name: &str,
     schema: &Schema,
     payload: &[u8],
@@ -272,11 +275,7 @@ pub(crate) fn decode_stage_source_with_registry(
             }
             let driver = registry
                 .and_then(|registry| registry.get(&scan.driver))
-                .or_else(|| {
-                    crate::IoGlobalContext::current()
-                        .format_registry()
-                        .get(&scan.driver)
-                })
+                .or_else(|| io.format_registry().get(&scan.driver))
                 .ok_or_else(|| {
                     IoError::invalid_sql(format!("Unknown custom stage format {}", scan.driver))
                 })?;

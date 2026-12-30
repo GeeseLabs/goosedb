@@ -42,14 +42,11 @@ use crate::sink::DriverSinkOutcome;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::cleanup_aborted_remote_sink;
-use crate::sink::cleanup_staging_dir;
 use crate::sink::commit_sink;
 use crate::sink::decode_driver_outcomes_json;
 use crate::sink::encode_driver_outcomes_json;
-use crate::sink::new_run_id;
 use crate::sink::prepare_remote_sink;
 use crate::sink::sink_spec_to_config;
-use crate::sink::staging_dir_for_location;
 use crate::sink::validate_sink_run_id;
 
 impl SinkDriverWriter for DriverSinkWriter {
@@ -152,8 +149,10 @@ pub trait SinkCommitter: std::fmt::Debug + Send + Sync {
 
 /// Concrete storage and sink runtime backed by `goose-io` Parquet/Iceberg readers, writers,
 /// and compaction handlers.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct IoStorageProvider {
+    host: Option<Arc<goose_ir::GlobalContext>>,
+    io: Option<Arc<crate::IoGlobalContext>>,
     credentials: StorageCredentials,
     spill_dir: Option<PathBuf>,
     remote_spill_uri: Option<String>,
@@ -163,12 +162,59 @@ pub struct IoStorageProvider {
     goose_aliases: Option<Arc<[String]>>,
 }
 
+impl std::fmt::Debug for IoStorageProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IoStorageProvider")
+            .field("credentials", &self.credentials)
+            .field("spill_dir", &self.spill_dir)
+            .field("remote_spill_uri", &self.remote_spill_uri)
+            .field("spill_account", &self.spill_account)
+            .field("format_registry", &self.format_registry)
+            .field("committer", &self.committer)
+            .field("goose_aliases", &self.goose_aliases)
+            .finish_non_exhaustive()
+    }
+}
+
 impl IoStorageProvider {
+    pub fn for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        credentials: StorageCredentials,
+    ) -> Self {
+        ensure_wire_chunk_compression();
+        Self {
+            host: Some(host),
+            io: Some(io),
+            credentials,
+            ..Self::default()
+        }
+    }
+
     pub fn with_credentials(credentials: StorageCredentials) -> Self {
         ensure_wire_chunk_compression();
         Self {
             credentials,
             ..Self::default()
+        }
+    }
+
+    pub fn with_host(
+        mut self,
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+    ) -> Self {
+        self.host = Some(host);
+        self.io = Some(io);
+        self
+    }
+
+    fn resolved_host_and_io(&self) -> (Arc<goose_ir::GlobalContext>, Arc<crate::IoGlobalContext>) {
+        match (&self.host, &self.io) {
+            (Some(host), Some(io)) => (Arc::clone(host), Arc::clone(io)),
+            (Some(host), None) => (Arc::clone(host), crate::IoGlobalContext::of(host)),
+            (None, Some(io)) => (crate::object_store::ambient_host(), Arc::clone(io)),
+            (None, None) => crate::object_store::ambient_host_and_io(),
         }
     }
 
@@ -275,7 +321,9 @@ impl SinkRuntime for IoStorageProvider {
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn goose_vector::ShuffleStore>>, IoError> {
         let creds = self.worker_credentials(credentials)?;
-        let store = crate::shuffle_store::OpenDalShuffleStore::open(shuffle_uri, creds)?;
+        let (host, io) = self.resolved_host_and_io();
+        let store =
+            crate::shuffle_store::OpenDalShuffleStore::open_for_host(host, io, shuffle_uri, creds)?;
         Ok(Some(Arc::new(store.with_cancellation(cancelled))))
     }
 
@@ -283,17 +331,19 @@ impl SinkRuntime for IoStorageProvider {
         if self.spill_dir.is_none() && self.remote_spill_uri.is_none() {
             return Ok(None);
         }
-        let account = self.spill_account.clone().unwrap_or_else(|| {
-            crate::IoGlobalContext::current()
-                .spill_governor()
-                .open_query(None)
-        });
+        let (host, io) = self.resolved_host_and_io();
+        let account = self
+            .spill_account
+            .clone()
+            .unwrap_or_else(|| io.spill_governor().open_query(None));
         // Operator-configured spill roots are internal runtime storage, not SQL user targets:
         // keep cloud credentials and HTTP SSRF policy while stripping query-level grants/denials.
         let spill_creds = self.credentials.clone().with_location_policy(
             crate::LocationPolicy::default().with_http(self.credentials.location_policy().http),
         );
-        let runtime = crate::spill::tiered::TieredSpillRuntime::open(
+        let runtime = crate::spill::tiered::TieredSpillRuntime::open_for_host(
+            host,
+            io,
             self.spill_dir.clone(),
             self.remote_spill_uri.as_deref(),
             spill_creds,
@@ -304,7 +354,8 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn new_run_id(&self) -> String {
-        new_run_id()
+        let (host, _) = self.resolved_host_and_io();
+        crate::sink::lock::new_run_id_for_host(&host)
     }
 
     fn validate_run_id(&self, run_id: &str) -> exn::Result<(), IoError> {
@@ -312,11 +363,21 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn staging_dir_for(&self, target_location: &str, run_id: &str) -> PathBuf {
-        staging_dir_for_location(target_location, run_id)
+        let (host, io) = self.resolved_host_and_io();
+        let target = if !target_location.contains("://")
+            && Path::new(target_location).is_relative()
+            && let Ok(path) = crate::glob_hive::absolute_local_path_for_host(&host, target_location)
+        {
+            path
+        } else {
+            PathBuf::from(target_location)
+        };
+        crate::sink::lock::staging_dir_for_in(&host, &io, &target, run_id)
     }
 
     fn cleanup_staging_dir(&self, staging_dir: &Path) {
-        cleanup_staging_dir(staging_dir);
+        let (_, io) = self.resolved_host_and_io();
+        crate::sink::lock::cleanup_staging_dir_in(&io, staging_dir);
     }
 
     fn sink_credentials_wire(&self, spec: &SinkSpec) -> exn::Result<Vec<WireGrantEntry>, IoError> {
@@ -417,9 +478,11 @@ impl WorkerStorageProvider for IoStorageProvider {
         credentials: Vec<WireGrantEntry>,
         replay_off_owner: bool,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        let (_, io) = self.resolved_host_and_io();
         let mut policy = self.credentials.location_policy().clone();
         policy.replay_off_owner = replay_off_owner;
         crate::stage_scan::decode_stage_source_with_registry(
+            &io,
             name,
             schema,
             payload,
@@ -461,9 +524,25 @@ impl WorkerStorageProvider for IoStorageProvider {
     }
 }
 
-fn shared_provider() -> Arc<IoStorageProvider> {
+fn shared_provider_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
+) -> Arc<IoStorageProvider> {
     ensure_wire_chunk_compression();
-    crate::IoGlobalContext::current().shared_provider.clone()
+    Arc::new((*io.shared_provider).clone().with_host(host, io))
+}
+
+fn shared_provider() -> Arc<IoStorageProvider> {
+    let (host, io) = crate::object_store::ambient_host_and_io();
+    shared_provider_for_host(host, io)
+}
+
+/// Returns the [`WorkerStorageProvider`] for `host` and `io` (zero-disk spill disabled).
+pub fn io_storage_provider_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
+) -> Arc<dyn WorkerStorageProvider> {
+    shared_provider_for_host(host, io)
 }
 
 /// Returns the process-wide [`WorkerStorageProvider`] backed by `goose-io` (zero-disk spill
@@ -515,12 +594,31 @@ pub fn io_storage_provider_with_policy(
     remote_spill_uri: Option<String>,
     policy: crate::LocationPolicy,
 ) -> Arc<dyn WorkerStorageProvider> {
+    let (host, io) = crate::object_store::ambient_host_and_io();
+    io_storage_provider_with_policy_for_host(host, io, spill_dir, remote_spill_uri, policy)
+}
+
+pub fn io_storage_provider_with_policy_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
+    spill_dir: Option<PathBuf>,
+    remote_spill_uri: Option<String>,
+    policy: crate::LocationPolicy,
+) -> Arc<dyn WorkerStorageProvider> {
     let credentials = StorageCredentials::default().with_location_policy(policy);
     Arc::new(
-        IoStorageProvider::with_credentials(credentials)
+        IoStorageProvider::for_host(host, io, credentials)
             .with_spill_dir(spill_dir)
             .with_remote_spill_uri(remote_spill_uri),
     )
+}
+
+/// Returns the [`SinkRuntime`] for `host` and `io`.
+pub fn io_sink_runtime_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
+) -> Arc<dyn SinkRuntime> {
+    shared_provider_for_host(host, io)
 }
 
 /// Returns the process-wide [`SinkRuntime`] backed by `goose-io`, using

@@ -23,11 +23,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::RawWaker;
+use std::task::RawWakerVTable;
 use std::task::Wake;
 use std::task::Waker;
 
 pub use bytes::Bytes;
 use goose_ir::ErrorCode;
+use goose_ir::GlobalContext;
 use goose_ir::TenantTag;
 use goose_vector::QueryDeadline;
 use goose_vector::ScanByteBudget;
@@ -53,30 +56,53 @@ pub use wire_reads::WireReads;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub(crate) fn ambient_host() -> Arc<GlobalContext> {
+    GlobalContext::current()
+}
+
+pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
+    crate::IoGlobalContext::of(&ambient_host())
+}
+
+pub(crate) fn ambient_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
+    let host = ambient_host();
+    let io = crate::IoGlobalContext::of(&host);
+    (host, io)
+}
+
 /// Global lazily-initialized multi-threaded `tokio` runtime dedicated solely to async I/O.
 /// Compute threads on `MorselThreadPool` remain 100% synchronous and never embed `.await`
 /// inside vectorized decode/filter/join/aggregate loops.
 pub fn io_runtime() -> Arc<crate::IoRuntime> {
-    crate::IoGlobalContext::current().runtime()
+    let (_, io) = ambient_host_and_io();
+    io_runtime_for(&io)
+}
+
+/// Returns the async I/O runtime owned by `io`.
+pub fn io_runtime_for(io: &crate::IoGlobalContext) -> Arc<crate::IoRuntime> {
+    io.runtime()
 }
 
 pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    spawn_blocking_at(io_deadline(), work)
+    let (host, io) = ambient_host_and_io();
+    spawn_blocking_io_for_host(&io, host, io_deadline(), work)
 }
 
-fn spawn_blocking_at<T: Send + 'static>(
+pub(crate) fn spawn_blocking_io_for_host<T: Send + 'static>(
+    io: &crate::IoGlobalContext,
+    host: Arc<GlobalContext>,
     deadline: QueryDeadline,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let host = goose_ir::GlobalContext::current();
-    io_runtime().spawn_blocking(move || {
+    io.runtime().spawn_blocking(move || {
         let _host = host.enter();
         let _deadline = deadline.replace();
         work()
     })
 }
+
 pub(crate) fn spawn_io<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -88,6 +114,8 @@ where
 /// Owned by the operation. Sibling futures can use distinct requests on one executor task.
 #[derive(Clone, Default)]
 pub struct IoRequestContext {
+    pub(crate) host: Option<Arc<GlobalContext>>,
+    pub(crate) io: Option<Arc<crate::IoGlobalContext>>,
     pub(crate) tenant: TenantTag,
     pub(crate) budget: ScanByteBudget,
     pub(crate) deadline: QueryDeadline,
@@ -109,12 +137,53 @@ pub(crate) enum Upload {
 pub(crate) type RequestBindings =
     Mutex<HashMap<usize, (Option<tokio::task::Id>, Weak<IoRequestContext>)>>;
 
-struct Forward(Waker);
+struct Forward {
+    parent: Waker,
+    request: Weak<IoRequestContext>,
+}
 
-impl Wake for Forward {
-    fn wake(self: Arc<Self>) {
-        self.0.wake_by_ref();
-    }
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<Forward>;
+};
+
+const FORWARD_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    forward_clone,
+    forward_wake,
+    forward_wake_by_ref,
+    forward_drop,
+);
+
+unsafe fn forward_clone(data: *const ()) -> RawWaker {
+    // SAFETY: `data` was produced by `Arc::into_raw` of a live `Forward`.
+    unsafe { Arc::increment_strong_count(data.cast::<Forward>()) };
+    RawWaker::new(data, &FORWARD_VTABLE)
+}
+
+unsafe fn forward_wake(data: *const ()) {
+    // SAFETY: `wake` consumes one owned strong reference created by `into_raw` or `clone`.
+    let forward = unsafe { Arc::from_raw(data.cast::<Forward>()) };
+    forward.parent.wake_by_ref();
+}
+
+unsafe fn forward_wake_by_ref(data: *const ()) {
+    // SAFETY: `data` borrows a live `Arc<Forward>` owned by the calling `Waker`.
+    let forward = unsafe { &*data.cast::<Forward>() };
+    forward.parent.wake_by_ref();
+}
+
+unsafe fn forward_drop(data: *const ()) {
+    // SAFETY: `drop` consumes one owned strong reference created by `into_raw` or `clone`.
+    unsafe { drop(Arc::from_raw(data.cast::<Forward>())) };
+}
+
+fn forward_waker(parent: Waker, request: Weak<IoRequestContext>) -> Waker {
+    let raw = RawWaker::new(
+        Arc::into_raw(Arc::new(Forward { parent, request })).cast(),
+        &FORWARD_VTABLE,
+    );
+    // SAFETY: `FORWARD_VTABLE` upholds the `RawWaker` contract over `Arc<Forward>`.
+    unsafe { Waker::from_raw(raw) }
 }
 
 struct RequestBinding {
@@ -133,6 +202,26 @@ impl Drop for RequestBinding {
 }
 
 impl IoRequestContext {
+    /// Captures the caller's scan budget and deadline bound explicitly to `host` and `io`.
+    pub fn for_host(host: Arc<GlobalContext>, io: Arc<crate::IoGlobalContext>) -> Self {
+        Self {
+            host: Some(host),
+            io: Some(io),
+            budget: query_scan(),
+            deadline: io_deadline(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn resolved_host_and_io(&self) -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
+        match (&self.host, &self.io) {
+            (Some(host), Some(io)) => (Arc::clone(host), Arc::clone(io)),
+            (Some(host), None) => (Arc::clone(host), crate::IoGlobalContext::of(host)),
+            (None, Some(io)) => (ambient_host_and_io().0, Arc::clone(io)),
+            (None, None) => ambient_host_and_io(),
+        }
+    }
+
     /// Set the scheduling identity for this operation and its child requests.
     pub fn with_tenant(mut self, tenant: TenantTag) -> Self {
         if self.tenant != tenant {
@@ -148,19 +237,19 @@ impl IoRequestContext {
 
     /// Capture the caller's scan budget and deadline with the default tenant.
     pub fn capture() -> Self {
-        Self {
-            budget: query_scan(),
-            deadline: io_deadline(),
-            ..Self::default()
-        }
+        let (host, io) = ambient_host_and_io();
+        Self::for_host(host, io)
     }
 
     fn from_poll(cx: &Context<'_>) -> Option<Arc<Self>> {
-        crate::IoGlobalContext::current()
-            .requests
-            .lock()
-            .get(&(cx.waker().data() as usize))
-            .and_then(|(_, request)| request.upgrade())
+        if std::ptr::eq(cx.waker().vtable(), &FORWARD_VTABLE) {
+            // SAFETY: Every waker carrying `&FORWARD_VTABLE` was created by `forward_waker`
+            // from `Arc::into_raw` of a live `Forward`.
+            let forward = unsafe { &*cx.waker().data().cast::<Forward>() };
+            forward.request.upgrade()
+        } else {
+            None
+        }
     }
 
     pub async fn for_poll() -> Arc<Self> {
@@ -182,19 +271,25 @@ impl IoRequestContext {
         }
     }
 
-    pub fn spawn_io<F>(self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
+    pub fn spawn_io<F>(mut self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        io_runtime().spawn(goose_ir::GlobalContext::current().scope(self.bind(future)))
+        let (host, io) = self.resolved_host_and_io();
+        if self.host.is_none() || self.io.is_none() {
+            let slot = Arc::make_mut(&mut self);
+            slot.host = Some(Arc::clone(&host));
+            slot.io = Some(Arc::clone(&io));
+        }
+        io.runtime().spawn(host.scope(self.bind(future)))
     }
 
     pub fn run<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         Arc::new(self).bind(future)
     }
 
-    pub async fn bind<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+    pub async fn bind<F: Future>(mut self: Arc<Self>, future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let mut binding: Option<RequestBinding> = None;
         std::future::poll_fn(move |cx| {
@@ -202,12 +297,24 @@ impl IoRequestContext {
                 .as_ref()
                 .is_none_or(|b| !b.parent.will_wake(cx.waker()))
             {
-                let io = crate::IoGlobalContext::current();
-                let waker = Waker::from(Arc::new(Forward(cx.waker().clone())));
-                io.requests.lock().insert(
-                    waker.data() as usize,
-                    (tokio::task::try_id(), Arc::downgrade(&self)),
-                );
+                if self.host.is_none() || self.io.is_none() {
+                    let (host, io) = Self::from_poll(cx)
+                        .map(|parent| parent.resolved_host_and_io())
+                        .unwrap_or_else(ambient_host_and_io);
+                    let slot = Arc::make_mut(&mut self);
+                    if slot.host.is_none() {
+                        slot.host = Some(host);
+                    }
+                    if slot.io.is_none() {
+                        slot.io = Some(io);
+                    }
+                }
+                let (_, io) = self.resolved_host_and_io();
+                let weak = Arc::downgrade(&self);
+                let waker = forward_waker(cx.waker().clone(), Weak::clone(&weak));
+                io.requests
+                    .lock()
+                    .insert(waker.data() as usize, (tokio::task::try_id(), weak));
                 binding = Some(RequestBinding {
                     io,
                     parent: cx.waker().clone(),
@@ -237,9 +344,31 @@ pub(crate) fn scope_io<F: Future>(
         deadline,
         ..IoRequestContext::capture()
     };
+    scope_io_with_captured(captured, deadline, future)
+}
+
+pub(crate) fn scope_io_for_host<F: Future>(
+    host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
+    deadline: QueryDeadline,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    let captured = IoRequestContext {
+        deadline,
+        ..IoRequestContext::for_host(host, io)
+    };
+    scope_io_with_captured(captured, deadline, future)
+}
+
+fn scope_io_with_captured<F: Future>(
+    captured: IoRequestContext,
+    deadline: QueryDeadline,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    let (host, _) = captured.resolved_host_and_io();
     // A reader built inside run_io inherits its caller's admission and deadline.
     // A deferred reader constructed on a compute thread owns the captured snapshot.
-    goose_ir::GlobalContext::current().scope(async move {
+    host.scope(async move {
         let mut request = std::future::poll_fn(|cx| Poll::Ready(IoRequestContext::from_poll(cx)))
             .await
             .unwrap_or_else(|| Arc::new(captured));
@@ -328,6 +457,22 @@ where
     run_io_with_request(IoRequestContext::capture(), fut)
 }
 
+/// Submits a `'static` async I/O future onto `io`'s runtime under `host`.
+pub fn run_io_for_host<F>(
+    host: &Arc<GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    fut: F,
+) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    run_io_with_request(
+        IoRequestContext::for_host(Arc::clone(host), Arc::clone(io)),
+        fut,
+    )
+}
+
 pub(crate) fn run_cleanup_io<F>(fut: F) -> F::Output
 where
     F: Future + Send + 'static,
@@ -348,8 +493,29 @@ where
     run_io_with_request(request, fut)
 }
 
+pub(crate) fn run_cleanup_io_for_host<F>(
+    host: &Arc<GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    tenant: TenantTag,
+    fut: F,
+) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let deadline = {
+        let _entered = host.enter();
+        QueryDeadline::after_ms(Some(15_000))
+    };
+    let request = IoRequestContext {
+        deadline,
+        ..IoRequestContext::for_host(Arc::clone(host), Arc::clone(io)).with_tenant(tenant)
+    };
+    run_io_with_request(request, fut)
+}
+
 /// Run one operation on the I/O runtime with explicit scheduling and scan state.
-pub fn run_io_with_request<F>(request: IoRequestContext, fut: F) -> F::Output
+pub fn run_io_with_request<F>(mut request: IoRequestContext, fut: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -358,9 +524,12 @@ where
         !crate::global::is_io_runtime_thread(),
         "run_io must never be called from an async goose-io runtime thread"
     );
+    let (host, io) = request.resolved_host_and_io();
+    request.host = Some(Arc::clone(&host));
+    request.io = Some(Arc::clone(&io));
     let (tx, rx) = crate::io_channel::io_oneshot();
-    let scoped = goose_ir::GlobalContext::current().scope(request.run(fut));
-    let task = io_runtime().spawn(async move {
+    let scoped = host.scope(request.run(fut));
+    let task = io.runtime().spawn(async move {
         let outcome = crate::io_channel::CatchUnwindFuture(Box::pin(scoped)).await;
         tx.send(outcome);
     });
@@ -1241,28 +1410,30 @@ pub(crate) async fn admitted_range_async(
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
-    crate::IoGlobalContext::current()
-        .read_transferred(
-            store,
-            length as u64,
-            store.get_range(key, start, length),
-            |bytes| bytes.len() as u64,
-        )
-        .await
+    let request = IoRequestContext::for_poll().await;
+    let (_, io) = request.resolved_host_and_io();
+    io.read_transferred(
+        store,
+        length as u64,
+        store.get_range(key, start, length),
+        |bytes| bytes.len() as u64,
+    )
+    .await
 }
 
 pub(crate) async fn admitted_hot_bytes_async(
     store: &dyn ObjectStore,
     key: &str,
 ) -> exn::Result<Bytes, IoError> {
-    crate::IoGlobalContext::current()
-        .read_transferred(
-            store,
-            0,
-            store.read_all_with_hint(key, crate::CacheHint::HotMetadata),
-            |bytes| bytes.len() as u64,
-        )
-        .await
+    let request = IoRequestContext::for_poll().await;
+    let (_, io) = request.resolved_host_and_io();
+    io.read_transferred(
+        store,
+        0,
+        store.read_all_with_hint(key, crate::CacheHint::HotMetadata),
+        |bytes| bytes.len() as u64,
+    )
+    .await
 }
 
 pub(crate) fn admitted_range(
@@ -1326,13 +1497,31 @@ where
     F: FnOnce(Arc<dyn ObjectStore>) -> Fut + Send + 'static,
     Fut: Future<Output = exn::Result<T, IoError>> + Send + 'static,
 {
+    admitted_transfer_with_request(IoRequestContext::capture(), store, bytes, read, transferred)
+}
+
+fn admitted_transfer_with_request<T, F, Fut>(
+    request: IoRequestContext,
+    store: &Arc<dyn ObjectStore>,
+    bytes: u64,
+    read: F,
+    transferred: impl FnOnce(&T) -> u64 + Send + 'static,
+) -> exn::Result<T, IoError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<dyn ObjectStore>) -> Fut + Send + 'static,
+    Fut: Future<Output = exn::Result<T, IoError>> + Send + 'static,
+{
     let store = Arc::clone(store);
-    let deadline = io_deadline();
-    run_io(before_deadline(deadline, async move {
-        let io = crate::IoGlobalContext::current();
-        io.read_transferred(store.as_ref(), bytes, read(Arc::clone(&store)), transferred)
-            .await
-    }))
+    let deadline = request.deadline;
+    let (_, io) = request.resolved_host_and_io();
+    run_io_with_request(
+        request,
+        before_deadline(deadline, async move {
+            io.read_transferred(store.as_ref(), bytes, read(Arc::clone(&store)), transferred)
+                .await
+        }),
+    )
 }
 
 pub(crate) type FileStamps = Arc<[(String, u64, u64)]>;

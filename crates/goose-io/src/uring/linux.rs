@@ -97,12 +97,14 @@ impl DirectSeenTracker {
 
 /// Whether an earlier `io_uring_setup` or opcode probe proved `io_uring` unusable for the
 /// rest of this runtime. Local scans then read through `PreadFile`.
+#[cfg(feature = "test-utils")]
 pub fn uring_unavailable() -> bool {
-    crate::IoGlobalContext::current()
-        .services
-        .rings
-        .unavailable
-        .load(Ordering::Relaxed)
+    let io = crate::object_store::ambient_io();
+    uring_unavailable_in(&io)
+}
+
+pub fn uring_unavailable_in(io: &crate::IoGlobalContext) -> bool {
+    io.services.rings.unavailable.load(Ordering::Relaxed)
 }
 
 pub(crate) fn align_down_u64(v: u64, align: u64) -> u64 {
@@ -307,6 +309,8 @@ pub enum FileIoStrategy {
 /// Exclusive single-owner `io_uring` instance. `Send` because no `SINGLE_ISSUER` flag is set
 /// and every mutation goes through `&mut self`.
 pub struct LocalUring {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) ring: IoUring,
     pub(crate) slots: Vec<SlotEntry>,
     pub(crate) in_flight: usize,
@@ -349,20 +353,38 @@ impl PooledUring {
         (ring.active_slots(), ring.in_flight)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn acquire_with_mode_and_cache(
+        mode: LocalIoMode,
+        shared_strategy_cache: Option<ScanStrategyCache>,
+    ) -> Option<Self> {
+        let host = match &shared_strategy_cache {
+            Some(cache) => Arc::clone(&cache.host),
+            None => crate::object_store::ambient_host(),
+        };
+        let io = match &shared_strategy_cache {
+            Some(cache) => Arc::clone(&cache.io),
+            None => crate::IoGlobalContext::of(&host),
+        };
+        Self::acquire_for_host(host, io, mode, shared_strategy_cache)
+    }
+
+    pub fn acquire_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         mode: LocalIoMode,
         shared_strategy_cache: Option<ScanStrategyCache>,
     ) -> Option<Self> {
         if mode == LocalIoMode::Pread {
             return None;
         }
-        let pool = crate::IoGlobalContext::current().services.rings.clone();
+        let pool = io.services.rings.clone();
         let idle = pool.idle.lock().pop();
         let ring = if let Some(mut ring) = idle {
-            ring.reset_for_checkout(mode, shared_strategy_cache);
+            ring.reset_for_checkout(host, io, mode, shared_strategy_cache);
             ring
         } else {
-            LocalUring::try_new(&pool, mode, shared_strategy_cache)?
+            LocalUring::try_new(&pool, host, io, mode, shared_strategy_cache)?
         };
         Some(Self {
             pool,

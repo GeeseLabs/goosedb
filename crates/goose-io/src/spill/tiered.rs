@@ -78,12 +78,47 @@ impl TieredSpillRuntime {
         account: Arc<QuerySpillAccount>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> exn::Result<Option<Self>, IoError> {
-        let local =
-            local_root.map(|dir| DiskSpillRuntime::new_with_account(dir, Arc::clone(&account)));
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_host(
+            host,
+            io,
+            local_root,
+            remote_uri,
+            credentials,
+            account,
+            cancelled,
+        )
+    }
+
+    /// Opens a configured local, remote-only, or tiered spill runtime bound explicitly to `host`
+    /// and `io`.
+    pub fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        local_root: Option<PathBuf>,
+        remote_uri: Option<&str>,
+        credentials: StorageCredentials,
+        account: Arc<QuerySpillAccount>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> exn::Result<Option<Self>, IoError> {
+        let local = local_root.map(|dir| {
+            DiskSpillRuntime::new_with_account_for_host(
+                Arc::clone(&host),
+                Arc::clone(&io),
+                dir,
+                Arc::clone(&account),
+            )
+        });
         let remote = match remote_uri {
             Some(uri) => Some(
-                ObjectStoreSpillRuntime::open(uri, credentials, Arc::clone(&account))?
-                    .with_cancellation(cancelled),
+                ObjectStoreSpillRuntime::open_for_host(
+                    host,
+                    io,
+                    uri,
+                    credentials,
+                    Arc::clone(&account),
+                )?
+                .with_cancellation(cancelled),
             ),
             None => None,
         };

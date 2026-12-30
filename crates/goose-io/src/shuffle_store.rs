@@ -48,6 +48,7 @@ const MAX_PREFETCH_WINDOW_BYTES: usize = 8 << 20;
 /// Immutable attempt segments and their committed index and response.
 #[derive(Clone)]
 pub struct OpenDalShuffleStore {
+    host: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
     observer: Option<goose_vector::source::ShuffleRequestObserver>,
     root_uri: String,
@@ -60,15 +61,28 @@ pub struct OpenDalShuffleStore {
 
 impl OpenDalShuffleStore {
     pub fn open(shuffle_uri: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_host(host, io, shuffle_uri, credentials)
+    }
+
+    pub fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        shuffle_uri: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         crate::storage_provider::ensure_wire_chunk_compression();
         let trimmed = shuffle_uri.trim_end_matches('/').to_owned();
         if trimmed.is_empty() {
             exn::bail!(IoError::invalid_sql("Shuffle URI must not be empty"));
         }
-        let io = crate::IoGlobalContext::current();
-        let store = OpenDalObjectStore::from_uri(&trimmed, credentials)?
-            .with_metrics(io.shuffle_metrics.clone());
+        let store = {
+            let _entered = host.enter();
+            OpenDalObjectStore::from_uri(&trimmed, credentials)?
+                .with_metrics(io.shuffle_metrics.clone())
+        };
         Ok(Self {
+            host,
             tenant: Default::default(),
             root_uri: trimmed,
             store: Arc::new(store),
@@ -134,8 +148,14 @@ impl OpenDalShuffleStore {
         IoRequestContext {
             upload: Some(Upload::Shuffle(self.cancelled.clone().unwrap_or_default())),
             observer: self.observer.clone(),
-            ..IoRequestContext::capture().with_tenant(self.tenant.clone())
+            ..IoRequestContext::for_host(Arc::clone(&self.host), Arc::clone(&self.io))
+                .with_tenant(self.tenant.clone())
         }
+    }
+
+    fn read_request(&self) -> IoRequestContext {
+        IoRequestContext::for_host(Arc::clone(&self.host), Arc::clone(&self.io))
+            .with_tenant(self.tenant.clone())
     }
 
     fn job_prefix(&self, job_id: u64) -> String {
@@ -687,7 +707,7 @@ impl ShuffleStore for OpenDalShuffleStore {
         let index_len = self.segment_index_len(id)?;
         let uri = self.segment_uri(id, true);
         let this = self.clone();
-        crate::run_io(async move {
+        crate::object_store::run_io_with_request(self.read_request(), async move {
             this.while_active(async {
                 let file_len = this.store.file_len(&uri).await?;
                 let start = index_len
@@ -711,10 +731,9 @@ impl ShuffleStore for OpenDalShuffleStore {
     fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, IoError> {
         let uri = self.segment_uri(id, true);
         let this = self.clone();
-        let header =
-            crate::run_io(
-                async move { this.while_active(this.read_segment_range(&uri, 0, 8)).await },
-            )?;
+        let header = crate::object_store::run_io_with_request(self.read_request(), async move {
+            this.while_active(this.read_segment_range(&uri, 0, 8)).await
+        })?;
         parse_index_len(&header)
     }
 
@@ -724,7 +743,7 @@ impl ShuffleStore for OpenDalShuffleStore {
         prefix_bytes: usize,
     ) -> exn::Result<(u64, Vec<u8>), IoError> {
         let this = self.clone();
-        crate::run_io(async move {
+        crate::object_store::run_io_with_request(self.read_request(), async move {
             this.fetch_index_prefix_async(id, prefix_bytes, this.observer.as_ref())
                 .await
         })
@@ -750,7 +769,7 @@ impl ShuffleStore for OpenDalShuffleStore {
                     let id = *id;
                     let prefix_bytes = *prefix_bytes;
                     let obs = observer.clone().or_else(|| this.observer.clone());
-                    crate::run_io(async move {
+                    crate::object_store::run_io_with_request(self.read_request(), async move {
                         this.fetch_index_prefix_async(id, prefix_bytes, obs.as_ref())
                             .await
                     })
@@ -762,7 +781,7 @@ impl ShuffleStore for OpenDalShuffleStore {
         let reqs = Arc::new(requests.to_vec());
         let workers = concurrency.min(reqs.len()).max(1);
         type PrefixSlot = Option<(u64, Vec<u8>)>;
-        crate::run_io(async move {
+        crate::object_store::run_io_with_request(self.read_request(), async move {
             let next_idx = Arc::new(AtomicUsize::new(0));
             let results: Arc<Mutex<Vec<PrefixSlot>>> =
                 Arc::new(Mutex::new((0..reqs.len()).map(|_| None).collect()));
@@ -812,7 +831,7 @@ impl ShuffleStore for OpenDalShuffleStore {
         let this = self.clone();
         let scan_budget = crate::object_store::query_scan();
         let deadline = crate::object_store::io_deadline();
-        let driver = crate::object_store::spawn_io(async move {
+        let driver = Arc::new(self.read_request()).spawn_io(async move {
             let mut in_flight = tokio::task::JoinSet::new();
             let mut task_aborted = false;
             loop {
@@ -835,7 +854,13 @@ impl ShuffleStore for OpenDalShuffleStore {
                         let res_tx = res_tx.clone();
                         let notify = Arc::clone(&notify);
                         let scan_budget = scan_budget.clone();
-                        in_flight.spawn(crate::object_store::scope_io(deadline, async move {
+                        let host = Arc::clone(&store.host);
+                        let io = Arc::clone(&store.io);
+                        in_flight.spawn(crate::object_store::scope_io_for_host(
+                            host,
+                            io,
+                            deadline,
+                            async move {
                             let started = fastant::Instant::now();
                             let obs = req.observer.as_ref().or(store.observer.as_ref());
                             let bytes = crate::object_store::query_read(
@@ -909,7 +934,7 @@ impl ShuffleStore for OpenDalShuffleStore {
             .checked_add(if index { 8 } else { 0 })
             .ok_or_else(|| IoError::data_corruption("Invalid shuffle offset"))?;
         let this = self.clone();
-        let bytes = crate::run_io(async move {
+        let bytes = crate::object_store::run_io_with_request(self.read_request(), async move {
             this.while_active(this.read_segment_range(&uri, start, len))
                 .await
         })?;
@@ -936,25 +961,30 @@ impl ShuffleStore for OpenDalShuffleStore {
         let prefix = self.job_prefix(job);
         let known = self.attempts.lock().get(&job).cloned().unwrap_or_default();
         let this = self.clone();
-        let res = crate::object_store::run_cleanup_io_for_tenant(self.tenant.clone(), async move {
-            // The complete, private job directory is unlinked in one filesystem traversal.
-            if crate::opendal_store::is_local_location(&prefix) {
-                return this.store.cleanup_local_shuffle_dir(&prefix).await;
-            }
-            for batch in known.chunks(128) {
-                let keys = batch
-                    .iter()
-                    .flat_map(|&id| [this.segment_uri(id, false), this.segment_uri(id, true)])
-                    .collect::<Vec<_>>();
-                this.store.delete_shuffle_objects(&prefix, &keys).await?;
-            }
-            // Sweep any remaining objects and orphaned in-progress multipart uploads under
-            // `job_<id>/` (such as dynamically overflowed blocks or uploads interrupted by
-            // `SIGKILL`, cancel storms, or transient `AbortMultipartUpload` 503s).
-            let _ = this.store.delete_prefix(&prefix).await?;
-            let _ = this.store.abort_s3_multipart_uploads(&prefix).await?;
-            Ok(())
-        });
+        let res = crate::object_store::run_cleanup_io_for_host(
+            &self.host,
+            &self.io,
+            self.tenant.clone(),
+            async move {
+                // The complete, private job directory is unlinked in one filesystem traversal.
+                if crate::opendal_store::is_local_location(&prefix) {
+                    return this.store.cleanup_local_shuffle_dir(&prefix).await;
+                }
+                for batch in known.chunks(128) {
+                    let keys = batch
+                        .iter()
+                        .flat_map(|&id| [this.segment_uri(id, false), this.segment_uri(id, true)])
+                        .collect::<Vec<_>>();
+                    this.store.delete_shuffle_objects(&prefix, &keys).await?;
+                }
+                // Sweep any remaining objects and orphaned in-progress multipart uploads under
+                // `job_<id>/` (such as dynamically overflowed blocks or uploads interrupted by
+                // `SIGKILL`, cancel storms, or transient `AbortMultipartUpload` 503s).
+                let _ = this.store.delete_prefix(&prefix).await?;
+                let _ = this.store.abort_s3_multipart_uploads(&prefix).await?;
+                Ok(())
+            },
+        );
         if res.is_ok() {
             self.attempts.lock().remove(&job);
         }

@@ -94,6 +94,8 @@ fn decode_slot_idx(user_data: u64) -> usize {
 impl LocalUring {
     pub(crate) fn try_new(
         pool: &LinuxUringPool,
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         mode: LocalIoMode,
         shared_strategy_cache: Option<ScanStrategyCache>,
     ) -> Option<Self> {
@@ -120,6 +122,8 @@ impl LocalUring {
                     })
                     .collect();
                 Some(Self {
+                    host,
+                    io,
                     ring,
                     slots,
                     in_flight: 0,
@@ -149,10 +153,14 @@ impl LocalUring {
 
     pub(crate) fn reset_for_checkout(
         &mut self,
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         mode: LocalIoMode,
         shared_strategy_cache: Option<ScanStrategyCache>,
     ) {
         debug_assert_eq!(self.in_flight, 0);
+        self.host = host;
+        self.io = io;
         self.ring_id = next_ring_id();
         self.next_batch_id = 1;
         self.mode = mode;
