@@ -33,11 +33,57 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
 use crate::operators::distinct::SetResources;
+use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::GenericAggTable;
+use crate::planner::PhysicalCteDef;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::ReplayableBatches;
 use crate::spill_buffer::SpillableBatchBuffer;
+
+/// A safe filter on the sole external reader can discard intermediate results before
+/// storage. The working table and UNION's seen set must still receive every accepted row.
+pub(crate) struct OutputFilter {
+    schema: Arc<Schema>,
+    op: FilterOp,
+}
+
+impl OutputFilter {
+    pub(crate) fn for_cte(
+        cte: &PhysicalCteDef,
+        defs: &[PhysicalCteDef],
+        mut body: &PhysicalPlan,
+    ) -> Option<Self> {
+        let PhysicalPlan::RecursiveUnion { id, .. } = &cte.plan else {
+            return None;
+        };
+        while let Some(input) = body.unary_input() {
+            if let PhysicalPlan::Filter { predicate, .. } = body
+                && let PhysicalPlan::CteRef {
+                    id: reader, schema, ..
+                } = input
+                && reader == id
+                && *id == cte.id
+            {
+                // The unary path excludes other readers in the body. A sibling
+                // definition can still need rows that this consumer rejects.
+                if defs
+                    .iter()
+                    .any(|def| def.id != *id && non_self_cte_refs(&def.plan, def.id).contains(id))
+                {
+                    return None;
+                }
+                let op = FilterOp::new(predicate.clone(), 0.0, OperatorMetrics::new_arc());
+                return op.can_filter_final_groups(schema).then(|| Self {
+                    schema: Arc::new(schema.clone()),
+                    op,
+                });
+            }
+            body = input;
+        }
+        None
+    }
+}
 
 pub(crate) fn execute(
     plan: &PhysicalPlan,
@@ -59,7 +105,11 @@ pub(crate) fn execute(
     let started_ns = global.monotonic_ns();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
-    let mut fixpoint = Fixpoint::new(*distinct, schema, ctx, Arc::clone(&metrics));
+    let cell = ctx
+        .cte_results
+        .and_then(|cache| cache.results.lock().get(id).cloned());
+    let filter = cell.as_ref().and_then(|cell| cell.output_filter.as_deref());
+    let mut fixpoint = Fixpoint::new(*distinct, schema, ctx, Arc::clone(&metrics), filter);
 
     let base_excluded = HashSet::from([*id]);
     let base_cache = CteResults::scoped_from(ctx.cte_results, &base_excluded);
@@ -192,6 +242,7 @@ struct Fixpoint<'a> {
     resources: SetResources,
     seen: Option<(GenericAggTable, MemoryReservation)>,
     output: SpillableBatchBuffer,
+    filter: Option<&'a OutputFilter>,
 }
 
 impl<'a> Fixpoint<'a> {
@@ -200,6 +251,7 @@ impl<'a> Fixpoint<'a> {
         schema: &Schema,
         ctx: &'a ExecutionContext<'a>,
         metrics: Arc<OperatorMetrics>,
+        filter: Option<&'a OutputFilter>,
     ) -> Self {
         let resources = SetResources {
             pool: ctx.memory_pool.clone(),
@@ -212,6 +264,7 @@ impl<'a> Fixpoint<'a> {
             schema: Arc::new(schema.clone()),
             seen: distinct.then(|| (GenericAggTable::for_set(schema), resources.charge())),
             output,
+            filter,
             resources,
         }
     }
@@ -280,13 +333,21 @@ impl<'a> Fixpoint<'a> {
         } else {
             self.materialize(rows)?
         };
-        added.reader(Arc::clone(&self.schema)).visit_batches(
-            self.resources.pool.as_ref(),
-            |batch| {
+        // Read with the consumer's column IDs when evaluating its predicate.
+        let layout = self.filter.map_or(&self.schema, |filter| &filter.schema);
+        added
+            .reader(Arc::clone(layout))
+            .visit_batches(self.resources.pool.as_ref(), |batch| {
                 self.ctx.check_cancelled()?;
+                if let Some(filter) = self.filter {
+                    if let Some(mut selected) = filter.op.process(batch)? {
+                        selected.schema = Arc::clone(&self.schema);
+                        self.output.push(selected.into_compact())?;
+                    }
+                    return Ok(());
+                }
                 self.output.push(batch)
-            },
-        )?;
+            })?;
         Ok(added)
     }
 }

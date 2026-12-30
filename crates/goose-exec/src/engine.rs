@@ -405,6 +405,7 @@ fn execute_cte_ref(
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let batches = cell
+        .rows
         .get_or_init(|| {
             let def = cache.defs.lock().get(&id).cloned();
             let def =
