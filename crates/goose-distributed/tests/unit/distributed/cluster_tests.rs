@@ -779,7 +779,7 @@ fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
 #[test]
 fn single_worker_stage_uses_the_callers_context() {
     let caller = std::thread::current().id();
-    let ids = run_workers(&Mutex::new(None), 1, &["one".into()], 1, |i, _| {
+    let ids = run_workers(&Mutex::new(None), 1, &["one".into()], 1, None, |i, _| {
         Ok((i, std::thread::current().id()))
     })
     .unwrap();
@@ -802,16 +802,23 @@ fn first_worker_error_cancels_sibling_before_its_stage_returns() {
     .unwrap();
     let flag = worker.state().inbox.flag(77).unwrap();
     let start = Instant::now();
-    let result = run_workers(&Mutex::new(None), 77, &[addr.clone(), addr], 2, |i, _| {
-        if i == 1 {
-            return Err(DistributedError::internal("first stage error"));
-        }
-        while !flag.load(Ordering::Acquire) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(4));
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(())
-    });
+    let result = run_workers(
+        &Mutex::new(None),
+        77,
+        &[addr.clone(), addr],
+        2,
+        None,
+        |i, _| {
+            if i == 1 {
+                return Err(DistributedError::internal("first stage error"));
+            }
+            while !flag.load(Ordering::Acquire) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        },
+    );
     assert_eq!(result.unwrap_err().message, "first stage error");
     assert!(worker.state().inbox.flag(77).is_err());
 }

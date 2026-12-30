@@ -291,12 +291,12 @@ fn r5_02_multi_subdivision_parquet_rf_vs_no_rf_work_lease_parity() {
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
-        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
-        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let (batches_rf, _) = execute_physical_plan(&plan_rf, &ctx_rf).unwrap();
         let (batches_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
@@ -571,12 +571,12 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
-        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
-        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let (b_rf, _) = execute_physical_plan(&plan_rf, &ctx_rf).unwrap();
         let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
@@ -1244,12 +1244,12 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
-        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
-        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener::default()));
 
         let (b_rf, prof_rf) = execute_physical_plan(&plan_elided, &ctx_rf).unwrap();
         let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();

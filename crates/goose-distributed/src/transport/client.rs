@@ -137,37 +137,13 @@ impl RpcAuthToken {
     }
 }
 
-thread_local! {
-    static RPC_AUTH: std::cell::RefCell<Option<RpcAuthToken>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn current_rpc_auth() -> Option<RpcAuthToken> {
-    RPC_AUTH.with(|auth| auth.borrow().clone())
-}
-
-pub struct RpcAuthScope(Option<RpcAuthToken>, std::marker::PhantomData<*mut ()>);
-
-impl RpcAuthScope {
-    pub fn enter(token: Option<&RpcAuthToken>) -> Self {
-        Self(RPC_AUTH.replace(token.cloned()), std::marker::PhantomData)
-    }
-}
-
-impl Drop for RpcAuthScope {
-    fn drop(&mut self) {
-        RPC_AUTH.replace(self.0.take());
-    }
-}
-
 pub fn spawn_rpc<'scope, 'env, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     run: impl FnOnce() -> T + Send + 'scope,
 ) -> std::thread::ScopedJoinHandle<'scope, T> {
-    let token = RPC_AUTH.with(|auth| auth.borrow().clone());
     let deadline = goose_vector::QueryDeadline::current();
     let budget = goose_vector::ScanByteBudget::current();
     scope.spawn(goose_exec::global::with_current(move || {
-        let _auth = RpcAuthScope::enter(token.as_ref());
         let _deadline = deadline.enter();
         let _budget = budget.enter();
         run()
@@ -221,14 +197,23 @@ pub struct ConnectionScope {
 impl ConnectionScope {
     #[cfg(feature = "test-utils")]
     pub fn current(credit: Option<u64>) -> Self {
-        Self::current_lane(credit, RpcLane::Control)
+        Self::with_auth(credit, RpcLane::Control, None)
     }
 
-    pub(crate) fn current_lane(credit: Option<u64>, lane: RpcLane) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn with_token(credit: Option<u64>, auth: Option<&RpcAuthToken>) -> Self {
+        Self::with_auth(credit, RpcLane::Control, auth)
+    }
+
+    pub(crate) fn with_auth(
+        credit: Option<u64>,
+        lane: RpcLane,
+        auth: Option<&RpcAuthToken>,
+    ) -> Self {
         Self {
             credit,
             lane,
-            auth: RPC_AUTH.with(|auth| auth.borrow().clone()),
+            auth: auth.cloned(),
         }
     }
 
@@ -594,12 +579,17 @@ pub(crate) struct ResultReceiver<'a> {
 
 /// Sends `msg` and reads its reply within `timeout`. Writing the request, including
 /// connecting, gets at most `write_timeout` of it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal RPC exchange threads explicit auth, timeouts, and receive pool without TLS"
+)]
 fn exchange_payload_typed(
     addr: &str,
     msg: &WireMessage,
     (timeout, write_timeout): (Duration, Duration),
     credit_scope: Option<u64>,
     tenant: &goose_ir::TenantTag,
+    auth: Option<&RpcAuthToken>,
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
@@ -612,7 +602,7 @@ fn exchange_payload_typed(
         return session.call_rpc(addr, &msg.encode(), timeout, output, receive_pool);
     }
     // Never replay a partially written request. A checkout error precedes every byte.
-    let scope = ConnectionScope::current_lane(credit_scope, msg.lane());
+    let scope = ConnectionScope::with_auth(credit_scope, msg.lane(), auth);
     // One deadline bounds writing the request and reading its reply. Each frame of a
     // result stream gets its own timeout instead.
     let now = Instant::now();
@@ -666,6 +656,24 @@ pub fn probe_worker_in(
     host: &goose_ir::GlobalContext,
     addr: &str,
 ) -> exn::Result<(), DistributedError> {
+    probe_worker_in_with_auth(host, addr, None)
+}
+
+/// A fresh, idempotent health check using optional cluster RPC authentication.
+pub fn probe_worker_with_auth(
+    addr: &str,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<(), DistributedError> {
+    probe_worker_in_with_auth(&goose_exec::pool::active_driver_host(), addr, auth)
+}
+
+/// A fresh, idempotent health check using `host`'s RPC pool and optional cluster RPC
+/// authentication.
+pub fn probe_worker_in_with_auth(
+    host: &goose_ir::GlobalContext,
+    addr: &str,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<(), DistributedError> {
     if crate::transport::tunnel::is_tunnel_addr(addr) {
         let session = crate::DistributedGlobalContext::of(host)
             .rpc_pool()
@@ -679,11 +687,11 @@ pub fn probe_worker_in(
     }
     let mut stream = connect(addr).map_err(|e| DistributedError::transport(e.to_string()))?;
     let mut timeouts = TimeoutCache::default();
-    if let Some(token) = RPC_AUTH.with(|auth| auth.borrow().clone()) {
+    if let Some(token) = auth {
         authenticate_stream(
             &mut stream,
             &mut timeouts,
-            &token,
+            token,
             Instant::now() + CONNECT_TIMEOUT,
         )?;
     }
@@ -735,18 +743,29 @@ pub(crate) fn check_probe_reply(reply: WireMessage) -> exn::Result<(), Distribut
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn send_rpc_typed_in_pool(
     addr: &str,
     msg: &WireMessage,
     receive_pool: &Arc<goose_exec::MemoryPool>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    send_rpc_typed_with_pool(addr, msg, Some(receive_pool))
+    send_rpc_typed_in_pool_with_auth(addr, msg, receive_pool, None)
+}
+
+pub fn send_rpc_typed_in_pool_with_auth(
+    addr: &str,
+    msg: &WireMessage,
+    receive_pool: &Arc<goose_exec::MemoryPool>,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<WireMessage, DistributedError> {
+    send_rpc_typed_with_pool(addr, msg, Some(receive_pool), auth)
 }
 
 fn send_rpc_typed_with_pool(
     addr: &str,
     msg: &WireMessage,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
+    auth: Option<&RpcAuthToken>,
 ) -> exn::Result<WireMessage, DistributedError> {
     let cleanup = matches!(
         msg,
@@ -767,6 +786,7 @@ fn send_rpc_typed_with_pool(
         request_write_timeout(msg),
         &msg.stage_tenant(),
         credit_scope,
+        auth,
         receive_pool,
     );
     if result.is_err() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
@@ -817,20 +837,38 @@ pub fn remaining_before(
 }
 
 pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
-    send_rpc_typed_with_pool(addr, msg, None)
+    send_rpc_with_auth(addr, msg, None)
+}
+
+pub fn send_rpc_with_auth(
+    addr: &str,
+    msg: &WireMessage,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<WireMessage, DistributedError> {
+    send_rpc_typed_with_pool(addr, msg, None, auth)
 }
 
 /// Sends a control-plane RPC strictly on `RpcLane::Control` (heartbeats, cancel/clear, leases).
+#[cfg(feature = "test-utils")]
 pub fn send_control_rpc(
     addr: &str,
     msg: &WireMessage,
+) -> exn::Result<WireMessage, DistributedError> {
+    send_control_rpc_with_auth(addr, msg, None)
+}
+
+/// Sends a control-plane RPC strictly on `RpcLane::Control` with explicit optional auth.
+pub fn send_control_rpc_with_auth(
+    addr: &str,
+    msg: &WireMessage,
+    auth: Option<&RpcAuthToken>,
 ) -> exn::Result<WireMessage, DistributedError> {
     if msg.lane() != RpcLane::Control {
         exn::bail!(DistributedError::internal(
             "send_control_rpc requires a Control-lane WireMessage"
         ));
     }
-    send_scoped_rpc_typed(addr, msg, FRAME_TIMEOUT, None)
+    send_scoped_rpc_typed(addr, msg, FRAME_TIMEOUT, None, auth)
 }
 
 /// Sends a pull-shuffle data RPC strictly on the isolated `RpcLane::Data` channel.
@@ -840,7 +878,7 @@ pub fn send_data_rpc(
     msg: &WireMessage,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    send_data_for(addr, msg, receive_pool, &Default::default())
+    send_data_for(addr, msg, receive_pool, &Default::default(), None)
 }
 
 fn send_data_for(
@@ -848,6 +886,7 @@ fn send_data_for(
     msg: &WireMessage,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
     tenant: &goose_ir::TenantTag,
+    auth: Option<&RpcAuthToken>,
 ) -> exn::Result<WireMessage, DistributedError> {
     if msg.lane() != RpcLane::Data {
         exn::bail!(DistributedError::internal(
@@ -861,6 +900,7 @@ fn send_data_for(
         FRAME_TIMEOUT,
         tenant,
         None,
+        auth,
         receive_pool,
     )
 }
@@ -901,9 +941,14 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
         addr: &str,
         req: FetchChunkRequest,
     ) -> exn::Result<FetchChunkResponse, goose_exec::error::ExecError> {
-        let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::FetchShuffleChunk { req };
-        let reply = send_data_for(addr, &msg, self.receive_pool.as_ref(), &self.tenant)?;
+        let reply = send_data_for(
+            addr,
+            &msg,
+            self.receive_pool.as_ref(),
+            &self.tenant,
+            self.auth.as_ref(),
+        )?;
         match reply {
             WireMessage::FetchShuffleChunkReply { resp } => Ok(resp),
             other => Err(goose_exec::error::ExecError::internal(format!(
@@ -928,13 +973,18 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
             req.max_bytes = req.max_bytes.min(max_total_bytes.max(1)).max(1);
             return Ok(vec![self.fetch_remote(addr, req)?]);
         }
-        let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::FetchShuffleBatch {
             max_total_bytes: max_total_bytes.max(1),
             stop_on_incomplete,
             reqs,
         };
-        let reply = send_data_for(addr, &msg, self.receive_pool.as_ref(), &self.tenant)?;
+        let reply = send_data_for(
+            addr,
+            &msg,
+            self.receive_pool.as_ref(),
+            &self.tenant,
+            self.auth.as_ref(),
+        )?;
         match reply {
             WireMessage::FetchShuffleBatchReply { resps } => Ok(resps),
             other => Err(goose_exec::error::ExecError::internal(format!(
@@ -945,11 +995,26 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn send_scan_charge(
     endpoint: &ScanCreditEndpoint,
     msg: &WireMessage,
 ) -> exn::Result<u64, DistributedError> {
-    match send_scoped_rpc_typed(&endpoint.addr, msg, FRAME_TIMEOUT, Some(endpoint.instance))? {
+    send_scan_charge_with_auth(endpoint, msg, None)
+}
+
+pub fn send_scan_charge_with_auth(
+    endpoint: &ScanCreditEndpoint,
+    msg: &WireMessage,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<u64, DistributedError> {
+    match send_scoped_rpc_typed(
+        &endpoint.addr,
+        msg,
+        FRAME_TIMEOUT,
+        Some(endpoint.instance),
+        auth,
+    )? {
         WireMessage::ScanCreditGranted { granted_bytes } => Ok(granted_bytes),
         _ => exn::bail!(DistributedError::transport(
             "Unexpected scan credit response"
@@ -960,20 +1025,34 @@ pub fn send_scan_charge(
 pub(crate) fn read_static_progress(
     addr: &str,
     job_id: u64,
+    auth: Option<&RpcAuthToken>,
 ) -> exn::Result<WireMessage, DistributedError> {
     send_scoped_rpc_typed(
         addr,
         &WireMessage::ReadStaticProgress { job_id },
         Duration::from_millis(100),
         None,
+        auth,
     )
 }
 
+#[cfg(feature = "test-utils")]
 pub fn send_result_stage(
     addr: &str,
     msg: &WireMessage,
     output: &goose_exec::engine::RootOutput,
     pool: Arc<goose_exec::MemoryPool>,
+    on_failure: impl FnMut(&DistributedError),
+) -> exn::Result<WireMessage, DistributedError> {
+    send_result_stage_with_auth(addr, msg, output, pool, None, on_failure)
+}
+
+pub fn send_result_stage_with_auth(
+    addr: &str,
+    msg: &WireMessage,
+    output: &goose_exec::engine::RootOutput,
+    pool: Arc<goose_exec::MemoryPool>,
+    auth: Option<&RpcAuthToken>,
     mut on_failure: impl FnMut(&DistributedError),
 ) -> exn::Result<WireMessage, DistributedError> {
     let _deadline = msg.stage_deadline().enter();
@@ -983,6 +1062,7 @@ pub fn send_result_stage(
         (STAGE_TIMEOUT, FRAME_TIMEOUT),
         None,
         &msg.stage_tenant(),
+        auth,
         Some(ResultReceiver {
             sink: output,
             pool,
@@ -998,6 +1078,7 @@ fn send_scoped_rpc_typed(
     msg: &WireMessage,
     timeout: Duration,
     credit_scope: Option<u64>,
+    auth: Option<&RpcAuthToken>,
 ) -> exn::Result<WireMessage, DistributedError> {
     send_scoped_rpc_typed_in_pool(
         addr,
@@ -1006,10 +1087,15 @@ fn send_scoped_rpc_typed(
         FRAME_TIMEOUT,
         &msg.stage_tenant(),
         credit_scope,
+        auth,
         None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal RPC helper threads explicit auth, timeouts, and receive pool without TLS"
+)]
 fn send_scoped_rpc_typed_in_pool(
     addr: &str,
     msg: &WireMessage,
@@ -1017,6 +1103,7 @@ fn send_scoped_rpc_typed_in_pool(
     write_timeout: Duration,
     tenant: &goose_ir::TenantTag,
     credit_scope: Option<u64>,
+    auth: Option<&RpcAuthToken>,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
     let timeout = goose_vector::QueryDeadline::current().cap(timeout);
@@ -1032,6 +1119,7 @@ fn send_scoped_rpc_typed_in_pool(
         (timeout, write_timeout),
         credit_scope,
         tenant,
+        auth,
         None,
         receive_pool,
     )?;

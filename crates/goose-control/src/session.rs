@@ -660,20 +660,22 @@ impl ControlPlane {
         ClusterState::validate_worker_endpoint(&worker_id, &rpc_addr)?;
         let observed = self.cluster.registration_snapshot(&worker_id);
         let auth = self.cluster.rpc_auth();
-        let _scope = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
-        let probe = goose_distributed::transport::send_rpc(&rpc_addr, &WireMessage::ping())
-            .map_err(ControlError::from_distributed)
-            .and_then(|response| match response {
-                WireMessage::Pong {
-                    instance_id,
-                    slot_capacity,
-                    ..
-                } => Ok((instance_id, slot_capacity)),
-                _ => Err(ControlError::transport(
-                    "Worker did not acknowledge the registration probe",
-                )
-                .into()),
-            });
+        let probe = goose_distributed::transport::send_rpc_with_auth(
+            &rpc_addr,
+            &WireMessage::ping(),
+            auth.as_ref(),
+        )
+        .map_err(ControlError::from_distributed)
+        .and_then(|response| match response {
+            WireMessage::Pong {
+                instance_id,
+                slot_capacity,
+                ..
+            } => Ok((instance_id, slot_capacity)),
+            _ => Err(
+                ControlError::transport("Worker did not acknowledge the registration probe").into(),
+            ),
+        });
         let (instance_id, capacity) = probe.inspect_err(|_| {
             if let Some(entry) = observed.as_ref().filter(|entry| {
                 entry.rpc_addr == rpc_addr

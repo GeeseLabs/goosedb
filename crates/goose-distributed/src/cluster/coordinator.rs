@@ -76,9 +76,8 @@ use crate::protocol::KeyRange;
 use crate::protocol::ObjectStoreShuffleSpec;
 use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
-use crate::transport::RpcAuthScope;
 use crate::transport::RpcAuthToken;
-use crate::transport::send_rpc;
+use crate::transport::send_rpc_with_auth;
 use crate::transport::spawn_rpc;
 use crate::work_lease::WorkLeaseServer;
 
@@ -169,7 +168,7 @@ impl UnclearedJobs {
         jobs.push_back((addr.to_owned(), job_id));
     }
 
-    fn clear(&self, addr: &str) {
+    fn clear(&self, addr: &str, auth: Option<&RpcAuthToken>) {
         let mut due = Vec::new();
         self.0.lock().retain(|(worker, job_id)| {
             let keep = worker != addr;
@@ -179,7 +178,7 @@ impl UnclearedJobs {
             keep
         });
         for job_id in due {
-            if send_rpc(addr, &WireMessage::ClearJob { job_id }).is_err() {
+            if send_rpc_with_auth(addr, &WireMessage::ClearJob { job_id }, auth).is_err() {
                 self.record(addr, job_id);
             }
         }
@@ -566,7 +565,11 @@ fn run_with_watchers<T>(
                 loop {
                     if is_cancelled() {
                         stages.record_failure(DistributedError::cancelled("Job cancelled"));
-                        broadcast_job_control(&roster.opened(), &WireMessage::CancelJob { job_id });
+                        broadcast_job_control(
+                            &roster.opened(),
+                            &WireMessage::CancelJob { job_id },
+                            roster.auth(),
+                        );
                         // Every reachable worker has stopped. The others may never reply.
                         roster.abandon_stages();
                         break;
@@ -759,7 +762,6 @@ impl Coordinator {
             output,
         } = options;
         let auth_snapshot = self.auth.lock().clone();
-        let _auth = RpcAuthScope::enter(auth_snapshot.as_ref());
         let effective_sink_runtime = sink_runtime_override.or_else(|| self.sink_runtime.clone());
         let is_cancelled = || {
             cancel
@@ -904,18 +906,20 @@ impl Coordinator {
                     job_id,
                     worker_addrs,
                     worker_addrs.len(),
-                    |_, addr| match send_rpc(
+                    auth_snapshot.as_ref(),
+                    |_, addr| match send_rpc_with_auth(
                         addr,
                         &crate::cluster::scan_credit::CreditJob::open_message(
                             job_id,
                             credit_server.as_ref(),
                             addr,
                         )?,
+                        auth_snapshot.as_ref(),
                     )
                     .map_err(|e| (*e).clone())?
                     {
                         WireMessage::Ack => {
-                            self.uncleared.clear(addr);
+                            self.uncleared.clear(addr, auth_snapshot.as_ref());
                             Ok(())
                         }
                         _ => Err(DistributedError::transport("Unexpected OpenJob response")),
@@ -926,9 +930,10 @@ impl Coordinator {
                 // Pushed inbox partitions and stream credit belong to these physical workers.
                 // Moving a downstream fragment to a different worker loses those rows.
                 let fixed = config.stage_execution_mode == StageExecutionMode::Interactive;
-                let roster = crate::cluster::stage_recovery::StageRoster::new(
+                let roster = crate::cluster::stage_recovery::StageRoster::with_auth(
                     worker_addrs,
                     membership.filter(|_| !fixed),
+                    auth_snapshot.as_ref(),
                 );
                 let output_started = Arc::new(AtomicBool::new(false));
                 let guarded_output = output.map(|sink| {
@@ -1014,6 +1019,7 @@ impl Coordinator {
                         let (done, finished) = std::sync::mpsc::channel::<()>();
                         let stages = &stages;
                         let flow_workers = flow_workers.clone();
+                        let auth_ref = auth_snapshot.as_ref();
                         spawn_rpc(scope, move || {
                             while finished.recv_timeout(Duration::from_millis(150))
                                 == Err(RecvTimeoutError::Timeout)
@@ -1031,7 +1037,9 @@ impl Coordinator {
                                         return;
                                     }
                                     if let Ok(WireMessage::StaticProgress { sample }) =
-                                        crate::transport::read_static_progress(&addr, job_id)
+                                        crate::transport::read_static_progress(
+                                            &addr, job_id, auth_ref,
+                                        )
                                     {
                                         if let Some(flow) = &flow_workers {
                                             flow.update(&addr, sample.clone());
@@ -1081,6 +1089,7 @@ impl Coordinator {
                     crate::cluster::broadcast_job_control_observed(
                         &live_opened,
                         &WireMessage::ClearJob { job_id },
+                        auth_snapshot.as_ref(),
                         self.worker_activity.as_deref(),
                         |addr, cleared, edges| {
                             if !cleared {
@@ -1129,7 +1138,13 @@ impl Coordinator {
                         );
                         let workers: Vec<_> = candidates
                             .into_iter()
-                            .filter(|addr| crate::transport::probe_worker(addr).is_ok())
+                            .filter(|addr| {
+                                crate::transport::probe_worker_with_auth(
+                                    addr,
+                                    auth_snapshot.as_ref(),
+                                )
+                                .is_ok()
+                            })
                             .take(membership.map_or(worker_addrs.len(), |members| members.capacity))
                             .collect();
                         if !workers.is_empty() {
@@ -1269,6 +1284,7 @@ impl Coordinator {
             env.job_id,
             &workers,
             groups,
+            env.auth,
             |g, initial_addr| {
                 let mut current_addr = initial_addr.to_owned();
                 let mut group_attempt = coalesce_attempt;
@@ -1299,7 +1315,9 @@ impl Coordinator {
                         memory_limit_bytes,
                         deadline,
                     };
-                    let res = match send_rpc(&current_addr, &msg).map_err(|e| (*e).clone()) {
+                    let res = match send_rpc_with_auth(&current_addr, &msg, env.auth)
+                        .map_err(|e| (*e).clone())
+                    {
                         Ok(WireMessage::CoalescedShuffleResult { runs }) => Ok(runs),
                         Ok(WireMessage::Error {
                             code,

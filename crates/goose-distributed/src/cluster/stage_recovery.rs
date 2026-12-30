@@ -45,8 +45,9 @@ use crate::protocol::BucketStat;
 use crate::protocol::IncomingExchangeSpec;
 use crate::protocol::WireMessage;
 use crate::transport::InterruptScope;
-use crate::transport::probe_worker;
-use crate::transport::send_rpc;
+use crate::transport::RpcAuthToken;
+use crate::transport::probe_worker_with_auth;
+use crate::transport::send_rpc_with_auth;
 
 // Allow two replacements. Only recovery, never the initial scan, spends this budget.
 // `FRAGMENT_RETRY_WINDOW` bounds stalled object-store exchange write replacements without
@@ -120,12 +121,13 @@ fn superseded() -> DistributedError {
 /// that this message did not reach.
 fn cancel_attempt(env: &TcpExecEnv<'_>, addr: &str, attempt: u64) {
     let _deadline = QueryDeadline::after_ms(Some(CANCEL_ATTEMPT_WAIT.as_millis() as u64)).enter();
-    let _ = send_rpc(
+    let _ = send_rpc_with_auth(
         addr,
         &WireMessage::CancelAttempt {
             job_id: env.job_id,
             attempt,
         },
+        env.auth,
     );
 }
 
@@ -226,6 +228,7 @@ struct InFlight {
 pub struct StageRoster<'a> {
     pub(crate) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
+    auth: Option<&'a RpcAuthToken>,
     pub members: Mutex<Members>,
     pub health_check: Mutex<Weak<OnceLock<()>>>,
     fragments: Mutex<HashMap<u64, Arc<Mutex<Fragment>>>>,
@@ -235,10 +238,20 @@ pub struct StageRoster<'a> {
 }
 
 impl<'a> StageRoster<'a> {
+    #[cfg(feature = "test-utils")]
     pub fn new(initial: &[String], membership: Option<StageMembership<'a>>) -> Self {
+        Self::with_auth(initial, membership, None)
+    }
+
+    pub fn with_auth(
+        initial: &[String],
+        membership: Option<StageMembership<'a>>,
+        auth: Option<&'a RpcAuthToken>,
+    ) -> Self {
         Self {
             restart_required: AtomicBool::new(false),
             membership,
+            auth,
             members: Mutex::new(Members {
                 opened: initial.to_vec(),
                 cleanup_only: HashSet::new(),
@@ -251,6 +264,10 @@ impl<'a> StageRoster<'a> {
             in_flight: Mutex::default(),
             abandoned: Arc::default(),
         }
+    }
+
+    pub(crate) fn auth(&self) -> Option<&'a RpcAuthToken> {
+        self.auth
     }
 
     /// Sends a stage and waits for its reply, but no longer than its worker holds a lease.
@@ -317,7 +334,7 @@ impl<'a> StageRoster<'a> {
             // Only a new process at the same address proves that the old one is gone.
             let replaced = current.iter().any(|(member, ..)| *member == addr);
             let _interrupt = InterruptScope::enter(&[&self.abandoned]);
-            if !replaced && probe_worker(&addr).is_ok() {
+            if !replaced && probe_worker_with_auth(&addr, self.auth).is_ok() {
                 continue;
             }
             if self.abandoned.load(Ordering::Acquire) {
@@ -454,7 +471,9 @@ impl<'a> StageRoster<'a> {
                 let previous = m.instances.get(&addr).copied();
                 let open =
                     crate::cluster::scan_credit::CreditJob::open_message(job, credit_job, &addr)?;
-                let reply = parking_lot::MutexGuard::unlocked(&mut m, || send_rpc(&addr, &open));
+                let reply = parking_lot::MutexGuard::unlocked(&mut m, || {
+                    send_rpc_with_auth(&addr, &open, self.auth)
+                });
                 match reply {
                     Ok(WireMessage::Ack) => {
                         // Another fragment may have replaced the owner during OpenJob.
@@ -538,15 +557,22 @@ impl<'a> StageRoster<'a> {
             for (batch, generations) in addresses.chunks(64).zip(instances.chunks(64)) {
                 // Health checks are independent of a job. A failed probe is a membership
                 // observation, never an RPC task failure that should cancel a job.
-                run_workers(&Mutex::default(), 0, batch, batch.len(), |i, addr| {
-                    if probe_worker(addr).is_err() {
-                        let mut members = self.members.lock();
-                        if members.instances.get(addr).copied() == generations[i] {
-                            members.lost.insert(addr.to_owned());
+                run_workers(
+                    &Mutex::default(),
+                    0,
+                    batch,
+                    batch.len(),
+                    self.auth,
+                    |i, addr| {
+                        if probe_worker_with_auth(addr, self.auth).is_err() {
+                            let mut members = self.members.lock();
+                            if members.instances.get(addr).copied() == generations[i] {
+                                members.lost.insert(addr.to_owned());
+                            }
                         }
-                    }
-                    Ok(())
-                })
+                        Ok(())
+                    },
+                )
                 .expect("health probes always report their outcome to the roster");
             }
         });

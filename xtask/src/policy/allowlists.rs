@@ -543,7 +543,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-common/src/hash.rs", 1),
     ("crates/goose-common/src/task_path.rs", 1),
     ("crates/goose-dataframe/src/ffi.rs", 2),
-    ("crates/goose-distributed/src/transport/client.rs", 1),
     ("crates/goose-exec/src/operators/hash_agg/filtered.rs", 1),
     ("crates/goose-exec/src/pool.rs", 1),
     ("crates/goose-exec/src/pool/credit.rs", 1),

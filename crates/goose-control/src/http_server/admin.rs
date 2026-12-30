@@ -330,8 +330,11 @@ pub(crate) async fn worker_slots(
     };
     let auth = control.cluster.rpc_auth();
     let result = spawn_checked(&control.global, "Read worker slot counters", move || {
-        let _auth = transport::RpcAuthScope::enter(auth.as_ref());
-        let message = transport::send_rpc(&worker.rpc_addr, &WireMessage::ReadWorkerSlots { after })
+        let message = transport::send_rpc_with_auth(
+            &worker.rpc_addr,
+            &WireMessage::ReadWorkerSlots { after },
+            auth.as_ref(),
+        )
             .map_err(ControlError::from_distributed)?;
         match message {
             WireMessage::WorkerSlots { instance_id, snapshot } if instance_id == worker.instance_id => {

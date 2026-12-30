@@ -48,9 +48,8 @@ use crate::DistributedError;
 use crate::protocol::WireMessage;
 use crate::stage_sessions::StageSessions;
 use crate::transport::CallbackServer;
-use crate::transport::RpcAuthScope;
 use crate::transport::RpcAuthToken;
-use crate::transport::send_control_rpc;
+use crate::transport::send_control_rpc_with_auth;
 
 /// Configuration for Guided Self-Scheduling dynamic work leasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,13 +453,12 @@ impl ControlLaneWorkLeaseFetcher {
 
 impl WorkLeaseFetcher<u32> for ControlLaneWorkLeaseFetcher {
     fn fetch_lease(&self, worker_id: u32) -> exn::Result<LeaseGrant<u32>, ExecError> {
-        let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::LeaseWork {
             job_id: self.job_id,
             stage_id: self.stage_id,
             worker_id,
         };
-        let reply = send_control_rpc(&self.addr, &msg)?;
+        let reply = send_control_rpc_with_auth(&self.addr, &msg, self.auth.as_ref())?;
         match reply {
             WireMessage::WorkLeaseReply {
                 unit_ids,
@@ -753,7 +751,16 @@ impl goose_exec::stage::StageWorkLease for DynamicWorkLeaseClient<u32> {
 }
 
 /// Opens a [`DynamicWorkLeaseClient<u32>`] backed by `RpcLane::Control` for distributed scans.
-pub struct ControlLaneWorkLeaseOpener;
+#[derive(Default)]
+pub struct ControlLaneWorkLeaseOpener {
+    auth: Option<RpcAuthToken>,
+}
+
+impl ControlLaneWorkLeaseOpener {
+    pub fn new(auth: Option<RpcAuthToken>) -> Self {
+        Self { auth }
+    }
+}
 
 impl goose_exec::stage::StageWorkLeaseOpener for ControlLaneWorkLeaseOpener {
     fn open_work_lease(
@@ -766,7 +773,7 @@ impl goose_exec::stage::StageWorkLeaseOpener for ControlLaneWorkLeaseOpener {
             &lease.server_addr,
             lease.job_id,
             lease.stage_id,
-            crate::transport::current_rpc_auth(),
+            self.auth.clone(),
         );
         Arc::new(DynamicWorkLeaseClient::new(
             shard,

@@ -478,7 +478,9 @@ pub(crate) fn execute_worker_stage(
         ctx.paired_exchanges = Some([a.exchange_id, b.exchange_id]);
     }
     ctx.stage_split_policy = split_policy;
-    ctx.work_lease_opener = Some(Arc::new(crate::work_lease::ControlLaneWorkLeaseOpener));
+    ctx.work_lease_opener = Some(Arc::new(
+        crate::work_lease::ControlLaneWorkLeaseOpener::new(state.auth.clone()),
+    ));
     ctx.stage_can_subdivide_scan_ranges = true;
     plan.visit(&mut |node| {
         if matches!(node, PhysicalPlan::HashJoin { .. }) {

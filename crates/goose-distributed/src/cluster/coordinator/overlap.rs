@@ -42,7 +42,7 @@ use crate::protocol::IncomingExchangeSpec;
 use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
 use crate::transport::is_tunnel_addr;
-use crate::transport::send_rpc;
+use crate::transport::send_rpc_with_auth;
 use crate::transport::spawn_rpc;
 
 fn overlap_producer_panicked() -> DistributedError {
@@ -53,6 +53,7 @@ struct OverlapStageGuard<'a> {
     job_id: u64,
     workers: &'a [String],
     roster: &'a crate::cluster::stage_recovery::StageRoster<'a>,
+    auth: Option<&'a crate::transport::RpcAuthToken>,
     finished: bool,
 }
 
@@ -65,6 +66,7 @@ impl OverlapStageGuard<'_> {
             job_id: env.job_id,
             workers: env.worker_addrs,
             roster: env.roster,
+            auth: env.auth,
             finished: false,
         };
         let result = f().map_err(|error| env.stages.record_failure(error));
@@ -81,6 +83,7 @@ impl Drop for OverlapStageGuard<'_> {
                 &WireMessage::CancelJob {
                     job_id: self.job_id,
                 },
+                self.auth,
             );
             self.roster.abandon_stages();
         }
@@ -244,6 +247,7 @@ impl Coordinator {
                 env.job_id,
                 env.worker_addrs,
                 producer_workers.max(consumer_workers),
+                env.auth,
                 |wid, addr| {
                     let mut prepared_instance = None;
                     for &(stage_id, count) in &participants {
@@ -257,7 +261,9 @@ impl Coordinator {
                             tenant: env.config.tenant.clone(),
                             deadline: env.config.query_deadline,
                         };
-                        match send_rpc(addr, &request).map_err(|e| (*e).clone())? {
+                        match send_rpc_with_auth(addr, &request, env.auth)
+                            .map_err(|e| (*e).clone())?
+                        {
                             WireMessage::Pong { instance_id, .. } if reserve => {
                                 if prepared_instance.is_some_and(|id| id != instance_id)
                                     || !env.roster.matches_instance(addr, instance_id)
@@ -448,6 +454,7 @@ impl Coordinator {
                 broadcast_job_control(
                     env.worker_addrs,
                     &WireMessage::CancelJob { job_id: env.job_id },
+                    env.auth,
                 );
                 env.roster.abandon_stages();
             }
