@@ -44,7 +44,7 @@ async fn frame_timeout<T>(
     if timeout.is_zero() {
         exn::bail!(ControlError::timeout(label));
     }
-    match super::queue::ws_timeout(timeout, future).await {
+    match crate::worker_channel::queue::ws_timeout(timeout, future).await {
         Ok(result) => result,
         Err(_) => exn::bail!(ControlError::timeout(label)),
     }

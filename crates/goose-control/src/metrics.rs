@@ -80,7 +80,7 @@ impl goose_ir::runtime::Service for crate::local_admission::LocalAdmission {
     const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.admission;
 }
 
-pub(super) fn record_worker_cpu(tenant: &goose_ir::TenantTag, ns: u64) {
+pub(crate) fn record_worker_cpu(tenant: &goose_ir::TenantTag, ns: u64) {
     let cpu = goose_ir::GlobalContext::current()
         .extension_or_init(|_| WorkerCpu(parking_lot::Mutex::new(goose_ir::WfqClock::new(0))));
     let mut clock = cpu.0.lock();

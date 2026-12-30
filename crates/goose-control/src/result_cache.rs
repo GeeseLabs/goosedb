@@ -172,7 +172,7 @@ pub struct ResultCacheKey {
 }
 
 impl ResultCacheKey {
-    pub(super) fn new(digest: [u8; 32], epoch: u64) -> Self {
+    pub(crate) fn new(digest: [u8; 32], epoch: u64) -> Self {
         Self { digest, epoch }
     }
 }

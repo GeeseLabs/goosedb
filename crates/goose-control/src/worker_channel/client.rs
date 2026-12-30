@@ -32,22 +32,22 @@ use goose_exec::distributed::transport::tunnel_coordinator_addr;
 use goose_exec::distributed::transport::unregister_worker_tunnel;
 use parking_lot::Mutex;
 
-use super::MAX_TUNNEL_MESSAGE_BYTES;
-use super::WorkerChannelClientMsg;
-use super::WorkerChannelConfig;
-use super::WorkerChannelServerMsg;
-use super::WorkerChannelTimeouts;
-use super::encode_control_frame;
-use super::peer_error;
-use super::queue::BoundedWsQueue;
-use super::queue::OutboundWs;
-use super::queue::WsWriterContext;
-use super::queue::bounded_tunnel_sender;
-use super::queue::spawn_ws_writer_loop;
-use super::queue::ws_timeout;
-use super::ws::WsMessage;
-use super::ws::connect_websocket;
 use crate::ControlError;
+use crate::worker_channel::MAX_TUNNEL_MESSAGE_BYTES;
+use crate::worker_channel::WorkerChannelClientMsg;
+use crate::worker_channel::WorkerChannelConfig;
+use crate::worker_channel::WorkerChannelServerMsg;
+use crate::worker_channel::WorkerChannelTimeouts;
+use crate::worker_channel::encode_control_frame;
+use crate::worker_channel::peer_error;
+use crate::worker_channel::queue::BoundedWsQueue;
+use crate::worker_channel::queue::OutboundWs;
+use crate::worker_channel::queue::WsWriterContext;
+use crate::worker_channel::queue::bounded_tunnel_sender;
+use crate::worker_channel::queue::spawn_ws_writer_loop;
+use crate::worker_channel::queue::ws_timeout;
+use crate::worker_channel::ws::WsMessage;
+use crate::worker_channel::ws::connect_websocket;
 
 type HeartbeatAckTx = mpsc::BoundedSender<Result<(), ControlError>>;
 

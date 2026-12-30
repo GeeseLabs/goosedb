@@ -22,14 +22,14 @@ use goose_ir::Schema;
 use serde_json::Value;
 use serde_json::json;
 
-use super::protocol::PgError;
+use crate::pgwire::protocol::PgError;
 
 const BOOL: u32 = 16;
 const BYTEA: u32 = 17;
 const NAME: u32 = 19;
-pub(super) const INT8: u32 = 20;
-pub(super) const INT2: u32 = 21;
-pub(super) const INT4: u32 = 23;
+pub(crate) const INT8: u32 = 20;
+pub(crate) const INT2: u32 = 21;
+pub(crate) const INT4: u32 = 23;
 const TEXT: u32 = 25;
 const OID: u32 = 26;
 const JSON: u32 = 114;
@@ -51,7 +51,7 @@ const NUMERIC_NEGATIVE: u16 = 0x4000;
 const MAX_DECIMAL_DIGITS: usize = 38;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Column {
+pub(crate) struct Column {
     pub name: String,
     pub oid: u32,
     pub width: i16,
@@ -69,7 +69,7 @@ impl Column {
     }
 }
 
-pub(super) fn columns(schema: &Schema) -> Vec<Column> {
+pub(crate) fn columns(schema: &Schema) -> Vec<Column> {
     let column = |field: &goose_ir::Field| {
         let (oid, width) = match field.data_type {
             DataType::Boolean => (BOOL, 1),
@@ -100,7 +100,7 @@ pub(super) fn columns(schema: &Schema) -> Vec<Column> {
 }
 
 /// Appends one `DataRow` field: a length and the value, or -1 for NULL.
-pub(super) fn encode(out: &mut Vec<u8>, value: &ScalarValue, binary: bool) {
+pub(crate) fn encode(out: &mut Vec<u8>, value: &ScalarValue, binary: bool) {
     if matches!(value, ScalarValue::Null(_)) {
         out.extend_from_slice(&(-1_i32).to_be_bytes());
         return;
@@ -296,7 +296,7 @@ fn typed(oid: u32, value: Value) -> Result<Value, PgError> {
     Ok(json!({"type": ty, "value": value}))
 }
 
-pub(super) fn cast_oid(name: &str) -> Option<u32> {
+pub(crate) fn cast_oid(name: &str) -> Option<u32> {
     Some(match name.to_ascii_uppercase().as_str() {
         "BOOL" | "BOOLEAN" => BOOL,
         "TINYINT" | "SMALLINT" | "INT2" | "INT16" => INT2,
@@ -316,15 +316,15 @@ pub(super) fn cast_oid(name: &str) -> Option<u32> {
 }
 
 /// Types tried, in order, for a parameter whose type the client left open.
-pub(super) const INFERRED: [u32; 5] = [TEXT, INT8, FLOAT8, BOOL, TIMESTAMP];
+pub(crate) const INFERRED: [u32; 5] = [TEXT, INT8, FLOAT8, BOOL, TIMESTAMP];
 
 /// A typed NULL, which describes a statement before its values are known.
-pub(super) fn placeholder(oid: u32) -> Result<Value, PgError> {
+pub(crate) fn placeholder(oid: u32) -> Result<Value, PgError> {
     typed(oid, Value::Null)
 }
 
 /// `LIMIT` and `OFFSET` accept only a plain integer literal.
-pub(super) fn row_count(value: Value) -> Value {
+pub(crate) fn row_count(value: Value) -> Value {
     match value["value"].as_str().map(|n| n.trim().parse::<u64>()) {
         Some(Ok(n)) => json!(n),
         _ => value,
@@ -333,7 +333,7 @@ pub(super) fn row_count(value: Value) -> Value {
 
 /// Corrects an inferred type that cannot hold the text now bound to it: a fraction for an
 /// integer, or the `2025-01-01 +08` form that drivers use for dates.
-pub(super) fn refine_inferred(oid: u32, raw: Option<&[u8]>) -> u32 {
+pub(crate) fn refine_inferred(oid: u32, raw: Option<&[u8]>) -> u32 {
     let Some(text) = raw.and_then(|raw| std::str::from_utf8(raw).ok()) else {
         return oid;
     };
@@ -352,7 +352,7 @@ pub(super) fn refine_inferred(oid: u32, raw: Option<&[u8]>) -> u32 {
     }
 }
 
-pub(super) fn decode_parameter(
+pub(crate) fn decode_parameter(
     oid: u32,
     binary: bool,
     raw: Option<&[u8]>,

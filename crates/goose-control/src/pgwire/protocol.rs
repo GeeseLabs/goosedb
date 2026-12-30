@@ -27,15 +27,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
-use super::types::Column;
 use crate::ControlError;
 use crate::ErrorEnvelope;
 use crate::http_server::http_delay;
 use crate::http_server::http_timeout;
 use crate::http_server::timeout_after;
+use crate::pgwire::types::Column;
 
 /// Largest accepted message body, including its length field.
-pub(super) const MAX_FRAME_BYTES: usize = 16 << 20;
+pub(crate) const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_STARTUP_BYTES: usize = 10_000;
 const FLUSH_BYTES: usize = 64 << 10;
 const READ_BYTES: usize = 8 << 10;
@@ -46,7 +46,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINGER_BYTES: usize = 1 << 20;
 
 #[derive(Debug)]
-pub(super) struct PgError {
+pub(crate) struct PgError {
     code: &'static str,
     message: String,
     hint: Option<String>,
@@ -232,7 +232,7 @@ impl From<&ControlError> for PgError {
 
 /// Why a command did not complete.
 #[derive(Debug)]
-pub(super) enum Fault {
+pub(crate) enum Fault {
     /// Reported to the client; the session continues.
     Error(PgError),
     /// Reported to the client before the connection closes.
@@ -273,7 +273,7 @@ impl From<io::Error> for Fault {
 }
 
 /// The body of one received message.
-pub(super) struct Message(Bytes);
+pub(crate) struct Message(Bytes);
 
 impl Message {
     pub fn byte(&mut self) -> Result<u8, PgError> {
@@ -325,7 +325,7 @@ impl Message {
 }
 
 /// A buffered client connection.
-pub(super) struct Wire {
+pub(crate) struct Wire {
     stream: TcpStream,
     input: BytesMut,
     output: Vec<u8>,
@@ -523,7 +523,7 @@ impl Wire {
     }
 }
 
-pub(super) fn put_message(out: &mut Vec<u8>, kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
+pub(crate) fn put_message(out: &mut Vec<u8>, kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
     out.push(kind);
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -533,14 +533,14 @@ pub(super) fn put_message(out: &mut Vec<u8>, kind: u8, write: impl FnOnce(&mut V
 }
 
 /// Writes a NUL-terminated string. An embedded NUL would end it early, so NULs are dropped.
-pub(super) fn put_text(out: &mut Vec<u8>, text: &str) {
+pub(crate) fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend(text.bytes().filter(|b| *b != 0));
     out.push(0);
 }
 
 /// Result formats requested when binding: none, one for all columns, or one per column.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Formats(Vec<bool>);
+pub(crate) struct Formats(Vec<bool>);
 
 impl Formats {
     pub fn read(message: &mut Message) -> Result<Self, PgError> {

@@ -25,15 +25,15 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_vector::source::TableStorage;
 
-use super::fingerprint::hash_stamp;
 use crate::catalog::CatalogState;
 use crate::catalog::Registration;
 use crate::catalog_refresh::FileStamp;
 use crate::catalog_refresh::location_stamps;
 use crate::catalog_refresh::parquet_location_stamps;
+use crate::result_cache::fingerprint::hash_stamp;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SourceFingerprint {
+pub(crate) enum SourceFingerprint {
     Iceberg {
         location: String,
         metadata_location: Option<String>,
@@ -84,7 +84,7 @@ fn source_credentials(
 }
 
 #[derive(Clone)]
-pub(super) enum SourceProbe {
+pub(crate) enum SourceProbe {
     Iceberg {
         location: String,
         metadata_location: Option<String>,
@@ -314,7 +314,7 @@ fn extract_source_probe(
     }
 }
 
-pub(super) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
+pub(crate) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
     match probe {
         SourceProbe::Iceberg {
             location,
@@ -455,23 +455,23 @@ pub(crate) struct CacheProbeContext<'a> {
 /// after releasing the catalog lock.
 #[derive(Clone)]
 pub(crate) struct CacheProbe {
-    pub(super) epoch: u64,
-    pub(super) tenant_id: String,
-    pub(super) principal_subject: String,
-    pub(super) principal_scopes: Vec<String>,
-    pub(super) principal_roles: Vec<String>,
-    pub(super) caller_fingerprint: Option<[u8; 32]>,
-    pub(super) location_policy: goose_io::LocationPolicy,
-    pub(super) access_policy: Option<Arc<crate::CatalogAccessPolicy>>,
-    pub(super) database: Option<String>,
-    pub(super) namespace: Option<String>,
-    pub(super) workspace_digest: Option<String>,
-    pub(super) stage_execution_mode: String,
-    pub(super) max_recursion_iterations: u64,
-    pub(super) memory_limit_bytes: Option<usize>,
-    pub(super) out_schema: Schema,
-    pub(super) plan: LogicalPlan,
-    pub(super) sources: Vec<(String, SourceProbe)>,
+    pub(crate) epoch: u64,
+    pub(crate) tenant_id: String,
+    pub(crate) principal_subject: String,
+    pub(crate) principal_scopes: Vec<String>,
+    pub(crate) principal_roles: Vec<String>,
+    pub(crate) caller_fingerprint: Option<[u8; 32]>,
+    pub(crate) location_policy: goose_io::LocationPolicy,
+    pub(crate) access_policy: Option<Arc<crate::CatalogAccessPolicy>>,
+    pub(crate) database: Option<String>,
+    pub(crate) namespace: Option<String>,
+    pub(crate) workspace_digest: Option<String>,
+    pub(crate) stage_execution_mode: String,
+    pub(crate) max_recursion_iterations: u64,
+    pub(crate) memory_limit_bytes: Option<usize>,
+    pub(crate) out_schema: Schema,
+    pub(crate) plan: LogicalPlan,
+    pub(crate) sources: Vec<(String, SourceProbe)>,
 }
 
 fn source_uses_delegated_auth(table_name: &str, state: &CatalogState) -> bool {

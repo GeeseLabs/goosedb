@@ -27,33 +27,6 @@ use goose_exec::MemoryReservation;
 use serde_json::Value;
 use tokio::net::TcpStream;
 
-use super::ActiveCommand;
-use super::Registration;
-use super::Shared;
-use super::cancel_job;
-use super::commands::Command;
-use super::commands::DEFINITIONS;
-use super::commands::Probe;
-use super::commands::Settings;
-use super::commands::TRANSACTION_READ_ONLY;
-use super::commands::primary_schema_from_search_path;
-use super::prepare::Access;
-use super::prepare::check_formats;
-use super::prepare::unknown_portal;
-use super::prepare::unknown_statement;
-use super::prepare::write_tag;
-use super::protocol::Fault;
-use super::protocol::Formats;
-use super::protocol::MAX_FRAME_BYTES;
-use super::protocol::Message;
-use super::protocol::PgError;
-use super::protocol::Wire;
-use super::protocol::put_message;
-use super::startup::Client;
-use super::startup::authorize;
-use super::startup::connect;
-use super::types;
-use super::types::Column;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobManager;
@@ -68,15 +41,42 @@ use crate::jobs::PageError;
 use crate::jobs::ResultData;
 use crate::jobs::SessionNamespace;
 use crate::jobs::live::ResultChunk;
+use crate::pgwire::ActiveCommand;
+use crate::pgwire::Registration;
+use crate::pgwire::Shared;
+use crate::pgwire::cancel_job;
+use crate::pgwire::commands::Command;
+use crate::pgwire::commands::DEFINITIONS;
+use crate::pgwire::commands::Probe;
+use crate::pgwire::commands::Settings;
+use crate::pgwire::commands::TRANSACTION_READ_ONLY;
+use crate::pgwire::commands::primary_schema_from_search_path;
+use crate::pgwire::prepare::Access;
+use crate::pgwire::prepare::check_formats;
+use crate::pgwire::prepare::unknown_portal;
+use crate::pgwire::prepare::unknown_statement;
+use crate::pgwire::prepare::write_tag;
+use crate::pgwire::protocol::Fault;
+use crate::pgwire::protocol::Formats;
+use crate::pgwire::protocol::MAX_FRAME_BYTES;
+use crate::pgwire::protocol::Message;
+use crate::pgwire::protocol::PgError;
+use crate::pgwire::protocol::Wire;
+use crate::pgwire::protocol::put_message;
+use crate::pgwire::startup::Client;
+use crate::pgwire::startup::authorize;
+use crate::pgwire::startup::connect;
+use crate::pgwire::types;
+use crate::pgwire::types::Column;
 
 /// Statements or portals one session may keep.
-pub(super) const MAX_PREPARED: usize = 1024;
+pub(crate) const MAX_PREPARED: usize = 1024;
 // Allow two default inline results per session.
-pub(super) const MAX_PINNED_BYTES: usize = 32 << 20;
+pub(crate) const MAX_PINNED_BYTES: usize = 32 << 20;
 const ROW_CHUNK_BYTES: usize = 64 << 10;
 const JOB_POLL: Duration = Duration::from_secs(30);
 
-pub(super) async fn serve(
+pub(crate) async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
     shared: Arc<Shared>,
@@ -143,35 +143,35 @@ enum TransactionState {
 }
 
 #[derive(Clone)]
-pub(super) enum Statement {
+pub(crate) enum Statement {
     Empty,
     Session(Command),
     Query,
 }
 
 #[derive(Clone)]
-pub(super) struct Prepared {
-    pub(super) statement: Statement,
-    pub(super) sql: Arc<str>,
+pub(crate) struct Prepared {
+    pub(crate) statement: Statement,
+    pub(crate) sql: Arc<str>,
     /// Types declared by the client, where 0 leaves the type open.
-    pub(super) declared: Vec<u32>,
-    pub(super) parameters: Vec<u32>,
+    pub(crate) declared: Vec<u32>,
+    pub(crate) parameters: Vec<u32>,
     /// Result columns once described; empty for a statement that returns no rows.
-    pub(super) described: Option<Arc<Vec<Column>>>,
+    pub(crate) described: Option<Arc<Vec<Column>>>,
     /// The client was told the parameter types, so they no longer change.
-    pub(super) announced: bool,
+    pub(crate) announced: bool,
 }
 
-pub(super) struct Portal {
-    pub(super) prepared: Prepared,
-    pub(super) values: BTreeMap<String, Value>,
-    pub(super) value_bytes: usize,
-    pub(super) formats: Formats,
-    pub(super) results: Option<Results>,
+pub(crate) struct Portal {
+    pub(crate) prepared: Prepared,
+    pub(crate) values: BTreeMap<String, Value>,
+    pub(crate) value_bytes: usize,
+    pub(crate) formats: Formats,
+    pub(crate) results: Option<Results>,
 }
 
 /// A finished job whose rows are sent by one or more Execute messages.
-pub(super) struct Results {
+pub(crate) struct Results {
     total_rows: usize,
     source: Option<RowSource>,
     /// Absent for a statement that changes data.
@@ -191,11 +191,11 @@ struct PinnedResult {
     reservation: MemoryReservation,
 }
 
-pub(super) struct Session<'a> {
-    pub(super) wire: &'a mut Wire,
+pub(crate) struct Session<'a> {
+    pub(crate) wire: &'a mut Wire,
     shared: &'a Arc<Shared>,
     client: Client,
-    pub(super) registration: Registration,
+    pub(crate) registration: Registration,
     transaction: TransactionState,
     /// Authorization for the current request, dropped when the session becomes ready.
     plane: Option<ControlPlane>,
@@ -203,8 +203,8 @@ pub(super) struct Session<'a> {
     sandbox: goose_session::context::SessionSandbox,
     /// Stateful `(catalog, schema)` selected via SQL `USE` in this PGWire session.
     session_use: Option<SessionNamespace>,
-    pub(super) statements: HashMap<String, Prepared>,
-    pub(super) portals: HashMap<String, Portal>,
+    pub(crate) statements: HashMap<String, Prepared>,
+    pub(crate) portals: HashMap<String, Portal>,
     /// Extended-protocol messages are ignored after an error until the next Sync.
     skip_to_sync: bool,
 }
@@ -361,7 +361,7 @@ impl<'a> Session<'a> {
         self.send_results(&active, &mut results, 0, &formats).await
     }
 
-    pub(super) fn check_transaction(&self, command: Option<&Command>) -> Result<(), PgError> {
+    pub(crate) fn check_transaction(&self, command: Option<&Command>) -> Result<(), PgError> {
         if matches!(
             self.transaction,
             TransactionState::InBlock { failed: true, .. }
@@ -769,7 +769,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    pub(super) async fn plane(&mut self) -> Result<ControlPlane, Fault> {
+    pub(crate) async fn plane(&mut self) -> Result<ControlPlane, Fault> {
         if let Some(plane) = &self.plane {
             if plane.is_draining() {
                 self.plane = None;
@@ -800,7 +800,7 @@ impl<'a> Session<'a> {
 
     /// Why this session may not change data now. The control plane enforces server read-only
     /// mode itself; checking here gives clients the SQLSTATE they expect.
-    pub(super) fn write_refusal(&self, plane: &ControlPlane) -> Option<PgError> {
+    pub(crate) fn write_refusal(&self, plane: &ControlPlane) -> Option<PgError> {
         if plane.jobs.options.read_only {
             Some(PgError::new(
                 "25006",
@@ -841,7 +841,7 @@ impl<'a> Session<'a> {
             .min();
     }
 
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         refusal: Option<&PgError>,
         sql: &str,
@@ -1006,7 +1006,7 @@ impl<'a> Session<'a> {
                     *st = SubmitCancelState::Bound(id.clone());
                     let mut running = shared.running.lock();
                     match running.get_mut(&key) {
-                        Some(super::Running::Active {
+                        Some(crate::pgwire::Running::Active {
                             cancelled,
                             job: slot,
                         }) => {
