@@ -522,6 +522,118 @@ pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
 /// `cargo x policy`.
 pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[];
 
+/// Reviewed `tokio::task_local!` static declarations in production sources. Must shrink to
+/// empty as request/query state moves to explicit context arguments.
+pub const TASK_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-io/src/caching/leases.rs", 1),
+    ("crates/goose-io/src/io_scheduler.rs", 1),
+    ("crates/goose-io/src/object_store.rs", 3),
+    ("crates/goose-io/src/opendal_store/transport.rs", 1),
+    ("crates/goose-io/src/shuffle_store.rs", 3),
+];
+
+/// Reviewed `thread_local!` static declarations in production sources. Only pure performance
+/// caches (scratch buffers, slab pools, counters) should remain; state-carrying TLS entries
+/// must shrink to zero as explicit context derivation lands.
+pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-cli/src/profile/recorder.rs", 1),
+    ("crates/goose-common/src/global.rs", 1),
+    ("crates/goose-common/src/hash.rs", 1),
+    ("crates/goose-common/src/task_path.rs", 1),
+    ("crates/goose-common/src/tenant.rs", 1),
+    ("crates/goose-control/src/catalog_refresh.rs", 1),
+    ("crates/goose-dataframe/src/ffi.rs", 2),
+    ("crates/goose-exec/src/distributed/transport/client.rs", 1),
+    ("crates/goose-exec/src/engine/pull.rs", 1),
+    ("crates/goose-exec/src/memory_pool/reservation.rs", 1),
+    ("crates/goose-exec/src/operators/hash_agg/filtered.rs", 1),
+    ("crates/goose-exec/src/pool.rs", 7),
+    ("crates/goose-exec/src/pool/credit.rs", 2),
+    ("crates/goose-exec/src/primitives/lane_ir/operators.rs", 2),
+    ("crates/goose-exec/src/primitives/span.rs", 1),
+    ("crates/goose-format/src/paged/wire_codec.rs", 1),
+    ("crates/goose-function/src/string/like.rs", 1),
+    ("crates/goose-io/src/global.rs", 1),
+    ("crates/goose-io/src/iceberg/reader/deletes.rs", 1),
+    ("crates/goose-io/src/pread.rs", 1),
+    ("crates/goose-io/src/sink/lock.rs", 1),
+    ("crates/goose-io/src/spill/codec.rs", 3),
+    ("crates/goose-io/src/uring/linux.rs", 1),
+    ("crates/goose-ir/src/properties.rs", 2),
+    ("crates/goose-ir/src/properties/plan_bounds.rs", 6),
+    ("crates/goose-ir/src/properties/slot.rs", 1),
+    ("crates/goose-optimizer/src/algebra/infallibility.rs", 2),
+    ("crates/goose-optimizer/src/rules/equivalence.rs", 4),
+    ("crates/goose-optimizer/src/rules/predicate_pushdown.rs", 19),
+    ("crates/goose-optimizer/src/rules/projection_pruning.rs", 3),
+    ("crates/goose-optimizer/src/rules/redundant_elim.rs", 1),
+    ("crates/goose-optimizer/src/rules/subquery/lift.rs", 3),
+    ("crates/goose-optimizer/src/support/bindings.rs", 2),
+    ("crates/goose-optimizer/src/support/disjunction.rs", 2),
+    ("crates/goose-parquet/src/decoder.rs", 1),
+    ("crates/goose-parquet/src/decoder/thrift_scan.rs", 1),
+    ("crates/goose-test-utils/src/oracle.rs", 1),
+    ("crates/goose-vector/src/buffer.rs", 1),
+    ("crates/goose-vector/src/deadline.rs", 1),
+    ("crates/goose-vector/src/eval_memory.rs", 1),
+    ("crates/goose-vector/src/io_scheduler.rs", 1),
+    ("crates/goose-vector/src/scan_budget.rs", 1),
+    ("crates/goose-vector/src/scan_budget/cpu.rs", 2),
+    ("crates/goose-vector/src/serialize.rs", 1),
+    ("crates/goose-vector/src/source/spill.rs", 1),
+    ("crates/goose-vector/src/spill_workspace.rs", 1),
+    ("crates/goose-vector/src/vector.rs", 1),
+];
+
+/// Reviewed process-global stateful/lazy `static` singletons (`OnceLock`, `LazyLock`,
+/// locks, atomics, `static mut`) in production sources. Only immutable static facts,
+/// hardware probes, allocator hooks, and opaque ID counters should remain; live runtime
+/// resources must move into explicit instances.
+pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-cli/src/profile/memory.rs", 1),
+    ("crates/goose-cli/src/profile/recorder.rs", 1),
+    ("crates/goose-cli/src/tui.rs", 2),
+    ("crates/goose-common/src/global.rs", 4),
+    ("crates/goose-common/src/hash.rs", 1),
+    ("crates/goose-common/src/runtime/sim.rs", 1),
+    ("crates/goose-common/src/simd.rs", 1),
+    ("crates/goose-common/src/timeline.rs", 2),
+    ("crates/goose-control/src/jobs/id.rs", 2),
+    ("crates/goose-control/src/jobs/pool.rs", 2),
+    ("crates/goose-control/src/pgwire/session.rs", 1),
+    ("crates/goose-dataframe/src/context.rs", 1),
+    ("crates/goose-dataframe/src/context/runtime.rs", 1),
+    ("crates/goose-dataframe/src/context/runtime/sql_views.rs", 1),
+    ("crates/goose-exec/src/distributed/cluster.rs", 1),
+    (
+        "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/worker/tunnel_dispatch.rs",
+        1,
+    ),
+    ("crates/goose-exec/src/metrics.rs", 2),
+    ("crates/goose-exec/src/metrics/flow.rs", 1),
+    ("crates/goose-exec/src/operators/hash_join/spill.rs", 1),
+    ("crates/goose-format/src/stripe.rs", 1),
+    ("crates/goose-function/src/registry.rs", 1),
+    ("crates/goose-io/src/iceberg/s3_cas_catalog/store.rs", 1),
+    ("crates/goose-io/src/mounts.rs", 1),
+    ("crates/goose-io/src/opendal_store/s3_ops.rs", 1),
+    ("crates/goose-io/src/pread.rs", 1),
+    ("crates/goose-io/src/sink/lock.rs", 1),
+    ("crates/goose-io/src/sink/memory.rs", 1),
+    ("crates/goose-io/src/uring/linux.rs", 4),
+    ("crates/goose-ir/src/plan.rs", 1),
+    ("crates/goose-parquet/src/decoder.rs", 1),
+    ("crates/goose-test-utils/src/fuzz/goose_file.rs", 1),
+    ("crates/goose-test-utils/src/fuzz/sql.rs", 1),
+    ("crates/goose-test-utils/src/fuzz/wire.rs", 2),
+    ("crates/goose-types/src/types.rs", 1),
+    ("crates/goose-vector/src/source/scan.rs", 1),
+];
+
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is
 /// exact: a new site fails where it appears, and a removed site fails until its entry is
 /// lowered or deleted.

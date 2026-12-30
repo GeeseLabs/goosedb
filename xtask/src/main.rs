@@ -35,13 +35,10 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 fn lint(fix: bool) -> Result<(), String> {
-    // Test targets and `goose-bench` enable `test-utils`, which can hide warnings
-    // in default builds. The first pass covers `goose-bench` and all tests; the
-    // second checks the remaining libraries and binaries without `test-utils`.
-    let passes: [&[&str]; 2] = [
-        &["--all-targets", "--all-features"],
-        &["--lib", "--bins", "--exclude", "goose-bench"],
-    ];
+    // Test targets enable `test-utils` through dev-dependencies, which can hide
+    // warnings in default builds. The first pass covers all targets and features;
+    // the second checks default-feature libraries and binaries without `test-utils`.
+    let passes: [&[&str]; 2] = [&["--all-targets", "--all-features"], &["--lib", "--bins"]];
     for targets in passes {
         let mut clippy = vec!["clippy", "--workspace"];
         clippy.extend(targets);

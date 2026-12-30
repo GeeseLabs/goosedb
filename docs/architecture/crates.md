@@ -15,23 +15,24 @@ The minimum supported Rust version is **1.98** (`rust-version` in the workspace 
 
 ## The Core Design Bet: One No-I/O Wall
 
-Look at the red boundary line in the diagram above. Every core crate below that line—`goose-common`, `goose-types`, `goose-variant`, `goose-value`, `goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-parser`, and `goose-exec`—is **strictly synchronous and free of I/O**.
+Look at the red boundary line in the diagram above. Every core crate below that line is **free of external storage/async I/O dependencies** (`tokio`, `opendal`, `serde`, `arrow-*`, `parquet`, `IO_ONLY`): the pure synchronous CPU crates (`goose-types`, `goose-variant`, `goose-value`, `goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-parser`) perform zero host I/O, `goose-common` isolates the explicit host-OS boundary (`System` vs `Hermetic` clock, env, and cgroup probes), and `goose-exec` hosts the synchronous morsel engine and distributed runtime/transport interfaces without pulling async runtimes or storage clients.
 
 Why pay the boilerplate cost of defining storage traits in `goose-vector` and wiring them at the edge in `goose-dataframe`?
 
 1. **Deterministic testing without mocks or sockets.** Because `goose-optimizer` and `goose-exec` cannot import `tokio`, `opendal`, or `std::time::Instant`, tests can feed in-memory table sources, deterministic clocks, and tight synthetic memory pools and reproduce race or spill bugs identically on every machine.
 2. **One engine, many surfaces.** Whether a query starts in `pygoose`, C11 `goose.h`, `goose sql`, or a distributed HTTP coordinator (`goose-control`), it executes the exact same `goose-parser → goose-sql → goose-optimizer → goose-exec` core.
-3. **Compile-time and binary-size containment.** Changes to HTTP routing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or execution kernels; `goose-cli` never pulls Arrow, Parquet, parser, or sample-dataset crates directly, and optional features like `goose-io/workspace-schema` keep schema-generation proc-macros out of the embedded library.
+3. **Compile-time and binary-size containment.** Changes to HTTP routing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or execution kernels; `goose-cli` never pulls Arrow, Parquet, format, or sample-dataset crates directly, and optional features like `goose-io/workspace-schema` keep schema-generation proc-macros out of the embedded library. Pure in-memory crates (`goose-format`, `goose-parser`, `goose-types`, `goose-value`, `goose-variant`) remain open where natural (`goose-exec -> goose-format`, `goose-control`/`goose-cli -> goose-parser`) to avoid duplicated codecs, duplicated lexers, or runtime callback injection.
 
 ## How Policy Enforcement Works
 
-`cargo x policy` (run as part of `cargo x lint`) enforces five mechanical invariants across the workspace:
+`cargo x policy` (run as part of `cargo x lint`) enforces six mechanical invariants across the workspace:
 
 - **Workspace inheritance and zero dead root dependencies**: every member crate inherits dependency versions and sources from `[workspace.dependencies]` in the root `Cargo.toml`, and every root workspace dependency must be inherited by at least one member.
-- **100% exact normal-dependency allowlists**: every single workspace package (all 23 crates under `crates/` plus `xtask`) has an **exact allowlist** of normal direct dependencies in `xtask/src/policy/deps.rs`—adding or removing even one dependency fails CI until the change is reviewed and updated in the policy table. Forbidden walls and `IO_ONLY` isolation rules provide a second line of defense.
+- **100% exact normal-dependency allowlists**: every single workspace package has an **exact allowlist** of normal direct dependencies in `xtask/src/policy/deps.rs`—adding or removing even one dependency fails CI until the change is reviewed and updated in the policy table. Forbidden walls and `IO_ONLY` isolation rules provide a second line of defense.
 - **Zero workspace dev-dependency cycles**: `DEV_DEP_CYCLE_ALLOWLIST` (`xtask/src/policy/allowlists.rs`) is locked at **0 (`&[]`)**—no crate may dev-depend on a higher crate that transitively reaches it through normal dependencies. Shared low-level test helpers live in the cycle-free `goose-test-kit` crate.
-- **Shipping-crate feature hygiene**: no shipping library (`LIBRARIES`) or `goose-cli` may activate `test-utils`, `bench-internals`, or `credential-test-fixtures` in normal `[dependencies]` or `[features].default`.
+- **Feature hygiene**: Cargo's own resolved shipping build graph (`cargo tree -e features,normal --locked`) must never activate `test-utils`, `bench-internals`, `credential-test-fixtures`, or `goose-test-utils/fuzz`, and libraries plus `goose-cli` must never pull in `goose-test-utils`.
 - **Single host boundary and runtime isolation**: direct OS/env/clock/entropy/spawn calls are gated by `HOST_BOUNDARIES` and `UNMANAGED_ALLOWLIST`.
+- **Thread-local and process-global state discipline**: `thread_local!` is restricted to pure performance caches (never query/tenant/deadline/catalog/error state), `tokio::task_local!` is forbidden for runtime state, and process-global statics (`static` / `OnceLock` / `LazyLock`) are restricted to immutable hardware probes, builtin static tables, allocator hooks, and opaque ID counters. `xtask/src/policy/globals.rs` enforces this as a monotonic per-file declaration-count ratchet (`THREAD_LOCAL_ALLOWLIST`, `TASK_LOCAL_ALLOWLIST`, `PROCESS_SINGLETON_ALLOWLIST`) to prevent new regressions; it is a syntactic ratchet rather than a semantic proof over legacy allowlisted entries.
 
 ## Dependency Matrix
 
@@ -77,7 +78,7 @@ Every package below is checked against an **exact** normal direct dependency all
 
 **Ten core crates (`goose-common`, `goose-types`, `goose-variant`, `goose-value`, `goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-parser`, `goose-exec`).** In addition to all I/O-only crates, the core may never depend on:
 
-- `goose-io`, `goose-format`, `goose-parquet`, `goose-sample`
+- `goose-io`, `goose-parquet`, `goose-sample` (plus `goose-format` for every core crate except `goose-exec`, which may depend directly on pure in-memory `goose-format` codecs)
 - `tokio`, `serde`
 - `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`
 
@@ -88,19 +89,19 @@ Every package below is checked against an **exact** normal direct dependency all
 **Upper layers.**
 
 - `goose-dataframe` (the embeddable library) may not depend on `goose-control` or `goose-cli`.
-- `goose-control` (the coordinator service) may not depend on `goose-cli` or `IO_ONLY`.
-- `goose-cli` may not depend on format, parser, sample, Arrow, or Parquet crates (`goose-format`, `goose-parquet`, `goose-parser`, `goose-sample`, `IO_ONLY`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`)—all format handling, SQL helpers, and sample URI checks stay behind `goose-dataframe`, `goose-control`, and `goose-io`.
+- `goose-control` (the coordinator service) may not depend on `goose-cli` or `IO_ONLY` (and may depend directly on `goose-parser` and core vocabulary crates).
+- `goose-cli` may not depend on format, sample, Arrow, or Parquet crates (`goose-format`, `goose-parquet`, `goose-sample`, `IO_ONLY`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`); it may depend directly on `goose-parser` for SQL lexing and statement splitting.
 
-## Host Access: One `GlobalContext` Doorway
+## Host Access & Global State Discipline
 
 Even without external I/O crates, ordinary Rust standard-library calls like `std::env::var`, `SystemTime::now`, `available_parallelism`, or reading `/sys/fs/cgroup` quietly smuggle non-determinism into tests and break multi-database isolation in embedded hosts.
 
-GooseDB funnels every host read through a single injected handle: **`goose_common::GlobalContext`** (re-exported as `goose_ir::GlobalContext`). It runs in two modes:
+GooseDB keeps `goose-common` (`GlobalContext`) as the single host boundary running in two modes:
 
 - **`System`**: reads the real OS environment, clock, CPU count, and cgroup memory limits.
 - **`Hermetic`**: returns fixed, caller-supplied values so unit and behavior tests control wall clocks, CPU counts, and cgroup envelopes deterministically.
 
-`cargo x lint` enforces this boundary mechanically: direct host calls are rejected everywhere except two audited files: `crates/goose-common/src/global.rs` and `crates/goose-dataframe/build.rs`.
+`cargo x lint` enforces these boundaries mechanically: direct host calls are rejected outside `HOST_BOUNDARIES`, and `xtask/src/policy/globals.rs` enforces a monotonic per-file declaration-count ratchet (`THREAD_LOCAL_ALLOWLIST`, `TASK_LOCAL_ALLOWLIST`, and `PROCESS_SINGLETON_ALLOWLIST` in `xtask/src/policy/allowlists.rs`) so reviewed legacy `thread_local!`, `tokio::task_local!`, and process-global stateful static declarations can only shrink toward zero (stopping regressions without claiming semantic verification of existing allowlisted entries). New query, tenant, deadline, catalog, error, or live runtime resource state must be passed explicitly rather than added to TLS or process-global singletons.
 
 ## Library Code Hygiene
 

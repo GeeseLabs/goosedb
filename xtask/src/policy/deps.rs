@@ -14,12 +14,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::process::Command;
 
-use super::allowlists::LIBRARIES;
 use crate::workspace::Package;
 
 const FORBIDDEN_SHIPPING_FEATURES: [&str; 3] =
     ["bench-internals", "credential-test-fixtures", "test-utils"];
+
+const NON_SHIPPING_CRATES: [&str; 4] = ["goose-test-kit", "goose-test-s3", "goose-test-utils", "x"];
 
 const IO_ONLY: [&str; 10] = [
     "arrow-ipc",
@@ -315,7 +317,6 @@ pub fn check_normal_dependencies(
     ) {
         for forbidden in [
             "goose-io",
-            "goose-format",
             "goose-parquet",
             "goose-sample",
             "tokio",
@@ -333,6 +334,13 @@ pub fn check_normal_dependencies(
                     "{package_name} must not have normal dependency on {forbidden}"
                 ));
             }
+        }
+        // `goose-format` is pure in-memory encoding with no I/O or async runtime, so
+        // `goose-exec` may depend on it directly while lower core crates keep it out.
+        if package_name != "goose-exec" && normal.contains("goose-format") {
+            return Err(format!(
+                "{package_name} must not have normal dependency on goose-format"
+            ));
         }
     }
 
@@ -413,7 +421,6 @@ pub fn check_normal_dependencies(
         "goose-cli" => &[
             "goose-format",
             "goose-parquet",
-            "goose-parser",
             "goose-sample",
             "arrow-array",
             "arrow-buffer",
@@ -450,65 +457,93 @@ pub fn check_normal_dependencies(
     Ok(())
 }
 
-fn is_forbidden_shipping_feature(feature: &str) -> bool {
-    let bare = feature.rsplit('/').next().unwrap_or(feature);
-    FORBIDDEN_SHIPPING_FEATURES.contains(&bare)
+fn is_forbidden_shipping_feature_for_dep(dep_pkg: &str, feature: &str) -> bool {
+    FORBIDDEN_SHIPPING_FEATURES.contains(&feature)
+        || (dep_pkg == "goose-test-utils" && feature == "fuzz")
 }
 
-/// Rejects shipping crates (`LIBRARIES` and `goose-cli`) that activate test-only or
-/// benchmark-only features (`test-utils`, `bench-internals`, `credential-test-fixtures`)
-/// in normal `[dependencies]` (including target-specific tables) or `[features].default`.
-pub fn check_shipping_features(package_name: &str, source: &str) -> Result<(), String> {
-    if !LIBRARIES.contains(&package_name) && package_name != "goose-cli" {
-        return Ok(());
-    }
-    let manifest = source
-        .parse::<toml::Table>()
-        .map_err(|err| err.to_string())?;
-    if let Some(default_features) = manifest
-        .get("features")
-        .and_then(toml::Value::as_table)
-        .and_then(|features| features.get("default"))
-        .and_then(toml::Value::as_array)
-    {
-        for entry in default_features.iter().filter_map(toml::Value::as_str) {
-            if is_forbidden_shipping_feature(entry) {
-                return Err(format!(
-                    "shipping crate {package_name} must not enable {entry:?} in [features].default"
-                ));
-            }
+/// Checks `cargo tree -e features,normal --prefix none` output for shipping workspace builds.
+///
+/// Relying on Cargo's own resolver guarantees exact handling of workspace feature unification,
+/// `default-features = false`, optional/weak dependency features, renamed packages, and
+/// target-specific dependency tables.
+pub fn check_resolved_shipping_tree(
+    tree_output: &str,
+    allow_test_utils_crate: bool,
+) -> Result<(), String> {
+    for raw_line in tree_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
         }
-    }
-    let targets = manifest
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
-    for table in std::iter::once(&manifest).chain(targets) {
-        let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
+        let (node, features_part) = line.split_once('|').unwrap_or((line, ""));
+        let Some((pkg, rest)) = node.trim().split_once(' ') else {
             continue;
         };
-        for (dep_name, spec) in deps {
-            let Some(features) = spec.get("features").and_then(toml::Value::as_array) else {
-                continue;
-            };
-            for feature in features.iter().filter_map(toml::Value::as_str) {
-                if is_forbidden_shipping_feature(feature) {
-                    return Err(format!(
-                        "shipping crate {package_name} must not enable forbidden feature {feature:?} on normal dependency {dep_name}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
-                    ));
-                }
+        if !allow_test_utils_crate && pkg == "goose-test-utils" {
+            return Err(
+                "shipping libraries and goose-cli must not depend on goose-test-utils in normal builds"
+                    .to_string(),
+            );
+        }
+        if let Some(after_feature) = rest.strip_prefix("feature \"")
+            && let Some((feature, _)) = after_feature.split_once('"')
+            && is_forbidden_shipping_feature_for_dep(pkg, feature)
+        {
+            return Err(format!(
+                "shipping build must not activate forbidden feature {feature:?} on {pkg}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
+            ));
+        }
+        let features_part = features_part
+            .trim()
+            .strip_suffix("(*)")
+            .unwrap_or(features_part)
+            .trim();
+        for feature in features_part
+            .split(',')
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            if is_forbidden_shipping_feature_for_dep(pkg, feature) {
+                return Err(format!(
+                    "shipping build must not activate forbidden feature {feature:?} on {pkg}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
+                ));
             }
         }
     }
     Ok(())
 }
 
+fn run_shipping_tree_check(excludes: &[&str], allow_test_utils_crate: bool) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["tree", "--workspace"]);
+    for pkg in excludes {
+        cmd.args(["--exclude", pkg]);
+    }
+    cmd.args([
+        "-e",
+        "features,normal",
+        "--locked",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}|{f}",
+    ]);
+    let output = cmd.output().map_err(|err| format!("cargo tree: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|err| format!("cargo tree: {err}"))?;
+    check_resolved_shipping_tree(&stdout, allow_test_utils_crate)
+}
+
 pub fn dependencies(package: &Package) -> Result<(), String> {
     let path = &package.manifest_path;
     let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
     check_inheritance(&source).map_err(|err| format!("{path}: {err}"))?;
-    check_shipping_features(&package.name, &source).map_err(|err| format!("{path}: {err}"))?;
     for dep in &package.dependencies {
         if dep.name == "chrono" {
             return Err(format!(
@@ -643,6 +678,22 @@ pub fn check_workspace_manifest_sources(
                 .to_string(),
         );
     }
+    for (name, spec) in ws_deps {
+        let pkg = spec
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(name.as_str());
+        let Some(features) = spec.get("features").and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for feature in features.iter().filter_map(toml::Value::as_str) {
+            if is_forbidden_shipping_feature_for_dep(pkg, feature) {
+                return Err(format!(
+                    "Cargo.toml: [workspace.dependencies].{name} must not enable forbidden shipping feature {feature:?}; enable test/bench features only in member [dev-dependencies] or opt-in features"
+                ));
+            }
+        }
+    }
 
     let mut used = BTreeSet::new();
     for &(path, source) in member_sources {
@@ -692,11 +743,20 @@ pub fn check_workspace_manifest(packages: &[Package]) -> Result<(), String> {
     for pkg in packages {
         let path = pkg.manifest_path.as_str();
         let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
-        member_sources.push((path, source));
+        member_sources.push((pkg.name.as_str(), path, source));
     }
-    let refs: Vec<(&str, &str)> = member_sources
+    let path_refs: Vec<(&str, &str)> = member_sources
         .iter()
-        .map(|(path, source)| (*path, source.as_str()))
+        .map(|(_, path, source)| (*path, source.as_str()))
         .collect();
-    check_workspace_manifest_sources(&root_source, &refs)
+    check_workspace_manifest_sources(&root_source, &path_refs)?;
+    // Check shipping libraries + CLI (must not pull in `goose-test-utils` or any forbidden
+    // feature), then check with `goose-bench` included (may pull `goose-test-utils` default
+    // features, but must still never activate `test-utils`, `bench-internals`,
+    // `credential-test-fixtures`, or `goose-test-utils/fuzz`).
+    let mut shipping_excludes = Vec::with_capacity(NON_SHIPPING_CRATES.len() + 1);
+    shipping_excludes.extend_from_slice(&NON_SHIPPING_CRATES);
+    shipping_excludes.push("goose-bench");
+    run_shipping_tree_check(&shipping_excludes, false)?;
+    run_shipping_tree_check(&NON_SHIPPING_CRATES, true)
 }

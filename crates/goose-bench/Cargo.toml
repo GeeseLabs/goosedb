@@ -29,20 +29,29 @@ workspace = true
 
 [features]
 bench-internals = ["goose-exec/bench-internals"]
-test-utils = []
+test-utils = ["goose-io/test-utils"]
 
 [[bin]]
 name = "adaptive_bench"
 path = "src/bin/adaptive_bench.rs"
 required-features = ["bench-internals"]
 
+[[bin]]
+name = "etl_bench"
+path = "src/bin/etl_bench/main.rs"
+required-features = ["test-utils"]
+
+[[bin]]
+name = "ssb"
+path = "src/bin/ssb/main.rs"
+required-features = ["test-utils"]
+
 [dependencies]
 exn = { workspace = true }
 fastant = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
-# Benchmarks model object-store latency with the simulated store.
-goose-io = { workspace = true, features = ["test-utils"] }
+goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-test-utils = { workspace = true }
 goose-vector = { workspace = true }

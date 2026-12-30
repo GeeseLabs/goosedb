@@ -16,6 +16,7 @@
 
 pub mod allowlists;
 pub mod deps;
+pub mod globals;
 pub mod memory;
 pub mod source;
 pub mod tokens;
@@ -32,6 +33,12 @@ use self::allowlists::PORTABLE_CORE;
 use self::allowlists::SIMD_DISPATCH_BOUNDARY;
 use self::allowlists::STD_LOCKS;
 use self::allowlists::UNMANAGED_ALLOWLIST;
+use self::globals::PROCESS_SINGLETONS;
+use self::globals::TASK_LOCALS;
+use self::globals::THREAD_LOCALS;
+use self::globals::process_singleton_sites;
+use self::globals::task_local_sites;
+use self::globals::thread_local_sites;
 use self::memory::DISCARDED_RESERVATIONS;
 use self::memory::SPILL_DATA_POOL_CHARGES;
 use self::memory::check_spill_isolation;
@@ -218,6 +225,10 @@ fn check_repository() -> Result<(), String> {
         });
         check_file(path, source, test_only)?;
         if !test_only && crate_source_path(path).is_some() {
+            let tokens = production_tokens(source);
+            TASK_LOCALS.check_sites(path, source, &task_local_sites(&tokens))?;
+            THREAD_LOCALS.check_sites(path, source, &thread_local_sites(&tokens))?;
+            PROCESS_SINGLETONS.check_sites(path, source, &process_singleton_sites(&tokens))?;
             checked_src.insert(path.as_str());
         }
         if counts_unmanaged(path, test_only) {
@@ -227,6 +238,9 @@ fn check_repository() -> Result<(), String> {
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
     CORE_NET.check_entries(&checked_src)?;
     DISCARDED_RESERVATIONS.check_entries(&checked_src)?;
+    TASK_LOCALS.check_entries(&checked_src)?;
+    THREAD_LOCALS.check_entries(&checked_src)?;
+    PROCESS_SINGLETONS.check_entries(&checked_src)?;
     let checked_tests = sources
         .iter()
         .map(|(path, _)| path.as_str())
