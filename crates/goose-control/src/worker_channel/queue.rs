@@ -31,20 +31,20 @@ use parking_lot::Mutex;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 
-use super::WorkerChannelTimeouts;
-use super::ws::WsWriter;
+use crate::worker_channel::WorkerChannelTimeouts;
+use crate::worker_channel::ws::WsWriter;
 
 const MAX_CONTROL_QUEUE_FRAMES: usize = 1024;
 const MAX_PRIORITY_CONTROL_PAYLOAD_BYTES: usize = 64 * 1024;
 
-pub(super) enum OutboundWs {
+pub(crate) enum OutboundWs {
     Binary(Vec<u8>),
     Pong(Vec<u8>),
     Close,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn configure_ws_tcp_keepalive(stream: &TcpStream) {
+pub(crate) fn configure_ws_tcp_keepalive(stream: &TcpStream) {
     use std::os::fd::AsRawFd;
 
     let fd = stream.as_raw_fd();
@@ -91,9 +91,9 @@ pub(super) fn configure_ws_tcp_keepalive(stream: &TcpStream) {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn configure_ws_tcp_keepalive(_stream: &TcpStream) {}
+pub(crate) fn configure_ws_tcp_keepalive(_stream: &TcpStream) {}
 
-pub(super) async fn ws_timeout<F: Future>(
+pub(crate) async fn ws_timeout<F: Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -119,14 +119,14 @@ struct BoundedWsQueueState {
 /// `Heartbeat`/`HeartbeatAck`, `Drain`, `ResultCredit`, `CancelJob`/`ClearJob`, and fast error
 /// replies) ahead of backpressured bulk data frames so control/liveness traffic never starves
 /// or deadlocks `reader_task`.
-pub(super) struct BoundedWsQueue {
+pub(crate) struct BoundedWsQueue {
     capacity: usize,
     state: Mutex<BoundedWsQueueState>,
     space_available_sync: Condvar,
 }
 
 impl BoundedWsQueue {
-    pub(super) fn new(capacity: usize) -> Arc<Self> {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             capacity: capacity.max(1),
             state: Mutex::new(BoundedWsQueueState {
@@ -158,7 +158,7 @@ impl BoundedWsQueue {
     }
 
     /// Coalesces outbound `Pong` frames into a single highest-priority slot without blocking.
-    pub(super) fn push_pong(&self, payload: Vec<u8>) -> bool {
+    pub(crate) fn push_pong(&self, payload: Vec<u8>) -> bool {
         let mut st = self.state.lock();
         if st.closed || st.closing_gracefully {
             return false;
@@ -171,7 +171,7 @@ impl BoundedWsQueue {
     /// Enqueues a high-priority control frame without blocking `reader_task`.
     /// If even the control lane exceeds [`MAX_CONTROL_QUEUE_FRAMES`], aborts the channel
     /// explicitly rather than silently dropping frames.
-    pub(super) fn push_control(&self, msg: OutboundWs) -> bool {
+    pub(crate) fn push_control(&self, msg: OutboundWs) -> bool {
         let mut st = self.state.lock();
         if st.closed || st.closing_gracefully {
             return false;
@@ -226,7 +226,7 @@ impl BoundedWsQueue {
         }
     }
 
-    pub(super) async fn pop(&self) -> Option<OutboundWs> {
+    pub(crate) async fn pop(&self) -> Option<OutboundWs> {
         loop {
             let wait = {
                 let mut st = self.state.lock();
@@ -259,7 +259,7 @@ impl BoundedWsQueue {
 
     /// Graceful shutdown: finishes queued control/data frames, emits a WebSocket `Close`, and
     /// stops.
-    pub(super) fn close_with_frame(&self) {
+    pub(crate) fn close_with_frame(&self) {
         let mut st = self.state.lock();
         if !st.closed && !st.closing_gracefully {
             st.closing_gracefully = true;
@@ -270,7 +270,7 @@ impl BoundedWsQueue {
 
     /// Abrupt shutdown on timeout, write error, or protocol failure: discards pending frames
     /// immediately so `writer_task` exits without draining stale data.
-    pub(super) fn close_abort(&self) {
+    pub(crate) fn close_abort(&self) {
         let mut st = self.state.lock();
         if !st.closed {
             self.close_abort_locked(&mut st);
@@ -287,7 +287,7 @@ fn is_priority_tunnel_frame(bytes: &[u8]) -> bool {
             && payload.len() <= MAX_PRIORITY_CONTROL_PAYLOAD_BYTES)
 }
 
-pub(super) fn bounded_tunnel_sender(
+pub(crate) fn bounded_tunnel_sender(
     queue: Arc<BoundedWsQueue>,
     send_timeout: Duration,
     closed: Arc<AtomicBool>,
@@ -333,17 +333,17 @@ pub(super) fn bounded_tunnel_sender(
     })
 }
 
-pub(super) struct WsWriterContext {
-    pub(super) global: Arc<goose_ir::GlobalContext>,
-    pub(super) queue: Arc<BoundedWsQueue>,
-    pub(super) closed: Arc<AtomicBool>,
-    pub(super) session: Arc<TunnelSession>,
-    pub(super) timeouts: WorkerChannelTimeouts,
-    pub(super) worker_log_id: Option<String>,
+pub(crate) struct WsWriterContext {
+    pub(crate) global: Arc<goose_ir::GlobalContext>,
+    pub(crate) queue: Arc<BoundedWsQueue>,
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) session: Arc<TunnelSession>,
+    pub(crate) timeouts: WorkerChannelTimeouts,
+    pub(crate) worker_log_id: Option<String>,
 }
 
 /// Spawns the outbound WebSocket frame and keepalive writer task inside `global.scope(...)`.
-pub(super) fn spawn_ws_writer_loop<W, F>(
+pub(crate) fn spawn_ws_writer_loop<W, F>(
     mut writer: WsWriter<W>,
     ctx: WsWriterContext,
     on_exit: F,

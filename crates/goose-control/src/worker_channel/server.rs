@@ -29,26 +29,26 @@ use goose_exec::distributed::transport::unregister_worker_tunnel;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use super::MAX_TUNNEL_MESSAGE_BYTES;
-use super::WorkerChannelClientMsg;
-use super::WorkerChannelServerMsg;
-use super::WorkerChannelTimeouts;
-use super::encode_control_frame;
-use super::queue::BoundedWsQueue;
-use super::queue::OutboundWs;
-use super::queue::WsWriterContext;
-use super::queue::bounded_tunnel_sender;
-use super::queue::configure_ws_tcp_keepalive;
-use super::queue::spawn_ws_writer_loop;
-use super::queue::ws_timeout;
-use super::ws::WsMessage;
-use super::ws::WsRole;
-use super::ws::WsStream;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::cluster::WorkerHeartbeat;
 use crate::cluster::WorkerRegistration;
 use crate::cluster::WorkerTransport;
+use crate::worker_channel::MAX_TUNNEL_MESSAGE_BYTES;
+use crate::worker_channel::WorkerChannelClientMsg;
+use crate::worker_channel::WorkerChannelServerMsg;
+use crate::worker_channel::WorkerChannelTimeouts;
+use crate::worker_channel::encode_control_frame;
+use crate::worker_channel::queue::BoundedWsQueue;
+use crate::worker_channel::queue::OutboundWs;
+use crate::worker_channel::queue::WsWriterContext;
+use crate::worker_channel::queue::bounded_tunnel_sender;
+use crate::worker_channel::queue::configure_ws_tcp_keepalive;
+use crate::worker_channel::queue::spawn_ws_writer_loop;
+use crate::worker_channel::queue::ws_timeout;
+use crate::worker_channel::ws::WsMessage;
+use crate::worker_channel::ws::WsRole;
+use crate::worker_channel::ws::WsStream;
 
 struct TunnelRegistrationGuard {
     control: ControlPlane,

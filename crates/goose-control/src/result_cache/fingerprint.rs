@@ -22,11 +22,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
-use super::ResultCacheKey;
-use super::probe::CacheProbe;
-use super::probe::SourceFingerprint;
-use super::probe::resolve_source_probe;
 use crate::catalog_refresh::FileStamp;
+use crate::result_cache::ResultCacheKey;
+use crate::result_cache::probe::CacheProbe;
+use crate::result_cache::probe::SourceFingerprint;
+use crate::result_cache::probe::resolve_source_probe;
 
 fn hash_str(h: &mut blake3::Hasher, value: &str) {
     h.update(&(value.len() as u64).to_le_bytes());
@@ -81,7 +81,7 @@ fn hash_opt_digest(h: &mut blake3::Hasher, value: Option<[u8; 32]>) {
     }
 }
 
-pub(super) fn hash_stamp(h: &mut blake3::Hasher, stamp: &FileStamp) {
+pub(crate) fn hash_stamp(h: &mut blake3::Hasher, stamp: &FileStamp) {
     hash_str(h, &stamp.0);
     h.update(&stamp.1.to_le_bytes());
     h.update(&stamp.2.to_le_bytes());

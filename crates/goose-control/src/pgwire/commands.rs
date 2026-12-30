@@ -22,15 +22,15 @@ use goose_sql::Token;
 use goose_sql::lex;
 use goose_sql::strip_leading_sql_comments;
 
-use super::protocol::PgError;
+use crate::pgwire::protocol::PgError;
 
 /// Drivers choose features by this number.
-pub(super) const SERVER_VERSION: &str = concat!("15.0 (GooseDB ", env!("CARGO_PKG_VERSION"), ")");
-pub(super) const TRANSACTION_READ_ONLY: &str = "transaction_read_only";
+pub(crate) const SERVER_VERSION: &str = concat!("15.0 (GooseDB ", env!("CARGO_PKG_VERSION"), ")");
+pub(crate) const TRANSACTION_READ_ONLY: &str = "transaction_read_only";
 const MAX_SETTING_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Begin {
         read_only: bool,
     },
@@ -62,7 +62,7 @@ pub(super) enum Command {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProbeColumn {
+pub(crate) struct ProbeColumn {
     pub probe: Probe,
     pub name: String,
 }
@@ -74,7 +74,7 @@ impl ProbeColumn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Probe {
+pub(crate) enum Probe {
     Version,
     Database,
     Schema,
@@ -476,7 +476,7 @@ fn format_search_path(schemas: &[String]) -> String {
 }
 
 /// Resolves the primary active schema from a `search_path` setting value.
-pub(super) fn primary_schema_from_search_path(search_path: &str, user: &str) -> String {
+pub(crate) fn primary_schema_from_search_path(search_path: &str, user: &str) -> String {
     let Some(items) = parse_guc_list(search_path) else {
         return search_path.trim().to_owned();
     };
@@ -563,7 +563,7 @@ fn assignment(args: &[Token<'_>]) -> Option<Command> {
     Some(Command::Set { local, name, value })
 }
 
-pub(super) struct Definition {
+pub(crate) struct Definition {
     pub name: &'static str,
     pub default: &'static str,
     pub description: &'static str,
@@ -585,7 +585,7 @@ const fn setting(
     }
 }
 
-pub(super) const DEFINITIONS: &[Definition] = &[
+pub(crate) const DEFINITIONS: &[Definition] = &[
     setting(
         "server_version",
         SERVER_VERSION,
@@ -710,7 +710,7 @@ fn definition(name: &str) -> Option<&'static Definition> {
 
 /// Session settings. Values that would change how results are encoded are refused.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     changed: Vec<(&'static str, String)>,
     pub read_only: bool,
     pub timeout_ms: Option<u64>,

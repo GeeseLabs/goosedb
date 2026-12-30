@@ -22,10 +22,10 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
-use super::prometheus::escape_prometheus_label;
-use super::prometheus::metric;
-use super::prometheus::metric_header;
 use crate::QueryStatus;
+use crate::metrics::prometheus::escape_prometheus_label;
+use crate::metrics::prometheus::metric;
+use crate::metrics::prometheus::metric_header;
 
 const QUERY_DURATION_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
@@ -100,7 +100,7 @@ impl QueryMetrics {
         }
     }
 
-    pub(super) fn write_prometheus(&self, out: &mut String) {
+    pub(crate) fn write_prometheus(&self, out: &mut String) {
         metric_header(
             out,
             "goose_query_duration_seconds",
@@ -199,7 +199,7 @@ impl PlanningPhase {
         }
     }
 
-    pub(super) fn family(self) -> (&'static str, &'static str) {
+    pub(crate) fn family(self) -> (&'static str, &'static str) {
         match self {
             Self::SourceRefresh => (
                 "goose_query_source_refresh_seconds_total",
@@ -268,14 +268,14 @@ impl Drop for PhaseTimer<'_> {
 }
 
 #[derive(Default)]
-pub(super) struct PlanningTotals([AtomicU64; PlanningPhase::ALL.len()]);
+pub(crate) struct PlanningTotals([AtomicU64; PlanningPhase::ALL.len()]);
 
 impl PlanningTotals {
-    pub(super) fn current() -> std::sync::Arc<Self> {
+    pub(crate) fn current() -> std::sync::Arc<Self> {
         goose_ir::GlobalContext::current().extension_or_init(|_| Self::default())
     }
 
-    pub(super) fn seconds(&self, phase: PlanningPhase) -> f64 {
+    pub(crate) fn seconds(&self, phase: PlanningPhase) -> f64 {
         self.0[phase as usize].load(Ordering::Relaxed) as f64 / 1e9
     }
 }

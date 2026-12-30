@@ -19,14 +19,14 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::CancelKey;
-use super::Shared;
-use super::commands::Settings;
-use super::protocol::Fault;
-use super::protocol::PgError;
-use super::protocol::Wire;
-use super::protocol::put_text;
 use crate::ControlPlane;
+use crate::pgwire::CancelKey;
+use crate::pgwire::Shared;
+use crate::pgwire::commands::Settings;
+use crate::pgwire::protocol::Fault;
+use crate::pgwire::protocol::PgError;
+use crate::pgwire::protocol::Wire;
+use crate::pgwire::protocol::put_text;
 
 const PROTOCOL_3_0: i32 = 3 << 16;
 const CANCEL_REQUEST: i32 = 80_877_102;
@@ -34,16 +34,16 @@ const SSL_REQUEST: i32 = 80_877_103;
 const GSS_REQUEST: i32 = 80_877_104;
 const MAX_PASSWORD_BYTES: usize = 64 << 10;
 
-pub(super) struct Client {
-    pub(super) user: String,
-    pub(super) database: String,
-    pub(super) settings: Settings,
+pub(crate) struct Client {
+    pub(crate) user: String,
+    pub(crate) database: String,
+    pub(crate) settings: Settings,
     /// The `Authorization` header value equivalent to the password.
-    pub(super) bearer: Option<String>,
+    pub(crate) bearer: Option<String>,
 }
 
 /// Negotiates the protocol and authenticates. Returns `None` after a cancel request.
-pub(super) async fn connect(
+pub(crate) async fn connect(
     wire: &mut Wire,
     shared: &Shared,
     peer: SocketAddr,
@@ -150,7 +150,7 @@ fn option_settings(options: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// Verifies the credential against the current server configuration and returns a control
 /// plane scoped to its principal and tenant.
-pub(super) async fn authorize(
+pub(crate) async fn authorize(
     control: &ControlPlane,
     bearer: Option<&str>,
 ) -> Result<ControlPlane, PgError> {

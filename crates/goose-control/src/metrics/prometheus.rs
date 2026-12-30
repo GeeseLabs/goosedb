@@ -17,11 +17,11 @@
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
 
-use super::TenantUtilization;
-use super::query::PlanningPhase;
-use super::query::PlanningTotals;
-use super::tenant_utilizations;
 use crate::ControlPlane;
+use crate::metrics::TenantUtilization;
+use crate::metrics::query::PlanningPhase;
+use crate::metrics::query::PlanningTotals;
+use crate::metrics::tenant_utilizations;
 
 pub(crate) fn escape_prometheus_label(value: &str) -> String {
     value

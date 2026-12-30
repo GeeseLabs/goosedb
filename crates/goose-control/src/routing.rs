@@ -14,12 +14,12 @@
 
 use goose_ir::display::ExplainNode;
 
-use super::*;
 use crate::execution::FinalizePlanRequest;
 use crate::execution::render_physical_plan;
 use crate::planning::PlanCapture;
 use crate::planning::PreparedSql;
 use crate::planning::PreparedStatement;
+use crate::*;
 
 /// Logical plan, optional sink, and scan-byte estimate routed together.
 #[derive(Clone, Copy)]
@@ -230,14 +230,14 @@ impl WorkerDemand {
 }
 
 impl ControlPlane {
-    pub(super) fn scan_credit_available(&self, workers: &[String]) -> bool {
+    pub(crate) fn scan_credit_available(&self, workers: &[String]) -> bool {
         goose_vector::ScanByteBudget::current()
             .remaining()
             .is_none()
             || self.coordinator.supports_scan_credit(workers)
     }
 
-    pub(super) fn choose_routing(
+    pub(crate) fn choose_routing(
         &self,
         target: RouteTarget<'_>,
         state: &catalog::CatalogState,
@@ -284,7 +284,7 @@ impl ControlPlane {
         (RoutingMode::LocalScaleUp, Vec::new())
     }
 
-    pub(super) fn worker_demand(
+    pub(crate) fn worker_demand(
         &self,
         target: RouteTarget<'_>,
         cfg: &PoolConfig,
@@ -375,7 +375,7 @@ impl ControlPlane {
             .cold)
     }
 
-    pub(super) fn catalog_for_plan(
+    pub(crate) fn catalog_for_plan(
         &self,
         session: &SessionContext,
         plan: &LogicalPlan,
@@ -387,7 +387,7 @@ impl ControlPlane {
             .map_err(ControlError::from_dataframe)
     }
 
-    pub(super) fn preview_route(
+    pub(crate) fn preview_route(
         &self,
         target: RouteTarget<'_>,
         state: &catalog::CatalogState,

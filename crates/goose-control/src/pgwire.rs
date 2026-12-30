@@ -77,7 +77,7 @@ pub struct PgWireServer {
     max_sessions: usize,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     control: ControlPlane,
     running: Mutex<HashMap<CancelKey, Running>>,
     sessions: Arc<Semaphore>,

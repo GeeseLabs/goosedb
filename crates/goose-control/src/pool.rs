@@ -123,11 +123,11 @@ impl PoolConfig {
         Ok(())
     }
 
-    pub(super) fn runs_locally_when_cold(&self, bytes: u64) -> bool {
+    pub(crate) fn runs_locally_when_cold(&self, bytes: u64) -> bool {
         !self.requires_workers(bytes)
     }
 
-    pub(super) fn requires_workers(&self, bytes: u64) -> bool {
+    pub(crate) fn requires_workers(&self, bytes: u64) -> bool {
         self.max_local_scan_bytes.is_some_and(|limit| bytes > limit)
     }
 

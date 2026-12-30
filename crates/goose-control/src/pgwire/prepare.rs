@@ -22,23 +22,23 @@ use std::sync::Arc;
 use serde_json::Value;
 use serde_json::json;
 
-use super::ActiveCommand;
-use super::commands::Command;
-use super::protocol::Fault;
-use super::protocol::Formats;
-use super::protocol::Message;
-use super::protocol::PgError;
-use super::session::MAX_PREPARED;
-use super::session::Portal;
-use super::session::Prepared;
-use super::session::Session;
-use super::session::Statement;
-use super::types;
-use super::types::Column;
 use crate::ControlError;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::http_protocol::spawn_checked;
+use crate::pgwire::ActiveCommand;
+use crate::pgwire::commands::Command;
+use crate::pgwire::protocol::Fault;
+use crate::pgwire::protocol::Formats;
+use crate::pgwire::protocol::Message;
+use crate::pgwire::protocol::PgError;
+use crate::pgwire::session::MAX_PREPARED;
+use crate::pgwire::session::Portal;
+use crate::pgwire::session::Prepared;
+use crate::pgwire::session::Session;
+use crate::pgwire::session::Statement;
+use crate::pgwire::types;
+use crate::pgwire::types::Column;
 
 /// Prepared statement and portal storage one session may keep.
 const MAX_RETAINED_BYTES: usize = 32 << 20;
@@ -85,7 +85,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub(super) fn parse(&mut self, mut message: Message) -> Result<(), Fault> {
+    pub(crate) fn parse(&mut self, mut message: Message) -> Result<(), Fault> {
         let (name, sql) = (message.text()?, message.text()?);
         let count = message.count()?;
         let mut declared = Vec::with_capacity(count);
@@ -136,7 +136,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub(super) async fn bind(&mut self, mut message: Message) -> Result<(), Fault> {
+    pub(crate) async fn bind(&mut self, mut message: Message) -> Result<(), Fault> {
         let _ = self.plane().await?;
         let (portal, name) = (message.text()?, message.text()?);
         let mut prepared = self
@@ -209,7 +209,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub(super) async fn describe(&mut self, mut message: Message) -> Result<(), Fault> {
+    pub(crate) async fn describe(&mut self, mut message: Message) -> Result<(), Fault> {
         let (target, name) = (message.byte()?, message.text()?);
         let (columns, formats) = match target {
             b'S' => {
@@ -430,7 +430,7 @@ impl Session<'_> {
     }
 }
 
-pub(super) fn check_formats(formats: &Formats, columns: usize) -> Result<(), PgError> {
+pub(crate) fn check_formats(formats: &Formats, columns: usize) -> Result<(), PgError> {
     if formats.accepts(columns) {
         Ok(())
     } else {
@@ -440,28 +440,28 @@ pub(super) fn check_formats(formats: &Formats, columns: usize) -> Result<(), PgE
     }
 }
 
-pub(super) fn unknown_statement() -> PgError {
+pub(crate) fn unknown_statement() -> PgError {
     PgError::new("26000", "The prepared statement does not exist")
 }
 
-pub(super) fn unknown_portal() -> PgError {
+pub(crate) fn unknown_portal() -> PgError {
     PgError::new("34000", "The portal does not exist")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
     WriteReturningRows,
 }
 
 impl Access {
-    pub(super) fn is_write(self) -> bool {
+    pub(crate) fn is_write(self) -> bool {
         !matches!(self, Self::Read)
     }
 
     /// Invalid SQL counts as a read, and the job then reports the error.
-    pub(super) fn classify(request: &JobRequest) -> exn::Result<Self, ControlError> {
+    pub(crate) fn classify(request: &JobRequest) -> exn::Result<Self, ControlError> {
         let sql = crate::jobs::bind_params(&request.sql, &request.params)?;
         let write = goose_sql::validate_read_only_sql(&sql).is_err()
             && goose_sql::validate_sql_syntax(&sql).is_ok();
@@ -476,7 +476,7 @@ impl Access {
 }
 
 /// The completion tag of a statement that changes data.
-pub(super) fn write_tag(sql: &str, job: &JobRecord) -> String {
+pub(crate) fn write_tag(sql: &str, job: &JobRecord) -> String {
     let rows = job.sink_summary.as_ref().map_or(0, |s| s.rows_written);
     let mut words = goose_sql::strip_leading_sql_comments(sql)
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
