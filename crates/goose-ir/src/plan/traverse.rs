@@ -183,14 +183,12 @@ impl LogicalPlan {
     #[stacksafe::stacksafe]
     pub fn outer_references(&self, depth: usize, out: &mut HashSet<String>) {
         self.any_expr(&mut |e| {
-            match e {
-                Expr::OuterColumn { name, depth: d, .. } if *d == depth => {
+            if let Expr::OuterColumn { name, depth: d, .. } = e {
+                if *d == depth {
                     out.insert(name.clone());
                 }
-                Expr::ScalarSubquery(p)
-                | Expr::Exists { subquery: p, .. }
-                | Expr::InSubquery { subquery: p, .. } => p.outer_references(depth + 1, out),
-                _ => {}
+            } else if let Some(p) = e.subquery_plan() {
+                p.outer_references(depth + 1, out);
             }
             false
         });
@@ -206,14 +204,15 @@ impl LogicalPlan {
         out: &mut HashSet<ColumnId>,
     ) {
         self.any_expr(&mut |e| {
-            match e {
-                Expr::OuterColumn {
-                    id,
-                    qualifier,
-                    name,
-                    depth: d,
-                    ..
-                } if *d == depth => {
+            if let Expr::OuterColumn {
+                id,
+                qualifier,
+                name,
+                depth: d,
+                ..
+            } = e
+            {
+                if *d == depth {
                     let resolved = schema
                         .resolve_column(*id, qualifier.as_deref(), name)
                         .map_or(*id, |idx| schema.field(idx).column_id());
@@ -221,12 +220,8 @@ impl LogicalPlan {
                         out.insert(resolved);
                     }
                 }
-                Expr::ScalarSubquery(p)
-                | Expr::Exists { subquery: p, .. }
-                | Expr::InSubquery { subquery: p, .. } => {
-                    p.outer_reference_ids_in(depth + 1, schema, out)
-                }
-                _ => {}
+            } else if let Some(p) = e.subquery_plan() {
+                p.outer_reference_ids_in(depth + 1, schema, out);
             }
             false
         });
@@ -237,16 +232,12 @@ impl LogicalPlan {
     #[stacksafe::stacksafe]
     pub(crate) fn outer_reference_ids(&self, depth: usize, out: &mut HashSet<ColumnId>) {
         self.any_expr(&mut |e| {
-            match e {
-                Expr::OuterColumn { id, depth: d, .. } if *d == depth => {
-                    if id.is_bound() {
-                        out.insert(*id);
-                    }
+            if let Expr::OuterColumn { id, depth: d, .. } = e {
+                if *d == depth && id.is_bound() {
+                    out.insert(*id);
                 }
-                Expr::ScalarSubquery(p)
-                | Expr::Exists { subquery: p, .. }
-                | Expr::InSubquery { subquery: p, .. } => p.outer_reference_ids(depth + 1, out),
-                _ => {}
+            } else if let Some(p) = e.subquery_plan() {
+                p.outer_reference_ids(depth + 1, out);
             }
             false
         });

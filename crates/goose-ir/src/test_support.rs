@@ -93,15 +93,14 @@ fn bind_expr(expr: Expr, schema: &Schema, outer: &mut Vec<Schema>) -> Expr {
                     return Transformed::yes(e);
                 }
             }
-            Expr::ScalarSubquery(sub)
-            | Expr::Exists { subquery: sub, .. }
-            | Expr::InSubquery { subquery: sub, .. } => {
-                outer.push(schema.clone());
-                bind_plan_in_place(sub, outer);
-                outer.pop();
-                return Transformed::yes(e);
+            _ => {
+                if let Some(sub) = e.subquery_plan_mut() {
+                    outer.push(schema.clone());
+                    bind_plan_in_place(sub, outer);
+                    outer.pop();
+                    return Transformed::yes(e);
+                }
             }
-            _ => {}
         }
         Transformed::no(e)
     })
