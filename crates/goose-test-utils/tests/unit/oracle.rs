@@ -105,3 +105,84 @@ fn ordered_aggregate_uses_sql_numeric_ordering_for_mixed_types() {
     let rows = eval_oracle(&plan, &ctx).unwrap();
     assert_eq!(rows, vec![vec![ScalarValue::Utf8("two,ten".into())]]);
 }
+
+#[test]
+fn with_ctes_scopes_lexically_across_subqueries_shadowing_and_errors() {
+    use goose_ir::BinaryOp;
+    use goose_ir::CteDef;
+    use goose_ir::binary;
+    use goose_ir::lit;
+
+    let ctx = SessionContext::new();
+    let int_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let val_plan = |v: i64| LogicalPlan::Values {
+        schema: int_schema.clone(),
+        rows: vec![vec![ScalarValue::Int64(v)]],
+    };
+    let cte_ref = |id: u64| LogicalPlan::CteRef {
+        id,
+        schema: int_schema.clone(),
+    };
+
+    // Inner WithCtes shadows CTE 1 (100 vs 7), while a ScalarSubquery inside Project
+    // resolves enclosing CTE 2 (which itself read outer CTE 1 = 7, yielding 8).
+    let inner_shadow = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            materialized: false,
+            id: 1,
+            plan: val_plan(100),
+        }],
+        body: Box::new(cte_ref(1)),
+    };
+    let body = LogicalPlan::Union {
+        inputs: vec![
+            inner_shadow,
+            LogicalPlan::Project {
+                input: Box::new(cte_ref(1)),
+                exprs: vec![binary(
+                    col("x"),
+                    BinaryOp::Add,
+                    Expr::ScalarSubquery(Box::new(cte_ref(2))),
+                )],
+                schema: int_schema.clone(),
+            },
+        ],
+        schema: int_schema.clone(),
+    };
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![
+            CteDef {
+                materialized: false,
+                id: 1,
+                plan: val_plan(7),
+            },
+            CteDef {
+                materialized: false,
+                id: 2,
+                plan: LogicalPlan::Project {
+                    input: Box::new(cte_ref(1)),
+                    exprs: vec![binary(col("x"), BinaryOp::Add, lit(1_i64))],
+                    schema: int_schema.clone(),
+                },
+            },
+        ],
+        body: Box::new(body),
+    };
+    let rows = eval_oracle(&plan, &ctx).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int64(100)], vec![ScalarValue::Int64(15)]]
+    );
+
+    // An error inside WithCtes must leave zero residual CTE bindings on the thread.
+    let failing = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            materialized: false,
+            id: 1,
+            plan: val_plan(42),
+        }],
+        body: Box::new(cte_ref(999)),
+    };
+    assert!(eval_oracle(&failing, &ctx).is_err());
+    assert!(eval_oracle(&cte_ref(1), &ctx).is_err());
+}

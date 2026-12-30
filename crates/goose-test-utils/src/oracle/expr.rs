@@ -21,10 +21,10 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
-use goose_session::SessionContext;
 
 use crate::TestUtilError;
-use crate::oracle::eval_oracle;
+use crate::oracle::OracleScope;
+use crate::oracle::eval_oracle_in;
 use crate::oracle::scalar_ref;
 
 fn bind_oracle_outer(
@@ -298,7 +298,7 @@ fn scalar_binary(
 
 #[stacksafe::stacksafe]
 pub(crate) fn eval_expr(
-    ctx: Option<&SessionContext>,
+    scope: Option<OracleScope<'_>>,
     expr: &Expr,
     schema: &Schema,
     row: &[ScalarValue],
@@ -306,9 +306,9 @@ pub(crate) fn eval_expr(
     match expr {
         Expr::Exists { subquery, negated } => {
             let plan = bind_oracle_outer(subquery, schema, row, 1)?;
-            let rows = eval_oracle(
+            let rows = eval_oracle_in(
                 &plan,
-                ctx.ok_or_else(|| {
+                scope.ok_or_else(|| {
                     TestUtilError::invalid_sql("Subquery requires an oracle session")
                 })?,
             )?;
@@ -316,9 +316,9 @@ pub(crate) fn eval_expr(
         }
         Expr::ScalarSubquery(subquery) => {
             let plan = bind_oracle_outer(subquery, schema, row, 1)?;
-            let rows = eval_oracle(
+            let rows = eval_oracle_in(
                 &plan,
-                ctx.ok_or_else(|| {
+                scope.ok_or_else(|| {
                     TestUtilError::invalid_sql("Subquery requires an oracle session")
                 })?,
             )?;
@@ -338,12 +338,12 @@ pub(crate) fn eval_expr(
             subquery,
             negated,
         } => {
-            let probe = eval_expr(ctx, expr, schema, row)?;
+            let probe = eval_expr(scope, expr, schema, row)?;
             let plan = bind_oracle_outer(subquery, schema, row, 1)?;
             let mut unknown = false;
-            for item in eval_oracle(
+            for item in eval_oracle_in(
                 &plan,
-                ctx.ok_or_else(|| {
+                scope.ok_or_else(|| {
                     TestUtilError::invalid_sql("Subquery requires an oracle session")
                 })?,
             )? {
@@ -378,34 +378,34 @@ pub(crate) fn eval_expr(
         // Integer, float-to-integer and text-to-number casts use the reference rules; all other
         // casts use `ScalarValue::cast_to`, which the engine shares.
         Expr::Cast { expr, data_type } => {
-            scalar_ref::cast(&eval_expr(ctx, expr, schema, row)?, data_type)
+            scalar_ref::cast(&eval_expr(scope, expr, schema, row)?, data_type)
         }
         Expr::TryCast { expr, data_type } => Ok(scalar_ref::cast(
-            &eval_expr(ctx, expr, schema, row)?,
+            &eval_expr(scope, expr, schema, row)?,
             data_type,
         )
         .unwrap_or_else(|_| ScalarValue::Null(data_type.clone()))),
         Expr::Try(inner) => {
             let data_type = inner.data_type(schema).map_err(TestUtilError::from_ir)?;
-            match eval_expr(ctx, inner, schema, row) {
+            match eval_expr(scope, inner, schema, row) {
                 Err(error) if error.code.is_try_recoverable() => Ok(ScalarValue::Null(data_type)),
                 result => result,
             }
         }
         Expr::IsNull(e) => Ok(ScalarValue::Boolean(
-            eval_expr(ctx, e, schema, row)?.is_null(),
+            eval_expr(scope, e, schema, row)?.is_null(),
         )),
         Expr::IsNotNull(e) => Ok(ScalarValue::Boolean(
-            !eval_expr(ctx, e, schema, row)?.is_null(),
+            !eval_expr(scope, e, schema, row)?.is_null(),
         )),
-        Expr::UnaryExpr { op, expr, .. } => scalar_unary(*op, eval_expr(ctx, expr, schema, row)?),
+        Expr::UnaryExpr { op, expr, .. } => scalar_unary(*op, eval_expr(scope, expr, schema, row)?),
         Expr::BinaryExpr {
             left,
             op,
             right,
             data_type,
         } => {
-            let lv = eval_expr(ctx, left, schema, row)?;
+            let lv = eval_expr(scope, left, schema, row)?;
             if matches!(
                 (op, &lv),
                 (BinaryOp::And, ScalarValue::Boolean(false))
@@ -413,7 +413,7 @@ pub(crate) fn eval_expr(
             ) {
                 return Ok(lv);
             }
-            let rv = eval_expr(ctx, right, schema, row)?;
+            let rv = eval_expr(scope, right, schema, row)?;
             scalar_binary(*op, &lv, &rv, data_type)
         }
         Expr::Between {
@@ -422,9 +422,9 @@ pub(crate) fn eval_expr(
             low,
             high,
         } => {
-            let v = eval_expr(ctx, expr, schema, row)?;
-            let lo = eval_expr(ctx, low, schema, row)?;
-            let hi = eval_expr(ctx, high, schema, row)?;
+            let v = eval_expr(scope, expr, schema, row)?;
+            let lo = eval_expr(scope, low, schema, row)?;
+            let hi = eval_expr(scope, high, schema, row)?;
             let ge = scalar_binary(BinaryOp::GtEq, &v, &lo, &DataType::Boolean)?;
             let le = scalar_binary(BinaryOp::LtEq, &v, &hi, &DataType::Boolean)?;
             let res = scalar_binary(BinaryOp::And, &ge, &le, &DataType::Boolean)?;
@@ -439,7 +439,7 @@ pub(crate) fn eval_expr(
             list,
             negated,
         } => {
-            let v = eval_expr(ctx, expr, schema, row)?;
+            let v = eval_expr(scope, expr, schema, row)?;
             if list.is_empty() {
                 return Ok(ScalarValue::Boolean(*negated));
             }
@@ -448,7 +448,7 @@ pub(crate) fn eval_expr(
             }
             let mut saw_null = false;
             for item in list {
-                let iv = eval_expr(ctx, item, schema, row)?;
+                let iv = eval_expr(scope, item, schema, row)?;
                 if iv.is_null() {
                     saw_null = true;
                 } else if v.sql_partial_cmp(&iv).is_some_and(|o| o.is_eq()) {
@@ -468,11 +468,11 @@ pub(crate) fn eval_expr(
             data_type,
         } => {
             let op_v = match operand {
-                Some(op) => Some(eval_expr(ctx, op, schema, row)?),
+                Some(op) => Some(eval_expr(scope, op, schema, row)?),
                 None => None,
             };
             for (w, t) in when_then {
-                let wv = eval_expr(ctx, w, schema, row)?;
+                let wv = eval_expr(scope, w, schema, row)?;
                 let matched = match &op_v {
                     Some(ov) => {
                         !ov.is_null()
@@ -482,11 +482,11 @@ pub(crate) fn eval_expr(
                     None => matches!(wv, ScalarValue::Boolean(true)),
                 };
                 if matched {
-                    return eval_expr(ctx, t, schema, row);
+                    return eval_expr(scope, t, schema, row);
                 }
             }
             match else_expr {
-                Some(el) => eval_expr(ctx, el, schema, row),
+                Some(el) => eval_expr(scope, el, schema, row),
                 None => Ok(ScalarValue::Null(data_type.clone())),
             }
         }
@@ -496,7 +496,7 @@ pub(crate) fn eval_expr(
             data_type,
         } => {
             for arg in args {
-                let value = eval_expr(ctx, arg, schema, row)?;
+                let value = eval_expr(scope, arg, schema, row)?;
                 if !value.is_null() {
                     return if *data_type == DataType::Null {
                         Ok(value)
@@ -516,7 +516,7 @@ pub(crate) fn eval_expr(
         } => {
             let values = args
                 .iter()
-                .map(|a| eval_expr(ctx, a, schema, row))
+                .map(|a| eval_expr(scope, a, schema, row))
                 .collect::<exn::Result<Vec<_>, TestUtilError>>()?;
             let dt = if *data_type != DataType::Null {
                 data_type.clone()

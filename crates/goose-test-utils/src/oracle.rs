@@ -19,6 +19,7 @@ mod window;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_ir::AsofJoinType;
 use goose_ir::DataType;
@@ -36,28 +37,30 @@ use self::window::oracle_windows;
 use crate::TestUtilError;
 use crate::fixtures::batches_to_rows;
 
-thread_local! {
-    static ORACLE_CTES: std::cell::RefCell<HashMap<u64, Vec<Vec<ScalarValue>>>> =
-        std::cell::RefCell::new(HashMap::new());
-}
+pub(crate) type CteMap = HashMap<u64, Arc<Vec<Vec<ScalarValue>>>>;
 
-fn oracle_cte_lookup(id: u64) -> exn::Result<Vec<Vec<ScalarValue>>, TestUtilError> {
-    ORACLE_CTES.with(|cell| {
-        cell.borrow().get(&id).cloned().ok_or_else(|| {
-            exn::Exn::new(TestUtilError::internal(format!(
-                "Oracle: missing CTE definition {id}"
-            )))
-        })
-    })
+#[derive(Clone, Copy)]
+pub(crate) struct OracleScope<'a> {
+    pub(crate) ctx: &'a SessionContext,
+    pub(crate) ctes: &'a CteMap,
 }
 
 /// Simple, obviously-correct row-by-row reference evaluator on raw `LogicalPlan`
 /// (bypasses optimizer, physical planner, and vectorized kernels) for differential testing.
-#[stacksafe::stacksafe]
 pub fn eval_oracle(
     plan: &LogicalPlan,
     ctx: &SessionContext,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, TestUtilError> {
+    let ctes = CteMap::new();
+    eval_oracle_in(plan, OracleScope { ctx, ctes: &ctes })
+}
+
+#[stacksafe::stacksafe]
+pub(crate) fn eval_oracle_in(
+    plan: &LogicalPlan,
+    scope: OracleScope<'_>,
+) -> exn::Result<Vec<Vec<ScalarValue>>, TestUtilError> {
+    let ctx = scope.ctx;
     match plan {
         LogicalPlan::TableScan(spec) => {
             let ts = ctx.catalog().get(&spec.table_name).ok_or_else(|| {
@@ -102,11 +105,11 @@ pub fn eval_oracle(
             let mut out = Vec::new();
             let output_schema = plan.schema();
             let flatten = *mode == goose_ir::UnnestMode::Flatten;
-            for row in eval_oracle(input, ctx)? {
+            for row in eval_oracle_in(input, scope)? {
                 let start = out.len();
                 let values = exprs
                     .iter()
-                    .map(|expr| eval_expr(Some(ctx), expr, &schema, &row))
+                    .map(|expr| eval_expr(Some(scope), expr, &schema, &row))
                     .collect::<Result<Vec<_>, _>>()?;
                 if flatten {
                     if let ScalarValue::Variant(v) = &values[0] {
@@ -118,7 +121,7 @@ pub fn eval_oracle(
                                     expanded.push(ScalarValue::Int64(index as i64));
                                     expanded.push(ScalarValue::Variant(elem.to_owned()));
                                     if let Some(on) = outer_on
-                                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                                        && eval_expr(Some(scope), on, &output_schema, &expanded)?
                                             != ScalarValue::Boolean(true)
                                     {
                                         continue;
@@ -133,7 +136,7 @@ pub fn eval_oracle(
                                     expanded.push(ScalarValue::Null(DataType::Int64));
                                     expanded.push(ScalarValue::Variant(elem.to_owned()));
                                     if let Some(on) = outer_on
-                                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                                        && eval_expr(Some(scope), on, &output_schema, &expanded)?
                                             != ScalarValue::Boolean(true)
                                     {
                                         continue;
@@ -182,7 +185,7 @@ pub fn eval_oracle(
                         expanded.push(ScalarValue::Int64((index + 1) as i64));
                     }
                     if let Some(on) = outer_on
-                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                        && eval_expr(Some(scope), on, &output_schema, &expanded)?
                             != ScalarValue::Boolean(true)
                     {
                         continue;
@@ -207,41 +210,33 @@ pub fn eval_oracle(
             partition_limit,
             ..
         } => {
-            let rows = eval_oracle(input, ctx)?;
-            oracle_windows(ctx, rows, &input.schema(), window_exprs, *partition_limit)
+            let rows = eval_oracle_in(input, scope)?;
+            oracle_windows(scope, rows, &input.schema(), window_exprs, *partition_limit)
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            struct Restore(Vec<(u64, Option<Vec<Vec<ScalarValue>>>)>);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    ORACLE_CTES.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        for (id, prev) in self.0.drain(..).rev() {
-                            if let Some(rows) = prev {
-                                map.insert(id, rows);
-                            } else {
-                                map.remove(&id);
-                            }
-                        }
-                    });
-                }
-            }
-            let mut guard = Restore(Vec::with_capacity(ctes.len()));
+            let mut scoped = scope.ctes.clone();
             for cte in ctes {
-                let rows = eval_oracle(&cte.plan, ctx)?;
-                let prev = ORACLE_CTES.with(|cell| cell.borrow_mut().insert(cte.id, rows));
-                guard.0.push((cte.id, prev));
+                let rows = eval_oracle_in(&cte.plan, OracleScope { ctx, ctes: &scoped })?;
+                scoped.insert(cte.id, Arc::new(rows));
             }
-            eval_oracle(body, ctx)
+            eval_oracle_in(body, OracleScope { ctx, ctes: &scoped })
         }
-        LogicalPlan::CteRef { id, .. } => oracle_cte_lookup(*id),
+        LogicalPlan::CteRef { id, .. } => scope
+            .ctes
+            .get(id)
+            .map(|rows| (**rows).clone())
+            .ok_or_else(|| {
+                exn::Exn::new(TestUtilError::internal(format!(
+                    "Oracle: missing CTE definition {id}"
+                )))
+            }),
         LogicalPlan::Filter { input, predicate } => {
             let in_schema = input.schema();
-            let rows = eval_oracle(input, ctx)?;
+            let rows = eval_oracle_in(input, scope)?;
             let mut out = Vec::new();
             for r in rows {
                 if matches!(
-                    eval_expr(Some(ctx), predicate, &in_schema, &r)?,
+                    eval_expr(Some(scope), predicate, &in_schema, &r)?,
                     ScalarValue::Boolean(true)
                 ) {
                     out.push(r);
@@ -251,12 +246,12 @@ pub fn eval_oracle(
         }
         LogicalPlan::Project { input, exprs, .. } => {
             let in_schema = input.schema();
-            let rows = eval_oracle(input, ctx)?;
+            let rows = eval_oracle_in(input, scope)?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 let mut pr = Vec::with_capacity(exprs.len());
                 for e in exprs {
-                    pr.push(eval_expr(Some(ctx), e, &in_schema, &r)?);
+                    pr.push(eval_expr(Some(scope), e, &in_schema, &r)?);
                 }
                 out.push(pr);
             }
@@ -271,11 +266,11 @@ pub fn eval_oracle(
             schema,
         } => {
             let in_schema = input.schema();
-            let rows = eval_oracle(input, ctx)?;
+            let rows = eval_oracle_in(input, scope)?;
             if group_exprs.is_empty() && grouping_sets.is_empty() {
                 let mut out_row = Vec::with_capacity(aggr_exprs.len());
                 for a in aggr_exprs {
-                    out_row.push(eval_oracle_agg(ctx, a, &in_schema, &rows)?);
+                    out_row.push(eval_oracle_agg(scope, a, &in_schema, &rows)?);
                 }
                 return Ok(vec![out_row]);
             }
@@ -285,7 +280,7 @@ pub fn eval_oracle(
                 for r in rows {
                     let mut gk = Vec::with_capacity(group_exprs.len());
                     for g in group_exprs {
-                        gk.push(eval_expr(Some(ctx), g, &in_schema, &r)?);
+                        gk.push(eval_expr(Some(scope), g, &in_schema, &r)?);
                     }
                     if let Some(&idx) = key_to_idx.get(&gk) {
                         groups[idx].1.push(r);
@@ -304,7 +299,7 @@ pub fn eval_oracle(
                         let mut gk = Vec::with_capacity(group_exprs.len() + 1);
                         for (i, g) in group_exprs.iter().enumerate() {
                             if set.keys.contains(&i) {
-                                gk.push(eval_expr(Some(ctx), g, &in_schema, &r)?);
+                                gk.push(eval_expr(Some(scope), g, &in_schema, &r)?);
                             } else {
                                 gk.push(nulls[i].clone());
                             }
@@ -329,7 +324,7 @@ pub fn eval_oracle(
             for (gk, grp_rows) in groups {
                 let mut out_row = gk;
                 for a in aggr_exprs {
-                    out_row.push(eval_oracle_agg(ctx, a, &in_schema, &grp_rows)?);
+                    out_row.push(eval_oracle_agg(scope, a, &in_schema, &grp_rows)?);
                 }
                 out.push(out_row);
             }
@@ -351,14 +346,14 @@ pub fn eval_oracle(
             let ls = left.schema();
             let rs = right.schema();
             let combined_schema = ls.merge(&rs);
-            let left = eval_oracle(left, ctx)?;
-            let right = eval_oracle(right, ctx)?;
+            let left = eval_oracle_in(left, scope)?;
+            let right = eval_oracle_in(right, scope)?;
             let mut rows = Vec::new();
             for mut l in left {
-                let lt = eval_expr(Some(ctx), left_time, &ls, &l)?;
+                let lt = eval_expr(Some(scope), left_time, &ls, &l)?;
                 let mut best: Option<(&Vec<ScalarValue>, ScalarValue)> = None;
                 for r in &right {
-                    let rt = eval_expr(Some(ctx), right_time, &rs, r)?;
+                    let rt = eval_expr(Some(scope), right_time, &rs, r)?;
                     if !lt.sql_partial_cmp(&rt).is_some_and(|o| match_op.matches(o)) {
                         continue;
                     }
@@ -366,7 +361,7 @@ pub fn eval_oracle(
                         Some(cond) => {
                             let combined = [l.as_slice(), r.as_slice()].concat();
                             matches!(
-                                eval_expr(Some(ctx), cond, &combined_schema, &combined)?,
+                                eval_expr(Some(scope), cond, &combined_schema, &combined)?,
                                 ScalarValue::Boolean(true)
                             )
                         }
@@ -412,8 +407,8 @@ pub fn eval_oracle(
             let l_schema = left.schema();
             let r_schema = right.schema();
             let combined_schema = l_schema.merge(&r_schema);
-            let l_rows = eval_oracle(left, ctx)?;
-            let r_rows = eval_oracle(right, ctx)?;
+            let l_rows = eval_oracle_in(left, scope)?;
+            let r_rows = eval_oracle_in(right, scope)?;
             let mut out = Vec::new();
             let mut r_matched = vec![false; r_rows.len()];
 
@@ -425,13 +420,14 @@ pub fn eval_oracle(
                         let combined = [left.as_slice(), right.as_slice()].concat();
                         let domain = condition
                             .as_ref()
-                            .map(|f| eval_expr(Some(ctx), f, &combined_schema, &combined))
+                            .map(|f| eval_expr(Some(scope), f, &combined_schema, &combined))
                             .transpose()?
                             .is_none_or(|v| v == ScalarValue::Boolean(true));
                         if domain {
                             let membership = if let Some(spec) = kind.as_mark_in() {
-                                let lv = eval_expr(Some(ctx), &spec.left_expr, &l_schema, left)?;
-                                let rv = eval_expr(Some(ctx), &spec.right_expr, &r_schema, right)?;
+                                let lv = eval_expr(Some(scope), &spec.left_expr, &l_schema, left)?;
+                                let rv =
+                                    eval_expr(Some(scope), &spec.right_expr, &r_schema, right)?;
                                 lv.sql_partial_cmp(&rv).map(|o| o.is_eq())
                             } else {
                                 Some(true)
@@ -471,7 +467,7 @@ pub fn eval_oracle(
                     comb.extend(rr.iter().cloned());
                     let flt_ok = match condition {
                         Some(f) => matches!(
-                            eval_expr(Some(ctx), f, &combined_schema, &comb)?,
+                            eval_expr(Some(scope), f, &combined_schema, &comb)?,
                             ScalarValue::Boolean(true)
                         ),
                         None => true,
@@ -541,11 +537,11 @@ pub fn eval_oracle(
         }
         LogicalPlan::Sort { input, exprs } => {
             let schema = input.schema();
-            let rows = eval_oracle(input, ctx)?;
-            sort_oracle_rows(ctx, rows, &schema, exprs)
+            let rows = eval_oracle_in(input, scope)?;
+            sort_oracle_rows(scope, rows, &schema, exprs)
         }
         LogicalPlan::Limit { input, skip, fetch } => {
-            let rows = eval_oracle(input, ctx)?;
+            let rows = eval_oracle_in(input, scope)?;
             let iter = rows.into_iter().skip(*skip);
             Ok(match fetch {
                 Some(f) => iter.take(*f).collect(),
@@ -555,7 +551,7 @@ pub fn eval_oracle(
         LogicalPlan::Union { inputs, .. } => {
             let mut out = Vec::new();
             for inp in inputs {
-                out.extend(eval_oracle(inp, ctx)?);
+                out.extend(eval_oracle_in(inp, scope)?);
             }
             Ok(out)
         }
@@ -563,7 +559,7 @@ pub fn eval_oracle(
 }
 
 fn sort_oracle_rows(
-    ctx: &SessionContext,
+    scope: OracleScope<'_>,
     mut rows: Vec<Vec<ScalarValue>>,
     schema: &Schema,
     exprs: &[SortExpr],
@@ -572,7 +568,7 @@ fn sort_oracle_rows(
     for r in rows.drain(..) {
         let mut keys = Vec::with_capacity(exprs.len());
         for s in exprs {
-            keys.push(eval_expr(Some(ctx), &s.expr, schema, &r)?);
+            keys.push(eval_expr(Some(scope), &s.expr, schema, &r)?);
         }
         keyed.push((keys, r));
     }

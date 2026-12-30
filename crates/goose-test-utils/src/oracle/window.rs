@@ -19,9 +19,9 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_session::SessionContext;
 
 use crate::TestUtilError;
+use crate::oracle::OracleScope;
 use crate::oracle::aggregate::eval_oracle_agg;
 use crate::oracle::compare_order_keys;
 use crate::oracle::expr::eval_expr;
@@ -165,7 +165,7 @@ fn range_cmp(
 }
 
 pub(crate) fn oracle_windows(
-    ctx: &SessionContext,
+    scope: OracleScope<'_>,
     rows: Vec<Vec<ScalarValue>>,
     schema: &Schema,
     windows: &[goose_ir::WindowExpr],
@@ -180,7 +180,7 @@ pub(crate) fn oracle_windows(
     for w in windows {
         let mut groups: HashMap<Vec<ScalarValue>, Vec<(Vec<ScalarValue>, usize)>> = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
-            let eval = |e: &Expr| eval_expr(Some(ctx), e, schema, row);
+            let eval = |e: &Expr| eval_expr(Some(scope), e, schema, row);
             let partition = w
                 .partition_by
                 .iter()
@@ -206,7 +206,7 @@ pub(crate) fn oracle_windows(
                     dense += 1;
                 }
                 let value = if w.func == WindowFunc::Ntile {
-                    match eval_expr(Some(ctx), &w.args[0], schema, &rows[*id])? {
+                    match eval_expr(Some(scope), &w.args[0], schema, &rows[*id])? {
                         ScalarValue::Null(_) => ScalarValue::Null(DataType::Int64),
                         v => {
                             let Some(n) = v.as_integer().filter(|&n| n > 0) else {
@@ -252,7 +252,7 @@ pub(crate) fn oracle_windows(
                     let offset = w
                         .args
                         .get(1)
-                        .map(|arg| eval_expr(Some(ctx), arg, schema, &rows[*id]))
+                        .map(|arg| eval_expr(Some(scope), arg, schema, &rows[*id]))
                         .transpose()?
                         .unwrap_or(ScalarValue::Int64(1));
                     match offset {
@@ -266,7 +266,7 @@ pub(crate) fn oracle_windows(
                                 };
                                 match out.and_then(|pos| sorted.get(pos)) {
                                     Some((_, source)) => Some(eval_expr(
-                                        Some(ctx),
+                                        Some(scope),
                                         &w.args[0],
                                         schema,
                                         &rows[*source],
@@ -274,13 +274,13 @@ pub(crate) fn oracle_windows(
                                     None => None,
                                 }
                             } else if step == 0 {
-                                Some(eval_expr(Some(ctx), &w.args[0], schema, &rows[*id])?)
+                                Some(eval_expr(Some(scope), &w.args[0], schema, &rows[*id])?)
                             } else if w.func == WindowFunc::Lag {
                                 let mut remaining = step;
                                 let mut found_val = None;
                                 for pos in (0..i).rev() {
                                     let cand = eval_expr(
-                                        Some(ctx),
+                                        Some(scope),
                                         &w.args[0],
                                         schema,
                                         &rows[sorted[pos].1],
@@ -299,7 +299,7 @@ pub(crate) fn oracle_windows(
                                 let mut found_val = None;
                                 for pos in (i + 1)..sorted.len() {
                                     let cand = eval_expr(
-                                        Some(ctx),
+                                        Some(scope),
                                         &w.args[0],
                                         schema,
                                         &rows[sorted[pos].1],
@@ -317,7 +317,7 @@ pub(crate) fn oracle_windows(
                             if let Some(val) = found {
                                 val
                             } else if let Some(default) = w.args.get(2) {
-                                eval_expr(Some(ctx), default, schema, &rows[*id])?
+                                eval_expr(Some(scope), default, schema, &rows[*id])?
                             } else {
                                 ScalarValue::Null(w.get_type())
                             }
@@ -367,7 +367,7 @@ pub(crate) fn oracle_windows(
                     }
                     if let Some(func) = w.func.aggregate() {
                         eval_oracle_agg(
-                            ctx,
+                            scope,
                             &Expr::Aggregate {
                                 func,
                                 args: w.args.clone(),
@@ -384,7 +384,7 @@ pub(crate) fn oracle_windows(
                     } else {
                         let mut values = Vec::with_capacity(frame_rows.len());
                         for row in &frame_rows {
-                            let v = eval_expr(Some(ctx), &w.args[0], schema, row)?;
+                            let v = eval_expr(Some(scope), &w.args[0], schema, row)?;
                             if !w.ignore_nulls || !v.is_null() {
                                 values.push(v);
                             }
@@ -399,7 +399,7 @@ pub(crate) fn oracle_windows(
                                 .next_back()
                                 .unwrap_or_else(|| ScalarValue::Null(w.get_type())),
                             WindowFunc::NthValue => {
-                                match eval_expr(Some(ctx), &w.args[1], schema, &rows[*id])? {
+                                match eval_expr(Some(scope), &w.args[1], schema, &rows[*id])? {
                                     ScalarValue::Null(_) => ScalarValue::Null(w.get_type()),
                                     v => {
                                         let Some(n) = v.as_integer().filter(|&n| n > 0) else {
