@@ -55,6 +55,7 @@ fn selected_payload_excludes_inactive_rows_and_shared_slab_capacity() {
         false, true, true,
     ])));
     assert_eq!(selected.decoded_bytes(), 132);
+    assert_eq!(selected.logical_byte_size(), 133);
 }
 
 #[test]
@@ -142,6 +143,62 @@ fn logical_byte_size_scales_with_rows_for_sparse_shared_dictionary() {
     let batch = RowVector::new(schema, vec![sparse_dict.clone()]).unwrap();
     assert_eq!(batch.logical_byte_size(), sparse_dict.decoded_bytes());
     assert!(batch.logical_byte_size() < 1024);
+}
+
+#[test]
+fn selected_dictionary_sizes_preserve_lazy_selection_storage() {
+    let len = 65_536;
+    let values = Vector::Flat(FlatVector::Int64 {
+        values: vec![7, 9].into(),
+        nulls: None,
+    });
+    let dict = Vector::from_dictionary(vec![1; len].into(), values, None).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RowVector::new(schema, vec![dict]).unwrap();
+
+    for (indices, data_bytes) in [(vec![], 0), (vec![65535], 8), (vec![1, 3, 5], 3 * 4 + 16)] {
+        let selection = SelectivityVector::from_sorted_u32_indices(len, &indices);
+        let mut owned = 0;
+        selection.visit_allocations(|_, bytes| owned += bytes);
+        let mut selected = batch.clone();
+        let base = selected.exclusive_bytes();
+        selected = selected.with_selection(selection);
+        let before = selected.approx_memory_bytes();
+        assert_eq!(selected.logical_byte_size(), len / 8 + data_bytes);
+        assert_eq!(selected.approx_memory_bytes(), before);
+        assert_eq!(selected.exclusive_bytes(), base + owned);
+        let shared = selected.selection.clone();
+        assert_eq!(selected.exclusive_bytes(), base);
+        drop(shared);
+    }
+}
+
+#[test]
+fn reinterpreted_dictionaries_share_value_or_index_buffers() {
+    let values = AlignedBuffer::from_slice(&[7_i64, 9]);
+    let indices = AlignedBuffer::from_slice(&[0_u32, 1]);
+    let timestamps = Vector::from_dictionary(
+        indices.clone(),
+        Vector::Flat(FlatVector::TimestampMicros {
+            values: values.clone(),
+            nulls: None,
+        }),
+        None,
+    )
+    .unwrap();
+    let ints = |codes, values| {
+        let flat = Vector::Flat(FlatVector::Int64 {
+            values,
+            nulls: None,
+        });
+        Vector::from_dictionary(codes, flat, None).unwrap()
+    };
+    let other_codes = AlignedBuffer::from_slice(indices.as_slice());
+    let other_values = AlignedBuffer::from_slice(values.as_slice());
+    assert!(timestamps.shares_storage(&ints(indices.clone(), values.clone())));
+    assert!(timestamps.shares_storage(&ints(other_codes.clone(), values)));
+    assert!(timestamps.shares_storage(&ints(indices, other_values.clone())));
+    assert!(!timestamps.shares_storage(&ints(other_codes, other_values)));
 }
 
 #[test]
