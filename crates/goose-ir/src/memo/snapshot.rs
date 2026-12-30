@@ -29,13 +29,7 @@ use crate::UnnestMode;
 use crate::WindowExpr;
 use crate::memo::PlanFeatures;
 use crate::memo::PlanId;
-use crate::memo::physical::physical_expr_eq;
-use crate::memo::physical::physical_field_eq;
-use crate::memo::physical::physical_join_kind_eq;
-use crate::memo::physical::physical_rows_eq;
-use crate::memo::physical::physical_schema_eq;
-use crate::memo::physical::physical_sort_expr_eq;
-use crate::memo::physical::physical_window_expr_eq;
+use crate::memo::physical::PhysicalIdentity;
 
 pub(crate) struct TableScanSnapshot {
     table_name: String,
@@ -52,13 +46,8 @@ impl TableScanSnapshot {
             && self.projection == b.projection
             && self.limit == b.limit
             && self.key_sets == b.key_sets
-            && physical_schema_eq(&self.schema, &b.schema)
-            && self.filters.len() == b.filters.len()
-            && self
-                .filters
-                .iter()
-                .zip(&b.filters)
-                .all(|(x, y)| physical_expr_eq(x, y))
+            && self.schema.physical_eq(&b.schema)
+            && self.filters.physical_eq(&b.filters)
     }
 }
 
@@ -191,9 +180,9 @@ impl PlanOpSnapshot {
                     schema: sb,
                     rows: rb,
                 },
-            ) => physical_schema_eq(entry_schema, sb) && physical_rows_eq(ra, rb),
+            ) => entry_schema.physical_eq(sb) && ra.physical_eq(rb),
             (Self::CteRef { id: ia }, LogicalPlan::CteRef { id: ib, schema: sb }) => {
-                ia == ib && physical_schema_eq(entry_schema, sb)
+                ia == ib && entry_schema.physical_eq(sb)
             }
             (Self::WithCtes { cte_meta }, LogicalPlan::WithCtes { ctes, .. }) => {
                 cte_meta.len() == ctes.len()
@@ -203,7 +192,7 @@ impl PlanOpSnapshot {
                         .all(|(&(id, mat), c)| id == c.id && mat == c.materialized)
             }
             (Self::Filter { predicate: a }, LogicalPlan::Filter { predicate: b, .. }) => {
-                physical_expr_eq(a, b)
+                a.physical_eq(b)
             }
             (
                 Self::Project { exprs: ea },
@@ -212,11 +201,7 @@ impl PlanOpSnapshot {
                     schema: sb,
                     ..
                 },
-            ) => {
-                physical_schema_eq(entry_schema, sb)
-                    && ea.len() == eb.len()
-                    && ea.iter().zip(eb).all(|(x, y)| physical_expr_eq(x, y))
-            }
+            ) => entry_schema.physical_eq(sb) && ea.physical_eq(eb),
             (
                 Self::Aggregate {
                     default_groups: da,
@@ -234,12 +219,10 @@ impl PlanOpSnapshot {
                 },
             ) => {
                 gsa == gsb
-                    && physical_schema_eq(entry_schema, sb)
-                    && physical_rows_eq(da, db)
-                    && ga.len() == gb.len()
-                    && ga.iter().zip(gb).all(|(x, y)| physical_expr_eq(x, y))
-                    && aa.len() == ab.len()
-                    && aa.iter().zip(ab).all(|(x, y)| physical_expr_eq(x, y))
+                    && entry_schema.physical_eq(sb)
+                    && da.physical_eq(db)
+                    && ga.physical_eq(gb)
+                    && aa.physical_eq(ab)
             }
             (
                 Self::Join {
@@ -252,18 +235,8 @@ impl PlanOpSnapshot {
                     schema: sb,
                     ..
                 },
-            ) => {
-                physical_join_kind_eq(ka, kb)
-                    && physical_schema_eq(entry_schema, sb)
-                    && match (ca, cb) {
-                        (Some(x), Some(y)) => physical_expr_eq(x, y),
-                        (None, None) => true,
-                        _ => false,
-                    }
-            }
-            (Self::Sort { exprs: ea }, LogicalPlan::Sort { exprs: eb, .. }) => {
-                ea.len() == eb.len() && ea.iter().zip(eb).all(|(x, y)| physical_sort_expr_eq(x, y))
-            }
+            ) => ka.physical_eq(kb) && entry_schema.physical_eq(sb) && ca.physical_eq(cb),
+            (Self::Sort { exprs: ea }, LogicalPlan::Sort { exprs: eb, .. }) => ea.physical_eq(eb),
             (
                 Self::Limit {
                     skip: sa,
@@ -275,9 +248,7 @@ impl PlanOpSnapshot {
                     ..
                 },
             ) => sa == sb && fa == fb,
-            (Self::Union, LogicalPlan::Union { schema: sb, .. }) => {
-                physical_schema_eq(entry_schema, sb)
-            }
+            (Self::Union, LogicalPlan::Union { schema: sb, .. }) => entry_schema.physical_eq(sb),
             (
                 Self::Window {
                     window_exprs: wa,
@@ -289,15 +260,7 @@ impl PlanOpSnapshot {
                     schema: sb,
                     ..
                 },
-            ) => {
-                pla == plb
-                    && physical_schema_eq(entry_schema, sb)
-                    && wa.len() == wb.len()
-                    && wa
-                        .iter()
-                        .zip(wb)
-                        .all(|(x, y)| physical_window_expr_eq(x, y))
-            }
+            ) => pla == plb && entry_schema.physical_eq(sb) && wa.physical_eq(wb),
             (
                 Self::Unnest {
                     mode: ma,
@@ -312,18 +275,7 @@ impl PlanOpSnapshot {
                     fields: fb,
                     ..
                 },
-            ) => {
-                ma == mb
-                    && fa.len() == fb.len()
-                    && fa.iter().zip(fb).all(|(x, y)| physical_field_eq(x, y))
-                    && match (oa, ob) {
-                        (Some(x), Some(y)) => physical_expr_eq(x, y),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                    && ea.len() == eb.len()
-                    && ea.iter().zip(eb).all(|(x, y)| physical_expr_eq(x, y))
-            }
+            ) => ma == mb && fa.physical_eq(fb) && oa.physical_eq(ob) && ea.physical_eq(eb),
             _ => false,
         }
     }
