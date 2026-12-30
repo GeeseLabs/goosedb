@@ -651,6 +651,33 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
         }
     }
 
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match &self.backing {
+            BufferBacking::Owned(raw) => {
+                if raw.cap == 0 || std::mem::size_of::<T>() == 0 {
+                    0
+                } else {
+                    raw.layout.size()
+                }
+            }
+            BufferBacking::SharedSlab(slab) => {
+                if slab.cap == 0 {
+                    0
+                } else {
+                    slab.layout.size()
+                }
+            }
+        }
+    }
+
+    /// Copies into a fresh buffer sized to `self.len` when the current backing allocation
+    /// (such as a multi-column `GooseFrame` slab or oversized parent buffer) exceeds a fresh
+    /// allocation's exact size.
+    pub(crate) fn detach_if_oversized(&self) -> Option<Self> {
+        (self.allocated_bytes() > MutableBuffer::<T>::allocation_bytes_for_capacity(self.len))
+            .then(|| Self::from_slice(self.as_slice()))
+    }
+
     /// Copies into a tightly-sized buffer when the backing allocation exceeds `min_bytes` and
     /// holds more than 4x the active slice bytes, releasing the oversized backing `Arc`.
     pub(crate) fn shrink_if_sparse(&self, min_bytes: usize) -> Option<Self> {

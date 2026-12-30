@@ -204,6 +204,24 @@ impl RowVector {
         self
     }
 
+    /// Detaches every column from any oversized parent/frame backing slab (such as a multi-column
+    /// `GooseFrame` slab whose power-of-two allocation class or unreferenced sections exceed the
+    /// column's own tight footprint) while keeping already-tight columns zero-copy.
+    pub fn into_detached_slabs(mut self) -> Self {
+        if let Some(sel) = self.selection.take().filter(|sel| !sel.is_all_selected()) {
+            if sel.is_empty_selection() {
+                return Self::empty(self.schema);
+            }
+            self = self.take(&sel.to_indices());
+        }
+        for column in &mut self.columns {
+            if let Some(packed) = column.detach_oversized_slabs_opt() {
+                *column = packed;
+            }
+        }
+        self
+    }
+
     pub fn take(&self, indices: &[u32]) -> Self {
         self.gather(indices, Vector::take)
     }

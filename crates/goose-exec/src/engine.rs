@@ -135,7 +135,10 @@ pub fn execute_physical_plan(
     };
     let (stream, profile_node) =
         execute_node_stream(plan, &ctx, &mut sink_summary).map_err(|e| spill_guidance(e, &ctx))?;
-    let batches = BoundedBatchCollector::collect(&stream, &memory_pool, &|| ctx.check_cancelled())
+    let batches =
+        BoundedBatchCollector::collect(&stream, &memory_pool, ctx.config.batch_size, &|| {
+            ctx.check_cancelled()
+        })
         .map_err(|e| spill_guidance(e, &ctx))?;
     let profile = finish_physical_profile(started, profile_node, sink_summary, &ctx, &memory_pool);
     flow.finish();

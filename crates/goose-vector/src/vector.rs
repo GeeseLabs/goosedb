@@ -786,11 +786,14 @@ impl Vector {
         }
     }
 
-    /// Repacks sparse variable-width slabs, oversized sliced buffers/bitmaps, and sparse
-    /// dictionaries above 64 KiB, returning `None` when the vector is already compact.
-    pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
+    fn repack_slabs_mode_opt(&self, tight: bool) -> Option<Self> {
         match self {
-            Vector::Flat(f) => f.repack_sparse_slabs_opt().map(Vector::Flat),
+            Vector::Flat(f) => if tight {
+                f.detach_oversized_slabs_opt()
+            } else {
+                f.repack_sparse_slabs_opt()
+            }
+            .map(Vector::Flat),
             Vector::Dictionary(d) => {
                 let mut dict_bytes = 0usize;
                 d.values
@@ -799,14 +802,34 @@ impl Vector {
                     && d.indices.len().saturating_mul(4) < d.values.len()
                     && let Ok(flat) = self.try_to_flat()
                 {
+                    let flat = if tight {
+                        flat.detach_oversized_slabs_opt().unwrap_or(flat)
+                    } else {
+                        flat
+                    };
                     return Some(Vector::Flat(flat));
                 }
-                let idx = d.indices.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES);
-                let vals = d.values.repack_sparse_slabs_opt().map(Arc::new);
+                let idx = if tight {
+                    d.indices.detach_if_oversized()
+                } else {
+                    d.indices.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES)
+                };
+                let vals = if tight {
+                    d.values.detach_oversized_slabs_opt()
+                } else {
+                    d.values.repack_sparse_slabs_opt()
+                }
+                .map(Arc::new);
                 let nulls = d
                     .nulls
                     .as_ref()
-                    .and_then(|n| n.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES))
+                    .and_then(|n| {
+                        if tight {
+                            n.detach_if_oversized()
+                        } else {
+                            n.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES)
+                        }
+                    })
                     .map(Some);
                 (idx.is_some() || vals.is_some() || nulls.is_some()).then(|| {
                     Vector::Dictionary(DictionaryVector {
@@ -818,6 +841,23 @@ impl Vector {
             }
             Vector::Constant(_) => None,
         }
+    }
+
+    /// Repacks sparse variable-width slabs, oversized sliced buffers/bitmaps, and sparse
+    /// dictionaries above 64 KiB, returning `None` when the vector is already compact.
+    pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
+        self.repack_slabs_mode_opt(false)
+    }
+
+    /// Detaches any oversized backing slabs/arenas (such as multi-column `GooseFrame` slabs) into
+    /// buffers sized to this vector's live elements.
+    pub fn detach_oversized_slabs_opt(&self) -> Option<Self> {
+        self.repack_slabs_mode_opt(true)
+    }
+
+    /// Detaches any oversized backing slabs/arenas, returning `self` unchanged when already tight.
+    pub fn into_detached_slabs(self) -> Self {
+        self.detach_oversized_slabs_opt().unwrap_or(self)
     }
 
     /// Repacks sparse out-of-line UTF-8 slabs when present.

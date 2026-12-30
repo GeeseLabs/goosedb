@@ -3300,6 +3300,26 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
                 bytes > 0,
                 "a 1 MiB pool must spill the preserved build side"
             );
+            // Exercise diverse 4-driver interleavings (including seed=18, which fragments the
+            // 13,760-row RightSemi output across partial spilled GooseFrame batches) under the
+            // 1 MiB query pool so ResultCollect compaction never regresses.
+            if filter.is_none() && null_safe {
+                for seed in [1_u64, 4, 13, 18, 28, 32, 42, 47] {
+                    let sim =
+                        goose_ir::runtime::SimRuntime::new(goose_ir::runtime::SimConfig::new(seed));
+                    let sim_ctx = goose_ir::GlobalContext::isolated()
+                        .simulation(sim)
+                        .parallelism(4)
+                        .build();
+                    let _guard = sim_ctx.enter();
+                    let (sim_rows, sim_spilled) = run(&right, 4, Some(&spill_dir));
+                    assert_eq!(sim_rows, expected, "sim seed={seed} right semi join");
+                    assert!(
+                        sim_spilled > 0,
+                        "sim seed={seed} 1 MiB pool must spill preserved build side"
+                    );
+                }
+            }
 
             let mut writer = goose_exec::distributed::protocol::BufWriter::new();
             goose_exec::distributed::protocol::encode_physical_plan(&mut writer, &right);

@@ -114,11 +114,28 @@ pub enum FlatVector {
 /// never pin multi-MB scan buffers.
 pub(crate) const SPARSE_REPACK_MIN_BYTES: usize = 64 * 1024;
 
-fn shrink_nulls(nulls: &Option<Bitmap>) -> Option<Option<Bitmap>> {
+fn shrink_nulls(nulls: &Option<Bitmap>, tight: bool) -> Option<Option<Bitmap>> {
     nulls
         .as_ref()
-        .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+        .and_then(|n| {
+            if tight {
+                n.detach_if_oversized()
+            } else {
+                n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
+            }
+        })
         .map(Some)
+}
+
+fn shrink_aligned<T: Copy + Default + Send + Sync + 'static>(
+    buf: &AlignedBuffer<T>,
+    tight: bool,
+) -> Option<AlignedBuffer<T>> {
+    if tight {
+        buf.detach_if_oversized()
+    } else {
+        buf.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
+    }
 }
 
 fn sparse_live_bytes<T>(
@@ -126,9 +143,10 @@ fn sparse_live_bytes<T>(
     total_bytes: usize,
     nulls: Option<&Bitmap>,
     min_utilization_divisor: usize,
+    tight: bool,
     mut ool_len: impl FnMut(&T) -> usize,
 ) -> Option<usize> {
-    if total_bytes <= SPARSE_REPACK_MIN_BYTES {
+    if !tight && total_bytes <= SPARSE_REPACK_MIN_BYTES {
         return None;
     }
     let mut live_bytes = 0usize;
@@ -138,19 +156,22 @@ fn sparse_live_bytes<T>(
         }
         live_bytes += ool_len(item);
     }
-    if live_bytes == 0 || live_bytes.saturating_mul(min_utilization_divisor) < total_bytes {
-        Some(live_bytes)
+    let repacks = if tight {
+        (live_bytes == 0 && total_bytes > 0) || total_bytes > live_bytes.saturating_add(4 * 1024)
     } else {
-        None
-    }
+        live_bytes == 0 || live_bytes.saturating_mul(min_utilization_divisor) < total_bytes
+    };
+    repacks.then_some(live_bytes)
 }
 
 /// Repacks out-of-line `StringView`/`BinaryView` slabs when retained slab memory exceeds 64 KiB
-/// and live referenced out-of-line bytes account for less than 25% of the retained slab bytes.
-fn repack_sparse_byte_views_opt<V>(
+/// and live referenced out-of-line bytes account for less than 25% of the retained slab bytes
+/// (or whenever oversized backing memory exceeds live bytes by > 4 KiB when `tight` is true).
+fn repack_byte_views_mode_opt<V>(
     views: &AlignedBuffer<V>,
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
+    tight: bool,
     as_view: impl Fn(&V) -> &StringView,
     wrap_empty: impl FnOnce(AlignedBuffer<V>, Arc<Vec<StringBuffer>>, Option<Bitmap>) -> FlatVector,
     mut repack_live: impl FnMut(&[V], usize) -> Option<FlatVector>,
@@ -158,9 +179,22 @@ fn repack_sparse_byte_views_opt<V>(
 where
     V: Copy + Default + Send + Sync + 'static,
 {
-    let total_slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+    let total_slab_bytes = if tight {
+        let mut seen = goose_ir::hash::TableSet::default();
+        let mut sum = 0usize;
+        for b in buffers.iter() {
+            b.visit_allocation(&mut |id, sz| {
+                if seen.insert(id) {
+                    sum = sum.saturating_add(sz);
+                }
+            });
+        }
+        sum
+    } else {
+        buffers.iter().map(|b| b.len()).sum()
+    };
     let slice = views.as_slice();
-    let live_ool_bytes = sparse_live_bytes(slice, total_slab_bytes, nulls, 4, |v| {
+    let live_ool_bytes = sparse_live_bytes(slice, total_slab_bytes, nulls, 4, tight, |v| {
         let sv = as_view(v);
         if sv.is_inline() { 0 } else { sv.len as usize }
     })?;
@@ -172,31 +206,31 @@ where
             }
             out.freeze()
         } else {
-            views
-                .shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
-                .unwrap_or_else(|| views.clone())
+            shrink_aligned(views, tight).unwrap_or_else(|| views.clone())
         };
         return Some(wrap_empty(
             clean_views,
             Arc::new(Vec::new()),
-            nulls
-                .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+            shrink_nulls(&nulls.cloned(), tight)
+                .flatten()
                 .or_else(|| nulls.cloned()),
         ));
     }
     repack_live(slice, live_ool_bytes)
 }
 
-pub(crate) fn repack_sparse_utf8_opt(
+fn repack_utf8_mode_opt(
     views: &AlignedBuffer<StringView>,
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
     is_ascii: bool,
+    tight: bool,
 ) -> Option<FlatVector> {
-    repack_sparse_byte_views_opt(
+    repack_byte_views_mode_opt(
         views,
         buffers,
         nulls,
+        tight,
         |v| v,
         |views, buffers, nulls| FlatVector::Utf8 {
             views,
@@ -221,6 +255,15 @@ pub(crate) fn repack_sparse_utf8_opt(
     )
 }
 
+pub(crate) fn repack_sparse_utf8_opt(
+    views: &AlignedBuffer<StringView>,
+    buffers: &Arc<Vec<StringBuffer>>,
+    nulls: Option<&Bitmap>,
+    is_ascii: bool,
+) -> Option<FlatVector> {
+    repack_utf8_mode_opt(views, buffers, nulls, is_ascii, false)
+}
+
 pub(crate) fn repack_sparse_utf8(
     views: AlignedBuffer<StringView>,
     buffers: Arc<Vec<StringBuffer>>,
@@ -235,15 +278,17 @@ pub(crate) fn repack_sparse_utf8(
     })
 }
 
-fn repack_sparse_binary_opt(
+fn repack_binary_mode_opt(
     views: &AlignedBuffer<BinaryView>,
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
+    tight: bool,
 ) -> Option<FlatVector> {
-    repack_sparse_byte_views_opt(
+    repack_byte_views_mode_opt(
         views,
         buffers,
         nulls,
+        tight,
         |v| &v.0,
         |views, buffers, nulls| FlatVector::Binary {
             views,
@@ -266,20 +311,29 @@ fn repack_sparse_binary_opt(
 }
 
 /// Repacks sparse `Variant` arenas when retained arena memory exceeds 64 KiB and live bytes account
-/// for less than 50% of the retained arena bytes.
-pub(crate) fn repack_sparse_variant_opt(
+/// for less than 50% of the retained arena bytes (or whenever oversized backing memory exceeds
+/// live bytes by > 4 KiB when `tight` is true).
+fn repack_variant_mode_opt(
     slices: &AlignedBuffer<VariantSlice>,
     arena: &AlignedBuffer<u8>,
     nulls: Option<&Bitmap>,
+    tight: bool,
 ) -> Option<FlatVector> {
     let s = slices.as_slice();
-    let live_bytes = sparse_live_bytes(s, arena.len(), nulls, 2, |slice| slice.len as usize)?;
+    let arena_bytes_total = if tight {
+        arena.allocated_bytes()
+    } else {
+        arena.len()
+    };
+    let live_bytes = sparse_live_bytes(s, arena_bytes_total, nulls, 2, tight, |slice| {
+        slice.len as usize
+    })?;
     if live_bytes == 0 {
         return Some(FlatVector::Variant {
             slices: AlignedBuffer::new_filled(VariantSlice::default(), s.len()),
             arena: AlignedBuffer::empty(),
-            nulls: nulls
-                .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+            nulls: shrink_nulls(&nulls.cloned(), tight)
+                .flatten()
                 .or_else(|| nulls.cloned()),
         });
     }
@@ -300,6 +354,14 @@ pub(crate) fn repack_sparse_variant_opt(
         }
     }
     Some(builder.finish())
+}
+
+pub(crate) fn repack_sparse_variant_opt(
+    slices: &AlignedBuffer<VariantSlice>,
+    arena: &AlignedBuffer<u8>,
+    nulls: Option<&Bitmap>,
+) -> Option<FlatVector> {
+    repack_variant_mode_opt(slices, arena, nulls, false)
 }
 
 pub(crate) fn repack_sparse_variant(
@@ -379,22 +441,24 @@ impl FlatVector {
         })
     }
 
-    /// Repacks sparse variable-width slabs/arenas and oversized sliced buffers/bitmaps above
-    /// 64 KiB, returning `None` when the vector is already compact.
-    pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
+    fn repack_slabs_mode_opt(&self, tight: bool) -> Option<Self> {
         crate::match_primitive_types!(|Kind, Prim| {
             match self {
                 #(FlatVector::Kind { values, nulls } => {
-                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                    let v = shrink_aligned(values, tight);
+                    let n = shrink_nulls(nulls, tight);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Kind {
                         values: v.unwrap_or_else(|| values.clone()),
                         nulls: n.unwrap_or_else(|| nulls.clone()),
                     })
                 })*
                 FlatVector::Boolean { values, nulls } => {
-                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                    let v = if tight {
+                        values.detach_if_oversized()
+                    } else {
+                        values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
+                    };
+                    let n = shrink_nulls(nulls, tight);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Boolean {
                         values: v.unwrap_or_else(|| values.clone()),
                         nulls: n.unwrap_or_else(|| nulls.clone()),
@@ -406,8 +470,8 @@ impl FlatVector {
                     scale,
                     nulls,
                 } => {
-                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                    let v = shrink_aligned(values, tight);
+                    let n = shrink_nulls(nulls, tight);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Decimal128 {
                         values: v.unwrap_or_else(|| values.clone()),
                         precision: *precision,
@@ -420,9 +484,9 @@ impl FlatVector {
                     buffers,
                     nulls,
                     is_ascii,
-                } => repack_sparse_utf8_opt(views, buffers, nulls.as_ref(), *is_ascii).or_else(|| {
-                    let v = views.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                } => repack_utf8_mode_opt(views, buffers, nulls.as_ref(), *is_ascii, tight).or_else(|| {
+                    let v = shrink_aligned(views, tight);
+                    let n = shrink_nulls(nulls, tight);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Utf8 {
                         views: v.unwrap_or_else(|| views.clone()),
                         buffers: Arc::clone(buffers),
@@ -434,9 +498,9 @@ impl FlatVector {
                     views,
                     buffers,
                     nulls,
-                } => repack_sparse_binary_opt(views, buffers, nulls.as_ref()).or_else(|| {
-                    let v = views.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                } => repack_binary_mode_opt(views, buffers, nulls.as_ref(), tight).or_else(|| {
+                    let v = shrink_aligned(views, tight);
+                    let n = shrink_nulls(nulls, tight);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Binary {
                         views: v.unwrap_or_else(|| views.clone()),
                         buffers: Arc::clone(buffers),
@@ -447,10 +511,10 @@ impl FlatVector {
                     slices,
                     arena,
                     nulls,
-                } => repack_sparse_variant_opt(slices, arena, nulls.as_ref()).or_else(|| {
-                    let s = slices.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let a = arena.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
-                    let n = shrink_nulls(nulls);
+                } => repack_variant_mode_opt(slices, arena, nulls.as_ref(), tight).or_else(|| {
+                    let s = shrink_aligned(slices, tight);
+                    let a = shrink_aligned(arena, tight);
+                    let n = shrink_nulls(nulls, tight);
                     (s.is_some() || a.is_some() || n.is_some()).then(|| FlatVector::Variant {
                         slices: s.unwrap_or_else(|| slices.clone()),
                         arena: a.unwrap_or_else(|| arena.clone()),
@@ -459,6 +523,18 @@ impl FlatVector {
                 }),
             }
         })
+    }
+
+    /// Repacks sparse variable-width slabs/arenas and oversized sliced buffers/bitmaps above
+    /// 64 KiB, returning `None` when the vector is already compact.
+    pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
+        self.repack_slabs_mode_opt(false)
+    }
+
+    /// Detaches any oversized backing slabs/arenas (including multi-column `GooseFrame` slabs and
+    /// partial variable-width buffers) into buffers sized to the vector's live elements.
+    pub fn detach_oversized_slabs_opt(&self) -> Option<Self> {
+        self.repack_slabs_mode_opt(true)
     }
 
     /// Repacks sparse out-of-line UTF-8 string slabs in place if utilization is below 25% above
@@ -743,7 +819,7 @@ impl FlatVector {
                     FlatVector::Binary { views, buffers, .. } => {
                         let gathered = take_aligned(views, indices);
                         if repack {
-                            repack_sparse_binary_opt(&gathered, buffers, nulls.as_ref())
+                            repack_binary_mode_opt(&gathered, buffers, nulls.as_ref(), false)
                                 .unwrap_or(FlatVector::Binary {
                                     views: gathered, buffers: Arc::clone(buffers), nulls,
                                 })
