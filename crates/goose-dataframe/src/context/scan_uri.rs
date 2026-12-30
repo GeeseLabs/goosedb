@@ -211,7 +211,6 @@ impl SessionContext {
         let Some(arc) = self.inspect_adhoc_location(name)? else {
             return Ok(None);
         };
-        let arc = self.adhoc_reader(name, arc)?;
         let mut guard = self.adhoc_sources.write();
         if always_refresh {
             if guard.len() >= MAX_ADHOC_SOURCES && !guard.contains_key(name) {

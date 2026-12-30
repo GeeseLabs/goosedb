@@ -174,8 +174,9 @@ fn local_path(location: &str) -> PathBuf {
 fn local_overwrites_swap_versions_only_with_the_pointer() {
     for dml in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
-        let tables = dir.path().join("ns");
+        let root_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let wh = Warehouse::open(root_dir.to_str().unwrap(), StorageCredentials::default());
+        let tables = root_dir.join("ns");
         let root =
             S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
         wh.run(&wh.create(&root), 1).unwrap();
