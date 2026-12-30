@@ -50,7 +50,7 @@ use crate::DataFrameError;
 
 #[non_exhaustive]
 pub struct DatabaseOptions {
-    #[doc(hidden)]
+    /// Pre-parsed workspace specification applied before any `workspace_dsl` override.
     pub workspace: Option<WorkspaceSpec>,
     pub workspace_dsl: Option<String>,
     pub scratch_dir: Option<PathBuf>,
@@ -60,7 +60,7 @@ pub struct DatabaseOptions {
     pub allow_local_paths: bool,
     pub allowed_local_roots: Vec<PathBuf>,
     pub location_policy: Option<LocationPolicy>,
-    #[doc(hidden)]
+    /// Trust posture governing workspace mounts and local/HTTP access policies.
     pub trust_posture: Option<TrustPosture>,
 }
 
@@ -74,7 +74,7 @@ impl DatabaseOptions {
         self
     }
 
-    #[doc(hidden)]
+    /// Sets a pre-parsed workspace specification for the opened database.
     pub fn with_workspace_spec(mut self, workspace: WorkspaceSpec) -> Self {
         self.workspace = Some(workspace);
         self
@@ -85,7 +85,7 @@ impl DatabaseOptions {
         self
     }
 
-    #[doc(hidden)]
+    /// Overrides the object-store cache budget and directory settings for the opened database.
     pub fn with_cache_settings(mut self, settings: goose_io::CacheSettings) -> Self {
         self.cache_settings = Some(settings);
         self
@@ -116,7 +116,7 @@ impl DatabaseOptions {
         self
     }
 
-    #[doc(hidden)]
+    /// Sets the trust posture governing workspace mounts and local/HTTP access policies.
     pub fn with_trust_posture(mut self, posture: TrustPosture) -> Self {
         self.trust_posture = Some(posture);
         self
@@ -377,7 +377,6 @@ impl Database {
     }
 
     /// Builds an embedded database from an engine catalog and execution configuration.
-    #[doc(hidden)]
     pub fn from_context(mut ctx: SessionContext) -> Arc<Self> {
         crate::register_allocator_purge_hook();
         ctx.flush_pending_tables();
@@ -622,12 +621,11 @@ impl Session {
 
     /// Reports whether a statement holds both the session context and the database catalog.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn statement_holds_catalog_for_test(&self) -> bool {
         self.ctx.try_lock().is_none() && self.db.baseline.try_lock().is_none()
     }
 
-    #[doc(hidden)]
+    /// Returns a clone of the session's active workspace specification.
     pub fn workspace(&self) -> WorkspaceSpec {
         self.ctx.lock().workspace().clone()
     }
@@ -660,7 +658,6 @@ impl Session {
 
     /// Captures the session catalog before inspecting external mounts without holding session
     /// locks.
-    #[doc(hidden)]
     pub fn catalog_metadata(&self) -> CatalogMetadata {
         let snapshot = {
             let mut ctx = self.ctx.lock();
@@ -672,24 +669,24 @@ impl Session {
         snapshot.catalog_metadata()
     }
 
-    #[doc(hidden)]
+    /// Marks whether standard input is available to table-reading SQL statements in this session.
     pub fn set_stdin_available(&self, available: bool) {
         self.ctx.lock().set_stdin_available(available);
     }
 
-    #[doc(hidden)]
+    /// Sets the write-origin provenance attached to catalog mutations executed in this session.
     pub fn set_write_origin(&self, origin: goose_ir::WriteOriginWire) {
         self.ctx.lock().set_write_origin(origin);
     }
 
+    /// Returns the content digest of the session's active workspace, if any.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn workspace_digest(&self) -> Option<String> {
         self.ctx.lock().workspace_digest().map(str::to_owned)
     }
 
+    /// Applies `spec` to this session under an explicit `TrustPosture`.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn apply_workspace(
         &self,
         spec: &goose_io::workspace::WorkspaceSpec,
@@ -712,7 +709,7 @@ impl Session {
         Ok(())
     }
 
-    #[doc(hidden)]
+    /// Applies a pre-parsed workspace specification under this session's trust posture.
     pub fn apply_workspace_spec(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
         self.apply_workspace_with_posture(spec, self.posture.clone())
     }
@@ -817,7 +814,6 @@ impl Session {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl Database {
     pub fn global_for_test(&self) -> &Arc<GlobalContext> {
         &self.global
@@ -833,7 +829,6 @@ impl Database {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl Session {
     pub fn tenant_for_test(&self) -> TenantTag {
         self.ctx.lock().tenant().clone()

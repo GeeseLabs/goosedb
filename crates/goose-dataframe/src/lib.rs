@@ -22,10 +22,11 @@
 mod allocator;
 mod database;
 pub mod ffi;
+/// Deterministic SQL fixture evaluation helpers used across engine test suites.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod sql_fixture;
-#[doc(hidden)]
+
+/// Registers the Linux jemalloc arena purge hook with the engine runtime when enabled.
 pub fn register_allocator_purge_hook() {
     #[cfg(all(
         target_os = "linux",
@@ -35,7 +36,8 @@ pub fn register_allocator_purge_hook() {
     allocator::register_purge_hook();
 }
 
-#[doc(hidden)]
+/// Supporting value, schema, error-code, and Arrow C Data Interface types used by embedding
+/// signatures.
 pub mod internal {
     pub use goose_io::ArrowArray;
     pub use goose_io::ArrowArrayStream;
