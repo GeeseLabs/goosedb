@@ -771,7 +771,7 @@ fn simulated_contexts_never_take_a_host_or_worker_node_pool() {
         .build();
     // A host pool configured before the simulation was attached.
     context.set_extension(Arc::new(
-        goose_exec::ExecGlobalContext::with_morsel_threads(2),
+        goose_exec::ExecGlobalContext::with_morsel_threads_for_host(&context, 2),
     ));
     let _entered = context.enter();
     let _node = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::new(1))));

@@ -816,7 +816,9 @@ impl LaneFilterEval {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> Option<exn::Result<SelectivityVector, ExecError>> {
-        if !crate::primitives::pipeline::primitives_enabled() {
+        if !crate::primitives::pipeline::primitives_enabled_for_host(
+            &crate::pool::active_driver_host(),
+        ) {
             return None;
         }
         if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {
@@ -1076,7 +1078,9 @@ impl LaneProjectEval {
         &self,
         batch: &RowVector,
     ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
-        if !crate::primitives::pipeline::primitives_enabled() {
+        if !crate::primitives::pipeline::primitives_enabled_for_host(
+            &crate::pool::active_driver_host(),
+        ) {
             return None;
         }
         if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {

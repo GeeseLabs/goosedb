@@ -687,9 +687,12 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
 ///
 /// Must be called late (in [`crate::engine::pipeline::stage`] after `variant_projection`) so
 /// earlier passes inspect original `Filter`/`Project` steps.
-pub(crate) fn fuse_filter_project_steps(source: &PipelineSource<'_>, steps: &mut Vec<StreamStep>) {
-    let host = goose_ir::GlobalContext::current();
-    if !primitives_enabled_for_host(&host) || steps.len() < 2 {
+pub(crate) fn fuse_filter_project_steps(
+    source: &PipelineSource<'_>,
+    steps: &mut Vec<StreamStep>,
+    host: &Arc<goose_ir::GlobalContext>,
+) {
+    if !primitives_enabled_for_host(host) || steps.len() < 2 {
         return;
     }
     let Some(base_schema) = pipeline_source_schema(source) else {
@@ -724,7 +727,7 @@ pub(crate) fn fuse_filter_project_steps(source: &PipelineSource<'_>, steps: &mut
                     pending_filters,
                     op,
                     name,
-                    Arc::clone(&host),
+                    Arc::clone(host),
                 ) {
                     Ok(fused) => {
                         out.push(StreamStep::FusedFilterProject(fused));

@@ -79,7 +79,8 @@ impl HashAggExec {
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Arc<MemoryPool>,
     ) -> Option<FusedAggSink> {
-        let plan = FusedAggPlan::try_compile(self, input, &[], 1)?;
+        let host = MemoryPool::resolve_host(Some(&pool));
+        let plan = FusedAggPlan::try_compile(self, input, &[], 1, host)?;
         Some(FusedAggSink::new(plan, spill, Some(pool)))
     }
 
@@ -90,7 +91,8 @@ impl HashAggExec {
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let drivers = inputs.len();
-        let plan = FusedAggPlan::try_compile(self, &inputs[0].schema, &[], drivers)
+        let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+        let plan = FusedAggPlan::try_compile(self, &inputs[0].schema, &[], drivers, host)
             .expect("fusible aggregate");
         let spill = ctx.spill_runtime.as_ref().map(|runtime| {
             Arc::new(AggSpillCoordinator::new(
