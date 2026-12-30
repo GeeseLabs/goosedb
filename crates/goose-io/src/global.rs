@@ -227,6 +227,7 @@ pub struct IoGlobalContext {
     pub wire_reads: Arc<crate::object_store::WireReads>,
     pub(crate) shuffle_hedge: Arc<Semaphore>,
     pub weighted_io: Arc<crate::io_scheduler::WeightedIoLimiter>,
+    pub(crate) scheduler: Arc<goose_vector::io_scheduler::HostIoScheduler>,
     pub(crate) devices: Arc<goose_vector::io_scheduler::DeviceQueues>,
     pub(crate) io_semaphore: Arc<Semaphore>,
     pub(crate) delegation_cache: crate::delegation::GrantCache,
@@ -247,23 +248,27 @@ pub struct IoGlobalContext {
 
 impl Default for IoGlobalContext {
     fn default() -> Self {
+        let host = GlobalContext::current();
         Self::from_scheduler(
-            &goose_vector::io_scheduler::HostIoScheduler::default(),
-            &GlobalContext::current(),
+            Arc::new(goose_vector::io_scheduler::HostIoScheduler::for_host(&host)),
+            &host,
         )
     }
 }
 impl IoGlobalContext {
     fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
-            &host.service_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
+            host.service_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
             host,
         )
     }
     fn from_scheduler(
-        scheduler: &goose_vector::io_scheduler::HostIoScheduler,
+        scheduler: Arc<goose_vector::io_scheduler::HostIoScheduler>,
         host: &GlobalContext,
     ) -> Self {
+        let object_capacity = scheduler.object_capacity();
+        let weighted_io = scheduler.objects.clone();
+        let devices = scheduler.devices.clone();
         Self {
             services: host.runtime_service(),
             requests: Default::default(),
@@ -274,9 +279,10 @@ impl IoGlobalContext {
             shuffle_metrics: Default::default(),
             wire_reads: Default::default(),
             shuffle_hedge: Arc::new(Semaphore::new(1)),
-            weighted_io: scheduler.objects.clone(),
-            io_semaphore: Arc::new(Semaphore::new(scheduler.object_capacity())),
-            devices: scheduler.devices.clone(),
+            weighted_io,
+            io_semaphore: Arc::new(Semaphore::new(object_capacity)),
+            scheduler,
+            devices,
             delegation_cache: Default::default(),
             shared_http: OnceLock::new(),
             confined_http: OnceLock::new(),
@@ -306,18 +312,30 @@ impl IoGlobalContext {
         Self::of(&GlobalContext::current())
     }
 
+    /// Live queues for `host`, including devices kept alive by open readers or writers.
+    pub fn queue_snapshots_for_host(
+        host: &GlobalContext,
+    ) -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {
+        Self::of(host).queue_snapshots_in()
+    }
+
     /// Live queues for this host, including devices kept alive by open readers or writers.
     pub fn queue_snapshots() -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {
-        let io = Self::current();
-        let host = goose_vector::io_scheduler::HostIoScheduler::current();
+        Self::current().queue_snapshots_in()
+    }
+
+    fn queue_snapshots_in(&self) -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {
         let mut rows = vec![
-            ("object".into(), io.weighted_io.statistics()),
-            ("catalog".into(), host.catalog.statistics()),
-            ("shuffle_send".into(), host.network.statistics()),
-            ("shuffle_receive".into(), host.network_receive.statistics()),
+            ("object".into(), self.weighted_io.statistics()),
+            ("catalog".into(), self.scheduler.catalog.statistics()),
+            ("shuffle_send".into(), self.scheduler.network.statistics()),
+            (
+                "shuffle_receive".into(),
+                self.scheduler.network_receive.statistics(),
+            ),
         ];
         rows.extend(
-            io.devices
+            self.devices
                 .active_devices()
                 .into_iter()
                 .map(|(id, queue)| (format!("device/{id}"), queue.statistics())),
@@ -381,14 +399,20 @@ impl IoGlobalContext {
     /// Limits simultaneous admitted object transfers across scans and shuffles sharing this host.
     pub fn with_io_concurrency(mut self, capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        self.weighted_io = Arc::new(crate::io_scheduler::WeightedIoLimiter::new(capacity));
+        self.weighted_io = Arc::new(crate::io_scheduler::WeightedIoLimiter::for_host(
+            Arc::clone(self.scheduler.host()),
+            capacity,
+        ));
         self.io_semaphore = Arc::new(Semaphore::new(capacity));
         self
     }
 
     /// Limits concurrent positional reads and spill transfers per local filesystem device.
     pub fn with_local_io_concurrency(mut self, capacity: usize) -> Self {
-        self.devices = Arc::new(goose_vector::io_scheduler::DeviceQueues::new(capacity));
+        self.devices = Arc::new(goose_vector::io_scheduler::DeviceQueues::for_host(
+            Arc::clone(self.scheduler.host()),
+            capacity,
+        ));
         self
     }
 

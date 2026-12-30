@@ -236,7 +236,14 @@ pub fn scalar(
         && *ty != DataType::Variant
         && refs.iter().all(|v| matches!(v, Vector::Constant(_)));
     let kernel_active = if defer_mask { None } else { active };
-    let mut out = (entry.eval)(&refs, kernel_active, ty, n).map_err(ExecError::from_function)?;
+    let mut out = if entry.uses_host() {
+        let host = crate::pool::active_driver_host();
+        entry
+            .eval_for_host(&host, &refs, kernel_active, ty, n)
+            .map_err(ExecError::from_function)?
+    } else {
+        (entry.eval)(&refs, kernel_active, ty, n).map_err(ExecError::from_function)?
+    };
     let apply_mask = match &out {
         Vector::Constant(c) => !c.value().is_null(),
         _ => defer_mask,

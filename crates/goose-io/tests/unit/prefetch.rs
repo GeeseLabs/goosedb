@@ -874,7 +874,8 @@ fn container_memory_effective_limit_shrinks_prefetch_and_restores_on_drop() {
         .cgroup_memory_limit_bytes(Some(64 * GIB))
         .build();
     let _guard = host.enter();
-    let container = ContainerMemory::current().expect("64 GiB cgroup exposes ContainerMemory");
+    let container =
+        ContainerMemory::current_for_host(&host).expect("64 GiB cgroup exposes ContainerMemory");
     let host_limit = container.limit();
     assert_eq!(container.effective_limit(), host_limit);
     assert_eq!(container.spill_limit(), 64 * MIB);
@@ -927,7 +928,8 @@ fn container_memory_effective_limit_shrinks_prefetch_and_restores_on_drop() {
 
     // An unbounded query on the base host handle (`limit == host_limit`) must not register a
     // query cap that would clamp a worker raised above `host_limit` via `for_worker`.
-    let worker = ContainerMemory::for_worker(64 * GIB).expect("worker raises above 80% base");
+    let worker = ContainerMemory::for_worker_for_host(&host, 64 * GIB)
+        .expect("worker raises above 80% base");
     assert_eq!(worker.limit(), 64 * GIB);
     assert!(
         container.register_query_limit(container.limit()).is_none(),

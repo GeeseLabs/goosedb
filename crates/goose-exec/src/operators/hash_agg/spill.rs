@@ -136,8 +136,8 @@ type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a
 
 /// Upper bound on concurrent radix spill partitions so compact writer buffers (`16 KiB` each)
 /// stay within a quarter of the container's dedicated `SpillWorkspace`.
-fn container_spill_partition_cap() -> Option<usize> {
-    goose_vector::ContainerMemory::current().map(|budget| {
+fn container_spill_partition_cap(host: &goose_ir::GlobalContext) -> Option<usize> {
+    goose_vector::ContainerMemory::current_for_host(host).map(|budget| {
         let max_writer_share = budget.spill_limit() / 4;
         let raw = (max_writer_share / (16 << 10)).max(2);
         (1usize << raw.ilog2()).clamp(2, 64)
@@ -170,7 +170,8 @@ impl AggSpillCoordinator {
         // on the first replay pass and execute across all driver threads in parallel, while
         // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
         // never exhaust the dedicated `SpillWorkspace`.
-        let spill_limit_cap = container_spill_partition_cap();
+        let host = pool.and_then(|p| p.host()).unwrap_or(&exec.host);
+        let spill_limit_cap = container_spill_partition_cap(host);
         let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
             Some(p) if p.limit_bytes() >= 64 << 20 => {
                 drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
@@ -672,7 +673,11 @@ impl AggSpillCoordinator {
             spill_working_bytes(reader.as_ref(), 2).unwrap_or(0),
             memory_pool.as_deref(),
         );
-        if let Some(cap) = container_spill_partition_cap() {
+        let host = memory_pool
+            .as_deref()
+            .and_then(|p| p.host())
+            .unwrap_or(&self.exec.host);
+        if let Some(cap) = container_spill_partition_cap(host) {
             parts = parts.min(cap);
         }
         let mut sub_writers: Vec<_> = (0..parts)

@@ -100,21 +100,7 @@ pub struct SpillWorkspace {
 impl SpillWorkspace {
     /// Creates a standalone [`SpillWorkspace`] with `total_bytes` capacity and `max_slots` slots.
     pub fn new(total_bytes: usize, max_slots: usize) -> Arc<Self> {
-        Self::with_data_pool_counter(total_bytes, max_slots, None)
-    }
-
-    pub(crate) fn with_data_pool_counter(
-        total_bytes: usize,
-        max_slots: usize,
-        data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
-    ) -> Arc<Self> {
-        let effective_slots =
-            if data_pool_active.is_some() && max_slots == core::DEFAULT_SPILL_SLOTS {
-                core::adaptive_spill_slots()
-            } else {
-                max_slots
-            };
-        Self::with_effective_slots(total_bytes, effective_slots, data_pool_active)
+        Self::with_effective_slots(total_bytes, max_slots, None)
     }
 
     pub(crate) fn with_data_pool_counter_for_host(
@@ -184,8 +170,8 @@ impl SpillWorkspace {
     }
 
     #[cfg(feature = "test-utils")]
-    pub fn adaptive_slots() -> usize {
-        core::adaptive_spill_slots()
+    pub fn adaptive_slots_for_host(host: &goose_ir::GlobalContext) -> usize {
+        core::adaptive_spill_slots_for_host(host)
     }
 
     pub fn writer_bytes(&self) -> usize {
