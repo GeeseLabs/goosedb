@@ -438,7 +438,7 @@ fn execute(
             let show_spec = *show || matches!(opts.format, CheckFormat::Toml);
 
             if show_spec {
-                let (mut loaded, sources) =
+                let (mut loaded, mut sources) =
                     workspace::load_with_sources(&path, profile, posture.clone())
                         .map_err(crate::workspace::from_workspace_io)?;
                 if *probe {
@@ -446,10 +446,9 @@ fn execute(
                 }
                 let mut spec = loaded.spec.redacted();
                 tidy_resolved_uris(&mut spec);
-                let sources: std::collections::BTreeMap<String, String> = sources
-                    .into_iter()
-                    .map(|(k, v)| (k, normalize_dot_segments(&v)))
-                    .collect();
+                for value in sources.values_mut() {
+                    *value = normalize_dot_segments(value);
+                }
                 return match opts.format {
                     CheckFormat::Json => {
                         let mut result = json!(spec);

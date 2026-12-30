@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io;
 use std::io::Write;
@@ -419,7 +418,7 @@ pub(crate) enum QueryRunner {
     Local(std::sync::Arc<Database>),
     Remote {
         client: Box<crate::client::Remote>,
-        inputs: BTreeMap<String, String>,
+        inputs: crate::sql::InputBindings,
         coordinator_id: Option<String>,
         confirmed_terminal: bool,
     },
@@ -776,13 +775,14 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
 
             let mut _staged_stdin = None;
             let mut _packed_upload = None;
-            let mut inputs = BTreeMap::new();
+            let mut inputs = crate::sql::InputBindings::default();
             let mut explicit_upload_fmt = None;
             let (relation_name, report_target, source_sql) = if args.target == "-" {
                 let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
-                explicit_upload_fmt = Some(staged.format.label());
-                inputs.insert(
-                    "__goose_inspect".to_owned(),
+                explicit_upload_fmt =
+                    Some(crate::cli::CopyFormat::from_stdin_format(staged.format));
+                inputs.insert_local(
+                    "__goose_inspect",
                     staged.path().to_string_lossy().into_owned(),
                 );
                 _staged_stdin = Some(staged);
@@ -801,14 +801,14 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                 let data = Dataset::file(target)?;
                 if data.reader == "read_avro" {
                     let packed = data.pack()?;
-                    explicit_upload_fmt = Some("goose");
-                    inputs.insert(
-                        "__goose_inspect".to_owned(),
+                    explicit_upload_fmt = Some(crate::cli::CopyFormat::Goose);
+                    inputs.insert_local(
+                        "__goose_inspect",
                         packed.path().to_string_lossy().into_owned(),
                     );
                     _packed_upload = Some(packed);
                 } else {
-                    inputs.insert("__goose_inspect".to_owned(), args.target.clone());
+                    inputs.insert_local("__goose_inspect", args.target.clone());
                 }
                 (
                     args.target.clone(),

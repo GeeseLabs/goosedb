@@ -46,40 +46,62 @@ fn ident(part: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteCatalogKind {
+    Memory,
+    IcebergLike,
+    Other,
+}
+
+impl RemoteCatalogKind {
+    fn from_detail(detail: &str) -> Self {
+        if detail.eq_ignore_ascii_case("memory") {
+            Self::Memory
+        } else if matches!(detail, "cas" | "iceberg" | "iceberg_rest") {
+            Self::IcebergLike
+        } else {
+            Self::Other
+        }
+    }
+}
+
 fn format_remote_table_name(
     catalog_name: &str,
-    catalog_type: Option<&str>,
+    catalog_kind: Option<RemoteCatalogKind>,
     schema_name: &str,
     table_name: &str,
-) -> (String, String) {
+) -> (String, usize) {
     let leaf = ident(table_name);
     if catalog_name.eq_ignore_ascii_case("memory")
         && (schema_name.is_empty() || schema_name.eq_ignore_ascii_case("default"))
     {
-        return (leaf.clone(), leaf);
+        return (leaf, 0);
     }
     if (schema_name.is_empty() || schema_name.eq_ignore_ascii_case("default"))
-        && !matches!(catalog_type, Some("cas" | "iceberg" | "iceberg_rest"))
+        && catalog_kind != Some(RemoteCatalogKind::IcebergLike)
     {
-        return (format!("{}.{leaf}", ident(catalog_name)), leaf);
+        let fq = format!("{}.{leaf}", ident(catalog_name));
+        let offset = fq.len() - leaf.len();
+        return (fq, offset);
     }
-    if matches!(catalog_type, Some("cas" | "iceberg" | "iceberg_rest")) {
+    if catalog_kind == Some(RemoteCatalogKind::IcebergLike) {
         let raw_ns = if schema_name.is_empty() {
             "default".to_owned()
         } else {
             schema_name.replace('.', "\x1f")
         };
-        return (
-            format!("{}.{}.{leaf}", ident(catalog_name), ident(&raw_ns)),
-            leaf,
-        );
+        let fq = format!("{}.{}.{leaf}", ident(catalog_name), ident(&raw_ns));
+        let offset = fq.len() - leaf.len();
+        return (fq, offset);
     }
     let ns = schema_name
         .split('.')
         .map(ident)
         .collect::<Vec<_>>()
         .join(".");
-    (format!("{}.{ns}.{leaf}", ident(catalog_name)), leaf)
+    let fq = format!("{}.{ns}.{leaf}", ident(catalog_name));
+    let offset = fq.len() - leaf.len();
+    (fq, offset)
 }
 
 #[derive(Clone, Default, Debug)]
@@ -89,23 +111,24 @@ pub struct CatalogSnapshot {
     pub columns_by_table: BTreeMap<String, Vec<String>>,
     pub(crate) column_types_by_table: BTreeMap<String, Vec<(String, String)>>,
     pub(crate) all_columns: Vec<String>,
-    short_names: BTreeMap<String, String>,
+    short_name_offsets: BTreeMap<String, usize>,
 }
 
 impl CatalogSnapshot {
     pub fn local(session: &goose_dataframe::Session) -> Self {
         let metadata = session.catalog_metadata();
-        let mut short_names = BTreeMap::new();
+        let mut short_name_offsets = BTreeMap::new();
         let mut entries = Vec::with_capacity(metadata.tables.len());
         let mut typed = BTreeMap::new();
         for (parts, schema) in metadata.tables {
             let Some(leaf) = parts.last() else { continue };
+            let leaf_ident = ident(leaf);
             let name = parts
                 .iter()
                 .map(|part| ident(part))
                 .collect::<Vec<_>>()
                 .join(".");
-            short_names.insert(name.clone(), ident(leaf));
+            short_name_offsets.insert(name.clone(), name.len() - leaf_ident.len());
             let col_types: Vec<(String, String)> = schema
                 .fields
                 .iter()
@@ -122,7 +145,7 @@ impl CatalogSnapshot {
         }
         let mut snapshot = Self::new(metadata.databases, entries);
         snapshot.column_types_by_table = typed;
-        snapshot.short_names = short_names;
+        snapshot.short_name_offsets = short_name_offsets;
         snapshot
     }
 
@@ -131,7 +154,7 @@ impl CatalogSnapshot {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let mut catalog_types: BTreeMap<String, String> = BTreeMap::new();
+        let mut catalog_types: BTreeMap<&str, RemoteCatalogKind> = BTreeMap::new();
         let mut databases_set: BTreeSet<String> = BTreeSet::new();
         for row in rows {
             let Some(kind) = row.get(0).and_then(Value::as_str) else {
@@ -143,9 +166,10 @@ impl CatalogSnapshot {
             let detail = row.get(5).and_then(Value::as_str).unwrap_or("");
             match kind {
                 "catalog" => {
-                    catalog_types.insert(catalog.to_owned(), detail.to_owned());
+                    let catalog_kind = RemoteCatalogKind::from_detail(detail);
+                    catalog_types.insert(catalog, catalog_kind);
                     if !catalog.eq_ignore_ascii_case("memory")
-                        && !detail.eq_ignore_ascii_case("memory")
+                        && catalog_kind != RemoteCatalogKind::Memory
                     {
                         databases_set.insert(catalog.to_owned());
                     }
@@ -159,7 +183,7 @@ impl CatalogSnapshot {
 
         let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut typed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        let mut short_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut short_name_offsets: BTreeMap<String, usize> = BTreeMap::new();
         for row in rows {
             let Some(kind) = row.get(0).and_then(Value::as_str) else {
                 continue;
@@ -177,26 +201,26 @@ impl CatalogSnapshot {
             if !catalog.eq_ignore_ascii_case("memory") {
                 databases_set.insert(catalog.to_owned());
             }
-            let cat_type = catalog_types.get(catalog).map(String::as_str);
-            let (fq, leaf) = format_remote_table_name(catalog, cat_type, schema, table);
+            let cat_kind = catalog_types.get(catalog).copied();
+            let (fq, leaf_offset) = format_remote_table_name(catalog, cat_kind, schema, table);
             if kind == "table" {
                 tables.entry(fq.clone()).or_default();
                 typed.entry(fq.clone()).or_default();
-                short_names.insert(fq, leaf);
+                short_name_offsets.insert(fq, leaf_offset);
             } else if let Some(col) = row.get(4).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 let dtype = row
                     .get(5)
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                short_names.entry(fq.clone()).or_insert(leaf);
+                short_name_offsets.entry(fq.clone()).or_insert(leaf_offset);
                 tables.entry(fq.clone()).or_default().push(col.to_owned());
                 typed.entry(fq).or_default().push((col.to_owned(), dtype));
             }
         }
         let mut snapshot = Self::new(databases_set.into_iter().collect(), tables);
         snapshot.column_types_by_table = typed;
-        snapshot.short_names = short_names;
+        snapshot.short_name_offsets = short_name_offsets;
         snapshot
     }
 
@@ -260,7 +284,7 @@ impl CatalogSnapshot {
                 }
                 // Local names retain their catalog and namespace even when the user
                 // searches by leaf. The suggested SQL must work in the active workspace.
-                let replacement = if self.short_names.contains_key(name) {
+                let replacement = if self.short_name_offsets.contains_key(name) {
                     name
                 } else {
                     leaf
@@ -303,9 +327,9 @@ impl CatalogSnapshot {
     }
 
     pub(crate) fn short_name<'a>(&'a self, name: &'a str) -> &'a str {
-        self.short_names
+        self.short_name_offsets
             .get(name)
-            .map(String::as_str)
+            .and_then(|&offset| name.get(offset..))
             .unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(_, short)| short))
     }
 
@@ -331,7 +355,7 @@ impl CatalogSnapshot {
             columns_by_table,
             column_types_by_table,
             all_columns: all_columns.into_iter().collect(),
-            short_names: BTreeMap::new(),
+            short_name_offsets: BTreeMap::new(),
         }
     }
 }

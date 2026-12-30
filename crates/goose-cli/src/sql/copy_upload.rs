@@ -18,11 +18,91 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::AtomicBool;
 
+use crate::cli::CopyFormat;
 use crate::client;
 use crate::error::CliError;
 use crate::repl;
 
-pub(crate) type Inputs = BTreeMap<String, String>;
+/// Source target bound to a CLI `--input ALIAS=...` or staged copy/inspect/diff upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InputTarget {
+    /// Local file path, directory path, `-` (stdin), or unexpanded local job reference.
+    LocalSource(String),
+    /// Validated job result ID.
+    JobId(String),
+    /// Upload staged on a coordinator via `POST /api/v1/uploads` with verified SHA-256 digest.
+    StagedUpload { upload_id: String, sha256: String },
+}
+
+/// Ordered alias-to-target bindings for `goose sql`, `goose copy`, `goose inspect`, and `goose
+/// diff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InputBindings {
+    entries: BTreeMap<String, InputTarget>,
+}
+
+impl InputBindings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn insert_local(&mut self, alias: impl Into<String>, path: impl Into<String>) {
+        self.entries
+            .insert(alias.into(), InputTarget::LocalSource(path.into()));
+    }
+
+    pub(crate) fn get_local(&self, alias: &str) -> Option<&str> {
+        match self.entries.get(alias)? {
+            InputTarget::LocalSource(path) => Some(path.as_str()),
+            InputTarget::JobId(_) | InputTarget::StagedUpload { .. } => None,
+        }
+    }
+
+    pub(crate) fn remove_local(&mut self, alias: &str) -> Option<String> {
+        if !matches!(self.entries.get(alias), Some(InputTarget::LocalSource(_))) {
+            return None;
+        }
+        match self.entries.remove(alias) {
+            Some(InputTarget::LocalSource(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn local_sources_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.entries.values_mut().filter_map(|target| match target {
+            InputTarget::LocalSource(path) => Some(path),
+            InputTarget::JobId(_) | InputTarget::StagedUpload { .. } => None,
+        })
+    }
+
+    pub(crate) fn staged_upload_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.values().filter_map(|target| match target {
+            InputTarget::StagedUpload { upload_id, .. } => Some(upload_id.as_str()),
+            InputTarget::LocalSource(_) | InputTarget::JobId(_) => None,
+        })
+    }
+
+    pub(crate) fn has_staged_uploads(&self) -> bool {
+        self.staged_upload_ids().next().is_some()
+    }
+
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (String, InputTarget)> {
+        self.entries.into_iter()
+    }
+
+    pub(crate) fn to_wire_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(self.entries.len());
+        for (alias, target) in &self.entries {
+            let value = match target {
+                InputTarget::LocalSource(path) => path.clone(),
+                InputTarget::JobId(job_id) => job_id.clone(),
+                InputTarget::StagedUpload { upload_id, .. } => format!("upload:{upload_id}"),
+            };
+            map.insert(alias.clone(), serde_json::Value::String(value));
+        }
+        serde_json::Value::Object(map)
+    }
+}
 
 pub(super) async fn describe_remote_column_types(
     remote: &mut client::Remote,
@@ -63,20 +143,17 @@ pub(super) async fn describe_remote_column_types(
 
 pub(super) fn stage_typed_csv_as_parquet(
     source_path: &str,
-    format: &str,
+    format: CopyFormat,
     column_types: BTreeMap<String, goose_ir::DataType>,
 ) -> exn::Result<(tempfile::NamedTempFile, Option<tempfile::NamedTempFile>), CliError> {
     use goose_io::TableSource as _;
 
-    let text_format = match format {
-        "tsv" => goose_io::TextFormat::Tsv,
-        _ => goose_io::TextFormat::Csv,
-    };
+    let text_format = format.text_format().unwrap_or(goose_io::TextFormat::Csv);
     let mut stdin_tmp = None;
     let csv_path = if source_path == "-" {
         let mut file = tempfile::Builder::new()
             .prefix(".goose-stage-")
-            .suffix(&format!(".{format}"))
+            .suffix(&format!(".{}", format.as_str()))
             .tempfile()
             .map_err(repl::output_error)?;
         std::io::copy(&mut input_file(source_path)?, &mut file).map_err(repl::output_error)?;
@@ -122,19 +199,25 @@ pub(super) fn stage_typed_csv_as_parquet(
     Ok((parquet_tmp, stdin_tmp))
 }
 
-pub(crate) fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
-    let format = match explicit {
-        Some(name) => crate::dataset::named_format(name),
-        None if path == "-" => Some("csv"),
-        None => crate::dataset::format_name(path),
-    };
-    match format {
-        Some(name) if name != "avro" => Ok(name.to_owned()),
-        _ => Err(CliError::invalid_arg(
-            "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose",
-        )
-        .into()),
+pub(crate) fn input_format(
+    path: &str,
+    explicit: Option<CopyFormat>,
+) -> exn::Result<CopyFormat, CliError> {
+    if let Some(fmt) = explicit {
+        return Ok(fmt);
     }
+    if path == "-" {
+        return Ok(CopyFormat::Csv);
+    }
+    if let Some(name) = crate::dataset::format_name(path)
+        && let Some(fmt) = CopyFormat::from_format_name(name)
+    {
+        return Ok(fmt);
+    }
+    Err(CliError::invalid_arg(
+        "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose",
+    )
+    .into())
 }
 
 pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
@@ -161,8 +244,12 @@ pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
     file.map_err(|e| CliError::invalid_arg(format!("Cannot read input {path}: {e}")).into())
 }
 
-pub(crate) async fn release(remote: &client::Remote, inputs: &Inputs, coordinator: Option<&str>) {
-    for id in inputs.values().filter_map(|s| s.strip_prefix("upload:")) {
+pub(crate) async fn release(
+    remote: &client::Remote,
+    inputs: &InputBindings,
+    coordinator: Option<&str>,
+) {
+    for id in inputs.staged_upload_ids() {
         let _ = remote
             .call_on(
                 reqwest::Method::DELETE,
@@ -176,35 +263,38 @@ pub(crate) async fn release(remote: &client::Remote, inputs: &Inputs, coordinato
 
 pub(crate) async fn stage(
     remote: &client::Remote,
-    inputs: &mut Inputs,
+    inputs: &mut InputBindings,
     coordinator: &mut Option<String>,
-    format: Option<&str>,
-) -> exn::Result<BTreeMap<String, String>, CliError> {
-    let mut digests = BTreeMap::new();
-    for (alias, path) in inputs.iter_mut() {
+    format: Option<CopyFormat>,
+) -> exn::Result<(), CliError> {
+    for target in inputs.entries.values_mut() {
+        let InputTarget::LocalSource(path) = target else {
+            continue;
+        };
         if format.is_none() && path != "-" && !std::path::Path::new(path).is_file() {
             continue;
         }
         let fmt = input_format(path, format)?;
         let (id, owner, sha256) = remote
-            .upload(input_file(path)?, &fmt, coordinator.as_deref())
+            .upload(input_file(path)?, fmt.as_str(), coordinator.as_deref())
             .await?;
         *coordinator = Some(owner);
-        *path = format!("upload:{id}");
-        digests.insert(alias.clone(), sha256);
+        *target = InputTarget::StagedUpload {
+            upload_id: id,
+            sha256,
+        };
     }
-    Ok(digests)
+    Ok(())
 }
 
 /// Derives a deterministic `idempotency_key` for a Phase 2 commit job referencing staged uploads,
 /// combining the SQL text, statement index, upload IDs, and verified SHA-256 content digests.
 pub(super) fn upload_commit_idempotency_key(
     sql: &str,
-    inputs: &Inputs,
-    upload_digests: &BTreeMap<String, String>,
+    inputs: &InputBindings,
     statement_index: usize,
 ) -> Option<String> {
-    if upload_digests.is_empty() {
+    if !inputs.has_staged_uploads() {
         return None;
     }
     let mut hasher = goose_control::StreamingSha256::new();
@@ -212,14 +302,19 @@ pub(super) fn upload_commit_idempotency_key(
     hasher.update(&(statement_index as u64).to_le_bytes());
     hasher.update(b"\0");
     hasher.update(sql.as_bytes());
-    for (alias, value) in inputs {
+    for (alias, target) in &inputs.entries {
         hasher.update(b"\0");
         hasher.update(alias.as_bytes());
         hasher.update(b"=");
-        hasher.update(value.as_bytes());
-        if let Some(sha256) = upload_digests.get(alias) {
-            hasher.update(b":");
-            hasher.update(sha256.as_bytes());
+        match target {
+            InputTarget::LocalSource(path) => hasher.update(path.as_bytes()),
+            InputTarget::JobId(job_id) => hasher.update(job_id.as_bytes()),
+            InputTarget::StagedUpload { upload_id, sha256 } => {
+                hasher.update(b"upload:");
+                hasher.update(upload_id.as_bytes());
+                hasher.update(b":");
+                hasher.update(sha256.as_bytes());
+            }
         }
     }
     Some(format!("upl-{}", &hasher.finalize_hex()[..32]))
@@ -229,8 +324,8 @@ pub(super) fn parse_inputs(
     raw: &[String],
     remote: bool,
     allow_dir_inputs: bool,
-) -> exn::Result<Inputs, CliError> {
-    let mut map = BTreeMap::new();
+) -> exn::Result<InputBindings, CliError> {
+    let mut bindings = InputBindings::default();
     for entry in raw {
         let Some((alias, id_str)) = entry.split_once('=') else {
             exn::bail!(CliError::invalid_arg("Expected --input ALIAS=FILE_OR_ID"));
@@ -251,11 +346,20 @@ pub(super) fn parse_inputs(
         if remote && !local && !goose_control::jobs::is_valid_job_id(&id_str) {
             exn::bail!(CliError::invalid_arg("Invalid --input job ID"));
         }
-        if map.insert(alias.to_ascii_lowercase(), id_str).is_some() {
+        let target = if !local && goose_control::jobs::is_valid_job_id(&id_str) {
+            InputTarget::JobId(id_str)
+        } else {
+            InputTarget::LocalSource(id_str)
+        };
+        if bindings
+            .entries
+            .insert(alias.to_ascii_lowercase(), target)
+            .is_some()
+        {
             exn::bail!(CliError::invalid_arg(format!(
                 "Duplicate --input alias '{alias}'"
             )));
         }
     }
-    Ok(map)
+    Ok(bindings)
 }

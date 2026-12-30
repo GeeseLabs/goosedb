@@ -551,8 +551,15 @@ impl Remote {
         {
             return Ok(None);
         }
-        self.query_timed_with_inputs(sql, &BTreeMap::new(), None, settings, out, interrupt)
-            .await
+        self.query_timed_with_inputs(
+            sql,
+            &crate::sql::InputBindings::default(),
+            None,
+            settings,
+            out,
+            interrupt,
+        )
+        .await
     }
 
     async fn edit_workspace(
@@ -619,13 +626,14 @@ impl Remote {
     }
 
     pub async fn submit(&self, sql: &str) -> exn::Result<JobRef, CliError> {
-        self.submit_with_inputs(sql, &BTreeMap::new(), None).await
+        self.submit_with_inputs(sql, &crate::sql::InputBindings::default(), None)
+            .await
     }
 
     pub(crate) async fn submit_with_inputs(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
         self.submit_with_inputs_and_idempotency(sql, inputs, coordinator_id, None)
@@ -635,7 +643,7 @@ impl Remote {
     pub(crate) async fn submit_with_inputs_and_idempotency(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
@@ -690,7 +698,7 @@ impl Remote {
     pub(crate) async fn submit_detached(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
         self.submit_detached_with_idempotency(sql, inputs, coordinator_id, None)
@@ -700,7 +708,7 @@ impl Remote {
     pub(crate) async fn submit_detached_with_idempotency(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
@@ -714,7 +722,7 @@ impl Remote {
             body["workspace"] = json!(self.workspace);
         }
         if !inputs.is_empty() {
-            body["inputs"] = json!(inputs);
+            body["inputs"] = inputs.to_wire_json();
         }
         if let Some(key) = idempotency_key {
             body["idempotency_key"] = json!(key);
@@ -810,7 +818,7 @@ impl Remote {
     pub(crate) async fn query_ephemeral_batches_tracked(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator: Option<&str>,
         confirmed_terminal: &mut bool,
     ) -> exn::Result<(goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
@@ -829,7 +837,7 @@ impl Remote {
             body["workspace"] = json!(self.workspace);
         }
         if !inputs.is_empty() {
-            body["inputs"] = json!(inputs);
+            body["inputs"] = inputs.to_wire_json();
         }
         if let Some(mode) = self.stage_execution_mode {
             body["stage_execution_mode"] = json!(mode.as_str());
@@ -964,7 +972,7 @@ impl Remote {
     pub(crate) async fn query_timed_with_inputs(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
@@ -991,7 +999,7 @@ impl Remote {
     pub(crate) async fn query_timed_with_inputs_tracked(
         &self,
         sql: &str,
-        inputs: &BTreeMap<String, String>,
+        inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
         idempotency_key: Option<&str>,
         settings: &repl::ReplSettings,

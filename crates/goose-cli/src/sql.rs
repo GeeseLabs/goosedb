@@ -34,6 +34,8 @@ use self::connection::Connection;
 pub(crate) use self::connection::connection_words;
 #[cfg(feature = "test-utils")]
 pub use self::connection::open_connection_cancellable;
+pub(crate) use self::copy_upload::InputBindings;
+pub(crate) use self::copy_upload::InputTarget;
 use self::copy_upload::describe_remote_column_types;
 use self::copy_upload::input_file;
 pub(crate) use self::copy_upload::input_format as copy_upload_input_format;
@@ -50,6 +52,7 @@ pub use self::local::LocalSql;
 pub use self::workbench::is_explain_analyze;
 use self::workbench::run_interactive_repl;
 use self::workbench::run_interactive_repl_with_startup;
+use crate::cli::CopyFormat;
 use crate::cli::ExploreTarget;
 use crate::cli::InputFormatArg;
 use crate::cli::SqlArgs;
@@ -68,7 +71,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
 
 pub(crate) async fn run_sql_with_upload(
     args: SqlArgs,
-    format: Option<&str>,
+    format: Option<CopyFormat>,
     copy_append_target: Option<&str>,
 ) -> exn::Result<(), CliError> {
     if let Some(ref perf_out) = args.perf_out {
@@ -236,10 +239,8 @@ pub(crate) async fn run_sql_with_upload(
         };
         let mut release_on_err = true;
         let result = async {
-            let upload_digests =
-                stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
-            let idempotency_key =
-                upload_commit_idempotency_key(&submit_sql, &parsed_inputs, &upload_digests, 0);
+            stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
+            let idempotency_key = upload_commit_idempotency_key(&submit_sql, &parsed_inputs, 0);
             match remote
                 .submit_detached_with_idempotency(
                     &submit_sql,
@@ -396,16 +397,16 @@ pub(crate) async fn run_sql_with_upload(
             let mut safe_to_release = true;
             let result = async {
                 if let Some(quoted_target) = copy_append_target
-                    && let Some(fmt @ ("csv" | "tsv")) = format
-                    && let Some(source_path) = parsed_inputs.get("__goose_upload").cloned()
+                    && let Some(fmt @ (CopyFormat::Csv | CopyFormat::Tsv)) = format
+                    && let Some(source_path) =
+                        parsed_inputs.get_local("__goose_upload").map(str::to_owned)
                 {
                     let column_types =
                         describe_remote_column_types(&mut remote, quoted_target).await?;
                     let source_is_dir = std::path::Path::new(&source_path).is_dir();
                     if !column_types.is_empty() || source_is_dir {
-                        let fmt_owned = fmt.to_owned();
                         let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(move || {
-                            stage_typed_csv_as_parquet(&source_path, &fmt_owned, column_types)
+                            stage_typed_csv_as_parquet(&source_path, fmt, column_types)
                         })
                         .await
                         .map_err(|e| CliError::internal(format!("Upload staging failed: {e}")))??;
@@ -414,18 +415,18 @@ pub(crate) async fn run_sql_with_upload(
                         if let Some(tmp) = stdin_tmp {
                             _typed_stage.push(tmp);
                         }
-                        parsed_inputs.insert("__goose_upload".to_owned(), parquet_path);
-                        upload_format = Some("parquet");
+                        parsed_inputs.insert_local("__goose_upload", parquet_path);
+                        upload_format = Some(CopyFormat::Parquet);
                     }
                 }
-                let upload_digests = tokio::select! {
+                tokio::select! {
                     biased;
                     received = interrupt.recv() => {
                         received?;
                         exn::bail!(CliError::interrupted());
                     }
                     result = stage(&remote, &mut parsed_inputs, &mut coordinator_id, upload_format) => result?,
-                };
+                }
                 // Once uploads are staged and job execution begins, only delete staged uploads
                 // after every submitted job reaches a confirmed terminal state (or definite 4xx
                 // pre-creation rejection). Unknown transport/timeout errors leave the staged
@@ -434,12 +435,8 @@ pub(crate) async fn run_sql_with_upload(
                 let mut out = io::BufWriter::new(io::stdout());
                 for (stmt_index, range) in statements.into_iter().enumerate() {
                     let stmt_sql = &sql[range.clone()];
-                    let idempotency_key = upload_commit_idempotency_key(
-                        stmt_sql,
-                        &parsed_inputs,
-                        &upload_digests,
-                        stmt_index,
-                    );
+                    let idempotency_key =
+                        upload_commit_idempotency_key(stmt_sql, &parsed_inputs, stmt_index);
                     let mut confirmed_terminal = false;
                     let elapsed = match remote
                         .query_timed_with_inputs_tracked(
@@ -517,16 +514,14 @@ pub(crate) async fn run_sql_with_upload(
     let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
     let files = &args.options.remote.files;
     let mut staged = Vec::new();
-    for input in parsed_inputs.values_mut() {
+    for input in parsed_inputs.local_sources_mut() {
         if input == "-"
-            || format.is_some_and(|f| {
-                crate::dataset::format_name(input) != crate::dataset::named_format(f)
-            })
+            || format.is_some_and(|f| crate::dataset::format_name(input) != Some(f.as_str()))
         {
             let ext = input_format(input, format)?;
             let mut file = tempfile::Builder::new()
                 .prefix(".goose-input-")
-                .suffix(&format!(".{ext}"))
+                .suffix(&format!(".{}", ext.as_str()))
                 .tempfile()
                 .map_err(repl::output_error)?;
             std::io::copy(&mut input_file(input)?, &mut file).map_err(repl::output_error)?;
@@ -541,14 +536,13 @@ pub(crate) async fn run_sql_with_upload(
         }
     }
     if let Some(quoted_target) = copy_append_target
-        && let Some(fmt @ ("csv" | "tsv")) = format
-        && let Some(input) = parsed_inputs.remove("__goose_upload")
+        && let Some(fmt @ (CopyFormat::Csv | CopyFormat::Tsv)) = format
+        && let Some(input) = parsed_inputs.remove_local("__goose_upload")
     {
         let path = goose_ir::GlobalContext::current()
             .absolute_path(std::path::Path::new(&input))
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
-        let reader = if fmt == "tsv" { "read_tsv" } else { "read_csv" };
-        let source = RelationSource::file(&path.to_string_lossy(), Some(reader));
+        let source = RelationSource::file(&path.to_string_lossy(), Some(fmt.reader_fn()));
         let upload = RelationSource::table("__goose_upload")?.all().to_sql();
         let select = source.all().to_sql();
         script = Some(match script.take() {

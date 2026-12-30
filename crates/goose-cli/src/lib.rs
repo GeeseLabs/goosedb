@@ -48,6 +48,6 @@ mod workspace_tools;
 mod entry;
 pub use entry::main;
 
-#[doc(hidden)]
+/// Integration test utilities.
 #[cfg(feature = "test-utils")]
 pub mod test_utils;

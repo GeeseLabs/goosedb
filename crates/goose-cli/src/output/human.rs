@@ -54,7 +54,7 @@ impl<'a> HumanRows<'a> {
         }
     }
 
-    #[doc(hidden)]
+    /// Appends a lazily formatted row for head/tail elision tests.
     #[cfg(feature = "test-utils")]
     pub fn push(&mut self, row: impl FnOnce() -> Vec<Option<String>>) {
         self.total += 1;

@@ -528,7 +528,7 @@ fn build_summary_sql(from_expr: &RelationSource, shared: &[SharedColumn]) -> Str
 fn resolve_remote_source(
     raw: &str,
     upload_alias: &str,
-    inputs: &mut BTreeMap<String, String>,
+    inputs: &mut crate::sql::InputBindings,
     packed: &mut Vec<tempfile::NamedTempFile>,
 ) -> exn::Result<ResolvedSource, CliError> {
     reject_glob(raw)?;
@@ -546,7 +546,7 @@ fn resolve_remote_source(
         } else {
             raw.to_owned()
         };
-        inputs.insert(upload_alias.to_owned(), upload);
+        inputs.insert_local(upload_alias, upload);
         return Ok(ResolvedSource {
             display: raw.to_owned(),
             describe_expr: upload_alias.to_owned(),
@@ -1030,7 +1030,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
             let client = selection.connect(&target).await?;
             let mut remote_runner = QueryRunner::Remote {
                 client: Box::new(client),
-                inputs: BTreeMap::new(),
+                inputs: crate::sql::InputBindings::default(),
                 coordinator_id: None,
                 confirmed_terminal: true,
             };
@@ -1084,7 +1084,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
 
     if let Some(target) = remote_target {
         let client = selection.connect(&target).await?;
-        let mut inputs = BTreeMap::new();
+        let mut inputs = crate::sql::InputBindings::default();
         let mut packed = Vec::new();
         let left =
             resolve_remote_source(&args.left, "__goose_diff_left", &mut inputs, &mut packed)?;
