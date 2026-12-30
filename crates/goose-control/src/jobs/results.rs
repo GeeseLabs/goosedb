@@ -77,11 +77,17 @@ struct Cache {
 struct DiskResult {
     path: PathBuf,
     // A reader can outlive its JobRecord. Keep ownership until the last reader is done.
-    _directory_lock: Arc<File>,
+    // A private temporary directory needs no shared scratch lock.
+    directory_lock: Option<Arc<File>>,
 }
 impl Drop for DiskResult {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        if self.directory_lock.is_none()
+            && let Some(dir) = self.path.parent()
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -212,7 +218,9 @@ impl Results {
         } else if let Some(batches) = self.cached(&r.job_id) {
             Storage::Inline(batches)
         } else if let Some(path) = &r.result_uri {
-            if let Some(store) = &self.remote {
+            if let Some(store) = &self.remote
+                && !r.ephemeral
+            {
                 if *path != result_uri(store, &r.job_id) {
                     return Err(PageError::Expired);
                 }
@@ -353,10 +361,31 @@ impl ResultWriter {
                 field.nullable = true;
             }
         }
-        let file = self.directory.as_ref().map(|(dir, lock)| DiskResult {
-            path: dir.join(format!("{}_{}.tmp", self.id, goose_io::new_run_id())),
-            _directory_lock: Arc::clone(lock),
-        });
+        let file = if let Some((dir, lock)) = &self.directory {
+            Some(DiskResult {
+                path: dir.join(format!("{}_{}.tmp", self.id, goose_io::new_run_id())),
+                directory_lock: Some(Arc::clone(lock)),
+            })
+        } else if self.ephemeral {
+            // Ephemeral jobs have no durable record from which to recover a remote spill.
+            let dir =
+                std::env::temp_dir().join(format!("goose-results-{}", goose_io::new_run_id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&dir)
+                .map_err(|e| ControlError::internal(e.to_string()))?;
+            Some(DiskResult {
+                path: dir.join("result.tmp"),
+                directory_lock: None,
+            })
+        } else {
+            None
+        };
         let parquet = match &file {
             Some(file) => StreamingParquetWriter::new(&file.path, &schema, 4096),
             None => {

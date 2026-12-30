@@ -1450,6 +1450,61 @@ async fn durable_server(addr: std::net::SocketAddr) -> TestHttpServer {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_spills_expire_locally_under_remote_state() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(1)),
+            JobOptions {
+                job_store_tier: JobStoreTier::ObjectStore,
+                state_credentials: Some(s3_credentials(addr, &root)),
+                state_uri: Some(root),
+                max_inline_result_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+    let mut spills = Vec::new();
+    for _ in 0..2 {
+        let (_, job) = call(
+            &base,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({
+                "sql":"SELECT '' AS a, 'NULL' AS b, 'NuLl' AS c, NULL AS d",
+                "ephemeral":true, "wait_ms":5000
+            })),
+        )
+        .await;
+        assert_eq!(job["state"], "SUCCEEDED", "{job}");
+        let path = Path::new(job["result_uri"].as_str().unwrap());
+        assert!(path.is_file());
+        spills.push(path.to_owned());
+        let id = job["job_id"].as_str().unwrap();
+        let csv = http_request(
+            "GET",
+            &format!("{base}/api/v1/jobs/{id}/results"),
+            None,
+            &[("Accept", "text/csv")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(csv.status, 200);
+        assert_eq!(csv.body, b"a,b,c,d\r\n\"\",\"NULL\",\"NuLl\",\r\n");
+    }
+    assert!(!spills[0].exists());
+    assert!(spills[1].exists());
+    assert!(data.keys_with_prefix("state/results/").is_empty());
+    server.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_results_and_idempotency_survive_restart() {
     let data = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;

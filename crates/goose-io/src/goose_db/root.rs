@@ -230,8 +230,8 @@ impl LocationReader {
     }
 
     /// Opens the footer that another process planned from, named by the file length, footer
-    /// offset and footer checksum it observed. The footer and trailer take one range read, and
-    /// none when this process already decoded that footer. A file that no longer ends in it
+    /// offset and footer checksum it observed. A cache hit still reads the trailer to verify
+    /// that the file ends in the planned footer. A file that no longer ends in it
     /// fails with a CAS conflict, so every reader of one plan sees the same stripes.
     pub(super) fn read_pinned_file_view(
         &self,
@@ -257,21 +257,31 @@ impl LocationReader {
             &footer_crc32.to_le_bytes(),
             ("pinned", footer_offset),
         );
-        if let Some(view) = cache.get(version) {
-            return Ok(view);
-        }
-        let changed = || IoError::cas_conflict("Goose file changed after its scan was planned");
+        let cached = cache.get(version);
+        let size = if cached.is_some() {
+            FILE_TRAILER_BYTES
+        } else {
+            size
+        };
+        let start = len - size as u64;
         let tail = match self {
             Self::Local(file) => {
                 let mut tail = vec![0u8; size];
-                file.read_exact_at(footer_offset, &mut tail)?;
+                file.read_exact_at(start, &mut tail)?;
                 Bytes::from(tail)
             }
-            Self::Remote(store) => admitted_metadata_range(store, key, footer_offset, size)?,
+            Self::Remote(store) => admitted_metadata_range(store, key, start, size)?,
         };
         let trailer = FileTrailer::decode(&tail, len).map_err(|e| with_location(e, key))?;
+        let changed = || IoError::cas_conflict("Goose file changed after its scan was planned");
         if (trailer.footer_offset, trailer.footer_crc32) != (footer_offset, footer_crc32) {
             exn::bail!(changed());
+        }
+        if let Some(view) = cached {
+            if trailer != view.trailer {
+                exn::bail!(changed());
+            }
+            return Ok(view);
         }
         let view = GooseFileView::open_from_tail(len, &tail, |_, _| Err(changed().into()))
             .map_err(|e| with_location(e, key))?;

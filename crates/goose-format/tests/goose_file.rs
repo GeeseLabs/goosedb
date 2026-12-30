@@ -150,6 +150,72 @@ fn make_batch(schema: &Schema, start: i64, len: usize) -> RowVector {
     RowVector::new(Arc::new(schema.clone()), cols).unwrap()
 }
 
+#[test]
+fn narrow_decimal_stripes_match_wide_coefficients() {
+    let decimal = DataType::Decimal(18, 2);
+    let schema = Schema::new(vec![Field::new("d", decimal.clone(), true)]);
+    let encode = |physical: DataType, value: ScalarValue, split: bool| {
+        let values = [value.clone(), ScalarValue::Null(physical.clone()), value];
+        let column = Vector::from_scalars(&physical, &values).unwrap();
+        let batch = RowVector::new(
+            Arc::new(Schema::new(vec![Field::new("d", physical, true)])),
+            vec![column],
+        )
+        .unwrap();
+        let mut writer = GooseFileWriter::new_stream(
+            Vec::new(),
+            &schema,
+            WriteOptions::default(),
+            vec![],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        if split {
+            writer.write_batch(&batch.slice(0, 1)).unwrap();
+            writer.write_batch(&batch.slice(1, 2)).unwrap();
+        } else {
+            writer.write_batch(&batch).unwrap();
+        }
+        writer.finish().unwrap().0
+    };
+    let wide = encode(decimal, ScalarValue::Decimal128(-123, 18, 2), false);
+    for split in [false, true] {
+        assert_eq!(
+            encode(DataType::Int64, ScalarValue::Int64(-123), split),
+            wide
+        );
+        assert_eq!(
+            encode(DataType::Int32, ScalarValue::Int32(-123), split),
+            wide
+        );
+    }
+}
+
+#[test]
+fn single_batch_null_column_widens_to_target_field_type() {
+    let target = DataType::Int64;
+    let schema = Schema::new(vec![Field::new("n", target.clone(), true)]);
+    let encode = |physical: DataType| {
+        let column = Vector::new_null(physical.clone(), 3);
+        let batch = RowVector::new(
+            Arc::new(Schema::new(vec![Field::new("n", physical, true)])),
+            vec![column],
+        )
+        .unwrap();
+        let mut writer = GooseFileWriter::new_stream(
+            Vec::new(),
+            &schema,
+            WriteOptions::default(),
+            vec![],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).unwrap();
+        writer.finish().unwrap().0
+    };
+    assert_eq!(encode(DataType::Null), encode(target));
+}
+
 fn write_sample(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
     let schema = sample_schema();
     let opts = WriteOptions {

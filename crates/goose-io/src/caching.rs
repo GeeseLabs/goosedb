@@ -618,14 +618,12 @@ impl CachingObjectStore {
                 self.invalidate_version(obj_key);
                 return self
                     .version_after_authorization(obj_key, namespace, false)
-                    .await
-                    .map(|(version, _)| version);
+                    .await;
             }
-            Ok(version)
+            Ok((version, leased))
         };
-        // An unpinned read of an object observed before looks its blocks up under that
-        // version and confirms it with one origin request after its reads, so a miss costs
-        // one range read and one version probe instead of a probe on each side of the read.
+        // An old observation is enough to look up blocks. Confirm hits once, but
+        // never use a previous observation as the opening probe for a new fill.
         let guess = pinned
             .is_none()
             .then(|| self.inspect_lease(obj_key, namespace).1)
@@ -635,17 +633,20 @@ impl CachingObjectStore {
             });
         let guessed = guess.is_some();
         let observed = match guess {
-            Some(metadata) => Ok(Some(metadata)),
+            Some(metadata) => Ok((Some(metadata), true)),
             None => probe.await,
         };
-        let (length, version) = match observed {
-            Ok(actual) if pinned.is_some_and(|expected| actual != Some(expected)) => {
+        let (length, version, reused) = match observed {
+            Ok((actual, _)) if pinned.is_some_and(|expected| actual != Some(expected)) => {
                 exn::bail!(IoError::cas_conflict("Object changed during a pinned read"));
             }
-            Ok(Some(ObjectReadMetadata {
-                length,
-                version: Some(version),
-            })) => (length, version),
+            Ok((
+                Some(ObjectReadMetadata {
+                    length,
+                    version: Some(version),
+                }),
+                reused,
+            )) => (length, version, reused),
             Ok(_) => return read_origin(opts).await,
             Err(error) if error.code == ErrorCode::Transport => {
                 self.bypasses.fetch_add(1, Ordering::Relaxed);
@@ -809,7 +810,27 @@ impl CachingObjectStore {
                 let bytes = holes
                     .iter()
                     .fold(0u64, |n, r| n.saturating_add(r.len as u64));
-                let read = match pinned {
+                // Recheck a lease or guess before any GET: a replacement may
+                // otherwise be restored by the time the final probe runs.
+                if pinned.is_none()
+                    && reused
+                    && !self
+                        .confirm_version(obj_key, namespace, length, version)
+                        .await?
+                {
+                    if guessed {
+                        return Ok(None);
+                    }
+                    exn::bail!(IoError::cas_conflict("Object changed before cache fill"));
+                }
+                // Local reads must also verify the opened descriptor, not just the path.
+                let snapshot = (pinned.is_some() || self.inner.supports_local_replay()).then_some(
+                    ObjectReadMetadata {
+                        length,
+                        version: Some(version),
+                    },
+                );
+                let read = match snapshot {
                     Some(expected) => self
                         .inner
                         .get_ranges_pinned_with_hint(obj_key, &holes, opts, hint, expected),
@@ -822,7 +843,7 @@ impl CachingObjectStore {
                     .await?;
                 // A pinned origin read checks its own version. Otherwise a probe after the
                 // read must match the version the blocks are keyed by.
-                if pinned.is_none()
+                if snapshot.is_none()
                     && !self
                         .confirm_version(obj_key, namespace, length, version)
                         .await?

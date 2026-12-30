@@ -99,6 +99,7 @@ impl ParquetListing {
         let io = crate::IoGlobalContext::current();
         let epoch = if let Some(versions) = &versions {
             let mut state = io.parquet_snapshots.0.lock();
+            let epoch = state.epoch;
             if let Some(index) = state.entries.iter().rposition(|s| {
                 s.source.name == name
                     && s.tenant == tenant
@@ -110,9 +111,29 @@ impl ParquetListing {
                 let entry = state.entries.remove(index).expect("matched snapshot");
                 let source = entry.source.clone();
                 state.entries.push_back(entry);
-                return Ok(source);
+                drop(state);
+                // In-place writes can preserve every stat field within one clock tick.
+                // Only the complete footer key can recover the same decoded metadata.
+                let mut scratch = Vec::new();
+                let mut unchanged = true;
+                for file in source.files.eager_slice() {
+                    let pread = file.pread.as_ref().expect("cached local file");
+                    let (metadata, _) = super::metadata::read_local_with_exactness(
+                        pread,
+                        &file.path,
+                        &mut scratch,
+                        &super::uninterrupted,
+                    )?;
+                    if !Arc::ptr_eq(&metadata, &file.metadata) {
+                        unchanged = false;
+                        break;
+                    }
+                }
+                if unchanged {
+                    return Ok(source);
+                }
             }
-            state.epoch
+            epoch
         } else {
             0
         };

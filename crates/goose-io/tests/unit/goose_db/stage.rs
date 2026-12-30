@@ -120,8 +120,16 @@ fn a_worker_rejects_a_file_replaced_after_planning() {
         write_single(&path, &planned.schema, std::slice::from_ref(&planned));
         let source = inspect(&path).open_table("t");
         let payload = source.encode_stage_source(&[]).unwrap().unwrap();
+        // Warm the pinned footer before replacing the contents in place.
+        assert_eq!(exposed_ids(&*decode(&source, &[])), [1, 2]);
         let replaced = ints(&replacement);
-        write_single(&path, &replaced.schema, std::slice::from_ref(&replaced));
+        let staged = dir.path().join("staged.goose");
+        write_single(&staged, &replaced.schema, std::slice::from_ref(&replaced));
+        let bytes = std::fs::read(staged).unwrap();
+        if name == "same.goose" {
+            assert_eq!(bytes.len() as u64, path.metadata().unwrap().len());
+        }
+        std::fs::write(&path, bytes).unwrap();
         let error = goose_io::test_utils::stage_scan::decode_stage_source(
             "t",
             source.schema(),
