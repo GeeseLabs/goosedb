@@ -14,10 +14,10 @@
 
 //! Aggregate and distinct lowering.
 
-mod distinct;
-mod dual_split;
+pub(crate) mod distinct;
+pub(crate) mod dual_split;
 pub(crate) mod eager;
-mod rollup;
+pub(crate) mod rollup;
 
 use distinct::UNGROUPED_PAIR_COUNT_MIN_KEYS;
 use distinct::analyze_distributed_distinct;
@@ -37,38 +37,38 @@ use goose_ir::next_column_id;
 use rollup::PrunedRollup;
 use rollup::RollupContext;
 use rollup::RollupSplit;
-pub(super) use rollup::RollupWindowHint;
+pub(crate) use rollup::RollupWindowHint;
 use rollup::try_build_pruned_distributed_rollup;
 use rollup::try_split_distributed_rollup;
 
-use super::DistributionReq;
-use super::PhysicalCost;
-use super::PhysicalPlan;
-use super::PhysicalPlanner;
-use super::PropKey;
-use super::default_key_positions;
-use super::hash_or_single_partitioning;
-use super::properties;
-use super::properties::OutputLayout;
-use super::search;
-use super::search::HashPreference;
-use super::search::SearchCtx;
 use crate::FastPath;
 use crate::config::AggregatePhases;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::DistributionReq;
+use crate::planner::PhysicalCost;
+use crate::planner::PhysicalPlan;
+use crate::planner::PhysicalPlanner;
+use crate::planner::PropKey;
+use crate::planner::default_key_positions;
+use crate::planner::hash_or_single_partitioning;
+use crate::planner::properties;
+use crate::planner::properties::OutputLayout;
+use crate::planner::search;
+use crate::planner::search::HashPreference;
+use crate::planner::search::SearchCtx;
 
 /// Borrowed logical aggregate specification passed through aggregate planning.
 #[derive(Clone, Copy)]
-pub(super) struct AggNode<'a> {
-    pub(super) logical: &'a LogicalPlan,
-    pub(super) input: &'a LogicalPlan,
-    pub(super) group_exprs: &'a [Expr],
-    pub(super) grouping_sets: &'a [GroupingSet],
-    pub(super) aggr_exprs: &'a [Expr],
-    pub(super) default_groups: &'a [Vec<ScalarValue>],
-    pub(super) schema: &'a Schema,
+pub(crate) struct AggNode<'a> {
+    pub(crate) logical: &'a LogicalPlan,
+    pub(crate) input: &'a LogicalPlan,
+    pub(crate) group_exprs: &'a [Expr],
+    pub(crate) grouping_sets: &'a [GroupingSet],
+    pub(crate) aggr_exprs: &'a [Expr],
+    pub(crate) default_groups: &'a [Vec<ScalarValue>],
+    pub(crate) schema: &'a Schema,
 }
 
 impl PhysicalPlanner<'_> {
@@ -97,7 +97,7 @@ impl PhysicalPlanner<'_> {
 
     /// Lower one grouping choice. The search engine decides when to compare
     /// natural grouping with a parent preference or a dual-side split.
-    pub(super) fn aggregate_candidate(
+    pub(crate) fn aggregate_candidate(
         &self,
         node: AggNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
@@ -119,7 +119,7 @@ impl PhysicalPlanner<'_> {
         })
     }
 
-    pub(super) fn plan_aggregate(
+    pub(crate) fn plan_aggregate(
         &self,
         node: AggNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,

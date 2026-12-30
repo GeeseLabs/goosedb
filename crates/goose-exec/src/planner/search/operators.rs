@@ -19,22 +19,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 
-use super::HashPreference;
-use super::NodeSearchReq;
-use super::OperatorCandidate;
-use super::PhysWinner;
-use super::PhysicalSearchEngine;
-use super::RawCandidate;
-use super::SearchCtx;
-use super::remap::inline_infallible_project;
-use super::remap::logical_op_name;
-use super::remap::remap_dist_by_position;
-use super::remap::remap_preference;
-use super::remap::remap_req_through_project;
-use super::remap::remap_req_through_unnest;
-use super::remap::req_to_preferred_exprs;
-use super::trace::CandidateStatus;
-use super::trace::PhysicalCandidateTrace;
 use crate::error::ExecError;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
@@ -44,6 +28,22 @@ use crate::planner::properties::EnforceAction;
 use crate::planner::properties::RequiredProps;
 use crate::planner::properties::derive_delivered;
 use crate::planner::properties::derive_delivered_from_children;
+use crate::planner::search::HashPreference;
+use crate::planner::search::NodeSearchReq;
+use crate::planner::search::OperatorCandidate;
+use crate::planner::search::PhysWinner;
+use crate::planner::search::PhysicalSearchEngine;
+use crate::planner::search::RawCandidate;
+use crate::planner::search::SearchCtx;
+use crate::planner::search::remap::inline_infallible_project;
+use crate::planner::search::remap::logical_op_name;
+use crate::planner::search::remap::remap_dist_by_position;
+use crate::planner::search::remap::remap_preference;
+use crate::planner::search::remap::remap_req_through_project;
+use crate::planner::search::remap::remap_req_through_unnest;
+use crate::planner::search::remap::req_to_preferred_exprs;
+use crate::planner::search::trace::CandidateStatus;
+use crate::planner::search::trace::PhysicalCandidateTrace;
 
 impl<'a> NodeSearchReq<'a> {
     /// Operator builders can align their own output with a hard requirement
@@ -62,7 +62,7 @@ impl<'a> NodeSearchReq<'a> {
 
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
-    pub(super) fn search_node(
+    pub(crate) fn search_node(
         &mut self,
         logical: &LogicalPlan,
         schema: &Schema,

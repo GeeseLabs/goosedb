@@ -29,7 +29,7 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::eval;
+use crate::expr_compile::eval;
 
 #[derive(Debug, Clone)]
 pub enum Lookup<T> {
@@ -289,7 +289,7 @@ impl CompiledInSet {
         (found || !self.has_null).then_some(found != self.negated)
     }
 
-    pub(super) fn projection_workspace(
+    pub(crate) fn projection_workspace(
         &self,
         input: &Vector,
         active: Option<&SelectivityVector>,
@@ -355,7 +355,7 @@ impl CompiledInSet {
         })
     }
 
-    pub(super) fn filter_workspace(&self, input: &Vector) -> usize {
+    pub(crate) fn filter_workspace(&self, input: &Vector) -> usize {
         let mut bytes = eval::bitmap_bytes(input.len());
         if self.empty || (self.negated && self.has_null) {
             return bytes;
@@ -429,7 +429,7 @@ pub enum Keys {
 
 #[derive(Debug, Clone)]
 pub struct CompiledShortPrefix {
-    pub(super) slot: usize,
+    pub(crate) slot: usize,
     bytes: usize,
     has_null: bool,
     negated: bool,
@@ -588,11 +588,11 @@ impl CompiledShortPrefix {
         self.eval_input(batch.column(self.slot))
     }
 
-    pub(super) fn eval_input(&self, input: &Vector) -> Option<Vector> {
+    pub(crate) fn eval_input(&self, input: &Vector) -> Option<Vector> {
         Some(boolean(input.len(), self.probe(input)?))
     }
 
-    pub(super) fn eval_filter_input(
+    pub(crate) fn eval_filter_input(
         &self,
         input: &Vector,
         active: Option<&SelectivityVector>,

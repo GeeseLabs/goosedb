@@ -18,14 +18,14 @@
 //! Only hard requests enforce properties and prune against a cost bound.
 //! Their cache keys include the logical plan, scope and visible CTE bindings.
 
-mod cte;
+pub(crate) mod cte;
 pub(crate) mod demand;
-mod intern;
-mod operators;
-mod order;
-mod remap;
+pub(crate) mod intern;
+pub(crate) mod operators;
+pub(crate) mod order;
+pub(crate) mod remap;
 pub(crate) mod trace;
-mod window;
+pub(crate) mod window;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -43,17 +43,17 @@ use goose_ir::properties::LogicalProperties;
 pub use intern::CteBinding;
 pub use intern::CteEnvId;
 use intern::CteEnvInterner;
-pub(in crate::planner) use intern::HashPreference;
+pub(crate) use intern::HashPreference;
 pub use intern::MAX_SEARCH_STATES;
-pub(in crate::planner) use intern::NodeSearchReq;
-pub(in crate::planner) use intern::OperatorCandidate;
+pub(crate) use intern::NodeSearchReq;
+pub(crate) use intern::OperatorCandidate;
 pub use intern::PhysSearchKey;
 pub use intern::PhysWinner;
-pub(in crate::planner) use intern::RawCandidate;
+pub(crate) use intern::RawCandidate;
 #[cfg(feature = "test-utils")]
 pub use intern::ReqPropsId;
 use intern::ReqPropsInterner;
-pub(in crate::planner) use intern::SearchCtx;
+pub(crate) use intern::SearchCtx;
 use remap::collect_free_ctes;
 use remap::logical_op_name;
 use remap::max_cte_id_in_plan;
@@ -65,17 +65,17 @@ use trace::PhysicalCandidateTrace;
 use trace::PhysicalPlannerTrace;
 use trace::format_logical_facts;
 
-use super::PhysicalCost;
-use super::PhysicalPlan;
-use super::PhysicalPlanner;
-use super::properties::CteDeliveredMap;
-use super::properties::EnforceAction;
-use super::properties::RequiredProps;
-use super::properties::apply_enforcer;
-use super::properties::derive_delivered;
-use super::properties::plan_enforcer;
-use super::size;
 use crate::error::ExecError;
+use crate::planner::PhysicalCost;
+use crate::planner::PhysicalPlan;
+use crate::planner::PhysicalPlanner;
+use crate::planner::properties::CteDeliveredMap;
+use crate::planner::properties::EnforceAction;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::apply_enforcer;
+use crate::planner::properties::derive_delivered;
+use crate::planner::properties::plan_enforcer;
+use crate::planner::size;
 
 /// Top-down memoized physical planner backed by [`goose_ir::memo::PlanMemo`].
 pub struct PhysicalSearchEngine<'a, 'b> {
@@ -165,7 +165,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.trace
     }
 
-    pub(super) fn prepare_root(&mut self, logical: &LogicalPlan) {
+    pub(crate) fn prepare_root(&mut self, logical: &LogicalPlan) {
         if self.demand.is_none() {
             self.demand = Some(ColumnDemand::analyze(logical, self.memo));
         }
@@ -255,7 +255,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     /// Optimize a subtree for one `(logical, scope, req, cte_env)` state under `upper_bound`.
     #[stacksafe::stacksafe]
-    pub(super) fn optimize(
+    pub(crate) fn optimize(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -353,7 +353,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         }
     }
 
-    pub(in crate::planner) fn finish_single_candidate(
+    pub(crate) fn finish_single_candidate(
         &mut self,
         strategy: &str,
         cand: RawCandidate,
@@ -373,7 +373,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         Ok(self.pick_best_candidate(candidates, schema))
     }
 
-    pub(super) fn try_enforce_candidate(
+    pub(crate) fn try_enforce_candidate(
         &mut self,
         cand: RawCandidate,
         logical: &LogicalPlan,
@@ -429,7 +429,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         ))
     }
 
-    pub(super) fn pick_best_candidate(
+    pub(crate) fn pick_best_candidate(
         &mut self,
         candidates: Vec<(String, PhysWinner, EnforceAction, Option<String>)>,
         schema: &Schema,
@@ -495,22 +495,22 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         }
     }
 
-    pub(super) fn scan_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
+    pub(crate) fn scan_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
         self.planner.config.cost_profile.scan_cost(est.est_bytes)
     }
 
-    pub(super) fn filter_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
+    pub(crate) fn filter_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
         self.planner.config.cost_profile.filter_cost(est.est_bytes)
     }
 
-    pub(super) fn project_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
+    pub(crate) fn project_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
         self.planner.config.cost_profile.project_cost(est.est_bytes)
     }
 
-    pub(super) fn estimate_ordered_limit_cost(
+    pub(crate) fn estimate_ordered_limit_cost(
         &mut self,
         source: &LogicalPlan,
         plan: &PhysicalPlan,
@@ -558,23 +558,23 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     }
 
     /// Access underlying `PlanSizer` for bridged `Join`/`Aggregate` planning.
-    pub(super) fn sizer_mut(&mut self) -> &mut size::PlanSizer<'a> {
+    pub(crate) fn sizer_mut(&mut self) -> &mut size::PlanSizer<'a> {
         self.sizes
     }
 
-    pub(super) fn planner_ref(&self) -> &'a PhysicalPlanner<'a> {
+    pub(crate) fn planner_ref(&self) -> &'a PhysicalPlanner<'a> {
         self.planner
     }
 
-    pub(super) fn workers(&self) -> usize {
+    pub(crate) fn workers(&self) -> usize {
         self.workers
     }
 
-    pub(super) fn intern_plan(&mut self, logical: &LogicalPlan) -> PlanId {
+    pub(crate) fn intern_plan(&mut self, logical: &LogicalPlan) -> PlanId {
         self.memo.intern(logical)
     }
 
-    pub(super) fn extend_scope(
+    pub(crate) fn extend_scope(
         &mut self,
         base: ScopeId,
         cte_id: u64,
@@ -584,7 +584,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.memo.extend_scope(base, cte_id, def_plan_id, def_scope)
     }
 
-    pub(super) fn extend_cte_env(
+    pub(crate) fn extend_cte_env(
         &mut self,
         base: CteEnvId,
         cte_id: u64,
@@ -593,33 +593,33 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.cte_envs.extend(base, cte_id, binding)
     }
 
-    pub(super) fn active_cte_defs_len(&self) -> usize {
+    pub(crate) fn active_cte_defs_len(&self) -> usize {
         self.active_cte_defs.len()
     }
 
-    pub(super) fn push_active_cte_def(&mut self, id: u64, plan: LogicalPlan) {
+    pub(crate) fn push_active_cte_def(&mut self, id: u64, plan: LogicalPlan) {
         self.active_cte_defs.push((id, plan));
     }
 
-    pub(super) fn truncate_active_cte_defs(&mut self, len: usize) {
+    pub(crate) fn truncate_active_cte_defs(&mut self, len: usize) {
         self.active_cte_defs.truncate(len);
     }
 
-    pub(super) fn take_trace(&mut self) -> Option<PhysicalPlannerTrace> {
+    pub(crate) fn take_trace(&mut self) -> Option<PhysicalPlannerTrace> {
         self.trace.take()
     }
 
-    pub(super) fn restore_trace(&mut self, trace: Option<PhysicalPlannerTrace>) {
+    pub(crate) fn restore_trace(&mut self, trace: Option<PhysicalPlannerTrace>) {
         self.trace = trace;
     }
 
-    pub(super) fn trace_mut(&mut self) -> Option<&mut PhysicalPlannerTrace> {
+    pub(crate) fn trace_mut(&mut self) -> Option<&mut PhysicalPlannerTrace> {
         self.trace.as_mut()
     }
 
     /// Allocate a fresh synthetic `cte_id` guaranteed not to collide with any existing
     /// logical or synthetic CTE definition in the query.
-    pub(super) fn alloc_synthetic_cte_id(&mut self) -> u64 {
+    pub(crate) fn alloc_synthetic_cte_id(&mut self) -> u64 {
         let id = self.next_synthetic_cte_id;
         self.next_synthetic_cte_id = self.next_synthetic_cte_id.saturating_add(1);
         id
@@ -627,7 +627,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     /// Estimate `logical`'s size, applying [`ColumnDemand`]-pruned row width on joins when
     /// available so downstream broadcasts and shuffles price true post-pruning bytes.
-    pub(super) fn demanded_size(
+    pub(crate) fn demanded_size(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -649,7 +649,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         est
     }
 
-    pub(super) fn should_record_join_explain(
+    pub(crate) fn should_record_join_explain(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -661,7 +661,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.explained_joins.insert((plan_id, scope))
     }
 
-    pub(super) fn memo_properties(
+    pub(crate) fn memo_properties(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -669,17 +669,17 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.memo.properties(logical, scope)
     }
 
-    pub(super) fn cte_delivered_map(&self, cte_env: CteEnvId) -> CteDeliveredMap {
+    pub(crate) fn cte_delivered_map(&self, cte_env: CteEnvId) -> CteDeliveredMap {
         self.cte_envs.to_delivered_map(cte_env)
     }
 
-    pub(super) fn in_greedy_fallback(&self) -> bool {
+    pub(crate) fn in_greedy_fallback(&self) -> bool {
         self.in_greedy_fallback
     }
 
     /// Optimize a child subtree under `RequiredProps::any(workers)` and return its full
     /// [`PhysWinner`].
-    pub(super) fn optimize_any_winner(
+    pub(crate) fn optimize_any_winner(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -695,7 +695,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     /// Plan a subtree with `workers = 1` (e.g., `OrderedProducer` for ASOF non-unique build),
     /// returning both the physical plan and its cumulative [`PhysicalCost`].
-    pub(super) fn plan_single_worker_subtree(
+    pub(crate) fn plan_single_worker_subtree(
         &mut self,
         logical: &LogicalPlan,
     ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
@@ -710,7 +710,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     /// definitions referenced by `logical` into a self-contained local `WithCtes` with
     /// fresh synthetic IDs so `OrderedProducer` never forces sibling CTEs or the outer
     /// query onto a single worker.
-    pub(super) fn plan_single_worker_subtree_in_scope(
+    pub(crate) fn plan_single_worker_subtree_in_scope(
         &mut self,
         logical: &LogicalPlan,
     ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
@@ -775,11 +775,11 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     }
 
     /// Returns `true` when `cte_id` is currently bound as pre-broadcast in `cte_env`.
-    pub(super) fn is_broadcast_cte(&self, cte_env: CteEnvId, cte_id: u64) -> bool {
+    pub(crate) fn is_broadcast_cte(&self, cte_env: CteEnvId, cte_id: u64) -> bool {
         self.cte_envs.is_broadcast(cte_env, cte_id)
     }
 
-    pub(super) fn plan_broadcast_join_winner(
+    pub(crate) fn plan_broadcast_join_winner(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -794,7 +794,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     /// Price a soft preference against the parent's possible savings. The
     /// winner's cumulative cost excludes any hypothetical parent exchange.
-    pub(super) fn plan_soft_pref_winner(
+    pub(crate) fn plan_soft_pref_winner(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -847,7 +847,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         }
     }
 
-    pub(super) fn record_candidates_trace(
+    pub(crate) fn record_candidates_trace(
         &mut self,
         candidates: &[OperatorCandidate],
         best_idx: usize,
@@ -872,7 +872,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     }
 
     /// Look up a cached multi-key grouped join input winner in `PlanMemo`-backed search state.
-    pub(super) fn cached_join_input(
+    pub(crate) fn cached_join_input(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
@@ -887,7 +887,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     /// Cache a chosen grouped join input winner under its `(PlanId, ScopeId, ReqPropsId,
     /// CteEnvId)`.
-    pub(super) fn remember_join_input(
+    pub(crate) fn remember_join_input(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,

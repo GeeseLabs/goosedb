@@ -22,19 +22,19 @@ use goose_ir::combine_conjunction;
 use goose_ir::recursion::RecursiveCte;
 use goose_ir::recursion::working_table_id;
 
-use super::PhysicalCteDef;
-use super::PhysicalPlan;
-use super::PhysicalPlanner;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::error::ExecError;
+use crate::planner::PhysicalCteDef;
+use crate::planner::PhysicalPlan;
+use crate::planner::PhysicalPlanner;
 
 impl PhysicalPlanner<'_> {
     /// Defines `recursive` around `plan`, whose opaque scans become references to them.
     ///
     /// An iteration needs every row of the previous one, so a distributed query runs the whole
     /// fixpoint as one single-worker stage and exchanges only the finished relation.
-    pub(super) fn attach_recursive_unions(
+    pub(crate) fn attach_recursive_unions(
         &self,
         mut plan: PhysicalPlan,
         recursive: Vec<RecursiveCte>,

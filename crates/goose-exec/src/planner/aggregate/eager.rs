@@ -39,15 +39,15 @@ use goose_ir::stats::reduction::unfiltered_dimension;
 use goose_ir::transform_expr_up;
 use goose_vector::TableSource;
 
-pub(in crate::planner) use super::dual_split::DualSplitAgg;
-pub(in crate::planner) use super::dual_split::DualSplitJoin;
-use super::dual_split::side_key_ndv;
-pub(in crate::planner) use super::dual_split::try_dual_side_split;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::CostProfile;
 use crate::planner::PhysicalPlan;
+pub(crate) use crate::planner::aggregate::dual_split::DualSplitAgg;
+pub(crate) use crate::planner::aggregate::dual_split::DualSplitJoin;
+use crate::planner::aggregate::dual_split::side_key_ndv;
+pub(crate) use crate::planner::aggregate::dual_split::try_dual_side_split;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
 use crate::planner::cardinality::selectivity;
@@ -57,11 +57,11 @@ use crate::planner::properties::inline_projection;
 
 /// Shared catalog, statistics, cost profile, and memory budget for eager pre-aggregation.
 #[derive(Clone, Copy)]
-pub(in crate::planner) struct EagerCostCtx<'a> {
-    pub(in crate::planner) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    pub(in crate::planner) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
-    pub(in crate::planner) profile: CostProfile,
-    pub(in crate::planner) memory_limit: Option<usize>,
+pub(crate) struct EagerCostCtx<'a> {
+    pub(crate) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    pub(crate) profile: CostProfile,
+    pub(crate) memory_limit: Option<usize>,
 }
 
 /// Express the physical cost profile in the units of the shared reduction estimate.
@@ -161,7 +161,9 @@ fn expand(
             let states = p.schema().fields[keys.len()..].to_vec();
             (p, states)
         }
-        None => super::partial((**input).clone(), keys, &translated, Some(schema))?,
+        None => {
+            crate::planner::aggregate::partial((**input).clone(), keys, &translated, Some(schema))?
+        }
     };
     let sets = projections
         .iter()
@@ -202,7 +204,7 @@ fn expand(
 }
 
 // Moving a scalar expression below the join also changes its available bindings.
-pub(super) fn total_argument(
+pub(crate) fn total_argument(
     expr: &Expr,
     fact_schema: &Schema,
     bounds: Option<(bool, Option<goose_ir::properties::ColBound<'_>>)>,
@@ -293,7 +295,7 @@ fn conditional_parts<'a>(
     Some((pred, value, null_else))
 }
 
-pub(super) fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
+pub(crate) fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
     Expr::Aggregate {
         func,
         args,
@@ -330,7 +332,7 @@ pub fn join(
     )
 }
 
-pub(super) fn join_with_cost(
+pub(crate) fn join_with_cost(
     input: &PhysicalPlan,
     groups: &[Expr],
     args: &[Expr],
@@ -923,8 +925,12 @@ pub(super) fn join_with_cost(
                 _ => None,
             };
             if let Some((input, partitioning)) = exchange {
-                let (p, states) =
-                    super::partial((**input).clone(), keys, &partials, Some(&reserved))?;
+                let (p, states) = crate::planner::aggregate::partial(
+                    (**input).clone(),
+                    keys,
+                    &partials,
+                    Some(&reserved),
+                )?;
                 (
                     PhysicalPlan::Exchange {
                         input: Box::new(p),
@@ -933,7 +939,12 @@ pub(super) fn join_with_cost(
                     states,
                 )
             } else {
-                super::partial((**fact).clone(), keys, &partials, Some(&reserved))?
+                crate::planner::aggregate::partial(
+                    (**fact).clone(),
+                    keys,
+                    &partials,
+                    Some(&reserved),
+                )?
             }
         }
         None => return Ok(None),

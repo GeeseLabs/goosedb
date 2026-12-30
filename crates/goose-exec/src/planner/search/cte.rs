@@ -34,15 +34,6 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::memo::ScopeId;
 
-use super::CteBinding;
-use super::CteEnvId;
-use super::HashPreference;
-use super::NodeSearchReq;
-use super::PhysWinner;
-use super::PhysicalSearchEngine;
-use super::RawCandidate;
-use super::trace::CandidateStatus;
-use super::trace::PhysicalCandidateTrace;
 use crate::config::JoinDistribution;
 use crate::error::ExecError;
 use crate::operators::hash_join::emits_build_after_probe;
@@ -56,6 +47,15 @@ use crate::planner::properties::DeliveredProps;
 use crate::planner::properties::EnforceAction;
 use crate::planner::properties::RequiredProps;
 use crate::planner::properties::derive_delivered;
+use crate::planner::search::CteBinding;
+use crate::planner::search::CteEnvId;
+use crate::planner::search::HashPreference;
+use crate::planner::search::NodeSearchReq;
+use crate::planner::search::PhysWinner;
+use crate::planner::search::PhysicalSearchEngine;
+use crate::planner::search::RawCandidate;
+use crate::planner::search::trace::CandidateStatus;
+use crate::planner::search::trace::PhysicalCandidateTrace;
 use crate::planner::size;
 
 /// Maximum number of `Hash(slots)` candidates explored per CTE definition.
@@ -136,7 +136,7 @@ struct CteTrialCtx<'a> {
 
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
-    pub(super) fn search_with_ctes_unified(
+    pub(crate) fn search_with_ctes_unified(
         &mut self,
         logical: &LogicalPlan,
         ctes: &[goose_ir::CteDef],

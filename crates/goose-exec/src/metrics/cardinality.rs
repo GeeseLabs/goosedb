@@ -24,11 +24,11 @@ use goose_ir::stats::Estimate;
 use goose_ir::stats::cardinality::LogicalCardinalities;
 use goose_ir::stats::cardinality::profile_cardinalities;
 
-use super::ExecutionProfile;
-use super::ExecutionProfileNode;
-use super::ProfileHashAggMode;
-use super::ProfileOperatorKind;
-use super::ProfileOperatorKind as K;
+use crate::metrics::ExecutionProfile;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::ProfileHashAggMode;
+use crate::metrics::ProfileOperatorKind;
+use crate::metrics::ProfileOperatorKind as K;
 use crate::planner::ScanPruning;
 
 /// Compare actual and estimated rows only when the operator and its input relations
@@ -293,7 +293,8 @@ impl CardinalityProfile {
         // TEXT profiles retain the recorded operator names, including execution IDs.
         // JSON exposes CTE references as attributes with document-local labels.
         let labels = (format == ExplainFormat::Json).then(Default::default);
-        let mut root = super::analysis_tree::build(profile, &by_node, verbose, &mut scans, labels);
+        let mut root =
+            crate::metrics::analysis_tree::build(profile, &by_node, verbose, &mut scans, labels);
         root.metric("bound_violations", summary.bound_violations);
         root.metric(
             "max_q_error",
@@ -319,7 +320,10 @@ impl CardinalityProfile {
         &mut self,
         profile: &ExecutionProfile,
         pruning: &ScanPruning<'_>,
-    ) -> (CardinalitySummary, super::analysis_tree::Estimates<'_>) {
+    ) -> (
+        CardinalitySummary,
+        crate::metrics::analysis_tree::Estimates<'_>,
+    ) {
         let mut records = Vec::new();
         let mut counts = HashMap::new();
         if let Some(root) = &profile.root {

@@ -18,12 +18,12 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Partitioning;
 
-use super::PhysicalLayout;
-use super::delivered_distribution;
-use super::exchange;
-use super::layout::typed_keys;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::delivered_distribution;
+use crate::planner::properties::exchange;
+use crate::planner::properties::layout::typed_keys;
 use crate::planner::size;
 
 impl PhysicalLayout {
@@ -254,7 +254,7 @@ impl JoinAlignment {
         }
     }
 
-    pub(in crate::planner) fn shuffle_bytes(&self, lbytes: u64, rbytes: u64) -> u64 {
+    pub(crate) fn shuffle_bytes(&self, lbytes: u64, rbytes: u64) -> u64 {
         self.left
             .as_ref()
             .map_or(0, |_| lbytes)

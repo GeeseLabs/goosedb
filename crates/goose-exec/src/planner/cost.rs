@@ -16,7 +16,7 @@
 
 pub(crate) mod cardinality;
 pub mod profile;
-pub(super) mod scan_work;
+pub(crate) mod scan_work;
 pub(crate) mod size;
 
 use std::fmt;

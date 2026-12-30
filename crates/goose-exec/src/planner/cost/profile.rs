@@ -37,7 +37,7 @@
 pub use goose_ir::stats::COST_SCALE_MILLI;
 use goose_ir::stats::ExchangeWeights;
 
-use super::PhysicalCost;
+use crate::planner::cost::PhysicalCost;
 
 /// Unified scalar cost weight converting wire exchange bytes to baseline scan-work units.
 ///
@@ -116,7 +116,7 @@ impl Default for CostProfile {
 
 impl CostProfile {
     /// Streaming lookup work per probe row in the local orientation heuristic.
-    pub(in crate::planner) const PROBE_ROW_BYTES: f64 = 16.0;
+    pub(crate) const PROBE_ROW_BYTES: f64 = 16.0;
 
     /// Multiply `bytes` by a fixed-point milli-unit weight (`weight_milli / 1_000`) without
     /// overflow, preserving non-zero work for non-zero inputs with non-zero weight.

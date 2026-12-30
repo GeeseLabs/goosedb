@@ -27,18 +27,18 @@ use crate::planner::PhysicalCteDef;
 use crate::planner::PhysicalPlan;
 use crate::planner::size;
 
-pub(in crate::planner) struct RollupWindowHint {
-    pub(in crate::planner) local_win: WindowExpr,
-    pub(in crate::planner) limit: usize,
+pub(crate) struct RollupWindowHint {
+    pub(crate) local_win: WindowExpr,
+    pub(crate) limit: usize,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RollupContext<'a> {
-    pub(super) logical_input: &'a LogicalPlan,
-    pub(super) logical_groups: &'a [Expr],
-    pub(super) default_groups: &'a [Vec<ScalarValue>],
-    pub(super) schema: &'a Schema,
-    pub(super) num_workers: usize,
+pub(crate) struct RollupContext<'a> {
+    pub(crate) logical_input: &'a LogicalPlan,
+    pub(crate) logical_groups: &'a [Expr],
+    pub(crate) default_groups: &'a [Vec<ScalarValue>],
+    pub(crate) schema: &'a Schema,
+    pub(crate) num_workers: usize,
 }
 
 /// Split a distributed prefix-chain `ROLLUP(k_0, ..., k_{m-1})` at a balanced
@@ -50,12 +50,12 @@ pub(super) struct RollupContext<'a> {
 ///   or `HashAgg(Final)` re-hashing;
 /// - only the tiny upper levels `(m-p+1)..=m` run `RollupPartial -> Exchange -> Final` from the
 ///   same local shared CTE of the level-0 partial aggregate.
-pub(super) enum RollupSplit {
+pub(crate) enum RollupSplit {
     Split(PhysicalPlan),
     Unchanged(PhysicalPlan),
 }
 
-pub(super) enum PrunedRollup {
+pub(crate) enum PrunedRollup {
     Pruned {
         plan: PhysicalPlan,
         stage6_positions: Option<Vec<usize>>,
@@ -219,7 +219,7 @@ fn choose_rollup_split_prefix(
 /// streaming complete lower levels (`0..split_at`) through `RankPrefix` directly into
 /// compact partial-state rows while cascading tiny upper levels (`split_at..`) raw to
 /// the downstream `HashAgg(Final)`.
-pub(super) fn try_build_pruned_distributed_rollup(
+pub(crate) fn try_build_pruned_distributed_rollup(
     stream: PhysicalPlan,
     ctx: RollupContext<'_>,
     sizes: &size::PlanSizer,
@@ -326,7 +326,7 @@ pub(super) fn try_build_pruned_distributed_rollup(
     }
 }
 
-pub(super) fn try_split_distributed_rollup(
+pub(crate) fn try_split_distributed_rollup(
     stream: PhysicalPlan,
     ctx: RollupContext<'_>,
     cte_id: u64,

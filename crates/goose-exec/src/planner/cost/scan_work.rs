@@ -39,8 +39,8 @@ use goose_ir::stats::cardinality as rows;
 use goose_vector::BloomFilter;
 use goose_vector::TableSource;
 
-use super::cardinality;
-use super::size::PlanSizer;
+use crate::planner::cost::cardinality;
+use crate::planner::cost::size::PlanSizer;
 use crate::planner::estimate_scan_work_with_stats;
 
 /// Below this spread a storage unit holds a narrow slice of the key domain, so probe rows do not

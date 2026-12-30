@@ -25,14 +25,14 @@ use goose_ir::properties::column_slot as column_index;
 use goose_ir::properties::physical_cte_replay_slots;
 use goose_ir::properties::resolved_col_ref;
 
-use super::PhysicalLayout;
-use super::join_input_slots;
-use super::keys::row_partitioning;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan as P;
 use crate::planner::hash_or_single_partitioning;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::join_input_slots;
+use crate::planner::properties::keys::row_partitioning;
 
-type TypedKeys = Vec<(Expr, DataType)>;
+pub(crate) type TypedKeys = Vec<(Expr, DataType)>;
 
 fn canonical_column(schema: &Schema, index: usize) -> Option<Expr> {
     let field = schema.fields.get(index)?;
@@ -44,7 +44,7 @@ fn canonical_column(schema: &Schema, index: usize) -> Option<Expr> {
     (column_index(&expr, schema) == Some(index)).then_some(expr)
 }
 
-pub(super) fn typed_keys(exprs: &[Expr], schema: &Schema) -> Option<TypedKeys> {
+pub(crate) fn typed_keys(exprs: &[Expr], schema: &Schema) -> Option<TypedKeys> {
     exprs
         .iter()
         .map(|e| {
@@ -61,7 +61,7 @@ pub(super) fn typed_keys(exprs: &[Expr], schema: &Schema) -> Option<TypedKeys> {
 }
 
 /// Substitute each unambiguous input column or discard the entire expression.
-pub(in crate::planner) fn remap_columns(
+pub(crate) fn remap_columns(
     key: Expr,
     source: &Schema,
     mut output: impl FnMut(usize) -> Option<Expr>,
@@ -78,24 +78,20 @@ pub(in crate::planner) fn remap_columns(
 }
 
 /// Substitute an output column only when its binding picks one projection slot.
-pub(in crate::planner) fn inline_projection(
-    expr: Expr,
-    schema: &Schema,
-    columns: &[Expr],
-) -> Option<Expr> {
+pub(crate) fn inline_projection(expr: Expr, schema: &Schema, columns: &[Expr]) -> Option<Expr> {
     remap_columns(expr, schema, |slot| columns.get(slot).cloned())
 }
 
 /// Inverse of the replay mapping. Every column in a key must resolve to
 /// exactly one typed output, including columns nested under CAST or arithmetic.
-pub(super) struct CteReplay<'a> {
+pub(crate) struct CteReplay<'a> {
     producer: &'a Schema,
     consumer: &'a Schema,
     outputs: Vec<Option<usize>>,
 }
 
 impl<'a> CteReplay<'a> {
-    pub(super) fn new(producer: &'a Schema, consumer: &'a Schema) -> Self {
+    pub(crate) fn new(producer: &'a Schema, consumer: &'a Schema) -> Self {
         let mut outputs = vec![None; producer.len()];
         for (out, source) in physical_cte_replay_slots(producer, consumer)
             .into_iter()
@@ -112,14 +108,14 @@ impl<'a> CteReplay<'a> {
         }
     }
 
-    pub(super) fn key(&self, key: Expr) -> Option<Expr> {
+    pub(crate) fn key(&self, key: Expr) -> Option<Expr> {
         remap_columns(key, self.producer, |i| {
             resolved_col_ref(self.consumer, self.outputs[i]?)
         })
     }
 }
 
-pub(in crate::planner) fn remap_cte_partitioning(
+pub(crate) fn remap_cte_partitioning(
     producer: &Schema,
     part: &Partitioning,
     consumer: &Schema,

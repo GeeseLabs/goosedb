@@ -30,14 +30,14 @@ use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::hash::TableMap;
 
-use super::filter::CompiledFilter;
-use super::matchers::CompiledInSet;
-use super::matchers::CompiledShortPrefix;
-use super::prepare;
 use crate::ExecError;
+use crate::expr_compile::filter::CompiledFilter;
+use crate::expr_compile::matchers::CompiledInSet;
+use crate::expr_compile::matchers::CompiledShortPrefix;
+use crate::expr_compile::prepare;
 
-pub(super) type NodeId = usize;
-pub(super) type Block = Arc<DagBlock>;
+pub(crate) type NodeId = usize;
+pub(crate) type Block = Arc<DagBlock>;
 pub type Binary = &'static BinaryOpEntry;
 pub type Unary = &'static UnaryOpEntry;
 pub type Scalar = &'static ScalarFuncEntry;
@@ -167,7 +167,7 @@ impl fmt::Debug for DagBlock {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CompileOptions {
+pub(crate) struct CompileOptions {
     pub trust_decimal_precision: bool,
     #[cfg(feature = "test-utils")]
     pub specialize: bool,
@@ -184,7 +184,7 @@ impl Default for CompileOptions {
 }
 
 impl CompileOptions {
-    pub(super) fn untrusted_decimals() -> Self {
+    pub(crate) fn untrusted_decimals() -> Self {
         Self {
             trust_decimal_precision: false,
             #[cfg(feature = "test-utils")]
@@ -193,7 +193,7 @@ impl CompileOptions {
     }
 
     #[cfg(feature = "test-utils")]
-    pub(super) fn unspecialized() -> Self {
+    pub(crate) fn unspecialized() -> Self {
         Self {
             trust_decimal_precision: false,
             specialize: false,
@@ -213,7 +213,7 @@ impl CompileOptions {
 }
 
 impl DagBlock {
-    pub(super) fn schedule_bytes(&self) -> usize {
+    pub(crate) fn schedule_bytes(&self) -> usize {
         size_of::<Self>()
             + self.nodes.capacity() * size_of::<DagNode>()
             + (self.outputs.capacity()
@@ -280,7 +280,7 @@ impl DagBlock {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn has_matchers(&self) -> bool {
+    pub(crate) fn has_matchers(&self) -> bool {
         self.nodes.iter().any(|node| match node.op.as_ref() {
             Op::LiteralIn(_)
             | Op::ShortPrefixIn(_, _)
@@ -302,7 +302,7 @@ impl DagBlock {
         })
     }
 
-    pub(super) fn compile_with_options(
+    pub(crate) fn compile_with_options(
         exprs: &[Expr],
         schema: &Schema,
         options: CompileOptions,

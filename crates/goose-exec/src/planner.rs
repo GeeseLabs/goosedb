@@ -20,13 +20,13 @@
 //! preparation run once on the selected plan.
 
 pub(crate) mod aggregate;
-mod cost;
+pub(crate) mod cost;
 pub(crate) mod filter_lineage;
-mod join;
-mod physical;
+pub(crate) mod join;
+pub(crate) mod physical;
 pub(crate) mod properties;
 pub(crate) mod prune;
-mod recursive;
+pub(crate) mod recursive;
 pub(crate) mod search;
 
 use std::collections::HashMap;
@@ -160,7 +160,6 @@ impl<'a> PhysicalPlanner<'a> {
 
     /// Explain the alternatives considered by the same search used for execution.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn explain_for_workers(
         &self,
         logical: &LogicalPlan,
@@ -228,7 +227,6 @@ impl<'a> PhysicalPlanner<'a> {
 
     /// Plan the query and capture the structured, human-readable [`PhysicalPlannerTrace`].
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn plan_with_trace(
         &self,
         logical: &LogicalPlan,
@@ -240,7 +238,6 @@ impl<'a> PhysicalPlanner<'a> {
 
     /// Plan the query with a caller-supplied `PlanMemo` and return the [`PhysicalPlannerTrace`].
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn plan_with_memo_and_trace(
         &self,
         logical: &LogicalPlan,

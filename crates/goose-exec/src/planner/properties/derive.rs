@@ -23,15 +23,15 @@ use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
 
-use super::DeliveredDist;
-use super::DeliveredProps;
-use super::OrderKeyProp;
-use super::PropKey;
-use super::expand_equiv_class;
-use super::hash_types_compatible;
-use super::layout::CteReplay;
 use crate::planner::PhysicalPlan as P;
 use crate::planner::PhysicalPlan;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::PropKey;
+use crate::planner::properties::expand_equiv_class;
+use crate::planner::properties::hash_types_compatible;
+use crate::planner::properties::layout::CteReplay;
 
 /// Mapping from `cte_id` to `(cte_def_schema, delivered_props)` for CTE property propagation.
 pub type CteDeliveredMap = HashMap<u64, (Schema, DeliveredProps)>;
@@ -119,7 +119,7 @@ pub fn remap_delivered_by_position(
 }
 
 /// The memo and the verifier must follow the same columns as a materialized read.
-pub(in crate::planner) fn remap_cte_delivered(
+pub(crate) fn remap_cte_delivered(
     delivered: &DeliveredProps,
     producer: &Schema,
     consumer: &Schema,
@@ -343,11 +343,12 @@ fn derive_delivered_core(
                 .unwrap_or_else(|| DeliveredProps::any(workers));
             let single = workers == 1 || matches!(child.dist, DeliveredDist::Single);
             let input_schema = input.schema_ref();
-            let order = super::ordering::window_order(window_exprs, *partial, single)
-                .unwrap_or_default()
-                .iter()
-                .map(|e| OrderKeyProp::from_sort_expr(e, &input_schema))
-                .collect();
+            let order =
+                crate::planner::properties::ordering::window_order(window_exprs, *partial, single)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| OrderKeyProp::from_sort_expr(e, &input_schema))
+                    .collect();
             DeliveredProps {
                 workers,
                 dist: child.dist,

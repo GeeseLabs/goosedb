@@ -33,16 +33,16 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
-use super::case;
-use super::dag::DagBlock;
-use super::dag::DagNode;
-use super::dag::Op;
-use super::dag::binary as lookup_binary;
-use super::prepare::resolve_active;
 use crate::ExecError;
+use crate::expr_compile::case;
+use crate::expr_compile::dag::DagBlock;
+use crate::expr_compile::dag::DagNode;
+use crate::expr_compile::dag::Op;
+use crate::expr_compile::dag::binary as lookup_binary;
+use crate::expr_compile::prepare::resolve_active;
 
 pub type Value = Vector;
-pub(super) type Mask<'a> = Option<&'a SelectivityVector>;
+pub(crate) type Mask<'a> = Option<&'a SelectivityVector>;
 
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
@@ -52,12 +52,12 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    pub(super) fn index(self, slot: usize) -> usize {
+    pub(crate) fn index(self, slot: usize) -> usize {
         self.slots
             .map_or(slot, |s| s.binary_search(&slot).expect("projected slot"))
     }
 
-    pub(super) fn column(self, slot: usize) -> &'a Value {
+    pub(crate) fn column(self, slot: usize) -> &'a Value {
         self.batch.column(self.index(slot))
     }
 }
@@ -253,20 +253,20 @@ pub fn scalar(
     Ok(out)
 }
 
-pub(super) struct EvalRollback {
-    pub(super) mark: usize,
-    pub(super) armed: bool,
+pub(crate) struct EvalRollback {
+    pub(crate) mark: usize,
+    pub(crate) armed: bool,
 }
 
 impl EvalRollback {
-    pub(super) fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self {
             mark: goose_vector::eval_memory::held_bytes(),
             armed: goose_vector::eval_memory::is_active(),
         }
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -486,7 +486,7 @@ impl DagBlock {
         result
     }
 
-    pub(super) fn one(
+    pub(crate) fn one(
         &self,
         batch: &RowVector,
         active: Mask<'_>,
@@ -506,7 +506,7 @@ impl DagBlock {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn run(
+    pub(crate) fn run(
         &self,
         frame: Frame<'_>,
         active: Mask<'_>,
@@ -586,7 +586,7 @@ impl DagBlock {
         Ok(outputs)
     }
 
-    pub(super) fn on_rows(&self, frame: Frame<'_>, rows: &[u32]) -> exn::Result<Value, ExecError> {
+    pub(crate) fn on_rows(&self, frame: Frame<'_>, rows: &[u32]) -> exn::Result<Value, ExecError> {
         if rows.len() == frame.batch.num_rows {
             return self.value(frame, None);
         }
@@ -1171,7 +1171,7 @@ fn dynamic_in(args: &[Value], negated: bool, active: Mask<'_>, n: usize) -> Vect
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .expect("validated mask");
     }
-    super::matchers::boolean(n, |r| {
+    crate::expr_compile::matchers::boolean(n, |r| {
         if active.is_some_and(|a| !a.is_selected(r)) || args[0].is_null(r) {
             return None;
         }

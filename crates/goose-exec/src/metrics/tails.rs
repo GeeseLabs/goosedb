@@ -50,7 +50,7 @@ pub struct Distribution {
     storage: DistStorage,
     pub n: u64,
     pub max: u64,
-    pub(super) sum: u128,
+    pub(crate) sum: u128,
 }
 
 impl Distribution {
