@@ -29,7 +29,7 @@ const ENVELOPE_START: &str = "\u{1}goose-io-error:";
 const ENVELOPE_END: char = '\u{2}';
 
 #[derive(Debug)]
-pub(super) struct IoErrBridge {
+pub(crate) struct IoErrBridge {
     code: ErrorCode,
     message: String,
 }
@@ -47,7 +47,7 @@ impl fmt::Display for IoErrBridge {
 
 impl std::error::Error for IoErrBridge {}
 
-pub(in crate::iceberg) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
+pub(crate) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
     anyhow::Error::new(IoErrBridge {
         code: err.code,
         message: err.message.replace(['\u{1}', ENVELOPE_END], ""),
@@ -55,7 +55,7 @@ pub(in crate::iceberg) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error 
 }
 
 /// Removes every envelope from `text` and returns the code of the first one.
-pub(super) fn open_envelopes(text: &str) -> (Option<ErrorCode>, String) {
+pub(crate) fn open_envelopes(text: &str) -> (Option<ErrorCode>, String) {
     let mut code = None;
     let mut message = String::with_capacity(text.len());
     let mut rest = text;
@@ -73,7 +73,7 @@ pub(super) fn open_envelopes(text: &str) -> (Option<ErrorCode>, String) {
     (code, message.replace(['\u{1}', ENVELOPE_END], ""))
 }
 
-pub(super) fn is_catalog_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_catalog_error(err: &anyhow::Error) -> bool {
     err.is::<DurabilityUncertain>()
         || err
             .chain()
@@ -114,7 +114,7 @@ pub(crate) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoErro
     )))
 }
 
-pub(super) fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
+pub(crate) fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
     let mut mapped = if err.is::<DurabilityUncertain>() {
         IoError::commit_unknown(format!("{err:#}"))
     } else if let Some(cas) = err

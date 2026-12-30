@@ -30,7 +30,7 @@ pub(crate) use commit::S3CasCommit;
 pub(crate) use commit::goose_metadata;
 pub(crate) use commit::pinned_write_metadata;
 pub(crate) use errors::ensure_commit_unknown;
-pub(super) use errors::io_to_anyhow;
+pub(crate) use errors::io_to_anyhow;
 use errors::is_catalog_error;
 use errors::is_namespace_already_exists;
 use errors::map_cas_error;
@@ -62,11 +62,11 @@ use store::json_str;
 pub use store::retry_windows_transient_op;
 pub use views_and_registration::GenericTableRegistration;
 
-use super::metadata::IcebergTableMetadata;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::run_io;
 
 /// Identifies a table inside an `iceberg` catalog for maintenance commits.
@@ -250,7 +250,7 @@ impl S3CasCatalogAdapter {
                 if let Ok(used) = entry.location()
                     && crate::same_storage_location(&used, &location)
                 {
-                    let suffix = super::writer::prepare::new_table_uuid();
+                    let suffix = crate::iceberg::writer::prepare::new_table_uuid();
                     return Ok(format!("{location}-{suffix}"));
                 }
             }
@@ -403,7 +403,7 @@ impl S3CasCatalogAdapter {
         self.with_cas_err(|inner| inner.drop_namespace(&ns))
     }
 
-    pub(super) fn pointer_write_count(&self, ident: &TableIdent) -> u64 {
+    pub(crate) fn pointer_write_count(&self, ident: &TableIdent) -> u64 {
         let Ok(relative) = self.encoded_table_relative_path(ident) else {
             return 0;
         };

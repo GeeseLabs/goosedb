@@ -30,10 +30,10 @@ use goose_vector::FlatVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
-use super::TrackedFile;
-use super::eq_delete_applies;
-use super::pos_delete_applies;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::eq_delete_applies;
+use crate::iceberg::reader::pos_delete_applies;
 use crate::local_io::IoMemoryCharge;
 
 mod decode;
@@ -44,12 +44,12 @@ pub use equality::BoundEqualityDelete;
 pub use equality::EqualityDeleteSet;
 use equality::collapse_file_equality_deletes;
 
-pub(super) type PosDeleteMap = HashMap<String, Arc<RoaringTreemap>>;
-pub(super) type EqDeleteMap = HashMap<String, Arc<Vec<Arc<EqualityDeleteSet>>>>;
+pub(crate) type PosDeleteMap = HashMap<String, Arc<RoaringTreemap>>;
+pub(crate) type EqDeleteMap = HashMap<String, Arc<Vec<Arc<EqualityDeleteSet>>>>;
 
-pub(super) struct ResolvedDeletes {
-    pub(super) pos: PosDeleteMap,
-    pub(super) eq: EqDeleteMap,
+pub(crate) struct ResolvedDeletes {
+    pub(crate) pos: PosDeleteMap,
+    pub(crate) eq: EqDeleteMap,
 }
 
 /// Canonical equality-delete key value supporting `Eq` + `Hash` across all Goose scalar
@@ -143,7 +143,7 @@ impl<'a> EqKeyValue<'a> {
         }
     }
 
-    pub(super) fn from_scalar(sv: &ScalarValue) -> Self {
+    pub(crate) fn from_scalar(sv: &ScalarValue) -> Self {
         match sv {
             ScalarValue::Decimal128(v, _, s) => Self::Decimal(goose_ir::decimal::normalize(*v, *s)),
             ScalarValue::Null(_) => Self::Null,
@@ -179,7 +179,7 @@ impl CanonicalPartitionValue {
         Self::Float64(canonical_f64_bits(value))
     }
 
-    pub(super) fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {
+    pub(crate) fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {
         match value {
             None => Self::None,
             Some(ScalarValue::Int32(n)) => Self::Int64(i64::from(*n)),
@@ -208,7 +208,7 @@ pub fn partition_bucket_key(
 /// Partition- and sequence-number-indexed lookup over surviving data files so
 /// matching `D` delete files against `F` surviving data files runs in `O(D + F)`
 /// instead of `O(D * F)`.
-pub(super) struct SurvivingDataIndex<'a> {
+pub(crate) struct SurvivingDataIndex<'a> {
     files: &'a [(String, &'a TrackedFile)],
     by_spec_partition: HashMap<PartitionBucketKey, Vec<usize>>,
     by_spec: HashMap<i32, Vec<usize>>,
@@ -216,7 +216,7 @@ pub(super) struct SurvivingDataIndex<'a> {
 }
 
 impl<'a> SurvivingDataIndex<'a> {
-    pub(super) fn new(files: &'a [(String, &'a TrackedFile)]) -> Self {
+    pub(crate) fn new(files: &'a [(String, &'a TrackedFile)]) -> Self {
         let mut by_spec_partition: HashMap<PartitionBucketKey, Vec<usize>> = HashMap::new();
         let mut by_spec: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut all_by_seq: Vec<usize> = (0..files.len()).collect();
@@ -251,7 +251,7 @@ impl<'a> SurvivingDataIndex<'a> {
         }
     }
 
-    pub(super) fn any_pos_delete_applies(
+    pub(crate) fn any_pos_delete_applies(
         &self,
         delete: &TrackedFile,
         excluded_keys: Option<&HashSet<String>>,
@@ -306,7 +306,7 @@ impl<'a> SurvivingDataIndex<'a> {
         &bucket[..end]
     }
 
-    pub(super) fn any_eq_delete_applies(
+    pub(crate) fn any_eq_delete_applies(
         &self,
         delete: &TrackedFile,
         partition_specs: &HashMap<i32, PartitionSpec>,
@@ -316,7 +316,7 @@ impl<'a> SurvivingDataIndex<'a> {
             .any(|&idx| eq_delete_applies(delete, self.files[idx].1, partition_specs))
     }
 
-    pub(super) fn matching_eq_delete_keys(
+    pub(crate) fn matching_eq_delete_keys(
         &self,
         delete: &TrackedFile,
         partition_specs: &HashMap<i32, PartitionSpec>,
@@ -330,18 +330,18 @@ impl<'a> SurvivingDataIndex<'a> {
 }
 
 /// Maximum retained decoded delete-set bytes per `IcebergTableSource`.
-pub(super) const MAX_DELETE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DELETE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum retained decoded delete-set entries per `IcebergTableSource`.
 const MAX_DELETE_CACHE_ENTRIES: usize = 1024;
 /// Check `ContainerMemory` every N rows during delete-file decoding.
-pub(super) const DELETE_DECODE_CHARGE_STRIDE: usize = 4096;
+pub(crate) const DELETE_DECODE_CHARGE_STRIDE: usize = 4096;
 
-pub(super) fn estimate_roaring_bytes(bm: &RoaringTreemap) -> usize {
+pub(crate) fn estimate_roaring_bytes(bm: &RoaringTreemap) -> usize {
     bm.serialized_size()
         .max(std::mem::size_of::<RoaringTreemap>())
 }
 
-pub(super) fn estimate_pos_delete_map_bytes(map: &HashMap<String, RoaringTreemap>) -> usize {
+pub(crate) fn estimate_pos_delete_map_bytes(map: &HashMap<String, RoaringTreemap>) -> usize {
     let mut total =
         map.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<RoaringTreemap>());
     for (k, v) in map {
@@ -380,7 +380,7 @@ impl ResidentDelete {
 ///
 /// Live scans deduplicate via `Weak::upgrade()`, while resident retention is capped by both
 /// entry count and estimated byte budget (and metered against `ContainerMemory`).
-pub(super) struct LazyDeleteCache {
+pub(crate) struct LazyDeleteCache {
     dv_bitmaps: HashMap<(String, i64, i64), Weak<RoaringTreemap>>,
     pos_delete_files: HashMap<String, Weak<HashMap<String, RoaringTreemap>>>,
     eq_delete_files: HashMap<(String, Vec<i32>), Weak<EqualityDeleteSet>>,
