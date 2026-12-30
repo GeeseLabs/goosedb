@@ -224,7 +224,20 @@ impl RestTable {
             }
             return Ok(String::new());
         }
-        match self.stage_in_namespace(None, create_namespace) {
+        let staged = match self.stage(None) {
+            Err(error) if error.code == ErrorCode::TableNotFound => {
+                if !create_namespace {
+                    return Err(error.raise(IoError::table_not_found(format!(
+                        "Iceberg REST namespace '{}' does not exist",
+                        self.namespace.join(".")
+                    ))));
+                }
+                self.ensure_namespace()?;
+                self.stage(None)
+            }
+            staged => staged,
+        };
+        match staged {
             Ok(staged) => Ok(staged.location),
             // Catalogs without staged creation reject the request itself.
             Err(error) if is_rest_stage_create_unsupported(&error) => Ok(String::new()),

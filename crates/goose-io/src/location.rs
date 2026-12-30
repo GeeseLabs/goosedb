@@ -279,16 +279,18 @@ impl DatasetInventory {
                 credentials,
             )?;
         }
-        // A table may also be one object, which is never listed below itself. If both a file at
-        // `root` and entries below `root/` exist, ownership is ambiguous: fail closed.
-        if has_extension(&root, extensions) {
-            let uri = root.clone();
-            if crate::run_io(async move { store.object_exists(&uri).await })? {
-                if !inventory.files.is_empty() || !inventory.dirs.is_empty() {
-                    exn::bail!(unowned());
-                }
-                inventory.files.push(root);
+        // A table may also be one object, which is never listed below itself. Probe the exact
+        // object regardless of extension so an extensionless object sharing a prefix with child
+        // files is rejected as ambiguous rather than partially purged.
+        let uri = root.clone();
+        if crate::run_io(async move { store.object_exists(&uri).await })? {
+            if !inventory.files.is_empty()
+                || !inventory.dirs.is_empty()
+                || !has_extension(&root, extensions)
+            {
+                exn::bail!(unowned());
             }
+            inventory.files.push(root);
         }
         Ok(inventory)
     }

@@ -761,53 +761,78 @@ impl S3CasCatalogAdapter {
         let ident = build_ident(namespace, name)?;
         let (etag, pointer) =
             self.with_table_err(&ident, false, |inner| inner.load_table_pointer(&ident))?;
-        if let CatalogTablePointer::Generic(pointer) = pointer {
-            let loaded = LoadedGenericTable {
-                ident,
-                etag,
-                pointer,
-            };
-            return self
-                .drop_loaded_generic_table_with_outcome(loaded, purge, origin)
-                .map(drop);
-        }
+        let ice_ptr = match pointer {
+            CatalogTablePointer::Generic(pointer) => {
+                let loaded = LoadedGenericTable {
+                    ident,
+                    etag,
+                    pointer,
+                };
+                return self
+                    .drop_loaded_generic_table_with_outcome(loaded, purge, origin)
+                    .map(drop);
+            }
+            CatalogTablePointer::Iceberg(pointer) => pointer,
+        };
         let write_origin = super::ownership::write_origin(origin);
+        let raw_meta = self.with_table_err(&ident, false, |inner| {
+            inner.store().get(&ice_ptr.metadata_location)
+        })?;
+        let metadata = self.with_table_err(&ident, false, |_| TableMetadata::parse(&raw_meta))?;
+        goose_iceberg_catalog::check_managed_table_write(
+            &ident.to_string(),
+            &metadata,
+            &write_origin,
+        )
+        .map_err(|err| super::ownership::catalog_error(&err))?;
+        let mut purge_location_str = None;
         let mut local_purge_dir = None;
-        if let Some(loaded) = self.load_table(namespace, name)? {
-            goose_iceberg_catalog::check_managed_table_write(
-                &ident.to_string(),
-                &loaded.metadata,
-                &write_origin,
-            )
-            .map_err(|err| super::ownership::catalog_error(&err))?;
-            if purge && let Some(loc_str) = loaded.metadata.json()["location"].as_str() {
-                let location = StorageLocation::parse(loc_str)?;
-                // The catalog crate compares spellings, and `s3a://` names the same objects.
-                self.check_not_catalog_metadata(&location)?;
-                if !location.is_remote()
-                    && self.check_warehouse_child(&location).is_ok()
-                    && let Ok(path) = crate::local_path_from_location(location.as_str())
-                    && path.is_dir()
-                {
-                    local_purge_dir = Some(path);
-                }
+        if purge {
+            let loc_str = metadata
+                .json()
+                .get("location")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| IoError::invalid_sql("Missing table location"))?;
+            let location = StorageLocation::parse(loc_str)?;
+            // The catalog crate compares spellings, and `s3a://` names the same objects.
+            self.check_not_catalog_metadata(&location)?;
+            if !location.is_remote()
+                && self.check_warehouse_child(&location).is_ok()
+                && let Ok(path) = crate::local_path_from_location(location.as_str())
+                && path.is_dir()
+            {
+                local_purge_dir = Some(path);
+            }
+            purge_location_str = Some(loc_str.trim_end_matches('/').to_owned());
+        }
+        let relative = self.encoded_table_relative_path(&ident)?;
+        let pointer_path = format!("{}/_catalog/tables/{relative}.json", self.warehouse);
+        match self.inner.store().delete_if_match(&pointer_path, &etag) {
+            Ok(goose_iceberg_catalog::ConditionalWrite::Written { .. }) => {}
+            Ok(goose_iceberg_catalog::ConditionalWrite::PreconditionFailed) => {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Table '{ident}' changed during DROP TABLE"
+                )));
+            }
+            Err(err) => {
+                return Err(map_cas_error(
+                    err.context(goose_iceberg_catalog::DurabilityUncertain),
+                ));
             }
         }
-        let receipt = self.bury(&ident)?;
-        let dropped = self.with_table_err(&ident, false, |inner| {
-            inner.drop_table_with_origin(&ident, purge, &write_origin)
-        });
-        if let Err(err) = dropped {
-            self.rollback_bury(&ident, receipt);
-            return Err(err);
-        }
         if purge {
+            if let Some(table_location) = purge_location_str {
+                let prefix = format!("{table_location}/");
+                let to_delete =
+                    self.with_table_err(&ident, false, |inner| inner.store().list_prefix(&prefix))?;
+                if !to_delete.is_empty() {
+                    let _ = self.inner.store().delete_many(&to_delete);
+                }
+            }
             if let Some(dir) = local_purge_dir {
                 local::remove_table_leftovers(&dir);
             }
             self.cleanup_purged_entry(&ident);
-        } else {
-            self.ensure_buried_if_removed(&ident, receipt);
         }
         Ok(())
     }
@@ -850,22 +875,17 @@ impl S3CasCatalogAdapter {
             )
             .map_err(|err| super::ownership::catalog_error(&err))?;
         }
-        if self.table_exists(to_namespace, to_name)? || self.view_exists(to_namespace, to_name)? {
+        if from != to
+            && (self.table_exists(to_namespace, to_name)?
+                || self.view_exists(to_namespace, to_name)?)
+        {
             exn::bail!(IoError::cas_conflict(format!(
                 "Table or view '{to}' already exists in catalog"
             )));
         }
-        let receipt = self.bury(&from)?;
-        let renamed = match self.with_table_err(&from, false, |inner| {
+        let renamed = self.with_table_err(&from, false, |inner| {
             inner.rename_table_with_origin(&from, &to, &write_origin)
-        }) {
-            Ok(renamed) => renamed,
-            Err(err) => {
-                self.rollback_bury(&from, receipt);
-                return Err(err);
-            }
-        };
-        self.ensure_buried_if_removed(&from, receipt);
+        })?;
         self.unbury_if_unchanged(&to, &renamed.etag);
         Ok(renamed)
     }
@@ -1194,26 +1214,21 @@ impl S3CasCatalogAdapter {
                 origin,
             )?;
         }
-        if self.table_exists(to_namespace, to_name)? || self.view_exists(to_namespace, to_name)? {
+        if from != to
+            && (self.table_exists(to_namespace, to_name)?
+                || self.view_exists(to_namespace, to_name)?)
+        {
             exn::bail!(IoError::cas_conflict(format!(
                 "Table or view '{to}' already exists in catalog"
             )));
         }
-        let receipt = self.bury(&from)?;
-        let renamed = match self.with_cas_err(|inner| {
+        let renamed = self.with_cas_err(|inner| {
             inner.rename_generic_table_with_origin(
                 &from,
                 &to,
                 &crate::governance::write_origin(origin),
             )
-        }) {
-            Ok(renamed) => renamed,
-            Err(err) => {
-                self.rollback_bury(&from, receipt);
-                return Err(err);
-            }
-        };
-        self.ensure_buried_if_removed(&from, receipt);
+        })?;
         self.unbury_if_unchanged(&to, &renamed.etag);
         Ok(renamed)
     }

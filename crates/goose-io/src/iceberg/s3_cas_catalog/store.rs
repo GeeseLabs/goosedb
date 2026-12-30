@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::fs::{self};
 use std::io::ErrorKind;
 use std::io::Write;
@@ -872,6 +873,7 @@ impl LocalFsCasStore {
             }
             etag(bytes)
         } else if let Some(obj) = current {
+            self.ensure_tombstone_before_unlink(key, &path, &obj.bytes)?;
             remove_file_resilient(&path)?;
             crate::local_io::sync_parent_dir(&path)?;
             drop(lock);
@@ -920,6 +922,79 @@ impl LocalFsCasStore {
         }
     }
 
+    /// Creates and fsyncs `.{table}.tombstone` inside the active pointer lock before unlinking
+    /// a local table pointer whose files still exist on disk, closing any crash or delayed-unbury
+    /// window where legacy discovery could resurrect the dropped or renamed table.
+    fn ensure_tombstone_before_unlink(
+        &self,
+        key: &str,
+        path: &Path,
+        pointer_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let Some(tail) = key.strip_prefix(&self.catalog_uri) else {
+            return Ok(());
+        };
+        let Some(table_rel) = tail.strip_prefix("tables/") else {
+            return Ok(());
+        };
+        let Some(rel_stem) = table_rel.strip_suffix(".json") else {
+            return Ok(());
+        };
+        let Some((parent, name)) = path.parent().zip(path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(());
+        };
+        let Some(table) = name.strip_suffix(".json") else {
+            return Ok(());
+        };
+        let table_dir = self.root.join(rel_stem);
+        let data_dir = json_str(pointer_bytes, "metadata_location")
+            .and_then(|loc| crate::local_path_from_location(&loc).ok())
+            .and_then(|p| Some(p.parent()?.parent()?.to_path_buf()))
+            .or_else(|| {
+                json_str(pointer_bytes, "location")
+                    .and_then(|loc| crate::local_path_from_location(&loc).ok())
+            });
+        if !table_dir.exists() && !data_dir.is_some_and(|dir| dir.exists()) {
+            return Ok(());
+        }
+        let tombstone = parent.join(format!(".{table}.tombstone"));
+        let tombstone_uri =
+            crate::iceberg::metadata::path_to_file_uri(&tombstone).map_err(io_to_anyhow)?;
+        self.credentials
+            .location_policy()
+            .check_write_path(&tombstone_uri)
+            .map_err(io_to_anyhow)?;
+        if tombstone.is_symlink() {
+            return Err(io_to_anyhow(
+                IoError::access_denied("Invalid catalog tombstone").into(),
+            ));
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tombstone)
+        {
+            Ok(_) => {
+                crate::local_io::sync_parent_dir(&tombstone)
+                    .map_err(|e| io_to_anyhow(crate::local_access_error(&tombstone, e).into()))?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if tombstone.is_symlink() {
+                    return Err(io_to_anyhow(
+                        IoError::access_denied("Invalid catalog tombstone").into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(io_to_anyhow(
+                    crate::local_access_error(&tombstone, e).into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Unconditionally deletes an object without creating a new `.{name}.lock` sidecar, and
     /// safely sweeps any pre-existing `.{name}.lock` left by older versions under `flock`.
     fn delete_unconditional(&self, key: &str) -> anyhow::Result<()> {
@@ -931,16 +1006,23 @@ impl LocalFsCasStore {
             policy.check_write_path(key).map_err(io_to_anyhow)?;
         }
         let _guard = local_cas_shard_guard(&path);
+        let is_table_pointer = key
+            .strip_prefix(&self.catalog_uri)
+            .and_then(|tail| tail.strip_prefix("tables/"))
+            .is_some_and(|rel| rel.ends_with(".json"));
         let existing_lock_path = path
             .parent()
             .zip(path.file_name().and_then(|n| n.to_str()))
             .map(|(parent, name)| parent.join(format!(".{name}.lock")));
         let existing_lock = match existing_lock_path.as_deref() {
-            Some(lock_path) if lock_path.exists() || lock_path.is_symlink() => {
+            Some(lock_path) if is_table_pointer || lock_path.exists() || lock_path.is_symlink() => {
                 Some(acquire_local_cas_lock(lock_path)?)
             }
             _ => None,
         };
+        if is_table_pointer && let Some(obj) = read(&path)? {
+            self.ensure_tombstone_before_unlink(key, &path, &obj.bytes)?;
+        }
         match remove_file_resilient(&path) {
             Ok(()) => {
                 let _ = crate::local_io::sync_parent_dir(&path);

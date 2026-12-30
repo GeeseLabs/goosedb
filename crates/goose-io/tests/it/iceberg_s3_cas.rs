@@ -2207,6 +2207,30 @@ fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
         !tombstone.exists(),
         "denied rename must not write tombstone"
     );
+    // Authorized self-rename (`from == to`) remains a no-op instead of returning CasConflict.
+    let same = catalog
+        .rename_generic_table_with_origin(&ns, "managed_tbl", &ns, "managed_tbl", &etl)
+        .unwrap();
+    assert_eq!(same.ident.name, "managed_tbl");
+
+    // External local path outside the warehouse returns InvalidSql (not AccessDenied) on PURGE.
+    let external_dir = dir.path().join("external_csv");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    std::fs::write(external_dir.join("part-00000.csv"), "id\n7\n").unwrap();
+    let ext_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(external_dir.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "ext_tbl", &ext_ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let ext_err = catalog
+        .drop_generic_table_with_outcome(&ns, "ext_tbl", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(ext_err.code, ErrorCode::InvalidSql, "{ext_err}");
+    assert!(external_dir.join("part-00000.csv").exists());
 
     // 3c. Hive partition subdir registered as a generic table is blocked by ancestor validation.
     let parent_ds = wh.join("db/parent_ds");

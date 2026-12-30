@@ -191,12 +191,12 @@ impl S3CasCatalogAdapter {
             // response or a failed post-write view check) leaves publication uncertain.
             _ if !conflict => CommitOutcome::Unknown(ensure_commit_unknown(error)),
             Some((_, CatalogTablePointer::Generic(pointer)))
-                if create || pointer.table_uuid == intended.table_uuid =>
+                if create || (unique && pointer.table_uuid == intended.table_uuid) =>
             {
                 CommitOutcome::NotCommitted(error)
             }
             Some(_) if create => CommitOutcome::NotCommitted(error),
-            Some(_) => CommitOutcome::Unknown(error),
+            Some(_) if unique => CommitOutcome::Unknown(error),
             _ => CommitOutcome::Unknown(ensure_commit_unknown(error)),
         }
     }
@@ -222,16 +222,22 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<PurgeOutcome, IoError> {
         let ident = build_ident(namespace, name)?;
-        let Some(loaded) = self.load_generic_table(namespace, name)? else {
-            return self
-                .with_cas_err(|inner| {
-                    inner.drop_generic_table_with_origin(
-                        &ident,
-                        false,
-                        &crate::governance::write_origin(origin),
-                    )
-                })
-                .map(|()| PurgeOutcome::NotRequested);
+        let loaded = match self.load_table_pointer(namespace, name)? {
+            Some((etag, CatalogTablePointer::Generic(pointer))) => LoadedGenericTable {
+                ident,
+                etag,
+                pointer,
+            },
+            Some((_, CatalogTablePointer::Iceberg(_))) => {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Table '{ident}' is an Iceberg table, not a generic table"
+                )));
+            }
+            None => {
+                exn::bail!(IoError::table_not_found(format!(
+                    "Table '{ident}' not found"
+                )));
+            }
         };
         self.drop_loaded_generic_table_with_outcome(loaded, purge, origin)
     }
@@ -252,29 +258,23 @@ impl S3CasCatalogAdapter {
             origin,
         )?;
         if !purge {
-            let receipt = self.bury(&ident)?;
-            let dropped = self.with_cas_err(|inner| {
+            self.with_cas_err(|inner| {
                 inner.drop_generic_table_if_match_with_origin(
                     &ident,
                     &loaded.etag,
                     false,
                     &write_origin,
                 )
-            });
-            if let Err(err) = dropped {
-                self.rollback_bury(&ident, receipt);
-                return Err(err);
-            }
-            self.ensure_buried_if_removed(&ident, receipt);
+            })?;
             return Ok(PurgeOutcome::NotRequested);
         }
-        self.check_no_local_symlinks(&loaded.pointer.location)?;
         let location = StorageLocation::parse(&loaded.pointer.location)?;
         if self.check_warehouse_child(&location).is_err() {
             exn::bail!(IoError::invalid_sql(format!(
                 "DROP TABLE '{ident}' PURGE is not supported for external table locations outside the catalog warehouse"
             )));
         }
+        self.check_no_local_symlinks(&loaded.pointer.location)?;
         crate::validate_dataset_ancestors(location.as_str(), &self.credentials)?;
         let _lock = if location.is_remote() {
             None
@@ -288,19 +288,14 @@ impl S3CasCatalogAdapter {
             &loaded.pointer.format,
             &self.credentials,
         )?;
-        let receipt = self.bury(&ident)?;
-        let dropped = self.with_cas_err(|inner| {
+        self.with_cas_err(|inner| {
             inner.drop_generic_table_if_match_with_origin(
                 &ident,
                 &loaded.etag,
                 false,
                 &write_origin,
             )
-        });
-        if let Err(err) = dropped {
-            self.rollback_bury(&ident, receipt);
-            return Err(err);
-        }
+        })?;
         let files_deleted = inventory.delete(&self.credentials)?;
         self.cleanup_purged_entry(&ident);
         Ok(PurgeOutcome::Purged { files_deleted })

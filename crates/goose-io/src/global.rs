@@ -360,6 +360,12 @@ impl IoGlobalContext {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(crate) fn retain_uncertain_prefix(&self, prefix: &str) {
+        let mut pending = self.uncertain_publishes.lock();
+        let now = pending.refresh();
+        pending.retain(prefix.trim_end_matches('/'), now);
+    }
+
     pub(crate) fn retain_uncertain_uploads<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let mut pending = self.uncertain_publishes.lock();
         let now = pending.refresh();

@@ -15,12 +15,10 @@
 //! Files a local warehouse keeps beside its pointers: tombstones of dropped or renamed tables,
 //! and what a purge leaves behind.
 
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 
 use super::S3CasCatalogAdapter;
@@ -36,12 +34,6 @@ pub(super) struct LocalEntryPaths {
     pub(super) tombstone: PathBuf,
     /// The directory `discover` would find the table in.
     pub(super) table_dir: PathBuf,
-}
-
-#[derive(Default)]
-pub(super) struct BuryReceipt {
-    created: bool,
-    needs_tombstone: bool,
 }
 
 impl S3CasCatalogAdapter {
@@ -68,7 +60,8 @@ impl S3CasCatalogAdapter {
     }
 
     /// Rejects any symlink on `raw_location` or its ancestors inside the local warehouse before
-    /// path canonicalization resolves them.
+    /// destructive operations touch the resolved target. Non-symlink external paths return `Ok(())`
+    /// so `check_warehouse_child` preserves its `InvalidSql` contract.
     pub(super) fn check_no_local_symlinks(&self, raw_location: &str) -> exn::Result<(), IoError> {
         if crate::is_remote_uri(raw_location) {
             return Ok(());
@@ -93,99 +86,9 @@ impl S3CasCatalogAdapter {
                 return Ok(());
             }
             let Some(parent) = cur.parent() else {
-                exn::bail!(IoError::access_denied(
-                    "Table location must reside inside the mounted warehouse"
-                ));
+                return Ok(());
             };
             cur = parent;
-        }
-    }
-
-    /// Marks `ident` as removed while its files stay on disk. This runs before the pointer goes
-    /// away, so no reader sees the old files without a pointer or a marker.
-    pub(super) fn bury(&self, ident: &TableIdent) -> exn::Result<BuryReceipt, IoError> {
-        let Some(paths) = self.local_entry_paths(ident)? else {
-            return Ok(BuryReceipt::default());
-        };
-        let Ok((_, pointer)) = self.inner.load_table_pointer(ident) else {
-            return Ok(BuryReceipt::default());
-        };
-        let data_dir = match &pointer {
-            CatalogTablePointer::Iceberg(table) => {
-                crate::local_path_from_location(&table.metadata_location)
-                    .ok()
-                    .and_then(|path| Some(path.parent()?.parent()?.to_path_buf()))
-            }
-            CatalogTablePointer::Generic(table) => {
-                crate::local_path_from_location(&table.location).ok()
-            }
-        };
-        if !paths.table_dir.exists() && !data_dir.is_some_and(|dir| dir.exists()) {
-            return Ok(BuryReceipt::default());
-        }
-        let created = self.create_tombstone(&paths.tombstone)?;
-        Ok(BuryReceipt {
-            created,
-            needs_tombstone: true,
-        })
-    }
-
-    fn create_tombstone(&self, tombstone: &Path) -> exn::Result<bool, IoError> {
-        let key = crate::iceberg::metadata::path_to_file_uri(tombstone)?;
-        self.credentials.location_policy().check_write_path(&key)?;
-        if tombstone.is_symlink() {
-            exn::bail!(IoError::access_denied("Invalid catalog tombstone"));
-        }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(tombstone)
-        {
-            Ok(_) => {
-                crate::local_io::sync_parent_dir(tombstone)
-                    .map_err(|e| local_access_error(tombstone, e))?;
-                Ok(true)
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                if tombstone.is_symlink() {
-                    exn::bail!(IoError::access_denied("Invalid catalog tombstone"));
-                }
-                Ok(false)
-            }
-            Err(e) => Err(local_access_error(tombstone, e).into()),
-        }
-    }
-
-    /// Reverts a tombstone created by this call when the subsequent drop or rename failed and the
-    /// pointer is still present on disk.
-    pub(super) fn rollback_bury(&self, ident: &TableIdent, receipt: BuryReceipt) {
-        if !receipt.created {
-            return;
-        }
-        if let Ok(Some(paths)) = self.local_entry_paths(ident) {
-            let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
-                if current_etag.is_some() {
-                    remove_marker(&paths.tombstone);
-                }
-                Ok(())
-            });
-        }
-    }
-
-    /// Ensures the tombstone stays present after a non-purge drop or rename deleted the pointer,
-    /// serialized under the per-pointer lock so a delayed `unbury` from an earlier create cannot
-    /// expose legacy data.
-    pub(super) fn ensure_buried_if_removed(&self, ident: &TableIdent, receipt: BuryReceipt) {
-        if !receipt.needs_tombstone {
-            return;
-        }
-        if let Ok(Some(paths)) = self.local_entry_paths(ident) {
-            let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
-                if current_etag.is_none() {
-                    let _ = self.create_tombstone(&paths.tombstone);
-                }
-                Ok(())
-            });
         }
     }
 
