@@ -153,14 +153,10 @@ pub use serialize::COLUMN_ENCODED_CHUNK_FLAG;
 pub use serialize::COMPRESSED_CHUNK_FLAG;
 pub use serialize::RowVectorChunkEncoder;
 pub use serialize::decode_row_vector_chunk;
-pub use serialize::decode_row_vector_chunk_with_codec;
+pub use serialize::decode_row_vector_chunk_with_codecs;
 #[cfg(feature = "test-utils")]
 pub use serialize::encode_row_vector_chunk;
-#[cfg(feature = "test-utils")]
-pub use serialize::encode_row_vector_chunk_compressed;
 pub use serialize::row_vector_chunk_decode_reservation;
-#[cfg(feature = "test-utils")]
-pub use serialize::try_encode_row_vector_chunk_compressed;
 pub use source::ColumnEndpoints;
 pub use source::CustomMorsel;
 pub use source::IoError;
@@ -209,11 +205,7 @@ pub use source::WireColumnCodec;
 pub use source::WireColumnEncoding;
 pub use source::WireGrantEntry;
 pub use source::WorkerStorageProvider;
-pub use source::install_wire_chunk_compression;
-pub use source::install_wire_chunk_compression_for_host;
 pub use source::redact_wire_uri;
-pub use source::wire_chunk_compression;
-pub use source::wire_chunk_compression_for_host;
 pub use vector::BinaryView;
 pub use vector::BinaryViewBuilder;
 pub use vector::ConstantVector;

@@ -15,7 +15,8 @@
 use std::sync::Arc;
 
 use goose_distributed::decode_wire_chunk as decode_row_vector_chunk;
-use goose_io::ensure_wire_chunk_compression;
+use goose_distributed::encode_wire_chunk_compressed as encode_row_vector_chunk_compressed;
+use goose_distributed::finish_wire_chunk;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -27,14 +28,11 @@ use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::encode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk_compressed;
 
 use crate::common::make_batch;
 
 #[test]
 fn wire_lz4_compression_and_codec_roundtrip() {
-    ensure_wire_chunk_compression();
-
     let n = 512usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new("i64_col", DataType::Int64, true),
@@ -257,8 +255,6 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     use goose_vector::RowVectorChunkEncoder;
     use goose_vector::WireColumnEncoding;
     use goose_vector::row_vector_chunk_decode_reservation;
-
-    ensure_wire_chunk_compression();
 
     let n = 512usize;
     let schema = Arc::new(Schema::new(vec![
@@ -560,7 +556,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
 
     // Under Auto (`compress = false`), column-encoded chunk emits COLUMN_ENCODED_CHUNK_FLAG
     // without outer LZ4.
-    let wire = enc.finish_maybe_compressed(false);
+    let wire = enc.finish();
     let plain = encode_row_vector_chunk(std::slice::from_ref(&batch));
     let header_word = u32::from_le_bytes(wire[..4].try_into().unwrap());
     assert_ne!(header_word & COLUMN_ENCODED_CHUNK_FLAG, 0);
@@ -581,7 +577,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     let decoded = decode_row_vector_chunk(&wire).unwrap();
     assert_lossless(&decoded, std::slice::from_ref(&batch));
 
-    // On a pure column-encoded numeric batch, even `finish_maybe_compressed(true)` skips outer
+    // On a pure column-encoded numeric batch, even `finish_wire_chunk(..., true)` skips outer
     // LZ4 (zero double compression).
     let pure_num = RowVector::new_with_rows(
         Arc::new(Schema::new(vec![
@@ -611,7 +607,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
         )
         .unwrap();
     assert!(!pure_enc.should_attempt_outer_lz4());
-    let pure_wire = pure_enc.finish_maybe_compressed(true);
+    let pure_wire = finish_wire_chunk(pure_enc, true);
     let pure_hdr = u32::from_le_bytes(pure_wire[..4].try_into().unwrap());
     assert_ne!(pure_hdr & COLUMN_ENCODED_CHUNK_FLAG, 0);
     assert_eq!(pure_hdr & COMPRESSED_CHUNK_FLAG, 0);
@@ -719,8 +715,6 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
     use goose_vector::WireColumnEncoding;
     use goose_vector::row_vector_chunk_decode_reservation;
 
-    ensure_wire_chunk_compression();
-
     let n = 256usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
@@ -753,7 +747,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
     let outcome = enc
         .try_push_with_column_codecs(&batch, &hints, Some(codec), None)
         .unwrap();
-    let wire = enc.finish_maybe_compressed(false);
+    let wire = enc.finish();
 
     // 1. Every truncated prefix must return DataCorruption without panicking.
     for len in 0..wire.len() {
@@ -873,7 +867,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
             .unwrap()
             .is_some()
     );
-    let bounded_wire = bounded.finish_maybe_compressed(false);
+    let bounded_wire = bounded.finish();
     assert_ne!(
         u32::from_le_bytes(bounded_wire[..4].try_into().unwrap()) & COLUMN_ENCODED_CHUNK_FLAG,
         0
@@ -921,7 +915,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
         .unwrap();
     assert!(dual_out.used_column_encoding);
     assert!(dual_enc.should_attempt_outer_lz4());
-    let dual_wire = dual_enc.finish_maybe_compressed(true);
+    let dual_wire = finish_wire_chunk(dual_enc, true);
     let dual_header = u32::from_le_bytes(dual_wire[..4].try_into().unwrap());
     assert_ne!(dual_header & COMPRESSED_CHUNK_FLAG, 0);
     assert_ne!(dual_header & COLUMN_ENCODED_CHUNK_FLAG, 0);
@@ -959,8 +953,6 @@ fn wire_column_codec_randomized_fast_equiv_slow_differential() {
     use goose_ir::Partitioning;
     use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
     use parking_lot::Mutex;
-
-    ensure_wire_chunk_compression();
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),

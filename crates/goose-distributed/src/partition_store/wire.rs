@@ -303,7 +303,7 @@ pub(crate) fn encode_row_vector_wire(batch: &RowVector) -> Result<Vec<u8>, Distr
     encoder
         .try_push(batch)
         .map_err(|e| DistributedError::from_vector_value(&e))?;
-    Ok(encoder.finish_maybe_compressed(false))
+    Ok(encoder.finish())
 }
 
 pub(crate) fn encode_hot_local_payload(

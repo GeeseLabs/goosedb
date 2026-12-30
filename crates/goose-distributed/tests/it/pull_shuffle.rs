@@ -63,7 +63,6 @@ use goose_vector::BloomFilter;
 use goose_vector::RowVector;
 use goose_vector::RowVectorChunkEncoder;
 use goose_vector::SpillRuntime;
-use goose_vector::WireChunkCompression;
 
 use crate::common::TestDir;
 use crate::common::make_batch;
@@ -89,7 +88,7 @@ fn make_rows_batch(start_id: i64, count: usize, tag: &str) -> RowVector {
 fn encode_batch(batch: &RowVector) -> Arc<Vec<u8>> {
     let mut enc = RowVectorChunkEncoder::default();
     enc.try_push(batch).unwrap();
-    Arc::new(enc.finish_maybe_compressed(false))
+    Arc::new(enc.finish())
 }
 
 fn collect_ids(stream: &dyn ExchangeBatchStream) -> Vec<i64> {
@@ -141,56 +140,6 @@ impl ShuffleChunkFetcher for PanicFetcher {
         _req: FetchChunkRequest,
     ) -> exn::Result<FetchChunkResponse, goose_exec::ExecError> {
         panic!("unexpected remote fetch to {addr} on local-only bypass path");
-    }
-}
-
-struct StubLz4Codec;
-
-impl WireChunkCompression for StubLz4Codec {
-    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
-        // Simple deterministic RLE compressor so goose-exec tests verify compressed path
-        // without requiring external codec initialization.
-        let mut out = Vec::with_capacity(raw.len());
-        let mut i = 0;
-        while i < raw.len() {
-            let b = raw[i];
-            let mut run = 1usize;
-            while i + run < raw.len() && raw[i + run] == b && run < 255 {
-                run += 1;
-            }
-            out.push(run as u8);
-            out.push(b);
-            i += run;
-        }
-        (out.len() < raw.len()).then_some(out)
-    }
-
-    fn decompress(
-        &self,
-        src: &[u8],
-        uncompressed_len: usize,
-    ) -> exn::Result<Vec<u8>, goose_vector::VectorError> {
-        if !src.len().is_multiple_of(2) {
-            exn::bail!(goose_vector::VectorError::data_corruption(
-                "Invalid RLE stream length"
-            ));
-        }
-        let mut out = Vec::with_capacity(uncompressed_len);
-        for pair in src.as_chunks::<2>().0 {
-            let run = usize::from(pair[0]);
-            if out.len().saturating_add(run) > uncompressed_len {
-                exn::bail!(goose_vector::VectorError::data_corruption(
-                    "RLE stream exceeds expected length"
-                ));
-            }
-            out.resize(out.len() + run, pair[1]);
-        }
-        if out.len() != uncompressed_len {
-            exn::bail!(goose_vector::VectorError::data_corruption(
-                "RLE stream truncated"
-            ));
-        }
-        Ok(out)
     }
 }
 
@@ -791,8 +740,6 @@ fn real_multi_worker_tcp_pull_shuffle_and_control_lane_isolation() {
 
 #[test]
 fn bounded_runtime_filter_folding_compression_and_memory_charging() {
-    goose_vector::install_wire_chunk_compression(Arc::new(StubLz4Codec));
-
     // 1. Oversized Bloom (16384 words = 128 KiB) folded to 8 KiB (1024 words) must have ZERO false
     //    negatives across all inserted keys.
     let mut bloom = KeyRange::with_words(vec![0u64; 16_384], true);
@@ -986,7 +933,6 @@ fn batched_tcp_pull_coalesces_64_buckets_into_single_rpc_and_preserves_order() {
 
 #[test]
 fn large_bloom_above_4mib_roundtrips_without_4mib_folding_or_saturation() {
-    goose_vector::install_wire_chunk_compression(Arc::new(StubLz4Codec));
     const {
         assert!(MAX_RF_WIRE_BYTES > 4 * 1024 * 1024);
     }

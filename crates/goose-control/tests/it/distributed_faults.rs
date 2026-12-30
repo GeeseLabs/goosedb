@@ -18,6 +18,7 @@
 mod codec {
     use std::sync::Arc;
 
+    use goose_distributed::decode_wire_chunk as decode_row_vector_chunk;
     use goose_distributed::partition_store::FetchChunkRequest;
     use goose_distributed::partition_store::FetchChunkResponse;
     use goose_distributed::partition_store::FetchStatus;
@@ -25,6 +26,7 @@ mod codec {
     use goose_distributed::protocol::ChunkPayload;
     use goose_distributed::protocol::PROTOCOL_VERSION;
     use goose_distributed::protocol::WireMessage;
+    use goose_distributed::try_encode_wire_chunk_compressed as try_encode_row_vector_chunk_compressed;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
@@ -35,10 +37,8 @@ mod codec {
     use goose_vector::DictionaryVector;
     use goose_vector::RowVector;
     use goose_vector::Vector;
-    use goose_vector::decode_row_vector_chunk;
     use goose_vector::encode_row_vector_chunk;
     use goose_vector::row_vector_chunk_decode_reservation;
-    use goose_vector::try_encode_row_vector_chunk_compressed;
 
     /// Deterministic xorshift stream so every corruption pattern is reproducible.
     pub(crate) struct Rng(u64);
@@ -231,7 +231,6 @@ mod codec {
 
     #[test]
     fn every_vector_type_round_trips_through_plain_and_compressed_chunks() {
-        goose_io::ensure_wire_chunk_compression();
         let batch = wide_batch();
         let sliced = batch.slice(1, 2);
         let taken = batch.take(&[2, 0, 2]);
@@ -295,7 +294,6 @@ mod codec {
 
     #[test]
     fn empty_chunks_and_zero_row_batches_round_trip() {
-        goose_io::ensure_wire_chunk_compression();
         assert!(
             decode_row_vector_chunk(&encode_row_vector_chunk(&[]))
                 .unwrap()
@@ -317,7 +315,6 @@ mod codec {
 
     #[test]
     fn malformed_compressed_chunk_headers_fail_cleanly() {
-        goose_io::ensure_wire_chunk_compression();
         let compressed = {
             let many: Vec<_> = (0..64).map(|_| wide_batch()).collect();
             try_encode_row_vector_chunk_compressed(&many).unwrap()
@@ -368,7 +365,6 @@ mod codec {
 
     #[test]
     fn truncated_and_bit_flipped_chunks_never_panic() {
-        goose_io::ensure_wire_chunk_compression();
         let plain = encode_row_vector_chunk(&[wide_batch(), wide_batch().slice(2, 1)]);
         let many: Vec<_> = (0..16).map(|_| wide_batch()).collect();
         let compressed = try_encode_row_vector_chunk_compressed(&many).unwrap();

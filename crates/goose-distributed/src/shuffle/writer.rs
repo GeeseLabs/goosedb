@@ -746,7 +746,7 @@ impl DriverShuffleWriter<'_> {
         let raw_bytes = encoder.encoded_bytes();
         let peer = s.encoding.get(bucket);
         let started = peer.and_then(|_| shuffle::cpu_now());
-        let bytes = encoder.finish_maybe_compressed(compress);
+        let bytes = goose_format::finish_wire_chunk(encoder, compress);
         if let Some(peer) = peer {
             shuffle::record(
                 peer,

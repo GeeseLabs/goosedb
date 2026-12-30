@@ -28,6 +28,7 @@ use crate::frame::read_bytes;
 use crate::frame::read_u32;
 use crate::frame::read_u64;
 use crate::frame::write_u32;
+use crate::source::WireChunkCompression;
 use crate::source::WireColumnCodec;
 use crate::source::WireColumnEncoding;
 
@@ -140,7 +141,7 @@ impl RowVectorChunkEncoder {
                     .unencoded_payload_bytes
                     .saturating_add(outcome.unencoded_payload_bytes);
                 // Keep 8 bytes of spare capacity whenever any frame in this chunk is
-                // column-encoded so `finish_maybe_compressed` shifts the payload in place
+                // column-encoded so `finish_with_compression` shifts the payload in place
                 // for `decoded_column_bytes: u64` with zero reallocation at flush time.
                 if self.used_column_encoding && self.buf.capacity() - self.buf.len() < 8 {
                     self.buf.reserve(8);
@@ -239,20 +240,21 @@ impl RowVectorChunkEncoder {
     }
 
     pub fn finish(self) -> Vec<u8> {
-        self.finish_maybe_compressed(false)
+        self.finish_with_compression(None)
     }
 
     /// Finalizes the chunk, optionally compressing the concatenated [`GooseFrame`] payload via
-    /// [`crate::wire_chunk_compression`] when `compress` is `true`,
-    /// [`Self::should_attempt_outer_lz4`] holds, and the compressed representation is strictly
-    /// smaller than the uncompressed chunk.
-    pub fn finish_maybe_compressed(mut self, compress: bool) -> Vec<u8> {
+    /// `compression` when [`Self::should_attempt_outer_lz4`] holds and the compressed
+    /// representation is strictly smaller than the uncompressed chunk.
+    pub fn finish_with_compression(
+        mut self,
+        compression: Option<&dyn WireChunkCompression>,
+    ) -> Vec<u8> {
         if self.batch_count == 0 {
             return 0u32.to_le_bytes().to_vec();
         }
-        if compress
+        if let Some(codec) = compression
             && self.should_attempt_outer_lz4()
-            && let Some(codec) = crate::source::wire_chunk_compression()
         {
             let raw = &self.buf[4..];
             if raw.len() <= MAX_DECOMPRESSED_CHUNK_BYTES {
@@ -304,22 +306,6 @@ pub fn encode_row_vector_chunk(batches: &[RowVector]) -> Vec<u8> {
         chunk.push(batch);
     }
     chunk.finish()
-}
-
-#[cfg(feature = "test-utils")]
-pub fn encode_row_vector_chunk_compressed(batches: &[RowVector]) -> Vec<u8> {
-    try_encode_row_vector_chunk_compressed(batches).expect("validated wire chunk dimensions")
-}
-
-#[cfg(feature = "test-utils")]
-pub fn try_encode_row_vector_chunk_compressed(
-    batches: &[RowVector],
-) -> exn::Result<Vec<u8>, VectorError> {
-    let mut chunk = RowVectorChunkEncoder::default();
-    for batch in batches {
-        chunk.try_push(batch)?;
-    }
-    Ok(chunk.finish_maybe_compressed(true))
 }
 
 struct ChunkHeader {
@@ -444,12 +430,13 @@ fn mount_chunk_frames(
 }
 
 pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, VectorError> {
-    decode_row_vector_chunk_with_codec(data, None)
+    decode_row_vector_chunk_with_codecs(data, None, None)
 }
 
-pub fn decode_row_vector_chunk_with_codec(
+pub fn decode_row_vector_chunk_with_codecs(
     data: &[u8],
     col_codec: Option<&dyn WireColumnCodec>,
+    compression: Option<&dyn WireChunkCompression>,
 ) -> exn::Result<Vec<RowVector>, VectorError> {
     let h = chunk_header(data)?;
     let count = h.count;
@@ -461,9 +448,9 @@ pub fn decode_row_vector_chunk_with_codec(
         return mount_chunk_frames(&data[pos..], count, h.decoded_column_bytes, col_codec);
     }
     let uncompressed_len = h.decoded;
-    let codec = crate::source::wire_chunk_compression().ok_or_else(|| {
+    let codec = compression.ok_or_else(|| {
         VectorError::data_corruption(
-            "Compressed wire chunk received without WireChunkCompression installed",
+            "Compressed wire chunk received without wire chunk decompression codec",
         )
     })?;
     let compressed_bytes = &data[pos..];

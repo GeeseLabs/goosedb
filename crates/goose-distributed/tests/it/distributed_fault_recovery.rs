@@ -738,8 +738,8 @@ fn fix_g_skew_split_recovery_restarts_cleanly_when_replayed_bytes_change() {
                 .map(move |off| b.slice(off, (b.num_rows - off).min(128)).into_compact())
         })
         .collect();
-    let sorted_enc = goose_vector::try_encode_row_vector_chunk_compressed(&sorted_batches).unwrap();
-    let perm_enc = goose_vector::try_encode_row_vector_chunk_compressed(&split_preview).unwrap();
+    let sorted_enc = goose_distributed::try_encode_wire_chunk_compressed(&sorted_batches).unwrap();
+    let perm_enc = goose_distributed::try_encode_wire_chunk_compressed(&split_preview).unwrap();
     assert_ne!(
         sorted_enc.len(),
         perm_enc.len(),

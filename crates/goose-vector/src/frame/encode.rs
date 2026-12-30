@@ -648,7 +648,7 @@ impl GooseFrame {
         };
 
         // Reserve 8 extra bytes when column-encoded so
-        // `RowVectorChunkEncoder::finish_maybe_compressed` can shift the payload in place
+        // `RowVectorChunkEncoder::finish_with_compression` can shift the payload in place
         // for `decoded_column_bytes: u64` with zero reallocation.
         let header_headroom = usize::from(outcome.used_column_encoding) * 8;
         let start = out.len();

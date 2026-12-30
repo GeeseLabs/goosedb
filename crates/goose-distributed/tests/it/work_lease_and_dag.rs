@@ -56,7 +56,7 @@ impl WorkLeaseFetcher<u32> for PanicLeaseFetcher {
 fn encode_batch(batch: &RowVector) -> Arc<Vec<u8>> {
     let mut enc = RowVectorChunkEncoder::default();
     enc.try_push(batch).unwrap();
-    Arc::new(enc.finish_maybe_compressed(false))
+    Arc::new(enc.finish())
 }
 
 #[test]

@@ -71,7 +71,6 @@ impl OpenDalShuffleStore {
         shuffle_uri: &str,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        crate::storage_provider::ensure_wire_chunk_compression();
         let trimmed = shuffle_uri.trim_end_matches('/').to_owned();
         if trimmed.is_empty() {
             exn::bail!(IoError::invalid_sql("Shuffle URI must not be empty"));

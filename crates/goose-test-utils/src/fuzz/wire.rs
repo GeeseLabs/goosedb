@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 
 use goose_distributed::DistributedError;
 use goose_distributed::decode_wire_chunk;
+use goose_distributed::encode_wire_chunk_compressed;
 use goose_distributed::protocol::BufReader;
 use goose_distributed::protocol::BufWriter;
 use goose_distributed::protocol::WireMessage;
@@ -45,7 +46,6 @@ use goose_distributed::protocol::encode_schema;
 use goose_distributed::protocol::encode_sink_spec;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::ProfileOperatorKind;
-use goose_io::ensure_wire_chunk_compression;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
@@ -60,7 +60,6 @@ use goose_ir::runtime::SimClock;
 use goose_session::SessionContext;
 use goose_vector::QueryDeadline;
 use goose_vector::encode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk_compressed;
 
 use crate::fuzz::goose_file::seed_batch;
 
@@ -97,7 +96,6 @@ pub fn check_round_trip(data: &[u8]) -> Decoded<()> {
     let Some((&selector, payload)) = data.split_first() else {
         exn::bail!(DistributedError::data_corruption("missing wire selector"));
     };
-    ensure_wire_chunk_compression();
     match selector % DECODERS {
         MESSAGE => {
             let _clock = MESSAGE_CONTEXT.enter();
@@ -175,7 +173,6 @@ pub fn corpus() -> Vec<Vec<u8>> {
 }
 
 fn build_corpus() -> Vec<Vec<u8>> {
-    ensure_wire_chunk_compression();
     let (schema, batch) = seed_batch(WIRE_SEED_ROWS);
     let stage = {
         let _clock = MESSAGE_CONTEXT.enter();
@@ -208,7 +205,7 @@ fn build_corpus() -> Vec<Vec<u8>> {
         framed(CHUNK, encode_row_vector_chunk(&[batch.slice(0, 40)])),
         framed(
             CHUNK,
-            encode_row_vector_chunk_compressed(std::slice::from_ref(&batch)),
+            encode_wire_chunk_compressed(std::slice::from_ref(&batch)),
         ),
         framed(SCHEMA, encode_with(encode_schema, &schema)),
         framed(MESSAGE, stage),

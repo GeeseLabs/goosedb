@@ -892,7 +892,6 @@ fn broadcast_preserves_local_arcs_and_retains_one_shared_partition_for_remote_pu
 
 #[test]
 fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
-    goose_io::ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -1148,7 +1147,6 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
 
 #[test]
 fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_pool() {
-    goose_io::ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -1173,8 +1171,8 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
     )
     .unwrap();
 
-    // 1. Direct RowVectorChunkEncoder: single-frame finish_maybe_compressed(false) must shift in
-    //    place with strictly zero Vec capacity growth.
+    // 1. Direct RowVectorChunkEncoder: single-frame finish() must shift in place with strictly zero
+    //    Vec capacity growth.
     let hints = [
         Some(goose_vector::WireColumnEncoding::DeltaBitPack),
         Some(goose_vector::WireColumnEncoding::Rle),
@@ -1190,11 +1188,11 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
         .unwrap();
     assert!(outcome.used_column_encoding);
     let cap_before = enc.capacity_bytes();
-    let wire = enc.finish_maybe_compressed(false);
+    let wire = enc.finish();
     assert_eq!(
         wire.capacity(),
         cap_before,
-        "finish_maybe_compressed must not reallocate single-frame column-encoded chunk"
+        "finish must not reallocate single-frame column-encoded chunk"
     );
 
     // 2. End-to-end tight-pool DriverShuffleWriter flush: reserve nearly all of the pool leaving
@@ -1244,7 +1242,6 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
 
 #[test]
 fn sticky_column_codec_locks_in_and_reverts_after_two_low_savings_chunks() {
-    goose_io::ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     // `stream_overlap = true` sets `chunk_max_rows = 4_096`, so every push flushes one chunk.
     let n = 4_096usize;

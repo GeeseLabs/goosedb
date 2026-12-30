@@ -26,11 +26,8 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
 use goose_vector::SpillRuntime;
 use goose_vector::TableSource;
-use goose_vector::VectorError;
-use goose_vector::WireChunkCompression;
 use goose_vector::WireGrantEntry;
 use goose_vector::WorkerStorageProvider;
-use goose_vector::install_wire_chunk_compression;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -83,60 +80,6 @@ impl SinkDriverWriter for DriverSinkWriter {
     }
 }
 
-/// Upper bound (`256 MiB`) on decompressed wire chunk size to reject corrupt or malicious headers.
-pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
-
-/// `lz4_flex`-backed [`WireChunkCompression`] codec isolated inside `goose-io`.
-#[derive(Debug, Default)]
-pub struct Lz4WireChunkCompression;
-
-impl WireChunkCompression for Lz4WireChunkCompression {
-    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
-        if raw.is_empty() || raw.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
-            return None;
-        }
-        Some(lz4_flex::block::compress(raw))
-    }
-
-    fn decompress(&self, src: &[u8], uncompressed_len: usize) -> exn::Result<Vec<u8>, VectorError> {
-        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
-            exn::bail!(VectorError::data_corruption(format!(
-                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
-            )));
-        }
-        let mut out = vec![0u8; uncompressed_len];
-        self.decompress_into(src, &mut out)?;
-        Ok(out)
-    }
-
-    fn decompress_into(&self, src: &[u8], dst: &mut [u8]) -> exn::Result<(), VectorError> {
-        let uncompressed_len = dst.len();
-        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
-            exn::bail!(VectorError::data_corruption(format!(
-                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
-            )));
-        }
-        let written = lz4_flex::block::decompress_into(src, dst).map_err(|e| {
-            exn::Exn::new(VectorError::data_corruption(format!(
-                "LZ4 wire chunk decompression failed: {e}"
-            )))
-        })?;
-        if written != uncompressed_len {
-            exn::bail!(VectorError::data_corruption(format!(
-                "LZ4 wire chunk decompressed {written} bytes, expected {uncompressed_len}"
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Installs the shared `lz4_flex` block codec when no wire chunk codec is configured.
-pub fn ensure_wire_chunk_compression() {
-    if goose_vector::source::wire_chunk_compression().is_none() {
-        install_wire_chunk_compression(Arc::new(Lz4WireChunkCompression));
-    }
-}
-
 /// Publishes validated staged output on behalf of the coordinator.
 pub trait SinkCommitter: std::fmt::Debug + Send + Sync {
     fn commit(
@@ -182,7 +125,6 @@ impl IoStorageProvider {
         io: Arc<crate::IoGlobalContext>,
         credentials: StorageCredentials,
     ) -> Self {
-        ensure_wire_chunk_compression();
         Self {
             host: Some(host),
             io: Some(io),
@@ -192,7 +134,6 @@ impl IoStorageProvider {
     }
 
     pub fn with_credentials(credentials: StorageCredentials) -> Self {
-        ensure_wire_chunk_compression();
         Self {
             credentials,
             ..Self::default()
@@ -274,13 +215,11 @@ impl IoStorageProvider {
     }
 
     pub fn with_spill_dir(mut self, spill_dir: Option<PathBuf>) -> Self {
-        ensure_wire_chunk_compression();
         self.spill_dir = spill_dir;
         self
     }
 
     pub fn with_remote_spill_uri(mut self, remote_spill_uri: Option<String>) -> Self {
-        ensure_wire_chunk_compression();
         self.remote_spill_uri = remote_spill_uri;
         self
     }
@@ -525,7 +464,6 @@ fn shared_provider_for_host(
     host: Arc<goose_ir::GlobalContext>,
     io: Arc<crate::IoGlobalContext>,
 ) -> Arc<IoStorageProvider> {
-    ensure_wire_chunk_compression();
     Arc::new((*io.shared_provider).clone().with_host(host, io))
 }
 

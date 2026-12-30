@@ -217,7 +217,6 @@ impl DiskSpillRuntime {
         governor: Arc<SpillGovernor>,
         account: Arc<QuerySpillAccount>,
     ) -> Self {
-        crate::storage_provider::ensure_wire_chunk_compression();
         let dir = spill_root.into().join(format!(
             "{SPILL_DIR_PREFIX}{}",
             crate::sink::lock::new_run_id_for_host(&host)

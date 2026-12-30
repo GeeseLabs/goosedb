@@ -752,13 +752,11 @@ fn execute_paged_root_stage(
             let encoder = std::mem::take(&mut self.encoder);
             self.chunk_rows = 0;
             // Keep the raw buffer live alongside compression scratch and its output.
-            if encoder.should_attempt_outer_lz4()
-                && goose_vector::wire_chunk_compression().is_some()
-            {
+            if encoder.should_attempt_outer_lz4() {
                 self.charge
                     .try_grow(encoder.encoded_bytes().saturating_mul(3))?;
             }
-            let bytes = encoder.finish_maybe_compressed(true);
+            let bytes = goose_format::finish_wire_chunk(encoder, true);
             self.charge.try_resize(bytes.capacity())?;
             Ok(bytes)
         }
