@@ -267,6 +267,26 @@ pub enum PrimitiveAccCol {
     },
 }
 
+// All columns start with the same capacity and follow the same growth rule.
+// Reserve explicitly so admission never has to predict Vec's growth policy.
+#[inline]
+fn group_capacity_after(current: usize, groups: usize) -> usize {
+    if groups <= current {
+        current
+    } else {
+        groups.next_power_of_two()
+    }
+}
+
+#[inline]
+fn resize_column<T: Clone>(values: &mut Vec<T>, groups: usize, fill: T) {
+    if groups > values.capacity() {
+        let capacity = group_capacity_after(values.capacity(), groups);
+        values.reserve_exact(capacity - values.len());
+    }
+    values.resize(groups, fill);
+}
+
 impl PrimitiveAccCol {
     pub fn new(spec: &PrimitiveAccSpec, cap: usize) -> Self {
         match spec {
@@ -363,49 +383,66 @@ impl PrimitiveAccCol {
         }
     }
 
+    fn group_capacity(&self) -> usize {
+        match self {
+            Self::Count { counts, .. }
+            | Self::AvgI64 { counts, .. }
+            | Self::AvgDecimal { counts, .. }
+            | Self::AvgF64 { counts, .. } => counts.capacity(),
+            Self::SumI64 { has_val, .. }
+            | Self::SumU64 { has_val, .. }
+            | Self::SumDecimal { has_val, .. }
+            | Self::SumF64 { has_val, .. }
+            | Self::ExtremumI64 { has_val, .. }
+            | Self::ExtremumU64 { has_val, .. }
+            | Self::ExtremumDecimal { has_val, .. }
+            | Self::ExtremumF64 { has_val, .. } => has_val.capacity(),
+        }
+    }
+
     #[inline]
     pub fn resize_groups(&mut self, new_len: usize) {
         match self {
-            Self::Count { counts, .. } => counts.resize(new_len, 0),
+            Self::Count { counts, .. } => resize_column(counts, new_len, 0),
             Self::SumI64 { sums, has_val, .. } | Self::SumU64 { sums, has_val } => {
-                sums.resize(new_len, Wide128::ZERO);
-                has_val.resize(new_len, 0);
+                resize_column(sums, new_len, Wide128::ZERO);
+                resize_column(has_val, new_len, 0);
             }
             Self::SumDecimal { sums, has_val, .. } => {
-                sums.resize(new_len, Wide192::ZERO);
-                has_val.resize(new_len, 0);
+                resize_column(sums, new_len, Wide192::ZERO);
+                resize_column(has_val, new_len, 0);
             }
             Self::SumF64 { sums, has_val } => {
-                sums.resize(new_len, 0.0);
-                has_val.resize(new_len, 0);
+                resize_column(sums, new_len, 0.0);
+                resize_column(has_val, new_len, 0);
             }
             Self::AvgI64 { sums, counts } => {
-                sums.resize(new_len, Wide128::ZERO);
-                counts.resize(new_len, 0);
+                resize_column(sums, new_len, Wide128::ZERO);
+                resize_column(counts, new_len, 0);
             }
             Self::AvgDecimal { sums, counts, .. } => {
-                sums.resize(new_len, Wide192::ZERO);
-                counts.resize(new_len, 0);
+                resize_column(sums, new_len, Wide192::ZERO);
+                resize_column(counts, new_len, 0);
             }
             Self::AvgF64 { sums, counts } => {
-                sums.resize(new_len, 0.0);
-                counts.resize(new_len, 0);
+                resize_column(sums, new_len, 0.0);
+                resize_column(counts, new_len, 0);
             }
             Self::ExtremumI64 { vals, has_val, .. } => {
-                vals.resize(new_len, 0);
-                has_val.resize(new_len, 0);
+                resize_column(vals, new_len, 0);
+                resize_column(has_val, new_len, 0);
             }
             Self::ExtremumU64 { vals, has_val, .. } => {
-                vals.resize(new_len, 0);
-                has_val.resize(new_len, 0);
+                resize_column(vals, new_len, 0);
+                resize_column(has_val, new_len, 0);
             }
             Self::ExtremumDecimal { vals, has_val, .. } => {
-                vals.resize(new_len, Wide128::ZERO);
-                has_val.resize(new_len, 0);
+                resize_column(vals, new_len, Wide128::ZERO);
+                resize_column(has_val, new_len, 0);
             }
             Self::ExtremumF64 { vals, has_val, .. } => {
-                vals.resize(new_len, 0.0);
-                has_val.resize(new_len, 0);
+                resize_column(vals, new_len, 0.0);
+                resize_column(has_val, new_len, 0);
             }
         }
     }
@@ -1247,6 +1284,18 @@ impl PrimitiveAccTable {
             cols,
             num_groups: 0,
         }
+    }
+
+    // GROUP BY without aggregates consumes no accumulator storage.
+    #[inline]
+    pub(super) fn group_capacity(&self) -> usize {
+        self.cols
+            .first()
+            .map_or(usize::MAX, PrimitiveAccCol::group_capacity)
+    }
+
+    pub(super) fn capacity_after(&self, groups: usize) -> usize {
+        group_capacity_after(self.group_capacity(), groups)
     }
 
     #[inline]

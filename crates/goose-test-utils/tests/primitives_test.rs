@@ -362,6 +362,68 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
     assert!(values.as_slice().iter().all(|&v| v == 40));
 }
 
+#[test]
+fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
+    // Every probe starts at the final slot. Leave the first group committed.
+    let regs = TileRegisterFile {
+        lo: vec![std::array::from_fn(|i| i as u64), [u64::MAX; TILE_LANES]],
+        hi: vec![[0; TILE_LANES]; 2],
+        valid: vec![!2, u64::MAX],
+    };
+    let input = TileGroupInput {
+        arg_regs: &[None],
+        regs: &regs,
+        key_reg: Reg(0),
+        hash_reg: Reg(1),
+        active_mask: u64::MAX,
+        tile_len: TILE_LANES,
+        nullable_direct_key: true,
+    };
+    for deny_table in [true, false] {
+        let mut table = OpenAddrTable64::with_slot_capacity(64);
+        let mut accs = PrimitiveAccTable::new(&[PrimitiveAccSpec::CountStar], 4);
+        let deny = |_, _| Err(());
+        ingest_tile_grouped_64(
+            &mut table,
+            &mut accs,
+            TileGroupInput {
+                active_mask: 1,
+                ..input
+            },
+            false,
+            deny,
+        )
+        .unwrap();
+        let refused = ingest_tile_grouped_64(&mut table, &mut accs, input, false, |_, groups| {
+            if deny_table || groups > 4 {
+                Err(())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            (table.num_groups(), accs.num_groups, table.null_group),
+            (1, 1, None)
+        );
+        ingest_tile_grouped_64(&mut table, &mut accs, input, false, |_, _| Ok::<_, ()>(()))
+            .unwrap();
+        // Repeated keys need no further growth, even for a full tile.
+        ingest_tile_grouped_64(&mut table, &mut accs, input, false, deny).unwrap();
+        assert_eq!(
+            (table.num_groups(), table.null_group),
+            (TILE_LANES, Some(1))
+        );
+        let counts = accs.cols[0].emit_final_slice(0, TILE_LANES).unwrap();
+        for i in 0..TILE_LANES {
+            assert_eq!(
+                counts.get_scalar(i),
+                ScalarValue::Int64(if i == 0 { 3 } else { 2 })
+            );
+        }
+    }
+}
+
 fn collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
     let mut rows = Vec::new();
     for b in batches {

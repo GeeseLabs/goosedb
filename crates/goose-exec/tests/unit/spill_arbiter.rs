@@ -208,12 +208,18 @@ fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_l
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
 
-    struct FailingSpillWriter;
-    impl SpillFileWriter for FailingSpillWriter {
+    #[derive(Clone)]
+    struct FailingSpill {
+        pool: Arc<MemoryPool>,
+        table_bytes: usize,
+    }
+    impl SpillFileWriter for FailingSpill {
         fn retained_bytes(&self) -> usize {
             0
         }
         fn write_batch(&mut self, _batch: &RowVector) -> exn::Result<u64, IoError> {
+            // Direct eviction writes without staging. Only the source table is live.
+            assert_eq!(self.pool.reserved_bytes(), self.table_bytes);
             exn::bail!(IoError::internal("disk full during fused agg eviction"))
         }
         fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
@@ -221,10 +227,9 @@ fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_l
         }
     }
 
-    struct FailingSpillRuntime;
-    impl SpillRuntime for FailingSpillRuntime {
+    impl SpillRuntime for FailingSpill {
         fn create_spill_file(&self, _tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
-            Ok(Box::new(FailingSpillWriter))
+            Ok(Box::new(self.clone()))
         }
         fn bytes_spilled(&self) -> u64 {
             0
@@ -261,7 +266,18 @@ fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_l
     };
 
     let pool = MemoryPool::new(512 * 1024);
-    let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpillRuntime);
+    // Measure the same table after normal ingestion releases its register file.
+    let mut probe = agg.fused_sink(&schema, Arc::clone(&pool)).unwrap();
+    probe.ingest(make_batch(0, 128), None).unwrap();
+    let outcome = probe.finish().unwrap();
+    let table_bytes = pool.reserved_bytes();
+    assert!(table_bytes > 0);
+    drop(outcome);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpill {
+        pool: Arc::clone(&pool),
+        table_bytes,
+    });
     let spill = Arc::new(AggSpillCoordinator::new(
         Arc::clone(&agg),
         runtime,

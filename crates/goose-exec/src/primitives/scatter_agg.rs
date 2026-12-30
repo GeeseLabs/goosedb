@@ -24,8 +24,10 @@ use crate::primitives::hash::hash_mix64;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
+use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
+use crate::primitives::open_addr::ProbeInput;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccCol;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccSpec;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccTable;
@@ -1035,12 +1037,52 @@ pub fn scatter_segmented_runs(
     }
 }
 
-/// Fused single-pass grouped ingestion over one 64-lane tile for `OpenAddrTable64`,
-/// supporting both segmented-run collapse (for clustered keys like TPC-H Q18) and
-/// direct scatter accumulation (for small/scattered keys like TPC-H Q01).
-///
-/// Calls `ensure_grow` before growing `table` and `accs`, returning `Err(e)` if memory
-/// admission denies growth (so the host driver can spill or fall back cleanly).
+/// Probe into existing storage first. Only distinct new groups need space.
+/// On refusal, the host can replay this tile without double-counting a prefix.
+/// The host admits (table bytes, accumulator capacity) before each allocation.
+#[inline]
+pub(super) fn probe_groups<K: Copy + Eq + Default, E>(
+    table: &mut OpenAddrTable<K>,
+    accs: &mut PrimitiveAccTable,
+    input: ProbeInput<'_, K>,
+    gids: &mut [u32],
+    mut admit: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let checkpoint = table.num_groups;
+    let mut offset = 0;
+    loop {
+        let out = table.probe_bounded(
+            &input.keys[offset..],
+            &input.hashes[offset..],
+            input.valid_mask.map(|mask| mask >> offset),
+            &mut gids[offset..],
+        );
+        if !out.needs_grow {
+            break;
+        }
+        offset += out.processed;
+        let bytes = table
+            .approx_memory_bytes()
+            .saturating_add(table.next_grow_delta_bytes());
+        if let Err(err) = admit(bytes, accs.group_capacity()) {
+            table.rollback_groups(checkpoint);
+            return Err(err);
+        }
+        table.grow();
+    }
+    let groups = table.num_groups();
+    if groups > accs.num_groups {
+        if groups > accs.group_capacity()
+            && let Err(err) = admit(table.approx_memory_bytes(), accs.capacity_after(groups))
+        {
+            table.rollback_groups(checkpoint);
+            return Err(err);
+        }
+        accs.resize_groups(groups);
+    }
+    Ok(())
+}
+
 /// Borrowed tile inputs passed to [`ingest_tile_grouped_64`] and [`ingest_tile_grouped_128`].
 #[derive(Clone, Copy)]
 pub struct TileGroupInput<'a> {
@@ -1053,13 +1095,14 @@ pub struct TileGroupInput<'a> {
     pub nullable_direct_key: bool,
 }
 
+/// Reduce clustered runs or scatter individual lanes into a 64-bit key table.
 #[inline]
 pub fn ingest_tile_grouped_64<E>(
     table: &mut OpenAddrTable64,
     accs: &mut PrimitiveAccTable,
     input: TileGroupInput<'_>,
     allow_segmented: bool,
-    mut ensure_grow: impl FnMut(&OpenAddrTable64, &PrimitiveAccTable) -> Result<(), E>,
+    admit: impl FnMut(usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let TileGroupInput {
         arg_regs,
@@ -1134,20 +1177,18 @@ pub fn ingest_tile_grouped_64<E>(
                 any_null = true;
             }
         }
-        while table.num_groups().saturating_add(num_runs) > table.max_groups as usize {
-            ensure_grow(table, accs)?;
-            table.grow();
-        }
         let mut run_gids = [0u32; TILE_LANES];
-        let vmask = any_null.then_some(run_valid_mask);
-        let out = table.probe_bounded(
-            &run_keys[..num_runs],
-            &run_hashes[..num_runs],
-            vmask,
+        probe_groups(
+            table,
+            accs,
+            ProbeInput {
+                keys: &run_keys[..num_runs],
+                hashes: &run_hashes[..num_runs],
+                valid_mask: any_null.then_some(run_valid_mask),
+            },
             &mut run_gids[..num_runs],
-        );
-        debug_assert!(!out.needs_grow && out.processed == num_runs);
-        accs.resize_groups(table.num_groups());
+            admit,
+        )?;
         scatter_segmented_runs(
             accs,
             arg_regs,
@@ -1160,15 +1201,20 @@ pub fn ingest_tile_grouped_64<E>(
     }
 
     // Standard scatter path: probe flat open-addressing table and scatter-reduce.
-    while table.num_groups().saturating_add(n) > table.max_groups as usize {
-        ensure_grow(table, accs)?;
-        table.grow();
-    }
     let mut gids = [0u32; TILE_LANES];
     if n == TILE_LANES && active_mask == u64::MAX {
         let vmask = key_valid.and_then(|kv| (kv != u64::MAX).then_some(kv));
-        let out = table.probe_bounded(&regs.lo[kr], &regs.lo[hr], vmask, &mut gids);
-        debug_assert!(!out.needs_grow && out.processed == TILE_LANES);
+        probe_groups(
+            table,
+            accs,
+            ProbeInput {
+                keys: &regs.lo[kr],
+                hashes: &regs.lo[hr],
+                valid_mask: vmask,
+            },
+            &mut gids,
+            admit,
+        )?;
     } else {
         let mut tile_keys = [0u64; TILE_LANES];
         let mut tile_hashes = [0u64; TILE_LANES];
@@ -1186,11 +1232,18 @@ pub fn ingest_tile_grouped_64<E>(
                 }
             }
         }
-        let vmask = any_null.then_some(tile_valid_mask);
-        let out = table.probe_bounded(&tile_keys[..n], &tile_hashes[..n], vmask, &mut gids[..n]);
-        debug_assert!(!out.needs_grow && out.processed == n);
+        probe_groups(
+            table,
+            accs,
+            ProbeInput {
+                keys: &tile_keys[..n],
+                hashes: &tile_hashes[..n],
+                valid_mask: any_null.then_some(tile_valid_mask),
+            },
+            &mut gids[..n],
+            admit,
+        )?;
     }
-    accs.resize_groups(table.num_groups());
     scatter_agg(accs, arg_regs, regs, &lanes[..n], &gids[..n]);
     Ok(())
 }
@@ -1201,7 +1254,7 @@ pub fn ingest_tile_grouped_128<E>(
     table: &mut OpenAddrTable128,
     accs: &mut PrimitiveAccTable,
     input: TileGroupInput<'_>,
-    mut ensure_grow: impl FnMut(&OpenAddrTable128, &PrimitiveAccTable) -> Result<(), E>,
+    admit: impl FnMut(usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let TileGroupInput {
         arg_regs,
@@ -1262,15 +1315,18 @@ pub fn ingest_tile_grouped_128<E>(
         }
     }
 
-    while table.num_groups().saturating_add(n) > table.max_groups as usize {
-        ensure_grow(table, accs)?;
-        table.grow();
-    }
     let mut gids = [0u32; TILE_LANES];
-    let vmask = any_null.then_some(tile_valid_mask);
-    let out = table.probe_bounded(&tile_keys[..n], &tile_hashes[..n], vmask, &mut gids[..n]);
-    debug_assert!(!out.needs_grow && out.processed == n);
-    accs.resize_groups(table.num_groups());
+    probe_groups(
+        table,
+        accs,
+        ProbeInput {
+            keys: &tile_keys[..n],
+            hashes: &tile_hashes[..n],
+            valid_mask: any_null.then_some(tile_valid_mask),
+        },
+        &mut gids[..n],
+        admit,
+    )?;
     scatter_agg(accs, arg_regs, regs, &lanes[..n], &gids[..n]);
     Ok(())
 }
