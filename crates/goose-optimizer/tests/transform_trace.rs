@@ -3035,3 +3035,46 @@ fn volatile_join_residual_is_not_relocated_by_join_reorder() {
         result.plan.display_tree()
     );
 }
+
+#[test]
+fn distinct_self_join_preserves_per_pair_draws() {
+    use goose_ir::col;
+    use goose_ir::scalar_fn;
+    use goose_optimizer::rules::ExistentialSelfJoin;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::project_named;
+    use goose_optimizer::test_utils::scan;
+
+    let side = |k, v| project_named(scan("t", &["k", "v"]), vec![(col("k"), k), (col("v"), v)]);
+    let pairs = join(
+        side("ak", "av"),
+        side("bk", "bv"),
+        JoinType::Inner,
+        vec![(col("ak"), col("bk"))],
+        Some(col("av").lt(col("bv"))),
+    );
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("ExistentialSelfJoin");
+    for (name, value, collapses) in [
+        ("existential_self_join_key", col("bk"), true),
+        (
+            "existential_self_join_uuid",
+            scalar_fn(ScalarFunc::Uuid, vec![]),
+            false,
+        ),
+    ] {
+        let plan = LogicalPlan::distinct(project_named(
+            pairs.clone(),
+            vec![(col("ak"), "k"), (value, "u")],
+        ));
+        let result = Optimizer::with_rules(vec![Box::new(ExistentialSelfJoin)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), collapses);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
+}

@@ -247,7 +247,10 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
 
     for conj in conjuncts {
         let arms = disjunction_arms(&conj);
-        if arms.len() < 2 {
+        // The rebuilt OR tests flags first, so even arms left above the join can be skipped.
+        if arms.len() < 2
+            || !goose_function::expr_properties(&conj, Some(&orig_filter_schema)).can_speculate()
+        {
             new_conjuncts.push(conj);
             continue;
         }
@@ -259,12 +262,10 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
             let mut l_slots = HashSet::new();
             if collect_right_only_slots(arm, &left_schema, &right_schema, &mut r_slots)
                 && !r_slots.is_empty()
-                && goose_function::expr_properties(arm, Some(&right_schema)).can_speculate()
             {
                 right_arms.push(arm.clone());
             } else if collect_right_only_slots(arm, &right_schema, &left_schema, &mut l_slots)
                 && !l_slots.is_empty()
-                && goose_function::expr_properties(arm, Some(&left_schema)).can_speculate()
             {
                 left_arms.push(arm.clone());
             } else {

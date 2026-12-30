@@ -24,6 +24,8 @@ mod boundaries_plan;
 mod domain;
 #[path = "unit/expr.rs"]
 mod expr;
+#[path = "unit/group_key_evidence.rs"]
+mod group_key_evidence;
 #[path = "unit/ir_regressions.rs"]
 mod ir_regressions;
 #[path = "unit/memo.rs"]

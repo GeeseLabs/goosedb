@@ -199,6 +199,10 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
     })
 }
 fn summary(join: &LogicalPlan, expressions: &[Expr], schema: &Schema) -> Option<LogicalPlan> {
+    // The projection will run once per key instead of once per matching pair.
+    if !expressions.iter().all(Expr::is_deterministic_scalar) {
+        return None;
+    }
     let SelfJoin {
         keys,
         output_keys,

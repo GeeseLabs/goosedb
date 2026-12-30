@@ -598,3 +598,46 @@ fn narrowing_triggers_join_reorder_reorientation_in_one_pass() {
         opt2.display_tree()
     );
 }
+
+#[test]
+fn narrowing_respects_short_circuit_order() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::cast;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::scalar_fn;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
+
+    let bad = Field::new("bad", DataType::Utf8, true).with_id(next_column_id());
+    let left = LogicalPlan::TableScan(TableScanSpec::new(
+        "l",
+        Schema::new(vec![
+            bad.clone(),
+            Field::new("lk", DataType::Int64, false).with_id(next_column_id()),
+        ]),
+    ));
+    let input = join(
+        left,
+        scan("r", &["rk", "n", "m"]),
+        JoinType::Inner,
+        vec![(col("lk"), col("rk"))],
+        None,
+    );
+    for (first, should_narrow) in [
+        (col("lk").eq(col("n")), true),
+        (cast(col_ref(&bad), DataType::Int64).eq(col("n")), false),
+        (scalar_fn(ScalarFunc::Random, vec![]).lt(lit(0.5)), false),
+    ] {
+        let predicate = first
+            .or(col("n").eq(lit(1_i64)))
+            .or(col("m").eq(lit(2_i64)));
+        let plan = filter(input.clone(), predicate);
+        let (out, changed) = PostLayoutPruning.optimize(plan.clone()).unwrap();
+        assert_eq!(changed, should_narrow, "{}", out.display_tree());
+        if !should_narrow {
+            assert_eq!(out, plan);
+        }
+    }
+}

@@ -33,7 +33,7 @@ pub use super::join_risk::JoinEstimate;
 pub use super::join_risk::price_join_uncertainty;
 pub use super::join_risk::uncertain_join;
 
-/// Marginal key domain through direct projections, or parent-column NDV upper bound
+/// Marginal key domain through direct projections, or parent-column NDV estimate
 /// for single-input-column deterministic expressions (e.g. `DATE_TRUNC('month', d)`).
 pub fn key_ndv_expr_with_ctes(
     p: &LogicalPlan,
@@ -97,10 +97,19 @@ fn group_key_domain_with_stats_ref(
         GroupKeyOrigin::Direct(origin) => domain_from_origin(&origin, Some(stats), base),
         GroupKeyOrigin::Derived(origin) => {
             let parent = domain_from_origin(&origin, Some(stats), base)?;
-            let bound = parent.costing_value().max(1);
-            Some(Estimate::Upper {
-                limit: bound,
+            let point = Estimate::Point {
+                value: parent.costing_value().max(1),
                 source: parent.source(),
+            };
+            let Some((limit, source)) = parent.certificate() else {
+                return Some(point);
+            };
+            let nullable = expr.nullable(&p.schema_ref()) || origin.null_padded;
+            let limit = limit.saturating_add(u64::from(nullable)).max(1);
+            Some(if matches!(parent, Estimate::Capped { .. }) {
+                point.restricted_to(limit, source)
+            } else {
+                Estimate::Upper { limit, source }
             })
         }
         GroupKeyOrigin::Unknown => case_key_domain_with_stats(p, expr, ctes, stats, base),
@@ -174,9 +183,9 @@ fn resolve_projected_col_id<'a>(
     }
 }
 
-/// General algebraic NDV upper bound for `CASE` expressions: the image of a `CASE` is a subset
-/// of the union of its branch value domains, independent of how many columns appear in `WHEN`
-/// predicates. Each distinct non-null literal contributes 1, an implicit or explicit `NULL`
+/// The union of `CASE` branch domains provides a bound only when every contribution is
+/// certified, independent of how many columns appear in `WHEN` predicates.
+/// Each distinct non-null literal contributes 1, an implicit or explicit `NULL`
 /// branch contributes at most 1 (for `GROUP BY` NULL-group soundness), and repeated identical
 /// branch expressions or source columns are counted once. Fails closed (`None`) if any non-null
 /// branch has an unknown domain.
@@ -198,6 +207,7 @@ fn case_key_domain_with_stats(
         return None;
     };
     let mut total: u64 = 0;
+    let mut point_source = None;
     let mut has_null_branch = else_expr.is_none();
     let mut seen_literals: HashSet<crate::LiteralIdentity> = HashSet::new();
     let mut seen_exprs: Vec<&Expr> = Vec::new();
@@ -221,6 +231,10 @@ fn case_key_domain_with_stats(
         seen_exprs.push(branch);
         let branch_dom =
             group_key_domain_with_stats_ref(target_plan, branch, &target_ctes, stats, base)?;
+        // A capped estimate also costs at its point, which may be below the certified limit.
+        if !matches!(branch_dom, Estimate::Exact { .. } | Estimate::Upper { .. }) {
+            point_source = Some(branch_dom.source().combine(point_source));
+        }
         let branch_ndv = branch_dom.costing_value().max(1);
         if let Some(origin) = expression_origin(target_plan, branch, &target_ctes) {
             has_null_branch |= origin.null_padded;
@@ -231,8 +245,8 @@ fn case_key_domain_with_stats(
         }
     }
     for ((table, col), sum) in col_sums {
-        let capped = match base(table, &col) {
-            Some(base_est) => sum.min(base_est.costing_value().max(1)),
+        let capped = match base(table, &col).and_then(Estimate::upper_bound) {
+            Some(limit) => sum.min(limit.max(1)),
             None => sum,
         };
         total = total.saturating_add(capped);
@@ -240,9 +254,15 @@ fn case_key_domain_with_stats(
     if has_null_branch {
         total = total.saturating_add(1);
     }
-    Some(Estimate::Upper {
-        limit: total.max(1),
-        source: Provenance::Logical,
+    Some(match point_source {
+        Some(source) => Estimate::Point {
+            value: total.max(1),
+            source,
+        },
+        None => Estimate::Upper {
+            limit: total.max(1),
+            source: Provenance::Logical,
+        },
     })
 }
 
