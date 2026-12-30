@@ -25,7 +25,6 @@ use std::sync::atomic::Ordering;
 
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
-use goose_ir::TenantTag;
 use goose_vector::QueryDeadline;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -117,7 +116,6 @@ fn drain_pool_worker(state: Arc<Mutex<PoolQueue>>) {
 
 struct WriteContext {
     host: Arc<GlobalContext>,
-    tenant: TenantTag,
     deadline: QueryDeadline,
 }
 
@@ -125,7 +123,6 @@ impl WriteContext {
     fn capture() -> Self {
         Self {
             host: GlobalContext::current(),
-            tenant: TenantTag::current(),
             deadline: crate::object_store::io_deadline(),
         }
     }
@@ -251,7 +248,6 @@ impl FileStrand {
                 let chunk_len = bytes.len();
                 let res = {
                     let _host = ctx.host.enter();
-                    let _tenant = ctx.tenant.enter();
                     let _deadline = ctx.deadline.replace();
                     write_chunk_to_file(
                         &mut file,
@@ -305,7 +301,6 @@ impl FileStrand {
             Step::Flush { mut file, ctx } => {
                 let res = {
                     let _host = ctx.host.enter();
-                    let _tenant = ctx.tenant.enter();
                     let _deadline = ctx.deadline.replace();
                     flush_file(&mut file, &self.path, &self.governor)
                 };
@@ -771,6 +766,7 @@ fn write_chunk_to_file(
     reservation: SpillExtentReservation,
     committed_bytes: &AtomicU64,
 ) -> Result<(), IoError> {
+    file.set_tenant(reservation.tenant());
     let mut written = 0usize;
     while written < buf.len() {
         #[cfg(feature = "test-utils")]

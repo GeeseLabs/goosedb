@@ -334,7 +334,7 @@ impl IoGlobalContext {
         crate::io_scheduler::acquire_transfer(
             &self.weighted_io,
             &self.io_semaphore,
-            &goose_ir::TenantTag::current(),
+            request.tenant(),
             bytes,
             request,
         )

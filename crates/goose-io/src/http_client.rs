@@ -164,7 +164,6 @@ async fn request_with_policy(
         }
 
         let sent = body.map_or(0, |b| b.len() as u64);
-        let tenant = goose_ir::TenantTag::current();
         let host;
         let (mut resp, mut permit) = match mode {
             RequestMode::Single => (
@@ -174,6 +173,7 @@ async fn request_with_policy(
                 None,
             ),
             RequestMode::Catalog { retry } => {
+                let request = crate::object_store::IoRequestContext::for_poll().await;
                 host = goose_vector::io_scheduler::HostIoScheduler::current();
                 let (resp, permit) = send_admitted(
                     req,
@@ -181,7 +181,7 @@ async fn request_with_policy(
                     retry,
                     |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
                     || async {
-                        let mut permit = host.catalog.acquire(&tenant, sent).await;
+                        let mut permit = host.catalog.acquire(request.tenant(), sent).await;
                         permit.set_service(Some(sent));
                         Ok(permit)
                     },

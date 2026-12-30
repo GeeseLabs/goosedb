@@ -33,6 +33,7 @@ use crate::io_scheduler::WeightedIoPermit;
 /// interrupted.
 #[derive(Clone)]
 pub struct Device {
+    tenant: TenantTag,
     pub shared: Arc<WeightedIoLimiter>,
     pub spill: Option<Arc<WeightedIoLimiter>>,
 }
@@ -57,6 +58,7 @@ impl Device {
 
     pub fn for_file(metadata: &Metadata) -> Self {
         Self {
+            tenant: TenantTag::default(),
             shared: IoGlobalContext::current().devices.disk(Self::id(metadata)),
             spill: None,
         }
@@ -68,9 +70,15 @@ impl Device {
         let devices = &IoGlobalContext::current().devices;
         let id = Self::id(metadata);
         Self {
+            tenant: TenantTag::default(),
             shared: devices.disk(id),
             spill: Some(devices.spill_reserve(id)),
         }
+    }
+
+    pub fn with_tenant(mut self, tenant: TenantTag) -> Self {
+        self.tenant = tenant;
+        self
     }
 
     pub fn for_parent(path: &std::path::Path) -> io::Result<Self> {
@@ -85,19 +93,20 @@ impl Device {
         bytes: u64,
     ) -> exn::Result<WeightedIoPermit<'_>, IoError> {
         crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
-            Ok(self.shared.acquire(&TenantTag::current(), bytes).await)
+            let request = crate::object_store::IoRequestContext::for_poll().await;
+            Ok(self.shared.acquire(request.tenant(), bytes).await)
         })
         .await
     }
     pub fn acquire(&self, bytes: usize) -> exn::Result<WeightedIoPermit<'_>, IoError> {
-        let tenant = TenantTag::current();
+        let tenant = &self.tenant;
         if let Some(reserve) = &self.spill {
-            if let Some(permit) = self.shared.try_acquire(&tenant, bytes as u64) {
+            if let Some(permit) = self.shared.try_acquire(tenant, bytes as u64) {
                 return Ok(permit);
             }
-            return Self::wait(reserve, &tenant, bytes);
+            return Self::wait(reserve, tenant, bytes);
         }
-        Self::wait(&self.shared, &tenant, bytes)
+        Self::wait(&self.shared, tenant, bytes)
     }
 
     fn wait<'a>(
@@ -124,12 +133,11 @@ impl Device {
         bytes: usize,
     ) -> Option<WeightedIoPermit<'static>> {
         self.shared
-            .try_acquire_speculative_owned(&TenantTag::current(), bytes as u64)
+            .try_acquire_speculative_owned(&self.tenant, bytes as u64)
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn try_acquire_owned(&self, bytes: usize) -> Option<WeightedIoPermit<'static>> {
-        self.shared
-            .try_acquire_owned(&TenantTag::current(), bytes as u64)
+        self.shared.try_acquire_owned(&self.tenant, bytes as u64)
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn acquire_blocking_owned(
@@ -138,7 +146,7 @@ impl Device {
     ) -> exn::Result<WeightedIoPermit<'static>, IoError> {
         let deadline = crate::object_store::io_deadline();
         self.shared
-            .acquire_blocking_owned(&TenantTag::current(), bytes as u64, deadline)
+            .acquire_blocking_owned(&self.tenant, bytes as u64, deadline)
     }
 }
 
@@ -281,6 +289,10 @@ impl AdmittedFile {
             File::open(path)
                 .inspect_err(|e| crate::execution_log::resource_error("data_file", "open", e))?,
         )
+    }
+
+    pub(crate) fn set_tenant(&mut self, tenant: &TenantTag) {
+        self.device.tenant.clone_from(tenant);
     }
 
     pub(crate) fn with_device<T>(

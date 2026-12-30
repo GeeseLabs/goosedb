@@ -85,6 +85,10 @@ fn plans() -> Vec<RgPrefetchPlan> {
 
 #[test]
 fn deferred_lookahead_fetches_and_prices_only_owned_row_groups() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let io = Arc::new(goose_io::IoGlobalContext::default());
+    host.set_extension(io.clone());
+    let _host = host.enter();
     let (started_tx, started) = channel();
     let (finished_tx, _finished) = channel();
     let store = Arc::new(ObservedStore {
@@ -93,7 +97,11 @@ fn deferred_lookahead_fetches_and_prices_only_owned_row_groups() {
         first_gate: Semaphore::new(1),
         panic_first: false,
     });
-    let hub = MorselPrefetchHub::new_deferred(store, ObjectStoreScanOptions::default(), plans());
+    let options = ObjectStoreScanOptions {
+        tenant: goose_ir::TenantTag::new("lookahead", 200).unwrap(),
+        ..Default::default()
+    };
+    let hub = MorselPrefetchHub::new_deferred(store, options, plans());
     let owned = hub.new_ticket(1);
     drop(hub.new_ticket(0));
     drop(hub.new_ticket(2));
@@ -102,6 +110,12 @@ fn deferred_lookahead_fetches_and_prices_only_owned_row_groups() {
     assert_eq!(owned.planned_bytes(), 1);
     assert_eq!(started.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
     assert!(owned.get_chunks().unwrap().contains_key(&0));
+    assert!(
+        io.weighted_io
+            .snapshot()
+            .iter()
+            .any(|row| row.tenant_id == "lookahead" && row.completed_ops == 1)
+    );
     assert!(started.try_recv().is_err());
 }
 

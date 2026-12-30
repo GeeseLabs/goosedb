@@ -247,6 +247,7 @@ impl ObjectStore for LocalFileStore {
             let pread = self.open_pread(&path)?;
             let t0 = fastant::Instant::now();
             let request = super::IoRequestContext::for_poll().await;
+            let pread = pread.with_tenant(request.tenant.clone());
             let data = super::spawn_blocking_at(request.deadline, move || {
                 pread
                     .read_column_chunk(start, len)
@@ -292,10 +293,10 @@ impl ObjectStore for LocalFileStore {
             else {
                 return Ok(vec![Bytes::new(); ranges.len()]);
             };
-            let reader = pread.clone();
             let count = ranges.len();
             let t0 = fastant::Instant::now();
             let request = super::IoRequestContext::for_poll().await;
+            let reader = pread.clone().with_tenant(request.tenant.clone());
             let result =
                 super::spawn_blocking_at(request.deadline, move || -> exn::Result<_, IoError> {
                     let mut stripes = vec![Vec::new(); plan.spans.len()];

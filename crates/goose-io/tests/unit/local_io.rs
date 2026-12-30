@@ -89,6 +89,34 @@ fn replace_file_is_durable_and_never_exposes_a_partial_file() {
 }
 
 #[test]
+fn cached_local_handles_charge_each_request_to_its_own_tenant() {
+    use goose_io::ObjectStore;
+    use goose_io::object_store::IoRequestContext;
+    use goose_io::object_store::run_io_with_request;
+
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    host.set_extension(Arc::new(IoGlobalContext::default()));
+    let _host = host.enter();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"abc").unwrap();
+    let device = Device::for_file(&file.as_file().metadata().unwrap());
+    let store = Arc::new(goose_io::LocalFileStore::default());
+    for id in ["one", "two", "one"] {
+        let store = store.clone();
+        let key = file.path().to_str().unwrap().to_owned();
+        let request = IoRequestContext::capture().with_tenant(TenantTag::new(id, 50).unwrap());
+        let bytes =
+            run_io_with_request(request, async move { store.get_range(&key, 1, 1).await }).unwrap();
+        assert_eq!(&bytes[..], b"b");
+    }
+    let rows = device.shared.snapshot();
+    for (id, count) in [("one", 2), ("two", 1)] {
+        let row = rows.iter().find(|row| row.tenant_id == id).unwrap();
+        assert_eq!((row.completed_ops, row.active_refs), (count, 0));
+    }
+}
+
+#[test]
 fn independent_spill_and_pread_handles_compete_on_the_same_device() {
     let host = goose_ir::GlobalContext::builder_from_host().build();
     let io = Arc::new(IoGlobalContext::default().with_local_io_concurrency(1));
@@ -99,8 +127,15 @@ fn independent_spill_and_pread_handles_compete_on_the_same_device() {
     let source = path.join("input");
     std::fs::write(&source, b"input").unwrap();
     let device = Device::for_file(&std::fs::metadata(&source).unwrap());
-    let reader = goose_io::PreadFile::open(&source).unwrap();
-    let runtime = goose_io::DiskSpillRuntime::new(&path);
+    let tag = TenantTag::new("disk", 100).unwrap();
+    let reader = goose_io::PreadFile::open(&source)
+        .unwrap()
+        .with_tenant(tag.clone());
+    let account = IoGlobalContext::current()
+        .spill_governor()
+        .open_query_for_tenant(&tag, None);
+    assert!(account.query_id().starts_with("disk/"));
+    let runtime = goose_io::DiskSpillRuntime::new_with_account(&path, account);
     let mut writer = runtime.create_disk_spill_file("quota").unwrap();
     let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
         "n",
@@ -120,8 +155,13 @@ fn independent_spill_and_pread_handles_compete_on_the_same_device() {
     let mut another = runtime.create_disk_spill_file("fails").unwrap();
     another.write_batch(&batch).unwrap();
     let failed_path = another.file_path().to_owned();
-    let tag = TenantTag::new("disk", 100).unwrap();
-    let _tenant = tag.enter();
+    assert!(
+        device
+            .shared
+            .snapshot()
+            .iter()
+            .any(|s| s.tenant_id == tag.id() && s.completed_ops > 0)
+    );
     let spill_device = Device::for_spill_file(&std::fs::metadata(&source).unwrap());
     let reserve = spill_device.spill.clone().unwrap();
     {

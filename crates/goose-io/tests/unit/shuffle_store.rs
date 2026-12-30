@@ -62,13 +62,12 @@ fn query_shuffle_shares_host_slots_and_settles_reads_without_a_stat() {
     host.set_extension(io.clone());
     let _host = host.enter();
     let tag = TenantTag::new("shuffle", 100).unwrap();
-    let _tenant = tag.enter();
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let flag = Arc::new(AtomicBool::new(false));
-    let store = goose_io::IoStorageProvider::default()
-        .open_shuffle_store(dir.to_str().unwrap(), vec![], Some(flag.clone()))
+    let store = OpenDalShuffleStore::open(dir.to_str().unwrap(), Default::default())
         .unwrap()
-        .unwrap();
+        .with_tenant(tag)
+        .with_cancellation(Some(flag.clone()));
     let payload = vec![21; 12288];
     let id = ShuffleSegmentId {
         job: 1,

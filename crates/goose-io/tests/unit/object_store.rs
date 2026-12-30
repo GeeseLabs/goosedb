@@ -337,8 +337,8 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
     host.set_extension(io.clone());
     let _host = host.enter();
     let tenant = goose_ir::TenantTag::new("decorator", 1).unwrap();
-    let _tenant = tenant.enter();
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(2000)).enter();
+    let request = IoRequestContext::capture().with_tenant(tenant);
     let path = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::write(&path, b"abcdefghijklmnop").unwrap();
     let store = Arc::new(Forward(goose_io::OpenDalObjectStore::new()));
@@ -347,7 +347,7 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
         let io = Arc::clone(&io);
         let store = Arc::clone(&store);
         let key = path.to_str().unwrap().to_owned();
-        run_io(async move {
+        run_io_with_request(request, async move {
             io.read(
                 store.as_ref(),
                 4,

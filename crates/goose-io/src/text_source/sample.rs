@@ -42,7 +42,6 @@ use crate::text_stream::read_prefix;
 struct SampleKey {
     path: String,
     version: (u64, u64),
-    tenant: goose_ir::TenantTag,
     format: TextFormat,
     options: TextScanOptions,
     byte_limit: usize,
@@ -106,7 +105,9 @@ pub(super) fn sample_file(
     let local = if is_remote_uri(&entry.key) {
         None
     } else {
-        Some(AdmittedFile::open(path).map_err(|e| crate::local_access_error(path, e))?)
+        let mut file = AdmittedFile::open(path).map_err(|e| crate::local_access_error(path, e))?;
+        file.set_tenant(&options.tenant);
+        Some(file)
     };
     let record_limit = options.sample_size.div_ceil(samples).max(1);
     // Unix versions include device, inode, size, nanosecond mtime and ctime.
@@ -124,7 +125,6 @@ pub(super) fn sample_file(
         .map(|version| SampleKey {
             path: entry.key.clone(),
             version,
-            tenant: goose_ir::TenantTag::current(),
             format,
             options: options.clone(),
             byte_limit,

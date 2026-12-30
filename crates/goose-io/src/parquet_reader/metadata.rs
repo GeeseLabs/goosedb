@@ -96,6 +96,8 @@ pub(super) fn load_remote_files_with_known_sizes(
         .into_iter()
         .map(|(key, listed_len)| (key.to_owned(), listed_len))
         .collect();
+    let request =
+        crate::object_store::IoRequestContext::capture().with_tenant(options.tenant.clone());
     let fetch_ctx = (
         Arc::clone(store),
         budget,
@@ -103,12 +105,13 @@ pub(super) fn load_remote_files_with_known_sizes(
         capacity,
         footer_only,
         ReadBudget::current(),
+        Arc::new(request),
     );
     run_interleaved_fetch_decode(
         fetch_ctx,
         entries,
         width,
-        |(store, budget, io, capacity, footer_only, memory), (key, listed_len)| {
+        |(store, budget, io, capacity, footer_only, memory, request), (key, listed_len)| {
             let listed_len = *listed_len;
             let capacity = *capacity;
             let footer_only = *footer_only;
@@ -116,19 +119,21 @@ pub(super) fn load_remote_files_with_known_sizes(
                 let estimated_bytes = listed_len
                     .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
                     .min(PARQUET_FOOTER_PREFETCH_BYTES);
-                io.read(
-                    store.as_ref(),
-                    estimated_bytes,
-                    fetch_parquet_footer_bytes(
-                        memory,
-                        store,
-                        key,
-                        footer_only,
-                        listed_len,
-                        Some((budget.as_ref(), capacity)),
-                    ),
-                )
-                .await
+                request
+                    .clone()
+                    .bind(io.read(
+                        store.as_ref(),
+                        estimated_bytes,
+                        fetch_parquet_footer_bytes(
+                            memory,
+                            store,
+                            key,
+                            footer_only,
+                            listed_len,
+                            Some((budget.as_ref(), capacity)),
+                        ),
+                    ))
+                    .await
             })
         },
         |(key, listed_len), raw| {
@@ -161,7 +166,7 @@ pub(super) fn load_local_files_parallel(
 }
 
 /// Maps `items` in order on at most `workers` threads, the caller's among them, giving each
-/// thread its own `scratch` and the caller's host context, tenant and deadline. The first
+/// thread its own `scratch` and the caller's host context and deadline. The first
 /// error stops items that have not started.
 pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
     items: &[T],
@@ -198,16 +203,13 @@ pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
         }
     };
     let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
     let deadline = crate::object_store::io_deadline();
     std::thread::scope(|scope| {
         for _ in 1..workers {
             let work = &work;
             let host = host.clone();
-            let tenant = tenant.clone();
             scope.spawn(move || {
                 let _host = host.enter();
-                let _tenant = tenant.enter();
                 let _deadline = deadline.replace();
                 work();
             });

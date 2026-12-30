@@ -32,8 +32,8 @@ use tokio::task::AbortHandle;
 use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
+use crate::object_store::IoRequestContext;
 use crate::object_store::ObjectStore;
-use crate::object_store::spawn_io;
 use crate::object_store::validate_range_batch;
 use crate::pread::ColumnChunkSlice;
 use crate::table_source::AdaptiveFilterFeedback;
@@ -57,6 +57,8 @@ pub enum ObjectStoreScanMode {
 
 #[derive(Debug, Clone)]
 pub struct ObjectStoreScanOptions {
+    /// Scheduling identity for footer reads and prefetch.
+    pub tenant: goose_ir::TenantTag,
     /// Maximum number of concurrent row-group prefetch tasks dispatched for this scan
     /// (also bounded by the process global I/O semaphore).
     pub io_concurrency: usize,
@@ -107,6 +109,7 @@ impl ObjectStoreScanOptions {
             .or_else(|| memory_capacity_bytes.map(|total| (total / 16).max(1)));
         let max_prefetch_bytes = memory_cap.map_or(core_bytes, |cap| core_bytes.min(cap));
         Self {
+            tenant: Default::default(),
             io_concurrency,
             prefetch_morsels,
             max_prefetch_bytes,
@@ -433,11 +436,9 @@ impl RgSlot {
 
 pub(crate) mod test_internal {
     pub struct MorselPrefetchHubInner {
-        pub(super) scan_budget: goose_vector::ScanByteBudget,
-        pub(super) tenant: goose_ir::TenantTag,
+        pub(super) request: std::sync::Arc<crate::object_store::IoRequestContext>,
         pub(super) memory: Option<goose_vector::ContainerMemory>,
         pub(super) io: std::sync::Arc<crate::IoGlobalContext>,
-        pub(super) deadline: goose_vector::QueryDeadline,
         pub(super) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
         pub(crate) opts: super::ObjectStoreScanOptions,
         pub plans: Vec<super::RgPrefetchPlan>,
@@ -685,12 +686,11 @@ impl MorselPrefetchHubInner {
             permits,
             finished: false,
         };
-        let _tenant = self.tenant.enter();
-        let task = spawn_io(async move {
+        let task = self.request.clone().spawn_io(async move {
             let mut safety = safety;
             let result = crate::object_store::query_read(
-                &safety.inner.scan_budget,
-                safety.inner.deadline,
+                &safety.inner.request.budget,
+                safety.inner.request.deadline,
                 safety
                     .inner
                     .fetch_with_permit(slot_id, &cols, charge, is_demand, io_permit),
@@ -741,10 +741,11 @@ impl MorselPrefetchHubInner {
         } else {
             Some(self.global_io_sem.acquire(1).await)
         };
-        self.tenant
-            .clone()
-            .scope(self.io.read(self.store.as_ref(), bytes, read))
-            .await
+        IoRequestContext::run_for_tenant(
+            self.request.tenant(),
+            self.io.read(self.store.as_ref(), bytes, read),
+        )
+        .await
     }
 
     #[cfg(feature = "test-utils")]
@@ -829,9 +830,9 @@ impl MorselPrefetchHubInner {
             .await?;
         validate_range_batch(&ranges, &buffers)?;
         let resident_bytes: u64 = buffers.iter().map(|b| b.len() as u64).sum();
-        let resident = (resident_bytes != 0 && self.scan_budget.is_tracked()).then(|| {
+        let resident = (resident_bytes != 0 && self.request.budget.is_tracked()).then(|| {
             Arc::new(PrefetchResidentGuard::new(
-                self.scan_budget.clone(),
+                self.request.budget.clone(),
                 resident_bytes,
             ))
         });
@@ -900,7 +901,7 @@ impl MorselPrefetchHubInner {
             if let Some(out) = self.try_slot_locked(slot_id, &mut state)? {
                 return Ok(out);
             }
-            match self.deadline.remaining_ms() {
+            match self.request.deadline.remaining_ms() {
                 Some(0) => exn::bail!(IoError::new(
                     goose_ir::ErrorCode::Cancelled,
                     "Prefetch deadline expired"
@@ -1024,11 +1025,9 @@ impl MorselPrefetchHub {
         let held_window_permits = window_cap.saturating_sub(initial_window);
 
         let inner = Arc::new(MorselPrefetchHubInner {
-            scan_budget: goose_vector::ScanByteBudget::current(),
-            tenant: goose_ir::TenantTag::current(),
+            request: Arc::new(IoRequestContext::capture().with_tenant(opts.tenant.clone())),
             memory,
             io: crate::IoGlobalContext::current(),
-            deadline: crate::object_store::io_deadline(),
             store,
             opts,
             planned_bytes: AtomicU64::new(0),
@@ -1114,7 +1113,7 @@ impl MorselPrefetchHub {
             }
             inner.pump_ready_window();
             let driver_inner = Arc::clone(inner);
-            spawn_io(async move {
+            inner.request.clone().spawn_io(async move {
                 loop {
                     driver_inner.pump_ready_window();
                     let position = *driver_inner.next_speculative_slot.lock();
@@ -1333,7 +1332,7 @@ impl PrefetchMorselTicket {
         if let Some(out) = inner.try_slot_locked(self.slot_id, &mut state)? {
             return Ok(crate::io_channel::PollAsyncSlot::Ready(out));
         }
-        if !was_pending && inner.deadline.remaining_ms() == Some(0) {
+        if !was_pending && inner.request.deadline.remaining_ms() == Some(0) {
             exn::bail!(IoError::new(
                 goose_ir::ErrorCode::Cancelled,
                 "Prefetch deadline expired"
@@ -1364,7 +1363,7 @@ impl PrefetchMorselTicket {
     ) -> exn::Result<T, IoError> {
         self.touched.store(true, Ordering::Release);
         let inner = &self.hub.inner;
-        crate::object_store::before_deadline(inner.deadline, async {
+        crate::object_store::before_deadline(inner.request.deadline, async {
             let _scan_permit = inner.io_sem.acquire(1).await;
             inner.scheduled_read(bytes, read).await
         })

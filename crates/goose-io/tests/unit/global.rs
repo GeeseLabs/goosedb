@@ -80,25 +80,35 @@ fn io_bridge_keeps_the_environment_on_every_poll() {
 }
 
 #[test]
-fn io_bridge_restores_tenant_after_each_poll() {
+fn io_requests_keep_distinct_tenants_across_polls_and_tasks() {
+    use goose_io::object_store::IoRequestContext;
     use goose_ir::TenantTag;
-    let tag = TenantTag::new("io/scope", 750).unwrap();
-    let outer = TenantTag::current();
-    let future = {
-        let _scope = tag.enter();
-        assert_eq!(goose_io::run_io(async { TenantTag::current() }), tag);
-        goose_io::test_utils::object_store::spawn_io(async {
-            let before = TenantTag::current();
+
+    let tag = TenantTag::new("io/request", 750).unwrap();
+    let _ambient = tag.enter();
+    let request = IoRequestContext::capture();
+    assert_eq!(request.tenant(), &TenantTag::default());
+
+    async fn check(expected: TenantTag) {
+        assert_eq!(IoRequestContext::for_poll().await.tenant(), &expected);
+        tokio::task::yield_now().await;
+        let child = IoRequestContext::for_poll().await.spawn_io(async {
             tokio::task::yield_now().await;
-            (before, TenantTag::current())
-        })
-    };
-    assert_eq!(TenantTag::current(), outer);
-    assert_eq!(
-        goose_io::run_io(async move { future.await.unwrap() }),
-        (tag.clone(), tag)
-    );
-    assert_eq!(TenantTag::current(), outer);
+            IoRequestContext::for_poll().await
+        });
+        assert_eq!(child.await.unwrap().tenant(), &expected);
+    }
+
+    goose_io::run_io(async move {
+        tokio::join!(
+            request.with_tenant(tag.clone()).run(check(tag)),
+            check(TenantTag::default())
+        );
+        assert_eq!(
+            IoRequestContext::for_poll().await.tenant(),
+            &TenantTag::default()
+        );
+    });
 }
 
 #[test]

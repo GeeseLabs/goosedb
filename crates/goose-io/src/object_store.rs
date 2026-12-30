@@ -28,6 +28,7 @@ use std::task::Waker;
 
 pub use bytes::Bytes;
 use goose_ir::ErrorCode;
+use goose_ir::TenantTag;
 use goose_vector::QueryDeadline;
 use goose_vector::ScanByteBudget;
 use goose_vector::source::ShuffleRequestObserver;
@@ -72,10 +73,8 @@ fn spawn_blocking_at<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
     io_runtime().spawn_blocking(move || {
         let _host = host.enter();
-        let _tenant = tenant.enter();
         let _deadline = deadline.replace();
         work()
     })
@@ -90,13 +89,14 @@ where
 
 /// Owned by the operation. Sibling futures can use distinct requests on one executor task.
 #[derive(Clone, Default)]
-pub(crate) struct IoRequestContext {
-    pub budget: ScanByteBudget,
-    pub deadline: QueryDeadline,
-    pub read: Option<Arc<crate::io_scheduler::AdmittedRead>>,
-    pub observer: Option<ShuffleRequestObserver>,
-    pub upload: Option<Upload>,
-    pub abort: bool,
+pub struct IoRequestContext {
+    pub(crate) tenant: TenantTag,
+    pub(crate) budget: ScanByteBudget,
+    pub(crate) deadline: QueryDeadline,
+    pub(crate) read: Option<Arc<crate::io_scheduler::AdmittedRead>>,
+    pub(crate) observer: Option<ShuffleRequestObserver>,
+    pub(crate) upload: Option<Upload>,
+    pub(crate) abort: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +135,20 @@ impl Drop for RequestBinding {
 }
 
 impl IoRequestContext {
+    /// Set the scheduling identity for this operation and its child requests.
+    pub fn with_tenant(mut self, tenant: TenantTag) -> Self {
+        if self.tenant != tenant {
+            self.read = None;
+            self.tenant = tenant;
+        }
+        self
+    }
+
+    pub fn tenant(&self) -> &TenantTag {
+        &self.tenant
+    }
+
+    /// Capture the caller's scan budget and deadline with the default tenant.
     pub fn capture() -> Self {
         Self {
             budget: query_scan(),
@@ -157,15 +171,25 @@ impl IoRequestContext {
             .unwrap_or_else(|| Arc::new(Self::capture()))
     }
 
+    /// Preserve the enclosing deadline and budget when changing scheduling identity.
+    pub(crate) async fn run_for_tenant<F: Future>(tenant: &TenantTag, future: F) -> F::Output {
+        let request = Self::for_poll().await;
+        if request.tenant == *tenant {
+            future.await
+        } else {
+            Arc::unwrap_or_clone(request)
+                .with_tenant(tenant.clone())
+                .run(future)
+                .await
+        }
+    }
+
     pub fn spawn_io<F>(self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        io_runtime().spawn(
-            goose_ir::GlobalContext::current()
-                .scope(goose_ir::TenantTag::current().scope(self.bind(future))),
-        )
+        io_runtime().spawn(goose_ir::GlobalContext::current().scope(self.bind(future)))
     }
 
     pub fn run<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
@@ -217,7 +241,7 @@ pub(crate) fn scope_io<F: Future>(
     };
     // A reader built inside run_io inherits its caller's admission and deadline.
     // A deferred reader constructed on a compute thread owns the captured snapshot.
-    goose_ir::GlobalContext::current().scope(goose_ir::TenantTag::current().scope(async move {
+    goose_ir::GlobalContext::current().scope(async move {
         let mut request = std::future::poll_fn(|cx| Poll::Ready(IoRequestContext::from_poll(cx)))
             .await
             .unwrap_or_else(|| Arc::new(captured));
@@ -225,7 +249,7 @@ pub(crate) fn scope_io<F: Future>(
             Arc::make_mut(&mut request).deadline = deadline;
         }
         request.bind(future).await
-    }))
+    })
 }
 
 pub(crate) async fn scope_request<F: Future>(
@@ -303,7 +327,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    run_io_with_deadline(io_deadline(), fut)
+    run_io_with_request(IoRequestContext::capture(), fut)
 }
 
 pub(crate) fn run_cleanup_io<F>(fut: F) -> F::Output
@@ -311,10 +335,23 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    run_io_with_deadline(goose_vector::QueryDeadline::after_ms(Some(15_000)), fut)
+    run_cleanup_io_for_tenant(TenantTag::default(), fut)
 }
 
-fn run_io_with_deadline<F>(deadline: goose_vector::QueryDeadline, fut: F) -> F::Output
+pub(crate) fn run_cleanup_io_for_tenant<F>(tenant: TenantTag, fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let request = IoRequestContext {
+        deadline: QueryDeadline::after_ms(Some(15_000)),
+        ..IoRequestContext::capture().with_tenant(tenant)
+    };
+    run_io_with_request(request, fut)
+}
+
+/// Run one operation on the I/O runtime with explicit scheduling and scan state.
+pub fn run_io_with_request<F>(request: IoRequestContext, fut: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -324,7 +361,7 @@ where
         "run_io must never be called from an async goose-io runtime thread"
     );
     let (tx, rx) = crate::io_channel::io_oneshot();
-    let scoped = scope_io(deadline, fut);
+    let scoped = goose_ir::GlobalContext::current().scope(request.run(fut));
     let task = io_runtime().spawn(async move {
         let outcome = crate::io_channel::CatchUnwindFuture(Box::pin(scoped)).await;
         tx.send(outcome);
