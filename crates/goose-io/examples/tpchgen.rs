@@ -592,7 +592,7 @@ mod tests {
     use goose_io::credentials::StorageCredentials;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-    use super::*;
+    use crate::*;
 
     fn default_test_args(out: PathBuf) -> Args {
         Args {

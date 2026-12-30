@@ -28,13 +28,13 @@ use arrow_buffer::ArrowNativeType;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 
-use super::ArrowArray;
-use super::ArrowArrayStream;
-use super::ArrowSchema;
-use super::ERRNO_EINVAL;
-use super::ERRNO_EIO;
-use super::catch_ffi_panic;
 use crate::IoError;
+use crate::arrow_ffi::ArrowArray;
+use crate::arrow_ffi::ArrowArrayStream;
+use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::ERRNO_EINVAL;
+use crate::arrow_ffi::ERRNO_EIO;
+use crate::arrow_ffi::catch_ffi_panic;
 
 fn table_len<T>(ptr: *const T, count: i64) -> exn::Result<usize, IoError> {
     let count = usize::try_from(count)
@@ -131,17 +131,17 @@ impl<'a> MetadataCursor<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ArrowSchemaView<'a> {
+pub(crate) struct ArrowSchemaView<'a> {
     raw: &'a ArrowSchema,
     children: &'a [*mut ArrowSchema],
-    pub(super) format: &'a str,
-    pub(super) name: Option<&'a str>,
+    pub(crate) format: &'a str,
+    pub(crate) name: Option<&'a str>,
 }
 
 impl<'a> ArrowSchemaView<'a> {
     /// # Safety
     /// The tree must satisfy the storage contract of `import_arrow_schema` for `'a`.
-    pub(super) unsafe fn new(raw: &'a ArrowSchema) -> exn::Result<Self, IoError> {
+    pub(crate) unsafe fn new(raw: &'a ArrowSchema) -> exn::Result<Self, IoError> {
         // Borrowed descriptors can omit a release callback. A cleared slot has no format.
         if raw.is_released() && !raw.private_data.is_null() {
             exn::bail!(IoError::data_corruption("Released ArrowSchema"));
@@ -160,11 +160,11 @@ impl<'a> ArrowSchemaView<'a> {
         }
     }
 
-    pub(super) fn has_dictionary(self) -> bool {
+    pub(crate) fn has_dictionary(self) -> bool {
         !self.raw.dictionary.is_null()
     }
 
-    pub(super) fn flags(self) -> i64 {
+    pub(crate) fn flags(self) -> i64 {
         self.raw.flags
     }
 
@@ -182,16 +182,16 @@ impl<'a> ArrowSchemaView<'a> {
         unsafe { Self::new(child) }
     }
 
-    pub(super) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
+    pub(crate) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
         self.children.iter().map(move |&ptr| self.child(ptr))
     }
 
-    pub(super) fn dictionary(self) -> exn::Result<Option<Self>, IoError> {
+    pub(crate) fn dictionary(self) -> exn::Result<Option<Self>, IoError> {
         let ptr = self.raw.dictionary;
         (!ptr.is_null()).then(|| self.child(ptr)).transpose()
     }
 
-    pub(super) fn metadata(self) -> exn::Result<Vec<(String, String)>, IoError> {
+    pub(crate) fn metadata(self) -> exn::Result<Vec<(String, String)>, IoError> {
         let base = self.raw.metadata.cast::<u8>();
         if base.is_null() {
             return Ok(Vec::new());
@@ -216,7 +216,7 @@ impl<'a> ArrowSchemaView<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ArrowArrayView<'a> {
+pub(crate) struct ArrowArrayView<'a> {
     raw: &'a ArrowArray,
     children: &'a [*mut ArrowArray],
     n_buffers: usize,
@@ -227,7 +227,7 @@ pub(super) struct ArrowArrayView<'a> {
 impl<'a> ArrowArrayView<'a> {
     /// # Safety
     /// The tree and buffers must satisfy `import_arrow_batch`'s storage contract for `'a`.
-    pub(super) unsafe fn new(raw: &'a ArrowArray) -> exn::Result<Self, IoError> {
+    pub(crate) unsafe fn new(raw: &'a ArrowArray) -> exn::Result<Self, IoError> {
         // Caller-owned borrowed struct arrays may omit release, but a cleared root slot has no
         // buffer table or children.
         if raw.is_released() && raw.buffers.is_null() && raw.children.is_null() {
@@ -274,7 +274,7 @@ impl<'a> ArrowArrayView<'a> {
         }
     }
 
-    pub(super) fn slice(self, start: usize, len: usize) -> exn::Result<Self, IoError> {
+    pub(crate) fn slice(self, start: usize, len: usize) -> exn::Result<Self, IoError> {
         if start.checked_add(len).is_none_or(|end| end > self.len) {
             exn::bail!(IoError::data_corruption(
                 "ArrowArray child does not cover the struct slice"
@@ -287,23 +287,23 @@ impl<'a> ArrowArrayView<'a> {
         })
     }
 
-    pub(super) fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         self.len
     }
 
-    pub(super) fn offset(self) -> usize {
+    pub(crate) fn offset(self) -> usize {
         self.offset
     }
 
-    pub(super) fn n_buffers(self) -> usize {
+    pub(crate) fn n_buffers(self) -> usize {
         self.n_buffers
     }
 
-    pub(super) fn null_count(self) -> i64 {
+    pub(crate) fn null_count(self) -> i64 {
         self.raw.null_count
     }
 
-    pub(super) fn has_dictionary(self) -> bool {
+    pub(crate) fn has_dictionary(self) -> bool {
         !self.raw.dictionary.is_null()
     }
 
@@ -321,18 +321,18 @@ impl<'a> ArrowArrayView<'a> {
         unsafe { Self::new_node(child) }
     }
 
-    pub(super) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
+    pub(crate) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
         self.children.iter().map(move |&ptr| self.child(ptr))
     }
 
-    pub(super) fn nested_child(self, index: usize, expected: usize) -> exn::Result<Self, IoError> {
+    pub(crate) fn nested_child(self, index: usize, expected: usize) -> exn::Result<Self, IoError> {
         if self.children.len() != expected || index >= expected {
             exn::bail!(IoError::data_corruption("Invalid Arrow nested child count"));
         }
         self.child(self.children[index])
     }
 
-    pub(super) fn dictionary(self) -> exn::Result<Self, IoError> {
+    pub(crate) fn dictionary(self) -> exn::Result<Self, IoError> {
         self.child(self.raw.dictionary)
     }
 
@@ -350,7 +350,7 @@ impl<'a> ArrowArrayView<'a> {
         Ok(unsafe { *self.raw.buffers.add(slot) })
     }
 
-    pub(super) fn byte_buffer(self, slot: usize, len: usize) -> exn::Result<&'a [u8], IoError> {
+    pub(crate) fn byte_buffer(self, slot: usize, len: usize) -> exn::Result<&'a [u8], IoError> {
         let ptr = self.buffer(slot)?;
         if len == 0 {
             return Ok(&[]);
@@ -390,15 +390,15 @@ impl<'a> ArrowArrayView<'a> {
         ))
     }
 
-    pub(super) fn values<T: ArrowNativeType>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
+    pub(crate) fn values<T: ArrowNativeType>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
         self.typed_buffer(self.len)
     }
 
-    pub(super) fn offsets<T: ArrowNativeType>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
+    pub(crate) fn offsets<T: ArrowNativeType>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
         self.typed_buffer(self.len + 1)
     }
 
-    pub(super) fn fixed_bytes(self, width: usize) -> exn::Result<&'a [u8], IoError> {
+    pub(crate) fn fixed_bytes(self, width: usize) -> exn::Result<&'a [u8], IoError> {
         self.fixed_range(width, self.len)
     }
 
@@ -412,11 +412,11 @@ impl<'a> ArrowArrayView<'a> {
         Ok(&self.byte_buffer(1, len)?[self.offset * width..])
     }
 
-    pub(super) fn has_validity(self) -> exn::Result<bool, IoError> {
+    pub(crate) fn has_validity(self) -> exn::Result<bool, IoError> {
         Ok(!self.buffer(0)?.is_null())
     }
 
-    pub(super) fn bitmap(self, slot: usize) -> exn::Result<Option<Bitmap>, IoError> {
+    pub(crate) fn bitmap(self, slot: usize) -> exn::Result<Option<Bitmap>, IoError> {
         if self.len == 0 {
             return Ok(Some(Bitmap::empty()));
         }
@@ -432,7 +432,7 @@ impl<'a> ArrowArrayView<'a> {
         Ok(Some(bits.freeze()))
     }
 
-    pub(super) fn validity(self) -> exn::Result<Option<Bitmap>, IoError> {
+    pub(crate) fn validity(self) -> exn::Result<Option<Bitmap>, IoError> {
         if self.null_count() == 0 {
             return Ok(None);
         }
@@ -448,7 +448,7 @@ impl<'a> ArrowArrayView<'a> {
 
 /// Owned RAII consumer for an imported [`ArrowArrayStream`] encapsulating callback pointers and
 /// C-string diagnostic reads.
-pub(super) struct ArrowStreamReader {
+pub(crate) struct ArrowStreamReader {
     owned: ArrowArrayStream,
     get_schema: unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowSchema) -> c_int,
     get_next: unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowArray) -> c_int,
@@ -458,7 +458,7 @@ impl ArrowStreamReader {
     /// # Safety
     /// `stream` must be null or a valid, aligned pointer to an initialized [`ArrowArrayStream`]
     /// transferred exclusively to this reader under the Apache Arrow C Stream contract.
-    pub(super) unsafe fn take(stream: *mut ArrowArrayStream) -> exn::Result<Self, IoError> {
+    pub(crate) unsafe fn take(stream: *mut ArrowArrayStream) -> exn::Result<Self, IoError> {
         if stream.is_null() {
             exn::bail!(IoError::invalid_sql("Null ArrowArrayStream pointer"));
         }
@@ -508,7 +508,7 @@ impl ArrowStreamReader {
         format!("ArrowArrayStream error code {rc}")
     }
 
-    pub(super) fn schema<'a>(
+    pub(crate) fn schema<'a>(
         &mut self,
         slot: &'a mut ArrowSchema,
     ) -> exn::Result<ArrowSchemaView<'a>, IoError> {
@@ -525,7 +525,7 @@ impl ArrowStreamReader {
         unsafe { ArrowSchemaView::new(slot) }
     }
 
-    pub(super) fn next_batch<'a>(
+    pub(crate) fn next_batch<'a>(
         &mut self,
         slot: &'a mut ArrowArray,
     ) -> exn::Result<Option<ArrowArrayView<'a>>, IoError> {
@@ -549,7 +549,7 @@ impl ArrowStreamReader {
 /// # Safety
 /// When non-null and aligned, `slot` must be exclusively owned by the release callback and
 /// `detach` must return at most once the `Box::into_raw` allocation of type `D` owned by `slot`.
-pub(super) unsafe fn release_owned_slot<T: Default, D>(
+pub(crate) unsafe fn release_owned_slot<T: Default, D>(
     slot: *mut T,
     detach: impl FnOnce(&mut T) -> Option<*mut D>,
 ) {
@@ -577,7 +577,7 @@ pub(super) unsafe fn release_owned_slot<T: Default, D>(
 /// When non-null and aligned, `stream` must point to an `ArrowArrayStream` whose non-null
 /// `private_data` while unreleased is a live `Box::into_raw` allocation of type `D`, and `out`
 /// must point to a writable, non-aliasing `T` output slot.
-pub(super) unsafe fn with_exported_stream_out<T, D>(
+pub(crate) unsafe fn with_exported_stream_out<T, D>(
     stream: *mut ArrowArrayStream,
     out: *mut T,
     body: impl FnOnce(&mut D) -> Result<T, (c_int, String)>,
@@ -631,7 +631,7 @@ pub(super) unsafe fn with_exported_stream_out<T, D>(
 /// # Safety
 /// When non-null and aligned, `stream` must point to an `ArrowArrayStream` whose non-null
 /// `private_data` while unreleased is a live `Box::into_raw` allocation of type `D`.
-pub(super) unsafe fn with_exported_stream_ref<D, R: Copy>(
+pub(crate) unsafe fn with_exported_stream_ref<D, R: Copy>(
     stream: *mut ArrowArrayStream,
     default: R,
     f: impl FnOnce(&D) -> R,
