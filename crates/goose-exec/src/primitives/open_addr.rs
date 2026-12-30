@@ -158,6 +158,13 @@ pub struct ProbeInput<'a, K> {
     pub valid_mask: Option<u64>,
 }
 
+#[inline]
+fn key_slot<K: Eq>(slots: &[u32], keys: &[K], hash: u64, key: &K) -> usize {
+    probe_slot(slots, hash, |id| {
+        id == EMPTY_SLOT || &keys[id as usize] == key
+    })
+}
+
 /// Side-effect-free flat linear-probing open-addressing probe for packed fixed-width keys.
 ///
 /// Writes dense group IDs into `out_gids[..processed]`. Never allocates or touches
@@ -194,10 +201,12 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
             }
             None
         } else {
-            let key = input.keys[i];
-            let pos = probe_slot(state.slots, input.hashes[i], |id| {
-                id == EMPTY_SLOT || state.keys_store[id as usize] == key
-            });
+            let pos = key_slot(
+                state.slots,
+                state.keys_store,
+                input.hashes[i],
+                &input.keys[i],
+            );
             if state.slots[pos] != EMPTY_SLOT {
                 *out = state.slots[pos];
                 continue;
@@ -275,16 +284,55 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
             + self.hashes.capacity() * size_of::<u64>()
     }
 
+    /// Storage for an already rounded slot count, including the full key and hash arrays.
+    pub(super) fn bytes_for_slots(slots: usize) -> usize {
+        let groups = max_groups_for_slots(slots) as usize;
+        slots
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(groups.saturating_mul(size_of::<K>() + size_of::<u64>()))
+    }
+
     /// Estimated additional heap bytes required to double table capacity.
     #[inline]
     pub fn next_grow_delta_bytes(&self) -> usize {
         let Some(next_slots) = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS) else {
             return usize::MAX;
         };
-        let next_max = max_groups_for_slots(next_slots) as usize;
-        let next_total = (next_slots * size_of::<u32>())
-            .saturating_add(next_max.saturating_mul(size_of::<K>() + size_of::<u64>()));
-        next_total.saturating_sub(self.approx_memory_bytes())
+        Self::bytes_for_slots(next_slots).saturating_sub(self.approx_memory_bytes())
+    }
+
+    /// Cold path after a merge admission failure. Each source group occurs once.
+    pub(super) fn missing_groups(&self, source: &Self) -> usize {
+        (0..source.num_groups())
+            .filter(|&gid| {
+                if source.null_group == Some(gid as u32) {
+                    self.null_group.is_none()
+                } else {
+                    let pos = key_slot(
+                        &self.slots,
+                        &self.keys,
+                        source.hashes[gid],
+                        &source.keys[gid],
+                    );
+                    self.slots[pos] == EMPTY_SLOT
+                }
+            })
+            .count()
+    }
+
+    /// Undo the probes of one uncommitted tile. Inserts and rehashes populate
+    /// slots in gid order, so reverse deletion cannot break an older probe chain.
+    pub(super) fn rollback_groups(&mut self, checkpoint: u32) {
+        while self.num_groups > checkpoint {
+            self.num_groups -= 1;
+            let gid = self.num_groups;
+            if self.null_group == Some(gid) {
+                self.null_group = None;
+            } else {
+                let pos = probe_slot(&self.slots, self.hashes[gid as usize], |id| id == gid);
+                self.slots[pos] = EMPTY_SLOT;
+            }
+        }
     }
 
     /// Doubles slot table capacity and re-inserts existing group IDs without rehashing keys.

@@ -56,7 +56,6 @@ use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
-use crate::primitives::open_addr::max_groups_for_slots;
 pub(crate) use crate::primitives::pipeline_finalize::FusedAggSink;
 pub(crate) use crate::primitives::pipeline_finalize::FusedDriverOutcome;
 pub(crate) use crate::primitives::pipeline_finalize::finalize_fused_primitives;
@@ -107,6 +106,10 @@ pub struct FusedAggPlan {
 }
 
 impl FusedAggPlan {
+    pub(super) fn grouped_bytes(&self, table_bytes: usize, capacity: usize) -> usize {
+        table_bytes.saturating_add(capacity.saturating_mul(self.est_acc_bytes_per_group))
+    }
+
     /// Compiles the trailing filters and projects with the aggregate. Only a successful
     /// plan takes the original operators for fallback and profiling, leaving the prefix in `steps`.
     pub(crate) fn try_compile(
@@ -485,13 +488,11 @@ impl FusedAggDriver {
         let state_bytes = match &plan.key_layout {
             None => plan.est_acc_bytes_per_group,
             Some(layout) => {
-                let key_bytes = match layout.width() {
-                    PackedKeyWidth::U64 => size_of::<u64>(),
-                    PackedKeyWidth::W128 => size_of::<u128>(),
+                let table_bytes = match layout.width() {
+                    PackedKeyWidth::U64 => OpenAddrTable64::bytes_for_slots(MIN_TABLE_SLOTS),
+                    PackedKeyWidth::W128 => OpenAddrTable128::bytes_for_slots(MIN_TABLE_SLOTS),
                 };
-                MIN_TABLE_SLOTS * (size_of::<u32>() + plan.est_acc_bytes_per_group)
-                    + max_groups_for_slots(MIN_TABLE_SLOTS) as usize
-                        * (key_bytes + size_of::<u64>())
+                plan.grouped_bytes(table_bytes, MIN_TABLE_SLOTS)
             }
         };
         let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
@@ -605,76 +606,41 @@ impl FusedAggDriver {
                 {
                     break;
                 }
-                match inner.mode.as_mut() {
+                let input = || TileGroupInput {
+                    arg_regs: &self.plan.agg_arg_regs,
+                    regs: &inner.regs,
+                    key_reg: self.plan.key_reg.expect("grouped key_reg"),
+                    hash_reg: self.plan.hash_reg.expect("grouped hash_reg"),
+                    active_mask: active,
+                    tile_len,
+                    nullable_direct_key: nullable_direct,
+                };
+                let admit = |bytes, groups| {
+                    self.reservation
+                        .try_resize(self.plan.grouped_bytes(bytes, groups))
+                };
+                let result = match inner.mode.as_mut() {
                     PrimitiveMode::Global { accs, has_rows } => {
                         *has_rows = true;
                         global_reduce(accs, &self.plan.agg_arg_regs, &inner.regs, active, tile_len);
+                        Ok(())
                     }
-                    PrimitiveMode::Grouped64 { table, accs } => {
-                        let input = TileGroupInput {
-                            arg_regs: &self.plan.agg_arg_regs,
-                            regs: &inner.regs,
-                            key_reg: self.plan.key_reg.expect("grouped key_reg"),
-                            hash_reg: self.plan.hash_reg.expect("grouped hash_reg"),
-                            active_mask: active,
-                            tile_len,
-                            nullable_direct_key: nullable_direct,
-                        };
-                        let est_acc = self.plan.est_acc_bytes_per_group;
-                        let res = &mut self.reservation;
-                        let grow_res = ingest_tile_grouped_64(
-                            table,
-                            accs,
-                            input,
-                            self.plan.allow_segmented,
-                            |tbl, cur_accs| {
-                                let delta = tbl.next_grow_delta_bytes().saturating_add(
-                                    (tbl.max_groups as usize).saturating_mul(est_acc),
-                                );
-                                let target = tbl
-                                    .approx_memory_bytes()
-                                    .saturating_add(cur_accs.approx_memory_bytes())
-                                    .saturating_add(delta);
-                                res.try_resize(target)
-                            },
-                        );
-                        if let Err(err) = grow_res {
-                            if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                                break;
-                            }
-                            return Err(err);
-                        }
-                    }
+                    PrimitiveMode::Grouped64 { table, accs } => ingest_tile_grouped_64(
+                        table,
+                        accs,
+                        input(),
+                        self.plan.allow_segmented,
+                        admit,
+                    ),
                     PrimitiveMode::Grouped128 { table, accs } => {
-                        let input = TileGroupInput {
-                            arg_regs: &self.plan.agg_arg_regs,
-                            regs: &inner.regs,
-                            key_reg: self.plan.key_reg.expect("grouped key_reg"),
-                            hash_reg: self.plan.hash_reg.expect("grouped hash_reg"),
-                            active_mask: active,
-                            tile_len,
-                            nullable_direct_key: nullable_direct,
-                        };
-                        let est_acc = self.plan.est_acc_bytes_per_group;
-                        let res = &mut self.reservation;
-                        let grow_res =
-                            ingest_tile_grouped_128(table, accs, input, |tbl, cur_accs| {
-                                let delta = tbl.next_grow_delta_bytes().saturating_add(
-                                    (tbl.max_groups as usize).saturating_mul(est_acc),
-                                );
-                                let target = tbl
-                                    .approx_memory_bytes()
-                                    .saturating_add(cur_accs.approx_memory_bytes())
-                                    .saturating_add(delta);
-                                res.try_resize(target)
-                            });
-                        if let Err(err) = grow_res {
-                            if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                                break;
-                            }
-                            return Err(err);
-                        }
+                        ingest_tile_grouped_128(table, accs, input(), admit)
                     }
+                };
+                if let Err(err) = result {
+                    if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
+                        break;
+                    }
+                    return Err(err);
                 }
                 // Growth can fail before the tile is ingested. Replay owns that entire tile.
                 surviving_rows += active.count_ones() as u64;
@@ -768,16 +734,8 @@ impl FusedAggDriver {
             }
         }
 
-        let current_bytes = match &self.state {
-            DriverStateKind::Primitive(inner) => inner.mode.approx_memory_bytes(),
-            DriverStateKind::Fallback(_) => 0,
-        };
-        if let Err(err) = self.reservation.try_resize(current_bytes) {
-            if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                self.transition_to_fallback()?;
-            } else {
-                return Err(err);
-            }
+        if let DriverStateKind::Primitive(inner) = &self.state {
+            debug_assert_eq!(self.reservation.bytes(), inner.mode.approx_memory_bytes());
         }
         Ok(())
     }
@@ -855,11 +813,12 @@ impl FusedAggDriver {
                 self.pool.clone(),
             ))),
         );
-        self.reservation.clear();
         let DriverStateKind::Primitive(inner) = prev else {
             return Ok(());
         };
         let mode = inner.into_mode();
+        debug_assert_eq!(self.reservation.bytes(), mode.approx_memory_bytes());
+        self.reservation.flush_slack();
         let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
             unreachable!()
         };
@@ -892,7 +851,9 @@ impl FusedAggDriver {
             }
             Ok(())
         })();
+        // The source table stays live while the target ingests or spills its chunks.
         drop(mode);
+        self.reservation.clear();
         if let Err(err) = migrate_res {
             self.poison = Some((*err).clone());
             return Err(err);

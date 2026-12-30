@@ -27,7 +27,6 @@ use crate::engine::grouping::standard::finalize_standard_grouping_states;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
@@ -37,6 +36,7 @@ use crate::primitives::key_pack::PackedKey;
 use crate::primitives::key_pack::PackedKeyWidth;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::open_addr::OpenAddrTable;
+use crate::primitives::open_addr::ProbeInput;
 use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::pipeline::DriverStateKind;
 use crate::primitives::pipeline::FusedAggDriver;
@@ -44,6 +44,7 @@ use crate::primitives::pipeline::FusedAggPlan;
 use crate::primitives::pipeline::PrimitiveMode;
 use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
+use crate::primitives::scatter_agg::probe_groups;
 use crate::spill_arbiter::SpillRegistration;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -235,47 +236,40 @@ fn ingest_partial_chunk_with_spill(
     }
 }
 
-fn finalize_tables_via_fallback<K: PackedKey>(
+type ChargedTable<K> = (OpenAddrTable<K>, PrimitiveAccTable, MemoryReservation);
+
+fn spill_grouped_tables<K: PackedKey>(
     plan: &Arc<FusedAggPlan>,
-    spill_coord: Option<&Arc<AggSpillCoordinator>>,
-    tables: Vec<(OpenAddrTable<K>, PrimitiveAccTable)>,
+    spill: &Arc<AggSpillCoordinator>,
+    tables: impl IntoIterator<Item = ChargedTable<K>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
-) -> exn::Result<BatchStream, ExecError> {
+) -> exn::Result<GroupedMergeResult, ExecError> {
     let partial_schema = plan.agg_exec.partial_state_schema();
-    let mut pairs = Vec::with_capacity(tables.len());
     let mut hash_buf = Vec::new();
-    for (table, accs) in tables {
-        let mut st = plan.agg_exec.new_driver_state();
-        let mut res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesFallback");
+    for (table, accs, charge) in tables {
         emit_grouped_partial_chunks(&table, &accs, plan, &partial_schema, &mut |chunk| {
-            if let Some(spill) = spill_coord {
-                spill.spill_partial_batch(chunk, &mut hash_buf, None)
-            } else {
-                ingest_partial_chunk_with_spill(
-                    &plan.agg_exec,
-                    spill_coord,
-                    &mut st,
-                    &mut res,
-                    chunk,
-                )
-            }
+            ctx.check_cancelled()?;
+            spill.spill_partial_batch(chunk, &mut hash_buf, None)
         })?;
-        drop(table);
-        drop(accs);
-        st.finish_ingest(&mut res)?;
-        pairs.push((st, res));
+        drop((table, accs, charge));
     }
-    if let Some(spill) = spill_coord {
-        spill.flush_staged()?;
-    }
-    finalize_standard_grouping_states(&plan.agg_exec, spill_coord, pairs, nonowner_global, ctx)
+    spill.flush_staged()?;
+    // Every nonempty table is now on disk. No empty in-memory states are needed.
+    let stream = finalize_standard_grouping_states(
+        &plan.agg_exec,
+        Some(spill),
+        Vec::new(),
+        nonowner_global,
+        ctx,
+    )?;
+    Ok(GroupedMergeResult::FallbackStream(stream))
 }
 
 fn merge_bucket_batched<K: PackedKey>(
     merged_t: &mut OpenAddrTable<K>,
     merged_a: &mut PrimitiveAccTable,
-    est_acc_bytes: usize,
+    plan: &FusedAggPlan,
     merge_res: &mut MemoryReservation,
     src_t: &OpenAddrTable<K>,
     src_a: &PrimitiveAccTable,
@@ -295,32 +289,17 @@ fn merge_bucket_batched<K: PackedKey>(
                 valid_mask &= !(1u64 << i);
             }
         }
-        let vmask_opt = (valid_mask != u64::MAX).then_some(valid_mask);
-        let mut off = 0usize;
-        while off < cnt {
-            let sub_vmask = vmask_opt.map(|m| m >> off);
-            let out = merged_t.probe_bounded(
-                &keys[off..cnt],
-                &hashes[off..cnt],
-                sub_vmask,
-                &mut dst_gids[off..cnt],
-            );
-            off += out.processed;
-            if out.needs_grow {
-                let delta = merged_t
-                    .next_grow_delta_bytes()
-                    .saturating_add((merged_t.max_groups as usize).saturating_mul(est_acc_bytes));
-                let target = merged_t
-                    .approx_memory_bytes()
-                    .saturating_add(merged_a.approx_memory_bytes())
-                    .saturating_add(delta);
-                merge_res.try_resize(target)?;
-                merged_t.grow();
-            }
-        }
-        if merged_t.num_groups() > merged_a.num_groups {
-            merged_a.resize_groups(merged_t.num_groups());
-        }
+        probe_groups(
+            merged_t,
+            merged_a,
+            ProbeInput {
+                keys: &keys[..cnt],
+                hashes: &hashes[..cnt],
+                valid_mask: (valid_mask != u64::MAX).then_some(valid_mask),
+            },
+            &mut dst_gids[..cnt],
+            |bytes, groups| merge_res.try_resize(plan.grouped_bytes(bytes, groups)),
+        )?;
         for (i, &gid_u32) in chunk.iter().enumerate() {
             merged_a.merge_group_from(dst_gids[i] as usize, src_a, gid_u32 as usize);
         }
@@ -334,7 +313,7 @@ enum GroupedMergeResult {
 }
 
 fn finalize_grouped_tables<K: PackedKey>(
-    mut tables: Vec<(OpenAddrTable<K>, PrimitiveAccTable, MemoryReservation)>,
+    mut tables: Vec<ChargedTable<K>>,
     layout: &KeyPackLayout,
     plan: &Arc<FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
@@ -344,22 +323,19 @@ fn finalize_grouped_tables<K: PackedKey>(
 ) -> exn::Result<GroupedMergeResult, ExecError> {
     let total_groups: usize = tables.iter().map(|(t, _, _)| t.num_groups()).sum();
     let num_drivers = ctx.config.num_drivers.max(1);
-    let key_entry_bytes = size_of::<K>() + size_of::<u64>();
 
     if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
-        // Single-pass `O(D * G)` bucketing per source table, followed by parallel
-        // per-partition merge under explicit `MemoryPool` reservations.
+        // Size buckets exactly, even under skew. The reservation covers one gid per group.
         let num_parts = num_drivers.next_power_of_two().min(32);
         let pmask = num_parts - 1;
         let bucket_bytes = total_groups.saturating_mul(size_of::<u32>());
         let mut bucket_res =
             MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesBuckets");
         if let Err(err) = bucket_res.try_resize(bucket_bytes) {
-            if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                let bare: Vec<_> = tables.into_iter().map(|(t, a, _)| (t, a)).collect();
-                return Ok(GroupedMergeResult::FallbackStream(
-                    finalize_tables_via_fallback(plan, spill_coord, bare, nonowner_global, ctx)?,
-                ));
+            if err.code == ErrorCode::MemoryLimitExceeded
+                && let Some(spill) = spill_coord
+            {
+                return spill_grouped_tables(plan, spill, tables, nonowner_global, ctx);
             }
             return Err(err);
         }
@@ -368,17 +344,23 @@ fn finalize_grouped_tables<K: PackedKey>(
             MorselThreadPool::global().map(tables_ref.len(), num_drivers, |src_idx| {
                 let (src_t, _, _) = &tables_ref[src_idx];
                 let ng = src_t.num_groups();
-                let est = (ng / num_parts).saturating_add(16);
-                let mut buckets: Vec<Vec<u32>> =
-                    (0..num_parts).map(|_| Vec::with_capacity(est)).collect();
-                for gid in 0..ng {
-                    let is_null = src_t.null_group == Some(gid as u32);
-                    let part = if is_null {
+                let partition = |gid: usize| {
+                    if src_t.null_group == Some(gid as u32) {
                         0
                     } else {
                         ((src_t.hashes[gid] >> 48) as usize) & pmask
-                    };
-                    buckets[part].push(gid as u32);
+                    }
+                };
+                let mut counts = [0usize; 32];
+                for gid in 0..ng {
+                    counts[partition(gid)] += 1;
+                }
+                let mut buckets: Vec<Vec<u32>> = counts[..num_parts]
+                    .iter()
+                    .map(|&n| Vec::with_capacity(n))
+                    .collect();
+                for gid in 0..ng {
+                    buckets[partition(gid)].push(gid as u32);
                 }
                 buckets
             });
@@ -392,9 +374,8 @@ fn finalize_grouped_tables<K: PackedKey>(
                 }
                 let est_groups = part_total.clamp(64, 1 << 20);
                 let init_slots = (est_groups.saturating_mul(2)).next_power_of_two();
-                let init_bytes = init_slots.saturating_mul(size_of::<u32>()).saturating_add(
-                    est_groups.saturating_mul(key_entry_bytes + plan.est_acc_bytes_per_group),
-                );
+                let init_bytes =
+                    plan.grouped_bytes(OpenAddrTable::<K>::bytes_for_slots(init_slots), est_groups);
                 let mut merge_res =
                     MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
                 merge_res.try_resize(init_bytes)?;
@@ -404,44 +385,34 @@ fn finalize_grouped_tables<K: PackedKey>(
                     merge_bucket_batched(
                         &mut merged_t,
                         &mut merged_a,
-                        plan.est_acc_bytes_per_group,
+                        plan,
                         &mut merge_res,
                         src_t,
                         src_a,
                         &per_src_buckets[src_idx][p],
                     )?;
                 }
-                merge_res.try_resize(
-                    merged_t
-                        .approx_memory_bytes()
-                        .saturating_add(merged_a.approx_memory_bytes()),
-                )?;
+                debug_assert_eq!(
+                    merge_res.bytes(),
+                    merged_t.approx_memory_bytes() + merged_a.approx_memory_bytes(),
+                );
                 emit_grouped_batches(&merged_t, &merged_a, layout, plan, batch_size, ctx)
             },
         );
         drop(per_src_buckets);
         drop(bucket_res);
-        let mut out_batches = Vec::new();
-        for pb in part_batches {
-            match pb {
-                Ok(batches) => out_batches.extend(batches),
-                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() => {
-                    drop(out_batches);
-                    let bare: Vec<_> = tables.into_iter().map(|(t, a, _)| (t, a)).collect();
-                    return Ok(GroupedMergeResult::FallbackStream(
-                        finalize_tables_via_fallback(
-                            plan,
-                            spill_coord,
-                            bare,
-                            nonowner_global,
-                            ctx,
-                        )?,
-                    ));
-                }
-                Err(err) => return Err(err),
+        // Drop all speculative partitions, including those after a failed one,
+        // before replaying the inputs through the spill coordinator.
+        let partitions: Result<Vec<_>, _> = part_batches.into_iter().collect();
+        return match (partitions, spill_coord) {
+            (Ok(batches), _) => Ok(GroupedMergeResult::Batches(
+                batches.into_iter().flatten().collect(),
+            )),
+            (Err(err), Some(spill)) if err.code == ErrorCode::MemoryLimitExceeded => {
+                spill_grouped_tables(plan, spill, tables, nonowner_global, ctx)
             }
-        }
-        return Ok(GroupedMergeResult::Batches(out_batches));
+            (Err(err), _) => Err(err),
+        };
     }
 
     if tables.is_empty() {
@@ -459,27 +430,39 @@ fn finalize_grouped_tables<K: PackedKey>(
     let mut remaining = tables.into_iter();
     while let Some((src_t, src_a, src_res)) = remaining.next() {
         let ng = src_t.num_groups();
-        let needed_groups = dst_t.num_groups().saturating_add(ng);
-        let mut target_slots = dst_t.slots.len();
-        while (max_groups_for_slots(target_slots) as usize) < needed_groups {
-            target_slots = target_slots.saturating_mul(2);
+        // Admit both arrays before mutating either table. A failed merge can
+        // then spill the two original inputs without tracking a partial prefix.
+        let mut admit = |groups: usize| -> exn::Result<(), ExecError> {
+            let mut slots = dst_t.slots.len();
+            while (max_groups_for_slots(slots) as usize) < groups {
+                slots = slots.checked_mul(2).ok_or_else(|| {
+                    ExecError::memory_limit("Fused aggregate group capacity exceeded")
+                })?;
+            }
+            dst_res.try_resize(plan.grouped_bytes(
+                OpenAddrTable::<K>::bytes_for_slots(slots),
+                dst_a.capacity_after(groups),
+            ))
+        };
+        let mut needed_groups = dst_t.num_groups().saturating_add(ng);
+        let mut admission = admit(needed_groups);
+        if let Err(err) = &admission
+            && err.code == ErrorCode::MemoryLimitExceeded
+        {
+            // Only pay for a second lookup when the upper bound does not fit.
+            needed_groups = dst_t
+                .num_groups()
+                .saturating_add(dst_t.missing_groups(&src_t));
+            admission = admit(needed_groups);
         }
-        let target_max = max_groups_for_slots(target_slots) as usize;
-        let target_bytes = target_slots
-            .saturating_mul(size_of::<u32>())
-            .saturating_add(target_max.saturating_mul(key_entry_bytes))
-            .saturating_add(needed_groups.saturating_mul(plan.est_acc_bytes_per_group));
-        if let Err(err) = dst_res.try_resize(target_bytes) {
-            if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                drop(dst_res);
-                drop(src_res);
-                let mut all = Vec::with_capacity(2 + remaining.len());
-                all.push((dst_t, dst_a));
-                all.push((src_t, src_a));
-                all.extend(remaining.map(|(t, a, _)| (t, a)));
-                return Ok(GroupedMergeResult::FallbackStream(
-                    finalize_tables_via_fallback(plan, spill_coord, all, nonowner_global, ctx)?,
-                ));
+        if let Err(err) = admission {
+            if err.code == ErrorCode::MemoryLimitExceeded
+                && let Some(spill) = spill_coord
+            {
+                let all = [(dst_t, dst_a, dst_res), (src_t, src_a, src_res)]
+                    .into_iter()
+                    .chain(remaining);
+                return spill_grouped_tables(plan, spill, all, nonowner_global, ctx);
             }
             return Err(err);
         }
@@ -512,22 +495,11 @@ fn finalize_grouped_tables<K: PackedKey>(
         drop(src_t);
         drop(src_a);
         drop(src_res);
-        // Accumulator capacity can outgrow the estimate reserved above.
-        let merged_bytes = dst_t
-            .approx_memory_bytes()
-            .saturating_add(dst_a.approx_memory_bytes());
-        if let Err(err) = dst_res.try_resize(merged_bytes) {
-            if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                drop(dst_res);
-                let mut all = Vec::with_capacity(1 + remaining.len());
-                all.push((dst_t, dst_a));
-                all.extend(remaining.map(|(t, a, _)| (t, a)));
-                return Ok(GroupedMergeResult::FallbackStream(
-                    finalize_tables_via_fallback(plan, spill_coord, all, nonowner_global, ctx)?,
-                ));
-            }
-            return Err(err);
-        }
+        // Duplicate keys may have avoided accumulator growth.
+        let used = dst_t.approx_memory_bytes() + dst_a.approx_memory_bytes();
+        debug_assert!(used <= dst_res.bytes());
+        dst_res.try_resize(used)?;
+        dst_res.flush_slack();
     }
     Ok(GroupedMergeResult::Batches(emit_grouped_batches(
         &dst_t, &dst_a, layout, plan, batch_size, ctx,
@@ -550,10 +522,11 @@ pub(crate) fn finalize_fused_primitives(
         for outcome in outcomes {
             match outcome {
                 FusedDriverOutcome::Fallback(st, res) => pairs.push((*st, res)),
-                FusedDriverOutcome::Primitive(mode, mut res) => {
-                    res.clear();
+                FusedDriverOutcome::Primitive(mode, source) => {
+                    let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
                     let mut st = plan.agg_exec.new_driver_state();
                     mode.for_each_partial_chunk(plan, |chunk| {
+                        ctx.check_cancelled()?;
                         ingest_partial_chunk_with_spill(
                             &plan.agg_exec,
                             spill_coord,
@@ -562,7 +535,7 @@ pub(crate) fn finalize_fused_primitives(
                             chunk,
                         )
                     })?;
-                    drop(mode);
+                    drop((mode, source));
                     st.finish_ingest(&mut res)?;
                     pairs.push((st, res));
                 }
@@ -653,7 +626,7 @@ pub(crate) fn finalize_fused_primitives(
                 }
             }
         }
-        drop(reservations);
+        ctx.check_cancelled()?;
         if let Some(accs) = merged_accs {
             let mut cols = Vec::with_capacity(output_schema.len());
             for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
@@ -661,7 +634,7 @@ pub(crate) fn finalize_fused_primitives(
             }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
-            push_output(batch, &plan.agg_exec.metrics, &mut out_batches, ctx)?;
+            out_batches.push(batch);
         } else if !nonowner_global {
             let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
             empty_accs.resize_groups(1);
@@ -671,8 +644,9 @@ pub(crate) fn finalize_fused_primitives(
             }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
-            push_output(batch, &plan.agg_exec.metrics, &mut out_batches, ctx)?;
+            out_batches.push(batch);
         }
+        drop(reservations);
     }
 
     plan.agg_exec
@@ -685,26 +659,19 @@ pub(crate) fn finalize_fused_primitives(
         Arc::clone(&plan.agg_exec.metrics),
         "FusedPrimitivesOutput",
     );
+    // A failed partition can discard earlier batches and replay all the original tables.
+    // Publish only the output that actually survived the merge.
+    let output_bytes = crate::flow::is_active()
+        .then(|| out_batches.iter().map(|b| b.decoded_bytes() as u64).sum());
     buffer.extend(out_batches)?;
-    buffer.finish()
-}
-
-fn push_output(
-    batch: RowVector,
-    metrics: &Arc<OperatorMetrics>,
-    out_batches: &mut Vec<RowVector>,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(), ExecError> {
-    ctx.check_cancelled()?;
-    metrics.add_rows_out(batch.num_rows as u64);
-    metrics.add_batches_out(1);
-    if crate::flow::is_active() {
-        metrics.add_output_bytes(batch.decoded_bytes() as u64);
+    let stream = buffer.finish()?;
+    let metrics = &plan.agg_exec.metrics;
+    metrics.add_rows_out(stream.num_rows() as u64);
+    metrics.add_batches_out(stream.num_batches() as u64);
+    if let Some(bytes) = output_bytes {
+        metrics.add_output_bytes(bytes);
     }
-    if batch.num_rows > 0 {
-        out_batches.push(batch);
-    }
-    Ok(())
+    Ok(stream)
 }
 
 fn emit_grouped_batches<K: PackedKey>(
@@ -719,6 +686,7 @@ fn emit_grouped_batches<K: PackedKey>(
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < ng {
+        ctx.check_cancelled()?;
         let len = (ng - start).min(batch_size);
         let slice_null = table
             .null_group
@@ -730,7 +698,7 @@ fn emit_grouped_batches<K: PackedKey>(
         }
         let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
             .map_err(ExecError::from_vector)?;
-        push_output(batch, &plan.agg_exec.metrics, &mut out, ctx)?;
+        out.push(batch);
         start += len;
     }
     Ok(out)

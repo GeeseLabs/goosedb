@@ -1040,9 +1040,8 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     }
 }
 
-/// The last charge of a merge covers what the merged tables really hold, which exceeds
-/// the estimate reserved before it. A budget one byte short of the merged tables must fail
-/// the query when it cannot spill, and return the same groups when it can.
+/// The merge must admit its full storage while the source table is still live.
+/// A failed partition must leave no output or metrics behind before replay.
 #[test]
 fn fused_merge_charges_the_merged_tables() {
     // Slots, keys, hashes and accumulators of a table with room for `groups` groups.
@@ -1077,8 +1076,18 @@ fn fused_merge_charges_the_merged_tables() {
         );
         let largest = table_bytes(8192, key_bytes, 8192);
         for (inputs, merged_bytes) in [
+            // All 200 groups exist already. The two input drivers fit exactly.
+            (
+                [0..4000, 0..200],
+                table_bytes(8192, key_bytes, 4096)
+                    + table_bytes(512, key_bytes, 256)
+                    + 2 * register_bytes(&agg, &schema),
+            ),
             // The 200 new groups double the 4096 accumulators of the larger table.
-            ([0..4000, 4000..4200], largest),
+            (
+                [0..4000, 4000..4200],
+                largest + table_bytes(512, key_bytes, 256),
+            ),
             // Above 8192 groups in total, two hash partitions merge beside the inputs.
             // One of them holds at least half of the groups.
             (
@@ -1087,6 +1096,8 @@ fn fused_merge_charges_the_merged_tables() {
             ),
         ] {
             let label = format!("{key_bytes}-byte keys, {inputs:?}");
+            let groups = inputs[0].end.max(inputs[1].end) as usize;
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
             let run = |limit: usize, spill: bool| {
                 // The simulated pool merges one partition at a time.
                 let _guard = goose_ir::GlobalContext::isolated()
@@ -1098,12 +1109,23 @@ fn fused_merge_charges_the_merged_tables() {
                 let dir = tempfile::tempdir().unwrap();
                 let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
                 let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
+                let mut op = agg.as_ref().clone().with_memory_pool(Some(&budget.pool()));
+                op.metrics = OperatorMetrics::new_arc();
+                let agg = Arc::new(op);
                 let mut ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+                    .with_cancelled(&cancelled)
                     .with_memory_pool(budget.pool());
                 if spill {
                     ctx = ctx.with_spill_runtime(disk.clone());
                 }
                 let result = agg.fused_merge(inputs.clone().map(input).to_vec(), &ctx);
+                let metrics = agg.metrics.snapshot();
+                if let Ok(batches) = &result {
+                    assert_eq!(metrics.rows_out, groups as u64, "{label}");
+                    assert_eq!(metrics.batches_out, batches.len() as u64, "{label}");
+                } else {
+                    assert_eq!(metrics.rows_out, 0, "{label}");
+                }
                 let result = result.map(|batches| {
                     let mut rows: Vec<_> = batches
                         .iter()
@@ -1117,7 +1139,13 @@ fn fused_merge_charges_the_merged_tables() {
                 (result, goose_vector::SpillRuntime::bytes_spilled(&*disk))
             };
             let expected = run(1 << 30, false).0.unwrap();
-            assert_eq!(expected.len(), 4200, "{label}");
+            assert_eq!(expected.len(), groups, "{label}");
+            if inputs[0].end == 4000 {
+                assert!(run(merged_bytes, false).0.unwrap() == expected, "{label}");
+            }
+            if groups == 4000 {
+                continue;
+            }
             let refused = run(merged_bytes - 1, false).0.err();
             assert_eq!(
                 refused.map(|err| err.code),
@@ -1126,6 +1154,17 @@ fn fused_merge_charges_the_merged_tables() {
             );
             let (rows, spilled) = run(merged_bytes - 1, true);
             assert!(rows.unwrap() == expected && spilled > 0, "{label}");
+
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            // Deny the bucket allocation so no partition can see cancellation first.
+            let cancel_at = merged_bytes.min(2 * largest + 8400 * 4) - 1;
+            let (cancelled, spilled) = run(cancel_at, true);
+            assert_eq!(
+                cancelled.unwrap_err().code,
+                goose_ir::ErrorCode::Cancelled,
+                "{label}"
+            );
+            assert_eq!(spilled, 0, "{label}");
         }
     }
 }
