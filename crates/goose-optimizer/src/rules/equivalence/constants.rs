@@ -23,7 +23,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
@@ -31,7 +30,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
 
 use super::DirectConsts;
 use super::bound;
@@ -50,6 +48,8 @@ use crate::algebra::join_exprs_safe;
 use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::resolved_col_ref;
+use crate::support::bindings::slot;
+use crate::support::bindings::substitute_columns;
 
 impl DirectConsts {
     pub fn new() -> Self {
@@ -411,21 +411,15 @@ pub(super) fn apply_constant_rewrites(
             let mut changed = false;
             for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
                 let orig = expr.take();
-                let res = transform_expr_up(orig.clone(), &mut |e| {
-                    if let Expr::Column { .. } = &e
-                        && let Some(slot) = crate::support::bindings::slot(&e, in_schema)
-                        && let Some(val) = in_consts.get(&slot)
-                        && (allow_ineq || in_direct.get(slot) == Some(val))
-                    {
-                        let in_f = in_schema.field(slot);
-                        if is_substitutable_eq_type(&in_f.data_type)
-                            && val.data_type() == in_f.data_type
-                        {
-                            return Ok(Transformed::yes(lit(val.clone())));
-                        }
-                    }
-                    Ok(Transformed::no(e))
-                })?;
+                let res = substitute_columns(orig.clone(), |column| {
+                    let i = slot(column, in_schema)?;
+                    let val = in_consts.get(&i)?;
+                    let ty = &in_schema.field(i).data_type;
+                    ((allow_ineq || in_direct.get(i) == Some(val))
+                        && is_substitutable_eq_type(ty)
+                        && val.data_type() == *ty)
+                        .then(|| lit(val.clone()))
+                });
                 // Skip substitutions that alter the expression's or any subexpression's
                 // derived return type (e.g. replacing a dynamic unit column in
                 // DATE_ADD(unit, n, d) or scale column in ROUND(decimal, n) with a literal).

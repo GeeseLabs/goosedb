@@ -1114,28 +1114,16 @@ pub fn unary_rows(
     }
 }
 
-/// Maximum output domain used for movement sizing before applying an optional
-/// overlap prior to estimate the output of EXCEPT or INTERSECT.
-pub fn set_bound(
-    op: Option<crate::SetOp>,
-    mut inputs: impl Iterator<Item = CardinalityEstimate>,
-) -> CardinalityEstimate {
+/// Sum the input cardinalities of a UNION before applying any row floor.
+pub fn set_bound(inputs: impl Iterator<Item = CardinalityEstimate>) -> CardinalityEstimate {
     let zero = CardinalityEstimate {
         est_rows: 0.,
         base_rows: 0.,
     };
-    let first = inputs.next().unwrap_or(zero);
-    match op {
-        Some(crate::SetOp::Except) => first,
-        Some(crate::SetOp::Intersect) => inputs.fold(first, |a, b| CardinalityEstimate {
-            est_rows: a.est_rows.min(b.est_rows),
-            base_rows: a.base_rows.min(b.base_rows),
-        }),
-        None => inputs.fold(first, |a, b| CardinalityEstimate {
-            est_rows: a.est_rows + b.est_rows,
-            base_rows: a.base_rows + b.base_rows,
-        }),
-    }
+    inputs.fold(zero, |a, b| CardinalityEstimate {
+        est_rows: a.est_rows + b.est_rows,
+        base_rows: a.base_rows + b.base_rows,
+    })
 }
 
 fn join_rows(
@@ -1604,7 +1592,7 @@ fn estimate_node<'a>(
             CardinalityEstimate { est_rows, ..child }
         }
         LogicalPlan::Union { inputs, .. } => {
-            let bound = set_bound(None, inputs.iter().map(|p| child_estimate(p, ctes)));
+            let bound = set_bound(inputs.iter().map(|p| child_estimate(p, ctes)));
             CardinalityEstimate {
                 est_rows: bound.est_rows.max(1.0),
                 base_rows: bound.base_rows.max(1.0),

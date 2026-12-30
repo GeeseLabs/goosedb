@@ -69,6 +69,78 @@ fn one_column_subquery(data_type: DataType) -> LogicalPlan {
 }
 
 #[test]
+fn subquery_walk_preserves_scope_order_and_early_exit() {
+    let filter = |predicate, input| LogicalPlan::Filter {
+        predicate,
+        input: Box::new(input),
+    };
+    let scalar = Expr::ScalarSubquery(Box::new(filter(
+        lit(false),
+        one_column_subquery(DataType::Boolean),
+    )));
+    let membership = Expr::InSubquery {
+        expr: Box::new(lit(true)),
+        comparison: BinaryOp::Eq,
+        subquery: Box::new(filter(scalar, one_column_subquery(DataType::Boolean))),
+        negated: false,
+    };
+    let mut is_literal = |e: &Expr| matches!(e, Expr::Literal(_));
+    assert!(membership.any_expr(&mut is_literal));
+    let exists = Expr::Exists {
+        subquery: Box::new(filter(membership, LogicalPlan::one_row())),
+        negated: false,
+    };
+    assert!(!exists.any_expr(&mut is_literal));
+    assert!(exists.any_expr_with_subqueries(&mut is_literal));
+    let plan = filter(exists, filter(lit(true), LogicalPlan::one_row()));
+    let mut nodes = Vec::new();
+    plan.try_visit_exprs_with_subqueries(&mut |e| {
+        nodes.push(e);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        nodes.as_slice(),
+        [
+            Expr::Exists { .. },
+            Expr::InSubquery { .. },
+            Expr::Literal(ScalarValue::Boolean(true)),
+            Expr::ScalarSubquery(_),
+            Expr::Literal(ScalarValue::Boolean(false)),
+            Expr::Literal(ScalarValue::Boolean(true)),
+        ]
+    ));
+    assert!(!plan.any_expr(&mut |e| e == &lit(false)));
+    for (i, target) in nodes.iter().enumerate() {
+        let mut seen = 0;
+        assert!(plan.any_expr_with_subqueries(&mut |e| {
+            seen += 1;
+            std::ptr::eq(e, *target)
+        }));
+        assert_eq!(seen, i + 1);
+    }
+}
+
+#[test]
+fn deeply_nested_subqueries_propagate_visitor_errors() {
+    let mut expr = lit(true);
+    for _ in 0..2048 {
+        expr = Expr::Exists {
+            subquery: Box::new(LogicalPlan::Filter {
+                predicate: expr,
+                input: Box::new(LogicalPlan::one_row()),
+            }),
+            negated: false,
+        };
+    }
+    let result = expr.try_visit_exprs_with_subqueries(&mut |e| match e {
+        Expr::Literal(v) => Err(v),
+        _ => Ok(()),
+    });
+    assert_eq!(result, Err(&ScalarValue::Boolean(true)));
+}
+
+#[test]
 fn variant_literals_that_render_differently_are_distinct_expressions() {
     let parse = |json| goose_ir::variant::json::parse_json(json).expect("valid JSON");
     for (integer, float) in [

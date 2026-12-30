@@ -38,6 +38,7 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_exprs_opt;
+use goose_ir::try_transform_expr_up;
 
 /// Memo children preserve definition order, including repeated IDs, with the
 /// body last. Discard a stale hint as a unit, never pairing a body with a definition.
@@ -365,20 +366,66 @@ pub(crate) fn rebind_expr_ids(
     .data;
 }
 
-pub(crate) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Expr {
+/// Rewrite local columns once, without descending into replacements or nested plans.
+/// The caller decides whether a nonlocal reference or query boundary invalidates the rewrite.
+fn try_substitute_columns<E>(
+    expr: Expr,
+    mut replace: impl FnMut(&Expr) -> Option<Expr>,
+    unmapped: impl Fn(&Expr) -> Result<(), E>,
+) -> Result<Transformed<Expr>, E> {
+    try_transform_expr_up(expr, &mut |e| {
+        match &e {
+            Expr::Column { .. } => {
+                if let Some(value) = replace(&e) {
+                    return Ok(Transformed::yes(value));
+                }
+                unmapped(&e)?;
+            }
+            Expr::OuterColumn { .. }
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::ScalarSubquery(_) => unmapped(&e)?,
+            _ => {}
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// Require every reference to map within a single scope.
+pub(crate) fn map_columns(e: &Expr, map: impl FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
+    try_substitute_columns(e.clone(), map, |_| Err(()))
+        .ok()
+        .map(|r| r.data)
+}
+
+/// Require a mapping for every local column, retaining outer references and nested plans.
+pub(crate) fn map_inner_columns(
+    expr: Expr,
+    map: impl FnMut(&Expr) -> Option<Expr>,
+) -> Option<Expr> {
+    try_substitute_columns(expr, map, |e| match e {
+        Expr::Column { .. } => Err(()),
+        _ => Ok(()),
+    })
+    .ok()
+    .map(|r| r.data)
+}
+
+/// Keep unmatched local columns, outer references and nested plans intact.
+pub(crate) fn substitute_columns(
+    expr: Expr,
+    replace: impl FnMut(&Expr) -> Option<Expr>,
+) -> Transformed<Expr> {
+    let Ok(result) =
+        try_substitute_columns(expr, replace, |_| Ok::<_, std::convert::Infallible>(()));
+    result
+}
+
+pub fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Expr {
     if replacements.is_empty() {
         return expr;
     }
-    transform_expr_up_infallible(expr, &mut |e| {
-        if let Expr::Column { id, .. } = &e
-            && id.is_bound()
-            && let Some(replacement) = replacements.get(id)
-        {
-            return Transformed::yes(replacement.clone());
-        }
-        Transformed::no(e)
-    })
-    .data
+    substitute_columns(expr, |c| replacements.get(&column_id(c)?).cloned()).data
 }
 
 // The IR crate is built as a dependency in optimizer tests. Count full
@@ -476,18 +523,6 @@ pub fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Opt
         found.replace(i).is_some_and(|prior| prior != i)
     });
     (!invalid).then_some(found).flatten()
-}
-
-pub(crate) fn map_columns(e: &Expr, mut map: impl FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
-    transform_expr_up_opt(e.clone(), &mut |e| match &e {
-        Expr::Column { .. } => Some(Transformed::yes(map(&e)?)),
-        Expr::OuterColumn { .. }
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::ScalarSubquery(_) => None,
-        _ => Some(Transformed::no(e)),
-    })
-    .map(|r| r.data)
 }
 
 /// Canonicalizes column references to dense positional [`ColumnId`] slots (`1..=N`) with empty

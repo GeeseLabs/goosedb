@@ -32,7 +32,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
 
 use super::bound;
 use super::bound_in_root_from_schema;
@@ -54,6 +53,7 @@ use crate::support::bindings::all_conjuncts_ref;
 use crate::support::bindings::column_id;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
+use crate::support::bindings::substitute_columns;
 
 pub(super) fn predicate_may_have_col_edge(e: &Expr) -> bool {
     match e {
@@ -728,13 +728,5 @@ pub(super) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
     out
 }
 pub(super) fn rename_constraint(p: Expr, target: &Expr) -> Expr {
-    transform_expr_up(p, &mut |e| {
-        Ok(if column_id(&e).is_some() {
-            Transformed::yes(target.clone())
-        } else {
-            Transformed::no(e)
-        })
-    })
-    .unwrap()
-    .data
+    substitute_columns(p, |c| column_id(c).map(|_| target.clone())).data
 }

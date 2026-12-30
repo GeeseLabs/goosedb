@@ -108,19 +108,30 @@ fn pushdown_preserves_projected_values() {
         .with_all_passes(true)
         .with_why_not("PredicatePushdown");
     for (name, volatile) in [("project_column", false), ("project_random", true)] {
-        let scan = bound_scan("t", &[(1, "x", DataType::Float64, false)]);
+        // The alias shadows the nullable input used on the other side of the comparison.
+        let scan = bound_scan(
+            "t",
+            &[
+                (1, "x", DataType::Float64, false),
+                (3, "r", DataType::Float64, true),
+            ],
+        );
+        let threshold = col_ref(scan.schema().field(1));
         let value = if volatile {
             goose_ir::scalar_fn(ScalarFunc::Random, vec![])
         } else {
             col_ref(scan.schema().field(0))
         };
         let r = Field::new("r", DataType::Float64, false).with_id(ColumnId(2));
+        let limit = Field::new("lim", DataType::Float64, true).with_id(ColumnId(4));
         let plan = LogicalPlan::Filter {
-            predicate: col_ref(&r).gt(lit(0.5)),
+            predicate: col_ref(&r)
+                .gt(lit(0.5))
+                .and(col_ref(&r).gt(col_ref(&limit))),
             input: Box::new(LogicalPlan::Project {
                 input: Box::new(scan),
-                exprs: vec![value],
-                schema: Schema::new(vec![r]),
+                exprs: vec![value, threshold],
+                schema: Schema::new(vec![r, limit]),
             }),
         };
         let result = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)

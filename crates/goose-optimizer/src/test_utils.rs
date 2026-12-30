@@ -258,6 +258,7 @@ pub mod bindings {
     pub use crate::support::bindings::single_slot;
     pub use crate::support::bindings::slot;
     pub use crate::support::bindings::split_join_condition_infallible;
+    pub use crate::support::bindings::substitute_by_id;
     pub use crate::support::bindings::total;
 }
 
