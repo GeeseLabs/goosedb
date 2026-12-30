@@ -150,7 +150,7 @@ fn emit_cli_error(ctx: &goose_ir::GlobalContext, e: &crate::error::CliError, jso
 
 pub fn main() {
     goose_dataframe::register_allocator_purge_hook();
-    let ctx = std::sync::Arc::clone(goose_ir::GlobalContext::global());
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let cli = match cli::parse_cli_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => e.exit(),

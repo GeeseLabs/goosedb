@@ -220,7 +220,7 @@ impl WeightedIoLimiter {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).available
     }
     pub fn new(capacity: usize) -> Self {
-        Self::for_host(Arc::clone(GlobalContext::global()), capacity)
+        Self::for_host(GlobalContext::builder_from_host().build(), capacity)
     }
     pub fn for_host(host: Arc<GlobalContext>, capacity: usize) -> Self {
         Self(
@@ -637,7 +637,12 @@ impl HostIoScheduler {
     }
 
     pub fn new(objects: usize, disk: usize, network: usize) -> Self {
-        Self::with_host(Arc::clone(GlobalContext::global()), objects, disk, network)
+        Self::with_host(
+            GlobalContext::builder_from_host().build(),
+            objects,
+            disk,
+            network,
+        )
     }
 
     fn with_host(host: Arc<GlobalContext>, objects: usize, disk: usize, network: usize) -> Self {
@@ -710,10 +715,6 @@ impl HostIoScheduler {
     }
 }
 impl DeviceQueues {
-    pub fn new(capacity: usize) -> Self {
-        Self::for_host(Arc::clone(GlobalContext::global()), capacity)
-    }
-
     pub fn for_host(host: Arc<GlobalContext>, capacity: usize) -> Self {
         Self {
             host,

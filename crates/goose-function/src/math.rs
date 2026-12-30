@@ -670,7 +670,8 @@ pub(crate) fn eval_random_for_host(
 }
 
 fn eval_random(active: Option<&SelectivityVector>, len: usize) -> Vector {
-    eval_random_for_host(goose_ir::GlobalContext::global(), active, len)
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    eval_random_for_host(&host, active, len)
 }
 
 pub(crate) fn eval_numeric_func(

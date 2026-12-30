@@ -519,14 +519,8 @@ impl FuncRegistry {
         out_type: &DataType,
         len: usize,
     ) -> exn::Result<Vector, FunctionError> {
-        self.eval_scalar_for_host(
-            goose_ir::GlobalContext::global(),
-            func,
-            args,
-            active,
-            out_type,
-            len,
-        )
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        self.eval_scalar_for_host(&host, func, args, active, out_type, len)
     }
 
     pub fn eval_scalar_for_host(

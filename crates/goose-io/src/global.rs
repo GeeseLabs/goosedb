@@ -40,20 +40,7 @@ use crate::object_store::IoRequestContext;
 use crate::storage_provider::IoStorageProvider;
 
 pub fn is_io_runtime_thread() -> bool {
-    Handle::try_current().is_ok_and(|handle| {
-        let io = IoGlobalContext::current();
-        if let Some(runtime) = &io.custom_runtime {
-            // A custom executor may also host the synchronous caller via spawn_blocking.
-            // Only reject its I/O tasks, which cannot wait for their own executor.
-            let task = tokio::task::try_id();
-            return runtime.handle().id() == handle.id()
-                && io.requests.lock().values().any(|(owner, _)| *owner == task);
-        }
-        io.services
-            .io_runtime
-            .get()
-            .is_some_and(|runtime| runtime.handle().id() == handle.id())
-    })
+    Handle::try_current().is_ok_and(|_| IoGlobalContext::current().is_io_runtime_thread_in())
 }
 
 /// One I/O worker per pair of cores on large hosts. Reserve enough room
@@ -248,7 +235,7 @@ pub struct IoGlobalContext {
 
 impl Default for IoGlobalContext {
     fn default() -> Self {
-        let host = GlobalContext::current();
+        let host = GlobalContext::builder_from_host().build();
         Self::from_scheduler(
             Arc::new(goose_vector::io_scheduler::HostIoScheduler::for_host(&host)),
             &host,
@@ -256,7 +243,7 @@ impl Default for IoGlobalContext {
     }
 }
 impl IoGlobalContext {
-    fn for_host(host: &GlobalContext) -> Self {
+    pub fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
             host.service_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
             host,
@@ -310,6 +297,26 @@ impl IoGlobalContext {
 
     pub fn current() -> Arc<Self> {
         Self::of(&GlobalContext::current())
+    }
+
+    pub fn is_io_runtime_thread_in(&self) -> bool {
+        Handle::try_current().is_ok_and(|handle| {
+            if let Some(runtime) = &self.custom_runtime {
+                // A custom executor may also host the synchronous caller via spawn_blocking.
+                // Only reject its I/O tasks, which cannot wait for their own executor.
+                let task = tokio::task::try_id();
+                return runtime.handle().id() == handle.id()
+                    && self
+                        .requests
+                        .lock()
+                        .values()
+                        .any(|(owner, _)| *owner == task);
+            }
+            self.services
+                .io_runtime
+                .get()
+                .is_some_and(|runtime| runtime.handle().id() == handle.id())
+        })
     }
 
     /// Live queues for `host`, including devices kept alive by open readers or writers.
@@ -526,7 +533,7 @@ impl IoGlobalContext {
         writer: opendal::Writer,
         observer: Option<goose_vector::source::ShuffleRequestObserver>,
     ) {
-        let now = GlobalContext::current().monotonic_ns();
+        let now = self.scheduler.host().monotonic_ns();
         let mut q = self.deferred_segment_aborts.lock();
         while q.len() >= MAX_DEFERRED_SEGMENT_ABORTS {
             q.pop_front();
@@ -574,7 +581,7 @@ impl IoGlobalContext {
         }
         let _flight = SingleFlightGuard(&self.reconcile_aborts_in_flight);
 
-        let now = GlobalContext::current().monotonic_ns();
+        let now = self.scheduler.host().monotonic_ns();
         let mut due = Vec::new();
         {
             let mut q = self.deferred_segment_aborts.lock();
@@ -611,7 +618,7 @@ impl IoGlobalContext {
                 aborted += 1;
             } else {
                 item.attempts = item.attempts.saturating_add(1);
-                let retry_now = GlobalContext::current().monotonic_ns();
+                let retry_now = self.scheduler.host().monotonic_ns();
                 let expired = item.attempts >= MAX_SEGMENT_ABORT_ATTEMPTS
                     || retry_now.saturating_sub(item.enqueued_ns) >= MAX_SEGMENT_ABORT_TTL_NS;
                 if !expired {

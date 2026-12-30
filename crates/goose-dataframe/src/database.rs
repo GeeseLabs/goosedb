@@ -203,11 +203,11 @@ impl Database {
         uri_or_path: &str,
         mut opts: DatabaseOptions,
     ) -> exn::Result<Arc<Self>, DataFrameError> {
-        let explicit = opts.host.take();
-        let host = explicit
-            .as_deref()
-            .unwrap_or_else(|| GlobalContext::global().as_ref());
-        Self::open_for_host(host, uri_or_path, opts)
+        let host = opts
+            .host
+            .take()
+            .unwrap_or_else(|| GlobalContext::builder_from_host().build());
+        Self::open_for_host(&host, uri_or_path, opts)
     }
 
     /// Opens an embedded database forked from an explicit parent [`GlobalContext`].
