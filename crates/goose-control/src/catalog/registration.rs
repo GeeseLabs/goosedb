@@ -354,12 +354,20 @@ impl ControlCatalog {
             } else {
                 src.writable_options()
                     .map_err(ControlError::from_io)?
-                    .map(|options| goose_sql::SinkTableTarget {
-                        path: record.location.clone(),
-                        format: goose_ir::SinkFormat::Iceberg,
-                        partition_by,
-                        options,
-                    })
+                    .map(
+                        |mut options| -> exn::Result<goose_sql::SinkTableTarget, ControlError> {
+                            options
+                                .normalize_iceberg_write_options()
+                                .map_err(|e| ControlError::invalid_sql(e.to_string()))?;
+                            Ok(goose_sql::SinkTableTarget {
+                                path: record.location.clone(),
+                                format: goose_ir::SinkFormat::Iceberg,
+                                partition_by,
+                                options,
+                            })
+                        },
+                    )
+                    .transpose()?
             };
         let mut state = self.state.write();
         state.session.register_table_with_sink_target(

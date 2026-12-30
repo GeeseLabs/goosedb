@@ -774,8 +774,9 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         let commit_props = std::mem::take(&mut spec.options.commit_properties);
         let idempotency_key = spec.options.idempotency_key.take();
+        let create_options = spec.options.with_legacy_iceberg_format_option();
         let loaded = rest
-            .create_assigned(schema, &spec.partition_by, &spec.options)
+            .create_assigned(schema, &spec.partition_by, &create_options)
             .map_err(DataFrameError::from_io)?;
         let created = rest.created(loaded.metadata.table_uuid.clone());
         let binding = rest.bind(Some(&loaded));
@@ -785,7 +786,10 @@ impl SessionContext {
                 self.rest_credentials(mount, location, grants)
             })
             .map_err(DataFrameError::from_io)?;
-        let options = source.write_options().map_err(DataFrameError::from_io)?;
+        let mut options = source.write_options().map_err(DataFrameError::from_io)?;
+        options
+            .normalize_iceberg_write_options()
+            .map_err(DataFrameError::from)?;
         let requested = std::mem::replace(&mut spec.options, options);
         spec.options.iceberg_catalog = Some(Box::new(binding));
         spec.options.commit_properties = commit_props;

@@ -126,6 +126,9 @@ impl SessionContext {
                         table.credentials,
                     )?;
                     let mut options = source.write_options()?;
+                    options
+                        .normalize_iceberg_write_options()
+                        .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
                     options.iceberg_catalog = Some(Box::new(table.binding));
                     return Ok(SinkResolution::ExistingWritable(Box::new(
                         SinkTableTarget {
@@ -170,6 +173,9 @@ impl SessionContext {
                         )
                         .columns;
                         let mut options = source.append_options()?.unwrap_or_default();
+                        options
+                            .normalize_iceberg_write_options()
+                            .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
                         options.cas_generic_catalog =
                             Some(Box::new(goose_ir::CasGenericCatalogWrite {
                                 warehouse: catalog.warehouse().to_owned(),

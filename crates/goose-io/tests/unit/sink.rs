@@ -649,3 +649,49 @@ mod iceberg_layout_tests {
         assert_eq!(resolutions.load(Ordering::Relaxed), 4);
     }
 }
+
+#[test]
+fn typed_csv_and_iceberg_sink_configs_keep_custom_options_empty_and_roundtrip_json() {
+    let csv_opts = goose_ir::CsvSinkOptions {
+        delimiter: b'|',
+        header: false,
+        quote: b'\'',
+    };
+    let mut csv_spec = SinkSpec::new("/tmp/typed.csv", IrSinkFormat::Csv, IrSinkWriteMode::Append);
+    csv_spec.options.csv = csv_opts;
+    let csv_cfg = sink_spec_to_config(&csv_spec);
+    assert_eq!(csv_cfg.csv, csv_opts);
+    assert!(csv_cfg.custom_options.is_empty());
+    let csv_json = serde_json::to_string(&csv_cfg).unwrap();
+    let decoded_csv: SinkConfig = serde_json::from_str(&csv_json).unwrap();
+    assert_eq!(decoded_csv.csv, csv_opts);
+    assert!(decoded_csv.custom_options.is_empty());
+
+    let mut invalid_csv_val: serde_json::Value = serde_json::from_str(&csv_json).unwrap();
+    invalid_csv_val["csv"]["quote"] = serde_json::json!(b'|');
+    assert!(serde_json::from_value::<SinkConfig>(invalid_csv_val).is_err());
+
+    let mut ice_spec = SinkSpec::new(
+        "/tmp/typed_ice",
+        IrSinkFormat::Iceberg,
+        IrSinkWriteMode::Overwrite,
+    );
+    ice_spec.options.iceberg_data_format = Some(goose_ir::IcebergDataFormat::Goose);
+    let ice_cfg = sink_spec_to_config(&ice_spec);
+    assert_eq!(
+        ice_cfg.iceberg_data_format,
+        Some(goose_ir::IcebergDataFormat::Goose)
+    );
+    assert!(ice_cfg.custom_options.is_empty());
+    let ice_json = serde_json::to_string(&ice_cfg).unwrap();
+    let decoded_ice: SinkConfig = serde_json::from_str(&ice_json).unwrap();
+    assert_eq!(
+        decoded_ice.iceberg_data_format,
+        Some(goose_ir::IcebergDataFormat::Goose)
+    );
+    assert!(decoded_ice.custom_options.is_empty());
+
+    let mut invalid_ice_val: serde_json::Value = serde_json::from_str(&ice_json).unwrap();
+    invalid_ice_val["iceberg_data_format"] = serde_json::json!("orc");
+    assert!(serde_json::from_value::<SinkConfig>(invalid_ice_val).is_err());
+}

@@ -96,7 +96,7 @@ mod optional_schema_serde {
 
     use crate::stage_scan::WireSchema;
 
-    pub(super) fn serialize<S: serde::Serializer>(
+    pub(crate) fn serialize<S: serde::Serializer>(
         value: &Option<Schema>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -106,7 +106,7 @@ mod optional_schema_serde {
         }
     }
 
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Schema>, D::Error> {
         <Option<WireSchema> as serde::Deserialize>::deserialize(deserializer)?
@@ -208,6 +208,20 @@ pub struct SinkConfig {
     /// Apache Iceberg table format version (default `3`, also supports `2`).
     #[serde(default = "default_format_version")]
     pub format_version: u8,
+    /// Typed CSV writer settings (`delimiter`, `header`, `quote`) for `SinkFormat::Csv`.
+    #[serde(
+        default,
+        skip_serializing_if = "goose_ir::CsvSinkOptions::is_default",
+        with = "wire::csv_sink_options_serde"
+    )]
+    pub csv: goose_ir::CsvSinkOptions,
+    /// Explicitly requested Iceberg data file format (`write.format.default`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::iceberg_data_format_serde"
+    )]
+    pub iceberg_data_format: Option<goose_ir::IcebergDataFormat>,
     /// Optional scoped storage credentials for remote object-storage sinks.
     #[serde(skip)]
     pub credentials: StorageCredentials,
@@ -251,6 +265,8 @@ impl SinkConfig {
             iceberg_catalog: None,
             cas_generic_catalog: None,
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
+            csv: goose_ir::CsvSinkOptions::default(),
+            iceberg_data_format: None,
             credentials: StorageCredentials::default(),
             custom_options: BTreeMap::new(),
             declared_schema: None,
@@ -263,7 +279,7 @@ impl SinkConfig {
         self.format.custom_driver()
     }
 
-    pub(crate) fn iceberg_write_options(&self) -> goose_ir::SinkOptions {
+    fn to_governance_sink_options(&self) -> goose_ir::SinkOptions {
         let mut options = self
             .encoder
             .to_sink_options()
@@ -277,6 +293,8 @@ impl SinkConfig {
         options
             .iceberg_temporal_columns
             .clone_from(&self.iceberg_temporal_columns);
+        options.csv = self.csv;
+        options.iceberg_data_format = self.iceberg_data_format;
         options.expected_version = self.expected_version;
         options
             .commit_properties
@@ -288,22 +306,36 @@ impl SinkConfig {
         options.explicit_location = self.explicit_location;
         options.iceberg_catalog = self.iceberg_catalog.clone().map(Box::new);
         options.cas_generic_catalog = self.cas_generic_catalog.clone().map(Box::new);
-        if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
-            options
-                .format_options
-                .insert(WRITE_FORMAT_DEFAULT.to_owned(), value.clone());
+        if self.is_custom() {
+            options.format_options.clone_from(&self.custom_options);
         }
         options
+    }
+
+    pub(crate) fn iceberg_write_options(&self) -> goose_ir::SinkOptions {
+        let mut options = self.to_governance_sink_options();
+        if let Some(format) = self.iceberg_data_format {
+            options
+                .format_options
+                .insert(WRITE_FORMAT_DEFAULT.to_owned(), format.as_str().to_owned());
+        }
+        options
+    }
+
+    /// Configures typed CSV writer settings (`delimiter`, `header`, `quote`).
+    pub fn with_csv_options(mut self, csv: goose_ir::CsvSinkOptions) -> Self {
+        self.csv = csv;
+        self
     }
 
     /// Writes Apache Iceberg data files in `format` and records it as the table's
     /// `write.format.default`. Without this request a write follows the table's property,
     /// and a new table writes Parquet.
     pub fn with_iceberg_data_format(mut self, format: IcebergDataFormat) -> Self {
-        self.custom_options.insert(
-            WRITE_FORMAT_DEFAULT.to_owned(),
-            format.property_value().to_owned(),
-        );
+        self.iceberg_data_format = Some(match format {
+            IcebergDataFormat::Parquet => goose_ir::IcebergDataFormat::Parquet,
+            IcebergDataFormat::Goose => goose_ir::IcebergDataFormat::Goose,
+        });
         self
     }
 
@@ -342,14 +374,19 @@ impl SinkConfig {
         if self.format != SinkFormat::Iceberg || self.is_custom() {
             return Ok(None);
         }
-        self.custom_options
-            .get(WRITE_FORMAT_DEFAULT)
-            .map(|value| IcebergDataFormat::parse(value))
-            .transpose()
+        Ok(self.iceberg_data_format.map(|format| match format {
+            goose_ir::IcebergDataFormat::Parquet => IcebergDataFormat::Parquet,
+            goose_ir::IcebergDataFormat::Goose => IcebergDataFormat::Goose,
+        }))
     }
 
     pub(crate) fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
-        let governance_opts = self.iceberg_write_options();
+        if !self.is_custom() && !self.custom_options.is_empty() {
+            exn::bail!(IoError::invalid_sql(
+                "Format options require a custom sink format"
+            ));
+        }
+        let governance_opts = self.to_governance_sink_options();
         governance_opts
             .validate_format_options_for_table(self.table_name.as_deref(), &self.format)
             .map_err(|e| IoError::invalid_sql(e.to_string()))?;
@@ -542,12 +579,14 @@ impl SinkConfig {
         matches.then_some(compression)
     }
 
-    pub(crate) fn csv_write_options(&self) -> exn::Result<goose_ir::plan::CsvSinkOptions, IoError> {
-        if self.format != SinkFormat::Csv || self.custom_options.is_empty() {
-            return Ok(goose_ir::plan::CsvSinkOptions::default());
+    pub(crate) fn csv_write_options(&self) -> exn::Result<goose_ir::CsvSinkOptions, IoError> {
+        if self.format != SinkFormat::Csv {
+            return Ok(goose_ir::CsvSinkOptions::default());
         }
-        goose_ir::SinkOptions::parse_csv_write_options(&self.custom_options)
-            .map_err(|e| IoError::invalid_sql(e.to_string()).into())
+        self.csv
+            .validate()
+            .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+        Ok(self.csv)
     }
 
     pub fn is_text_format(&self) -> bool {
@@ -661,9 +700,12 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
             cfg.iceberg_base_spec = spec.options.iceberg_base_spec.as_deref().cloned();
             cfg.iceberg_temporal_columns
                 .clone_from(&spec.options.iceberg_temporal_columns);
-            cfg.custom_options.clone_from(&spec.options.format_options);
+            cfg.iceberg_data_format = spec.options.iceberg_data_format;
         }
-        SinkFormat::Csv | SinkFormat::Custom(_) => {
+        SinkFormat::Csv => {
+            cfg.csv = spec.options.csv;
+        }
+        SinkFormat::Custom(_) => {
             cfg.custom_options.clone_from(&spec.options.format_options);
         }
         SinkFormat::Parquet | SinkFormat::Jsonl | SinkFormat::Goose | SinkFormat::Memory => {}

@@ -15,7 +15,9 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use goose_ir::CsvSinkOptions;
 use goose_ir::Field;
+use goose_ir::IcebergDataFormat;
 use goose_ir::ParquetEncoderProfile;
 use goose_ir::PartitionConfig;
 use goose_ir::PartitionTransform;
@@ -59,6 +61,7 @@ pub(crate) struct EtlOptionBuilder {
     pub(crate) partition_by: Vec<PartitionExpr>,
     pub(crate) partition_span: Option<SourceSpan>,
     pub(crate) options: SinkOptions,
+    csv_options: BTreeMap<String, DeferredFormatOption>,
     unknown_options: BTreeMap<String, DeferredFormatOption>,
 }
 
@@ -79,6 +82,7 @@ impl EtlOptionBuilder {
             partition_by: vec![],
             partition_span: None,
             options: SinkOptions::default(),
+            csv_options: BTreeMap::new(),
             unknown_options: BTreeMap::new(),
         }
     }
@@ -408,10 +412,8 @@ impl EtlOptionBuilder {
                     Some(SinkOptions::validate_iceberg_format_version(v).map_err(SqlError::from)?);
             }
             "write.format.default" | "data_format" | "iceberg_data_format" => {
-                let v = SinkOptions::validate_iceberg_data_format(raw).map_err(SqlError::from)?;
-                self.options
-                    .format_options
-                    .insert("write.format.default".to_owned(), v);
+                self.options.iceberg_data_format =
+                    Some(IcebergDataFormat::from_str_name(raw).map_err(SqlError::from)?);
             }
             "expected_version" | "expected_snapshot_id" => {
                 let trimmed = raw.trim();
@@ -435,7 +437,13 @@ impl EtlOptionBuilder {
                 self.options.expected_version = expected;
             }
             "delimiter" | "header" | "quote" => {
-                self.options.format_options.insert(folded, raw.to_owned());
+                self.csv_options.insert(
+                    folded,
+                    DeferredFormatOption {
+                        value: raw.to_owned(),
+                        span,
+                    },
+                );
             }
             other => {
                 if self
@@ -469,15 +477,41 @@ impl EtlOptionBuilder {
     ) -> exn::Result<(), SqlError> {
         if self.format.custom_driver().is_some() {
             self.options.format_options.extend(
-                std::mem::take(&mut self.unknown_options)
+                std::mem::take(&mut self.csv_options)
                     .into_iter()
+                    .chain(std::mem::take(&mut self.unknown_options))
                     .map(|(k, entry)| (k, entry.value)),
             );
-        } else if let Some((name, entry)) = self.unknown_options.first_key_value() {
-            exn::bail!(
-                SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"))
-                    .with_span(entry.span)
-            );
+        } else {
+            let csv_options = std::mem::take(&mut self.csv_options);
+            if self.format == SinkFormat::Csv {
+                for (key, entry) in csv_options {
+                    let parsed = match key.as_str() {
+                        "delimiter" => CsvSinkOptions::parse_delimiter(&entry.value)
+                            .map(|byte| self.options.csv.delimiter = byte),
+                        "quote" => CsvSinkOptions::parse_quote(&entry.value)
+                            .map(|byte| self.options.csv.quote = byte),
+                        "header" => CsvSinkOptions::parse_header(&entry.value)
+                            .map(|flag| self.options.csv.header = flag),
+                        _ => unreachable!("csv_options only records delimiter, quote, and header"),
+                    };
+                    if let Err(err) = parsed {
+                        exn::bail!(SqlError::from(err).with_span(entry.span));
+                    }
+                }
+                self.options.csv.validate().map_err(SqlError::from)?;
+            } else if let Some((name, entry)) = csv_options.first_key_value() {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Option '{name}' requires FORMAT CSV"))
+                        .with_span(entry.span)
+                );
+            }
+            if let Some((name, entry)) = self.unknown_options.first_key_value() {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"))
+                        .with_span(entry.span)
+                );
+            }
         }
         if matches!(self.format, SinkFormat::Csv | SinkFormat::Jsonl) {
             for (name, supplied) in [

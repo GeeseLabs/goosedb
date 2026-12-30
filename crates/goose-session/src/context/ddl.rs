@@ -339,11 +339,12 @@ impl SessionContext {
         let creds = self
             .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;
+        let writer_options = options.with_legacy_iceberg_format_option();
         match goose_io::IcebergTableWriter::create_empty_table_with_options(
             location,
             schema,
             partition_by,
-            options,
+            &writer_options,
             or_replace,
             &creds,
         ) {
@@ -754,7 +755,11 @@ impl SessionContext {
                     goose_io::IcebergTableSource::open_location(name, location, None, credentials)
                         .map_err(DataFrameError::from_io)?;
                 target.partition_by = source.partition_columns();
-                target.options = source.write_options().map_err(DataFrameError::from_io)?;
+                let mut options = source.write_options().map_err(DataFrameError::from_io)?;
+                options
+                    .normalize_iceberg_write_options()
+                    .map_err(DataFrameError::from)?;
+                target.options = options;
                 Arc::new(source)
             }
             SinkFormat::Jsonl => {
@@ -771,17 +776,18 @@ impl SessionContext {
                 )
             }
             SinkFormat::Csv => {
-                let format_options = std::mem::take(&mut target.options.format_options);
-                let csv = goose_ir::SinkOptions::parse_csv_write_options(&format_options)
-                    .map_err(DataFrameError::from)?;
+                let csv = target.options.csv;
+                csv.validate().map_err(DataFrameError::from)?;
                 let scan_options = goose_io::TextScanOptions {
                     delimiter: Some(csv.delimiter),
                     has_header: Some(csv.header),
                     quote: csv.quote,
                     ..Default::default()
                 };
-                target.options = Default::default();
-                target.options.format_options = format_options;
+                target.options = goose_ir::SinkOptions {
+                    csv,
+                    ..Default::default()
+                };
                 Arc::new(
                     goose_io::TextTableSource::open_locations_with_options(
                         name,
