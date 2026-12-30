@@ -32,15 +32,6 @@ use goose_vector::RowVector;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
-use super::adaptive::AdaptiveState;
-use super::adaptive::DriverAggState;
-use super::adaptive::TARGET_LOCAL_L2_BYTES;
-use super::filtered;
-use super::shared;
-use super::slot::AggSlot;
-use super::slot::AggSpec;
-use super::slot::ColumnarAccs;
-use super::slot::HashAggMode;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
@@ -50,6 +41,15 @@ use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::partition_batch;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::adaptive::DriverAggState;
+use crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES;
+use crate::operators::hash_agg::filtered;
+use crate::operators::hash_agg::shared;
+use crate::operators::hash_agg::slot::AggSlot;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::ColumnarAccs;
+use crate::operators::hash_agg::slot::HashAggMode;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -99,12 +99,13 @@ pub fn est_agg_entry_bytes(key_types: &[DataType], agg_specs: &[AggSpec]) -> usi
 /// Estimated logical bytes per group in an `AggHashTable`,
 /// derived from the concrete `GroupKeyStore` layout (stored key width, stored hash, packed key
 /// word for multi-column fixed keys), accumulator columns, and open-addressing slots.
-pub(in crate::operators) fn est_table_logical_entry_bytes(
+pub(crate) fn est_table_logical_entry_bytes(
     key_types: &[DataType],
     agg_specs: &[AggSpec],
 ) -> usize {
     let accs: usize = agg_specs.iter().map(agg_entry_bytes).sum();
-    if key_types.len() == 1 && super::table::integral_group_key(&key_types[0]) {
+    if key_types.len() == 1 && crate::operators::hash_agg::table::integral_group_key(&key_types[0])
+    {
         // `I64KeyStore`: 8 B i64 key + ~8 B slots (no stored `hashes` Vec).
         16usize.saturating_add(accs)
     } else if key_types.len() == 1 && matches!(key_types[0], DataType::Utf8) {
@@ -172,7 +173,7 @@ pub const DEFAULT_MIN_RADIX_DECISION_ROWS: usize = 16_384;
 /// Default minimum observed uniqueness (`groups / rows_seen`) required to switch
 /// from `Partitioned` into lock-free `Radix` staging. Overridable via
 /// `GOOSE_HASH_AGG_RADIX_MIN_UNIQUE` for threshold sweeps.
-pub(super) const DEFAULT_RADIX_MIN_UNIQUE_RATIO: f64 = 0.75;
+pub(crate) const DEFAULT_RADIX_MIN_UNIQUE_RATIO: f64 = 0.75;
 
 /// Minimum rows and uniqueness for immediate Radix fast-exit on near-unique streams
 /// (`rows_seen >= 1_024 && u >= 0.95`), avoiding unnecessary `Partitioned` / `SavedLocal`
@@ -188,12 +189,12 @@ const MID_PARTITIONED_FANOUT: usize = 16;
 const PARTITIONED_EXPAND_TO_MID_GROUPS: usize = 16_384;
 const PARTITIONED_EXPAND_TO_FULL_GROUPS: usize = 65_536;
 
-pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 1_024;
-pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
+pub(crate) const DEFAULT_RADIX_FAST_ROWS: usize = 1_024;
+pub(crate) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
-pub(super) fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
+pub(crate) fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
     let ctx = goose_ir::GlobalContext::current();
     let min_rows = ctx
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_ROWS")
@@ -240,7 +241,7 @@ pub fn should_use_radix_scatter(
     )
 }
 
-pub(super) fn should_use_radix_scatter_with_threshold(
+pub(crate) fn should_use_radix_scatter_with_threshold(
     groups: usize,
     rows_seen: usize,
     stage_row_bytes: usize,
@@ -267,7 +268,7 @@ pub(super) fn should_use_radix_scatter_with_threshold(
     partitioned_extra >= radix_extra
 }
 
-pub(in crate::operators) enum IngestValues {
+pub(crate) enum IngestValues {
     Final(Vec<Vector>),
     Raw {
         args: Vec<filtered::Argument>,
@@ -277,7 +278,7 @@ pub(in crate::operators) enum IngestValues {
 }
 
 impl IngestValues {
-    pub(in crate::operators) fn update_accs(
+    pub(crate) fn update_accs(
         &self,
         accs: &mut ColumnarAccs,
         gids: &[u32],
@@ -295,24 +296,24 @@ impl IngestValues {
 
 /// Configuration for multi-driver lock-free radix staging when enabled on `HashAggExec`.
 #[derive(Clone)]
-pub(super) struct RadixConfig {
-    pub(super) keep_for_spill: bool,
-    pub(super) partitions: usize,
-    pub(super) stage_row_bytes: usize,
-    pub(super) min_decision_rows: usize,
-    pub(super) min_unique_ratio: f64,
-    pub(super) fast_unique_ratio: f64,
-    pub(super) probe_budget: usize,
-    pub(super) arg_types: Vec<Option<DataType>>,
+pub(crate) struct RadixConfig {
+    pub(crate) keep_for_spill: bool,
+    pub(crate) partitions: usize,
+    pub(crate) stage_row_bytes: usize,
+    pub(crate) min_decision_rows: usize,
+    pub(crate) min_unique_ratio: f64,
+    pub(crate) fast_unique_ratio: f64,
+    pub(crate) probe_budget: usize,
+    pub(crate) arg_types: Vec<Option<DataType>>,
 }
 
 /// Configuration and runtime usage flag for small-domain perfect-hash aggregation.
 #[derive(Clone)]
-pub(super) struct PerfectConfig {
-    pub(super) domain: Option<super::perfect::PerfectDomainSpec>,
-    pub(super) int_bounds: Option<Vec<Option<(i128, i128)>>>,
-    pub(super) allow_dynamic_dict: bool,
-    pub(super) used: Arc<std::sync::atomic::AtomicBool>,
+pub(crate) struct PerfectConfig {
+    pub(crate) domain: Option<crate::operators::hash_agg::perfect::PerfectDomainSpec>,
+    pub(crate) int_bounds: Option<Vec<Option<(i128, i128)>>>,
+    pub(crate) allow_dynamic_dict: bool,
+    pub(crate) used: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for PerfectConfig {
@@ -329,11 +330,11 @@ impl Default for PerfectConfig {
 /// Shared coordinator for adaptive morsel-driven local & partitioned HashAggregation.
 #[derive(Clone)]
 pub struct HashAggExec {
-    pub(in crate::operators) memory_pool: Option<Arc<crate::memory_pool::MemoryPool>>,
-    pub(super) radix: Option<RadixConfig>,
-    pub(super) configured_drivers: usize,
-    pub(super) radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
-    pub(super) local_spill_threshold: usize,
+    pub(crate) memory_pool: Option<Arc<crate::memory_pool::MemoryPool>>,
+    pub(crate) radix: Option<RadixConfig>,
+    pub(crate) configured_drivers: usize,
+    pub(crate) radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
+    pub(crate) local_spill_threshold: usize,
     pub est_entry_bytes: usize,
     pub group_exprs: Vec<Expr>,
     pub compiled_groups: OnceLock<Option<CompiledProgram>>,
@@ -346,7 +347,7 @@ pub struct HashAggExec {
     pub key_types: Vec<DataType>,
     pub metrics: Arc<OperatorMetrics>,
     pub(crate) fast_paths: FastPathSwitches,
-    pub(super) perfect: PerfectConfig,
+    pub(crate) perfect: PerfectConfig,
 }
 
 /// Admission denial leaves all accumulator values intact; callers may spill and replay this batch.
@@ -363,10 +364,10 @@ impl Ingest {
     }
 }
 
-pub(super) struct AdmitFlags {
-    pub(super) final_stage: bool,
-    pub(super) perfect_prepacked: bool,
-    pub(super) precomputed_active_indices: Option<Vec<usize>>,
+pub(crate) struct AdmitFlags {
+    pub(crate) final_stage: bool,
+    pub(crate) perfect_prepacked: bool,
+    pub(crate) precomputed_active_indices: Option<Vec<usize>>,
 }
 
 impl HashAggExec {
@@ -433,11 +434,11 @@ impl HashAggExec {
         self
     }
 
-    pub(super) fn memory_limit(&self) -> Option<usize> {
+    pub(crate) fn memory_limit(&self) -> Option<usize> {
         self.memory_pool.as_ref().map(|pool| pool.limit_bytes())
     }
 
-    pub(super) fn check_payloads(
+    pub(crate) fn check_payloads(
         &self,
         columns: &[Vector],
         batch: &RowVector,
@@ -655,7 +656,7 @@ impl HashAggExec {
     /// Configures multi-column small-domain perfect-hash aggregation (`domain_size <= 65,536`).
     pub(crate) fn set_perfect_domain(
         &mut self,
-        static_domain: Option<super::perfect::PerfectDomainSpec>,
+        static_domain: Option<crate::operators::hash_agg::perfect::PerfectDomainSpec>,
         int_bounds: Option<Vec<Option<(i128, i128)>>>,
         allow_dynamic_dict: bool,
     ) {
@@ -669,7 +670,7 @@ impl HashAggExec {
     }
 
     /// Evaluates group keys and aggregate inputs for streaming operators like `OrderedAgg`.
-    pub(in crate::operators) fn prepare_ingest_values(
+    pub(crate) fn prepare_ingest_values(
         &self,
         batch: &RowVector,
         final_stage: bool,
@@ -871,7 +872,7 @@ impl HashAggExec {
             || !self
                 .key_types
                 .first()
-                .is_some_and(super::table::integral_group_key)
+                .is_some_and(crate::operators::hash_agg::table::integral_group_key)
         {
             return false;
         }
@@ -972,7 +973,7 @@ impl HashAggExec {
         }
         if self.key_types.len() == 1 {
             match &self.key_types[0] {
-                dt if super::table::integral_group_key(dt) => {
+                dt if crate::operators::hash_agg::table::integral_group_key(dt) => {
                     return DriverAggState::I64(AdaptiveState::new_local(
                         &self.key_types[0],
                         Arc::clone(&self.agg_specs),
@@ -992,11 +993,13 @@ impl HashAggExec {
                 .used
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let bound_dicts = vec![None; spec.cols.len()];
-            return DriverAggState::Perfect(Box::new(super::perfect::PerfectAggState::new(
-                spec.clone(),
-                bound_dicts,
-                Arc::clone(&self.agg_specs),
-            )));
+            return DriverAggState::Perfect(Box::new(
+                crate::operators::hash_agg::perfect::PerfectAggState::new(
+                    spec.clone(),
+                    bound_dicts,
+                    Arc::clone(&self.agg_specs),
+                ),
+            ));
         }
         DriverAggState::Row(AdaptiveState::new_local(
             &self.key_types,
@@ -1069,7 +1072,7 @@ impl HashAggExec {
     }
 }
 
-pub(super) fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize {
+pub(crate) fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize {
     match flat {
         FlatVector::Utf8 { views, nulls, .. } => {
             if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
@@ -1096,7 +1099,7 @@ pub(super) fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize
     }
 }
 
-pub(super) fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
+pub(crate) fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
     match col {
         Vector::Flat(flat) => flat_out_of_line_row_bytes(flat, row),
         Vector::Dictionary(dict) => {
@@ -1119,7 +1122,7 @@ pub(super) fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
 
 /// O(1)-per-buffer conservative upper bound on variable-length key bytes in a batch,
 /// used to skip per-row scanning and `SharedSlabs` locking when pool headroom is ample.
-pub(super) fn o1_varlen_key_upper_bound(
+pub(crate) fn o1_varlen_key_upper_bound(
     key_vecs: &[Vector],
     key_types: &[DataType],
     active_n: usize,
@@ -1160,7 +1163,7 @@ pub(super) fn o1_varlen_key_upper_bound(
 }
 
 /// Returns `(adoptable_utf8_bytes, private_copy_bytes)` across all variable-length key columns.
-pub(super) fn batch_varlen_key_bytes(
+pub(crate) fn batch_varlen_key_bytes(
     key_vecs: &[Vector],
     key_types: &[DataType],
     batch: &RowVector,
@@ -1221,19 +1224,19 @@ pub(super) fn batch_varlen_key_bytes(
     (adoptable, private_copy)
 }
 
-pub(super) fn exact_new_varlen_key_bytes(
+pub(crate) fn exact_new_varlen_key_bytes(
     state: &DriverAggState,
     key_vecs: &[Vector],
     key_types: &[DataType],
     batch: &RowVector,
 ) -> usize {
-    fn scan<K: super::table::GroupKeyStore>(
+    fn scan<K: crate::operators::hash_agg::table::GroupKeyStore>(
         adaptive: &AdaptiveState<K>,
         key_vecs: &[Vector],
         key_types: &[DataType],
         batch: &RowVector,
     ) -> usize {
-        let tables = super::index_budget::tables(adaptive);
+        let tables = crate::operators::hash_agg::index_budget::tables(adaptive);
         let mask = tables.len().saturating_sub(1);
         let static_layout = tables.first().and_then(|t| t.keys.static_packed_layout());
         let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());

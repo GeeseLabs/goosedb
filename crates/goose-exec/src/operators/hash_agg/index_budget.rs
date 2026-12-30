@@ -19,26 +19,26 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::adaptive::AdaptiveState;
-use super::adaptive::DriverAggState;
-use super::table::AggHashTable;
-use super::table::GroupKeyStore;
-use super::table::KeyColReader;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::adaptive::DriverAggState;
+use crate::operators::hash_agg::table::AggHashTable;
+use crate::operators::hash_agg::table::GroupKeyStore;
+use crate::operators::hash_agg::table::KeyColReader;
 
 // A batch can rehash several times or grow radix stage partitions. Reserve the
 // largest simultaneous old/new pair upfront, then transfer actual retained growth
 // and release excess transient headroom.
 pub struct SlotCredit {
-    pub(super) charge: MemoryReservation,
+    pub(crate) charge: MemoryReservation,
     old_slots: usize,
     old_charge: usize,
     radix: bool,
 }
 
 impl SlotCredit {
-    pub(super) fn settle(
+    pub(crate) fn settle(
         mut self,
         state: &DriverAggState,
         retained: &mut MemoryReservation,
@@ -100,7 +100,7 @@ pub fn admit(
 }
 
 fn admit_radix(
-    stage: &super::shared::DriverRadixStage,
+    stage: &crate::operators::hash_agg::shared::DriverRadixStage,
     columns: &[Vector],
     batch: &RowVector,
     charge: &mut MemoryReservation,

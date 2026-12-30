@@ -31,21 +31,21 @@ use goose_vector::Vector;
 use self::salted::GenericSaltedRows;
 use self::salted::PackedU128Rows;
 pub(crate) use self::salted::SaltedU64Rows;
-use super::DirectIntKey;
-use super::HashJoinTable;
-use super::JoinProbeScratch;
-use super::NULL_ROW_SENTINEL;
-use super::ProbeSpec;
-use super::assemble::AssembleSpec;
-use super::assemble::BuildPayload;
-use super::assemble::assemble_join_batch;
-use super::lookup::Lookup;
-use super::lookup::Probe;
 use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
+use crate::operators::hash_join::DirectIntKey;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinProbeScratch;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::ProbeSpec;
+use crate::operators::hash_join::assemble::AssembleSpec;
+use crate::operators::hash_join::assemble::BuildPayload;
+use crate::operators::hash_join::assemble::assemble_join_batch;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::lookup::Probe;
 
 /// Select physical inputs used by the residual, keeping their original binding order.
 fn residual_inputs(
@@ -102,20 +102,20 @@ impl MatchRows for LookupRows<'_, '_> {
 }
 
 pub struct ProbeEmitter<'a, F> {
-    pub(super) table: &'a HashJoinTable,
-    pub(super) probe: &'a RowVector,
-    pub(super) assemble: AssembleSpec<'a>,
-    pub(super) chunk_limit: usize,
-    pub(super) emit_batch: F,
-    pub(super) downstream_ns: u64,
-    pub(super) flushed_any: bool,
+    pub(crate) table: &'a HashJoinTable,
+    pub(crate) probe: &'a RowVector,
+    pub(crate) assemble: AssembleSpec<'a>,
+    pub(crate) chunk_limit: usize,
+    pub(crate) emit_batch: F,
+    pub(crate) downstream_ns: u64,
+    pub(crate) flushed_any: bool,
 }
 
-struct IntBitsetView<'a> {
-    pub(super) min: i64,
-    pub(super) span: u64,
-    pub(super) words: &'a [u64],
-    pub(super) null_matches: bool,
+pub(crate) struct IntBitsetView<'a> {
+    pub(crate) min: i64,
+    pub(crate) span: u64,
+    pub(crate) words: &'a [u64],
+    pub(crate) null_matches: bool,
 }
 
 impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> {
@@ -186,7 +186,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     }
 
     #[inline]
-    pub(super) fn push_pair(
+    pub(crate) fn push_pair(
         &mut self,
         row: usize,
         hit: u32,
@@ -307,7 +307,7 @@ impl HashJoinTable {
             })
             .eval(keys, batch)?;
         if scope.is_some() {
-            let retained = super::build::retained_key_bytes(batch, &values)?;
+            let retained = crate::operators::hash_join::build::retained_key_bytes(batch, &values)?;
             charge.absorb_eval_scope(scope, retained)?;
         }
         Ok((values, charge))

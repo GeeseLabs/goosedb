@@ -49,15 +49,15 @@ use crate::operators::hash_agg::table::push_null_flag;
 /// interleaving `Constant` and `Flat` batches preserves exact backing buffer indices and memory
 /// accounting.
 #[derive(Default)]
-pub(super) struct DriverUtf8Slabs {
-    pub(super) buffers: Vec<StringBuffer>,
-    pub(super) id_to_idx: TableMap<(usize, usize), u32>,
-    pub(super) last_arc: Option<(Weak<Vec<StringBuffer>>, Vec<u32>, bool)>,
+pub(crate) struct DriverUtf8Slabs {
+    pub(crate) buffers: Vec<StringBuffer>,
+    pub(crate) id_to_idx: TableMap<(usize, usize), u32>,
+    pub(crate) last_arc: Option<(Weak<Vec<StringBuffer>>, Vec<u32>, bool)>,
 }
 
 impl DriverUtf8Slabs {
     /// Resolves `src_bufs` into `(remap, is_identity)` once per batch in O(src_bufs.len()).
-    pub(super) fn resolve(&mut self, src_bufs: &Arc<Vec<StringBuffer>>) -> (&[u32], bool) {
+    pub(crate) fn resolve(&mut self, src_bufs: &Arc<Vec<StringBuffer>>) -> (&[u32], bool) {
         if src_bufs.is_empty() {
             return (&[], true);
         }
@@ -85,7 +85,7 @@ impl DriverUtf8Slabs {
         (remap.as_slice(), *is_identity)
     }
 
-    pub(super) fn push_constant(&mut self, bytes: &[u8]) -> StringView {
+    pub(crate) fn push_constant(&mut self, bytes: &[u8]) -> StringView {
         if bytes.len() <= StringView::INLINE_MAX {
             return StringView::new_inline(bytes);
         }
@@ -104,7 +104,7 @@ impl DriverUtf8Slabs {
 }
 
 #[inline]
-pub(super) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
+pub(crate) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
     if !v.is_inline() {
         let (buf_idx, _) = v.out_of_line_loc();
         v.set_buf_idx(remap[buf_idx as usize]);
@@ -150,7 +150,7 @@ fn unadopted_string_buffer_bytes(vec: &Vector, slabs: Option<&DriverUtf8Slabs>) 
 }
 
 /// Columnar staging buffer for one radix partition of one driver.
-pub(in crate::operators) enum StageCol {
+pub(crate) enum StageCol {
     Values(ColumnBuilder),
     // The driver adopts each source slab once across all radix partitions.
     Views {
@@ -162,7 +162,7 @@ pub(in crate::operators) enum StageCol {
 }
 
 impl StageCol {
-    pub(super) fn with_capacity(dt: &DataType, cap: usize) -> Self {
+    pub(crate) fn with_capacity(dt: &DataType, cap: usize) -> Self {
         if matches!(dt, DataType::Utf8 | DataType::Binary) {
             Self::Views {
                 binary: *dt == DataType::Binary,
@@ -184,7 +184,7 @@ impl StageCol {
         }
     }
 
-    pub(super) fn append_constant(
+    pub(crate) fn append_constant(
         &mut self,
         scalar: &ScalarValue,
         count: usize,
@@ -219,10 +219,7 @@ impl StageCol {
         Ok(())
     }
 
-    pub(in crate::operators) fn into_vector(
-        self,
-        slabs: Option<&Arc<Vec<StringBuffer>>>,
-    ) -> Vector {
+    pub(crate) fn into_vector(self, slabs: Option<&Arc<Vec<StringBuffer>>>) -> Vector {
         match self {
             Self::Values(builder) => builder.finish(),
             Self::Views {
@@ -263,14 +260,14 @@ impl StageCol {
 /// hashes: SF100 measurements show wall and RSS wins for 2-3 column fixed-width keys (e.g.
 /// DS97, DS51, DS23), whereas wide multi-column keys (DS75 7 cols, dictionary-encoded DS67 8
 /// cols) regress on recomputed-hash CPU, and 4+ column keys are unmeasured.
-pub(in super::super) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool {
+pub(crate) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool {
     key_types.len() > 3
         || key_types
             .iter()
             .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
 }
 
-pub(in crate::operators) fn fill_row_hashes(
+pub(crate) fn fill_row_hashes(
     part: &mut StagePart,
     packed: Option<&packed::Packed>,
     has_static_layout: bool,
@@ -291,11 +288,11 @@ pub(in crate::operators) fn fill_row_hashes(
 }
 
 pub struct StagePart {
-    pub(super) charge: Option<MemoryReservation>,
-    pub(in crate::operators) num_rows: usize,
-    pub(in crate::operators) hashes: Vec<u64>,
-    pub(in crate::operators) key_cols: Vec<StageCol>,
-    pub(in crate::operators) arg_cols: Vec<Option<StageCol>>,
+    pub(crate) charge: Option<MemoryReservation>,
+    pub(crate) num_rows: usize,
+    pub(crate) hashes: Vec<u64>,
+    pub(crate) key_cols: Vec<StageCol>,
+    pub(crate) arg_cols: Vec<Option<StageCol>>,
 }
 
 impl StagePart {
@@ -330,16 +327,16 @@ impl StagePart {
 
 pub struct PartitionPiece {
     pub part: StagePart,
-    pub(in crate::operators) final_stage: bool,
-    pub(in crate::operators) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
-    pub(in crate::operators) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+    pub(crate) final_stage: bool,
+    pub(crate) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+    pub(crate) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
 }
 
 impl PartitionPiece {
     // Staged inputs have already evaluated the SQL expressions. On a budget miss,
     // turn each raw row into its one-row partial state. Final-mode inputs already
     // carry partials and can be written directly, including multi-column AVG.
-    pub(super) fn for_each_partial(
+    pub(crate) fn for_each_partial(
         self,
         specs: &Arc<Vec<AggSpec>>,
         schema: &Arc<Schema>,
@@ -388,25 +385,25 @@ impl PartitionPiece {
 }
 
 pub struct DriverRadixStage {
-    pub(in crate::operators) saved_local: Option<SavedLocal>,
-    pub(super) saved_local_bytes: usize,
-    pub(in crate::operators) local_rows_seen: usize,
-    pub(super) num_partitions: usize,
-    pub(super) store_hashes: bool,
-    pub(super) single_null_route: bool,
-    pub(super) final_stage: bool,
-    pub(super) staged_rows: usize,
-    pub(super) next_sample: usize,
-    pub(super) key_slabs: Vec<Option<DriverUtf8Slabs>>,
-    pub(super) arg_slabs: Vec<Option<DriverUtf8Slabs>>,
-    pub(super) parts: Vec<StagePart>,
-    pub(super) sealed: Vec<(usize, StagePart)>,
-    pub(super) sealed_bytes: usize,
-    pub(super) key_types: Vec<DataType>,
-    pub(super) arg_types: Vec<Option<DataType>>,
+    pub(crate) saved_local: Option<SavedLocal>,
+    pub(crate) saved_local_bytes: usize,
+    pub(crate) local_rows_seen: usize,
+    pub(crate) num_partitions: usize,
+    pub(crate) store_hashes: bool,
+    pub(crate) single_null_route: bool,
+    pub(crate) final_stage: bool,
+    pub(crate) staged_rows: usize,
+    pub(crate) next_sample: usize,
+    pub(crate) key_slabs: Vec<Option<DriverUtf8Slabs>>,
+    pub(crate) arg_slabs: Vec<Option<DriverUtf8Slabs>>,
+    pub(crate) parts: Vec<StagePart>,
+    pub(crate) sealed: Vec<(usize, StagePart)>,
+    pub(crate) sealed_bytes: usize,
+    pub(crate) key_types: Vec<DataType>,
+    pub(crate) arg_types: Vec<Option<DataType>>,
     pub hash_buf: Vec<u64>,
-    pub(in super::super) packed_scratch: Option<packed::Packed>,
-    pub(super) part_rows: Vec<Vec<usize>>,
+    pub(crate) packed_scratch: Option<packed::Packed>,
+    pub(crate) part_rows: Vec<Vec<usize>>,
 }
 
 impl DriverRadixStage {
@@ -555,7 +552,7 @@ impl DriverRadixStage {
 
     /// Drains all already-sealed radix chunks into `emit`, releasing their heap memory in place
     /// while leaving active partial buffers intact for continued ingestion.
-    pub(in super::super) fn spill_sealed_partials(
+    pub(crate) fn spill_sealed_partials(
         &mut self,
         specs: &Arc<Vec<AggSpec>>,
         schema: &Arc<Schema>,
@@ -596,7 +593,7 @@ impl DriverRadixStage {
         Ok(freed_bytes)
     }
 
-    pub(in super::super) fn spill_partials(
+    pub(crate) fn spill_partials(
         mut self,
         specs: &Arc<Vec<AggSpec>>,
         schema: &Arc<Schema>,
@@ -619,7 +616,7 @@ impl DriverRadixStage {
         Ok(())
     }
 
-    pub(in super::super) fn num_partitions(&self) -> usize {
+    pub(crate) fn num_partitions(&self) -> usize {
         self.num_partitions
     }
 
@@ -705,7 +702,7 @@ impl DriverRadixStage {
         Ok(())
     }
 
-    pub(in super::super) fn duplicate_tail(&mut self, active: &[usize]) -> bool {
+    pub(crate) fn duplicate_tail(&mut self, active: &[usize]) -> bool {
         if self.staged_rows < self.next_sample {
             return false;
         }
@@ -820,7 +817,7 @@ impl DriverRadixStage {
     }
 }
 
-pub(super) fn scatter_column(
+pub(crate) fn scatter_column(
     vec: &Vector,
     part_rows: &[Vec<usize>],
     parts: &mut [StagePart],
@@ -951,7 +948,7 @@ pub(super) fn scatter_column(
 
 /// Pre-adopts any `StringBuffer` slab shared across multiple drivers in a partition so
 /// even driver 0's out-of-line strings never copy bytes into `StringArena::tail`.
-pub(in crate::operators) fn pre_adopt_partition_utf8_slabs(
+pub(crate) fn pre_adopt_partition_utf8_slabs(
     arena: &mut StringArena,
     pieces: &[PartitionPiece],
     col_idx: usize,

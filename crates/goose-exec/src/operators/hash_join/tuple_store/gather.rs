@@ -29,8 +29,8 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::super::NULL_ROW_SENTINEL;
 use crate::error::ExecError;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
 use crate::operators::hash_join::tuple_store::TupleContainer;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
@@ -41,7 +41,7 @@ const GATHER_BLOCK_SIZE: usize = 64;
 
 const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
-use super::pack::read_string_view;
+use crate::operators::hash_join::tuple_store::pack::read_string_view;
 
 impl TupleContainer {
     pub(crate) fn gather_column(

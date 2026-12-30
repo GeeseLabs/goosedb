@@ -28,27 +28,27 @@ use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 
-use super::super::ordering::comparator;
-use super::super::ordering::compare_scalars_with_sort;
-use super::super::ordering::compare_vector_row_to_scalar;
-use super::SortPrograms;
-use super::compact_dictionary_columns;
-use super::count_fallible_ops;
-use super::cutoff;
-use super::cutoff::TopNCutoff;
-use super::exprs_referenced_columns;
-use super::input_allocations;
-use super::merge;
-use super::merge::FinishSortParams;
-use super::merge::LocalSortState;
-use super::merge::finish_sort_states;
-use super::spill_slice;
-use super::topn;
-use super::validate_fallible_keys_in_order;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::TopNCounters;
+use crate::operators::ordering::comparator;
+use crate::operators::ordering::compare_scalars_with_sort;
+use crate::operators::ordering::compare_vector_row_to_scalar;
+use crate::operators::sort::SortPrograms;
+use crate::operators::sort::compact_dictionary_columns;
+use crate::operators::sort::count_fallible_ops;
+use crate::operators::sort::cutoff;
+use crate::operators::sort::cutoff::TopNCutoff;
+use crate::operators::sort::exprs_referenced_columns;
+use crate::operators::sort::input_allocations;
+use crate::operators::sort::merge;
+use crate::operators::sort::merge::FinishSortParams;
+use crate::operators::sort::merge::LocalSortState;
+use crate::operators::sort::merge::finish_sort_states;
+use crate::operators::sort::spill_slice;
+use crate::operators::sort::topn;
+use crate::operators::sort::validate_fallible_keys_in_order;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -85,7 +85,7 @@ pub(crate) fn value_heap_bytes(vector: &Vector, row: usize) -> usize {
 }
 
 /// Marks a refused charge as one a smaller input slice may avoid.
-pub(super) fn note_key_oom<T>(
+pub(crate) fn note_key_oom<T>(
     result: exn::Result<T, ExecError>,
     key_oom: &mut bool,
 ) -> exn::Result<T, ExecError> {
@@ -367,7 +367,7 @@ impl LocalTopNState {
         let batch = if len == source.num_rows {
             source
         } else {
-            slice = super::super::window::slice_referenced_columns(
+            slice = crate::operators::window::slice_referenced_columns(
                 source,
                 start,
                 len,
@@ -415,7 +415,7 @@ impl LocalTopNState {
             note_key_oom(scratch.absorb_eval_scope_resize(eval_scope, peak), key_oom)?;
             // A constant flattens to one copy of its value plus a view per row.
             note_key_oom(
-                scratch.try_grow(super::super::window::flatten_workspace_bytes(&value)),
+                scratch.try_grow(crate::operators::window::flatten_workspace_bytes(&value)),
                 key_oom,
             )?;
             let key = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
@@ -948,7 +948,7 @@ fn spill_topn_candidates(
     Ok(())
 }
 
-pub(super) fn topn_sort_fallback(
+pub(crate) fn topn_sort_fallback(
     params: &FinishSortParams<'_>,
     runtime: Arc<dyn SpillRuntime>,
     compiled: Arc<SortPrograms>,

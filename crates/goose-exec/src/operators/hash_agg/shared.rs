@@ -41,23 +41,23 @@ use goose_vector::ColumnBuilder;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 
-pub(super) use self::finalize::RadixFinalizeParams;
-pub(in crate::operators) use self::finalize::RadixFinalizeStats;
-pub(super) use self::finalize::finalize_radix;
+pub(crate) use self::finalize::RadixFinalizeParams;
+pub(crate) use self::finalize::RadixFinalizeStats;
+pub(crate) use self::finalize::finalize_radix;
 pub use self::stage::DriverRadixStage;
 pub use self::stage::PartitionPiece;
-pub(in crate::operators) use self::stage::StageCol;
+pub(crate) use self::stage::StageCol;
 pub use self::stage::StagePart;
-pub(in crate::operators) use self::stage::fill_row_hashes;
-pub(in crate::operators) use self::stage::pre_adopt_partition_utf8_slabs;
-pub(super) use self::stage::radix_stage_needs_hashes;
-use super::adaptive::AdaptiveState;
-use super::adaptive::scatter_partition_rows;
-use super::slot::AggSpec;
-use super::table::GenericAggTable;
-use super::table::I64AggTable;
-use super::table::Utf8AggTable;
+pub(crate) use self::stage::fill_row_hashes;
+pub(crate) use self::stage::pre_adopt_partition_utf8_slabs;
+pub(crate) use self::stage::radix_stage_needs_hashes;
 use crate::memory_pool::SharedSlabs;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::adaptive::scatter_partition_rows;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::table::GenericAggTable;
+use crate::operators::hash_agg::table::I64AggTable;
+use crate::operators::hash_agg::table::Utf8AggTable;
 
 /// Computes the power-of-two radix partition count dynamically from `num_drivers`,
 /// estimated staged row width, and any configured query `memory_limit_bytes`.
@@ -94,7 +94,7 @@ macro_rules! on_saved {
         }
     };
 }
-pub(super) use on_saved;
+pub(crate) use on_saved;
 
 impl SavedLocal {
     pub fn approx_memory_bytes(&self) -> usize {
@@ -109,13 +109,13 @@ impl SavedLocal {
             .fold(0usize, |n, t| n.saturating_add(t.approx_memory_bytes_dedup(slabs))))
     }
 
-    pub(super) fn has_groups(&self) -> bool {
+    pub(crate) fn has_groups(&self) -> bool {
         on_saved!(self, ts => ts.iter().any(|t| t.num_groups > 0))
     }
 }
 
 /// Computes the staging argument column data types for `DriverRadixStage`.
-pub(super) fn compute_arg_types(
+pub(crate) fn compute_arg_types(
     specs: &[AggSpec],
     final_stage: bool,
     input_schema: &Schema,

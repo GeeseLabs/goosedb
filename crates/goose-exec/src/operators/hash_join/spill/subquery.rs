@@ -29,25 +29,25 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::Vector;
 
-use super::super::NULL_ROW_SENTINEL;
-use super::super::assemble::projected_batch;
-use super::super::assemble::take_with_null_sentinel;
-use super::super::lookup::Lookup;
-use super::super::lookup::equal_value;
-use super::check_cancelled;
-use super::partition::RepartitionInput;
-use super::partition::pack_build_chunk;
-/// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
-/// memory capacity is available.
-use super::partition::repartition_partition_with_facts;
-use super::partition::sample_build_skew;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::assemble::projected_batch;
+use crate::operators::hash_join::assemble::take_with_null_sentinel;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::lookup::equal_value;
 use crate::operators::hash_join::spill::Emit;
 use crate::operators::hash_join::spill::GraceJoinParams;
 use crate::operators::hash_join::spill::JoinPartition;
+use crate::operators::hash_join::spill::check_cancelled;
 use crate::operators::hash_join::spill::ensure_subquery_spill_supported;
+use crate::operators::hash_join::spill::partition::RepartitionInput;
+use crate::operators::hash_join::spill::partition::pack_build_chunk;
+/// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
+/// memory capacity is available.
+use crate::operators::hash_join::spill::partition::repartition_partition_with_facts;
+use crate::operators::hash_join::spill::partition::sample_build_skew;
 use crate::operators::hash_join::spill::partition_scratch;
 use crate::operators::hash_join::spill::unpooled_chunk_bytes;
 use crate::operators::subquery_join::BuildDomainFacts;
@@ -253,7 +253,9 @@ impl<'a> SubqueryPartitionTable<'a> {
             lookup_keys,
             build.num_rows,
             params.drivers,
-            super::super::direct_memory_budget_from_pool(params.memory_pool.as_ref()),
+            crate::operators::hash_join::direct_memory_budget_from_pool(
+                params.memory_pool.as_ref(),
+            ),
             &lookup_null_eq,
             |extra| charge.try_resize(base_bytes.saturating_add(extra)),
             params.fast_paths,
@@ -431,7 +433,7 @@ fn merge_single_payload(
     Ok(both.columns[0].take(&pick))
 }
 
-pub(super) fn execute_subquery_partition(
+pub(crate) fn execute_subquery_partition(
     build_opt: Option<Box<dyn SpillFileReader>>,
     probe_opt: Option<Box<dyn SpillFileReader>>,
     depth: u8,
@@ -648,7 +650,7 @@ pub fn chunked_subquery_join(
     let mut state_reader: Option<Box<dyn SpillFileReader>> = None;
     let mut built = false;
     let mut cursor = (0usize, 0usize);
-    let mut row_limit = super::super::EMPTY_BUCKET as usize;
+    let mut row_limit = crate::operators::hash_join::EMPTY_BUCKET as usize;
 
     loop {
         check_cancelled(params.cancelled, params.parent_cancelled)?;

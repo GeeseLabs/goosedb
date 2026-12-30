@@ -33,10 +33,6 @@ use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-pub use super::witness_groups::Extrema;
-use super::witness_groups::SHARDS;
-pub use super::witness_groups::Sharded;
-pub use super::witness_groups::WitnessGroups;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::error::ExecError;
@@ -46,6 +42,10 @@ use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::membership_budget;
 use crate::operators::hash_join::rf_memory_budget_from_pool;
+pub use crate::operators::witness_groups::Extrema;
+use crate::operators::witness_groups::SHARDS;
+pub use crate::operators::witness_groups::Sharded;
+pub use crate::operators::witness_groups::WitnessGroups;
 use crate::planner::WitnessSpec as Spec;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
@@ -220,7 +220,7 @@ impl CandidateIndex {
                         check()?;
                         for row in batch.active_indices() {
                             if let Some(key) = integer(batch.column(column), row) {
-                                local[super::witness_groups::shard(key)].push(key);
+                                local[crate::operators::witness_groups::shard(key)].push(key);
                             }
                         }
                     }

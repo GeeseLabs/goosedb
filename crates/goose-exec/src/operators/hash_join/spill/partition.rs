@@ -31,27 +31,27 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::Vector;
 
-use super::super::HashJoinTable;
-use super::super::JoinKeys;
-use super::super::JoinProbeScratch;
-use super::super::ProbeSpec;
-use super::super::assemble::projected_batch;
-use super::check_cancelled;
-/// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
-/// memory capacity is available.
-use super::subquery::execute_subquery_partition;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinKeys;
+use crate::operators::hash_join::JoinProbeScratch;
+use crate::operators::hash_join::ProbeSpec;
+use crate::operators::hash_join::assemble::projected_batch;
 use crate::operators::hash_join::spill::Emit;
 use crate::operators::hash_join::spill::GraceJoinParams;
 use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::hash_join::spill::JoinPartition;
+use crate::operators::hash_join::spill::check_cancelled;
 use crate::operators::hash_join::spill::chunked_subquery_join;
 use crate::operators::hash_join::spill::grace_partition_keys;
 use crate::operators::hash_join::spill::is_subquery_join;
 use crate::operators::hash_join::spill::partition_scratch;
+/// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
+/// memory capacity is available.
+use crate::operators::hash_join::spill::subquery::execute_subquery_partition;
 use crate::operators::hash_join::spill::unpooled_chunk_bytes;
 use crate::operators::subquery_join::BuildDomainFacts;
 use crate::primitives::radix_scatter::MAX_RADIX_DEPTH;
@@ -111,7 +111,7 @@ pub fn execute_single_partition(
 
 /// Sample only charged input. If the build consumed it or scratch is unavailable,
 /// the repartition writer will still detect skew while hashing the replay.
-pub(super) fn sample_build_skew(batches: &[RowVector], params: &GraceJoinParams<'_>) -> SkewReport {
+pub(crate) fn sample_build_skew(batches: &[RowVector], params: &GraceJoinParams<'_>) -> SkewReport {
     // Enough observations for both skew tests. Allow for hashes, the reservoir,
     // and four frequency-table slots per distinct hash including spare capacity.
     const ROWS: usize = 256;
@@ -205,7 +205,7 @@ pub fn execute_single_partition_with_facts(
             }
             let empty_table = HashJoinTable::build_with_spec(
                 Vec::new(),
-                super::super::HashJoinBuildSpec {
+                crate::operators::hash_join::HashJoinBuildSpec {
                     build_schema: Arc::clone(&params.build_schema),
                     build_key_exprs: &params.build_keys,
                     join_type: params.join_type,
@@ -263,7 +263,7 @@ pub fn execute_single_partition_with_facts(
             let table = if overflow_next_idx.is_none() && !likely_overflow {
                 match HashJoinTable::build_with_spec(
                     std::mem::take(&mut part_build),
-                    super::super::HashJoinBuildSpec {
+                    crate::operators::hash_join::HashJoinBuildSpec {
                         build_schema: Arc::clone(&params.build_schema),
                         build_key_exprs: &params.build_keys,
                         join_type: params.join_type,
@@ -274,7 +274,7 @@ pub fn execute_single_partition_with_facts(
                         null_equals_null: &params.null_equals_null,
                         fast_paths: params.fast_paths,
                     },
-                    Some(super::super::InputCharge {
+                    Some(crate::operators::hash_join::InputCharge {
                         reservation: &mut load_res,
                         retained: false,
                     }),
@@ -354,17 +354,17 @@ pub fn execute_single_partition_with_facts(
     }
 }
 
-pub(super) struct RepartitionInput {
-    pub(super) buffered_build: Vec<RowVector>,
-    pub(super) remaining_build: Option<(Box<dyn SpillFileReader>, usize)>,
-    pub(super) probe_reader: Box<dyn SpillFileReader>,
-    pub(super) next_depth: u8,
-    pub(super) parts: usize,
-    pub(super) facts: Option<BuildDomainFacts>,
-    pub(super) input_charge: MemoryReservation,
+pub(crate) struct RepartitionInput {
+    pub(crate) buffered_build: Vec<RowVector>,
+    pub(crate) remaining_build: Option<(Box<dyn SpillFileReader>, usize)>,
+    pub(crate) probe_reader: Box<dyn SpillFileReader>,
+    pub(crate) next_depth: u8,
+    pub(crate) parts: usize,
+    pub(crate) facts: Option<BuildDomainFacts>,
+    pub(crate) input_charge: MemoryReservation,
 }
 
-pub(super) fn repartition_partition_with_facts(
+pub(crate) fn repartition_partition_with_facts(
     input: RepartitionInput,
     params: &GraceJoinParams<'_>,
     out_batches: &mut Emit<'_>,
@@ -546,7 +546,7 @@ pub fn chunked_join(
         .unwrap_or(0);
     // The next build row to join, as a frame index and a row offset within it.
     let mut cursor = (0, 0);
-    let mut row_limit = super::super::EMPTY_BUCKET as usize;
+    let mut row_limit = crate::operators::hash_join::EMPTY_BUCKET as usize;
     loop {
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         // Pack consecutive frames into one table so each probe pass covers as
@@ -579,7 +579,7 @@ pub fn chunked_join(
             }
             let table = HashJoinTable::build_with_spec(
                 pieces,
-                super::super::HashJoinBuildSpec {
+                crate::operators::hash_join::HashJoinBuildSpec {
                     build_schema: params.build_schema.clone(),
                     build_key_exprs: &params.build_keys,
                     join_type: kind,
@@ -590,7 +590,7 @@ pub fn chunked_join(
                     null_equals_null: &params.null_equals_null,
                     fast_paths: params.fast_paths,
                 },
-                Some(super::super::InputCharge {
+                Some(crate::operators::hash_join::InputCharge {
                     reservation: &mut charge,
                     retained: false,
                 }),
@@ -754,7 +754,7 @@ pub fn chunked_join(
 /// `row_limit` rows and `budget` bytes after the first batch. A frame is decoded
 /// under its own transient charge, so rows left for a later chunk never pin its
 /// buffers. `rows` also counts a batch whose charge failed.
-pub(super) fn pack_build_chunk(
+pub(crate) fn pack_build_chunk(
     build: &dyn SpillFileReader,
     params: &GraceJoinParams<'_>,
     cursor: &mut (usize, usize),

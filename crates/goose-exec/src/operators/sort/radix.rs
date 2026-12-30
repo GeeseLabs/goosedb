@@ -42,9 +42,9 @@ pub use self::encode::KeyLayout;
 pub use self::kernels::radix_sort_fixed_bytes;
 pub use self::kernels::radix_sort_u64;
 pub use self::kernels::radix_sort_u128;
-use super::super::ordering::sort_row_indices;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::ordering::sort_row_indices;
 use crate::pool::MorselThreadPool;
 
 /// Maximum fixed-width normalized sort key byte width.

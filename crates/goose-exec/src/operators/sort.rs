@@ -56,15 +56,15 @@ pub use merge::finish_sort_states;
 pub(crate) use merge::finish_sort_states_for_output;
 pub(crate) use merge::finish_sort_states_with_spill_output;
 
-use super::ordering::comparator;
-use super::ordering::compare_scalars_with_sort;
-use super::ordering::compare_vector_row_to_scalar;
-use super::ordering::concat_batches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
 use crate::operators::exchange::PreparedValue;
+use crate::operators::ordering::comparator;
+use crate::operators::ordering::compare_scalars_with_sort;
+use crate::operators::ordering::compare_vector_row_to_scalar;
+use crate::operators::ordering::concat_batches;
 use crate::pool::MorselThreadPool;
 
 /// A single cache for the sort, shared across drivers, spills and replay.
@@ -155,7 +155,7 @@ impl SortPrograms {
                 });
                 reservation.absorb_eval_scope_resize(eval_scope, peak)?;
                 let flatten_target =
-                    peak.saturating_add(super::window::flatten_workspace_bytes(&val));
+                    peak.saturating_add(crate::operators::window::flatten_workspace_bytes(&val));
                 reservation.try_grow(flatten_target.saturating_sub(reservation.bytes()))?;
                 let key = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
                 drop(val);
@@ -255,7 +255,7 @@ pub fn sort_batches_parallel(
     )
 }
 
-pub(super) fn gather_chunk_from_batches(
+pub(crate) fn gather_chunk_from_batches(
     batches: &[RowVector],
     schema: &Arc<Schema>,
     batch_offsets: &[usize],
@@ -462,7 +462,7 @@ fn sort_range<T: Copy + Send + Sync>(
     if end < start + tail.len() {
         tail.select_nth_unstable_by(end - start, &cmp);
     }
-    super::ordering::sort_row_indices(&mut tail[..end - start], drivers, cmp);
+    crate::operators::ordering::sort_row_indices(&mut tail[..end - start], drivers, cmp);
 }
 
 struct DirectMultiSortSpec {
@@ -549,7 +549,7 @@ fn try_sort_multi_batch_direct(
                     return Ok(None);
                 }
                 if reservation
-                    .try_grow(super::window::flatten_workspace_bytes(&v))
+                    .try_grow(crate::operators::window::flatten_workspace_bytes(&v))
                     .is_err()
                 {
                     return Ok(None);
@@ -1038,7 +1038,7 @@ pub fn count_fallible_ops(expr: &goose_ir::Expr, schema: &Schema) -> usize {
 /// only its inputs, keeping physical slots stable for the cached program. If
 /// this cannot fit, propagate the admission failure without splitting guards
 /// or changing the relative order of fallible operations.
-pub(super) fn merged_validation_input(
+pub(crate) fn merged_validation_input(
     batches: &[RowVector],
     key: &goose_ir::Expr,
     memory: &mut MemoryReservation,
@@ -1098,7 +1098,7 @@ pub(super) fn merged_validation_input(
             }
         }
         let mut retained = memory.bytes();
-        memory.try_grow(super::window::concat_workspace_bytes(&parts))?;
+        memory.try_grow(crate::operators::window::concat_workspace_bytes(&parts))?;
         let refs = parts.iter().collect::<Vec<_>>();
         let column =
             Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
@@ -1120,7 +1120,7 @@ pub(super) fn merged_validation_input(
 /// Validate a complete key across the buffered input before advancing to
 /// the next key. Only expressions with one fallible operation can subdivide
 /// a batch without changing which operation fails first.
-pub(super) fn validate_fallible_keys_in_order(
+pub(crate) fn validate_fallible_keys_in_order(
     compiled: &SortPrograms,
     batches: &[RowVector],
     validated_keys: &mut usize,
@@ -1158,7 +1158,7 @@ pub(super) fn validate_fallible_keys_in_order(
                     let current = if len == batch.num_rows {
                         batch
                     } else {
-                        slice = super::window::slice_referenced_columns(
+                        slice = crate::operators::window::slice_referenced_columns(
                             batch,
                             start,
                             len,

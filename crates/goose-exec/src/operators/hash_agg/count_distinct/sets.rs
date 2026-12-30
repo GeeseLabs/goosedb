@@ -31,7 +31,7 @@ const LAZY_INDEX_THRESHOLD: usize = 2048;
 /// Lazy CSR index from `group_id` to occupied slot positions in a flat table, built only if
 /// a caller invokes per-group `merge(dst, other, src)` directly on a large table.
 #[derive(Default)]
-pub(super) struct GroupSlotIndex {
+pub(crate) struct GroupSlotIndex {
     offsets: Vec<u32>,
     slots: Vec<u32>,
 }
@@ -114,7 +114,7 @@ pub trait FlatSlot: Copy {
 pub struct FlatSet<S: FlatSlot> {
     slots: Vec<S>,
     len: usize,
-    pub(super) group_index: OnceLock<GroupSlotIndex>,
+    pub(crate) group_index: OnceLock<GroupSlotIndex>,
 }
 
 impl<S: FlatSlot> Default for FlatSet<S> {
@@ -172,7 +172,7 @@ impl<S: FlatSlot> FlatSet<S> {
     }
 
     #[inline]
-    pub(super) fn visit_all(&self, mut f: impl FnMut(u32, S::Key)) {
+    pub(crate) fn visit_all(&self, mut f: impl FnMut(u32, S::Key)) {
         for slot in &self.slots {
             if slot.gid() != EMPTY_GID {
                 f(slot.gid(), slot.key());
@@ -180,7 +180,7 @@ impl<S: FlatSlot> FlatSet<S> {
         }
     }
 
-    pub(super) fn visit_group(&self, num_groups: usize, gid: u32, mut f: impl FnMut(S::Key)) {
+    pub(crate) fn visit_group(&self, num_groups: usize, gid: u32, mut f: impl FnMut(S::Key)) {
         if self.len == 0 {
             return;
         }
@@ -375,7 +375,7 @@ pub struct FlatSetBytes {
     large: Vec<Box<[u8]>>,
     large_bytes: usize,
     is_variant: bool,
-    pub(super) group_index: OnceLock<GroupSlotIndex>,
+    pub(crate) group_index: OnceLock<GroupSlotIndex>,
 }
 
 impl FlatSetBytes {
@@ -475,7 +475,7 @@ impl FlatSetBytes {
     }
 
     #[inline(always)]
-    pub(super) fn insert_non_variant_unchecked_index(&mut self, gid: u32, bytes: &[u8]) -> bool {
+    pub(crate) fn insert_non_variant_unchecked_index(&mut self, gid: u32, bytes: &[u8]) -> bool {
         debug_assert!(!self.is_variant);
         let val_hash = goose_ir::hash::hash_bytes(bytes) as u32;
         self.insert_hashed(gid, bytes, val_hash, false)
@@ -554,7 +554,7 @@ impl FlatSetBytes {
         true
     }
 
-    pub(super) fn visit_all(&self, mut f: impl FnMut(u32, &[u8], u32)) {
+    pub(crate) fn visit_all(&self, mut f: impl FnMut(u32, &[u8], u32)) {
         let mut inline_buf = [0u8; 8];
         for slot in &self.slots {
             if slot.gid != EMPTY_GID {
@@ -567,7 +567,7 @@ impl FlatSetBytes {
         }
     }
 
-    pub(super) fn visit_group(&self, num_groups: usize, gid: u32, mut f: impl FnMut(&[u8], u32)) {
+    pub(crate) fn visit_group(&self, num_groups: usize, gid: u32, mut f: impl FnMut(&[u8], u32)) {
         if self.len == 0 {
             return;
         }

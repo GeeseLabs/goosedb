@@ -28,15 +28,15 @@ use goose_vector::runtime_filter::probe_mask_for_hash;
 
 #[cfg(feature = "test-utils")]
 pub use self::build::build_direct;
-pub(super) use self::build::existence_bitset_bytes;
+pub(crate) use self::build::existence_bitset_bytes;
 pub use self::build::fill_chunks;
 pub use self::build::validity;
 pub use self::probe::Probe;
 pub(crate) use self::probe::equal_value;
 pub(crate) use self::probe::equal_value_with_nulls;
 pub(crate) use self::probe::find_salted_u64_first;
-use super::hash_u64;
 use crate::error::ExecError;
+use crate::operators::hash_join::hash_u64;
 use crate::operators::hash_join::lookup_pack::DomainField;
 use crate::operators::hash_join::lookup_pack::NarrowDomain;
 use crate::operators::hash_join::lookup_pack::hash_wide;
@@ -225,12 +225,12 @@ pub enum Storage {
 
 pub struct Lookup {
     pub keys: Vec<FlatVector>,
-    pub(super) key_types: Vec<DataType>,
-    pub(super) null_equals_null: Vec<bool>,
+    pub(crate) key_types: Vec<DataType>,
+    pub(crate) null_equals_null: Vec<bool>,
     pub storage: Storage,
-    pub(super) rows: usize,
-    pub(super) matchable_rows: usize,
-    pub(super) unique_single_int: OnceLock<bool>,
+    pub(crate) rows: usize,
+    pub(crate) matchable_rows: usize,
+    pub(crate) unique_single_int: OnceLock<bool>,
 }
 
 #[derive(Default)]
@@ -509,7 +509,7 @@ impl Lookup {
                 true
             };
             let slots = table.directory.len();
-            if slots < super::PARALLEL_INIT_MIN_ELEMS {
+            if slots < crate::operators::hash_join::PARALLEL_INIT_MIN_ELEMS {
                 return check_range(0, slots, self.rows.max(1024));
             }
             let workers = MorselThreadPool::global().num_workers().max(1);

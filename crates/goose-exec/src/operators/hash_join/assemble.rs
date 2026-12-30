@@ -23,20 +23,20 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::HashJoinTable;
-use super::NULL_ROW_SENTINEL;
-use super::tuple_store::TupleContainer;
 use crate::error::ExecError;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::tuple_store::TupleContainer;
 use crate::pool::MorselThreadPool;
 
-pub(super) enum BuildPayload<'a> {
+pub(crate) enum BuildPayload<'a> {
     Columnar(&'a RowVector),
     Tuple(&'a TupleContainer),
 }
 
 impl HashJoinTable {
     #[inline]
-    pub(super) fn build_payload(&self) -> BuildPayload<'_> {
+    pub(crate) fn build_payload(&self) -> BuildPayload<'_> {
         match &self.tuple_store {
             Some(tc) => BuildPayload::Tuple(tc),
             None => BuildPayload::Columnar(&self.build_batch),
@@ -44,14 +44,14 @@ impl HashJoinTable {
     }
 }
 
-pub(super) struct AssembleSpec<'a> {
-    pub(super) probe_is_identity: bool,
-    pub(super) build_schema: &'a Schema,
-    pub(super) output_schema: &'a Arc<Schema>,
-    pub(super) left_only: bool,
-    pub(super) can_have_null_build: bool,
-    pub(super) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
-    pub(super) right_col_map: Option<&'a [usize]>,
+pub(crate) struct AssembleSpec<'a> {
+    pub(crate) probe_is_identity: bool,
+    pub(crate) build_schema: &'a Schema,
+    pub(crate) output_schema: &'a Arc<Schema>,
+    pub(crate) left_only: bool,
+    pub(crate) can_have_null_build: bool,
+    pub(crate) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
+    pub(crate) right_col_map: Option<&'a [usize]>,
 }
 
 #[inline]
@@ -65,7 +65,7 @@ fn take_vector(v: &Vector, rows: &[u32], share_slabs: bool) -> Vector {
 
 /// Resolve requested physical columns before gathering either side. Missing
 /// sides can synthesize nulls without allocating or taking an input vector.
-pub(super) fn projected_batch(
+pub(crate) fn projected_batch(
     schema: &Arc<Schema>,
     rows: usize,
     projection: Option<&(Vec<usize>, Vec<usize>)>,
@@ -90,7 +90,7 @@ pub(super) fn projected_batch(
     RowVector::new_with_rows(Arc::clone(schema), columns, rows).map_err(ExecError::from_vector)
 }
 
-pub(super) fn assemble_join_batch(
+pub(crate) fn assemble_join_batch(
     probe: &RowVector,
     build: BuildPayload<'_>,
     probe_indices: &[u32],
@@ -326,7 +326,7 @@ impl HashJoinTable {
         check: impl Fn() -> exn::Result<(), ExecError> + Sync,
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        if !super::emits_build_after_probe(self.join_type) {
+        if !crate::operators::hash_join::emits_build_after_probe(self.join_type) {
             return Ok(());
         }
         let rows = self.matched_build.len();

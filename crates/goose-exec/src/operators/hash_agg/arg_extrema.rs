@@ -26,16 +26,16 @@ use goose_vector::FlatVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::AggSlot;
-use super::AggSpec;
-use super::ColumnarAccs;
-use super::filtered::Argument;
-use super::filtered::Value;
+use crate::operators::hash_agg::AggSlot;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::filtered::Argument;
+use crate::operators::hash_agg::filtered::Value;
 #[cfg(feature = "test-utils")]
-use super::filtered::arg_stats;
-use super::filtered::update_decimal_pairs;
-use super::filtered::update_global_value;
-use super::slot::TypedAccCol;
+use crate::operators::hash_agg::filtered::arg_stats;
+use crate::operators::hash_agg::filtered::update_decimal_pairs;
+use crate::operators::hash_agg::filtered::update_global_value;
+use crate::operators::hash_agg::slot::TypedAccCol;
 
 /// Rows ranked per window. Every ARG_MIN / ARG_MAX scratch buffer holds at most
 /// one entry per window row, so the scratch has a fixed bound for any batch size
@@ -971,7 +971,7 @@ pub fn update_with(
 
 /// Combining a whole batch must not hide saturation of an intermediate prefix,
 /// including when execution resumes from an already populated accumulator.
-pub(super) fn has_headroom(accs: &ColumnarAccs, rows: usize) -> bool {
+pub(crate) fn has_headroom(accs: &ColumnarAccs, rows: usize) -> bool {
     let max_prefix = (rows as u128) << 63;
     accs.cols.iter().all(|col| match col {
         TypedAccCol::SumI64 { sums, .. } => {

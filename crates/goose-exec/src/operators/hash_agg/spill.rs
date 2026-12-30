@@ -38,15 +38,15 @@ use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::DriverAggState;
-use super::HashAggExec;
-use super::HashAggMode;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::spill_partitions;
 use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
+use crate::operators::hash_agg::DriverAggState;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
@@ -89,7 +89,11 @@ fn partition_batch_by_leading_keys(
 ) -> Vec<Vec<u32>> {
     let n = batch.num_rows;
     let num_keys = key_types.len();
-    if !super::packed::fill_static_hashes(key_types, &batch.columns[..num_keys], hash_buf) {
+    if !crate::operators::hash_agg::packed::fill_static_hashes(
+        key_types,
+        &batch.columns[..num_keys],
+        hash_buf,
+    ) {
         hash_buf.resize(n, 0);
         for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
             goose_function::hash_key_column(col, hash_buf, ki, num_keys);
@@ -142,10 +146,10 @@ fn container_spill_partition_cap() -> Option<usize> {
 
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
 pub struct AggSpillCoordinator {
-    pub(super) exec: Arc<HashAggExec>,
-    pub(super) partial_schema: Arc<Schema>,
+    pub(crate) exec: Arc<HashAggExec>,
+    pub(crate) partial_schema: Arc<Schema>,
     spill_runtime: Arc<dyn SpillRuntime>,
-    pub(super) batch_size: usize,
+    pub(crate) batch_size: usize,
     writers: Vec<Mutex<StagedSpillPartition>>,
     drivers: usize,
     spilled: AtomicBool,
@@ -218,7 +222,7 @@ impl AggSpillCoordinator {
     /// pressure without discarding the driver's active radix staging layout.
     pub fn spill_radix_sealed(
         &self,
-        stage: &mut super::shared::DriverRadixStage,
+        stage: &mut crate::operators::hash_agg::shared::DriverRadixStage,
     ) -> exn::Result<bool, ExecError> {
         if stage.sealed_bytes() == 0 {
             return Ok(false);
@@ -297,7 +301,7 @@ impl AggSpillCoordinator {
         self.write_radix_partial(batch, hashes, work)
     }
 
-    pub(super) fn write_radix_partial(
+    pub(crate) fn write_radix_partial(
         &self,
         batch: RowVector,
         hashes: &mut Vec<u64>,
@@ -327,7 +331,7 @@ impl AggSpillCoordinator {
     pub fn finalize(
         &self,
         states: Vec<(DriverAggState, MemoryReservation)>,
-        completed: Option<super::FinalGroupSink<'_>>,
+        completed: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
         pool: Option<Arc<MemoryPool>>,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
@@ -500,7 +504,7 @@ impl AggSpillCoordinator {
     pub(crate) fn finalize_spilled(
         &self,
         remaining_states: Vec<(DriverAggState, MemoryReservation)>,
-        completed: Option<super::FinalGroupSink<'_>>,
+        completed: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
         memory_pool: Option<Arc<MemoryPool>>,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
@@ -1023,7 +1027,7 @@ impl DistinctAggregation<'_> {
                 continue;
             }
             let specs = Arc::new(vec![original.clone()]);
-            let mut accs = super::ColumnarAccs::new(specs);
+            let mut accs = crate::operators::hash_agg::ColumnarAccs::new(specs);
             accs.push_group();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggReplay");
             if original.distinct {
@@ -1130,15 +1134,16 @@ impl DistinctAggregation<'_> {
                 let empty = self.resources.collector(1).finish()?;
                 // Replay reserves no ranking scratch, so ARG_MIN / ARG_MAX
                 // below compare borrowed keys row by row.
-                accs = super::ColumnarAccs::new(Arc::new(vec![spec]));
+                accs = crate::operators::hash_agg::ColumnarAccs::new(Arc::new(vec![spec]));
                 accs.push_group();
                 dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(
                     self.resources.pool.as_ref(),
                     |b| {
                         check_cancelled(self.cancelled, self.parent_cancelled)?;
                         let b = b.compact();
-                        let args = super::filtered::arguments(&accs.specs, &b)?;
-                        super::filtered::update_with(
+                        let args =
+                            crate::operators::hash_agg::filtered::arguments(&accs.specs, &b)?;
+                        crate::operators::hash_agg::filtered::update_with(
                             &mut accs,
                             b.num_rows,
                             None,
@@ -1153,8 +1158,15 @@ impl DistinctAggregation<'_> {
                 raw.visit_batches(self.resources.pool.as_ref(), |b| {
                     check_cancelled(self.cancelled, self.parent_cancelled)?;
                     let b = b.compact();
-                    let args = super::filtered::arguments(&accs.specs, &b)?;
-                    super::filtered::update_with(&mut accs, b.num_rows, None, &[], &args, false);
+                    let args = crate::operators::hash_agg::filtered::arguments(&accs.specs, &b)?;
+                    crate::operators::hash_agg::filtered::update_with(
+                        &mut accs,
+                        b.num_rows,
+                        None,
+                        &[],
+                        &args,
+                        false,
+                    );
                     charge.try_resize(accs.approx_memory_bytes())
                 })?;
             }
@@ -1166,7 +1178,7 @@ impl DistinctAggregation<'_> {
     fn spilled_ordered_set(
         &self,
         raw: &BatchStream,
-        spec: &super::AggSpec,
+        spec: &crate::operators::hash_agg::AggSpec,
     ) -> exn::Result<ScalarValue, ExecError> {
         let null = ScalarValue::Null(spec.output_type.clone());
         let q = spec.quantile();
@@ -1244,7 +1256,7 @@ impl DistinctAggregation<'_> {
         let mut current = None;
         let mut run = 0;
         let mut longest = 0;
-        let rank = q.map(|q| super::ordered::discrete_index(count, q));
+        let rank = q.map(|q| crate::operators::hash_agg::ordered::discrete_index(count, q));
         sorted.visit_batches(self.resources.pool.as_ref(), |batch| {
             check_cancelled(self.cancelled, self.parent_cancelled)?;
             let values = batch.column(0);
@@ -1276,7 +1288,7 @@ impl DistinctAggregation<'_> {
     fn spilled_quantile(
         &self,
         raw: &BatchStream,
-        spec: &super::AggSpec,
+        spec: &crate::operators::hash_agg::AggSpec,
     ) -> exn::Result<ScalarValue, ExecError> {
         let Some(q) = spec.quantile() else {
             return Ok(ScalarValue::Null(spec.output_type.clone()));
@@ -1305,8 +1317,9 @@ impl DistinctAggregation<'_> {
                 }
                 let values = prepared_arg.eval(expr, &batch, batch.selection.as_ref())?;
                 for row in 0..values.len() {
-                    let Some(key) = super::extended::quantile_sample(&values.get_scalar(row))
-                    else {
+                    let Some(key) = crate::operators::hash_agg::extended::quantile_sample(
+                        &values.get_scalar(row),
+                    ) else {
                         continue;
                     };
                     let head = (key >> shift) & !0xff;
@@ -1324,7 +1337,7 @@ impl DistinctAggregation<'_> {
                 if total == 0 {
                     return Ok(ScalarValue::Null(spec.output_type.clone()));
                 }
-                let (lo, hi, t) = super::extended::quantile_index(total, q);
+                let (lo, hi, t) = crate::operators::hash_agg::extended::quantile_index(total, q);
                 ranks = [lo, hi];
                 fraction = t;
             }
@@ -1338,7 +1351,7 @@ impl DistinctAggregation<'_> {
                 }
             }
         }
-        Ok(super::extended::quantile_result(
+        Ok(crate::operators::hash_agg::extended::quantile_result(
             &spec.output_type,
             prefixes[0],
             prefixes[1],
@@ -1347,9 +1360,12 @@ impl DistinctAggregation<'_> {
     }
 }
 
-fn select_input(batch: RowVector, spec: &super::AggSpec) -> exn::Result<RowVector, ExecError> {
+fn select_input(
+    batch: RowVector,
+    spec: &crate::operators::hash_agg::AggSpec,
+) -> exn::Result<RowVector, ExecError> {
     if let Some(pred) = &spec.filter_expr {
-        let selected = super::filtered::strict_selection(pred, &batch)?;
+        let selected = crate::operators::hash_agg::filtered::strict_selection(pred, &batch)?;
         Ok(batch.with_selection(selected).compact())
     } else {
         Ok(batch.compact())

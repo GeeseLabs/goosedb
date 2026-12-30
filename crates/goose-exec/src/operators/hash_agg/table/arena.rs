@@ -97,7 +97,7 @@ impl StringArena {
     /// Adopts `source.buffers` and returns `(base_buf_idx, prev_len_for_rollback)`.
     /// If `source.buffers` already appears contiguously in `self.buffers`, reuses
     /// that existing slice without duplicating handles or sealing `self.tail`.
-    pub(super) fn adopt(&mut self, source: &Self) -> (u32, usize) {
+    pub(crate) fn adopt(&mut self, source: &Self) -> (u32, usize) {
         debug_assert!(source.tail.is_empty());
         let prev_len = self.buffers.len();
         if source.buffers.is_empty() {
@@ -145,7 +145,7 @@ impl StringArena {
             .map(|pos| u32::try_from(pos).expect("too many string buffers"))
     }
 
-    pub(super) fn rollback_adoption(&mut self, len: usize) {
+    pub(crate) fn rollback_adoption(&mut self, len: usize) {
         self.buffers.truncate(len);
         if self.indexed > len {
             self.slab_index.retain(|_, index| (*index as usize) < len);
@@ -153,7 +153,7 @@ impl StringArena {
         }
     }
 
-    pub(super) fn adopt_for_split(&mut self, source: &Self) -> u32 {
+    pub(crate) fn adopt_for_split(&mut self, source: &Self) -> u32 {
         let (base, _) = self.adopt(source);
         for (arc, src_base) in &source.adopted_inputs {
             if self.adopted_inputs.len() < MAX_ADOPTED_INPUT_GROUPS {
@@ -168,7 +168,7 @@ impl StringArena {
     /// Called once per batch (not per row). Returns `Some(base)` when out-of-line
     /// views from `input_buffers` can be stored via `rebase(view, base)` with zero
     /// byte copies.
-    pub(in crate::operators) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
+    pub(crate) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
         pool.filter(|p| p.is_bounded())
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
     }
@@ -321,7 +321,7 @@ impl StringArena {
 }
 
 #[inline]
-pub(in super::super) fn rebase(mut view: StringView, base: u32) -> StringView {
+pub(crate) fn rebase(mut view: StringView, base: u32) -> StringView {
     if !view.is_inline() {
         let index = view
             .out_of_line_loc()
@@ -334,7 +334,7 @@ pub(in super::super) fn rebase(mut view: StringView, base: u32) -> StringView {
 }
 
 #[inline(always)]
-pub(super) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     debug_assert_eq!(len, b.len());
     debug_assert!(len >= 8);
@@ -359,7 +359,7 @@ pub(super) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline(always)]
-pub(in super::super) fn eq_stored_str_view(
+pub(crate) fn eq_stored_str_view(
     stored: StringView,
     arena: &StringArena,
     input: StringView,
@@ -380,10 +380,7 @@ pub(in super::super) fn eq_stored_str_view(
 }
 
 #[inline]
-pub(in super::super) fn stored_variant<'a>(
-    view: &'a StringView,
-    arena: &'a StringArena,
-) -> VariantRef<'a> {
+pub(crate) fn stored_variant<'a>(view: &'a StringView, arena: &'a StringArena) -> VariantRef<'a> {
     VariantRef::from_bytes(stored_view_bytes(view, arena))
         .expect("stored group key contains valid Variant bytes")
 }

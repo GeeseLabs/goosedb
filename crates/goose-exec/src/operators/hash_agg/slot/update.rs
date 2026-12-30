@@ -20,10 +20,10 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
 
-use super::AggSpec;
-use super::TypedAccCol;
-use super::f64_gt_sql;
-use super::f64_lt_sql;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::TypedAccCol;
+use crate::operators::hash_agg::slot::f64_gt_sql;
+use crate::operators::hash_agg::slot::f64_lt_sql;
 
 #[inline(always)]
 fn for_each_global<S: Copy>(
@@ -154,7 +154,7 @@ fn for_each_grouped<S: Copy>(
 }
 
 impl TypedAccCol {
-    pub(in crate::operators::hash_agg) fn update_global(
+    pub(crate) fn update_global(
         &mut self,
         spec: &AggSpec,
         active_count: usize,

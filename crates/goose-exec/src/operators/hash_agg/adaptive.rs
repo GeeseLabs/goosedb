@@ -21,28 +21,28 @@ use goose_vector::Bitmap;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use super::exec::HashAggExec;
-use super::shared;
-use super::slot::AggSpec;
-use super::slot::ColumnarAccs;
-use super::slot::HashAggMode;
-use super::table::AggHashTable;
-use super::table::GroupKeyStore;
-use super::table::I64KeyStore;
-use super::table::RowKeyStore;
-use super::table::Utf8KeyStore;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
+use crate::operators::hash_agg::exec::HashAggExec;
+use crate::operators::hash_agg::shared;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::ColumnarAccs;
+use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::table::AggHashTable;
+use crate::operators::hash_agg::table::GroupKeyStore;
+use crate::operators::hash_agg::table::I64KeyStore;
+use crate::operators::hash_agg::table::RowKeyStore;
+use crate::operators::hash_agg::table::Utf8KeyStore;
 use crate::pool::MorselThreadPool;
 
 /// Target per-driver L2 working-set budget (~192 KiB for hash slots, keys, and accumulators,
 /// leaving headroom inside a 256 KiB+ L2 cache for input batches and scratch buffers).
-pub(super) const TARGET_LOCAL_L2_BYTES: usize = 192 * 1024;
+pub(crate) const TARGET_LOCAL_L2_BYTES: usize = 192 * 1024;
 
 /// Scatters batch row indices into per-partition buffers using the high bits of each row's hash,
 /// pinning null keys to partition 0 when single-column null routing is enabled.
-pub(super) fn scatter_partition_rows(
+pub(crate) fn scatter_partition_rows(
     part_rows: &mut [Vec<usize>],
     hash_buf: &[u64],
     active_indices: &[usize],
@@ -113,7 +113,7 @@ pub enum AdaptiveState<K: GroupKeyStore> {
 
 impl<K: GroupKeyStore> AdaptiveState<K> {
     /// Rejects a batch of `rows` before any table could exhaust its group IDs.
-    pub(super) fn check_group_capacity(
+    pub(crate) fn check_group_capacity(
         &self,
         rows: usize,
     ) -> exn::Result<(), crate::error::ExecError> {
@@ -192,7 +192,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    pub(super) fn new_local(cfg: &K::Config, specs: Arc<Vec<AggSpec>>) -> Self {
+    pub(crate) fn new_local(cfg: &K::Config, specs: Arc<Vec<AggSpec>>) -> Self {
         Self::Local {
             table: AggHashTable::with_config(cfg, specs, 64),
             hash_buf: Vec::new(),
@@ -201,7 +201,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    pub(super) fn has_groups(&self) -> bool {
+    pub(crate) fn has_groups(&self) -> bool {
         match self {
             Self::Local { table, .. } => table.num_groups > 0,
             Self::Partitioned { partitions, .. } => partitions.iter().any(|p| p.num_groups > 0),
@@ -378,13 +378,13 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    pub(super) fn finalize_all(
+    pub(crate) fn finalize_all(
         (states, mut charges): (Vec<Self>, Vec<MemoryReservation>),
         exec: &HashAggExec,
-        spill: Option<&super::spill::AggSpillCoordinator>,
+        spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
         num_drivers: usize,
         batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let pool = exec.memory_pool.as_ref();
         if states.is_empty() {
@@ -492,7 +492,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 }
 
-pub(in crate::operators) fn estimate_remaining_groups(
+pub(crate) fn estimate_remaining_groups(
     added: usize,
     first_rows: usize,
     remaining_rows: usize,
@@ -506,10 +506,7 @@ pub(in crate::operators) fn estimate_remaining_groups(
 }
 
 /// Keep the same base and donor order across local, partitioned and radix merges.
-pub(in crate::operators) fn take_largest<T>(
-    inputs: &mut Vec<T>,
-    group_count: impl Fn(&T) -> usize,
-) -> Option<T> {
+pub(crate) fn take_largest<T>(inputs: &mut Vec<T>, group_count: impl Fn(&T) -> usize) -> Option<T> {
     let (index, _) = inputs
         .iter()
         .enumerate()
@@ -523,7 +520,7 @@ fn merge_or_spill<K: GroupKeyStore>(
     base: &mut AggHashTable<K>,
     mut donor: AggHashTable<K>,
     charge: &mut MemoryReservation,
-    spill: Option<&super::spill::AggSpillCoordinator>,
+    spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
 ) -> exn::Result<bool, ExecError> {
     match base.merge_from(&mut donor, charge) {
         Ok(()) => Ok(false),
@@ -541,7 +538,7 @@ fn merge_or_spill<K: GroupKeyStore>(
 
 // Move private bytes to the task that owns them. Shared string slabs remain
 // pinned by the drivers until all partitions using their views have finished.
-pub(super) fn partition_charge<K: GroupKeyStore>(
+pub(crate) fn partition_charge<K: GroupKeyStore>(
     donors: &mut [MemoryReservation],
     tables: &[AggHashTable<K>],
     staged: usize,
@@ -591,7 +588,7 @@ pub enum DriverAggState {
     Utf8(AdaptiveState<Utf8KeyStore>),
     Row(AdaptiveState<RowKeyStore>),
 
-    Perfect(Box<super::perfect::PerfectAggState>),
+    Perfect(Box<crate::operators::hash_agg::perfect::PerfectAggState>),
     Radix(Box<shared::DriverRadixStage>),
 }
 

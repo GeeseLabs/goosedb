@@ -19,13 +19,13 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_vector::RowVector;
 
-use super::super::adaptive::AdaptiveState;
-use super::super::adaptive::DriverAggState;
-use super::super::shared;
-use super::super::slot::ColumnarAccs;
 use crate::MemoryReservation;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::adaptive::DriverAggState;
+use crate::operators::hash_agg::shared;
+use crate::operators::hash_agg::slot::ColumnarAccs;
 
 impl HashAggExec {
     pub fn finalize_parallel(
@@ -61,9 +61,9 @@ impl HashAggExec {
         inputs: (Vec<DriverAggState>, Vec<MemoryReservation>),
         num_drivers: usize,
         batch_size: usize,
-        sink: Option<super::super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
         pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
-        spill: Option<&super::super::spill::AggSpillCoordinator>,
+        spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let params = shared::RadixFinalizeParams {
             pool,
@@ -86,7 +86,7 @@ impl HashAggExec {
         driver_states: Vec<DriverAggState>,
         num_drivers: usize,
         batch_size: usize,
-        sink: Option<super::super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         self.finish_groups(
             driver_states,
@@ -103,9 +103,9 @@ impl HashAggExec {
         driver_states: Vec<DriverAggState>,
         num_drivers: usize,
         batch_size: usize,
-        sink: Option<super::super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
         pool: Option<&Arc<crate::MemoryPool>>,
-        spill: Option<&super::super::spill::AggSpillCoordinator>,
+        spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         self.finish_reserved_groups(
             (driver_states, Vec::new()),
@@ -122,9 +122,9 @@ impl HashAggExec {
         (driver_states, charges): (Vec<DriverAggState>, Vec<MemoryReservation>),
         num_drivers: usize,
         batch_size: usize,
-        sink: Option<super::super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
         pool: Option<&Arc<crate::MemoryPool>>,
-        spill: Option<&super::super::spill::AggSpillCoordinator>,
+        spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         if self.group_exprs.is_empty() {
             let mut merged = ColumnarAccs::new(Arc::clone(&self.agg_specs));
@@ -161,21 +161,23 @@ impl HashAggExec {
                 .all(|st| matches!(st, DriverAggState::Perfect(_)));
             let no_spill = spill.is_none_or(|s| !s.has_spilled());
             if all_perfect && no_spill {
-                let perfects: Vec<Box<super::super::perfect::PerfectAggState>> = driver_states
-                    .into_iter()
-                    .map(|st| match st {
-                        DriverAggState::Perfect(p) => p,
-                        _ => unreachable!(),
-                    })
-                    .collect();
+                let perfects: Vec<Box<crate::operators::hash_agg::perfect::PerfectAggState>> =
+                    driver_states
+                        .into_iter()
+                        .map(|st| match st {
+                            DriverAggState::Perfect(p) => p,
+                            _ => unreachable!(),
+                        })
+                        .collect();
                 let mut iter = perfects.iter().filter(|p| p.has_groups());
                 let compatible = match iter.next() {
                     None => true,
                     Some(first) => iter.all(|other| first.compatible_with(other)),
                 };
                 if compatible {
-                    let mut non_empty: Vec<Box<super::super::perfect::PerfectAggState>> =
-                        perfects.into_iter().filter(|p| p.has_groups()).collect();
+                    let mut non_empty: Vec<
+                        Box<crate::operators::hash_agg::perfect::PerfectAggState>,
+                    > = perfects.into_iter().filter(|p| p.has_groups()).collect();
                     if non_empty.is_empty() {
                         return Ok(vec![]);
                     }

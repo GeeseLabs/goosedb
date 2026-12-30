@@ -23,25 +23,25 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
-use super::super::NULL_ROW_SENTINEL;
-use super::super::filter::CompositeBloomFilter;
-use super::super::hash_u64;
-use super::super::lookup::EntryGeneric;
-use super::super::lookup::EntryU64;
-use super::super::lookup::EntryU128;
-use super::super::lookup::equal_value_with_nulls;
-use super::super::lookup::mix_directory_hash;
-use super::super::lookup::resolve_bucket_range;
-use super::super::lookup::salted_tag;
-use super::super::lookup_pack::hash_wide;
-use super::MatchRows;
-use super::ProbeEmitter;
 use crate::error::ExecError;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::filter::CompositeBloomFilter;
+use crate::operators::hash_join::hash_u64;
+use crate::operators::hash_join::lookup::EntryGeneric;
+use crate::operators::hash_join::lookup::EntryU64;
+use crate::operators::hash_join::lookup::EntryU128;
+use crate::operators::hash_join::lookup::equal_value_with_nulls;
+use crate::operators::hash_join::lookup::mix_directory_hash;
+use crate::operators::hash_join::lookup::resolve_bucket_range;
+use crate::operators::hash_join::lookup::salted_tag;
+use crate::operators::hash_join::lookup_pack::hash_wide;
+use crate::operators::hash_join::probe::MatchRows;
+use crate::operators::hash_join::probe::ProbeEmitter;
 
 /// Number of probe rows overlapped per split-phase block. 64 slots decouple
 /// hashing from directory loads so hardware out-of-order execution overlaps memory
 /// latency across architectures while keeping stack buffers in L1.
-pub(super) const PACKED_BLOCK_SIZE: usize = 64;
+pub(crate) const PACKED_BLOCK_SIZE: usize = 64;
 
 struct SaltedBlockOut<'a> {
     bloom_seen: u64,
@@ -82,7 +82,7 @@ impl MatchRows for SaltedU64Rows<'_> {
     }
 }
 
-pub(super) trait SaltedBlockSource {
+pub(crate) trait SaltedBlockSource {
     type Key: Copy + Default;
 
     fn directory(&self) -> &[u64];
@@ -145,12 +145,12 @@ impl SaltedBlockSource for SaltedU64Rows<'_> {
     }
 }
 
-pub(super) struct PackedU128Rows<'a> {
-    pub(super) entries: &'a [EntryU128],
-    pub(super) directory: &'a [u64],
-    pub(super) overflow: &'a [(u32, u32)],
-    pub(super) probe: &'a [u128],
-    pub(super) valid: Option<&'a Bitmap>,
+pub(crate) struct PackedU128Rows<'a> {
+    pub(crate) entries: &'a [EntryU128],
+    pub(crate) directory: &'a [u64],
+    pub(crate) overflow: &'a [(u32, u32)],
+    pub(crate) probe: &'a [u128],
+    pub(crate) valid: Option<&'a Bitmap>,
 }
 
 impl SaltedBlockSource for PackedU128Rows<'_> {
@@ -199,15 +199,15 @@ impl SaltedBlockSource for PackedU128Rows<'_> {
     }
 }
 
-pub(super) struct GenericSaltedRows<'a> {
-    pub(super) entries: &'a [EntryGeneric],
-    pub(super) directory: &'a [u64],
-    pub(super) overflow: &'a [(u32, u32)],
-    pub(super) probe_hashes: &'a [u64],
-    pub(super) probe_keys: &'a [FlatVector],
-    pub(super) build_keys: &'a [FlatVector],
-    pub(super) null_equals_null: &'a [bool],
-    pub(super) valid: Option<&'a Bitmap>,
+pub(crate) struct GenericSaltedRows<'a> {
+    pub(crate) entries: &'a [EntryGeneric],
+    pub(crate) directory: &'a [u64],
+    pub(crate) overflow: &'a [(u32, u32)],
+    pub(crate) probe_hashes: &'a [u64],
+    pub(crate) probe_keys: &'a [FlatVector],
+    pub(crate) build_keys: &'a [FlatVector],
+    pub(crate) null_equals_null: &'a [bool],
+    pub(crate) valid: Option<&'a Bitmap>,
 }
 
 impl SaltedBlockSource for GenericSaltedRows<'_> {
@@ -274,7 +274,7 @@ impl SaltedBlockSource for GenericSaltedRows<'_> {
 }
 
 impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> {
-    pub(super) fn probe_salted_block<S: SaltedBlockSource>(
+    pub(crate) fn probe_salted_block<S: SaltedBlockSource>(
         &mut self,
         src: &S,
         bloom: &CompositeBloomFilter,
@@ -502,11 +502,11 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     }
 
     #[inline]
-    pub(super) fn finish_wall(&self, t0: Instant) {
+    pub(crate) fn finish_wall(&self, t0: Instant) {
         self.finish_wall_ns(t0.elapsed().as_nanos() as u64);
     }
 
-    pub(super) fn finish_wall_ns(&self, total_ns: u64) {
+    pub(crate) fn finish_wall_ns(&self, total_ns: u64) {
         self.table
             .metrics
             .add_wall_ns(total_ns.saturating_sub(self.downstream_ns));

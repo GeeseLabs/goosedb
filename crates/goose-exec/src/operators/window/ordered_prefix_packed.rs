@@ -20,10 +20,10 @@ use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use parking_lot::Mutex;
 
-use super::PackedCol;
-use super::PreparedWindow;
-use super::frames;
 use crate::error::ExecError;
+use crate::operators::window::PackedCol;
+use crate::operators::window::PreparedWindow;
+use crate::operators::window::frames;
 use crate::operators::window::ordered_prefix::ExactAcc;
 use crate::operators::window::ordered_prefix::ExactSliceSpec;
 use crate::operators::window::ordered_prefix::PARALLEL_PREFIX_MIN_ROWS;
@@ -44,7 +44,7 @@ type PackedSlot = MaybeUninit<(u64, u32)>;
 
 /// Builds `(packed_key, row)` pairs in parallel while tracking key bounds, sortedness, and
 /// whether input row indices are already strictly ascending.
-pub(super) fn build_packed_one(
+pub(crate) fn build_packed_one(
     rows: &[u32],
     col: &PackedCol<'_>,
     workers: usize,
@@ -144,7 +144,7 @@ pub(super) fn build_packed_one(
 
 /// Sorts packed `(u64, u32)` pairs in ascending `(key, row)` order, reusing the shared
 /// parallel SWCB MSD+LSD radix sort from [`crate::operators::sort::radix`].
-pub(super) fn radix_sort_packed(
+pub(crate) fn radix_sort_packed(
     packed: Vec<(u64, u32)>,
     min_key: u64,
     max_key: u64,
@@ -161,7 +161,7 @@ pub(super) fn radix_sort_packed(
 /// Evaluates prefix-scannable window expressions directly over a sorted `&[(K, u32)]` partition
 /// into `cols`, skipping `Vec<Range<usize>>` peer materialization and parallelizing exact
 /// associative aggregates across `workers`.
-pub(super) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
+pub(crate) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
     packed: &[(K, u32)],
     prepared: &[PreparedWindow<'_>],
     specs: &[PrefixSpec],
@@ -469,12 +469,12 @@ pub(super) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
 }
 
 /// Returns `true` when `rows` is the identity permutation `[0, 1, ..., rows.len() - 1]`.
-pub(super) fn is_identity_order(rows: &[u32]) -> bool {
+pub(crate) fn is_identity_order(rows: &[u32]) -> bool {
     rows.iter().enumerate().all(|(i, &r)| r as usize == i)
 }
 
 /// Copies row indices out of a sorted packed slice in parallel for large partitions.
-pub(super) fn scatter_packed_rows<K: Copy + Send + Sync>(
+pub(crate) fn scatter_packed_rows<K: Copy + Send + Sync>(
     packed: &[(K, u32)],
     dst: &mut [u32],
     workers: usize,

@@ -20,9 +20,6 @@ use goose_vector::ColumnBuilder;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
-use super::segtree::ExtremumSegmentTree;
-use super::segtree::MomentsNode;
-pub use super::segtree::SlidingSegmentTree;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::error::ExecError;
@@ -41,6 +38,9 @@ use crate::operators::window::WindowExpr;
 use crate::operators::window::WindowFrame;
 use crate::operators::window::WindowFunc;
 use crate::operators::window::endpoint;
+use crate::operators::window::segtree::ExtremumSegmentTree;
+use crate::operators::window::segtree::MomentsNode;
+pub use crate::operators::window::segtree::SlidingSegmentTree;
 
 pub enum Output {
     Bool(MutableBitmap),
@@ -54,7 +54,7 @@ pub enum Output {
     Null(usize),
 }
 pub struct Column {
-    pub(super) values: Output,
+    pub(crate) values: Output,
     valid: Option<MutableBitmap>,
     len: usize,
     capacity: usize,
@@ -114,7 +114,7 @@ impl Column {
     /// dynamic `Output::Values` or per-partition frame scratch). When every
     /// window expression returns `false`, `execute_charged` can release raw
     /// input batches before hash/scatter without risking a lost-input retry.
-    pub(super) fn may_grow_memory(dt: &DataType, w: &PreparedWindow) -> bool {
+    pub(crate) fn may_grow_memory(dt: &DataType, w: &PreparedWindow) -> bool {
         if Self::uses_values_output(dt, w.expr) {
             return true;
         }
@@ -155,7 +155,7 @@ impl Column {
         }
         self.len += 1;
     }
-    pub(super) fn append_validity_chunks(
+    pub(crate) fn append_validity_chunks(
         &mut self,
         chunks: &[Option<goose_vector::Bitmap>],
         chunk_lens: &[usize],
@@ -174,7 +174,7 @@ impl Column {
         }
         self.len += total;
     }
-    pub(super) fn integer(&mut self, v: i64, valid: bool) {
+    pub(crate) fn integer(&mut self, v: i64, valid: bool) {
         if let Output::Int(b) = &mut self.values {
             b.push(v)
         } else {
@@ -182,7 +182,7 @@ impl Column {
         };
         self.present(valid);
     }
-    pub(super) fn float(&mut self, v: f64, valid: bool) {
+    pub(crate) fn float(&mut self, v: f64, valid: bool) {
         if let Output::Double(b) = &mut self.values {
             b.push(v)
         } else {
@@ -190,7 +190,7 @@ impl Column {
         };
         self.present(valid);
     }
-    pub(super) fn scalar(&mut self, v: ScalarValue) -> exn::Result<(), ExecError> {
+    pub(crate) fn scalar(&mut self, v: ScalarValue) -> exn::Result<(), ExecError> {
         let valid = !v.is_null();
         match (&mut self.values, v) {
             (Output::Bool(b), ScalarValue::Boolean(x)) => b.push(x),
@@ -409,7 +409,7 @@ impl SlidingNumericAcc {
 
     /// Keeps the current float sum but releases the values retained to remove
     /// them later. A frame that drops a value must then restart its fold.
-    pub(super) fn stop_retaining(&mut self) {
+    pub(crate) fn stop_retaining(&mut self) {
         self.float = FloatWindow {
             back_sum: self.float.sum(),
             unretained: true,
@@ -418,7 +418,7 @@ impl SlidingNumericAcc {
     }
 
     /// Whether float values can leave the frame without restarting it.
-    pub(super) fn removes_floats(&self) -> bool {
+    pub(crate) fn removes_floats(&self) -> bool {
         !self.float.unretained
     }
 
@@ -529,7 +529,7 @@ impl SlidingNumericAcc {
 /// Two monotonically advancing endpoints, shared by memory and spill. Each
 /// cursor reads at most one partition and stops before the next excluded key.
 #[derive(Default)]
-pub(super) struct FrameBounds {
+pub(crate) struct FrameBounds {
     positions: [usize; 2],
 }
 
@@ -719,7 +719,7 @@ fn compare_float_sum(terms: [f64; 3], n: u128, scale: i8) -> Ordering {
     carry.cmp(&0).then(remainder.cmp(&0))
 }
 
-pub(super) fn ntile_bucket(index: usize, total: usize, n: i64) -> exn::Result<i64, ExecError> {
+pub(crate) fn ntile_bucket(index: usize, total: usize, n: i64) -> exn::Result<i64, ExecError> {
     if n <= 0 {
         exn::bail!(ExecError::invalid_sql(
             "NTILE bucket count must be positive"
@@ -1177,7 +1177,7 @@ pub fn compute(
 // =============================================================================
 
 #[inline]
-pub(super) fn flat_value_as_f64(vals: &FlatVector, r: usize) -> Option<f64> {
+pub(crate) fn flat_value_as_f64(vals: &FlatVector, r: usize) -> Option<f64> {
     Some(match vals {
         FlatVector::Int8 { values, .. } => f64::from(values[r]),
         FlatVector::Int16 { values, .. } => f64::from(values[r]),

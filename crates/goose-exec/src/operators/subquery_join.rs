@@ -24,13 +24,6 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::exchange::CompiledKeys;
-use super::hash_join::lookup::KeyScratch;
-use super::hash_join::lookup::Lookup;
-use super::hash_join::lookup::LookupUse;
-use super::hash_join::lookup::Probe;
-use super::hash_join::lookup::equal_value;
-use super::hash_join::take_with_null_sentinel;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
@@ -39,6 +32,13 @@ use crate::expr_eval::eval_filter;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
+use crate::operators::exchange::CompiledKeys;
+use crate::operators::hash_join::lookup::KeyScratch;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::lookup::LookupUse;
+use crate::operators::hash_join::lookup::Probe;
+use crate::operators::hash_join::lookup::equal_value;
+use crate::operators::hash_join::take_with_null_sentinel;
 use crate::pool::MorselThreadPool;
 
 pub struct ResidualProjection<'a> {
@@ -137,7 +137,7 @@ pub struct Candidates<'a> {
 }
 
 impl<'a> Candidates<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         left: &'a RowVector,
         right: &'a RowVector,
         residual: Option<&'a ResidualProjection<'a>>,
@@ -176,7 +176,7 @@ impl<'a> Candidates<'a> {
         })
     }
 
-    pub(super) fn visit_qualifying(
+    pub(crate) fn visit_qualifying(
         &mut self,
         domain: &Probe<'_>,
         left_row: usize,
@@ -222,7 +222,7 @@ impl<'a> Candidates<'a> {
             .all(visit))
     }
 
-    pub(super) fn any(
+    pub(crate) fn any(
         &mut self,
         domain: &Probe<'_>,
         row: usize,
@@ -337,7 +337,7 @@ fn lookup_for(
         keys,
         rows,
         drivers,
-        super::hash_join::direct_memory_budget_from_pool(memory.as_ref()),
+        crate::operators::hash_join::direct_memory_budget_from_pool(memory.as_ref()),
         usage,
         fast_paths,
         |total| charge.try_resize(total.saturating_sub(key_bytes)),

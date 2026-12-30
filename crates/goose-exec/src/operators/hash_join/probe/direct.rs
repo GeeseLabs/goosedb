@@ -24,15 +24,15 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::super::DirectIntKey;
-use super::super::EMPTY_BUCKET;
-use super::super::HashJoinTable;
-use super::super::JoinProbeScratch;
-use super::super::NULL_ROW_SENTINEL;
-use super::super::ProbeSpec;
-use super::IntBitsetView;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_join::DirectIntKey;
+use crate::operators::hash_join::EMPTY_BUCKET;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinProbeScratch;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::ProbeSpec;
+use crate::operators::hash_join::probe::IntBitsetView;
 use crate::operators::hash_join::probe::ProbeEmitter;
 use crate::operators::hash_join::probe::residual_inputs;
 
@@ -156,7 +156,7 @@ fn probe_direct_slice<const LEFT: bool, const ANTI: bool, T: Copy + Into<i64>>(
 }
 
 impl HashJoinTable {
-    pub(super) fn probe_int_bitset<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
+    pub(crate) fn probe_int_bitset<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
         &self,
         probe_batch: &RowVector,
         (dkey, sel): (DirectIntKey<'_>, Option<&SelectivityVector>),
@@ -238,7 +238,7 @@ impl HashJoinTable {
         Ok(())
     }
 
-    pub(super) fn probe_direct_unique<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
+    pub(crate) fn probe_direct_unique<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
         &self,
         probe_batch: &RowVector,
         (dkey, sel): (DirectIntKey<'_>, Option<&SelectivityVector>),
@@ -279,7 +279,7 @@ impl HashJoinTable {
         Ok(())
     }
 
-    pub(super) fn probe_keyless_semi_anti_residual(
+    pub(crate) fn probe_keyless_semi_anti_residual(
         &self,
         (probe_batch, build_batch, flt): (&RowVector, &RowVector, &Expr),
         spec: &ProbeSpec<'_>,

@@ -28,10 +28,10 @@ use goose_ir::SortExpr;
 use goose_vector::SplitSortBounds;
 use parking_lot::Mutex;
 
-use super::compare_scalars_with_sort;
-use super::scalar_slice_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::sort::compare_scalars_with_sort;
+use crate::operators::sort::scalar_slice_bytes;
 
 /// One published cutoff value with the memory charged for it. Readers share it through an
 /// `Arc`, so the charge lasts until the last reader drops its copy, even after a tighter

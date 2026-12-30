@@ -18,7 +18,7 @@ use goose_ir::SortExpr;
 use goose_vector::FlatVector;
 use goose_vector::StringView;
 
-use super::MAX_KEY_BYTES;
+use crate::operators::sort::radix::MAX_KEY_BYTES;
 use crate::primitives::key_pack::fixed_bits;
 use crate::primitives::key_pack::order_tag;
 use crate::primitives::key_pack::write_ordered;

@@ -50,9 +50,9 @@ use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_view_bytes;
 pub struct I64KeyStore {
     key_type: DataType,
-    pub(in crate::operators) keys: Vec<i64>,
+    pub(crate) keys: Vec<i64>,
     index_origin: i64,
-    pub(in crate::operators) index: Vec<u32>,
+    pub(crate) index: Vec<u32>,
     next_index_check: usize,
     null_group: Option<u32>,
 }
@@ -96,7 +96,7 @@ impl I64KeyStore {
         }
     }
     #[inline]
-    pub(in crate::operators) fn index_slot(&self, key: i64) -> usize {
+    pub(crate) fn index_slot(&self, key: i64) -> usize {
         usize::try_from(key.wrapping_sub(self.index_origin) as u64).unwrap_or(usize::MAX)
     }
 
@@ -228,7 +228,7 @@ impl GroupKeyStore for I64KeyStore {
     }
 }
 
-pub(in crate::operators) fn integral_group_key(dt: &DataType) -> bool {
+pub(crate) fn integral_group_key(dt: &DataType) -> bool {
     dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
 }
 
@@ -266,7 +266,7 @@ pub fn integer_group_ids<K: Copy + Eq>(
 }
 
 impl I64AggTable {
-    pub(in crate::operators) fn probe_integer_batch(
+    pub(crate) fn probe_integer_batch(
         &mut self,
         flat: &FlatVector,
         hashes: Option<&[u64]>,
@@ -509,7 +509,7 @@ impl Utf8AggTable {
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert_view_with_base_paged(
+    pub(crate) fn find_or_insert_view_with_base_paged(
         &mut self,
         input: StringView,
         input_buffers: &[StringBuffer],
@@ -542,7 +542,7 @@ impl Utf8AggTable {
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
 
-    pub(in crate::operators) fn probe_utf8_batch(
+    pub(crate) fn probe_utf8_batch(
         &mut self,
         flat: &FlatVector,
         ctx: Utf8ProbeCtx<'_>,
@@ -624,25 +624,25 @@ impl Utf8AggTable {
 }
 
 /// Batch probing parameters for [`Utf8AggTable::probe_utf8_batch`].
-pub(in crate::operators) struct Utf8ProbeCtx<'a> {
-    pub(in crate::operators) hashes: &'a [u64],
-    pub(in crate::operators) selected: Option<&'a [usize]>,
-    pub(in crate::operators) check_nulls: bool,
-    pub(in crate::operators) headroom: usize,
-    pub(in crate::operators) active_partitions: usize,
+pub(crate) struct Utf8ProbeCtx<'a> {
+    pub(crate) hashes: &'a [u64],
+    pub(crate) selected: Option<&'a [usize]>,
+    pub(crate) check_nulls: bool,
+    pub(crate) headroom: usize,
+    pub(crate) active_partitions: usize,
 }
 
 // ---- RowKeyStore (multi-column + packed fixed-width fast path) -------------
 
 pub struct RowKeyStore {
-    pub(in super::super) dictionaries: [Weak<FlatVector>; 2],
-    pub(in super::super) pair_groups: Vec<u32>,
+    pub(crate) dictionaries: [Weak<FlatVector>; 2],
+    pub(crate) pair_groups: Vec<u32>,
     pub key_cols: Vec<StoredKeyCol>,
     pub row_store: Box<RowTupleStore>,
-    pub(in super::super) key_types: Vec<DataType>,
+    pub(crate) key_types: Vec<DataType>,
     pub compare_order: Vec<usize>,
     pub packed: Option<packed::Packed>,
-    pub(in crate::operators) batch_scratch: Option<packed::Packed>,
+    pub(crate) batch_scratch: Option<packed::Packed>,
 }
 
 impl RowKeyStore {
@@ -996,7 +996,7 @@ impl GenericAggTable {
     }
 
     #[inline]
-    pub(in super::super) fn ensure_row_store(&mut self) {
+    pub(crate) fn ensure_row_store(&mut self) {
         if self.num_groups > 0 && self.keys.row_store.len() < self.num_groups {
             self.keys
                 .row_store
@@ -1105,7 +1105,7 @@ impl GenericAggTable {
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert_key_cols_row(
+    pub(crate) fn find_or_insert_key_cols_row(
         &mut self,
         readers: &[KeyColReader<'_>],
         row: usize,
@@ -1129,9 +1129,9 @@ impl GenericAggTable {
     }
 
     #[inline(always)]
-    pub(in super::super) fn find_or_insert_row_prepared(
+    pub(crate) fn find_or_insert_row_prepared(
         &mut self,
-        prepared: &super::row_store::PreparedRowProbe<'_>,
+        prepared: &crate::operators::hash_agg::table::row_store::PreparedRowProbe<'_>,
         row: usize,
         hash: u64,
     ) -> u32 {
@@ -1164,7 +1164,7 @@ impl GenericAggTable {
     }
 
     #[inline]
-    pub(in super::super) fn insert_row_at(
+    pub(crate) fn insert_row_at(
         &mut self,
         slot: usize,
         readers: &[KeyColReader<'_>],
@@ -1178,7 +1178,7 @@ impl GenericAggTable {
     }
 
     #[inline]
-    pub(in super::super) fn insert_group_at(&mut self, slot: usize, hash: u64) -> u32 {
+    pub(crate) fn insert_group_at(&mut self, slot: usize, hash: u64) -> u32 {
         let gid = next_group_id(&mut self.num_groups);
         self.hashes.push(hash);
         self.accs.push_group();
@@ -1189,12 +1189,7 @@ impl GenericAggTable {
     }
 
     #[inline]
-    pub(in super::super) fn probe_slot(
-        &self,
-        readers: &[KeyColReader<'_>],
-        row: usize,
-        hash: u64,
-    ) -> usize {
+    pub(crate) fn probe_slot(&self, readers: &[KeyColReader<'_>], row: usize, hash: u64) -> usize {
         let mask = self.slots.len() - 1;
         let slot_key = Self::slot_key(hash);
         let (ids, tag) = Self::slot_bits(mask, slot_key);

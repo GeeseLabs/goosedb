@@ -33,9 +33,9 @@ pub use self::variance::add_variance;
 use self::variance::merge_centered_i64;
 pub use self::variance::merge_variance;
 pub use self::variance::nonnegative_variance;
-pub(super) use self::variance::weighted_product;
-pub(super) use self::wide_decimal::DecimalGroupCounts;
-pub(super) use self::wide_decimal::SMALL_DECIMAL_GROUPS;
+pub(crate) use self::variance::weighted_product;
+use self::wide_decimal::DecimalGroupCounts;
+use self::wide_decimal::SMALL_DECIMAL_GROUPS;
 use self::wide_decimal::SUM_OVERFLOW;
 use self::wide_decimal::SUM_VALID;
 pub use self::wide_decimal::WideDecimal;
@@ -44,10 +44,10 @@ use self::wide_decimal::add_sum;
 use self::wide_decimal::narrow_magnitude_bound;
 use self::wide_decimal::stage_decimal_pair;
 use self::wide_decimal::update_small_decimal_groups;
-use super::AggSpec;
-use super::DecimalAverage;
-use super::HashAggMode;
 use crate::error::ExecError;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::DecimalAverage;
+use crate::operators::hash_agg::HashAggMode;
 
 pub enum NumericAcc {
     DecimalSum {
@@ -289,7 +289,7 @@ impl NumericAcc {
         for_each_vec_field!(self, |v| v.push(Default::default()));
     }
 
-    pub(super) fn reserve(&mut self, extra: usize) {
+    pub(crate) fn reserve(&mut self, extra: usize) {
         for_each_vec_field!(self, |v| v.reserve(extra));
     }
 
@@ -514,7 +514,7 @@ impl NumericAcc {
         true
     }
 
-    pub(super) fn can_commit_small_deltas(
+    pub(crate) fn can_commit_small_deltas(
         &self,
         num_groups: usize,
         deltas: &[i128; SMALL_DECIMAL_GROUPS],
@@ -537,7 +537,7 @@ impl NumericAcc {
         }
     }
 
-    pub(super) fn commit_small_deltas(
+    pub(crate) fn commit_small_deltas(
         &mut self,
         num_groups: usize,
         deltas: &[i128; SMALL_DECIMAL_GROUPS],
@@ -956,8 +956,11 @@ impl NumericAcc {
                                 continue;
                             }
                             let count = non_negative_count(ns[r])?;
-                            sums[g] = sums[g]
-                                .wrapping_add(super::signed_sum_from_parts(lows[r], const_hi));
+                            sums[g] = sums[g].wrapping_add(
+                                crate::operators::hash_agg::signed_sum_from_parts(
+                                    lows[r], const_hi,
+                                ),
+                            );
                             counts[g] += count;
                         }
                     }
@@ -969,8 +972,9 @@ impl NumericAcc {
                                 continue;
                             };
                             let count = non_negative_count(n_val)?;
-                            sums[g] =
-                                sums[g].wrapping_add(super::signed_sum_from_parts(lo_val, hi_val));
+                            sums[g] = sums[g].wrapping_add(
+                                crate::operators::hash_agg::signed_sum_from_parts(lo_val, hi_val),
+                            );
                             counts[g] += count;
                         }
                     }

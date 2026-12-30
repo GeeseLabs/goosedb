@@ -20,15 +20,15 @@ use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_vector::FlatVector;
 
-use super::ordered_prefix;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::window::ordered_prefix;
 use crate::primitives::key_pack::KeyScalar;
 
 /// Maximum free pool headroom optional packed-order scratch must leave behind on bounded pools.
 const PACKED_SCRATCH_HEADROOM_MAX: usize = 8 * 1024 * 1024;
 
 /// Releases temporary packed-order scratch as soon as a partition finishes sorting/scanning.
-pub(super) struct PackedScratchGuard<'a>(&'a mut MemoryReservation);
+pub(crate) struct PackedScratchGuard<'a>(&'a mut MemoryReservation);
 
 impl Drop for PackedScratchGuard<'_> {
     fn drop(&mut self) {
@@ -38,7 +38,7 @@ impl Drop for PackedScratchGuard<'_> {
 
 /// Reserves optional packed-order scratch only if the bounded pool still retains headroom for
 /// concurrent workers and exchanges, releasing the charge as soon as the guard drops.
-pub(super) fn acquire_packed_scratch<'a>(
+pub(crate) fn acquire_packed_scratch<'a>(
     scratch: &'a mut MemoryReservation,
     bytes: usize,
 ) -> Option<PackedScratchGuard<'a>> {
@@ -77,7 +77,7 @@ impl<'a> PackedCol<'a> {
         Self::from_flat_values(v, asc)
     }
 
-    pub(super) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
+    pub(crate) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
         Some(match v {
             FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
             FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
@@ -115,13 +115,13 @@ impl<'a> PackedCol<'a> {
     }
 }
 
-pub(super) enum PackedOrder<'a> {
+pub(crate) enum PackedOrder<'a> {
     One(PackedCol<'a>),
     Two(PackedCol<'a>, PackedCol<'a>),
 }
 
 impl<'a> PackedOrder<'a> {
-    pub(super) fn try_new(keys: &'a [FlatVector], specs: &[goose_ir::SortExpr]) -> Option<Self> {
+    pub(crate) fn try_new(keys: &'a [FlatVector], specs: &[goose_ir::SortExpr]) -> Option<Self> {
         match (keys, specs) {
             ([v0], [s0]) => Some(Self::One(PackedCol::from_flat(v0, s0.asc)?)),
             ([v0, v1], [s0, s1]) => Some(Self::Two(
@@ -161,7 +161,7 @@ fn order_partition_packed<K: Copy + Ord + Send + Sync>(
         }
     }
     let slice = &mut packed[..len];
-    super::super::ordering::sort_row_indices(slice, workers, |a, b| a.cmp(b));
+    crate::operators::ordering::sort_row_indices(slice, workers, |a, b| a.cmp(b));
     peers.clear();
     let mut pos = 0;
     while pos < slice.len() {
@@ -183,16 +183,16 @@ fn order_partition_packed<K: Copy + Ord + Send + Sync>(
     len
 }
 
-pub(super) struct OrderPartitionOpts<'a> {
-    pub(super) first: &'a WindowExpr,
-    pub(super) bound_func: Option<WindowFunc>,
-    pub(super) limit: Option<usize>,
-    pub(super) packed: Option<&'a PackedOrder<'a>>,
-    pub(super) workers: usize,
-    pub(super) radix_sort: bool,
+pub(crate) struct OrderPartitionOpts<'a> {
+    pub(crate) first: &'a WindowExpr,
+    pub(crate) bound_func: Option<WindowFunc>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) packed: Option<&'a PackedOrder<'a>>,
+    pub(crate) workers: usize,
+    pub(crate) radix_sort: bool,
 }
 
-pub(super) fn order_partition(
+pub(crate) fn order_partition(
     rows: &mut [u32],
     opts: OrderPartitionOpts<'_>,
     compare: &(impl Fn(usize, usize) -> Ordering + Sync),
@@ -290,7 +290,7 @@ pub(super) fn order_partition(
     }
     let rows = &mut rows[..len];
     if !first.order_by.is_empty() || limit.is_some() {
-        super::super::ordering::sort_row_indices(rows, workers, total_order);
+        crate::operators::ordering::sort_row_indices(rows, workers, total_order);
     }
     peers.clear();
     let mut pos = 0;

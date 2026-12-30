@@ -34,7 +34,7 @@ fn scatter_by_ids(rows: Vec<u32>, ids: Vec<u32>, counts: Vec<u32>) -> (Vec<u32>,
     (grouped, offsets)
 }
 
-pub(super) fn is_single_int(keys: &[FlatVector]) -> bool {
+pub(crate) fn is_single_int(keys: &[FlatVector]) -> bool {
     matches!(keys, [single] if goose_vector::for_each_ord_int_flat!(single, |_, _| true, false))
 }
 

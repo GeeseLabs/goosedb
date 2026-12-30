@@ -14,8 +14,6 @@
 
 //! Typed SUM(DISTINCT) and AVG(DISTINCT) accumulator storage.
 
-use super::super::slot::AggSpec;
-use super::super::slot::finish_signed_sum;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggFunc;
 use crate::operators::hash_agg::DataType;
@@ -29,6 +27,8 @@ use crate::operators::hash_agg::count_distinct::FlatSetU32;
 use crate::operators::hash_agg::count_distinct::FlatSetU64;
 use crate::operators::hash_agg::count_distinct::FlatSetU128;
 use crate::operators::hash_agg::numeric::WideDecimal;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::finish_signed_sum;
 
 pub enum DistinctSums {
     SignedI32 {
@@ -682,7 +682,7 @@ impl DistinctSums {
             Self::SignedI32 { sums, has_val, .. } | Self::SignedI64 { sums, has_val, .. } => {
                 let sums = &sums[start..end];
                 let flags = &has_val[start..end];
-                let nulls = super::super::slot::build_validity_from_flags(flags);
+                let nulls = crate::operators::hash_agg::slot::build_validity_from_flags(flags);
                 if spec.output_type == DataType::Int32 {
                     let mut values = MutableBuffer::<i32>::with_capacity(len);
                     for (&sum, &flag) in sums.iter().zip(flags) {
@@ -715,7 +715,7 @@ impl DistinctSums {
             Self::UnsignedU32 { sums, has_val, .. } | Self::UnsignedU64 { sums, has_val, .. } => {
                 let sums = &sums[start..end];
                 let flags = &has_val[start..end];
-                let nulls = super::super::slot::build_validity_from_flags(flags);
+                let nulls = crate::operators::hash_agg::slot::build_validity_from_flags(flags);
                 let mut values = MutableBuffer::<u64>::with_capacity(len);
                 for (&sum, &flag) in sums.iter().zip(flags) {
                     values.push(if flag != 0 {
@@ -731,7 +731,9 @@ impl DistinctSums {
                 }))
             }
             Self::Float32 { sums, has_val, .. } | Self::Float64 { sums, has_val, .. } => {
-                let nulls = super::super::slot::build_validity_from_flags(&has_val[start..end]);
+                let nulls = crate::operators::hash_agg::slot::build_validity_from_flags(
+                    &has_val[start..end],
+                );
                 Ok(Vector::Flat(FlatVector::Float64 {
                     values: goose_vector::AlignedBuffer::from_slice(&sums[start..end]),
                     nulls,
@@ -743,7 +745,7 @@ impl DistinctSums {
                 };
                 let sums = &sums[start..end];
                 let flags = &has_val[start..end];
-                let nulls = super::super::slot::build_validity_from_flags(flags);
+                let nulls = crate::operators::hash_agg::slot::build_validity_from_flags(flags);
                 let mut values = MutableBuffer::<i128>::with_capacity(len);
                 for (sum, &flag) in sums.iter().zip(flags) {
                     if flag != 0 {

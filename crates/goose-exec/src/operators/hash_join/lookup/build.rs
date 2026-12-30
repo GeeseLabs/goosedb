@@ -25,25 +25,25 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use parking_lot::Mutex;
 
-use super::super::EMPTY_BUCKET;
-use super::super::PARALLEL_INIT_MIN_ELEMS;
-use super::super::alloc_empty_buckets;
-use super::super::filter::IntKeyChunk;
-use super::super::filter::IntKeySource;
-use super::super::filter::fill_exact_bitset_chunks;
-use super::super::hash_u64;
-#[cfg(feature = "test-utils")]
-use super::DEFAULT_MAX_DIRECT_BYTES;
-use super::Lookup;
-use super::Storage;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
+use crate::operators::hash_join::EMPTY_BUCKET;
+use crate::operators::hash_join::PARALLEL_INIT_MIN_ELEMS;
+use crate::operators::hash_join::alloc_empty_buckets;
+use crate::operators::hash_join::filter::IntKeyChunk;
+use crate::operators::hash_join::filter::IntKeySource;
+use crate::operators::hash_join::filter::fill_exact_bitset_chunks;
+use crate::operators::hash_join::hash_u64;
+#[cfg(feature = "test-utils")]
+use crate::operators::hash_join::lookup::DEFAULT_MAX_DIRECT_BYTES;
 use crate::operators::hash_join::lookup::EntryGeneric;
 use crate::operators::hash_join::lookup::EntryU64;
 use crate::operators::hash_join::lookup::EntryU128;
+use crate::operators::hash_join::lookup::Lookup;
 use crate::operators::hash_join::lookup::LookupUse;
 use crate::operators::hash_join::lookup::SaltedTable;
+use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::salted_bucket_count;
 use crate::operators::hash_join::lookup::salted_tag;
@@ -452,11 +452,7 @@ pub fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap
 
 /// Cap the bitmap by both the lookup budget and the cost of retaining raw keys.
 /// Compare in words before converting the inclusive domain to a byte count.
-pub(in super::super) fn existence_bitset_bytes(
-    span: u64,
-    valid: usize,
-    budget: usize,
-) -> Option<usize> {
+pub(crate) fn existence_bitset_bytes(span: u64, valid: usize, budget: usize) -> Option<usize> {
     let cap = budget
         .min(1024 * 1024 * 1024)
         .min(valid.saturating_mul(8).max(4096));
@@ -817,7 +813,7 @@ impl Lookup {
     }
 
     /// Builds for a caller that spills its input when `reserve` refuses the lookup.
-    pub(in super::super) fn build_spillable(
+    pub(crate) fn build_spillable(
         keys: Vec<FlatVector>,
         rows: usize,
         drivers: usize,

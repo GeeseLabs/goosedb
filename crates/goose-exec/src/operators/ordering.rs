@@ -389,7 +389,7 @@ pub fn compare_vector_row_to_scalar(
 // signed zeros are peers, and all NaNs compare equal and greater than +inf.
 pub type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
 
-pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) -> Compare<'_> {
+pub(crate) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) -> Compare<'_> {
     macro_rules! wrap {
         ($cmp:expr) => {{
             let compare = $cmp;

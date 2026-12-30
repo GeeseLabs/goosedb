@@ -27,14 +27,14 @@ use goose_ir::VariantBuilderExt;
 use goose_ir::VariantValue;
 use goose_ir::variant::VariantRef;
 
-use super::AggSpec;
-use super::filtered::Value;
-use super::moments::Moments;
-use super::ordered::ModeState;
-use super::ordered::OrderedCollection;
-use super::ordered::PercentileDiscState;
-use super::scalar_as_f64;
 use crate::error::ExecError;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::filtered::Value;
+use crate::operators::hash_agg::moments::Moments;
+use crate::operators::hash_agg::ordered::ModeState;
+use crate::operators::hash_agg::ordered::OrderedCollection;
+use crate::operators::hash_agg::ordered::PercentileDiscState;
+use crate::operators::hash_agg::scalar_as_f64;
 
 // The vector format uses 32-bit offsets for variable-width values.
 const MAX_VALUE_BYTES: usize = i32::MAX as usize;
@@ -182,7 +182,7 @@ impl ExtendedAgg {
         }
     }
 
-    pub(super) fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         let dynamic = match &self.state {
             State::Moments(_) => 0,
             State::Collection(c) => c.allocated(),
@@ -226,11 +226,11 @@ impl ExtendedAgg {
     }
 
     /// Returns true only when this accumulator requires per-row `order_keys` passed to `add_row`.
-    pub(super) fn needs_order_keys(&self) -> bool {
+    pub(crate) fn needs_order_keys(&self) -> bool {
         matches!(self.state, State::Collection(_))
     }
 
-    pub(super) fn add_ordered(
+    pub(crate) fn add_ordered(
         &mut self,
         value: ScalarValue,
         separator: Option<ScalarValue>,
@@ -262,13 +262,13 @@ impl ExtendedAgg {
     }
 
     /// Only these states can stop consuming already evaluated values.
-    pub(super) fn is_decided(&self) -> bool {
+    pub(crate) fn is_decided(&self) -> bool {
         matches!(&self.state, State::Value(Some(v)) if decided(self.func, v))
     }
 
     /// Unordered inputs are already evaluated. Borrow text and materialize a
     /// candidate only if it can still change this group's answer.
-    pub(super) fn add_input(
+    pub(crate) fn add_input(
         &mut self,
         value: &Value,
         extra: Option<&Value>,
@@ -375,13 +375,13 @@ impl ExtendedAgg {
             }
             State::Ordered(slot) => {
                 #[cfg(feature = "test-utils")]
-                super::filtered::arg_stats::record(|s| s.scalar_at += 1);
+                crate::operators::hash_agg::filtered::arg_stats::record(|s| s.scalar_at += 1);
                 let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
                     return;
                 };
                 if wins(self.func, slot, &order) {
                     #[cfg(feature = "test-utils")]
-                    super::filtered::arg_stats::record(|s| s.scalar_at += 1);
+                    crate::operators::hash_agg::filtered::arg_stats::record(|s| s.scalar_at += 1);
                     let value = value.scalar_at(row);
                     *slot = Some((value, order));
                 }
@@ -469,7 +469,7 @@ impl ExtendedAgg {
 
     /// The ordering key of the current ARG_MIN / ARG_MAX winner: `Some(None)`
     /// before any row qualifies, and None for every other aggregate.
-    pub(super) fn arg_order(&self) -> Option<Option<&ScalarValue>> {
+    pub(crate) fn arg_order(&self) -> Option<Option<&ScalarValue>> {
         match &self.state {
             State::Ordered(slot) => Some(slot.as_ref().map(|(_, order)| order)),
             _ => None,
@@ -479,7 +479,7 @@ impl ExtendedAgg {
     /// Replaces the ARG_MIN / ARG_MAX winner. The caller has checked that the
     /// ordering key is non-NULL and strictly beats the current one; the payload
     /// may be NULL and is retained as the winner's value.
-    pub(super) fn set_arg_winner(&mut self, value: ScalarValue, order: ScalarValue) {
+    pub(crate) fn set_arg_winner(&mut self, value: ScalarValue, order: ScalarValue) {
         debug_assert!(!order.is_null());
         let State::Ordered(slot) = &mut self.state else {
             unreachable!("ARG_MIN and ARG_MAX keep an ordered state")
@@ -1071,7 +1071,7 @@ impl ExtendedAgg {
 // Flip the sign bit for temporal values to keep every microsecond exact.
 const SIGN: u64 = 1 << 63;
 
-pub(super) fn quantile_sample(value: &ScalarValue) -> Option<u64> {
+pub(crate) fn quantile_sample(value: &ScalarValue) -> Option<u64> {
     match value {
         ScalarValue::Date32(days) => Some((i64::from(*days) as u64) ^ SIGN),
         ScalarValue::TimestampMicros(us) => Some((*us as u64) ^ SIGN),
@@ -1079,7 +1079,7 @@ pub(super) fn quantile_sample(value: &ScalarValue) -> Option<u64> {
     }
 }
 
-pub(super) fn quantile_result(dt: &DataType, lo: u64, hi: u64, fraction: f64) -> ScalarValue {
+pub(crate) fn quantile_result(dt: &DataType, lo: u64, hi: u64, fraction: f64) -> ScalarValue {
     // Temporal MEDIAN rounds a fractional day or microsecond toward the earlier instant.
     let midpoint = || (lo.midpoint(hi) ^ SIGN) as i64;
     match dt {
@@ -1092,7 +1092,7 @@ pub(super) fn quantile_result(dt: &DataType, lo: u64, hi: u64, fraction: f64) ->
     }
 }
 
-pub(super) fn quantile_index(count: usize, q: f64) -> (usize, usize, f64) {
+pub(crate) fn quantile_index(count: usize, q: f64) -> (usize, usize, f64) {
     let max = count.saturating_sub(1);
     let index = max as f64 * q.clamp(0.0, 1.0);
     let lo = (index.floor() as usize).min(max);
@@ -1109,7 +1109,7 @@ fn interpolate(lo: f64, hi: f64, fraction: f64) -> f64 {
     }
 }
 
-pub(super) fn value_bytes(value: &ScalarValue) -> usize {
+pub(crate) fn value_bytes(value: &ScalarValue) -> usize {
     match value {
         ScalarValue::Utf8(v) => v.capacity(),
         ScalarValue::Binary(v) => v.capacity(),

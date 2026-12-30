@@ -470,7 +470,7 @@ impl WindowStage<'_> {
     ) -> exn::Result<WindowOutput, ExecError> {
         execute_charged(
             (batches, input_bytes, drop_input_early),
-            &super::WindowBatchSpec {
+            &crate::operators::window::WindowBatchSpec {
                 input: &self.input_schema,
                 exprs: self.exprs,
                 limit: self.limit,
@@ -591,7 +591,7 @@ impl WindowStage<'_> {
                     config.num_drivers = 1;
                     execute_charged(
                         (&mut batches, loaded_bytes, true),
-                        &super::WindowBatchSpec {
+                        &crate::operators::window::WindowBatchSpec {
                             input: &self.input_schema,
                             exprs: self.exprs,
                             limit: self.limit,

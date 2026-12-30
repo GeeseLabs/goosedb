@@ -27,7 +27,6 @@ use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::runtime_filter::RangeBlock;
 use goose_vector::runtime_filter::probe_mask_for_hash;
 
-use super::lookup::Lookup;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::operators::hash_join::Arc;
@@ -37,6 +36,7 @@ use crate::operators::hash_join::FlatVector;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinType;
 use crate::operators::hash_join::lookup;
+use crate::operators::hash_join::lookup::Lookup;
 use crate::pool::MorselThreadPool;
 
 pub enum IntKeySource<'a> {
@@ -45,9 +45,9 @@ pub enum IntKeySource<'a> {
 }
 
 pub struct IntKeyChunk<'a> {
-    pub(super) source: IntKeySource<'a>,
-    pub(super) sel: Option<&'a SelectivityVector>,
-    pub(super) range: Range<usize>,
+    pub(crate) source: IntKeySource<'a>,
+    pub(crate) sel: Option<&'a SelectivityVector>,
+    pub(crate) range: Range<usize>,
 }
 
 impl<'a> IntKeyChunk<'a> {
@@ -156,7 +156,7 @@ fn scalar_as_int(value: &ScalarValue) -> Option<Option<i64>> {
 }
 
 #[inline]
-pub(super) fn visit_int_chunk(
+pub(crate) fn visit_int_chunk(
     chunk: &IntKeyChunk<'_>,
     narrow: bool,
     mut f: impl FnMut(i64) -> bool,
@@ -692,7 +692,7 @@ impl HashJoinTable {
         let bloom_bytes = BloomFilter::estimated_bytes(distinct);
         // A large, nearly full bitmap on an unfiltered build makes the probe decode its
         // key for little pruning. Keep compact exact filters when the Bloom does not fit.
-        let max_exact_bytes = if sel >= super::RF_MAX_SELECTIVITY
+        let max_exact_bytes = if sel >= crate::operators::hash_join::RF_MAX_SELECTIVITY
             && bloom_bytes > remaining
             && distinct as i128 * 4 >= (span + 1) * 3
         {
@@ -728,7 +728,9 @@ impl HashJoinTable {
                 .filter(|&v| !narrow || i32::try_from(v).is_ok())
         };
         if let Some(plan) = CompressedBitsetPlan::new(span, key.len(), distinct, max_exact_bytes)
-            .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
+            .filter(|plan| {
+                sel < crate::operators::hash_join::RF_MAX_SELECTIVITY && claim(plan.max_bytes())
+            })
         {
             let reserved = plan.max_bytes();
             let (chunks, parallel) = split_flat_chunks(key, self.drivers);
@@ -744,7 +746,9 @@ impl HashJoinTable {
         // A selective build can still reject ~90%+ of probe rows down to ~6 bits per
         // distinct key. When the default Bloom exceeds `remaining`, step down to the largest
         // power-of-two block count within budget as long as >= 6 bits/key remain.
-        let bloom_capacity = if bloom_bytes > remaining && sel < super::RF_MAX_SELECTIVITY {
+        let bloom_capacity = if bloom_bytes > remaining
+            && sel < crate::operators::hash_join::RF_MAX_SELECTIVITY
+        {
             let max_pow2_bytes = if remaining >= 8 {
                 1usize << remaining.ilog2()
             } else {
@@ -783,11 +787,13 @@ impl HashJoinTable {
                 let (chunks, parallel) = split_flat_chunks(key, self.drivers);
                 match fill_int_bloom_chunks(&chunks, (lo, hi), narrow, bloom_capacity, parallel) {
                     Some(bloom) => range.with_bloom(bloom),
-                    None => (sel < super::RF_MAX_SELECTIVITY).then_some(range),
+                    None => {
+                        (sel < crate::operators::hash_join::RF_MAX_SELECTIVITY).then_some(range)
+                    }
                 }
             }
         } else {
-            (sel < super::RF_MAX_SELECTIVITY).then_some(range)
+            (sel < crate::operators::hash_join::RF_MAX_SELECTIVITY).then_some(range)
         }
     }
 }

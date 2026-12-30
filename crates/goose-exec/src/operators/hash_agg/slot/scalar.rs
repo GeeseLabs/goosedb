@@ -20,16 +20,16 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::TableSet;
 
-use super::AggSpec;
-use super::scalar_as_f64;
-use super::scalar_as_i64;
-use super::scalar_heap_bytes;
-use super::signed_sum_scalar;
 use crate::error::ExecError;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::WideDecimal;
 use crate::operators::hash_agg::numeric::add_variance;
 use crate::operators::hash_agg::numeric::merge_variance;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::scalar_as_f64;
+use crate::operators::hash_agg::slot::scalar_as_i64;
+use crate::operators::hash_agg::slot::scalar_heap_bytes;
+use crate::operators::hash_agg::slot::signed_sum_scalar;
 
 /// Exact coefficient sum and count for a decimal average.
 #[derive(Clone, Debug)]
@@ -328,7 +328,7 @@ impl AggSlot {
 
     /// Adds one row of an extended aggregate together with its extra argument and the
     /// ORDER BY keys returned by [`AggSpec::ordering`].
-    pub(in crate::operators::hash_agg) fn add_row(
+    pub(crate) fn add_row(
         &mut self,
         value: ScalarValue,
         extra: Option<ScalarValue>,

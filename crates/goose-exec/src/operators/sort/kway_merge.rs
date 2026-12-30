@@ -28,14 +28,13 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 
-use super::SortPrograms;
-use super::merge_ranges as ranges;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::SortOutput;
+use crate::operators::sort::SortPrograms;
 use crate::operators::sort::merge::BatchRowBuilder;
 use crate::operators::sort::merge::FRAME_BYTES;
 use crate::operators::sort::merge::RunMinHeap;
@@ -43,6 +42,7 @@ use crate::operators::sort::merge::SortRunCursor;
 use crate::operators::sort::merge::check_sort_cancelled;
 use crate::operators::sort::merge::merge_layout;
 use crate::operators::sort::merge::try_resize_with_arbiter;
+use crate::operators::sort::merge_ranges as ranges;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -290,7 +290,7 @@ impl SpillFileReader for RankedReader {
     }
 }
 
-pub(super) fn merge_passes(
+pub(crate) fn merge_passes(
     runs: Vec<Box<dyn SpillFileReader>>,
     fan: usize,
     drivers: usize,

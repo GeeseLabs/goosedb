@@ -45,7 +45,7 @@ use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_variant;
 use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::operators::row_layout::PagedRowGeometry;
-pub(super) use crate::operators::row_layout::RowColKind as RowKeyKind;
+pub(crate) use crate::operators::row_layout::RowColKind as RowKeyKind;
 use crate::operators::row_layout::read_fixed_word;
 use crate::operators::row_layout::read_string_view_at as read_view;
 use crate::operators::row_layout::write_fixed_word;
@@ -57,24 +57,24 @@ use crate::primitives::tuple_arena::set_bit as set_null_bit;
 use crate::primitives::tuple_arena::write_bit;
 
 #[derive(Clone, Debug)]
-pub(super) struct RowTupleLayout {
-    pub(super) kinds: Vec<RowKeyKind>,
-    pub(super) col_offsets: Vec<usize>,
+pub(crate) struct RowTupleLayout {
+    pub(crate) kinds: Vec<RowKeyKind>,
+    pub(crate) col_offsets: Vec<usize>,
     /// Columns ordered fixed-first, matching the physical slot layout.
-    pub(super) fixed_cols: Vec<usize>,
-    pub(super) var_cols: Vec<usize>,
+    pub(crate) fixed_cols: Vec<usize>,
+    pub(crate) var_cols: Vec<usize>,
     /// Byte offset where variable-length `StringView` slots begin.
     /// `row[..var_start]` holds the null bitmap and all fixed fields contiguously.
-    pub(super) var_start: usize,
-    pub(super) row_width: usize,
-    pub(super) rows_per_page: usize,
-    pub(super) page_shift: u32,
-    pub(super) page_mask: usize,
-    pub(super) has_var_cols: bool,
+    pub(crate) var_start: usize,
+    pub(crate) row_width: usize,
+    pub(crate) rows_per_page: usize,
+    pub(crate) page_shift: u32,
+    pub(crate) page_mask: usize,
+    pub(crate) has_var_cols: bool,
 }
 
 impl RowTupleLayout {
-    pub(super) fn new(key_types: &[DataType]) -> Self {
+    pub(crate) fn new(key_types: &[DataType]) -> Self {
         let num_cols = key_types.len();
         let null_bytes = bitmap_bytes(num_cols);
         let kinds: Vec<RowKeyKind> = key_types.iter().map(RowKeyKind::from_data_type).collect();
@@ -151,15 +151,15 @@ enum FastCol<'a> {
 
 const MAX_INLINE_COLS: usize = 8;
 
-pub(in super::super) struct PreparedRowProbe<'a> {
+pub(crate) struct PreparedRowProbe<'a> {
     inline: [FastCol<'a>; MAX_INLINE_COLS],
     len: usize,
     overflow: Vec<FastCol<'a>>,
-    pub(in super::super) readers: &'a [KeyColReader<'a>],
+    pub(crate) readers: &'a [KeyColReader<'a>],
 }
 
 impl<'a> PreparedRowProbe<'a> {
-    pub(in super::super) fn new(store: &RowTupleStore, readers: &'a [KeyColReader<'a>]) -> Self {
+    pub(crate) fn new(store: &RowTupleStore, readers: &'a [KeyColReader<'a>]) -> Self {
         let mut inline = [FastCol::Empty; MAX_INLINE_COLS];
         let mut overflow = Vec::new();
         let mut len = 0usize;
@@ -356,16 +356,16 @@ struct AdoptedBase {
 
 /// Paged row-major store for multi-column and variable-length grouping keys.
 pub struct RowTupleStore {
-    pub(super) layout: RowTupleLayout,
-    pub(super) pages: Vec<Vec<u8>>,
-    pub(super) len: usize,
-    pub(super) col_has_null: Vec<bool>,
+    pub(crate) layout: RowTupleLayout,
+    pub(crate) pages: Vec<Vec<u8>>,
+    pub(crate) len: usize,
+    pub(crate) col_has_null: Vec<bool>,
     pub var_arena: StringArena,
     adopted_bases: Vec<Option<AdoptedBase>>,
 }
 
 impl RowTupleStore {
-    pub(super) fn new(key_types: &[DataType]) -> Self {
+    pub(crate) fn new(key_types: &[DataType]) -> Self {
         let layout = RowTupleLayout::new(key_types);
         let n = key_types.len();
         Self {
@@ -389,13 +389,13 @@ impl RowTupleStore {
     }
 
     #[inline(always)]
-    pub(super) fn row_bytes(&self, gid: usize) -> &[u8] {
+    pub(crate) fn row_bytes(&self, gid: usize) -> &[u8] {
         let page = gid >> self.layout.page_shift;
         let off = (gid & self.layout.page_mask) * self.layout.row_width;
         &self.pages[page][off..off + self.layout.row_width]
     }
 
-    pub(super) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
+    pub(crate) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
         let layout_bytes = self
             .layout
             .kinds
@@ -427,11 +427,11 @@ impl RowTupleStore {
     }
 
     #[inline]
-    pub(super) fn clear_adopted_bases(&mut self) {
+    pub(crate) fn clear_adopted_bases(&mut self) {
         self.adopted_bases.fill(None);
     }
 
-    pub(super) fn reserve(&mut self, extra: usize) {
+    pub(crate) fn reserve(&mut self, extra: usize) {
         if extra == 0 {
             return;
         }
@@ -483,7 +483,7 @@ impl RowTupleStore {
         &mut page[off..off + rw]
     }
 
-    pub(super) fn prepare_batch_readers(
+    pub(crate) fn prepare_batch_readers(
         &mut self,
         readers: &[KeyColReader<'_>],
         headroom: usize,
@@ -555,7 +555,7 @@ impl RowTupleStore {
     /// Column-wise monomorphized verification over a block of L1-resident row-slot pointers:
     /// eliminates per-row enum dispatch while reading every column of each candidate from its
     /// single contiguous row slot.
-    pub(in super::super) fn verify_block(
+    pub(crate) fn verify_block(
         &self,
         groups: &mut [u32],
         rows: &[usize],
@@ -663,7 +663,7 @@ impl RowTupleStore {
 
     /// Single-cache-line check verifying every key column against `prepared`.
     #[inline(always)]
-    pub(in super::super) fn eq_prepared(
+    pub(crate) fn eq_prepared(
         &self,
         gid: usize,
         prepared: &PreparedRowProbe<'_>,
@@ -684,12 +684,7 @@ impl RowTupleStore {
     }
 
     #[inline(always)]
-    pub(in super::super) fn eq_readers(
-        &self,
-        gid: usize,
-        readers: &[KeyColReader<'_>],
-        row: usize,
-    ) -> bool {
+    pub(crate) fn eq_readers(&self, gid: usize, readers: &[KeyColReader<'_>], row: usize) -> bool {
         let slot = self.row_bytes(gid);
         for &col in &self.layout.fixed_cols {
             let stored_null = is_null_bit(slot, col);
@@ -721,7 +716,7 @@ impl RowTupleStore {
         true
     }
 
-    pub(super) fn equals_input(&self, gid: usize, columns: &[Vector], row: usize) -> bool {
+    pub(crate) fn equals_input(&self, gid: usize, columns: &[Vector], row: usize) -> bool {
         let slot = self.row_bytes(gid);
         for &col in &self.layout.fixed_cols {
             let (reader, pos) = KeyColReader::cell(&columns[col], row);
@@ -756,7 +751,7 @@ impl RowTupleStore {
     }
 
     #[inline]
-    pub(super) fn push_from_readers(
+    pub(crate) fn push_from_readers(
         &mut self,
         readers: &[KeyColReader<'_>],
         row: usize,
@@ -870,7 +865,7 @@ impl RowTupleStore {
     }
 
     #[inline(always)]
-    pub(super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
+    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         let a = self.row_bytes(gid);
         let b = other.row_bytes(o_gid);
         if !self.layout.has_var_cols {
@@ -911,7 +906,7 @@ impl RowTupleStore {
     }
 
     #[inline]
-    pub(super) fn push_from_stored(
+    pub(crate) fn push_from_stored(
         &mut self,
         other: &Self,
         o_gid: usize,
@@ -947,7 +942,7 @@ impl RowTupleStore {
 
     /// Backfills `RowTupleStore` from columnar `key_cols` when a table transitions from
     /// packed fixed-width mode into general row-major mode.
-    pub(super) fn backfill_from_key_cols(&mut self, key_cols: &mut [StoredKeyCol], count: usize) {
+    pub(crate) fn backfill_from_key_cols(&mut self, key_cols: &mut [StoredKeyCol], count: usize) {
         self.adopted_bases.fill(None);
         if self.len >= count {
             return;
@@ -1033,7 +1028,7 @@ impl RowTupleStore {
         Ok(())
     }
 
-    pub(super) fn emit_slice(
+    pub(crate) fn emit_slice(
         &self,
         start: usize,
         len: usize,

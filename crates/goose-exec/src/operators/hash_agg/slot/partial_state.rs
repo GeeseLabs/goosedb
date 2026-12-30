@@ -27,12 +27,12 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::AggSpec;
-use super::DecimalAverage;
-use super::finish_signed_sum;
-use super::signed_sum_from_parts;
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::WideDecimal;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::DecimalAverage;
+use crate::operators::hash_agg::slot::finish_signed_sum;
+use crate::operators::hash_agg::slot::signed_sum_from_parts;
 
 impl AggSpec {
     /// Number of flat state columns produced in `HashAggMode::Partial` for this spec.

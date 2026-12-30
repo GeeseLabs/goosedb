@@ -35,17 +35,17 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::adaptive::AdaptiveState;
-use super::packed;
-use super::slot::AggSpec;
-use super::slot::ColumnarAccs;
-use super::slot::HashAggMode;
-use super::table::KeyColReader;
-use super::table::ResolvedKeyVec;
-use super::table::RowKeyStore;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::ColumnarAccs;
+use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::ResolvedKeyVec;
+use crate::operators::hash_agg::table::RowKeyStore;
 use crate::primitives::key_pack::KeyScalar;
 
 /// Maximum joint domain size (including per-column NULL slots) eligible for direct-indexed
@@ -246,7 +246,7 @@ fn static_int_col(dt: &DataType, bound: Option<(i128, i128)>) -> Option<PerfectK
 /// Sentinel returned when a batch contains an out-of-range value or incompatible dictionary,
 /// signaling a lossless upgrade to `AdaptiveState<RowKeyStore>`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct OutOfRange;
+pub(crate) struct OutOfRange;
 
 /// Per-driver direct-indexed perfect hash aggregation state.
 pub struct PerfectAggState {
@@ -307,7 +307,7 @@ impl PerfectAggState {
     }
 
     /// Both arrays stay live through the update, even for a single repeated key.
-    pub(super) fn reserve_probe(
+    pub(crate) fn reserve_probe(
         &mut self,
         rows: usize,
         retained: &mut MemoryReservation,
@@ -328,7 +328,7 @@ impl PerfectAggState {
 
     /// Release probe scratch buffers and shrink `retained` back to the persistent state footprint
     /// so a denied batch does not starve smaller binary-split retries.
-    pub(super) fn release_probe(&mut self, retained: &mut MemoryReservation) {
+    pub(crate) fn release_probe(&mut self, retained: &mut MemoryReservation) {
         self.slots_buf = Vec::new();
         self.gids_buf = Vec::new();
         let target = self.approx_memory_bytes();
@@ -342,7 +342,7 @@ impl PerfectAggState {
     /// mixed-radix slot indices `0..domain_size`. Does not commit groups or update
     /// accumulators, so callers can safely upgrade to `RowKeyStore` or deny the batch
     /// under memory pressure before any state change.
-    pub(super) fn try_pack_slots(
+    pub(crate) fn try_pack_slots(
         &mut self,
         key_vecs: &[Vector],
         active_indices: &[usize],
@@ -393,7 +393,7 @@ impl PerfectAggState {
     }
 
     /// Upper bound on total retained bytes after committing the currently packed `slots_buf`.
-    pub(super) fn estimated_bytes_after_packed_slots(&self, est_entry_bytes: usize) -> usize {
+    pub(crate) fn estimated_bytes_after_packed_slots(&self, est_entry_bytes: usize) -> usize {
         let remaining_cap = self
             .spec
             .domain_size
@@ -410,7 +410,7 @@ impl PerfectAggState {
 
     /// Phase 2: commits previously packed `self.slots_buf` into `slot_to_gid`, `present_slots`,
     /// `accs`, and `gids_buf`.
-    pub(super) fn commit_packed_slots(&mut self) {
+    pub(crate) fn commit_packed_slots(&mut self) {
         let active_n = self.slots_buf.len();
         self.gids_buf.clear();
         if active_n == 0 {
@@ -434,7 +434,7 @@ impl PerfectAggState {
     /// `self.slots_buf` and committing slot-to-gid mappings. If any value falls outside static
     /// bounds or carries a different dictionary instance, returns `Err(OutOfRange)` before
     /// mutating `slot_to_gid`, `present_slots`, or `accs`.
-    pub(super) fn try_probe_batch(
+    pub(crate) fn try_probe_batch(
         &mut self,
         key_vecs: &[Vector],
         active_indices: &[usize],
@@ -542,12 +542,12 @@ impl PerfectAggState {
         self.emit_final_batches(output_schema, mode, batch_size, None)
     }
 
-    pub(super) fn emit_final_batches(
+    pub(crate) fn emit_final_batches(
         &self,
         output_schema: &Arc<Schema>,
         mode: &HashAggMode,
         batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let total = self.present_slots.len();
         if total == 0 {
@@ -617,9 +617,10 @@ impl PerfectAggState {
             }
             packed::Packed::batch(std::slice::from_ref(table), &readers, num_groups, None)
         };
-        table
-            .keys
-            .prepare_batch_readers(&readers, super::table::StringArena::headroom(memory_pool));
+        table.keys.prepare_batch_readers(
+            &readers,
+            crate::operators::hash_agg::table::StringArena::headroom(memory_pool),
+        );
         gids_buf.clear();
         gids_buf.reserve(num_groups);
         table.probe_batch(packed_batch.as_ref(), &readers, hash_buf, &[], gids_buf);

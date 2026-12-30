@@ -207,7 +207,7 @@ fn i64_slice_enc(values: &[i64], nulls: Option<&Bitmap>) -> IntEnc {
 }
 
 #[inline]
-pub(super) fn int_enc_from_bits(or_bits: u64, i32_ok: bool) -> IntEnc {
+pub(crate) fn int_enc_from_bits(or_bits: u64, i32_ok: bool) -> IntEnc {
     if or_bits < (1u64 << 8) {
         IntEnc::U8
     } else if or_bits < (1u64 << 16) {
@@ -222,18 +222,18 @@ pub(super) fn int_enc_from_bits(or_bits: u64, i32_ok: bool) -> IntEnc {
 }
 
 #[inline]
-pub(super) fn i64_scalar_enc(v: i64) -> IntEnc {
+pub(crate) fn i64_scalar_enc(v: i64) -> IntEnc {
     int_enc_from_bits(v as u64, (v as i32 as i64) == v)
 }
 
 #[inline]
-pub(super) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
+pub(crate) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
     a.max(b)
 }
 
 // Three bytes and their length fit in 26 bits. Normalize unused inline
 // padding so equal strings or binary values have one packed representation.
-pub(super) fn inline_word(view: goose_vector::StringView) -> u32 {
+pub(crate) fn inline_word(view: goose_vector::StringView) -> u32 {
     let mask = (1 << (view.len * 8)) - 1;
     (view.len << 24) | (view.prefix_u32_le() & mask)
 }
@@ -645,7 +645,7 @@ impl Packed {
             + for_each_words!(&self.words, |w| words_bytes(w))
     }
 
-    pub(in crate::operators) fn empty_static(layout: Layout) -> Self {
+    pub(crate) fn empty_static(layout: Layout) -> Self {
         Self::empty(layout)
     }
 
@@ -674,10 +674,10 @@ impl Packed {
         }
         for_each_words!(&mut self.words, |v| append(v, &self.layout, n, readers));
     }
-    pub(in crate::operators) fn compatible(&self, other: &Self) -> bool {
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
         self.layout == other.layout
     }
-    pub(super) fn empty_like(&self) -> Self {
+    pub(crate) fn empty_like(&self) -> Self {
         Self::empty(self.layout.clone())
     }
     pub fn len(&self) -> usize {
@@ -687,14 +687,14 @@ impl Packed {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub(super) fn reserve(&mut self, extra: usize) {
+    pub(crate) fn reserve(&mut self, extra: usize) {
         for_each_words!(&mut self.words, |w| w.reserve(extra));
     }
-    pub(in crate::operators) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
+    pub(crate) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
         for_each_words_pair!(&self.words, &other.words, |a, b| a[i] == b[j])
     }
 
-    pub(super) fn push_from(&mut self, other: &Self, i: usize) {
+    pub(crate) fn push_from(&mut self, other: &Self, i: usize) {
         for_each_words_pair!(&mut self.words, &other.words, |a, b| a.push(b[i]));
     }
     fn reuse_or_empty(layout: Layout, words: Option<Words>) -> Self {
@@ -751,7 +751,7 @@ pub fn fill_static_hashes(types: &[DataType], key_vecs: &[Vector], hashes: &mut 
     fill_static_hashes_with_scratch(types, key_vecs, hashes, &mut scratch)
 }
 
-pub(super) fn fill_static_hashes_with_scratch(
+pub(crate) fn fill_static_hashes_with_scratch(
     types: &[DataType],
     key_vecs: &[Vector],
     hashes: &mut Vec<u64>,
@@ -938,7 +938,12 @@ impl GenericAggTable {
                 } => {
                     views.reserve(words.len());
                     for key in words {
-                        super::table::push_null_flag(nulls, has_null, views.len(), key.is_none());
+                        crate::operators::hash_agg::table::push_null_flag(
+                            nulls,
+                            has_null,
+                            views.len(),
+                            key.is_none(),
+                        );
                         let v = key.unwrap_or_default() as u32;
                         views.push(goose_vector::StringView::new_inline(
                             &v.to_le_bytes()[..(v >> 24) as usize],

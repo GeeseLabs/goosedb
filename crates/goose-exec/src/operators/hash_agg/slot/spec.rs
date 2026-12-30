@@ -115,10 +115,7 @@ impl AggSpec {
         }
     }
 
-    pub(in crate::operators::hash_agg) fn supports_radix_staging(
-        &self,
-        merging_partials: bool,
-    ) -> bool {
+    pub(crate) fn supports_radix_staging(&self, merging_partials: bool) -> bool {
         let caps = self.capabilities();
         if merging_partials {
             caps.radix_stage_final
@@ -132,7 +129,7 @@ impl AggSpec {
     }
 
     /// Once values have been deduplicated, replay uses ordinary aggregate state.
-    pub(in crate::operators::hash_agg) fn after_dedup(&self) -> Self {
+    pub(crate) fn after_dedup(&self) -> Self {
         Self {
             distinct: false,
             wide_decimal_sum: Self::needs_wide_sum(self.func, &self.input_type),
@@ -141,7 +138,7 @@ impl AggSpec {
     }
 
     /// Sort keys that determine this aggregate's result. Other aggregates ignore ORDER BY.
-    pub(in crate::operators::hash_agg) fn ordering(&self) -> &[goose_ir::SortExpr] {
+    pub(crate) fn ordering(&self) -> &[goose_ir::SortExpr] {
         if self.func.accepts_order_by() {
             &self.order_by
         } else {
@@ -362,7 +359,7 @@ impl AggSpec {
         Ok(())
     }
 
-    pub(in crate::operators::hash_agg) fn hll_precision(&self) -> u8 {
+    pub(crate) fn hll_precision(&self) -> u8 {
         match &self.extra_arg {
             Some(Expr::Literal(ScalarValue::Float64(error))) => {
                 goose_function::aggr::approx_distinct_precision(*error)
@@ -418,7 +415,7 @@ impl AggSpec {
         }
     }
 
-    pub(in crate::operators::hash_agg) fn quantiles(&self) -> Option<Vec<f64>> {
+    pub(crate) fn quantiles(&self) -> Option<Vec<f64>> {
         match self.func {
             AggFunc::ApproxPercentile => self.quantile().map(|q| vec![q]),
             AggFunc::ApproxQuantiles => match &self.extra_arg {
@@ -438,7 +435,7 @@ impl AggSpec {
         }
     }
 
-    pub(super) fn is_int_avg_input(dt: &DataType) -> bool {
+    pub(crate) fn is_int_avg_input(dt: &DataType) -> bool {
         matches!(
             dt,
             DataType::Int8

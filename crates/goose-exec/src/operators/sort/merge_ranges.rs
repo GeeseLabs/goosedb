@@ -24,14 +24,14 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 
-use super::merge::MergeGroupSpec;
-use super::merge::check_sort_cancelled;
-use super::merge::compare_flat_rows;
-use super::merge::merge_run_group_into_sink;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::operators::sort::merge::MergeGroupSpec;
+use crate::operators::sort::merge::check_sort_cancelled;
+use crate::operators::sort::merge::compare_flat_rows;
+use crate::operators::sort::merge::merge_run_group_into_sink;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -41,14 +41,14 @@ use crate::spill_buffer::spill_decode_scratch;
 type Position = (usize, usize);
 
 #[derive(Clone)]
-pub(super) struct RangeReader {
+pub(crate) struct RangeReader {
     source: Arc<dyn SpillFileReader>,
     start: Position,
     end: Position,
 }
 
 impl RangeReader {
-    pub(super) fn full(reader: Box<dyn SpillFileReader>) -> Self {
+    pub(crate) fn full(reader: Box<dyn SpillFileReader>) -> Self {
         Self {
             start: (0, 0),
             end: (reader.num_batches(), 0),
