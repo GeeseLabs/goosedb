@@ -25,6 +25,7 @@ use goose_ir::binary;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_vector::Bitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -186,6 +187,74 @@ fn shared_decimal_widening_keeps_selection_and_division_compacts() {
     let empty_selected = invalid.process(zero_active).unwrap();
     assert_eq!(empty_selected.num_rows, 0);
     assert_eq!(empty_selected.schema, out_schema);
+}
+
+#[test]
+fn dense_arithmetic_preserves_output_types_and_fits_the_lane_budget() {
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Arc::new(Schema::from_fields([Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    for n in [4095usize, 4096, 4097] {
+        let values = (0..n)
+            .map(|row| ScalarValue::Int64(row as i64))
+            .collect::<Vec<_>>();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+        )
+        .unwrap();
+        // The literal needs no buffer. Only x + 1 needs data and validity.
+        let bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
+            + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+        for ty in [DataType::Int64, DataType::Utf8] {
+            let output = Schema::from_fields([
+                Field::new("next", DataType::Int64, false),
+                Field::nullable("empty", ty.clone()),
+            ]);
+            let op = ProjectOp::new_compiled(
+                vec![
+                    col("x") + lit(1i64),
+                    lit(ScalarValue::Null(DataType::Int64)),
+                ],
+                &schema,
+                Arc::new(output),
+                OperatorMetrics::new_arc(),
+            );
+            // At 4,096 rows both paths need the entire data and validity budget.
+            // For other sizes the kernel may release unused validity storage.
+            for limit in (n == 4096)
+                .then_some(bytes - 1)
+                .into_iter()
+                .chain([bytes, bytes * 2])
+            {
+                let pool = goose_exec::MemoryPool::new(limit);
+                let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
+                let result = op.process(batch.clone());
+                if limit < bytes {
+                    assert_eq!(
+                        result.unwrap_err().code,
+                        goose_ir::ErrorCode::MemoryLimitExceeded
+                    );
+                    assert_eq!(pool.reserved_bytes(), 0);
+                } else {
+                    let out = result.unwrap();
+                    assert_eq!(
+                        out.column(0).get_scalar(n - 1),
+                        ScalarValue::Int64(n as i64)
+                    );
+                    assert_eq!(out.column(1).get_scalar(0), ScalarValue::Null(ty.clone()));
+                }
+                drop(scope);
+                assert_eq!(pool.reserved_bytes(), 0);
+            }
+        }
+    }
 }
 
 #[test]

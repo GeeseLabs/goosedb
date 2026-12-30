@@ -93,7 +93,11 @@ impl ProjectOp {
         let lane = self.lane_project.get_or_init(|| {
             LaneProjectEval::try_compile(compiled?, Arc::clone(&batch.schema), &self.output_schema)
         });
-        let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
+        let prefer_columns = lane
+            .as_ref()
+            .is_some_and(|lp| lp.prefers_whole_columns(&batch));
+        let try_lanes = || lane.as_ref()?.try_eval(&batch);
+        let cols = if !prefer_columns && let Some(result) = try_lanes() {
             result?
         } else if let Some(program) =
             compiled.filter(|program| program.matches_batch_schema(&batch))
@@ -104,6 +108,13 @@ impl ProjectOp {
             // the compacted active rows so dead-lane errors never leak.
             match program.eval_checked_active(&batch, batch.selection.as_ref()) {
                 Ok(cols) => cols,
+                Err(err)
+                    if prefer_columns && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
+                {
+                    // The pure DAG has rolled back its reservations. Its allocation
+                    // tracking can exceed the space needed for the lane outputs.
+                    try_lanes().unwrap_or(Err(err))?
+                }
                 Err(err)
                     if batch.selection.is_some()
                         && !program.is_infallible()
