@@ -519,6 +519,16 @@ impl TimeoutCache {
         header: FrameHeader,
         receive_pool: Option<&Arc<crate::MemoryPool>>,
     ) -> exn::Result<WireMessage, DistributedError> {
+        self.read_body_for(stream, header, receive_pool, &Default::default())
+    }
+
+    fn read_body_for(
+        &mut self,
+        stream: &mut TcpStream,
+        header: FrameHeader,
+        receive_pool: Option<&Arc<crate::MemoryPool>>,
+        tenant: &goose_ir::TenantTag,
+    ) -> exn::Result<WireMessage, DistributedError> {
         let FrameHeader { len, tag, deadline } = header;
         let pool = receive_pool
             .cloned()
@@ -541,7 +551,7 @@ impl TimeoutCache {
                 .map_err(|e| link_error("TCP read payload error", e))?;
             return Err(error);
         }
-        self.read_admitted_body(stream, header, charge)
+        self.read_admitted_body(stream, header, charge, tenant)
     }
 
     pub(super) fn read_admitted_body(
@@ -549,6 +559,7 @@ impl TimeoutCache {
         stream: &mut TcpStream,
         header: FrameHeader,
         charge: crate::MemoryReservation,
+        tenant: &goose_ir::TenantTag,
     ) -> exn::Result<WireMessage, DistributedError> {
         let FrameHeader { len, tag, deadline } = header;
         let receive = || {
@@ -558,7 +569,14 @@ impl TimeoutCache {
                 .map_err(|e| link_error("TCP read payload error", e))?;
             Ok(bytes)
         };
-        let bytes = with_scheduled_transfer(Some(tag), len, Direction::Receive, deadline, receive)?;
+        let bytes = with_scheduled_transfer(
+            tenant,
+            Some(tag),
+            len,
+            Direction::Receive,
+            deadline,
+            receive,
+        )?;
         WireMessage::decode_owned(ReceivedFrame {
             bytes,
             _charge: charge,
@@ -571,7 +589,7 @@ impl TimeoutCache {
         max_bytes: usize,
         timeout: Duration,
     ) -> exn::Result<WireMessage, DistributedError> {
-        self.read_frame_bounded_in(stream, max_bytes, timeout, None)
+        self.read_frame_bounded_in(stream, max_bytes, timeout, None, &Default::default())
     }
 
     pub(in super::super) fn read_frame_bounded_in(
@@ -580,20 +598,22 @@ impl TimeoutCache {
         max_bytes: usize,
         timeout: Duration,
         receive_pool: Option<&Arc<crate::MemoryPool>>,
+        tenant: &goose_ir::TenantTag,
     ) -> exn::Result<WireMessage, DistributedError> {
         let frame = self.read_header(stream, max_bytes, timeout)?;
-        self.read_body_in(stream, frame, receive_pool)
+        self.read_body_for(stream, frame, receive_pool, tenant)
     }
 
     fn write_payload_parts(
         &mut self,
+        tenant: &goose_ir::TenantTag,
         stream: &mut TcpStream,
         prefix: &[u8],
         body: &[&[u8]],
         deadline: Instant,
     ) -> exn::Result<(), DistributedError> {
         let length = payload_length(prefix, body)?;
-        with_scheduled_write(prefix.first().copied(), length, deadline, || {
+        with_scheduled_write(tenant, prefix.first().copied(), length, deadline, || {
             self.write_admitted_payload_parts(stream, prefix, body, &mut false, deadline)
         })
     }
@@ -630,6 +650,7 @@ impl TimeoutCache {
 
     fn write_fetch_reply_vectored(
         &mut self,
+        tenant: &goose_ir::TenantTag,
         stream: &mut TcpStream,
         resp: &crate::distributed::partition_store::FetchChunkResponse,
         deadline: Instant,
@@ -661,7 +682,7 @@ impl TimeoutCache {
             }
         }
         let tag = Some(WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
-        with_scheduled_write(tag, frame_len, deadline, || {
+        with_scheduled_write(tenant, tag, frame_len, deadline, || {
             self.write_slices_before(stream, &mut slices, deadline)
                 .map_err(|e| link_error("TCP write payload error", e))
         })
@@ -669,6 +690,7 @@ impl TimeoutCache {
 
     fn write_fetch_batch_reply_vectored(
         &mut self,
+        tenant: &goose_ir::TenantTag,
         stream: &mut TcpStream,
         resps: &[crate::distributed::partition_store::FetchChunkResponse],
         deadline: Instant,
@@ -730,7 +752,7 @@ impl TimeoutCache {
             }
         }
         let tag = Some(WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG);
-        with_scheduled_write(tag, frame_len, deadline, || {
+        with_scheduled_write(tenant, tag, frame_len, deadline, || {
             self.write_slices_before(stream, &mut slices, deadline)
                 .map_err(|e| link_error("TCP write payload error", e))
         })
@@ -742,7 +764,7 @@ impl TimeoutCache {
         stream: &mut TcpStream,
         msg: &WireMessage,
     ) -> exn::Result<(), DistributedError> {
-        self.write_frame_within(stream, msg, None)
+        self.write_frame_within(stream, msg, None, &Default::default())
     }
 
     /// Writes `msg`, including its transfer admission, before `deadline`.
@@ -752,7 +774,7 @@ impl TimeoutCache {
         msg: &WireMessage,
         deadline: Instant,
     ) -> exn::Result<(), DistributedError> {
-        self.write_frame_within(stream, msg, Some(deadline))
+        self.write_frame_within(stream, msg, Some(deadline), &Default::default())
     }
 
     fn write_frame_within(
@@ -760,6 +782,7 @@ impl TimeoutCache {
         stream: &mut TcpStream,
         msg: &WireMessage,
         deadline: Option<Instant>,
+        tenant: &goose_ir::TenantTag,
     ) -> exn::Result<(), DistributedError> {
         match msg {
             WireMessage::FetchShuffleChunkReply { resp } => {
@@ -767,14 +790,14 @@ impl TimeoutCache {
                     Some(deadline) => deadline,
                     None => deadline_after(TRANSFER_TIMEOUT)?,
                 };
-                return self.write_fetch_reply_vectored(stream, resp, deadline);
+                return self.write_fetch_reply_vectored(tenant, stream, resp, deadline);
             }
             WireMessage::FetchShuffleBatchReply { resps } => {
                 let deadline = match deadline {
                     Some(deadline) => deadline,
                     None => deadline_after(TRANSFER_TIMEOUT)?,
                 };
-                return self.write_fetch_batch_reply_vectored(stream, resps, deadline);
+                return self.write_fetch_batch_reply_vectored(tenant, stream, resps, deadline);
             }
             _ => {}
         }
@@ -783,7 +806,7 @@ impl TimeoutCache {
             Some(deadline) => deadline,
             None => deadline_after(frame_timeout(prefix.first().copied()))?,
         };
-        self.write_payload_parts(stream, &prefix, &body, deadline)
+        self.write_payload_parts(tenant, stream, &prefix, &body, deadline)
     }
 }
 
@@ -807,15 +830,27 @@ pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(),
     TimeoutCache::default().write_frame(stream, msg)
 }
 
+pub(in super::super) fn write_frame_for(
+    tenant: &goose_ir::TenantTag,
+    stream: &mut TcpStream,
+    msg: &WireMessage,
+) -> exn::Result<(), DistributedError> {
+    if tenant.is_default() {
+        return super::write_frame(stream, msg);
+    }
+    TimeoutCache::default().write_frame_within(stream, msg, None, tenant)
+}
+
 /// Admits and runs a bulk write before `deadline`, which bounds both the wait for
 /// admission and the write.
 pub(in super::super) fn with_scheduled_write<T>(
+    tenant: &goose_ir::TenantTag,
     tag: Option<u8>,
     bytes: usize,
     deadline: Instant,
     write: impl FnOnce() -> exn::Result<T, DistributedError>,
 ) -> exn::Result<T, DistributedError> {
-    with_scheduled_transfer(tag, bytes, Direction::Send, deadline, write)
+    with_scheduled_transfer(tenant, tag, bytes, Direction::Send, deadline, write)
 }
 
 pub(super) fn is_bulk_tag(tag: u8) -> bool {
@@ -860,6 +895,7 @@ pub(super) enum Direction {
 /// bounds the admission wait and the transfer. Receive admission is independent, so a
 /// worker can drain incoming data while every outbound transfer is busy.
 pub(super) fn with_scheduled_transfer<T>(
+    tenant: &goose_ir::TenantTag,
     tag: Option<u8>,
     bytes: usize,
     direction: Direction,
@@ -878,17 +914,16 @@ pub(super) fn with_scheduled_transfer<T>(
         time_remaining(deadline).map_err(|e| link_error("TCP transfer admission", e))?;
     let millis = u64::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
     let admission = goose_vector::QueryDeadline::after_ms(Some(millis));
-    let tenant = goose_ir::TenantTag::current();
     let permit = if interruptible() {
         queue.acquire_blocking_interruptible(
-            &tenant,
+            tenant,
             bytes as u64,
             admission,
             INTERRUPT_POLL,
             interrupted,
         )
     } else {
-        queue.acquire_blocking(&tenant, bytes as u64, admission)
+        queue.acquire_blocking(tenant, bytes as u64, admission)
     };
     let _transfer = permit.map_err(|_| {
         link_error(

@@ -133,6 +133,7 @@ struct PreparedWorkerStageEnv {
 }
 
 struct WorkerStageEnvParams<'a> {
+    tenant: goose_ir::TenantTag,
     job_id: u64,
     cancelled: Arc<AtomicBool>,
     worker_id: usize,
@@ -171,7 +172,8 @@ fn prepare_worker_stage_env(
     let mut local_cfg = state
         .config
         .clone()
-        .with_execution_mode(ExecutionMode::Local);
+        .with_execution_mode(ExecutionMode::Local)
+        .with_tenant(params.tenant);
     local_cfg.scan_byte_budget = goose_vector::ScanByteBudget::current();
     local_cfg.query_deadline = goose_vector::QueryDeadline::current();
     let pool = state.job_stage_pool(params.job_id, params.stage_memory_limit_bytes);
@@ -280,6 +282,7 @@ fn prepare_worker_stage_env(
         .is_bounded()
         .then_some(operator_pool.limit_bytes());
     let stream_override = build_stage_exchange_stream_override(StageStreamParams {
+        tenant: local_cfg.tenant.clone(),
         worker_id: params.worker_id as u32,
         local_addr: state.local_addr.clone(),
         pool: pool.clone(),
@@ -397,6 +400,7 @@ pub(super) fn execute_worker_stage(
         incoming_exchanges,
         split_policy,
         memory_limit_bytes,
+        tenant,
         ..
     }
     | WireMessage::RunSinkStage {
@@ -410,6 +414,7 @@ pub(super) fn execute_worker_stage(
         incoming_exchanges,
         split_policy,
         memory_limit_bytes,
+        tenant,
         ..
     }) = message
     else {
@@ -419,6 +424,7 @@ pub(super) fn execute_worker_stage(
     let env = prepare_worker_stage_env(
         state,
         WorkerStageEnvParams {
+            tenant,
             job_id,
             cancelled: Arc::clone(&cancelled),
             worker_id,
@@ -552,7 +558,8 @@ pub(super) fn execute_worker_stage(
                     }),
                     ResultChannel::Tunnel(_) => None,
                 };
-                let output = crate::distributed::result_stream::sender_with_shutdown(
+                let output = crate::distributed::result_stream::sender_for_tenant(
+                    ctx.config.tenant.clone(),
                     socket,
                     env.cancelled.clone(),
                     Some(Arc::clone(&state.shutdown)),
@@ -721,6 +728,7 @@ fn execute_paged_root_stage(
         crate::distributed::shuffle::COMMITTED_CHUNK_TARGET_BYTES
     };
     struct PagedSinkState {
+        tenant: goose_ir::TenantTag,
         charge: MemoryReservation,
         inline_bytes: u64,
         writer: Option<crate::distributed::partition_store::ShuffleAttemptWriter>,
@@ -754,7 +762,7 @@ fn execute_paged_root_stage(
             }
             let bytes = Arc::new(self.finish_chunk()?);
             if let Some(writer) = &self.writer {
-                let outcome = writer.append_wire_outcome(0, bytes)?;
+                let outcome = writer.append_wire_for(&self.tenant, 0, bytes)?;
                 self.spilled_bytes = self.spilled_bytes.saturating_add(outcome.spilled_bytes);
                 if outcome.created_file {
                     self.spill_files = self.spill_files.saturating_add(1);
@@ -792,6 +800,7 @@ fn execute_paged_root_stage(
     }
 
     let sink_state = Arc::new(Mutex::new(PagedSinkState {
+        tenant: ctx.config.tenant.clone(),
         charge: MemoryReservation::new(Some(env.pool.clone()), "Root result encode"),
         inline_bytes: 0,
         writer: None,
@@ -926,7 +935,7 @@ fn execute_worker_shuffle(
             let Some(writer) = &attempt_writer else {
                 return Ok(false);
             };
-            let admitted = writer.try_append_local_rows(bucket, batch)?;
+            let admitted = writer.try_append_local_for(&ctx.config.tenant, bucket, batch)?;
             if admitted {
                 seq.fetch_add(1, Ordering::Relaxed);
             }
@@ -936,7 +945,7 @@ fn execute_worker_shuffle(
         let writer = attempt_writer.as_ref().ok_or_else(|| {
             DistributedError::internal("Missing ShuffleAttemptWriter for pull shuffle")
         })?;
-        let outcome = writer.append_wire_outcome(bucket, bytes)?;
+        let outcome = writer.append_wire_for(&ctx.config.tenant, bucket, bytes)?;
         if outcome.spilled_bytes > 0 {
             if let Some(recorder) = &recorder {
                 let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {

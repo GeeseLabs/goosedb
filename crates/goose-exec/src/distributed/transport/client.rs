@@ -479,8 +479,21 @@ impl ConnectionPool {
         Ok(PooledStream { stream, timeouts })
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn send_request(
         &self,
+        addr: &str,
+        scope: &ConnectionScope,
+        prefix: &[u8],
+        body: &[&[u8]],
+        deadline: Instant,
+    ) -> exn::Result<(PooledStream, bool), DistributedError> {
+        self.send_request_for(&Default::default(), addr, scope, prefix, body, deadline)
+    }
+
+    fn send_request_for(
+        &self,
+        tenant: &goose_ir::TenantTag,
         addr: &str,
         scope: &ConnectionScope,
         prefix: &[u8],
@@ -490,7 +503,7 @@ impl ConnectionPool {
         let length = payload_length(prefix, body)?;
         // Admit the transfer before taking a socket: a connection that sat unused through a
         // long admission wait could be closed by the receiver's initial-frame timeout.
-        with_scheduled_write(prefix.first().copied(), length, deadline, || {
+        with_scheduled_write(tenant, prefix.first().copied(), length, deadline, || {
             let (mut conn, mut reused) = self.checkout_with_status(addr, scope, deadline)?;
             loop {
                 let mut disconnected = false;
@@ -579,6 +592,7 @@ fn exchange_payload_typed(
     msg: &WireMessage,
     (timeout, write_timeout): (Duration, Duration),
     credit_scope: Option<u64>,
+    tenant: &goose_ir::TenantTag,
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
@@ -597,7 +611,8 @@ fn exchange_payload_typed(
     let deadline = now + timeout;
     let write_deadline = deadline.min(now + write_timeout);
     let (prefix, body) = msg.payload_parts();
-    let (mut pooled, _reused) = pool.send_request(addr, &scope, &prefix, &body, write_deadline)?;
+    let (mut pooled, _reused) =
+        pool.send_request_for(tenant, addr, &scope, &prefix, &body, write_deadline)?;
     // The worker may run for minutes before it replies.
     drop(prefix);
     let result = (|| loop {
@@ -613,6 +628,7 @@ fn exchange_payload_typed(
                 MAX_FRAME_BYTES,
                 wait,
                 receive_pool.or_else(|| output.as_ref().map(|receiver| &receiver.pool)),
+                tenant,
             )
             .map_err(|e| prefix_worker_error(addr, e))?;
         let WireMessage::StageResultBatch { bytes } = reply else {
@@ -733,6 +749,7 @@ fn send_rpc_typed_with_pool(
         msg,
         timeout,
         request_write_timeout(msg),
+        &msg.stage_tenant(),
         credit_scope,
         receive_pool,
     );
@@ -801,10 +818,20 @@ pub fn send_control_rpc(
 }
 
 /// Sends a pull-shuffle data RPC strictly on the isolated `RpcLane::Data` channel.
+#[cfg(feature = "test-utils")]
 pub fn send_data_rpc(
     addr: &str,
     msg: &WireMessage,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
+) -> exn::Result<WireMessage, DistributedError> {
+    send_data_for(addr, msg, receive_pool, &Default::default())
+}
+
+fn send_data_for(
+    addr: &str,
+    msg: &WireMessage,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
+    tenant: &goose_ir::TenantTag,
 ) -> exn::Result<WireMessage, DistributedError> {
     if msg.lane() != RpcLane::Data {
         exn::bail!(DistributedError::internal(
@@ -816,6 +843,7 @@ pub fn send_data_rpc(
         msg,
         TRANSFER_TIMEOUT,
         FRAME_TIMEOUT,
+        tenant,
         None,
         receive_pool,
     )
@@ -823,21 +851,39 @@ pub fn send_data_rpc(
 
 /// TCP `RpcLane::Data` fetcher for [`crate::distributed::pull_stream::PullShuffleStream`].
 pub struct DataLaneShuffleFetcher {
+    tenant: goose_ir::TenantTag,
     auth: Option<RpcAuthToken>,
     receive_pool: Option<Arc<crate::MemoryPool>>,
 }
 
 impl DataLaneShuffleFetcher {
     /// Creates a fetcher sending `FetchShuffleChunk` requests over isolated data-plane sockets.
+    #[cfg(feature = "test-utils")]
     pub fn new(
         auth: Option<RpcAuthToken>,
         receive_pool: Option<Arc<crate::MemoryPool>>,
     ) -> Arc<Self> {
-        Arc::new(Self { auth, receive_pool })
+        Self::for_tenant(auth, receive_pool, Default::default())
+    }
+
+    pub fn for_tenant(
+        auth: Option<RpcAuthToken>,
+        receive_pool: Option<Arc<crate::MemoryPool>>,
+        tenant: goose_ir::TenantTag,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            auth,
+            receive_pool,
+            tenant,
+        })
     }
 }
 
 impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
+    fn tenant(&self) -> goose_ir::TenantTag {
+        self.tenant.clone()
+    }
+
     fn fetch_remote(
         &self,
         addr: &str,
@@ -845,7 +891,7 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
     ) -> exn::Result<FetchChunkResponse, crate::error::ExecError> {
         let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::FetchShuffleChunk { req };
-        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())?;
+        let reply = send_data_for(addr, &msg, self.receive_pool.as_ref(), &self.tenant)?;
         match reply {
             WireMessage::FetchShuffleChunkReply { resp } => Ok(resp),
             other => Err(crate::error::ExecError::internal(format!(
@@ -876,7 +922,7 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
             stop_on_incomplete,
             reqs,
         };
-        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())?;
+        let reply = send_data_for(addr, &msg, self.receive_pool.as_ref(), &self.tenant)?;
         match reply {
             WireMessage::FetchShuffleBatchReply { resps } => Ok(resps),
             other => Err(crate::error::ExecError::internal(format!(
@@ -924,6 +970,7 @@ pub fn send_result_stage(
         msg,
         (STAGE_TIMEOUT, FRAME_TIMEOUT),
         None,
+        &msg.stage_tenant(),
         Some(ResultReceiver {
             sink: output,
             pool,
@@ -940,7 +987,15 @@ fn send_scoped_rpc_typed(
     timeout: Duration,
     credit_scope: Option<u64>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    send_scoped_rpc_typed_in_pool(addr, msg, timeout, FRAME_TIMEOUT, credit_scope, None)
+    send_scoped_rpc_typed_in_pool(
+        addr,
+        msg,
+        timeout,
+        FRAME_TIMEOUT,
+        &msg.stage_tenant(),
+        credit_scope,
+        None,
+    )
 }
 
 fn send_scoped_rpc_typed_in_pool(
@@ -948,6 +1003,7 @@ fn send_scoped_rpc_typed_in_pool(
     msg: &WireMessage,
     timeout: Duration,
     write_timeout: Duration,
+    tenant: &goose_ir::TenantTag,
     credit_scope: Option<u64>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
@@ -963,6 +1019,7 @@ fn send_scoped_rpc_typed_in_pool(
         msg,
         (timeout, write_timeout),
         credit_scope,
+        tenant,
         None,
         receive_pool,
     )?;

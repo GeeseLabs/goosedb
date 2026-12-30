@@ -58,7 +58,8 @@ fn first_driver_error_retires_siblings() {
         }
         Ok(true)
     };
-    let err = run_driver_tasks_quanta(4, &init, &advance)
+    let pool = goose_exec::pool::MorselThreadPool::global();
+    let err = run_driver_tasks_quanta(&pool, 4, &init, &advance)
         .err()
         .expect("the failing driver must fail the pipeline");
     assert!(failed.load(Ordering::Acquire));
@@ -213,8 +214,8 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
     std::thread::scope(|s| {
         let scan_handle = s.spawn(|| {
             let _h = host.enter();
-            let _t = TenantTag::new("batch_scan", 100).unwrap().enter();
             let cfg = ExecutionConfig {
+                tenant: TenantTag::new("batch_scan", 100).unwrap(),
                 num_drivers: 1,
                 batch_size: 16,
                 ..ExecutionConfig::default()
@@ -227,17 +228,19 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
 
         first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _h = host.enter();
-        let _t = TenantTag::new("interactive", 300).unwrap().enter();
-        goose_exec::pool::MorselThreadPool::global().scope(1, &|_| {
-            assert!(
-                std::thread::current()
-                    .name()
-                    .unwrap_or("")
-                    .starts_with("goose-worker-"),
-                "short task must run on the sole pool worker"
-            );
-            observed_at_preempt.store(emitted.load(Ordering::Acquire), Ordering::Release);
-        });
+        let interactive = TenantTag::new("interactive", 300).unwrap();
+        goose_exec::pool::MorselThreadPool::global()
+            .for_tenant(&interactive)
+            .scope(1, &|_| {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("")
+                        .starts_with("goose-worker-"),
+                    "short task must run on the sole pool worker"
+                );
+                observed_at_preempt.store(emitted.load(Ordering::Acquire), Ordering::Release);
+            });
 
         scan_handle.join().unwrap();
     });

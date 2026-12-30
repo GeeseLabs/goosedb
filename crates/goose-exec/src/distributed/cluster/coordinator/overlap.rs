@@ -254,7 +254,7 @@ impl Coordinator {
                             job_id: env.job_id,
                             stage_id: stage_id | super::super::PREPARED_STAGE,
                             reserve,
-                            tenant: goose_ir::TenantTag::current(),
+                            tenant: env.config.tenant.clone(),
                             deadline: env.config.query_deadline,
                         };
                         match send_rpc(addr, &request).map_err(|e| (*e).clone())? {

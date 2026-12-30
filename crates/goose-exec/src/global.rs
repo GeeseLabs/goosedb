@@ -111,7 +111,12 @@ pub struct ExecGlobalContext {
 
 impl Default for ExecGlobalContext {
     fn default() -> Self {
-        let host = GlobalContext::current();
+        Self::for_host(&GlobalContext::current())
+    }
+}
+
+impl ExecGlobalContext {
+    pub fn for_host(host: &GlobalContext) -> Self {
         Self {
             services: host.runtime_service(),
             morsel_pool: OnceLock::new(),
@@ -127,11 +132,9 @@ impl Default for ExecGlobalContext {
             reconcile_shuffle_in_flight: AtomicBool::new(false),
         }
     }
-}
 
-impl ExecGlobalContext {
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().service_or_init(|_| Self::default())
+        GlobalContext::current().service_or_init(Self::for_host)
     }
 
     pub fn with_morsel_threads(threads: usize) -> Self {
@@ -320,25 +323,22 @@ impl ExecGlobalContext {
         let _ = self.shuffle_drain_pool().push(task);
     }
 
-    pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {
-        if goose_ir::runtime::simulation_installed() {
-            let context = GlobalContext::current();
-            if let Some(runtime) = context.simulation() {
-                let simulated = || {
-                    Arc::new(MorselThreadPool::simulated(
-                        runtime.clone(),
-                        context.available_parallelism(),
-                    ))
-                };
-                let pool = self.simulated_pool.get_or_init(simulated);
-                // A pool shared with a context under another runtime gets a pool
-                // of its own runtime rather than a cached one.
-                return if pool.simulates(runtime) {
-                    pool.clone()
-                } else {
-                    simulated()
-                };
-            }
+    pub(crate) fn morsel_pool(&self, context: &GlobalContext) -> Arc<MorselThreadPool> {
+        if let Some(runtime) = context.simulation() {
+            let simulated = || {
+                Arc::new(MorselThreadPool::simulated(
+                    runtime.clone(),
+                    context.available_parallelism(),
+                ))
+            };
+            let pool = self.simulated_pool.get_or_init(simulated);
+            // A pool shared with a context under another runtime gets a pool
+            // of its own runtime rather than a cached one.
+            return if pool.simulates(runtime) {
+                pool.clone()
+            } else {
+                simulated()
+            };
         }
         self.morsel_pool
             .get_or_init(|| {
@@ -395,10 +395,8 @@ impl ExecGlobalContext {
 /// Captures a context before handing a closure to a different host thread.
 pub(crate) fn with_current<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let context = GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
     move || {
         let _context = context.enter();
-        let _tenant = tenant.enter();
         run()
     }
 }
