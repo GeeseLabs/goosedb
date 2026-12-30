@@ -434,33 +434,83 @@ fn disabling_multiple_rules_keeps_other_rewrites_active() {
 
 #[test]
 fn rule_environment() {
-    // Each subprocess gets a fresh GlobalContext without changing other tests' environment.
-    if let Some(expected) = goose_ir::GlobalContext::global().env_var("GOOSE_TEST_RULE_OUTCOME") {
-        let actual = Optimizer::with_rules(vec![Box::new(StaleSchema)], 1).optimize(scan());
-        match expected.as_str() {
-            "skipped" => assert_eq!(actual.unwrap(), scan()),
-            "unchecked" => assert!(matches!(actual.unwrap(), LogicalPlan::Project { .. })),
-            _ => assert!(actual.unwrap_err().to_string().contains("StaleSchema")),
-        }
-        return;
-    }
     for (verify, disabled, expected) in [
         ("true", "other, staleSCHEMA ", "skipped"),
         ("1", "", "rejected"),
         ("0", "", "unchecked"),
         ("false", "", "unchecked"),
     ] {
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "rule_environment"])
-                .env("GOOSE_TEST_RULE_OUTCOME", expected)
-                .env("GOOSE_VERIFY_EACH_RULE", verify)
-                .env("GOOSE_OPT_DISABLE", disabled)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_VERIFY_EACH_RULE", verify)
+            .env("GOOSE_OPT_DISABLE", disabled)
+            .build();
+        let actual = Optimizer::with_rules(vec![Box::new(StaleSchema)], 1)
+            .with_host(&host)
+            .optimize(scan());
+        match expected {
+            "skipped" => assert_eq!(actual.unwrap(), scan()),
+            "unchecked" => assert!(matches!(actual.unwrap(), LogicalPlan::Project { .. })),
+            _ => assert!(actual.unwrap_err().to_string().contains("StaleSchema")),
+        }
     }
+
+    // Positive transform-trace snapshot: rule fires under an explicit host context.
+    let plan = LogicalPlan::Filter {
+        input: Box::new(scan()),
+        predicate: Expr::Literal(ScalarValue::Int64(1)).eq(col_ref(&fields()[0])),
+    };
+    let options = TraceOptions::default()
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_facts(true);
+    let enabled_host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_VERIFY_EACH_RULE", "1")
+        .build();
+    let fired = Optimizer::with_rules(vec![Box::new(goose_optimizer::rules::Canonicalize)], 1)
+        .with_host(&enabled_host)
+        .optimize_with_trace_options(plan.clone(), None, &options)
+        .unwrap();
+    insta::assert_snapshot!(fired.render_trace(&options), @r"
+    == Initial Logical Plan == [verify: ok]
+    Filter: (1 = a)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+
+    == Optimization Passes ==
+    [main iter 0] Canonicalize (APPLIED) [verify: ok]
+    Filter: (a = 1)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+
+    == Final Logical Plan == [verify: ok]
+    Filter: (a = 1)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+    ");
+
+    // Negative guard trace snapshot: rule skipped when disabled on the explicit host context.
+    let disabled_host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_OPT_DISABLE", " canonicalize ")
+        .build();
+    let skipped = Optimizer::with_rules(vec![Box::new(goose_optimizer::rules::Canonicalize)], 1)
+        .with_host(&disabled_host)
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    insta::assert_snapshot!(skipped.render_trace(&options), @r"
+    == Initial Logical Plan == [verify: ok]
+    Filter: (1 = a)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+
+    == Optimization Passes ==
+    [main iter 0] Canonicalize (skipped) -- why-not: skipped via --without-rule
+    (0 passes modified the plan)
+
+    == Final Logical Plan == [verify: ok]
+    Filter: (1 = a)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+    ");
 }
 
 #[test]

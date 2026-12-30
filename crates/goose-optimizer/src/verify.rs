@@ -292,7 +292,7 @@ pub(crate) struct RuleChecks {
 impl RuleChecks {
     #[cfg(feature = "test-utils")]
     pub(crate) fn for_input(plan: &LogicalPlan) -> Self {
-        Self::for_input_with_mode(plan, crate::verify_each_default())
+        Self::for_input_with_mode(plan, cfg!(debug_assertions))
     }
 
     pub(crate) fn for_input_with_mode(plan: &LogicalPlan, verify_each: bool) -> Self {
