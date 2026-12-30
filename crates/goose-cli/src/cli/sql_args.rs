@@ -19,12 +19,19 @@ use std::path::PathBuf;
 use clap::Args;
 use clap::ValueEnum;
 
-use super::Command;
-use super::ConfigFiles;
-use super::ConnectionArgs;
-use super::ExecutionArgs;
-use super::ObjectCacheArgs;
-use super::OutputFormat;
+use crate::cli::Command;
+use crate::cli::ConfigFiles;
+use crate::cli::ConnectionArgs;
+use crate::cli::ExecutionArgs;
+use crate::cli::FlockCommand;
+use crate::cli::JobCommand;
+use crate::cli::ObjectCacheArgs;
+use crate::cli::OutputFormat;
+use crate::cli::TableJsonFormat;
+use crate::cli::WorkerCommand;
+use crate::cli::WorkerDrainArgs;
+use crate::cli::WorkerListArgs;
+use crate::cli::WorkerUndrainArgs;
 use crate::config::ByteSize;
 use crate::error::CliError;
 
@@ -356,12 +363,12 @@ pub(crate) fn json_error_mode(
                 || (explicit_env_agent && !args.no_agent)
                 || matches!(
                     &args.operation,
-                    super::JobCommand::Ls {
-                        format: Some(super::TableJsonFormat::Json),
-                    } | super::JobCommand::Show {
-                        format: Some(super::TableJsonFormat::Json),
+                    JobCommand::Ls {
+                        format: Some(TableJsonFormat::Json),
+                    } | JobCommand::Show {
+                        format: Some(TableJsonFormat::Json),
                         ..
-                    } | super::JobCommand::Result {
+                    } | JobCommand::Result {
                         format: Some(OutputFormat::Json),
                         ..
                     }
@@ -372,19 +379,19 @@ pub(crate) fn json_error_mode(
                 || explicit_env_agent
                 || matches!(
                     cmd,
-                    super::FlockCommand::Profiles {
-                        format: Some(super::TableJsonFormat::Json),
+                    FlockCommand::Profiles {
+                        format: Some(TableJsonFormat::Json),
                         ..
-                    } | super::FlockCommand::Up {
-                        format: Some(super::TableJsonFormat::Json),
+                    } | FlockCommand::Up {
+                        format: Some(TableJsonFormat::Json),
                         ..
-                    } | super::FlockCommand::Ls {
-                        format: Some(super::TableJsonFormat::Json),
-                    } | super::FlockCommand::Status {
-                        format: Some(super::TableJsonFormat::Json),
+                    } | FlockCommand::Ls {
+                        format: Some(TableJsonFormat::Json),
+                    } | FlockCommand::Status {
+                        format: Some(TableJsonFormat::Json),
                         ..
-                    } | super::FlockCommand::Down {
-                        format: Some(super::TableJsonFormat::Json),
+                    } | FlockCommand::Down {
+                        format: Some(TableJsonFormat::Json),
                         ..
                     }
                 )
@@ -395,14 +402,14 @@ pub(crate) fn json_error_mode(
                 || matches!(
                     &w.command,
                     Some(
-                        super::WorkerCommand::List(super::WorkerListArgs {
-                            format: super::TableJsonFormat::Json,
+                        WorkerCommand::List(WorkerListArgs {
+                            format: TableJsonFormat::Json,
                             ..
-                        }) | super::WorkerCommand::Drain(super::WorkerDrainArgs {
-                            format: super::TableJsonFormat::Json,
+                        }) | WorkerCommand::Drain(WorkerDrainArgs {
+                            format: TableJsonFormat::Json,
                             ..
-                        }) | super::WorkerCommand::Undrain(super::WorkerUndrainArgs {
-                            format: super::TableJsonFormat::Json,
+                        }) | WorkerCommand::Undrain(WorkerUndrainArgs {
+                            format: TableJsonFormat::Json,
                             ..
                         })
                     )

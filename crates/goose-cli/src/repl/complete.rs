@@ -17,19 +17,19 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::catalog::CatalogSnapshot;
-use super::ident::resolve_path;
-use super::ident::split_dotted_first;
-use super::ident::unescape_path;
-use super::registry;
-use super::registry::ArgCompleter;
-use super::syntax::FUNCTIONS;
-use super::syntax::KEYWORDS;
-use super::syntax::TABLE_FUNCTIONS;
-use super::syntax::Token;
-use super::syntax::first_sql_word;
-use super::syntax::tokens;
 use crate::cli::OutputFormat;
+use crate::repl::catalog::CatalogSnapshot;
+use crate::repl::ident::resolve_path;
+use crate::repl::ident::split_dotted_first;
+use crate::repl::ident::unescape_path;
+use crate::repl::registry;
+use crate::repl::registry::ArgCompleter;
+use crate::repl::syntax::FUNCTIONS;
+use crate::repl::syntax::KEYWORDS;
+use crate::repl::syntax::TABLE_FUNCTIONS;
+use crate::repl::syntax::Token;
+use crate::repl::syntax::first_sql_word;
+use crate::repl::syntax::tokens;
 
 const MAX_PATH_COMPLETIONS: usize = 256;
 
@@ -562,7 +562,7 @@ fn complete_catalog_target(prefix: &str, catalog: &CatalogSnapshot) -> Vec<Compl
     items
 }
 
-pub(super) fn completion_with_detail(
+pub(crate) fn completion_with_detail(
     replacement: String,
     kind: CompletionKind,
     detail: String,
@@ -666,7 +666,7 @@ fn complete_qualified(
     items
 }
 
-pub(super) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+pub(crate) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
 }
 
@@ -749,7 +749,7 @@ pub(crate) fn completion_scope(before: &str) -> String {
     String::new()
 }
 
-pub(super) fn starts(value: &str, prefix: &str) -> bool {
+pub(crate) fn starts(value: &str, prefix: &str) -> bool {
     value
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
