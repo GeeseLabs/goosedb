@@ -898,6 +898,69 @@ fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
 }
 
 #[test]
+fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let tables = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables);
+    // Direct and two-word layouts both omit the NULL tag on a non-nullable key.
+    for width in [1, 2] {
+        let schema = Schema::new(
+            (0..width)
+                .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
+                .collect(),
+        )
+        .with_global_ids();
+        let agg = Arc::new(
+            HashAggExec::new(
+                schema.fields.iter().map(goose_ir::col_ref).collect(),
+                &[goose_ir::count_star()],
+                &schema,
+                HashAggMode::Single,
+                Arc::new(
+                    schema
+                        .clone()
+                        .with_field(Field::new("n", DataType::Int64, false)),
+                ),
+                1,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap(),
+        );
+        let initial = goose_test_kit::fixtures::row_batch(&schema, &vec![vec![0i64.into()]; width]);
+        let mut valid = [true; 65];
+        valid[64] = false;
+        let mut zeros = vec![ScalarValue::Int64(0); width];
+        let mut nulls = zeros.clone();
+        nulls[width - 1] = ScalarValue::Null(DataType::Int64);
+        zeros.push(ScalarValue::Int64(65));
+        nulls.push(ScalarValue::Int64(1));
+        let mut expected = [zeros, nulls];
+        expected.sort_unstable();
+        for qualified in [false, true] {
+            let mut input = schema.clone();
+            input.fields[width - 1] = schema.field(width - 1).clone().with_nullable(true);
+            if qualified {
+                input = input.with_qualifier("t");
+            }
+            // The last key is NULL in the second tile. Its payload is zero.
+            let cols = (0..width)
+                .map(|i| {
+                    Vector::Flat(FlatVector::Int64 {
+                        values: AlignedBuffer::from_fn(65, |_| 0),
+                        nulls: (i + 1 == width).then(|| Bitmap::from_bools(&valid)),
+                    })
+                })
+                .collect();
+            let batch = RowVector::new(Arc::new(input), cols).unwrap();
+            let output = agg.fused_merge(vec![initial.clone(), batch], &ctx).unwrap();
+            let mut actual = goose_test_kit::fixtures::batches_to_rows(&output);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "width={width} qualified={qualified}");
+        }
+    }
+}
+
+#[test]
 fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     let schema =
         Schema::from_fields(["x", "other"].map(|name| Field::new(name, DataType::Int64, false)))

@@ -95,6 +95,8 @@ pub struct FusedAggPlan {
     pub key_layout: Option<KeyPackLayout>,
     pub key_reg: Option<Reg>,
     pub hash_reg: Option<Reg>,
+    /// Registers whose packed fields omit a NULL tag.
+    non_null_keys: Vec<Reg>,
     pub agg_specs: Vec<PrimitiveAccSpec>,
     pub agg_arg_regs: Vec<Option<Reg>>,
     pub allow_segmented: bool,
@@ -176,6 +178,7 @@ impl FusedAggPlan {
         let block = lowerer.bound_block(bound, cur_schema)?;
         let mut region = LaneRegion::new(block);
         let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
+        let mut non_null_keys = Vec::new();
         let (key_layout, key_reg, hash_reg) = if keys.is_empty() {
             (None, None, None)
         } else {
@@ -201,6 +204,9 @@ impl FusedAggPlan {
                 } else {
                     lowerer.lower_node(&mut region, id)?
                 };
+                if !field.has_null_bit {
+                    non_null_keys.push(val.reg);
+                }
                 key_vals.push(val);
             }
             let (kr, hr) = lowerer.emit_key_pack_and_hash(&layout, &key_vals)?;
@@ -248,6 +254,7 @@ impl FusedAggPlan {
             key_layout,
             key_reg,
             hash_reg,
+            non_null_keys,
             agg_specs: prim_specs,
             agg_arg_regs,
             allow_segmented,
@@ -564,6 +571,17 @@ impl FusedAggDriver {
             }
             let active = outcome.active_mask;
             if active != 0 {
+                // A later batch may introduce NULLs under the same column ID.
+                // A packed field without a NULL tag would conflate NULL and zero.
+                // Replay the entire uncommitted tile with the ordinary key store.
+                if self
+                    .plan
+                    .non_null_keys
+                    .iter()
+                    .any(|reg| active & !inner.regs.valid[reg.0 as usize] != 0)
+                {
+                    break;
+                }
                 match &mut inner.mode {
                     PrimitiveMode::Global { accs, has_rows } => {
                         *has_rows = true;
