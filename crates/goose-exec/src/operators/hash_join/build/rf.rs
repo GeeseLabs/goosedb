@@ -135,6 +135,7 @@ pub(crate) struct ExistenceBitsetSpec<'a> {
     pub(crate) build_key_expr: &'a Expr,
     pub(crate) join_type: JoinType,
     pub(crate) null_eq: bool,
+    pub(crate) host: &'a Arc<goose_ir::GlobalContext>,
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +166,7 @@ pub(crate) fn try_build_existence_int_bitset(
         build_key_expr,
         join_type,
         null_eq,
+        host,
     } = spec;
     let ExistenceBitsetBudgets {
         drivers,
@@ -279,6 +281,7 @@ pub(crate) fn try_build_existence_int_bitset(
             unmatched_build: None,
             drivers,
             rf_memory_budget,
+            host: Arc::clone(host),
             fast_paths: FastPathSwitches::default(),
             join_type,
             metrics: Arc::clone(metrics),
@@ -337,6 +340,7 @@ pub(crate) fn try_build_existence_int_bitset(
         unmatched_build: None,
         drivers,
         rf_memory_budget,
+        host: Arc::clone(host),
         fast_paths: FastPathSwitches::default(),
         join_type,
         metrics: Arc::clone(metrics),

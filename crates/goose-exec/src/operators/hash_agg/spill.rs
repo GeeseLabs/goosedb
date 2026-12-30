@@ -227,8 +227,7 @@ impl AggSpillCoordinator {
         if stage.sealed_bytes() == 0 {
             return Ok(false);
         }
-        let ctx = goose_ir::GlobalContext::current();
-        let t0 = ctx.monotonic_ns();
+        let t0 = self.exec.host.monotonic_ns();
         let mut hash_buf = Vec::new();
         stage.spill_sealed_partials(
             &self.exec.agg_specs,
@@ -239,7 +238,7 @@ impl AggSpillCoordinator {
         self.flush_staged()?;
         self.exec
             .metrics
-            .add_wall_ns(ctx.monotonic_ns().saturating_sub(t0));
+            .add_wall_ns(self.exec.host.monotonic_ns().saturating_sub(t0));
         Ok(true)
     }
 

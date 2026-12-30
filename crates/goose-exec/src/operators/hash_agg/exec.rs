@@ -194,20 +194,21 @@ pub(crate) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
-pub(crate) fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
-    let ctx = goose_ir::GlobalContext::current();
-    let min_rows = ctx
+pub(crate) fn resolve_radix_decision_thresholds(
+    host: &goose_ir::GlobalContext,
+) -> (usize, f64, f64) {
+    let min_rows = host
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_ROWS")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_MIN_RADIX_DECISION_ROWS)
         .min(MAX_RADIX_DECISION_ROWS);
-    let min_unique = ctx
+    let min_unique = host
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_UNIQUE")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_RADIX_MIN_UNIQUE_RATIO)
         .clamp(0.0, 1.0);
-    let fast_unique = ctx
+    let fast_unique = host
         .env_var("GOOSE_HASH_AGG_RADIX_FAST_UNIQUE")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
@@ -346,6 +347,7 @@ pub struct HashAggExec {
     pub num_partitions: usize,
     pub key_types: Vec<DataType>,
     pub metrics: Arc<OperatorMetrics>,
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
     pub(crate) fast_paths: FastPathSwitches,
     pub(crate) perfect: PerfectConfig,
 }
@@ -425,6 +427,9 @@ impl HashAggExec {
     }
 
     pub fn with_memory_pool(mut self, pool: Option<&Arc<crate::memory_pool::MemoryPool>>) -> Self {
+        if let Some(host) = pool.and_then(|p| p.host()) {
+            self.host = Arc::clone(host);
+        }
         self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
         self
     }
@@ -648,6 +653,7 @@ impl HashAggExec {
             num_partitions: num_partitions.max(1).next_power_of_two(),
             key_types,
             metrics,
+            host: goose_ir::GlobalContext::current(),
             fast_paths: FastPathSwitches::default(),
             perfect: PerfectConfig::default(),
         })
@@ -837,7 +843,7 @@ impl HashAggExec {
         let partitions =
             shared::compute_radix_partitions(num_drivers, stage_row_bytes, memory_limit_bytes);
         let (min_decision_rows, min_unique_ratio, fast_unique_ratio) =
-            resolve_radix_decision_thresholds();
+            resolve_radix_decision_thresholds(&self.host);
         let probe_budget = memory_limit_bytes
             .filter(|&l| l < usize::MAX)
             .map_or(usize::MAX, |l| (l / (num_drivers.max(1) * 8)).max(1));

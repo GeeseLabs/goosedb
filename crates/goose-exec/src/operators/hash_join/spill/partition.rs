@@ -344,7 +344,9 @@ pub fn execute_single_partition_with_facts(
             drop(build_reader);
             #[cfg(feature = "test-utils")]
             if depth >= 1 {
-                crate::ExecGlobalContext::current()
+                params
+                    .host
+                    .service_or_init(crate::ExecGlobalContext::for_host)
                     .level2_in_memory_joins
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -556,9 +558,10 @@ pub fn chunked_join(
             .memory_pool
             .as_deref()
             .filter(|pool| pool.is_bounded())
-            .map_or_else(unpooled_chunk_bytes, |pool| {
-                pool.available_bytes().saturating_sub(probe_reserve) / 3
-            });
+            .map_or_else(
+                || unpooled_chunk_bytes(&params.host),
+                |pool| pool.available_bytes().saturating_sub(probe_reserve) / 3,
+            );
         let start = cursor;
         let mut charge = MemoryReservation::new(params.memory_pool.clone(), "GraceChunkBuild");
         let mut probe_charge =

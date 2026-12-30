@@ -158,8 +158,12 @@ impl ContainerMemory {
         })
     }
 
+    pub fn current_for_host(host: &GlobalContext) -> Option<Self> {
+        Self::for_host(host).0.clone()
+    }
+
     pub fn current() -> Option<Self> {
-        Self::for_host(&GlobalContext::current()).0.clone()
+        Self::current_for_host(&GlobalContext::current())
     }
 
     /// Register a worker root for its lifetime. Several workers share the

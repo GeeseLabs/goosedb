@@ -410,6 +410,7 @@ fn salted_bloom_and_two_level_grace_agree() {
         let tight = MemoryPool::new(480 << 10);
         let params = spill::GraceJoinParams {
             plan: &source,
+            host: goose_ir::GlobalContext::current(),
             batch_size: 256,
             drivers: 1,
             memory_pool: Some(tight.clone()),

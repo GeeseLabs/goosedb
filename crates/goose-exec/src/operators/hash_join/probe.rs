@@ -20,7 +20,6 @@ use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 use goose_ir::Expr;
-use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::FlatVector;
@@ -919,11 +918,9 @@ impl HashJoinTable {
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         debug_assert!(compact_probe.selection.is_none());
-        let start_ns = GlobalContext::current().monotonic_ns();
+        let start_ns = self.host.monotonic_ns();
         self.probe_cross_pairs(compact_probe, spec, pair_range, stop, emit_batch, || {
-            GlobalContext::current()
-                .monotonic_ns()
-                .saturating_sub(start_ns)
+            self.host.monotonic_ns().saturating_sub(start_ns)
         })
     }
 

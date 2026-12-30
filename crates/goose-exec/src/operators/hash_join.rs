@@ -57,9 +57,22 @@ pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
 pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 
 pub fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
+    if let Some(limit) = pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
+        return (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024);
+    }
+    match pool.and_then(|p| p.host()) {
+        Some(host) => rf_memory_budget_for_host(pool, host),
+        None => rf_memory_budget_for_host(pool, &goose_ir::GlobalContext::current()),
+    }
+}
+
+pub(crate) fn rf_memory_budget_for_host(
+    pool: Option<&Arc<MemoryPool>>,
+    host: &goose_ir::GlobalContext,
+) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
-        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        None => match host.memory_capacity_bytes() {
             Some(capacity) => (capacity / 32).clamp(256 * 1024, 512 * 1024 * 1024),
             None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
         },
@@ -74,10 +87,23 @@ pub(crate) fn membership_budget(pool: Option<&Arc<MemoryPool>>, retained: usize)
 }
 
 pub fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
+    if let Some(p) = pool.filter(|p| p.is_bounded()) {
+        return p.available_bytes() / 2;
+    }
+    match pool.and_then(|p| p.host()) {
+        Some(host) => direct_memory_budget_for_host(pool, host),
+        None => direct_memory_budget_for_host(pool, &goose_ir::GlobalContext::current()),
+    }
+}
+
+pub(crate) fn direct_memory_budget_for_host(
+    pool: Option<&Arc<MemoryPool>>,
+    host: &goose_ir::GlobalContext,
+) -> usize {
     match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
-        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        None => match host.memory_capacity_bytes() {
             Some(capacity) => (capacity / 16)
                 .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
                 .min((capacity / 2).max(1)),
@@ -245,6 +271,7 @@ pub struct HashJoinTable {
     pub(crate) unmatched_build: Option<AtomicUsize>,
     pub(crate) drivers: usize,
     pub rf_memory_budget: usize,
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
     pub(crate) fast_paths: FastPathSwitches,
     pub join_type: JoinType,
     pub metrics: Arc<OperatorMetrics>,

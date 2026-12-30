@@ -939,6 +939,7 @@ fn computed_join_keys_and_guarded_residual_survive_spill() {
     };
     let params = GraceJoinParams {
         plan: &source,
+        host: goose_ir::GlobalContext::current(),
         batch_size: 1,
         drivers: 1,
         memory_pool: None,
@@ -1049,6 +1050,7 @@ fn chunked_join_packs_build_frames_into_few_probe_passes() {
         };
         let params = GraceJoinParams {
             plan: &source,
+            host: goose_ir::GlobalContext::current(),
             batch_size: 1024,
             drivers: 1,
             memory_pool: pool.clone(),
@@ -1149,6 +1151,7 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
     };
     let params = GraceJoinParams {
         plan: &source,
+        host: goose_ir::GlobalContext::current(),
         batch_size: 1024,
         drivers: 1,
         memory_pool: Some(pool.clone()),
@@ -1267,6 +1270,7 @@ fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
     };
     let params = GraceJoinParams {
         plan: &source,
+        host: goose_ir::GlobalContext::current(),
         batch_size: 1024,
         drivers: 1,
         memory_pool: Some(pool.clone()),

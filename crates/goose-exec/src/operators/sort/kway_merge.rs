@@ -40,7 +40,7 @@ use crate::operators::sort::merge::FRAME_BYTES;
 use crate::operators::sort::merge::RunMinHeap;
 use crate::operators::sort::merge::SortRunCursor;
 use crate::operators::sort::merge::check_sort_cancelled;
-use crate::operators::sort::merge::merge_layout;
+use crate::operators::sort::merge::merge_layout_for_host;
 use crate::operators::sort::merge::try_resize_with_arbiter;
 use crate::operators::sort::merge_ranges as ranges;
 use crate::pool::MorselThreadPool;
@@ -397,12 +397,18 @@ pub fn finish_kway_merge(
     t0: Instant,
     output: SortOutput,
 ) -> exn::Result<BatchStream, ExecError> {
+    let host = params
+        .memory_pool
+        .as_ref()
+        .and_then(|p| p.host().cloned())
+        .unwrap_or_else(goose_ir::GlobalContext::current);
     // Size cursors from real frames, including decompression scratch. Leave
     // half the available pool for key evaluation, output and downstream writers.
-    let mut fan = merge_layout(
+    let mut fan = merge_layout_for_host(
         &params.schema,
         params.batch_size,
         params.memory_pool.as_ref(),
+        &host,
     )
     .1
     .min(runs.len().max(2));
@@ -420,7 +426,7 @@ pub fn finish_kway_merge(
         fan = fan.min((pool.available_bytes() / 2 / largest.max(1)).max(2));
     }
     if fan == 2 || params.spill_runtime.is_none() || params.memory_pool.is_none() {
-        return merge_attempt(runs, compiled, params, t0, output, fan);
+        return merge_attempt(runs, compiled, params, &host, t0, output, fan);
     }
     // Keep handles, not decoded frames, until the output is ready. Never
     // restart a pull cursor once a consumer may have observed a row.
@@ -431,7 +437,15 @@ pub fn finish_kway_merge(
             .cloned()
             .map(|r| Box::new(r) as Box<dyn SpillFileReader>)
             .collect();
-        match merge_attempt(attempt, compiled.clone(), params.clone(), t0, output, fan) {
+        match merge_attempt(
+            attempt,
+            compiled.clone(),
+            params.clone(),
+            &host,
+            t0,
+            output,
+            fan,
+        ) {
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded && fan > 2 => {
                 fan = (fan / 2).max(2)
             }
@@ -444,6 +458,7 @@ fn merge_attempt(
     mut runs: Vec<Box<dyn SpillFileReader>>,
     mut compiled: Arc<SortPrograms>,
     params: FinishSortParams<'_>,
+    host: &goose_ir::GlobalContext,
     t0: Instant,
     output: SortOutput,
     max_fan: usize,
@@ -463,7 +478,8 @@ fn merge_attempt(
     let discarded = ranges::prune_run_prefixes(&mut runs, skip);
     let skip = skip.saturating_sub(discarded);
     let fetch = fetch.map(|n| n.saturating_sub(discarded));
-    let (mut spill_bs, mut fan_in) = merge_layout(&schema, batch_size, memory_pool.as_ref());
+    let (mut spill_bs, mut fan_in) =
+        merge_layout_for_host(&schema, batch_size, memory_pool.as_ref(), host);
     fan_in = fan_in.min(max_fan);
     if runs.len() > fan_in {
         let rt = spill_runtime.as_deref().ok_or_else(|| {
@@ -484,7 +500,8 @@ fn merge_attempt(
         merge_keys.push(SortExpr::new(goose_ir::col(&name), true, false));
         compiled = SortPrograms::new(Arc::new(merge_keys));
         // The ordinal occupies cursor and builder space throughout every pass.
-        (spill_bs, fan_in) = merge_layout(&intermediate, batch_size, memory_pool.as_ref());
+        (spill_bs, fan_in) =
+            merge_layout_for_host(&intermediate, batch_size, memory_pool.as_ref(), host);
         fan_in = fan_in.min(max_fan);
         let intermediate = Arc::new(intermediate);
         runs = runs
