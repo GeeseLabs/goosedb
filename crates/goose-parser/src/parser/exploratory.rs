@@ -15,18 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::Result;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::SyntaxError;
-use super::input::comma1;
-use super::input::match_text;
-use super::input::production;
-use super::input::spanned;
-use super::query;
-use super::query::with_clause;
-use super::query_start;
 use crate::ast::Exploratory;
 use crate::ast::ExprWithAlias;
 use crate::ast::Ident;
@@ -34,8 +22,20 @@ use crate::ast::Query;
 use crate::ast::SelectItem;
 use crate::ast::Statement;
 use crate::lexer::Token;
+use crate::parser::Result;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::SyntaxError;
+use crate::parser::input::comma1;
+use crate::parser::input::match_text;
+use crate::parser::input::production;
+use crate::parser::input::spanned;
+use crate::parser::query;
+use crate::parser::query::with_clause;
+use crate::parser::query_start;
 
-pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
+pub(crate) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
     fn head(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
         rule! {"SUMMARIZE" | "PIVOT" | "UNPIVOT"}.parse(i)
     }

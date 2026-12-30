@@ -14,7 +14,7 @@
 
 //! Seeded virtual time, domain-separated entropy, and a deterministic event queue.
 //!
-//! A [`SimRuntime`] installed on a [`GlobalContext`](super::GlobalContext) replaces the
+//! A [`SimRuntime`] installed on a [`GlobalContext`](crate::global::GlobalContext) replaces the
 //! host's monotonic clock, randomness, and scheduling choices for every component that
 //! reads them through the context. Without a runtime, the host services stay in effect
 //! and none of these types are consulted.

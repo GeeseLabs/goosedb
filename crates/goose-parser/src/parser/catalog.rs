@@ -15,17 +15,17 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::match_text;
-use super::input::token_if;
-use super::name;
-use super::storage;
 use crate::ast::CatalogCommand;
 use crate::ast::ContextTarget;
 use crate::ast::OptimizeKind;
 use crate::lexer::Kind;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::match_text;
+use crate::parser::input::token_if;
+use crate::parser::name;
+use crate::parser::storage;
 
 /// The right-hand side of `SET <name> = <value>`. `DEFAULT` yields `None`.
 fn setting_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
@@ -51,7 +51,7 @@ fn setting_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
     rule! { #default_kw | #quoted | #signed_num | #bare_word }.parse(i)
 }
 
-pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
+pub(crate) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let set = rule! {
         "SET" ~ ("LOCAL" | "SESSION")? ~ #ident ~ ("=" | "TO") ~ ^#setting_value
     }

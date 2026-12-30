@@ -18,23 +18,23 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::Result;
-use super::expr;
-use super::expression;
-use super::input::Grammar;
-use super::input::comma1;
-use super::input::match_text;
-use super::input::production;
-use super::query;
 use crate::ast::BinaryOperator;
 use crate::ast::CastKind;
 use crate::ast::Expr;
 use crate::ast::ExprKind;
 use crate::ast::InTarget;
 use crate::ast::UnaryOperator;
+use crate::parser::Result;
+use crate::parser::expr;
+use crate::parser::expression;
+use crate::parser::input::Grammar;
+use crate::parser::input::comma1;
+use crate::parser::input::match_text;
+use crate::parser::input::production;
+use crate::parser::query;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Precedence {
+pub(crate) enum Precedence {
     Root,
     Or,
     And,
@@ -109,17 +109,17 @@ fn operator(i: Grammar<'_>) -> Option<(Precedence, Operator, usize)> {
 }
 
 impl Grammar<'_> {
-    pub(super) fn expr(&mut self) -> Result<Expr> {
+    pub(crate) fn expr(&mut self) -> Result<Expr> {
         self.subexpr(Precedence::Root)
     }
 
-    pub(super) fn subexpr(&mut self, floor: Precedence) -> Result<Expr> {
+    pub(crate) fn subexpr(&mut self, floor: Precedence) -> Result<Expr> {
         self.expr_until(floor, false)
     }
 
     /// At the top level of a prefix PIVOT key, IN introduces the output domain.
     /// Nested expressions (parentheses, function arguments, CASE arms) own their IN.
-    pub(super) fn pivot_key(&mut self) -> Result<Expr> {
+    pub(crate) fn pivot_key(&mut self) -> Result<Expr> {
         self.expr_until(Precedence::Root, true)
     }
 
@@ -331,7 +331,7 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
     })
 }
 
-pub(super) fn starts_with_query(input: Grammar<'_>) -> bool {
+pub(crate) fn starts_with_query(input: Grammar<'_>) -> bool {
     let mut pos = input.pos;
     let mut opens = 0usize;
     while input.tokens.get(pos).is_some_and(|t| t.text == "(") {

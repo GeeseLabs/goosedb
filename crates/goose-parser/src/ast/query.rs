@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::expr::Expr;
-use super::expr::ExprWithAlias;
-use super::expr::FunctionArg;
-use super::expr::Ident;
-use super::expr::ObjectName;
-use super::expr::ValueWithSpan;
-use super::expr::WindowType;
 use crate::SourceSpan;
+use crate::ast::expr::Expr;
+use crate::ast::expr::ExprWithAlias;
+use crate::ast::expr::FunctionArg;
+use crate::ast::expr::Ident;
+use crate::ast::expr::ObjectName;
+use crate::ast::expr::ValueWithSpan;
+use crate::ast::expr::WindowType;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {

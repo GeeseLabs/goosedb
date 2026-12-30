@@ -15,28 +15,6 @@
 use nom::Parser;
 use nom_rule::rule;
 
-use super::Result;
-use super::expr;
-use super::expression;
-use super::ident;
-use super::input::Grammar;
-use super::input::Parsed;
-use super::input::SyntaxError;
-use super::input::clause_list;
-use super::input::comma1;
-use super::input::enclosed_list;
-use super::input::match_text;
-use super::input::production;
-use super::input::spanned;
-use super::input::token_if;
-use super::name;
-use super::relation::alias_intro;
-use super::relation::asof;
-use super::relation::join_with_bare_cross;
-use super::relation::joined;
-use super::relation::scope_joined;
-use super::relation::table_alias;
-use super::relation::table_sample;
 use crate::SourceSpan;
 use crate::ast::Cte;
 use crate::ast::Distinct;
@@ -71,8 +49,30 @@ use crate::ast::TableWithJoins;
 use crate::ast::WildcardAdditionalOptions;
 use crate::ast::With;
 use crate::lexer::Kind;
+use crate::parser::Result;
+use crate::parser::expr;
+use crate::parser::expression;
+use crate::parser::ident;
+use crate::parser::input::Grammar;
+use crate::parser::input::Parsed;
+use crate::parser::input::SyntaxError;
+use crate::parser::input::clause_list;
+use crate::parser::input::comma1;
+use crate::parser::input::enclosed_list;
+use crate::parser::input::match_text;
+use crate::parser::input::production;
+use crate::parser::input::spanned;
+use crate::parser::input::token_if;
+use crate::parser::name;
+use crate::parser::relation::alias_intro;
+use crate::parser::relation::asof;
+use crate::parser::relation::join_with_bare_cross;
+use crate::parser::relation::joined;
+use crate::parser::relation::scope_joined;
+use crate::parser::relation::table_alias;
+use crate::parser::relation::table_sample;
 
-pub(super) fn expressions(i: Grammar<'_>) -> Parsed<'_, Vec<Expr>> {
+pub(crate) fn expressions(i: Grammar<'_>) -> Parsed<'_, Vec<Expr>> {
     comma1(expr, true)(i)
 }
 fn relations(i: Grammar<'_>) -> Parsed<'_, Vec<TableWithJoins>> {
@@ -97,7 +97,7 @@ fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
     ))
 }
 
-pub(super) fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
+pub(crate) fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
     let tables = comma1(cte, true);
     rule! { "WITH" ~ "RECURSIVE"? ~ ^#tables }
         .map(|(_, recursive, cte_tables)| With {
@@ -192,7 +192,7 @@ fn limits(i: Grammar<'_>) -> Parsed<'_, Option<LimitClause>> {
         .map(|v| v.filter(|clause| clause.limit.is_some() || clause.offset.is_some()))
         .parse(i)
 }
-pub(super) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
+pub(crate) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
     rule! { #ordering? ~ #limits ~ #fetch_clause? }
         .map(|(order_by, limit_clause, fetch)| QueryModifiers {
             order_by,
@@ -202,7 +202,7 @@ pub(super) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
         .parse(i)
 }
 
-pub(super) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
+pub(crate) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
     production(|p| {
         p.nested(|p| {
             let (with, body) = p.accept(rule! { #with_clause? ~ #query_body : "query" })?;
@@ -213,7 +213,7 @@ pub(super) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn query_body(i: Grammar<'_>) -> Parsed<'_, Query> {
+pub(crate) fn query_body(i: Grammar<'_>) -> Parsed<'_, Query> {
     if i.at("SELECT") {
         return select_query(i);
     }
@@ -363,7 +363,7 @@ fn is_sql_named_window_ahead(i: Grammar<'_>) -> bool {
         && i.tokens.get(i.pos + 3).is_some_and(|t| t.text == "(")
 }
 
-pub(super) fn starts_scope_clause(i: Grammar<'_>) -> bool {
+pub(crate) fn starts_scope_clause(i: Grammar<'_>) -> bool {
     if i.at("WINDOW") {
         return !is_sql_named_window_ahead(i);
     }
@@ -626,7 +626,7 @@ fn scope_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
     rule! {#table_sample | #short}.parse(i)
 }
 
-pub(super) fn is_scope_sample_ahead(i: Grammar<'_>) -> bool {
+pub(crate) fn is_scope_sample_ahead(i: Grammar<'_>) -> bool {
     scope_sample(i).is_ok()
 }
 
@@ -980,7 +980,7 @@ fn scope_clause(i: Grammar<'_>) -> Parsed<'_, ScopeClause> {
 }
 
 /// Preserve the inner scope when a full input query declares its own CTEs.
-pub(super) fn with_scope(outer: Option<With>, mut query: Query) -> Query {
+pub(crate) fn with_scope(outer: Option<With>, mut query: Query) -> Query {
     let Some(outer) = outer else { return query };
     if query.with.is_some() {
         query = Query {
@@ -995,7 +995,7 @@ pub(super) fn with_scope(outer: Option<With>, mut query: Query) -> Query {
 
 /// Relation input to prefix PIVOT, UNPIVOT and SUMMARIZE has an implicit wildcard.
 /// Its caller owns ORDER/LIMIT and decides whether they describe the input or output.
-pub(super) fn relation_query(i: Grammar<'_>) -> Parsed<'_, Query> {
+pub(crate) fn relation_query(i: Grammar<'_>) -> Parsed<'_, Query> {
     let mut select = production(|p| {
         p.nested(|p| {
             let from = p.accept(relations)?;
@@ -1092,7 +1092,7 @@ fn union_or_except(i: Grammar<'_>) -> Parsed<'_, (SetOperator, SetQuantifier, Se
         .parse(i)
 }
 
-pub(super) fn set_tail(i: Grammar<'_>, left: SetExpr) -> Parsed<'_, SetExpr> {
+pub(crate) fn set_tail(i: Grammar<'_>, left: SetExpr) -> Parsed<'_, SetExpr> {
     let (rest, (a, b)) = rule! {#intersection* ~ #union_or_except*}.parse(i)?;
     Ok((rest, a.into_iter().chain(b).fold(left, set_node)))
 }
@@ -1127,7 +1127,7 @@ fn set_atom(i: Grammar<'_>) -> Parsed<'_, SetExpr> {
     rule! {#select | #values | #group}.parse(i)
 }
 
-pub(super) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
+pub(crate) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
     let star = spanned(rule! {"*" ~ #wildcard_options}).map(|((_, mut o), span)| {
         o.span = Some(span);
         SelectItem::Wildcard(o)
@@ -1216,7 +1216,7 @@ fn group_key(i: Grammar<'_>) -> Parsed<'_, Expr> {
     rule! {#empty | #grouping | #expr}.parse(i)
 }
 
-pub(super) fn order(i: Grammar<'_>) -> Parsed<'_, OrderByExpr> {
+pub(crate) fn order(i: Grammar<'_>) -> Parsed<'_, OrderByExpr> {
     rule! {#expr ~ #order_options}
         .map(|(expr, options)| OrderByExpr { expr, options })
         .parse(i)

@@ -14,9 +14,9 @@
 
 use std::fmt;
 
-use super::query::OrderByExpr;
-use super::query::Query;
 use crate::SourceSpan;
+use crate::ast::query::OrderByExpr;
+use crate::ast::query::Query;
 
 #[derive(Clone, Debug)]
 pub struct Ident {
