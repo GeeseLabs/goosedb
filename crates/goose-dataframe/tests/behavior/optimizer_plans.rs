@@ -2005,6 +2005,12 @@ fn subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit_inner() {
             // Inner 2-row scalar subquery under NOT EXISTS over empty `sub_zero`
             "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
              AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE 1 / t.sk = 1 AND t.sk = (SELECT x FROM two_rows))",
+            // Inner hoisted strict-comparison 2-row scalar subquery over empty `sub_zero`
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sk = (SELECT x FROM two_rows))",
+            // Inner unhoisted disjunctive 2-row scalar subquery over empty `sub_zero`
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sk IS NULL OR t.sk = (SELECT x FROM two_rows))",
         ] {
             assert_eq!(
                 run_count(&mut ctx, inner_empty_join_sql),
@@ -2020,6 +2026,10 @@ fn subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit_inner() {
             // IN over empty `sub_zero JOIN fallible_u` -> 0 rows without error
             "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
              AND o.k IN (SELECT t.sk FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)",
+            // IN over empty `sub_zero` with hoisted strict-comparison 2-row scalar subquery -> 0
+            // rows
+            "SELECT COUNT(*) FROM outer_a o, outer_b b WHERE o.k = b.k \
+             AND o.k IN (SELECT t.sk FROM sub_zero t WHERE t.sk = (SELECT x FROM two_rows))",
         ] {
             assert_eq!(
                 run_count(&mut ctx, inner_empty_zero_sql),

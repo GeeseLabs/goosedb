@@ -153,54 +153,49 @@ WithCtes
 │                 │ facts: fallible, const={__subquery_23=true}, not_null=[__subquery_23]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [1 AS one]
 │     │        │ facts: fallible, const={one=1}, not_null=[one]
 │     │        └─ Project: [eval]
 │     │           │ facts: fallible
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_26 AS __subquery_28]
-│           │ facts: rows=0..=1, fallible, const={__subquery_28=true}, not_null=[__subquery_28]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│        └─ Project: [__subquery_25 AS __subquery_27]
+│           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dk, dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: (__subquery_33 OR ((dk IS NULL) OR __subquery_31))
+│     │  └─ Filter: (__subquery_32 OR ((dk IS NULL) OR __subquery_30))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -232,51 +227,51 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
-│     │           │ facts: rows=0..=1, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │           └─ Project: [true AS __subquery_32]
-│     │              │ facts: fallible, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │           │ facts: rows=0..=1, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │           └─ Project: [true AS __subquery_31]
+│     │              │ facts: fallible, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
-│        │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
-│        └─ Project: [true AS __subquery_34]
-│           │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
-│           └─ CteRef 9
-├─ CTE 11:
+│        │ facts: rows=0..=1, const={__subquery_33=true}, not_null=[__subquery_33]
+│        └─ Project: [true AS __subquery_33]
+│           │ facts: fallible, const={__subquery_33=true}, not_null=[__subquery_33]
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
-│        │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        ├─ Project: [__subquery_35 AS __subquery_37]
-│        │  │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ Project: [rval AS __subquery_36]
+│        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ Project: [rval AS __subquery_35]
 │           │ facts: fallible
 │           └─ Join (LeftSemi): on=[]
 │              │ facts: fallible
 │              ├─ TableScan: one_row projection=[*]
-│              └─ CteRef 11
-│                   facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│              └─ CteRef 10
+│                   facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
       └─ Project: [fk, dk, dseq]
          │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
          └─ Join (Inner): on=[]
-            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_39], equiv=[[fk, dk]]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_38], equiv=[[fk, dk]]
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
@@ -293,32 +288,32 @@ WithCtes
             │     │  │     │ facts: fallible, not_null=[__subquery_10]
             │     │  │     └─ CteRef 4
             │     │  │          facts: not_null=[__subquery_9]
-            │     │  └─ Project: [__subquery_26 AS __subquery_27]
-            │     │     │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │  └─ Project: [__subquery_25 AS __subquery_26]
+            │     │     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
-            └─ Project: [__subquery_39]
-               │ facts: rows=0..=1, fallible, not_null=[__subquery_39]
+            └─ Project: [__subquery_38]
+               │ facts: rows=0..=1, fallible, not_null=[__subquery_38]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40, __subquery_39]
-                  ├─ Project: [__subquery_35 AS __subquery_40]
-                  │  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39, __subquery_38]
+                  ├─ Project: [__subquery_34 AS __subquery_39]
+                  │  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [dk, dseq]
                         │ facts: fallible
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] Canonicalize (APPLIED) [verify: ok]
 WithCtes
@@ -455,54 +450,49 @@ WithCtes
 │                 │ facts: fallible, const={__subquery_23=true}, not_null=[__subquery_23]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [1 AS one]
 │     │        │ facts: fallible, const={one=1}, not_null=[one]
 │     │        └─ Project: [eval]
 │     │           │ facts: fallible
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_26 AS __subquery_28]
-│           │ facts: rows=0..=1, fallible, const={__subquery_28=true}, not_null=[__subquery_28]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│        └─ Project: [__subquery_25 AS __subquery_27]
+│           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dk, dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -534,51 +524,51 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
-│     │           │ facts: rows=0..=1, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │           └─ Project: [true AS __subquery_32]
-│     │              │ facts: fallible, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │           │ facts: rows=0..=1, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │           └─ Project: [true AS __subquery_31]
+│     │              │ facts: fallible, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
-│        │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
-│        └─ Project: [true AS __subquery_34]
-│           │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
-│           └─ CteRef 9
-├─ CTE 11:
+│        │ facts: rows=0..=1, const={__subquery_33=true}, not_null=[__subquery_33]
+│        └─ Project: [true AS __subquery_33]
+│           │ facts: fallible, const={__subquery_33=true}, not_null=[__subquery_33]
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
-│        │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        ├─ Project: [__subquery_35 AS __subquery_37]
-│        │  │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ Project: [rval AS __subquery_36]
+│        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ Project: [rval AS __subquery_35]
 │           │ facts: fallible
 │           └─ Join (LeftSemi): on=[]
 │              │ facts: fallible
 │              ├─ TableScan: one_row projection=[*]
-│              └─ CteRef 11
-│                   facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│              └─ CteRef 10
+│                   facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
       └─ Project: [fk, dk, dseq]
          │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
          └─ Join (Inner): on=[]
-            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_39], equiv=[[fk, dk]]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_38], equiv=[[fk, dk]]
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
@@ -595,32 +585,32 @@ WithCtes
             │     │  │     │ facts: fallible, not_null=[__subquery_10]
             │     │  │     └─ CteRef 4
             │     │  │          facts: not_null=[__subquery_9]
-            │     │  └─ Project: [__subquery_26 AS __subquery_27]
-            │     │     │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │  └─ Project: [__subquery_25 AS __subquery_26]
+            │     │     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
-            └─ Project: [__subquery_39]
-               │ facts: rows=0..=1, fallible, not_null=[__subquery_39]
+            └─ Project: [__subquery_38]
+               │ facts: rows=0..=1, fallible, not_null=[__subquery_38]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40, __subquery_39]
-                  ├─ Project: [__subquery_35 AS __subquery_40]
-                  │  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39, __subquery_38]
+                  ├─ Project: [__subquery_34 AS __subquery_39]
+                  │  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [dk, dseq]
                         │ facts: fallible
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
 WithCtes
@@ -757,54 +747,49 @@ WithCtes
 │                 │ facts: fallible, const={__subquery_23=true}, not_null=[__subquery_23]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [1 AS one]
 │     │        │ facts: fallible, const={one=1}, not_null=[one]
 │     │        └─ Project: [eval]
 │     │           │ facts: fallible
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_26 AS __subquery_28]
-│           │ facts: rows=0..=1, fallible, const={__subquery_28=true}, not_null=[__subquery_28]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│        └─ Project: [__subquery_25 AS __subquery_27]
+│           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dk, dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -836,51 +821,51 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
-│     │           │ facts: rows=0..=1, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │           └─ Project: [true AS __subquery_32]
-│     │              │ facts: fallible, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │           │ facts: rows=0..=1, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │           └─ Project: [true AS __subquery_31]
+│     │              │ facts: fallible, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
-│        │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
-│        └─ Project: [true AS __subquery_34]
-│           │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
-│           └─ CteRef 9
-├─ CTE 11:
+│        │ facts: rows=0..=1, const={__subquery_33=true}, not_null=[__subquery_33]
+│        └─ Project: [true AS __subquery_33]
+│           │ facts: fallible, const={__subquery_33=true}, not_null=[__subquery_33]
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
-│        │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        ├─ Project: [__subquery_35 AS __subquery_37]
-│        │  │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ Project: [rval AS __subquery_36]
+│        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ Project: [rval AS __subquery_35]
 │           │ facts: fallible
 │           └─ Join (LeftSemi): on=[]
 │              │ facts: fallible
 │              ├─ TableScan: one_row projection=[*]
-│              └─ CteRef 11
-│                   facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│              └─ CteRef 10
+│                   facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
       └─ Project: [fk, dk, dseq]
          │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
          └─ Join (Inner): on=[]
-            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_39], equiv=[[fk, dk]]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_38], equiv=[[fk, dk]]
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
@@ -897,32 +882,32 @@ WithCtes
             │     │  │     │ facts: fallible, not_null=[__subquery_10]
             │     │  │     └─ CteRef 4
             │     │  │          facts: not_null=[__subquery_9]
-            │     │  └─ Project: [true AS __subquery_27]
-            │     │     │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │  └─ Project: [true AS __subquery_26]
+            │     │     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
-            └─ Project: [__subquery_39]
-               │ facts: rows=0..=1, fallible, not_null=[__subquery_39]
+            └─ Project: [__subquery_38]
+               │ facts: rows=0..=1, fallible, not_null=[__subquery_38]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40, __subquery_39]
-                  ├─ Project: [true AS __subquery_40]
-                  │  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39, __subquery_38]
+                  ├─ Project: [true AS __subquery_39]
+                  │  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [dk, dseq]
                         │ facts: fallible
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] PredicatePushdown (APPLIED) [verify: ok]
 WithCtes
@@ -1059,54 +1044,49 @@ WithCtes
 │                 │ facts: fallible, const={__subquery_23=true}, not_null=[__subquery_23]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [1 AS one]
 │     │        │ facts: fallible, const={one=1}, not_null=[one]
 │     │        └─ Project: [eval]
 │     │           │ facts: fallible
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_26 AS __subquery_28]
-│           │ facts: rows=0..=1, fallible, const={__subquery_28=true}, not_null=[__subquery_28]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│        └─ Project: [__subquery_25 AS __subquery_27]
+│           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dk, dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -1138,51 +1118,51 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
-│     │           │ facts: rows=0..=1, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │           └─ Project: [true AS __subquery_32]
-│     │              │ facts: fallible, const={__subquery_32=true}, not_null=[__subquery_32]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │           │ facts: rows=0..=1, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │           └─ Project: [true AS __subquery_31]
+│     │              │ facts: fallible, const={__subquery_31=true}, not_null=[__subquery_31]
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
-│        │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
-│        └─ Project: [true AS __subquery_34]
-│           │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
-│           └─ CteRef 9
-├─ CTE 11:
+│        │ facts: rows=0..=1, const={__subquery_33=true}, not_null=[__subquery_33]
+│        └─ Project: [true AS __subquery_33]
+│           │ facts: fallible, const={__subquery_33=true}, not_null=[__subquery_33]
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
-│        │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        ├─ Project: [__subquery_35 AS __subquery_37]
-│        │  │ facts: rows=0..=1, fallible, const={__subquery_37=true}, not_null=[__subquery_37]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ Project: [rval AS __subquery_36]
+│        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ Project: [rval AS __subquery_35]
 │           │ facts: fallible
 │           └─ Join (LeftSemi): on=[]
 │              │ facts: fallible
 │              ├─ TableScan: one_row projection=[*]
-│              └─ CteRef 11
-│                   facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│              └─ CteRef 10
+│                   facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
       └─ Project: [fk, dk, dseq]
          │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
          └─ Join (Inner): on=[]
-            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_39], equiv=[[fk, dk]]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            │ facts: fallible, not_null=[fk, dk, dseq, __subquery_38], equiv=[[fk, dk]]
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
@@ -1198,32 +1178,32 @@ WithCtes
             │     │  │     │ facts: fallible, not_null=[__subquery_10]
             │     │  │     └─ CteRef 4
             │     │  │          facts: not_null=[__subquery_9]
-            │     │  └─ Project: [true AS __subquery_27]
-            │     │     │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │  └─ Project: [true AS __subquery_26]
+            │     │     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
-            └─ Project: [__subquery_39]
-               │ facts: rows=0..=1, fallible, not_null=[__subquery_39]
+            └─ Project: [__subquery_38]
+               │ facts: rows=0..=1, fallible, not_null=[__subquery_38]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40, __subquery_39]
-                  ├─ Project: [true AS __subquery_40]
-                  │  │ facts: rows=0..=1, fallible, const={__subquery_40=true}, not_null=[__subquery_40]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39, __subquery_38]
+                  ├─ Project: [true AS __subquery_39]
+                  │  │ facts: rows=0..=1, fallible, const={__subquery_39=true}, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [dk, dseq]
                         │ facts: fallible
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] ProjectionPruning (APPLIED) [verify: ok]
 WithCtes
@@ -1360,54 +1340,49 @@ WithCtes
 │                 │ facts: fallible, const={__const=true}, not_null=[__const]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [true AS __const]
 │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        └─ Project: [true AS __const]
 │     │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
 │        └─ Project: [true AS __const]
 │           │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -1439,43 +1414,43 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
 │     │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │           └─ Project: [true AS __const]
 │     │              │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
 │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │        └─ Project: [true AS __const]
 │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 9
-├─ CTE 11:
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
 │        ├─ Project: [true AS __const]
 │        │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ Project: [rval AS __subquery_36]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ Project: [rval AS __subquery_35]
 │           │ facts: fallible
 │           └─ Join (LeftSemi): on=[]
 │              │ facts: fallible
 │              ├─ TableScan: one_row projection=[*]
-│              └─ CteRef 11
-│                   facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│              └─ CteRef 10
+│                   facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
@@ -1483,7 +1458,7 @@ WithCtes
          │ facts: fallible, const={__const=true}, not_null=[__const]
          └─ Join (Inner): on=[]
             │ facts: fallible, const={__const=true}, not_null=[dseq, __const]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[dseq]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[dseq]
@@ -1502,30 +1477,30 @@ WithCtes
             │     │  │          facts: not_null=[__subquery_9]
             │     │  └─ Project: [true AS __const]
             │     │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
             └─ Project: [true AS __const]
                │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_38]
                   ├─ Project: [true AS __const]
                   │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [true AS __const]
                         │ facts: fallible, const={__const=true}, not_null=[__const]
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] LimitPushdown (APPLIED) [verify: ok]
 WithCtes
@@ -1662,54 +1637,49 @@ WithCtes
 │                 │ facts: fallible, const={__const=true}, not_null=[__const]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     │     └─ Project: [true AS __const]
 │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        └─ Project: [true AS __const]
 │     │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │           └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │              │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │              │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │              └─ Join (Cross): on=[]
-│     │                 │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │                 ├─ Join (LeftSemi): on=[]
 │     │                 │  │ facts: fallible
 │     │                 │  ├─ TableScan: sub_err projection=[*]
-│     │                 │  └─ CteRef 7
-│     │                 │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │                 └─ CteRef 7
-│     │                      facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │                 │  └─ CteRef 6
+│     │                 │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │                 └─ CteRef 6
+│     │                      facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
 │        └─ Project: [true AS __const]
 │           │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -1741,45 +1711,45 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
 │     │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │           └─ Project: [true AS __const]
 │     │              │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
 │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │        └─ Project: [true AS __const]
 │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 9
-├─ CTE 11:
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
 │        ├─ Project: [true AS __const]
 │        │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 │        └─ Limit: skip=0, fetch=Some(2)
 │           │ facts: rows=0..=2
-│           └─ Project: [rval AS __subquery_36]
+│           └─ Project: [rval AS __subquery_35]
 │              │ facts: fallible
 │              └─ Join (LeftSemi): on=[]
 │                 │ facts: fallible
 │                 ├─ TableScan: one_row projection=[*]
-│                 └─ CteRef 11
-│                      facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│                 └─ CteRef 10
+│                      facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
@@ -1787,7 +1757,7 @@ WithCtes
          │ facts: fallible, const={__const=true}, not_null=[__const]
          └─ Join (Inner): on=[]
             │ facts: fallible, const={__const=true}, not_null=[dseq, __const]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[dseq]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[dseq]
@@ -1806,30 +1776,30 @@ WithCtes
             │     │  │          facts: not_null=[__subquery_9]
             │     │  └─ Project: [true AS __const]
             │     │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
             └─ Project: [true AS __const]
                │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_38]
                   ├─ Project: [true AS __const]
                   │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [true AS __const]
                         │ facts: fallible, const={__const=true}, not_null=[__const]
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 0] RedundantElimination (APPLIED) [verify: ok]
 WithCtes
@@ -1966,50 +1936,45 @@ WithCtes
 │                 │ facts: fallible, const={__const=true}, not_null=[__const]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │     └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │        │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │     └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │        │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │        └─ Join (Cross): on=[]
-│     │           │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │           ├─ Join (LeftSemi): on=[]
 │     │           │  │ facts: fallible
 │     │           │  ├─ TableScan: sub_err projection=[*]
-│     │           │  └─ CteRef 7
-│     │           │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │           └─ CteRef 7
-│     │                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │  └─ CteRef 6
+│     │           │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │           └─ CteRef 6
+│     │                facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
 │        └─ Project: [true AS __const]
 │           │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -2041,45 +2006,45 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
 │     │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │           └─ Project: [true AS __const]
 │     │              │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
 │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │        └─ Project: [true AS __const]
 │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 9
-├─ CTE 11:
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
 │        ├─ Project: [true AS __const]
 │        │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 │        └─ Limit: skip=0, fetch=Some(2)
 │           │ facts: rows=0..=2
-│           └─ Project: [rval AS __subquery_36]
+│           └─ Project: [rval AS __subquery_35]
 │              │ facts: fallible
 │              └─ Join (LeftSemi): on=[]
 │                 │ facts: fallible
 │                 ├─ TableScan: one_row projection=[*]
-│                 └─ CteRef 11
-│                      facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│                 └─ CteRef 10
+│                      facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
@@ -2087,7 +2052,7 @@ WithCtes
          │ facts: fallible, const={__const=true}, not_null=[__const]
          └─ Join (Inner): on=[]
             │ facts: fallible, const={__const=true}, not_null=[dseq, __const]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[dseq]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[dseq]
@@ -2106,30 +2071,30 @@ WithCtes
             │     │  │          facts: not_null=[__subquery_9]
             │     │  └─ Project: [true AS __const]
             │     │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
             └─ Project: [true AS __const]
                │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_38]
                   ├─ Project: [true AS __const]
                   │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [true AS __const]
                         │ facts: fallible, const={__const=true}, not_null=[__const]
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 [main iter 1] JoinReductions (APPLIED) [verify: ok]
 WithCtes
@@ -2266,50 +2231,45 @@ WithCtes
 │                 │ facts: fallible, const={__const=true}, not_null=[__const]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │     └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │        │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │     └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │        │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │        └─ Join (Cross): on=[]
-│     │           │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │           ├─ Join (LeftSemi): on=[]
 │     │           │  │ facts: fallible
 │     │           │  ├─ TableScan: sub_err projection=[*]
-│     │           │  └─ CteRef 7
-│     │           │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │           └─ CteRef 7
-│     │                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │  └─ CteRef 6
+│     │           │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │           └─ CteRef 6
+│     │                facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
 │        └─ Project: [true AS __const]
 │           │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -2341,45 +2301,45 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
 │     │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │           └─ Project: [true AS __const]
 │     │              │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
 │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │        └─ Project: [true AS __const]
 │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 9
-├─ CTE 11:
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
 │        ├─ Project: [true AS __const]
 │        │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 │        └─ Limit: skip=0, fetch=Some(2)
 │           │ facts: rows=0..=2
-│           └─ Project: [rval AS __subquery_36]
+│           └─ Project: [rval AS __subquery_35]
 │              │ facts: fallible
 │              └─ Join (LeftSemi): on=[]
 │                 │ facts: fallible
 │                 ├─ TableScan: one_row projection=[*]
-│                 └─ CteRef 11
-│                      facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│                 └─ CteRef 10
+│                      facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
@@ -2387,7 +2347,7 @@ WithCtes
          │ facts: fallible, const={__const=true}, not_null=[__const]
          └─ Join (Inner): on=[]
             │ facts: fallible, const={__const=true}, not_null=[dseq, __const]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[dseq]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[dseq]
@@ -2407,30 +2367,30 @@ WithCtes
             │     │  │                facts: not_null=[__subquery_9]
             │     │  └─ Project: [true AS __const]
             │     │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
             └─ Project: [true AS __const]
                │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_38]
                   ├─ Project: [true AS __const]
                   │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [true AS __const]
                         │ facts: fallible, const={__const=true}, not_null=[__const]
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
 
 == Join Search Trace ==
@@ -2586,50 +2546,45 @@ WithCtes
 │                 │ facts: fallible, const={__const=true}, not_null=[__const]
 │                 └─ CteRef 5
 ├─ CTE 7:
-│  └─ Project: [__subquery_24 AS __subquery_25]
-│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
-│     └─ CteRef 6
-│          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 8:
 │  └─ Join (LeftSemi): on=[]
-│     │ facts: rows=0..=1, fallible, const={__subquery_26=true}, not_null=[__subquery_26]
+│     │ facts: rows=0..=1, fallible, const={__subquery_25=true}, not_null=[__subquery_25]
 │     ├─ Limit: skip=0, fetch=Some(1)
-│     │  │ facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │  └─ Project: [true AS __subquery_26]
-│     │     │ facts: fallible, const={__subquery_26=true}, not_null=[__subquery_26]
-│     │     └─ Filter: CASE WHEN __subquery_25 THEN (CAST(eval AS Int32) = 5) ELSE false END
-│     │        │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  │ facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │  └─ Project: [true AS __subquery_25]
+│     │     │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │     └─ Filter: CASE WHEN __subquery_24 THEN (CAST(eval AS Int32) = 5) ELSE false END
+│     │        │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │        └─ Join (Cross): on=[]
-│     │           │ facts: fallible, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │ facts: fallible, const={__subquery_24=true}, not_null=[__subquery_24]
 │     │           ├─ Join (LeftSemi): on=[]
 │     │           │  │ facts: fallible
 │     │           │  ├─ TableScan: sub_err projection=[*]
-│     │           │  └─ CteRef 7
-│     │           │       facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
-│     │           └─ CteRef 7
-│     │                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+│     │           │  └─ CteRef 6
+│     │           │       facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
+│     │           └─ CteRef 6
+│     │                facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
 │     └─ CteRef 6
 │          facts: rows=0..=1, const={__subquery_24=true}, not_null=[__subquery_24]
-├─ CTE 9:
-│  └─ Project: [fk AS __subquery_29]
+├─ CTE 8:
+│  └─ Project: [fk AS __subquery_28]
 │     │ facts: fallible
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
 │        └─ Project: [true AS __const]
 │           │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 8
-│                facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-├─ CTE 10:
+│           └─ CteRef 7
+│                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+├─ CTE 9:
 │  └─ Join (LeftSemi): on=[]
 │     │ facts: fallible
 │     ├─ Project: [dseq]
 │     │  │ facts: fallible
-│     │  └─ Filter: ((__subquery_31 OR __subquery_33) OR (dk IS NULL))
+│     │  └─ Filter: ((__subquery_30 OR __subquery_32) OR (dk IS NULL))
 │     │     │ facts: fallible
 │     │     └─ Join (LeftMark): on=[]
 │     │        │ facts: fallible
-│     │        ├─ Join (LeftMark): on=[dk = __subquery_30]
+│     │        ├─ Join (LeftMark): on=[dk = __subquery_29]
 │     │        │  │ facts: fallible
 │     │        │  ├─ Join (LeftSemi): on=[]
 │     │        │  │  │ facts: fallible
@@ -2661,45 +2616,45 @@ WithCtes
 │     │        │  │        │ facts: fallible, const={__const=true}, not_null=[__const]
 │     │        │  │        └─ CteRef 4
 │     │        │  │             facts: not_null=[__subquery_9]
-│     │        │  └─ Project: [__subquery_29 AS __subquery_30]
+│     │        │  └─ Project: [__subquery_28 AS __subquery_29]
 │     │        │     │ facts: fallible
-│     │        │     └─ CteRef 9
+│     │        │     └─ CteRef 8
 │     │        └─ Limit: skip=0, fetch=Some(1)
 │     │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │           └─ Project: [true AS __const]
 │     │              │ facts: fallible, const={__const=true}, not_null=[__const]
-│     │              └─ Filter: (__subquery_29 IS NULL)
-│     │                 │ facts: fallible, bounds={__subquery_29: NULL}
-│     │                 └─ CteRef 9
+│     │              └─ Filter: (__subquery_28 IS NULL)
+│     │                 │ facts: fallible, bounds={__subquery_28: NULL}
+│     │                 └─ CteRef 8
 │     └─ Limit: skip=0, fetch=Some(1)
 │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │        └─ Project: [true AS __const]
 │           │ facts: fallible, const={__const=true}, not_null=[__const]
-│           └─ CteRef 9
-├─ CTE 11:
+│           └─ CteRef 8
+├─ CTE 10:
 │  └─ Limit: skip=0, fetch=Some(1)
-│     │ facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-│     └─ Project: [true AS __subquery_35]
-│        │ facts: fallible, const={__subquery_35=true}, not_null=[__subquery_35]
-│        └─ CteRef 10
-├─ CTE 12:
-│  └─ Project: [__subquery_36]
+│     │ facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+│     └─ Project: [true AS __subquery_34]
+│        │ facts: fallible, const={__subquery_34=true}, not_null=[__subquery_34]
+│        └─ CteRef 9
+├─ CTE 11:
+│  └─ Project: [__subquery_35]
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
 │        ├─ Project: [true AS __const]
 │        │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-│        │  └─ CteRef 11
-│        │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│        │  └─ CteRef 10
+│        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 │        └─ Limit: skip=0, fetch=Some(2)
 │           │ facts: rows=0..=2
-│           └─ Project: [rval AS __subquery_36]
+│           └─ Project: [rval AS __subquery_35]
 │              │ facts: fallible
 │              └─ Join (LeftSemi): on=[]
 │                 │ facts: fallible
 │                 ├─ TableScan: one_row projection=[*]
-│                 └─ CteRef 11
-│                      facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
+│                 └─ CteRef 10
+│                      facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
 └─ Body:
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
       │ facts: rows=1..=1, fallible, not_null=[cnt]
@@ -2707,7 +2662,7 @@ WithCtes
          │ facts: fallible, const={__const=true}, not_null=[__const]
          └─ Join (Inner): on=[]
             │ facts: fallible, const={__const=true}, not_null=[dseq, __const]
-            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_36)
+            ├─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_35)
             │  │ facts: fallible, not_null=[dseq]
             │  └─ Join (Inner): on=[]
             │     │ facts: fallible, not_null=[dseq]
@@ -2727,28 +2682,28 @@ WithCtes
             │     │  │                facts: not_null=[__subquery_9]
             │     │  └─ Project: [true AS __const]
             │     │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-            │     │     └─ CteRef 8
-            │     │          facts: rows=0..=1, const={__subquery_26=true}, not_null=[__subquery_26]
-            │     └─ CteRef 12
+            │     │     └─ CteRef 7
+            │     │          facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
+            │     └─ CteRef 11
             │          facts: rows=0..=1
             └─ Project: [true AS __const]
                │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
                └─ Join (Single): on=[]
-                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_39]
+                  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const, __subquery_38]
                   ├─ Project: [true AS __const]
                   │  │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
-                  │  └─ CteRef 11
-                  │       facts: rows=0..=1, const={__subquery_35=true}, not_null=[__subquery_35]
-                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_39]]
-                     │ facts: rows=1..=1, fallible, not_null=[__subquery_39]
+                  │  └─ CteRef 10
+                  │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
+                  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_38]]
+                     │ facts: rows=1..=1, fallible, not_null=[__subquery_38]
                      └─ Project: [true AS __const]
                         │ facts: fallible, const={__const=true}, not_null=[__const]
-                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_38) = false) THEN false ELSE true END
+                        └─ Filter: CASE WHEN ((CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_37) = false) THEN false ELSE true END
                            │ facts: fallible
                            └─ Join (Inner): on=[]
                               │ facts: fallible
-                              ├─ CteRef 10
-                              └─ Project: [__subquery_36 AS __subquery_38]
+                              ├─ CteRef 9
+                              └─ Project: [__subquery_35 AS __subquery_37]
                                  │ facts: rows=0..=1, fallible
-                                 └─ CteRef 12
+                                 └─ CteRef 11
                                       facts: rows=0..=1
