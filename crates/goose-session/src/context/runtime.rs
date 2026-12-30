@@ -242,8 +242,11 @@ impl RuntimeContext {
                         table: table.clone(),
                     })
                 } else {
+                    if first.eq_ignore_ascii_case("memory") {
+                        return None;
+                    }
                     let mount = self.mounts.resolve(self.database()?)?;
-                    if mount.kind == MountKind::Sample {
+                    if mount.kind != MountKind::Directory {
                         return None;
                     }
                     let mut namespace = Vec::with_capacity(1 + middle.len());
