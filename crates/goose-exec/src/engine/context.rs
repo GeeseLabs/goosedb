@@ -226,6 +226,7 @@ impl<'a> CancelFlag<'a> {
 #[derive(Clone)]
 pub(crate) struct StagedSinkContext {
     pub(crate) run_id: String,
+    pub(crate) attempt_dir: Option<PathBuf>,
     pub(crate) outcomes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -233,6 +234,7 @@ impl StagedSinkContext {
     pub(crate) fn new(run_id: String) -> Self {
         Self {
             run_id,
+            attempt_dir: None,
             outcomes: Arc::new(Mutex::new(Vec::new())),
         }
     }

@@ -39,6 +39,7 @@ use crate::distributed::result_stream::ResultChannel;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::TransferScopes;
 use crate::distributed::transport::clear_credit_connections;
+use crate::memory_pool::MemoryReservation;
 use crate::pool::MorselThreadPool;
 
 pub fn handle_worker_request(
@@ -55,6 +56,17 @@ pub fn handle_stage_request(
     shutdown: &AtomicBool,
     socket: Option<ResultChannel>,
 ) -> WireMessage {
+    stage_reply(msg, state, shutdown, socket).0
+}
+
+/// The transport holds the root payload reservation through the reply write.
+pub(super) fn stage_reply(
+    msg: WireMessage,
+    state: &WorkerState,
+    shutdown: &AtomicBool,
+    socket: Option<ResultChannel>,
+) -> (WireMessage, Option<MemoryReservation>) {
+    let mut charge = None;
     let finished = match (&state.observer, &msg) {
         (
             Some(observe),
@@ -88,13 +100,13 @@ pub fn handle_stage_request(
         _ => None,
     };
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_worker_request(msg, state, shutdown, socket)
+        dispatch_worker_request(msg, state, shutdown, socket, &mut charge)
     }))
     .unwrap_or_else(|_| WireMessage::error(ErrorCode::Internal, "Worker request panicked"));
     if let Some(finish) = finished {
         finish(&reply);
     }
-    reply
+    (reply, charge)
 }
 
 /// The listener bounds each shuffle transfer by its job's cancellation and query deadline
@@ -109,6 +121,7 @@ fn dispatch_worker_request(
     state: &WorkerState,
     shutdown: &AtomicBool,
     socket: Option<ResultChannel>,
+    charge: &mut Option<MemoryReservation>,
 ) -> WireMessage {
     let _auth = RpcAuthScope::enter(state.auth.as_ref());
     // Close admission at the job boundary. Leased queries may be between stages.
@@ -493,7 +506,7 @@ fn dispatch_worker_request(
                 .as_ref()
                 .expect("a stage has an attempt")
                 .cancelled();
-            execute_worker_stage(state, stage, socket, Arc::clone(cancelled))
+            execute_worker_stage(state, stage, socket, Arc::clone(cancelled), charge)
                 .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)))
         }
         WireMessage::RunCompactionTaskV2 { task_json, .. } => {

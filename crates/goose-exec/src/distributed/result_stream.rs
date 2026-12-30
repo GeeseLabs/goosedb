@@ -54,6 +54,19 @@ pub fn deliver(
     pool: Arc<MemoryPool>,
     bytes: ChunkPayload,
 ) -> exn::Result<(), DistributedError> {
+    let (batches, _charge) = decode(pool, bytes)?;
+    for batch in batches {
+        if batch.active_rows() != 0 {
+            sink(batch)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode(
+    pool: Arc<MemoryPool>,
+    bytes: ChunkPayload,
+) -> exn::Result<(Vec<RowVector>, MemoryReservation), DistributedError> {
     let needed =
         row_vector_chunk_decode_reservation(&bytes).map_err(DistributedError::from_vector)?;
     let mut charge = MemoryReservation::new(Some(pool), "Root result decode");
@@ -63,12 +76,7 @@ pub fn deliver(
     // host-wide ingress bytes or transient decompression headroom.
     drop(bytes);
     charge.try_resize(crate::memory_pool::estimate_batches_bytes(&batches))?;
-    for batch in batches {
-        if batch.active_rows() != 0 {
-            sink(batch)?;
-        }
-    }
-    Ok(())
+    Ok((batches, charge))
 }
 
 /// Transport sink for streaming root stage result batches back to the coordinator.

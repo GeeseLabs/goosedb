@@ -121,6 +121,7 @@ pub struct DriverSinkWriter {
     cancelled: Option<Arc<AtomicBool>>,
     staging_dir: PathBuf,
     run_id: String,
+    part_prefix: String,
     worker_id: usize,
     driver_id: usize,
     partitions: Vec<hive::PartitionColumn>,
@@ -230,7 +231,17 @@ impl DriverSinkWriter {
             )));
         }
 
-        let staging_dir = staging_dir.as_ref().to_path_buf();
+        // Keep one run for catalog publication and rollback. Flatten the worker's
+        // attempt directory into each file name so partition paths stay unchanged.
+        let mut staging_dir = staging_dir.as_ref().to_path_buf();
+        let attempt = staging_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&format!("w{worker_id}-a")))
+            .and_then(|id| id.parse::<u64>().ok());
+        if attempt.is_some() {
+            staging_dir.pop();
+        }
         validate_staging_dir_location(&target_loc, &staging_dir)?;
         let shared_run_id = staging_dir
             .file_name()
@@ -239,6 +250,10 @@ impl DriverSinkWriter {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let run_id = shared_run_id.clone().unwrap_or_else(new_run_id);
+        let part_prefix = match attempt {
+            Some(id) => format!("part-{run_id}-w{worker_id}-a{id}"),
+            None => format!("part-{run_id}-w{worker_id}"),
+        };
         let write_loc = config.write_location(&run_id);
         if write_loc != target_loc {
             config.check_target_write(&write_loc)?;
@@ -316,6 +331,7 @@ impl DriverSinkWriter {
             cancelled: None,
             staging_dir,
             run_id,
+            part_prefix,
             worker_id,
             driver_id,
             partitions,
@@ -630,10 +646,7 @@ impl DriverSinkWriter {
                 None => self.config.part_file_extension(),
             },
         };
-        let filename = format!(
-            "part-{}-w{}-d{}-{seq:05}.{ext}",
-            self.run_id, self.worker_id, self.driver_id
-        );
+        let filename = format!("{}-d{}-{seq:05}.{ext}", self.part_prefix, self.driver_id);
         let (relative_path, partition_values) = format_hive_relative_path(
             &self.partitions,
             key,

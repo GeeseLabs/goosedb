@@ -292,14 +292,15 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                 credentials: credentials.clone(),
                 ..SinkConfig::new(&location)
             };
-            let stage = |run: &str| {
-                let staging = staging_dir_for_location(&location, run);
+            let stage = |run: &str, attempt| {
+                let staging =
+                    staging_dir_for_location(&location, run).join(format!("w0-a{attempt}"));
                 let mut writer =
                     DriverSinkWriter::new(config.clone(), schema.clone(), staging, 0, 0).unwrap();
                 writer.write_batch(&batch).unwrap();
                 writer.finish().unwrap()
             };
-            let abandoned = stage(&format!("aborted-{ext}"));
+            let abandoned = stage(&format!("aborted-{ext}"), 0);
             assert_eq!(state.objects.read().unwrap()[&key], b"prior object");
             assert!(
                 abandoned.staged_files[0]
@@ -318,7 +319,13 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                     .keys()
                     .any(|key| key.contains(".goose-staged-"))
             );
-            let outcome = stage(&format!("commit-{ext}"));
+            let run = format!("commit-{ext}");
+            let stale = stage(&run, 0);
+            let outcome = stage(&run, 1);
+            assert_ne!(
+                stale.staged_files[0].remote_uri,
+                outcome.staged_files[0].remote_uri
+            );
             let staged = outcome.staged_files[0]
                 .remote_uri
                 .as_ref()

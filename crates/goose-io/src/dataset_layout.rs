@@ -286,8 +286,8 @@ pub fn matches_dataset_extension(ext: &str, expected_ext: &str) -> bool {
         || (expected_ext.eq_ignore_ascii_case("jsonl") && ext.eq_ignore_ascii_case("ndjson"))
 }
 
-/// Checks whether a filename stem matches Goose's generated `part-<run>-w<w>-d<d>-<seq>` or
-/// empty `part-<run>-00000` naming convention.
+/// Checks whether a filename stem matches Goose's generated
+/// `part-<run>-w<w>[-a<attempt>]-d<d>-<seq>` or empty `part-<run>-00000` naming convention.
 pub fn is_goose_writer_part_stem(stem: &str) -> bool {
     let Some(part) = stem.strip_prefix("part-") else {
         return false;
@@ -295,7 +295,7 @@ pub fn is_goose_writer_part_stem(stem: &str) -> bool {
     let Some((run, shard)) = part.split_once("-w") else {
         return part.strip_suffix("-00000").is_some_and(is_generated_run_id);
     };
-    let Some((worker, rest)) = shard.split_once("-d") else {
+    let Some((worker, rest)) = split_writer_shard(shard) else {
         return false;
     };
     let Some((driver, seq)) = rest.split_once('-') else {
@@ -306,6 +306,17 @@ pub fn is_goose_writer_part_stem(stem: &str) -> bool {
         && index(worker)
         && index(driver)
         && seq.parse::<usize>().is_ok_and(|n| format!("{n:05}") == seq)
+}
+
+/// Separate the worker and driver fields for both ownership checks and run cleanup.
+pub(crate) fn split_writer_shard(shard: &str) -> Option<(&str, &str)> {
+    let (worker, rest) = shard.split_once("-d")?;
+    let worker = match worker.split_once("-a") {
+        Some((worker, id)) if id.parse::<u64>().is_ok_and(|n| n.to_string() == id) => worker,
+        Some(_) => return None,
+        None => worker,
+    };
+    Some((worker, rest))
 }
 
 /// Checks the canonical representation produced by `sink::new_run_id`. Caller-supplied

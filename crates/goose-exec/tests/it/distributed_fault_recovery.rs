@@ -34,12 +34,14 @@ use goose_exec::distributed::transport::TunnelSession;
 use goose_exec::distributed::transport::decode_tunnel_frame;
 use goose_exec::distributed::transport::read_frame;
 use goose_exec::distributed::transport::register_worker_tunnel;
+use goose_exec::distributed::transport::send_rpc;
 use goose_exec::distributed::transport::unregister_worker_tunnel;
 use goose_exec::distributed::transport::write_frame;
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::test_utils::distributed::result_stream::ResultChannel;
 use goose_exec::test_utils::distributed::result_stream::sender_with_shutdown;
 use goose_exec::test_utils::distributed::transport::client::send_rpc_typed_in_pool;
+use goose_exec::test_utils::distributed::transport::listener::start_listener;
 use goose_exec::test_utils::distributed::transport::tunnel::PendingCall;
 use goose_exec::*;
 use goose_ir::DataType;
@@ -455,6 +457,7 @@ struct ReplayReorderingProvider {
     sorted_batches: Vec<RowVector>,
     permuted_batches: Vec<RowVector>,
     replayed_off_owner: Arc<AtomicBool>,
+    cleanup: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
 
 impl SinkRuntime for ReplayReorderingProvider {
@@ -482,6 +485,30 @@ impl SinkRuntime for ReplayReorderingProvider {
 
     fn cleanup_staging_dir(&self, staging_dir: &Path) {
         self.inner.cleanup_staging_dir(staging_dir);
+    }
+
+    fn cleanup_worker_remote_staging(&self, target: &str, dir: &Path, worker: usize) {
+        if let Some((ready, release)) = &self.cleanup {
+            let scope = dir.file_name().unwrap().to_str().unwrap();
+            assert!(scope.starts_with(&format!("w{worker}-a")));
+            let file = std::fs::read_dir(dir.parent().unwrap())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name();
+            assert!(file.to_str().unwrap().contains(scope));
+            ready.send(()).unwrap();
+            release
+                .lock()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+            // Model a delayed delete of the exact object written by this attempt.
+            let stale = Path::new(target).join(file);
+            if stale.exists() {
+                std::fs::remove_file(stale).unwrap();
+            }
+        }
     }
 
     fn open_driver_writer(
@@ -555,6 +582,95 @@ impl WorkerStorageProvider for ReplayReorderingProvider {
     fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError> {
         self.inner.execute_compaction_task_json(task_json)
     }
+}
+
+#[test]
+fn sink_retry_late_cleanup_preserves_only_the_winning_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("rows");
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+    let (ready, staged) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let slow = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        cfg.clone(),
+        Arc::new(ReplayReorderingProvider {
+            inner: goose_io::io_storage_provider(),
+            sorted_batches: vec![],
+            permuted_batches: vec![],
+            replayed_off_owner: Arc::default(),
+            cleanup: Some((ready, Mutex::new(resume))),
+        }),
+    )
+    .unwrap();
+    let worker =
+        WorkerNode::start_with_storage("127.0.0.1:0", cfg.clone(), goose_io::io_storage_provider())
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (send, receive) = mpsc::channel();
+    let staged = Mutex::new(staged);
+    let winner = worker.addr();
+    let primary = slow.addr();
+    // Replay the same sink envelope while the first worker is inside its drop guard.
+    let proxy = start_listener(listener, stop.clone(), false, move |msg| {
+        if matches!(msg, WireMessage::OpenJob { .. }) {
+            send_rpc(&primary, &msg).unwrap();
+        }
+        if matches!(msg, WireMessage::RunSinkStage { .. }) {
+            send.send(msg.clone()).unwrap();
+            staged.lock().recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        send_rpc(&winner, &msg).unwrap()
+    })
+    .unwrap();
+    let plan = PhysicalPlan::Sink {
+        input: Box::new(PhysicalPlan::Values {
+            schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            rows: vec![vec![ScalarValue::Int64(7)], vec![ScalarValue::Int64(9)]],
+        }),
+        spec: SinkSpec::new(
+            target.to_string_lossy(),
+            goose_ir::SinkFormat::Jsonl,
+            goose_ir::SinkWriteMode::Overwrite,
+        ),
+    };
+    let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: vec![addr],
+    });
+    let first = std::thread::spawn(move || {
+        let request = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+        send_rpc(&slow.addr(), &request).unwrap()
+    });
+    let (_, profile) = Coordinator::execute_with_sink_runtime(
+        &plan,
+        &cfg,
+        &HashMap::new(),
+        goose_io::io_sink_runtime(),
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        first.join().unwrap(),
+        WireMessage::SinkStageResult { .. }
+    ));
+    stop.store(true, Ordering::Release);
+    proxy.join().unwrap();
+    let summary = profile.sink_summary.unwrap();
+    assert_eq!((summary.rows_written, summary.files_written), (2, 1));
+    let files = std::fs::read_dir(target)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [r#"{"id":7}"#, r#"{"id":9}"#]
+    );
 }
 
 #[test]
@@ -634,6 +750,7 @@ fn fix_g_skew_split_recovery_restarts_cleanly_when_replayed_bytes_change() {
         sorted_batches: sorted_batches.clone(),
         permuted_batches,
         replayed_off_owner: Arc::clone(&replayed_off_owner),
+        cleanup: None,
     });
 
     // 4 workers, capacity 3: initial active set [w0, w1, w2], spare w3.

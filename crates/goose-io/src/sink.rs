@@ -1066,18 +1066,19 @@ fn matches_sink_run_part(name: &str, part_prefix: &str) -> bool {
         return false;
     };
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    let mut parts = suffix.splitn(3, '-');
-    parts
-        .next()
-        .and_then(|value| value.strip_prefix('w'))
-        .is_some_and(digits)
-        && parts
-            .next()
-            .and_then(|value| value.strip_prefix('d'))
-            .is_some_and(digits)
-        && parts
-            .next()
-            .and_then(|value| value.split_once('.'))
+    let Some((worker, rest)) = suffix
+        .strip_prefix('w')
+        .and_then(crate::dataset_layout::split_writer_shard)
+    else {
+        return false;
+    };
+    let Some((driver, file)) = rest.split_once('-') else {
+        return false;
+    };
+    digits(worker)
+        && digits(driver)
+        && file
+            .split_once('.')
             .is_some_and(|(sequence, _)| digits(sequence))
 }
 
