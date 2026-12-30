@@ -864,8 +864,44 @@ fn fused_aggregates_share_bound_arguments_across_count_star() {
 }
 
 #[test]
+fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![goose_ir::col_ref(schema.field(0))],
+            &[goose_ir::count_star()],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(
+                schema
+                    .clone()
+                    .with_field(Field::new("n", DataType::Int64, false)),
+            ),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    );
+    // Both groups fit. Migrating and staging every duplicate key would exceed the pool.
+    let pool = goose_exec::MemoryPool::new(4096);
+    let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+    for (input, key, rows) in [(&schema, 0, 1), (&schema.with_qualifier("t"), 1, 4096)] {
+        let column = Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(rows, |_| key),
+            nulls: None,
+        });
+        let batch = RowVector::new(Arc::new(input.clone()), vec![column]).unwrap();
+        sink.ingest(batch, None).unwrap();
+    }
+    drop(sink.finish().unwrap());
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn fused_agg_reports_expression_errors_before_charging_for_migration() {
-    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]).with_global_ids();
+    let schema =
+        Schema::from_fields(["x", "other"].map(|name| Field::new(name, DataType::Int64, false)))
+            .with_global_ids();
     let arg = goose_ir::binary(
         goose_ir::lit(1_i64),
         goose_ir::BinaryOp::IntDiv,
@@ -876,7 +912,7 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
         &[sum(arg)],
         &schema,
         HashAggMode::Single,
-        Arc::new(schema.clone()),
+        Arc::new(Schema::from_fields([Field::nullable("s", DataType::Int64)])),
         1,
         OperatorMetrics::new_arc(),
     )
@@ -888,17 +924,20 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     let agg = Arc::new(agg);
     let mut values = vec![ScalarValue::Int64(1); 129];
     values[128] = ScalarValue::Int64(0);
-    let batch = goose_test_kit::fixtures::row_batch(&schema, &[values]).with_selection(
-        SelectivityVector::from_sorted_u32_indices(129, &(0..129).step_by(2).collect::<Vec<_>>()),
-    );
+    let batch =
+        goose_test_kit::fixtures::row_batch(&schema, &[values, vec![ScalarValue::Int64(1); 129]])
+            .with_selection(SelectivityVector::from_sorted_u32_indices(
+                129,
+                &(0..129).step_by(2).collect::<Vec<_>>(),
+            ));
     for changed_layout in [false, true] {
         let pool = goose_exec::MemoryPool::new(bytes);
         let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
         let input = if changed_layout {
-            // The new qualifier rejects lane admission. The bound ID still
-            // resolves in the ordinary evaluator.
+            // The ID for x moved to slot 1. Reusing slot 0 would hide division by zero.
             sink.ingest(batch.slice(0, 128), None).unwrap();
-            goose_test_kit::fixtures::row_batch(&schema.with_qualifier("t"), &[vec![0i64.into()]])
+            let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
+            goose_test_kit::fixtures::row_batch(&swapped, &[vec![1i64.into()], vec![0i64.into()]])
         } else {
             batch.clone()
         };

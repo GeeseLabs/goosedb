@@ -765,7 +765,6 @@ impl LaneFilterEval {
 
     pub(crate) fn try_eval(
         &self,
-        bound: &CompiledProgram,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> Option<exn::Result<SelectivityVector, ExecError>> {
@@ -774,7 +773,7 @@ impl LaneFilterEval {
         ) {
             return None;
         }
-        if !bound.matches_input_schema(&batch.schema) || !self.program.matches_columns(batch) {
+        if !self.program.matches_input(batch) {
             return None;
         }
         if self
@@ -941,12 +940,13 @@ impl LaneProjection {
         output_schema: &Schema,
         filters: Option<LaneLowerer>,
     ) -> Option<Self> {
-        let block = bound.block_for_schema(&input_schema)?;
+        let has_filters = filters.is_some();
+        let mut lowerer =
+            filters.unwrap_or_else(|| LaneLowerer::from_schema(Arc::clone(&input_schema)));
+        let block = lowerer.bound_block(bound, &input_schema)?;
         if block.outputs.len() != output_schema.len() {
             return None;
         }
-        let has_filters = filters.is_some();
-        let mut lowerer = filters.unwrap_or_else(|| LaneLowerer::from_schema(input_schema));
         let mut region = LaneRegion::new(block);
         let mut slots = Vec::with_capacity(block.outputs.len());
         let mut lane_outputs = Vec::new();
@@ -1091,7 +1091,6 @@ impl LaneProjectEval {
 
     pub(crate) fn try_eval(
         &self,
-        bound: &CompiledProgram,
         batch: &RowVector,
     ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
         if !crate::primitives::pipeline::primitives_enabled_for_host(
@@ -1099,10 +1098,7 @@ impl LaneProjectEval {
         ) {
             return None;
         }
-        if !bound.matches_input_schema(&batch.schema)
-            || !self.0.program.matches_columns(batch)
-            || self.0.prefers_dictionary(batch)
-        {
+        if !self.0.program.matches_input(batch) || self.0.prefers_dictionary(batch) {
             return None;
         }
 

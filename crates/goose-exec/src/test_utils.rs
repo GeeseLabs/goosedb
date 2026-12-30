@@ -649,11 +649,7 @@ pub mod operators {
             project: &ProjectOp,
             batch: &goose_vector::RowVector,
         ) -> Option<exn::Result<Vec<goose_vector::Vector>, crate::ExecError>> {
-            project
-                .lane_project
-                .get()?
-                .as_ref()?
-                .try_eval(project.compiled.get()?.as_ref()?, batch)
+            project.lane_project.get()?.as_ref()?.try_eval(batch)
         }
     }
     pub mod semi_filter {

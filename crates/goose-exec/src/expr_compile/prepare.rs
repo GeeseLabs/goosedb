@@ -43,6 +43,11 @@ pub struct BoundSlot {
 }
 
 impl BoundSlot {
+    fn matches(&self, schema: &Schema) -> bool {
+        schema.resolve_column(self.id, self.qualifier.as_deref(), &self.name) == Some(self.slot)
+            && schema.field(self.slot).data_type == self.data_type
+    }
+
     pub(crate) fn name_bytes(&self) -> usize {
         self.name.capacity() + self.qualifier.as_ref().map_or(0, String::capacity)
     }
@@ -878,7 +883,7 @@ pub(crate) fn expr_decimal_inputs_in_contract(expr: &Expr, batch: &RowVector) ->
 }
 
 /// Field equality omits qualifiers, which can change the slot of a name-bound reference.
-pub(crate) fn same_input_layout(a: &Schema, b: &Schema) -> bool {
+fn same_input_layout(a: &Schema, b: &Schema) -> bool {
     std::ptr::eq(a, b)
         || (a.len() == b.len()
             && a.fields.iter().zip(&b.fields).all(|(a, b)| {
@@ -887,6 +892,17 @@ pub(crate) fn same_input_layout(a: &Schema, b: &Schema) -> bool {
                     && a.qualifier == b.qualifier
                     && a.data_type == b.data_type
             }))
+}
+
+/// A source may add or omit a qualifier without changing the slots referenced
+/// by the plan. Re-resolve only on a layout change, using the original references.
+pub(crate) fn matches_input_bindings<'a>(
+    expected: &Schema,
+    actual: &Schema,
+    mut bindings: impl Iterator<Item = &'a BoundSlot>,
+) -> bool {
+    same_input_layout(expected, actual)
+        || (expected.len() == actual.len() && bindings.all(|b| b.matches(actual)))
 }
 
 impl CompiledProgram {
@@ -915,12 +931,7 @@ impl CompiledProgram {
     /// A scan may omit the plan's table qualifier. Accept a different layout
     /// only if every original reference still resolves to its bound slot and type.
     pub(crate) fn matches_input_schema(&self, schema: &Schema) -> bool {
-        same_input_layout(schema, &self.input_schema)
-            || (schema.len() == self.input_schema.len()
-                && self.bound_slots.iter().all(|b| {
-                    schema.resolve_column(b.id, b.qualifier.as_deref(), &b.name) == Some(b.slot)
-                        && schema.field(b.slot).data_type == b.data_type
-                }))
+        matches_input_bindings(&self.input_schema, schema, self.bound_slots.iter())
     }
 
     pub(crate) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
@@ -960,10 +971,8 @@ impl CompiledProgram {
         if same_bindings {
             return Ok(());
         }
-        for b in &self.bound_slots {
-            if schema.resolve_column(b.id, b.qualifier.as_deref(), &b.name) != Some(b.slot)
-                || schema.field(b.slot).data_type != b.data_type
-            {
+        for b in self.bound_slots.iter() {
+            if !b.matches(schema) {
                 exn::bail!(ExecError::type_mismatch(format!(
                     "Column {} no longer matches input slot {}",
                     b.name, b.slot

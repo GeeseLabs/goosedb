@@ -41,9 +41,10 @@ pub(crate) use operators::LaneProjectEval;
 
 #[cfg(feature = "test-utils")]
 use crate::error::ExecError;
+use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::decimal_column_within_precision;
+use crate::expr_compile::prepare::matches_input_bindings;
 use crate::expr_compile::prepare::physical_type_compatible;
-use crate::expr_compile::prepare::same_input_layout;
 use crate::primitives::span::Wide128;
 
 /// Number of lanes processed per word-aligned CPU tile (1 bit per lane in `u64`).
@@ -373,6 +374,7 @@ pub struct LaneProgram {
     pub reg_types: Vec<LaneType>,
     pub used_cols: Vec<bool>,
     input_schema: Arc<Schema>,
+    input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
 }
@@ -381,7 +383,11 @@ impl LaneProgram {
     /// Validate the entire input binding once before exposing physical column spans.
     /// Decimal casts and guards may rely on the declared coefficient precision.
     pub(crate) fn matches_input(&self, batch: &RowVector) -> bool {
-        same_input_layout(&self.input_schema, &batch.schema) && self.matches_columns(batch)
+        matches_input_bindings(
+            &self.input_schema,
+            &batch.schema,
+            self.input_bindings.iter().flat_map(|slots| slots.iter()),
+        ) && self.matches_columns(batch)
     }
 
     fn matches_columns(&self, batch: &RowVector) -> bool {

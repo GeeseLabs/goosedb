@@ -28,6 +28,7 @@ use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
+use crate::expr_compile::prepare::BoundSlot;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyKind;
@@ -77,6 +78,8 @@ pub struct LaneLowerer {
     env_base_utf8: Vec<Option<usize>>,
     /// Base input schema (before any fused `Project` steps).
     base_schema: Arc<Schema>,
+    input_bindings: Vec<Arc<[BoundSlot]>>,
+    projected: bool,
     /// CSE cache for loaded columns and constant expressions in the current scope.
     col_cache: HashMap<(u16, LaneType), Reg>,
     str_pack_cache: HashMap<(u16, u8), Reg>,
@@ -104,6 +107,8 @@ impl LaneLowerer {
             env: vec![None; n],
             env_base_utf8,
             base_schema,
+            input_bindings: Vec::new(),
+            projected: false,
             col_cache: HashMap::new(),
             str_pack_cache: HashMap::new(),
             const64_cache: HashMap::new(),
@@ -182,6 +187,20 @@ impl LaneLowerer {
         }
     }
 
+    /// Filters keep the input schema. Once a projection defines a new one,
+    /// its consumers refer to registers and must not resolve against the scan.
+    pub(in crate::primitives) fn bound_block<'p>(
+        &mut self,
+        program: &'p CompiledProgram,
+        schema: &Schema,
+    ) -> Option<&'p DagBlock> {
+        let block = program.block_for_schema(schema)?;
+        if !self.projected {
+            self.input_bindings.push(program.input_bindings());
+        }
+        Some(block)
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn lower_filter(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
         let program = ExprCompiler::compile_filter(predicate, schema, None).ok()?;
@@ -193,7 +212,7 @@ impl LaneLowerer {
         program: &CompiledProgram,
         schema: &Schema,
     ) -> Option<()> {
-        let block = program.block_for_schema(schema)?;
+        let block = self.bound_block(program, schema)?;
         let [id] = block.outputs[..] else {
             return None;
         };
@@ -253,7 +272,7 @@ impl LaneLowerer {
         program: &CompiledProgram,
         schema: &Schema,
     ) -> Option<()> {
-        let block = program.block_for_schema(schema)?;
+        let block = self.bound_block(program, schema)?;
         let mut region = LaneRegion::new(block);
         let mut next_env = Vec::with_capacity(block.outputs.len());
         let mut next_utf8 = Vec::with_capacity(block.outputs.len());
@@ -270,6 +289,7 @@ impl LaneLowerer {
             next_env.push(Some(self.lower_node(&mut region, id)?));
             next_utf8.push(None);
         }
+        self.projected = true;
         self.env = next_env;
         self.env_base_utf8 = next_utf8;
         Some(())
@@ -1377,6 +1397,7 @@ impl LaneLowerer {
         }
         LaneProgram {
             input_schema: self.base_schema,
+            input_bindings: self.input_bindings,
             checked_slots,
             insts: self.insts,
             reg_types: self.reg_types,

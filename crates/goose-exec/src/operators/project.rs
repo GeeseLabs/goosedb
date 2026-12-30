@@ -93,8 +93,7 @@ impl ProjectOp {
         let lane = self.lane_project.get_or_init(|| {
             LaneProjectEval::try_compile(compiled?, Arc::clone(&batch.schema), &self.output_schema)
         });
-        let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(compiled?, &batch))
-        {
+        let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
             result?
         } else if let Some(program) =
             compiled.filter(|program| program.matches_batch_schema(&batch))

@@ -150,19 +150,30 @@ impl FusedAggPlan {
 
         // Keys and arguments see the same active rows. Bind them together so
         // their shared arithmetic has one definition and one checked type.
-        let expressions = agg_exec
-            .group_exprs
+        let combined;
+        let bound = if agg_exec
+            .agg_specs
             .iter()
-            .chain(
-                agg_exec
-                    .agg_specs
-                    .iter()
-                    .filter_map(|spec| spec.arg_expr.as_ref()),
-            )
-            .cloned()
-            .collect::<Vec<_>>();
-        let bound = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
-        let block = bound.block_for_schema(cur_schema)?;
+            .all(|spec| spec.arg_expr.is_none())
+            && let Some(Some(groups)) = agg_exec.compiled_groups.get()
+        {
+            // The ordinary grouping program already covers every input to COUNT(*).
+            groups
+        } else {
+            let args = agg_exec
+                .agg_specs
+                .iter()
+                .filter_map(|spec| spec.arg_expr.as_ref());
+            let expressions = agg_exec
+                .group_exprs
+                .iter()
+                .chain(args)
+                .cloned()
+                .collect::<Vec<_>>();
+            combined = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
+            &combined
+        };
+        let block = lowerer.bound_block(bound, cur_schema)?;
         let mut region = LaneRegion::new(block);
         let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
         let (key_layout, key_reg, hash_reg) = if keys.is_empty() {

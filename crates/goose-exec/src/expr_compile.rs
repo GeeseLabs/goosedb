@@ -96,7 +96,7 @@ impl CompileHints {
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     input_schema: Arc<Schema>,
-    bound_slots: Vec<BoundSlot>,
+    bound_slots: Arc<[BoundSlot]>,
     decimal_bound_slots: Vec<(usize, u8)>,
     block: Arc<DagBlock>,
     filter: Option<CompiledFilter>,
@@ -109,6 +109,10 @@ impl CompiledProgram {
     /// DAG column indices are local to the schema used for binding.
     pub(crate) fn block_for_schema(&self, input: &Schema) -> Option<&DagBlock> {
         self.matches_input_schema(input).then_some(&self.block)
+    }
+
+    pub(crate) fn input_bindings(&self) -> Arc<[BoundSlot]> {
+        Arc::clone(&self.bound_slots)
     }
 
     #[cfg(feature = "test-utils")]
@@ -134,7 +138,7 @@ impl CompiledProgram {
     /// Retained program storage, excluding the input schema shared with the operator.
     pub fn approx_memory_bytes(&self) -> usize {
         size_of::<Self>()
-            + self.bound_slots.capacity() * size_of::<BoundSlot>()
+            + std::mem::size_of_val(self.bound_slots.as_ref())
             + self
                 .bound_slots
                 .iter()
@@ -438,7 +442,7 @@ impl ExprCompiler {
         .then(|| CompiledFilter::compile(&block));
         Ok(CompiledProgram {
             input_schema: schema,
-            bound_slots,
+            bound_slots: bound_slots.into(),
             decimal_bound_slots,
             block,
             filter,

@@ -121,9 +121,8 @@ impl FilterOp {
         let lane = self
             .lane_filter
             .get_or_init(|| LaneFilterEval::try_compile(compiled?, Arc::clone(&batch.schema)));
-        let combined = if let Some(result) = lane
-            .as_ref()
-            .and_then(|lf| lf.try_eval(compiled?, &batch, selection))
+        let combined = if let Some(result) =
+            lane.as_ref().and_then(|lf| lf.try_eval(&batch, selection))
         {
             result?
         } else {
