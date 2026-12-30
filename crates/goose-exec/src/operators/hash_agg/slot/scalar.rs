@@ -58,13 +58,7 @@ impl DecimalAverage {
     /// Single-rounded average of a nonempty integer group.
     #[inline]
     pub fn int_value(sum: i128, count: u64) -> f64 {
-        let magnitude = sum.unsigned_abs();
-        if magnitude <= (1u128 << f64::MANTISSA_DIGITS) && count <= (1u64 << f64::MANTISSA_DIGITS) {
-            return sum as f64 / count as f64;
-        }
-        let count = u128::from(count);
-        let value = Self::rounded_magnitude(magnitude / count, magnitude % count, count, 1);
-        if sum < 0 { -value } else { value }
+        goose_ir::decimal::integer_ratio(sum, count)
     }
 
     pub fn value(&self) -> Option<f64> {

@@ -22,10 +22,59 @@ use goose_types::decimal::compare;
 use goose_types::decimal::decimal_type;
 use goose_types::decimal::format;
 use goose_types::decimal::from_be_bytes;
+use goose_types::decimal::from_f64;
 use goose_types::decimal::minimal_be_bytes;
 use goose_types::decimal::normalize;
 use goose_types::decimal::parse_coefficient;
 use goose_types::decimal::rescale;
+
+#[test]
+fn binary_coefficients_round_once_before_checking_precision() {
+    for (value, scale, expected) in [
+        (2f64.powi(63), 0, 1i128 << 63),
+        (0.1, 38, 10_000_000_000_000_000_555_111_512_312_578_270_212),
+        (2.675, 2, 267),
+        (0.125, 2, 13),
+        (f64::from_bits(1), 38, 0),
+        (150.0, -2, 2),
+        (150.0f64.next_down(), -2, 1),
+        (1e128, i8::MIN, 1),
+    ] {
+        assert_eq!(from_f64(value, 38, scale), Ok(expected));
+        assert_eq!(from_f64(-value, 38, scale), Ok(-expected));
+    }
+    for value in [9.5, f64::MAX] {
+        assert!(matches!(from_f64(value, 1, 0), Err(IrError::Overflow(_))));
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            from_f64(value, 1, 0),
+            Err(IrError::InvalidDecimal(_))
+        ));
+    }
+}
+
+#[test]
+fn raw_coefficients_support_the_full_signed_scale_range() {
+    assert_eq!(rescale(5, -2, 0), Ok(500));
+    assert_eq!(rescale(-150, 0, -2), Ok(-2));
+    assert_eq!(rescale(0, i8::MIN, i8::MAX), Ok(0));
+    assert!(matches!(
+        rescale(1, i8::MIN, i8::MAX),
+        Err(IrError::Overflow(_))
+    ));
+    for tiny in [i128::MIN, 0, i128::MAX] {
+        assert_eq!(rescale(tiny, i8::MAX, i8::MIN), Ok(0));
+        for large in [-1i128, 0, 1] {
+            let order = 0.cmp(&large).then(tiny.cmp(&0));
+            assert_eq!(compare(tiny, 39, large, 0), order);
+            assert_eq!(compare(large, i8::MIN, tiny, i8::MAX), order.reverse());
+        }
+    }
+    assert_eq!(format(-5, i8::MIN), format!("-5{}", "0".repeat(128)));
+    assert_eq!(format(0, -2), "0");
+    assert_eq!(format(5, i8::MAX), format!("0.{}5", "0".repeat(126)));
+}
 
 #[test]
 fn exponents_beyond_32_bits_saturate_to_zero_or_overflow() {

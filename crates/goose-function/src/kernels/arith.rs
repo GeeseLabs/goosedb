@@ -514,13 +514,7 @@ fn branchless_int_mul_sc<T: ArithInt, const CONST_LEFT: bool>(
 /// Integer inputs use true division with a checked divisor. Preserve the input
 /// types until this point so an explicit float divisor retains IEEE semantics.
 fn integer_true_division(lhs: &Vector, rhs: &Vector) -> exn::Result<Vector, VectorError> {
-    let quotient = |a: i128, b: i128| {
-        if b == 0 {
-            Err(VectorError::division_by_zero("Division by zero"))
-        } else {
-            Ok(a as f64 / b as f64)
-        }
-    };
+    let quotient = |a, b| goose_ir::decimal::integer_division(a, b).map_err(VectorError::from);
     let len = lhs.len();
     if len == 0 {
         return Ok(Vector::new_null(DataType::Float64, 0));

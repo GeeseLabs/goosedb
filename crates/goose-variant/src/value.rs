@@ -1062,12 +1062,10 @@ impl CanonicalNum {
     fn from_decimal(v: i128, s: i8) -> Self {
         let (nv, ns) = goose_types::decimal::normalize(v, s);
         if ns <= 0 {
-            if let Some(p10) = 10i128.checked_pow((-ns) as u32)
-                && let Some(exact) = nv.checked_mul(p10)
-            {
+            if let Ok(exact) = goose_types::decimal::rescale(nv, ns, 0) {
                 return Self::Int(exact);
             }
-            return Self::Float((nv as f64) * 10f64.powi(-i32::from(ns)));
+            return Self::Float(goose_types::decimal::to_f64(nv, ns));
         }
         // `ns > 0`, `nv % 10 != 0`. Check if `nv / 10^ns` is an exact IEEE-754 `f64`.
         if let Some(f) = decimal_to_exact_f64(nv, ns) {

@@ -713,7 +713,7 @@ pub(crate) fn eval_epoch(
             values,
             active,
             (),
-            |v| Float64(Input::micros(v) as f64 / 1_000_000.0),
+            |v| Float64(goose_ir::decimal::to_f64(Input::micros(v), 6)),
         ))
     })
 }
@@ -806,12 +806,7 @@ fn parse_timestamps(
 }
 
 fn float_unix_micros(seconds: f64) -> exn::Result<TimestampMicros, FunctionError> {
-    let micros = (seconds * 1_000_000.0).round();
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
-    if !(-LIMIT..LIMIT).contains(&micros) {
-        exn::bail!(date_overflow());
-    }
-    Ok(TimestampMicros(micros as i64))
+    timestamp(goose_ir::decimal::from_f64(seconds, 19, 6).map_err(|_| date_overflow())?)
 }
 
 pub(crate) fn eval_from_unixtime(
@@ -1317,7 +1312,7 @@ pub(crate) fn eval_make_timestamp(
                 "Invalid second {s} in MAKE_TIMESTAMP"
             )));
         }
-        let sec_micros = (s * 1_000_000.0).round() as i128;
+        let sec_micros = goose_ir::decimal::from_f64(s, 8, 6).map_err(FunctionError::from_ir)?;
         if sec_micros >= 60_000_000 {
             exn::bail!(FunctionError::invalid_sql(format!(
                 "Invalid second {s} in MAKE_TIMESTAMP"

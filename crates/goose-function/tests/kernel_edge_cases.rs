@@ -458,15 +458,17 @@ fn float_and_decimal_casts_reject_non_finite_and_out_of_range_values() {
         cast(ScalarValue::Float64(-5e-5), &d104),
         Some(dec(-1, 10, 4))
     );
-    // The shortest round-trip text of 0.1f32 is "0.1".
     assert_eq!(
         cast(ScalarValue::Float32(0.1), &d104),
         Some(dec(1_000, 10, 4))
     );
+    // The nearest double lies just below the exclusive precision bound.
+    let d38 = DataType::Decimal(38, 0);
     assert_eq!(
-        cast(ScalarValue::Float64(1e38), &DataType::Decimal(38, 0)),
-        None
+        cast(ScalarValue::Float64(1e38), &d38),
+        Some(dec(1e38_f64 as i128, 38, 0))
     );
+    assert_eq!(cast(ScalarValue::Float64(1e38_f64.next_up()), &d38), None);
 
     // Decimal -> integer rounds half away from zero, then checks the range.
     let i8t = DataType::Int8;

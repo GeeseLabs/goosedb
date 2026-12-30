@@ -472,31 +472,21 @@ pub fn cast_vector_with_active(
             if let Some(widened) = widen_decimal(&flat, &source, p, s) {
                 return Ok(Vector::Flat(widened));
             }
-            let mut scratch = String::new();
             let (values, nulls) = cast_primitives(&flat, try_mode, |value| {
-                let (coefficient, input_scale) = match value {
+                let rescale = |v, t| {
+                    decimal::rescale(v, t, s).and_then(|c| decimal::checked_coefficient(c, p, s))
+                };
+                let coefficient = match value {
                     CastValue::Variant(value) => return cast_variant!(value, Decimal128, _, _),
-                    CastValue::Integer(value) => (value, 0),
-                    CastValue::Boolean(value) => (i128::from(value), 0),
-                    CastValue::Decimal(value, scale) => (value, scale),
-                    CastValue::Utf8(value) => {
-                        return decimal::parse_coefficient(value, p, s)
-                            .map(Some)
-                            .map_err(|e| VectorError::from(e).into());
-                    }
-                    CastValue::Float32(_) | CastValue::Float64(_) => {
-                        format_value(value, &mut scratch);
-                        return decimal::parse_coefficient(&scratch, p, s)
-                            .map(Some)
-                            .map_err(|e| VectorError::from(e).into());
-                    }
+                    CastValue::Integer(value) => rescale(value, 0),
+                    CastValue::Boolean(value) => rescale(i128::from(value), 0),
+                    CastValue::Decimal(value, scale) => rescale(value, scale),
+                    CastValue::Utf8(value) => decimal::parse_coefficient(value, p, s),
+                    CastValue::Float32(value) => decimal::from_f64(f64::from(value), p, s),
+                    CastValue::Float64(value) => decimal::from_f64(value, p, s),
                     _ => return Err(unsupported(&source, target).into()),
                 };
-                let coefficient =
-                    decimal::rescale(coefficient, input_scale, s).map_err(VectorError::from)?;
-                Ok(Some(
-                    decimal::checked_coefficient(coefficient, p, s).map_err(VectorError::from)?,
-                ))
+                Ok(Some(coefficient.map_err(VectorError::from)?))
             })?;
             FlatVector::Decimal128 {
                 values,

@@ -27,6 +27,10 @@ pub fn parse(text: &str, p: u8, s: i8) -> Result<ScalarValue, IrError> {
     parse_coefficient(text, p, s).map(|v| ScalarValue::Decimal128(v, p, s))
 }
 
+pub(crate) fn float(value: f64, p: u8, s: i8) -> Result<ScalarValue, IrError> {
+    goose_types::decimal::from_f64(value, p, s).map(|v| ScalarValue::Decimal128(v, p, s))
+}
+
 pub fn coefficient(v: &ScalarValue) -> Option<(i128, i8)> {
     match v {
         ScalarValue::Decimal128(c, _, s) => Some((*c, *s)),
