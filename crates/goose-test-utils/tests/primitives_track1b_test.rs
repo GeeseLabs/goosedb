@@ -636,42 +636,59 @@ fn fused_filter_project_parity_with_join_topn_sort_and_profile_tree() {
         fact_schema.clone(),
         vec![fact_batch],
     ));
-    let plan = PhysicalPlan::Project {
-        input: Box::new(PhysicalPlan::Filter {
+    for rate_limit in [30.0_f64, 0.0] {
+        let plan = PhysicalPlan::Project {
             input: Box::new(PhysicalPlan::Filter {
-                input: Box::new(PhysicalPlan::Scan {
-                    spec: TableScanSpec::new("t", fact_schema.clone()),
+                input: Box::new(PhysicalPlan::Filter {
+                    input: Box::new(PhysicalPlan::Scan {
+                        spec: TableScanSpec::new("t", fact_schema.clone()),
+                    }),
+                    predicate: col_ref(fact_schema.field(1))
+                        .gt(lit(10i64))
+                        .and(col_ref(fact_schema.field(1)).lt(lit(33i64))),
                 }),
-                predicate: col("qty").gt(lit(10i64)),
+                predicate: col_ref(fact_schema.field(4)).lt(lit(rate_limit)),
             }),
-            predicate: col("rate").lt(lit(30.0f64)),
-        }),
-        exprs: vec![
-            col("k"),
-            col("qty").add(lit(5i64)),
-            col("price").sub(col("disc")),
-        ],
-        schema: Schema::new(vec![
-            Field::new("k", DataType::Int32, false),
-            Field::new("q5", DataType::Int64, true),
-            Field::new("net", DataType::Decimal(16, 2), true),
-        ]),
-    };
-    let (batches_on, prof_on) = run_physical(Arc::clone(&source), &plan, 2, 128, true);
-    let (batches_off, _) = run_physical(Arc::clone(&source), &plan, 2, 128, false);
-    let rows_on = collect_sorted_rows(&batches_on);
-    let rows_off = collect_sorted_rows(&batches_off);
-    assert_eq!(rows_on, rows_off);
-    assert!(!rows_on.is_empty());
-
-    let mut nodes = Vec::new();
-    find_profile_kinds(&prof_on, &mut nodes);
-    assert_eq!(nodes[0].0, ProfileOperatorKind::Project);
-    assert_eq!(nodes[0].2, rows_on.len() as u64);
-    assert_eq!(nodes[1].0, ProfileOperatorKind::Filter);
-    assert_eq!(nodes[2].0, ProfileOperatorKind::Filter);
-    assert_eq!(nodes[2].1, n as u64);
-    assert_eq!(nodes[1].2, rows_on.len() as u64);
+            exprs: vec![
+                col_ref(fact_schema.field(0)),
+                col_ref(fact_schema.field(1)).add(lit(5i64)),
+                col_ref(fact_schema.field(2)).sub(col_ref(fact_schema.field(3))),
+            ],
+            schema: Schema::new(vec![
+                Field::new("k", DataType::Int32, false),
+                Field::new("q5", DataType::Int64, true),
+                Field::new("net", DataType::Decimal(16, 2), true),
+            ]),
+        };
+        let aggregate = build_agg_plan(
+            plan.clone(),
+            vec![],
+            vec![agg_expr(AggFunc::Count, None, DataType::Int64)],
+            HashAggMode::Single,
+        );
+        for root in [&plan, &aggregate] {
+            let run = |enabled| {
+                let (batches, profile) = run_physical(Arc::clone(&source), root, 2, 128, enabled);
+                let mut nodes = Vec::new();
+                find_profile_kinds(&profile, &mut nodes);
+                (collect_sorted_rows(&batches), nodes)
+            };
+            let (rows, nodes) = run(true);
+            let (expected, reference) = run(false);
+            assert_eq!(rows, expected);
+            assert_eq!(nodes, reference);
+            let filters: Vec<_> = nodes
+                .iter()
+                .filter(|(kind, ..)| *kind == ProfileOperatorKind::Filter)
+                .map(|(_, input, output)| (*input, *output))
+                .collect();
+            assert_eq!(filters.len(), 2);
+            assert_eq!(filters[1].0, n as u64);
+            assert_eq!(filters[1].1, filters[0].0);
+            assert!(filters[0].0 > filters[0].1);
+            assert_eq!(filters[0].1 == 0, rate_limit == 0.0);
+        }
+    }
 }
 
 #[test]

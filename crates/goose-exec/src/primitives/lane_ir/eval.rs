@@ -431,8 +431,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 }
             }
             LaneInst::EmitMask { src } => {
-                let s = src.0 as usize;
-                ctx.active_mask &= ctx.regs.valid[s] & ctx.regs.lo[s][0];
+                ctx.active_mask &= ctx.regs.true_mask(src);
                 if ctx.active_mask == 0 && mask_sp == 0 {
                     break;
                 }

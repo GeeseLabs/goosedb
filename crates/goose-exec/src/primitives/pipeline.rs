@@ -48,6 +48,7 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
@@ -513,6 +514,7 @@ impl FusedAggDriver {
             .is_some_and(|l| l.kind.is_direct() && l.fields[0].has_null_bit);
 
         let mut surviving_rows = 0u64;
+        let mut counts = self.plan.program.filter_counts();
         let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
         let mut base = 0usize;
 
@@ -613,6 +615,7 @@ impl FusedAggDriver {
                 // Growth can fail before the tile is ingested. Replay owns that entire tile.
                 surviving_rows += active.count_ones() as u64;
             }
+            counts.record(&inner.regs, tile_mask_for_len(tile_len));
             base += tile_len;
         }
 
@@ -633,28 +636,29 @@ impl FusedAggDriver {
             self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);
         }
         let mut cur_rows = base as u64;
+        let mut filter_outputs = counts.into_outputs(surviving_rows);
         for step in &self.plan.tail_steps {
             if cur_rows == 0 {
                 break;
             }
             match step {
                 StreamStep::Filter { op, .. } => {
+                    let rows = filter_outputs.next().expect("one mask per filter");
                     op.metrics.add_rows_in(cur_rows);
                     op.metrics.add_batches_in(1);
-                    op.metrics.add_rows_out(surviving_rows);
-                    if surviving_rows > 0 {
+                    op.metrics.add_rows_out(rows);
+                    if rows > 0 {
                         op.metrics.add_batches_out(1);
                     }
                     if flow_active {
                         op.metrics.add_bytes_in(batch_bytes);
-                        if surviving_rows > 0 {
-                            let est_out = ((batch_bytes as u128 * surviving_rows as u128)
-                                / cur_rows as u128)
+                        if rows > 0 {
+                            let est_out = ((batch_bytes as u128 * rows as u128) / cur_rows as u128)
                                 .max(1) as u64;
                             op.metrics.add_output_bytes(est_out);
                         }
                     }
-                    cur_rows = surviving_rows;
+                    cur_rows = rows;
                 }
                 StreamStep::Project { op, .. } => {
                     op.metrics.add_rows_in(cur_rows);
