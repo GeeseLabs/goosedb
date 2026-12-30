@@ -44,6 +44,18 @@ pub struct ScanKeySet {
     pub words: Arc<Vec<u64>>,
 }
 
+/// Which length of a variable-width value a scan projection returns.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Debug))]
+pub enum LengthKind {
+    /// Byte length (`OCTET_LENGTH`, and `LENGTH` of binary values).
+    Byte,
+    /// Unicode scalar count (`LENGTH` of UTF-8 text).
+    Char,
+}
+
 /// Pure IR table scan specification independent of any storage or I/O runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TableScanSpec {

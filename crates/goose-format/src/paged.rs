@@ -26,6 +26,7 @@ mod encode_bytes;
 mod fastlanes;
 mod index;
 mod int_like;
+mod lengths;
 mod pfor;
 mod pruning;
 mod snappy;
@@ -60,6 +61,11 @@ pub use self::index::PageIndex;
 pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
+pub use self::lengths::DecodedLengthPage;
+pub use self::lengths::LENGTH_REGION_MAGIC;
+pub use self::lengths::LENGTH_REGION_VERSION;
+pub use self::lengths::LengthRegion;
+pub use self::lengths::encode_length_region;
 pub use self::pruning::page_pruned_by_predicates;
 pub use self::wire_codec::FormatWireColumnCodec;
 use super::stripe;
@@ -103,6 +109,7 @@ pub struct PagedColumnMeta {
     pub dict: Option<BlockSpan>,
     pub fsst: Option<BlockSpan>,
     pub zstd_dict: Option<BlockSpan>,
+    pub length: Option<BlockSpan>,
     pub page_count: u32,
     pub physical_type: PhysicalType,
 }
@@ -150,6 +157,9 @@ impl PagedColumnMeta {
         if let Some(span) = &self.zstd_dict {
             check_span(span, "zstd dict")?;
         }
+        if let Some(span) = &self.length {
+            check_span(span, "length region")?;
+        }
         Ok(())
     }
 
@@ -164,6 +174,9 @@ impl PagedColumnMeta {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
         if let Some(s) = &self.zstd_dict {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
+        if let Some(s) = &self.length {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
         total

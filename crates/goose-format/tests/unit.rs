@@ -14,6 +14,8 @@
 
 #[path = "unit/fsst.rs"]
 mod fsst;
+#[path = "unit/lengths.rs"]
+mod lengths;
 #[path = "unit/paged.rs"]
 mod paged;
 #[path = "unit/roundtrip_hardening.rs"]

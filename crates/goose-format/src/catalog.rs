@@ -201,6 +201,9 @@ impl WriteOptions {
 pub(crate) mod internal_types {
     pub type Extensions = Vec<(String, Vec<u8>)>;
 
+    /// Stripe-batch extension key holding sparse per-chunk length-region spans.
+    pub(crate) const LENGTH_SPANS_EXTENSION: &str = "goose.length_spans";
+
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
     #[rkyv(derive(Debug))]
     pub struct TableColumnSummary {
@@ -216,6 +219,7 @@ pub(crate) mod internal_types {
 
 pub(crate) use internal_types::ArchivedTableColumnSummary;
 pub(crate) use internal_types::Extensions;
+pub(crate) use internal_types::LENGTH_SPANS_EXTENSION;
 pub(crate) use internal_types::TableColumnSummary;
 
 pub(crate) const MAX_STRIPES: usize = 1_048_576;
@@ -717,6 +721,9 @@ impl<'a> ColumnChunkView<'a> {
         if let Some(s) = find_indexed_span(&self.batch.zstd_dict_spans, idx) {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
+        if let Some(s) = find_length_span(self.batch, idx) {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
         if let Some(s) = self.bloom_span() {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
@@ -775,6 +782,7 @@ impl<'a> ColumnChunkView<'a> {
             dict: find_indexed_span(&b.dict_spans, idx),
             fsst: find_indexed_span(&b.fsst_spans, idx),
             zstd_dict: find_indexed_span(&b.zstd_dict_spans, idx),
+            length: find_length_span(b, idx),
             page_count: b.paged_page_count[i].to_native(),
             physical_type: rkyv::deserialize::<PhysicalType, Error>(&b.paged_physical_type[i])
                 .map_err(invalid_archive)?,
@@ -839,6 +847,94 @@ impl<'a> ColumnChunkView<'a> {
                 .collect(),
         })
     }
+}
+
+const LENGTH_SPAN_ENTRY_BYTES: usize = 24;
+
+/// Encodes sorted `(chunk_idx, BlockSpan)` entries for the stripe-batch extension table.
+fn encode_length_spans(spans: &[IndexedBlockSpan]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + spans.len() * LENGTH_SPAN_ENTRY_BYTES);
+    out.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+    for span in spans {
+        out.extend_from_slice(&span.chunk_idx.to_le_bytes());
+        out.extend_from_slice(&span.span.offset.to_le_bytes());
+        out.extend_from_slice(&span.span.compressed_len.to_le_bytes());
+        out.extend_from_slice(&span.span.uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&span.span.crc32.to_le_bytes());
+    }
+    out
+}
+
+/// Validates the length-span extension table against `chunk_count`.
+fn validate_length_spans(bytes: &[u8], chunk_count: usize) -> Result<(), IoError> {
+    let Some((&count_bytes, rest)) = bytes.split_first_chunk::<4>() else {
+        exn::bail!(IoError::data_corruption(
+            "Truncated Goose length span extension"
+        ));
+    };
+    let count = u32::from_le_bytes(count_bytes) as usize;
+    if count
+        .checked_mul(LENGTH_SPAN_ENTRY_BYTES)
+        .map_or(true, |n| n != rest.len())
+    {
+        exn::bail!(IoError::data_corruption(
+            "Invalid Goose length span extension length"
+        ));
+    }
+    let mut prev: Option<u32> = None;
+    for i in 0..count {
+        let entry = &rest[i * LENGTH_SPAN_ENTRY_BYTES..(i + 1) * LENGTH_SPAN_ENTRY_BYTES];
+        let chunk_idx = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+        if chunk_idx as usize >= chunk_count || prev.is_some_and(|p| p >= chunk_idx) {
+            exn::bail!(IoError::data_corruption(
+                "Goose length span indices out of order or range"
+            ));
+        }
+        let compressed_len = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+        let uncompressed_len = u32::from_le_bytes(entry[16..20].try_into().unwrap());
+        if compressed_len == 0 || uncompressed_len == 0 {
+            exn::bail!(IoError::data_corruption("Invalid Goose length span bounds"));
+        }
+        prev = Some(chunk_idx);
+    }
+    Ok(())
+}
+
+fn find_length_span_bytes(bytes: &[u8], chunk_idx: u32) -> Option<BlockSpan> {
+    let count = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+    let rest = bytes.get(4..)?;
+    if count.checked_mul(LENGTH_SPAN_ENTRY_BYTES)? != rest.len() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let entry = &rest[mid * LENGTH_SPAN_ENTRY_BYTES..(mid + 1) * LENGTH_SPAN_ENTRY_BYTES];
+        let idx = u32::from_le_bytes(entry[0..4].try_into().ok()?);
+        match idx.cmp(&chunk_idx) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                return Some(BlockSpan {
+                    offset: u64::from_le_bytes(entry[4..12].try_into().ok()?),
+                    compressed_len: u32::from_le_bytes(entry[12..16].try_into().ok()?),
+                    uncompressed_len: u32::from_le_bytes(entry[16..20].try_into().ok()?),
+                    crc32: u32::from_le_bytes(entry[20..24].try_into().ok()?),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_length_span(b: &ArchivedStripeBatch, chunk_idx: u32) -> Option<BlockSpan> {
+    for kv in b.extensions.iter() {
+        if kv.0.as_str() == LENGTH_SPANS_EXTENSION {
+            return find_length_span_bytes(kv.1.as_slice(), chunk_idx);
+        }
+    }
+    None
 }
 
 pub(crate) fn validate_minmax_bounds(
@@ -930,6 +1026,11 @@ pub(crate) fn validate_stripe_batch(
             exn::bail!(IoError::data_corruption(
                 "Goose sparse span indices out of order or range"
             ));
+        }
+    }
+    for kv in b.extensions.iter() {
+        if kv.0.as_str() == LENGTH_SPANS_EXTENSION {
+            validate_length_spans(kv.1.as_slice(), n)?;
         }
     }
     if !b.chunk_metadata.is_sorted_by_key(|v| v.0)
@@ -1052,6 +1153,7 @@ pub(crate) fn encode_stripes(
     let mut dict_spans: Vec<IndexedBlockSpan> = Vec::new();
     let mut fsst_spans: Vec<IndexedBlockSpan> = Vec::new();
     let mut zstd_dict_spans: Vec<IndexedBlockSpan> = Vec::new();
+    let mut length_spans: Vec<IndexedBlockSpan> = Vec::new();
     // Skip indexes live in the data area, so the catalog carries only their spans and its size
     // scales with the schema and stripe count alone.
     let mut bloom_spans: Vec<IndexedBlockSpan> = Vec::new();
@@ -1114,6 +1216,9 @@ pub(crate) fn encode_stripes(
             if let Some(z) = p.zstd_dict {
                 zstd_dict_spans.push(IndexedBlockSpan { chunk_idx, span: z });
             }
+            if let Some(l) = p.length {
+                length_spans.push(IndexedBlockSpan { chunk_idx, span: l });
+            }
 
             for (key, value) in &col.metadata {
                 chunk_metadata.push((chunk_idx, key.clone(), value.clone()));
@@ -1148,7 +1253,14 @@ pub(crate) fn encode_stripes(
         bloom_spans,
         page_dict_mask_spans,
         chunk_metadata,
-        extensions: Vec::new(),
+        extensions: if length_spans.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                LENGTH_SPANS_EXTENSION.to_owned(),
+                encode_length_spans(&length_spans),
+            )]
+        },
     })
 }
 

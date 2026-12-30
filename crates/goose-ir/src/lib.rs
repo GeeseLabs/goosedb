@@ -143,6 +143,7 @@ pub use plan::GroupingSet;
 pub use plan::IcebergBaseSpec;
 pub use plan::JoinKind;
 pub use plan::JoinType;
+pub use plan::LengthKind;
 pub use plan::LogicalPlan;
 pub use plan::MarkInSpec;
 pub use plan::PERMISSION_CTE_ID_BIT;

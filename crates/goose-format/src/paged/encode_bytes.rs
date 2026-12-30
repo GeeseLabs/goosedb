@@ -48,6 +48,7 @@ use super::index::PageEntry;
 use super::index::PageLayout;
 use super::index::PageMinMax;
 use super::index::SubBlockEntry;
+use super::lengths::encode_length_region;
 use super::zstd_dict::ZstdDictBudget;
 use super::zstd_dict::ZstdDictPageCompressor;
 use super::zstd_dict::train_zstd_dict;
@@ -783,6 +784,10 @@ pub fn write_bytes_column<'a>(
         .as_deref()
         .map(|d| write_block_span(out, d))
         .transpose()?;
+    let length_span = Some(write_block_span(
+        out,
+        &encode_length_region(num_rows, page_rows, nulls, is_utf8, &get_row)?,
+    )?);
 
     let summary = sink.finish(out)?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
@@ -798,6 +803,7 @@ pub fn write_bytes_column<'a>(
             dict: dict_span,
             fsst: fsst_span,
             zstd_dict: zstd_dict_span,
+            length: length_span,
             ..summary.meta(PhysicalType::Binary)
         },
         uncompressed_len: summary.uncompressed_len,

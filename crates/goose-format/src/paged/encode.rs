@@ -255,6 +255,7 @@ impl PageSinkSummary {
             dict: None,
             fsst: None,
             zstd_dict: None,
+            length: None,
             page_count: self.page_count,
             physical_type,
         }

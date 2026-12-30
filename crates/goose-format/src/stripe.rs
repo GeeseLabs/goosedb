@@ -513,6 +513,7 @@ fn relocate(col: &mut ColumnChunkMeta, base: u64) {
         &mut meta.dict,
         &mut meta.fsst,
         &mut meta.zstd_dict,
+        &mut meta.length,
         &mut col.page_dict_mask,
     ]
     .into_iter()
