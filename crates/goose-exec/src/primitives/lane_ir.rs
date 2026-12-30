@@ -458,8 +458,16 @@ impl TileRegisterFile {
         self.valid[idx] & self.lo[idx][0]
     }
 
+    /// Heap storage retained by a driver with a fixed program. COUNT(*) alone
+    /// needs no registers and all three vectors stay empty.
+    pub(super) fn bytes_for_program(program: &LaneProgram) -> usize {
+        let per_reg =
+            size_of::<[u64; TILE_LANES]>() + size_of::<[i64; TILE_LANES]>() + size_of::<u64>();
+        program.num_regs().saturating_mul(per_reg)
+    }
+
     pub fn for_program(program: &LaneProgram) -> Self {
-        let n = program.num_regs().max(1);
+        let n = program.num_regs();
         Self {
             lo: vec![[0u64; TILE_LANES]; n],
             hi: vec![[0i64; TILE_LANES]; n],

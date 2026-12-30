@@ -23,8 +23,8 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
-use goose_exec::test_utils::primitives::lane_ir::aggregate_registers;
-use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
+use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
+use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -804,24 +804,70 @@ fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
     assert_eq!(final_out[0].get_scalar(0), want);
 }
 
+fn single_aggregate(schema: &Schema, groups: Vec<Expr>, exprs: &[Expr]) -> Arc<HashAggExec> {
+    let output = Schema::from_fields(
+        groups
+            .iter()
+            .chain(exprs)
+            .enumerate()
+            .map(|(i, e)| Field::nullable(format!("a{i}"), e.get_type())),
+    );
+    Arc::new(
+        HashAggExec::new(
+            groups,
+            exprs,
+            schema,
+            HashAggMode::Single,
+            Arc::new(output),
+            2,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    )
+}
+
+fn register_bytes(agg: &Arc<HashAggExec>, schema: &Schema) -> usize {
+    let plan = aggregate_plan(agg, schema).unwrap();
+    let file = TileRegisterFile::for_program(&plan.program);
+    size_of_val(file.lo.as_slice())
+        + size_of_val(file.hi.as_slice())
+        + size_of_val(file.valid.as_slice())
+}
+
 #[test]
 fn fused_agg_requires_initial_reservation() {
-    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
-    let agg = HashAggExec::new(
-        vec![],
-        &[goose_ir::count_star()],
-        &schema,
-        HashAggMode::Single,
-        Arc::new(schema.clone()),
-        1,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
-    let pool = goose_exec::MemoryPool::new(1);
-    let sink = Arc::new(agg).fused_sink(&schema, pool.clone()).unwrap();
-    let err = sink.finish().err().unwrap();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-    assert_eq!(pool.reserved_bytes(), 0);
+    let schema = Schema::from_fields([Field::new("x", DataType::Int64, false)]);
+    let x = goose_ir::col_ref(schema.field(0));
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &[vec![ScalarValue::Int64(1); 65]]);
+    for expr in [
+        goose_ir::count_star(),
+        sum(x.clone()),
+        sum(x + goose_ir::lit(1_i64)),
+    ] {
+        let agg = single_aggregate(&schema, vec![], &[expr]);
+        let state = aggregate_plan(&agg, &schema)
+            .unwrap()
+            .est_acc_bytes_per_group;
+        let total = state + register_bytes(&agg, &schema);
+        for limit in [total - 1, total] {
+            let pool = goose_exec::MemoryPool::new(limit);
+            let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+            if limit < total {
+                assert_eq!(
+                    sink.finish().err().unwrap().code,
+                    goose_ir::ErrorCode::MemoryLimitExceeded
+                );
+            } else {
+                assert_eq!(pool.reserved_bytes(), total);
+                sink.ingest(batch.clone(), None).unwrap();
+                assert_eq!(pool.reserved_bytes(), total);
+                let outcome = sink.finish().unwrap();
+                assert_eq!(pool.reserved_bytes(), state);
+                drop(outcome);
+            }
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
 }
 
 #[test]
@@ -834,25 +880,9 @@ fn fused_aggregates_share_bound_arguments_across_count_star() {
         max(plus(1)),
         min(plus(2)),
     ];
-    let output = Schema::from_fields(
-        exprs
-            .iter()
-            .enumerate()
-            .map(|(i, e)| Field::nullable(format!("a{i}"), e.get_type())),
-    );
-    let agg = Arc::new(
-        HashAggExec::new(
-            vec![],
-            &exprs,
-            &schema,
-            HashAggMode::Single,
-            Arc::new(output),
-            1,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap(),
-    );
-    let regs = aggregate_registers(&agg, &schema).expect("fusible aggregate");
+    let agg = single_aggregate(&schema, vec![], &exprs);
+    let plan = aggregate_plan(&agg, &schema).expect("fusible aggregate");
+    let regs = &plan.agg_arg_regs;
     assert!(matches!(regs.as_slice(), [Some(a), None, Some(b), Some(c)] if a==b && a!=c));
 
     let batch = goose_test_kit::fixtures::row_batch(&schema, &[vec![ScalarValue::Int64(2); 65]]);
@@ -970,21 +1000,13 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
         goose_ir::BinaryOp::IntDiv,
         goose_ir::col_ref(schema.field(0)),
     );
-    let agg = HashAggExec::new(
-        vec![],
-        &[sum(arg)],
-        &schema,
-        HashAggMode::Single,
-        Arc::new(Schema::from_fields([Field::nullable("s", DataType::Int64)])),
-        1,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
-    let bytes = PrimitiveAccSpec::SumI64 {
-        output_type: DataType::Int64,
-    }
-    .bytes_per_group();
-    let agg = Arc::new(agg);
+    // COUNT(*) adds state without adding registers. The ordinary partial table
+    // must still exceed the budget after the driver releases the register file.
+    let mut aggregates = vec![goose_ir::count_star(); 128];
+    aggregates.push(sum(arg));
+    let agg = single_aggregate(&schema, vec![], &aggregates);
+    let plan = aggregate_plan(&agg, &schema).unwrap();
+    let bytes = plan.est_acc_bytes_per_group + register_bytes(&agg, &schema);
     let mut values = vec![ScalarValue::Int64(1); 129];
     values[128] = ScalarValue::Int64(0);
     let batch =
@@ -993,19 +1015,26 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
                 129,
                 &(0..129).step_by(2).collect::<Vec<_>>(),
             ));
-    for changed_layout in [false, true] {
+    for (changed_layout, divisor, expected) in [
+        (false, 0, goose_ir::ErrorCode::DivisionByZero),
+        (true, 0, goose_ir::ErrorCode::DivisionByZero),
+        (true, 1, goose_ir::ErrorCode::MemoryLimitExceeded),
+    ] {
         let pool = goose_exec::MemoryPool::new(bytes);
         let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
         let input = if changed_layout {
             // The ID for x moved to slot 1. Reusing slot 0 would hide division by zero.
             sink.ingest(batch.slice(0, 128), None).unwrap();
             let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
-            goose_test_kit::fixtures::row_batch(&swapped, &[vec![1i64.into()], vec![0i64.into()]])
+            goose_test_kit::fixtures::row_batch(
+                &swapped,
+                &[vec![1i64.into()], vec![ScalarValue::Int64(divisor)]],
+            )
         } else {
             batch.clone()
         };
         let error = sink.ingest(input, None).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(error.code, expected);
         drop(sink);
         assert_eq!(pool.reserved_bytes(), 0);
     }

@@ -41,7 +41,6 @@ use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::pipeline::DriverStateKind;
 use crate::primitives::pipeline::FusedAggDriver;
 use crate::primitives::pipeline::FusedAggPlan;
-use crate::primitives::pipeline::PrimitiveDriverInner;
 use crate::primitives::pipeline::PrimitiveMode;
 use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
@@ -59,7 +58,7 @@ pub enum FusedAggSink {
 
 /// Finished per-driver outcome passed from pipeline execution to finalization.
 pub enum FusedDriverOutcome {
-    Primitive(Box<PrimitiveDriverInner>, MemoryReservation),
+    Primitive(Box<PrimitiveMode>, MemoryReservation),
     Fallback(Box<DriverAggState>, MemoryReservation),
 }
 
@@ -187,9 +186,10 @@ impl FusedAggSink {
         };
         driver.check_poison()?;
         match driver.state {
-            DriverStateKind::Primitive(inner) => {
-                Ok(FusedDriverOutcome::Primitive(inner, driver.reservation))
-            }
+            DriverStateKind::Primitive(inner) => Ok(FusedDriverOutcome::Primitive(
+                inner.into_mode(),
+                driver.reservation,
+            )),
             DriverStateKind::Fallback(agg_sink) => {
                 let (state, res) = agg_sink.finish()?;
                 Ok(FusedDriverOutcome::Fallback(Box::new(state), res))
@@ -550,10 +550,10 @@ pub(crate) fn finalize_fused_primitives(
         for outcome in outcomes {
             match outcome {
                 FusedDriverOutcome::Fallback(st, res) => pairs.push((*st, res)),
-                FusedDriverOutcome::Primitive(inner, mut res) => {
+                FusedDriverOutcome::Primitive(mode, mut res) => {
                     res.clear();
                     let mut st = plan.agg_exec.new_driver_state();
-                    inner.mode.for_each_partial_chunk(plan, |chunk| {
+                    mode.for_each_partial_chunk(plan, |chunk| {
                         ingest_partial_chunk_with_spill(
                             &plan.agg_exec,
                             spill_coord,
@@ -562,7 +562,7 @@ pub(crate) fn finalize_fused_primitives(
                             chunk,
                         )
                     })?;
-                    drop(inner);
+                    drop(mode);
                     st.finish_ingest(&mut res)?;
                     pairs.push((st, res));
                 }
@@ -581,8 +581,8 @@ pub(crate) fn finalize_fused_primitives(
     let mut drivers = Vec::with_capacity(outcomes.len());
     let mut reservations = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
-        if let FusedDriverOutcome::Primitive(inner, res) = outcome {
-            drivers.push(inner);
+        if let FusedDriverOutcome::Primitive(mode, res) = outcome {
+            drivers.push(mode);
             reservations.push(res);
         }
     }
@@ -597,7 +597,7 @@ pub(crate) fn finalize_fused_primitives(
                 let tables = drivers
                     .into_iter()
                     .zip(reservations)
-                    .filter_map(|(d, res)| match d.mode {
+                    .filter_map(|(d, res)| match *d {
                         PrimitiveMode::Grouped64 { table, accs } if table.num_groups() > 0 => {
                             Some((table, accs, res))
                         }
@@ -618,7 +618,7 @@ pub(crate) fn finalize_fused_primitives(
                 let tables = drivers
                     .into_iter()
                     .zip(reservations)
-                    .filter_map(|(d, res)| match d.mode {
+                    .filter_map(|(d, res)| match *d {
                         PrimitiveMode::Grouped128 { table, accs } if table.num_groups() > 0 => {
                             Some((table, accs, res))
                         }
@@ -644,7 +644,7 @@ pub(crate) fn finalize_fused_primitives(
         // Global aggregation finalization.
         let mut merged_accs: Option<PrimitiveAccTable> = None;
         for d in drivers {
-            if let PrimitiveMode::Global { accs, has_rows } = d.mode
+            if let PrimitiveMode::Global { accs, has_rows } = *d
                 && has_rows
             {
                 match &mut merged_accs {
