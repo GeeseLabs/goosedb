@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ffi::CStr;
-use std::os::raw::c_int;
-use std::ptr;
 use std::sync::Arc;
 
 use arrow_buffer::ArrowNativeType;
@@ -43,6 +40,8 @@ use crate::arrow_ffi::import_schema::ImportedColKind;
 pub use crate::arrow_ffi::import_schema::import_arrow_schema;
 use crate::arrow_ffi::import_schema::import_arrow_schema_internal;
 use crate::arrow_ffi::raw::ArrowArrayView;
+use crate::arrow_ffi::raw::ArrowSchemaView;
+use crate::arrow_ffi::raw::ArrowStreamReader;
 
 fn decode_dictionary_indices<T: ArrowNativeType + TryInto<u32>>(
     array: ArrowArrayView<'_>,
@@ -337,8 +336,9 @@ pub unsafe fn import_arrow_batch(
     array: &ArrowArray,
 ) -> exn::Result<RowVector, IoError> {
     // SAFETY: The caller guarantees readable descriptors and schema storage.
-    let (goose_schema, kinds) = unsafe { import_arrow_schema_internal(schema, false)? };
-    // SAFETY: The caller supplies the entire array tree for the parsed schema.
+    let schema_view = unsafe { ArrowSchemaView::new(schema)? };
+    let (goose_schema, kinds) = import_arrow_schema_internal(schema_view, false)?;
+    // SAFETY: The caller supplies the entire array tree and buffers for the parsed schema.
     let array = unsafe { ArrowArrayView::new(array)? };
     import_arrow_array_with_schema(&goose_schema, &kinds, array)
 }
@@ -369,7 +369,8 @@ pub unsafe fn import_arrow_parameter_row(
         ));
     }
     // SAFETY: The parameter schema and all its children are borrowed for this call.
-    let (schema, kinds) = unsafe { import_arrow_schema_internal(schema, true)? };
+    let schema_view = unsafe { ArrowSchemaView::new(schema)? };
+    let (schema, kinds) = import_arrow_schema_internal(schema_view, true)?;
     if !(0..isize::MAX as i64).contains(&row.offset) {
         exn::bail!(IoError::invalid_sql("Invalid Arrow parameter offset"));
     }
@@ -479,74 +480,24 @@ pub unsafe fn import_arrow_stream_checked(
     stream: *mut ArrowArrayStream,
     mut check: impl FnMut(&RowVector) -> exn::Result<(), IoError>,
 ) -> exn::Result<(Schema, Vec<RowVector>), IoError> {
-    if stream.is_null() {
-        exn::bail!(IoError::invalid_sql("Null ArrowArrayStream pointer"));
-    }
-    // Move ownership into a local `ArrowArrayStream` so `Drop` guarantees `release` is called
-    // on every return path, leaving the caller's slot marked released
-    // SAFETY: The caller transferred ownership of the initialized stream slot.
-    let mut owned = unsafe { ptr::replace(stream, ArrowArrayStream::empty()) };
-    if owned.release.is_none() {
-        exn::bail!(IoError::invalid_sql(
-            "ArrowArrayStream has already been released"
-        ));
-    }
-    let Some(get_schema_fn) = owned.get_schema else {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArrayStream missing get_schema callback"
-        ));
-    };
-    let Some(get_next_fn) = owned.get_next else {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArrayStream missing get_next callback"
-        ));
-    };
+    // SAFETY: The caller transfers exclusive ownership of `stream` under the C Stream contract.
+    let mut reader = unsafe { ArrowStreamReader::take(stream)? };
 
-    let read_last_err = |st: &mut ArrowArrayStream, rc: c_int| -> String {
-        if let Some(err_fn) = st.get_last_error {
-            // SAFETY: `st` is a live `ArrowArrayStream`.
-            let cptr = unsafe { err_fn(st) };
-            if !cptr.is_null() {
-                // SAFETY: `get_last_error` returns a valid NUL-terminated C string.
-                return unsafe { CStr::from_ptr(cptr) }
-                    .to_string_lossy()
-                    .into_owned();
-            }
-        }
-        format!("ArrowArrayStream error code {rc}")
+    let (mut schema, kinds) = {
+        let mut c_schema = ArrowSchema::empty();
+        let schema_view = reader.schema(&mut c_schema)?;
+        import_arrow_schema_internal(schema_view, false)?
     };
-
-    let mut c_schema = ArrowSchema::empty();
-    // SAFETY: `owned` is live and `c_schema` is an empty stack-allocated slot.
-    let rc = unsafe { get_schema_fn(&mut owned, &mut c_schema) };
-    if rc != 0 {
-        exn::bail!(IoError::data_corruption(format!(
-            "ArrowArrayStream::get_schema failed: {}",
-            read_last_err(&mut owned, rc)
-        )));
-    }
-    // SAFETY: The successful callback transferred a live schema tree to us.
-    let (mut schema, kinds) = unsafe { import_arrow_schema_internal(&c_schema, false)? };
-    drop(c_schema);
 
     let mut batches: Vec<RowVector> = Vec::new();
     loop {
-        let mut c_array = ArrowArray::empty();
-        // SAFETY: `owned` is live and `c_array` is an empty stack-allocated slot.
-        let rc = unsafe { get_next_fn(&mut owned, &mut c_array) };
-        if rc != 0 {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArrayStream::get_next failed: {}",
-                read_last_err(&mut owned, rc)
-            )));
-        }
-        if c_array.is_released() {
-            break;
-        }
-        // SAFETY: `c_array` conforms to `schema` returned by `get_schema`.
-        let array = unsafe { ArrowArrayView::new(&c_array)? };
-        let batch = import_arrow_array_with_schema(&schema, &kinds, array)?;
-        drop(c_array);
+        let batch = {
+            let mut c_array = ArrowArray::empty();
+            let Some(array) = reader.next_batch(&mut c_array)? else {
+                break;
+            };
+            import_arrow_array_with_schema(&schema, &kinds, array)?
+        };
         if batch.schema.as_ref() != &schema {
             // A producer may supply a parent validity bitmap only in a later batch.
             schema = batch.schema.as_ref().clone();

@@ -33,10 +33,12 @@ use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
 use crate::arrow_ffi::ArrowSchema;
-use crate::arrow_ffi::ERRNO_EINVAL;
 use crate::arrow_ffi::ERRNO_EIO;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
 use crate::arrow_ffi::catch_ffi_panic;
+use crate::arrow_ffi::raw::release_owned_slot;
+use crate::arrow_ffi::raw::with_exported_stream_out;
+use crate::arrow_ffi::raw::with_exported_stream_ref;
 
 /// A descriptor owns its payload, pointer tables and child descriptors together.
 /// Dropping the boxed slice invokes each child's own release callback.
@@ -75,31 +77,10 @@ fn table_ptr<T>(entries: &mut [T]) -> *mut T {
     }
 }
 
-/// # Safety
-/// A non-null slot must be exclusively owned and detach must take its matching Box once.
-unsafe fn release_box<T: Default, D>(slot: *mut T, detach: impl FnOnce(&mut T) -> Option<*mut D>) {
-    catch_ffi_panic(
-        || {
-            // SAFETY: The callback has exclusive access to the live descriptor.
-            if let Some(slot) = unsafe { slot.as_mut() }
-                && let Some(data) = detach(slot)
-            {
-                // Clear the descriptor before any child or payload destructor can panic.
-                *slot = T::default();
-                if !data.is_null() {
-                    // SAFETY: Taking release transfers sole ownership of the original Box.
-                    drop(unsafe { Box::from_raw(data) });
-                }
-            }
-        },
-        |_| (),
-    );
-}
-
 unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
     // SAFETY: This callback is installed only with a boxed SchemaPrivateData.
     unsafe {
-        release_box(schema, |s| {
+        release_owned_slot(schema, |s| {
             s.release
                 .take()
                 .map(|_| s.private_data.cast::<SchemaPrivateData>())
@@ -112,7 +93,7 @@ unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
 pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
     // SAFETY: This callback is installed only with a boxed ArrayPrivateData.
     unsafe {
-        release_box(array, |a| {
+        release_owned_slot(array, |a| {
             a.release
                 .take()
                 .map(|_| a.private_data.cast::<ArrayPrivateData>())
@@ -142,37 +123,22 @@ unsafe fn with_stream_out<T>(
     out: *mut T,
     body: impl FnOnce(&mut StreamPrivateData) -> exn::Result<T, IoError>,
 ) -> c_int {
-    if stream.is_null() || out.is_null() {
-        return ERRNO_EINVAL;
+    // SAFETY: Caller provides `stream` exported with a boxed `StreamPrivateData` and a writable
+    // `out` slot.
+    unsafe {
+        with_exported_stream_out(
+            stream,
+            out,
+            |data: &mut StreamPrivateData| {
+                body(data).map_err(|e| {
+                    let report = goose_vector::report_from_exn_frame(e.code, &e.message, e.frame());
+                    let json = report.to_json_with_redactor(crate::redact_uri_in_text);
+                    (ERRNO_EIO, format!("GooseError:{json}"))
+                })
+            },
+            |data, msg| data.set_error(msg),
+        )
     }
-    // SAFETY: Caller provides valid `stream` and uninitialized/empty `out` pointers.
-    let st = unsafe { &mut *stream };
-    if st.private_data.is_null() {
-        return ERRNO_EINVAL;
-    }
-    // SAFETY: `private_data` is a valid `StreamPrivateData` owned by `stream`.
-    let data = unsafe { &mut *(st.private_data as *mut StreamPrivateData) };
-    catch_ffi_panic(
-        || match body(data) {
-            Ok(val) => {
-                // SAFETY: Caller provides `out` allocated for one `T`.
-                unsafe { ptr::write(out, val) };
-                0
-            }
-            Err(e) => {
-                let report = goose_vector::report_from_exn_frame(e.code, &e.message, e.frame());
-                let json = report.to_json_with_redactor(crate::redact_uri_in_text);
-                data.set_error(format!("GooseError:{json}"));
-                ERRNO_EIO
-            }
-        },
-        |message| {
-            // SAFETY: The stream's private state remains valid after the callback failed.
-            let data = unsafe { &mut *(st.private_data as *mut StreamPrivateData) };
-            data.set_error(format!("Rust panic: {message}"));
-            ERRNO_EIO
-        },
-    )
 }
 
 unsafe extern "C" fn stream_get_schema(
@@ -214,30 +180,20 @@ pub unsafe extern "C" fn stream_get_next(
 }
 
 unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
-    catch_ffi_panic(
-        || {
-            if stream.is_null() {
-                return ptr::null();
-            }
-            // SAFETY: Caller provides a valid `stream` pointer.
-            let st = unsafe { &*stream };
-            if st.private_data.is_null() {
-                return ptr::null();
-            }
-            // SAFETY: `private_data` is a valid `StreamPrivateData` owned by `stream`.
-            let data = unsafe { &*(st.private_data as *const StreamPrivateData) };
+    // SAFETY: This callback is installed only with a boxed StreamPrivateData.
+    unsafe {
+        with_exported_stream_ref(stream, ptr::null(), |data: &StreamPrivateData| {
             data.last_error
                 .as_ref()
                 .map_or(ptr::null(), |cs| cs.as_ptr())
-        },
-        |_| ptr::null(),
-    )
+        })
+    }
 }
 
 unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
     // SAFETY: This callback is installed only with a boxed StreamPrivateData.
     unsafe {
-        release_box(stream, |s| {
+        release_owned_slot(stream, |s| {
             s.release
                 .take()
                 .map(|_| s.private_data.cast::<StreamPrivateData>())

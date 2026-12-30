@@ -253,14 +253,10 @@ pub(crate) fn column_kind(
     Ok(kind)
 }
 
-/// # Safety
-/// The schema tree must meet the requirements of [`import_arrow_schema`].
-pub(crate) unsafe fn import_arrow_schema_internal(
-    schema: &ArrowSchema,
+pub(crate) fn import_arrow_schema_internal(
+    schema: ArrowSchemaView<'_>,
     named_parameters: bool,
 ) -> exn::Result<(Schema, Vec<ImportedColKind>), IoError> {
-    // SAFETY: The caller borrows the complete schema tree for this call.
-    let schema = unsafe { ArrowSchemaView::new(schema)? };
     let root_fmt = schema.format;
     if root_fmt != "+s" {
         exn::bail!(IoError::data_corruption(format!(
@@ -299,6 +295,7 @@ pub(crate) unsafe fn import_arrow_schema_internal(
 /// names and formats must be NUL-terminated, and metadata must be readable through its
 /// declared key/value pairs or the first negative length.
 pub unsafe fn import_arrow_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
-    // SAFETY: The caller guarantees the schema tree remains readable.
-    Ok(unsafe { import_arrow_schema_internal(schema, false)? }.0)
+    // SAFETY: The caller guarantees the schema tree remains readable for this call.
+    let schema = unsafe { ArrowSchemaView::new(schema)? };
+    Ok(import_arrow_schema_internal(schema, false)?.0)
 }
