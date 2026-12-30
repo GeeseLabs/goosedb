@@ -483,7 +483,6 @@ mod scan_projection_tests {
                 goose_ir::TenantTag::new("default", 300).unwrap(),
                 goose_ir::TenantTag::new("ops/team", 90).unwrap(),
             ] {
-                let _scope = tag.enter();
                 let requests = [
                     WireMessage::RunStage {
                         stream_results: false,
@@ -501,7 +500,7 @@ mod scan_projection_tests {
                         memory_limit_bytes: Some(17),
                         deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
                         query_deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: goose_ir::TenantTag::default(),
+                        tenant: tag.clone(),
                         max_scan_bytes: None,
                         outgoing: None,
                     },
@@ -518,7 +517,7 @@ mod scan_projection_tests {
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
                         deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: goose_ir::TenantTag::default(),
+                        tenant: tag.clone(),
                         max_scan_bytes: None,
                         run_id: "test".into(),
                         sink_credentials: vec![],
