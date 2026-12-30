@@ -95,6 +95,8 @@ fn scalar_float_eq_ord_and_exact_i64_f64_comparison() {
     let inf = ScalarValue::Float64(f64::INFINITY);
     let neg_inf = ScalarValue::Float64(f64::NEG_INFINITY);
     assert_eq!(neg_nan, pos_nan);
+    assert!(neg_nan.structural_eq(&neg_nan));
+    assert!(!neg_nan.structural_eq(&pos_nan));
     assert_eq!(neg_nan.cmp(&pos_nan), Ordering::Equal);
     assert_eq!(neg_nan.cmp(&inf), Ordering::Greater);
     assert_eq!(neg_nan.cmp(&neg_inf), Ordering::Greater);

@@ -1,0 +1,17 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [CASE false WHEN false THEN (1 % 0) WHEN true THEN 7 ELSE (1 % 0) END AS v]
+│ facts: fallible
+└─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ConstantFolding (unchanged) -- why-not: no foldable constant or simplifiable scalar expressions
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Project: [CASE false WHEN false THEN (1 % 0) WHEN true THEN 7 ELSE (1 % 0) END AS v]
+│ facts: fallible
+└─ TableScan: t projection=[*]

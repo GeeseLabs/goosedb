@@ -634,15 +634,14 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
         Field::new("k", DataType::Int64, false),
         Field::new("ts", DataType::TimestampMicros, false),
     ]);
-    // Write 4 separate stripes with overlapping ranges [0..20_000) across 20_000 distinct keys
-    // so per-stripe ranges overlap completely — table-level 1024-reg HLL must still estimate ~20K!
+    // Each sparse key occurs twice. The row and domain bounds both exceed the true NDV.
     let mut all_batches = Vec::new();
     for s in 0..4usize {
         let mut ks = Vec::with_capacity(5_000);
         let mut ts = Vec::with_capacity(5_000);
         for i in 0..5_000usize {
             let key = (i * 4 + s) as i64;
-            ks.push(ScalarValue::Int64(key));
+            ks.push(ScalarValue::Int64((key % 10_000) * 10));
             ts.push(ScalarValue::TimestampMicros(
                 1_700_000_000_000_000 + key * 100,
             ));
@@ -653,11 +652,9 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
     write_multi_stripe(&path, &schema, &all_batches, GooseWriteOptions::default());
     let db = inspect(&path);
     let src = db.open_table("t");
-    let ndv = src.distinct_estimate("k").unwrap().costing_value();
-    assert!(
-        (16_000..=24_000).contains(&ndv),
-        "expected table-level merged HLL NDV near 20,000, got {ndv}"
-    );
+    let ndv = src.distinct_estimate("k").unwrap();
+    assert_eq!(ndv.upper_bound(), Some(20_000));
+    assert!(matches!(ndv.point(), Some(9_000..=11_000)), "{ndv:?}");
     // Verify TimestampMicros roundtrip & pruning via Unix nanoseconds on disk!
     let expected = RowVector::concat(Arc::new(schema), &all_batches).unwrap();
     let got = RowVector::concat(Arc::new(src.schema().clone()), &scan(&src)).unwrap();

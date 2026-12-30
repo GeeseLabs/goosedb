@@ -235,25 +235,7 @@ pub(crate) use impl_node_clone;
 
 impl_ir_clone!(Expr, data_type);
 
-/// Structural equality on literals: preserves decimal precision/scale,
-/// float bit patterns (`-0.0` vs `+0.0`), and Variant encodings (`1` vs `1.0`).
-pub(crate) fn literal_identity_eq(left: &ScalarValue, right: &ScalarValue) -> bool {
-    match (left, right) {
-        // Equal decimal values can have different output types and text forms.
-        // Substitution (e.g. a GROUP BY key) must preserve the literal's type.
-        (ScalarValue::Decimal128(v, p, s), ScalarValue::Decimal128(w, q, t)) => {
-            (v, p, s) == (w, q, t)
-        }
-        // SQL equality collapses signed zeros, but division observes the sign.
-        (ScalarValue::Float32(v), ScalarValue::Float32(w)) => v.to_bits() == w.to_bits(),
-        (ScalarValue::Float64(v), ScalarValue::Float64(w)) => v.to_bits() == w.to_bits(),
-        // Variant equality is numeric (1 = 1.0), but the two render differently.
-        (ScalarValue::Variant(v), ScalarValue::Variant(w)) => v.as_bytes() == w.as_bytes(),
-        _ => left == right,
-    }
-}
-
-/// Hash matching [`literal_identity_eq`]. Keeps `ScalarValue`'s existing hash order
+/// Hash matching [`ScalarValue::structural_eq`]. Keeps `ScalarValue`'s existing hash order
 /// before appending representation-specific fields for consumers that fingerprint expressions.
 pub(crate) fn literal_identity_hash<H: Hasher>(value: &ScalarValue, state: &mut H) {
     value.hash(state);
@@ -286,7 +268,7 @@ impl LiteralIdentity {
 
 impl PartialEq for LiteralIdentity {
     fn eq(&self, other: &Self) -> bool {
-        literal_identity_eq(&self.0, &other.0)
+        self.0.structural_eq(&other.0)
     }
 }
 
@@ -314,7 +296,7 @@ macro_rules! impl_expr_identity {
                         Self::OuterColumn { id: other_id, qualifier: q, name: n, depth: d, .. }
                             if depth == d && col_identity_eq(*id, qualifier, name, *other_id, q, n)),
                     Self::Literal(left) => matches!(other,
-                        Self::Literal(right) if literal_identity_eq(left, right)),
+                        Self::Literal(right) if left.structural_eq(right)),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => {
                         let left = ($($field,)+);

@@ -130,28 +130,16 @@ impl GooseTableSource {
             });
         }
 
-        if let Some(hll) = &summary.hll
-            && let Some(est) = TableHll::estimate_slice(&hll.regs)
+        // Dictionary capacity does not limit a table sketch. Keep the conservative
+        // span fallback for near-unique columns (at least 80% distinct).
+        let point = summary
+            .hll
+            .as_ref()
+            .and_then(|hll| TableHll::estimate_slice(&hll.regs))
+            .map(|est| est.max(max_stripe_exact).clamp(1, non_null_limit.max(1)));
+        if let Some(nn_point) = point
+            && nn_point.saturating_mul(10) < non_null_rows.saturating_mul(8)
         {
-            let nn_point = est.max(max_stripe_exact).clamp(1, non_null_limit.max(1));
-            // Align with Parquet's dictionary-group NDV semantics: high-cardinality keys
-            // (> MAX_DICT_CARD) and near-unique columns report `Estimate::Upper { limit }`
-            // for integer/date spans and `None` for non-integer columns.
-            if nn_point > 4_096 || nn_point.saturating_mul(10) >= non_null_rows.saturating_mul(8) {
-                if span.is_some() {
-                    return Some(CachedNdv {
-                        including_null: Estimate::Upper {
-                            limit: incl_limit,
-                            source: Provenance::NativeCatalog,
-                        },
-                        non_null: Estimate::Upper {
-                            limit: non_null_limit,
-                            source: Provenance::NativeCatalog,
-                        },
-                    });
-                }
-                return None;
-            }
             let inc_point = nn_point
                 .saturating_add(u64::from(has_null))
                 .min(incl_limit.max(1));

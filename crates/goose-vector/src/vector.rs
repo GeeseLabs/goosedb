@@ -129,15 +129,7 @@ impl ConstantVector {
     /// (preserving `-0.0` vs `+0.0` and distinct `NaN` payloads on floating-point values).
     #[inline]
     pub fn same_value(&self, other: &Self) -> bool {
-        match (self.value(), other.value()) {
-            (ScalarValue::Float32(a), ScalarValue::Float32(b)) => a.to_bits() == b.to_bits(),
-            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => a.to_bits() == b.to_bits(),
-            (ScalarValue::Decimal128(a, pa, sa), ScalarValue::Decimal128(b, pb, sb)) => {
-                a == b && pa == pb && sa == sb
-            }
-            (ScalarValue::Variant(a), ScalarValue::Variant(b)) => a.as_bytes() == b.as_bytes(),
-            (a, b) => a == b,
-        }
+        self.value().structural_eq(other.value())
     }
 }
 

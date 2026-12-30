@@ -43,6 +43,15 @@ fn scalar_as_i64(s: &ScalarValue, data_type: &DataType) -> Option<i64> {
 }
 
 #[inline]
+fn scalar_as_f64(s: &ScalarValue) -> Option<f64> {
+    match s {
+        ScalarValue::Float32(v) if !v.is_nan() => Some(f64::from(*v)),
+        ScalarValue::Float64(v) if !v.is_nan() => Some(*v),
+        _ => None,
+    }
+}
+
+#[inline]
 fn cmp_range_pruned<T: PartialOrd>(lo: T, hi: T, op: BinaryOp, lit: T) -> bool {
     match op {
         BinaryOp::Eq => lit < lo || lit > hi,
@@ -80,11 +89,8 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
                 {
                     cmp_range_pruned(*lo, *hi, *op, *v)
                 }
-                (PageMinMax::F64(lo, hi), ScalarValue::Float32(v)) if !v.is_nan() => {
-                    cmp_range_pruned(*lo, *hi, *op, f64::from(*v))
-                }
-                (PageMinMax::F64(lo, hi), ScalarValue::Float64(v)) if !v.is_nan() => {
-                    cmp_range_pruned(*lo, *hi, *op, *v)
+                (PageMinMax::F64(lo, hi), s) => {
+                    scalar_as_f64(s).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
                 }
                 (PageMinMax::Bool(lo, hi), ScalarValue::Boolean(v)) => {
                     cmp_range_pruned(*lo, *hi, *op, *v)
@@ -123,11 +129,9 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
                 ) if col_dec_scale == Some(*sl) && col_dec_scale == Some(*sh) => {
                     *hi < *al || *lo > *bh
                 }
-                (PageMinMax::F64(lo, hi), ScalarValue::Float64(al), ScalarValue::Float64(bh))
-                    if !al.is_nan() && !bh.is_nan() =>
-                {
-                    *hi < *al || *lo > *bh
-                }
+                (PageMinMax::F64(lo, hi), a, b) => scalar_as_f64(a)
+                    .zip(scalar_as_f64(b))
+                    .is_some_and(|(al, bh)| *hi < al || *lo > bh),
                 (
                     PageMinMax::Bytes {
                         lo,
