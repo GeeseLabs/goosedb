@@ -39,6 +39,7 @@ use backend::validate_output_spec;
 use backend::validate_output_specs;
 pub(crate) use backend::write_snapshot_manifests;
 pub use commit::cleanup_aborted_remote_compaction;
+pub use commit::cleanup_aborted_remote_compaction_in;
 pub use commit::commit_data_compaction;
 pub use commit::commit_data_compaction_catalog;
 pub use commit::commit_data_compaction_location;
@@ -791,6 +792,7 @@ pub(crate) type Pins = parking_lot::Mutex<Vec<std::sync::Weak<SnapshotPin>>>;
 
 impl SnapshotPin {
     fn register(
+        io: &crate::IoGlobalContext,
         meta: &IcebergTableMetadata,
         snapshot: &crate::iceberg::metadata::IcebergSnapshot,
         credentials: &StorageCredentials,
@@ -804,7 +806,6 @@ impl SnapshotPin {
             credentials: credentials.clone(),
             index,
         });
-        let io = crate::IoGlobalContext::current();
         let mut pins = io.pins.lock();
         pins.retain(|p| p.strong_count() != 0);
         pins.push(std::sync::Arc::downgrade(&pin));
@@ -812,11 +813,11 @@ impl SnapshotPin {
     }
 
     fn find(
+        io: &crate::IoGlobalContext,
         meta: &IcebergTableMetadata,
         snapshot: i64,
         credentials: &StorageCredentials,
     ) -> Option<std::sync::Arc<Self>> {
-        let io = crate::IoGlobalContext::current();
         let snap = meta.resolve_snapshot(Some(snapshot)).ok()??;
         io.pins
             .lock()

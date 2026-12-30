@@ -68,7 +68,7 @@ use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
 use crate::iceberg::writer::write_metadata_and_hint;
-use crate::iceberg::writer::write_remote_metadata_and_hint;
+use crate::iceberg::writer::write_remote_metadata_and_hint_in;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -79,6 +79,7 @@ use crate::opendal_store::redact_uri;
 pub(crate) enum CompactBackend {
     Local(PathBuf),
     Remote {
+        io: Arc<crate::IoGlobalContext>,
         base_uri: String,
         store: Arc<OpenDalObjectStore>,
         obj_store: Arc<dyn ObjectStore>,
@@ -138,6 +139,14 @@ impl CompactBackend {
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::from_location_in(crate::object_store::ambient_io(), location, credentials)
+    }
+
+    pub(crate) fn from_location_in(
+        io: Arc<crate::IoGlobalContext>,
+        location: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         if !is_remote_uri(location) {
             let local = local_path_from_location(location)?;
             credentials
@@ -152,6 +161,7 @@ impl CompactBackend {
         )?);
         let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
         Ok(Self::Remote {
+            io,
             base_uri,
             store,
             obj_store,
@@ -164,6 +174,20 @@ impl CompactBackend {
         target: CatalogTableTarget,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::from_catalog_in(
+            crate::object_store::ambient_io(),
+            location,
+            target,
+            credentials,
+        )
+    }
+
+    pub(crate) fn from_catalog_in(
+        io: Arc<crate::IoGlobalContext>,
+        location: &str,
+        target: CatalogTableTarget,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let base_uri = location.trim_end_matches('/').to_owned();
         let store = Arc::new(OpenDalObjectStore::from_uri_for_maintain(
             &base_uri,
@@ -171,6 +195,7 @@ impl CompactBackend {
         )?);
         let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
         Ok(Self::Remote {
+            io,
             base_uri,
             store,
             obj_store,
@@ -661,6 +686,7 @@ pub(crate) enum ManifestWriteGuard<'a> {
         artifacts: CommitArtifacts,
     },
     Remote {
+        io: Arc<crate::IoGlobalContext>,
         store: Arc<OpenDalObjectStore>,
         artifacts: RemoteCommitArtifacts,
         catalog: Option<CatalogBase>,
@@ -680,7 +706,17 @@ impl<'a> ManifestWriteGuard<'a> {
         artifacts: RemoteCommitArtifacts,
         catalog: Option<CatalogBase>,
     ) -> Self {
+        Self::remote_in(crate::object_store::ambient_io(), store, artifacts, catalog)
+    }
+
+    pub(crate) fn remote_in(
+        io: Arc<crate::IoGlobalContext>,
+        store: Arc<OpenDalObjectStore>,
+        artifacts: RemoteCommitArtifacts,
+        catalog: Option<CatalogBase>,
+    ) -> Self {
         Self::Remote {
+            io,
             store,
             artifacts,
             catalog,
@@ -835,11 +871,13 @@ impl<'a> ManifestWriteGuard<'a> {
                 Ok(Attempt::Done(()))
             }
             Self::Remote {
+                io,
                 store,
                 artifacts,
                 catalog: None,
             } => {
-                match write_remote_metadata_and_hint(
+                match write_remote_metadata_and_hint_in(
+                    io,
                     store,
                     &metadata.location,
                     metadata,
@@ -855,6 +893,7 @@ impl<'a> ManifestWriteGuard<'a> {
                 }
             }
             Self::Remote {
+                io,
                 artifacts,
                 catalog: Some(base),
                 ..
@@ -871,8 +910,7 @@ impl<'a> ManifestWriteGuard<'a> {
                     // asked, so the guard may clean up.
                     Err(err) if err.code != goose_ir::ErrorCode::CommitUnknown => Err(err),
                     Err(err) => {
-                        crate::IoGlobalContext::current()
-                            .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
+                        io.retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
                         artifacts.keys.clear();
                         Err(err)
                     }

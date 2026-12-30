@@ -99,6 +99,7 @@ pub fn is_s3_warehouse_uri(uri: &str) -> bool {
 /// Thin `goose-io` adapter over `goose_iceberg_catalog::S3CasCatalog`.
 #[derive(Clone)]
 pub struct S3CasCatalogAdapter {
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) warehouse: StorageLocation,
     pub(crate) credentials: StorageCredentials,
     maintain_only: bool,
@@ -128,7 +129,17 @@ impl S3CasCatalogAdapter {
     }
 
     pub fn open(warehouse: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        Self::open_with_mode(warehouse, credentials, false)
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_host(host, io, warehouse, credentials)
+    }
+
+    pub fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        warehouse: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_with_mode(host, io, warehouse, credentials, false)
     }
 
     /// Opens an S3-CAS / local-CAS catalog adapter whose conditional metadata updates authorize
@@ -137,10 +148,13 @@ impl S3CasCatalogAdapter {
         warehouse: &str,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::open_with_mode(warehouse, credentials, true)
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_with_mode(host, io, warehouse, credentials, true)
     }
 
     fn open_with_mode(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         warehouse: &str,
         credentials: StorageCredentials,
         maintain_only: bool,
@@ -164,13 +178,17 @@ impl S3CasCatalogAdapter {
                 ))
             }
         } else if maintain_only {
-            Arc::new(LocalFsCasStore::new_for_maintain_with_tracker(
+            Arc::new(LocalFsCasStore::new_for_maintain_with_tracker_for_host(
+                Arc::clone(&host),
+                Arc::clone(&io),
                 &warehouse,
                 credentials.clone(),
                 pointer_writes.clone(),
             )?)
         } else {
-            Arc::new(LocalFsCasStore::new_with_tracker(
+            Arc::new(LocalFsCasStore::new_with_tracker_for_host(
+                Arc::clone(&host),
+                Arc::clone(&io),
                 &warehouse,
                 credentials.clone(),
                 pointer_writes.clone(),
@@ -178,6 +196,7 @@ impl S3CasCatalogAdapter {
         };
         let inner = S3CasCatalog::new(&warehouse, store).map_err(map_cas_error)?;
         Ok(Self {
+            io,
             warehouse: location,
             credentials,
             maintain_only,

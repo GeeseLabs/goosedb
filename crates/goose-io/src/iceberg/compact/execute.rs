@@ -228,7 +228,8 @@ fn execute_local(
         .map(|fp| data_file_key(&task.table_dir, Some(&meta.location), fp))
         .collect();
 
-    let src = if let Some(pin) = SnapshotPin::find(&meta, task.base_snapshot_id, credentials) {
+    let io = crate::object_store::ambient_io();
+    let src = if let Some(pin) = SnapshotPin::find(&io, &meta, task.base_snapshot_id, credentials) {
         let keys: Vec<_> = allowed_keys
             .iter()
             .cloned()
@@ -346,28 +347,30 @@ pub fn execute_compaction_group_location<'a>(
         })
         .collect::<exn::Result<HashSet<String>, IoError>>()?;
 
-    let src = if let Some(pin) = SnapshotPin::find(&meta, task.base_snapshot_id, &effective_creds) {
-        let keys: Vec<_> = allowed_keys
-            .iter()
-            .cloned()
-            .map(FileRefKey::Remote)
-            .collect();
-        pin.index.source(
-            &meta,
-            Path::new(""),
-            task.base_snapshot_id,
-            &keys,
-            &effective_creds,
-        )?
-    } else {
-        IcebergTableSource::open_location_for_compaction(
-            format!("compact_g{}", task.group_id),
-            meta_source,
-            task.base_snapshot_id,
-            &allowed_keys,
-            effective_creds,
-        )?
-    };
+    let io = crate::object_store::ambient_io();
+    let src =
+        if let Some(pin) = SnapshotPin::find(&io, &meta, task.base_snapshot_id, &effective_creds) {
+            let keys: Vec<_> = allowed_keys
+                .iter()
+                .cloned()
+                .map(FileRefKey::Remote)
+                .collect();
+            pin.index.source(
+                &meta,
+                Path::new(""),
+                task.base_snapshot_id,
+                &keys,
+                &effective_creds,
+            )?
+        } else {
+            IcebergTableSource::open_location_for_compaction(
+                format!("compact_g{}", task.group_id),
+                meta_source,
+                task.base_snapshot_id,
+                &allowed_keys,
+                effective_creds,
+            )?
+        };
     if allowed_keys.len() != task.input_file_paths.len()
         || src.try_data_files()?.len() != allowed_keys.len()
     {
@@ -506,7 +509,8 @@ impl<'a> PartOutputSink<'a> {
                         ))
                     })?;
                 CompactionPartWriter::GooseFile(
-                    GooseFragment::new_with_field_ids(
+                    GooseFragment::new_with_field_ids_in(
+                        &src.io,
                         file,
                         schema,
                         &goose_options(task),
@@ -549,7 +553,8 @@ impl<'a> PartOutputSink<'a> {
                         )?))
                     }
                     IcebergDataFormat::Goose => {
-                        CompactionPartWriter::GooseUpload(GooseFragment::new_with_field_ids(
+                        CompactionPartWriter::GooseUpload(GooseFragment::new_with_field_ids_in(
+                            &src.io,
                             upload,
                             schema,
                             &goose_options(task),

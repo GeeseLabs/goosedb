@@ -982,6 +982,7 @@ pub use discovery::parse_metadata_filename_version;
 pub use discovery::try_is_iceberg_table_dir;
 pub(crate) use paths::local_iceberg_path;
 pub use paths::path_to_file_uri;
+pub use paths::path_to_file_uri_for_host;
 pub(crate) use paths::resolve_checked_iceberg_location;
 pub use paths::resolve_iceberg_location;
 pub use paths::resolve_iceberg_path;

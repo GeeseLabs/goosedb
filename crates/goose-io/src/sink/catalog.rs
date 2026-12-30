@@ -43,6 +43,7 @@ use crate::sink::lock;
 use crate::sink::lock::lock_sink_target;
 
 pub(crate) struct GenericCatalogSink<'a> {
+    pub(crate) io: &'a crate::IoGlobalContext,
     pub(crate) config: &'a SinkConfig,
     pub(crate) cas: &'a CasGenericCatalogWrite,
     pub(crate) catalog: &'a S3CasCatalogAdapter,
@@ -303,6 +304,7 @@ impl GenericCatalogSink<'_> {
                     self.remove_published_files(next, target_path, outputs, false);
                 } else if remote {
                     crate::sink::sweep_uncommitted_remote_run_objects(
+                        self.io,
                         config,
                         run_id,
                         &BTreeSet::new(),
@@ -401,7 +403,7 @@ impl GenericCatalogSink<'_> {
             .transpose()?;
 
         let summary = if custom {
-            crate::sink::commit_custom(config, self.schema, target, outcomes)?
+            crate::sink::commit_custom(self.io, config, self.schema, target, outcomes)?
         } else {
             crate::sink::validate_partition_columns(config, self.schema)?;
             let staged_layouts = crate::sink::collect_staged_layouts(config, &outcomes)?;
@@ -535,8 +537,7 @@ impl GenericCatalogSink<'_> {
     }
 
     fn retain(&self, write_location: &str, active_run_id: Option<&str>) {
-        let io = crate::object_store::ambient_io();
-        self.retain_in(&io, write_location, active_run_id);
+        self.retain_in(self.io, write_location, active_run_id);
     }
 
     pub(crate) fn retain_in(

@@ -797,7 +797,7 @@ pub(crate) fn ingest_staged_file(
             .map_err(|_| IoError::overflow("Staged data file size overflow"))?;
             (child_uri(ctx.base_uri, &rel), stats, len)
         }
-        CompactBackend::Remote { store, .. } => {
+        CompactBackend::Remote { io, store, .. } => {
             if let Some(remote_uri) = staged.remote_uri.as_deref() {
                 let canonical = crate::canonicalize_remote_uri(remote_uri)?;
                 let canonical_base = crate::canonicalize_remote_uri(ctx.base_uri)?;
@@ -814,8 +814,7 @@ pub(crate) fn ingest_staged_file(
                 }
                 let remote_key = ctx.backend.file_key(ctx.base_uri, &canonical);
                 if ctx.live_keys.contains_key(&remote_key) {
-                    crate::IoGlobalContext::current()
-                        .retain_uncertain_uploads([canonical.as_str()]);
+                    io.retain_uncertain_uploads([canonical.as_str()]);
                     exn::bail!(IoError::cas_conflict(
                         "Remote staged DML file URI is already live in base snapshot"
                     ));

@@ -61,7 +61,7 @@ use crate::sink::lock::remote_single_file_staging_prefix;
 use crate::sink::lock::validate_staging_dir_location;
 use crate::sink::memory::GooseMemory;
 use crate::sink::memory::IcebergLayoutKey;
-use crate::sink::memory::shared_iceberg_write_layout;
+use crate::sink::memory::shared_iceberg_write_layout_in;
 use crate::sink::text::TextPartWriter;
 
 enum PartWriterInner {
@@ -109,6 +109,7 @@ struct IcebergSinkState {
 /// while preserving partition columns inside the Parquet files for full stats/pruning.
 pub struct DriverSinkWriter {
     pub(crate) io_wait: Option<goose_vector::source::SinkIoWait>,
+    io: Arc<crate::IoGlobalContext>,
     config: SinkConfig,
     schema: Schema,
     write_projection: Option<(Arc<Schema>, Vec<usize>)>,
@@ -144,6 +145,24 @@ impl Drop for DriverSinkWriter {
 
 impl DriverSinkWriter {
     pub fn new(
+        config: SinkConfig,
+        schema: Schema,
+        staging_dir: impl AsRef<Path>,
+        worker_id: usize,
+        driver_id: usize,
+    ) -> exn::Result<Self, IoError> {
+        Self::new_in(
+            crate::object_store::ambient_io(),
+            config,
+            schema,
+            staging_dir,
+            worker_id,
+            driver_id,
+        )
+    }
+
+    pub fn new_in(
+        io: Arc<crate::IoGlobalContext>,
         mut config: SinkConfig,
         schema: Schema,
         staging_dir: impl AsRef<Path>,
@@ -152,7 +171,7 @@ impl DriverSinkWriter {
     ) -> exn::Result<Self, IoError> {
         let target_loc = config.target_location();
         config.check_target_write(&target_loc)?;
-        let custom_driver = config.resolve_custom_driver()?;
+        let custom_driver = config.resolve_custom_driver_in(&io)?;
         if config.format == SinkFormat::Memory && custom_driver.is_none() {
             exn::bail!(IoError::invalid_sql("Memory sink requires a session"));
         }
@@ -160,7 +179,7 @@ impl DriverSinkWriter {
             config.validate_write_options(&schema)?;
         }
         let single_file_target = custom_driver.as_ref().map_or_else(
-            || config.is_single_file_target(),
+            || config.is_single_file_target_in(&io),
             |driver| driver.is_single_file_sink_target(&target_loc),
         );
         let mut write_projection = None;
@@ -280,7 +299,7 @@ impl DriverSinkWriter {
                 temporal_columns: config.iceberg_temporal_columns.clone(),
                 schema: schema.clone(),
             });
-            let (write_schema, data_format) = shared_iceberg_write_layout(key, || {
+            let (write_schema, data_format) = shared_iceberg_write_layout_in(&io, key, || {
                 let (ice_schema, format) = resolve_iceberg_write_layout_location(
                     &target_loc,
                     &schema,
@@ -318,6 +337,7 @@ impl DriverSinkWriter {
         };
 
         Ok(Self {
+            io,
             config,
             schema,
             write_projection,
@@ -679,10 +699,14 @@ impl DriverSinkWriter {
                 let upload = self.open_upload(&relative_path)?;
                 let options = self.config.goose_write_options();
                 let writer = match self.iceberg_goose_field_ids() {
-                    Some(ids) => {
-                        GooseFragment::new_with_field_ids(upload, &self.schema, &options, ids)?
-                    }
-                    None => GooseFragment::new(upload, &self.schema, &options)?,
+                    Some(ids) => GooseFragment::new_with_field_ids_in(
+                        &self.io,
+                        upload,
+                        &self.schema,
+                        &options,
+                        ids,
+                    )?,
+                    None => GooseFragment::new_in(&self.io, upload, &self.schema, &options)?,
                 };
                 PartWriterInner::GooseUpload { writer, memory }
             } else {
@@ -696,10 +720,14 @@ impl DriverSinkWriter {
                     })?;
                 let options = self.config.goose_write_options();
                 let writer = match self.iceberg_goose_field_ids() {
-                    Some(ids) => {
-                        GooseFragment::new_with_field_ids(file, &self.schema, &options, ids)?
-                    }
-                    None => GooseFragment::new(file, &self.schema, &options)?,
+                    Some(ids) => GooseFragment::new_with_field_ids_in(
+                        &self.io,
+                        file,
+                        &self.schema,
+                        &options,
+                        ids,
+                    )?,
+                    None => GooseFragment::new_in(&self.io, file, &self.schema, &options)?,
                 };
                 PartWriterInner::GooseFile {
                     writer,

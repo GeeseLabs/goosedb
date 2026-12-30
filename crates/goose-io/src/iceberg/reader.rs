@@ -243,6 +243,8 @@ impl ParquetFooterCache {
 }
 
 pub struct IcebergTableSource {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) metadata_location: Option<String>,
     statistics: Option<statistics::SnapshotStatistics>,
     properties: HashMap<String, String>,

@@ -46,10 +46,8 @@ use crate::sink::hive::partition_columns;
 use crate::sink::hive::staged_files_to_iceberg;
 use crate::sink::lock;
 use crate::sink::lock::STAGING_DIR_PREFIX;
-use crate::sink::lock::cleanup_staging_dir;
 use crate::sink::lock::delete_remote_objects;
 use crate::sink::lock::dir_is_empty;
-use crate::sink::lock::new_run_id;
 use crate::sink::lock::remote_single_file_staging_prefix;
 use crate::sink::lock::validate_relative_file;
 use crate::sink::lock::validate_sink_run_id;
@@ -58,14 +56,25 @@ use crate::sink::lock::validate_staging_dir_location;
 /// Pre-validates a remote object-storage sink on the coordinator before launching workers so
 /// conflicts and schema mismatches fail fast before any worker uploads objects.
 pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<(), IoError> {
+    let (host, io) = crate::object_store::ambient_host_and_io();
+    prepare_remote_sink_in(&host, &io, config, schema)
+}
+
+/// Pre-validates a remote object-storage sink bound explicitly to `host` and `io`.
+pub fn prepare_remote_sink_in(
+    host: &Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    config: &SinkConfig,
+    schema: &Schema,
+) -> exn::Result<(), IoError> {
     let target_loc = config.target_location();
     config.check_target_write(&target_loc)?;
     if config.is_custom() {
         let driver = config
-            .resolve_custom_driver()?
+            .resolve_custom_driver_in(io)?
             .expect("custom sink driver checked");
         validate_partition_columns(config, schema)?;
-        if config.is_single_file_target() && !config.partition_by.is_empty() {
+        if config.is_single_file_target_in(io) && !config.partition_by.is_empty() {
             exn::bail!(IoError::invalid_sql(
                 "Cannot partition a single-file custom sink"
             ));
@@ -79,7 +88,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
     config.validate_write_options(schema)?;
     validate_partition_columns(config, schema)?;
     config.validate_dataset_target(&target_loc)?;
-    if config.is_single_file_target() && config.write_mode == SinkWriteMode::Append {
+    if config.is_single_file_target_in(io) && config.write_mode == SinkWriteMode::Append {
         let suffix = if config.format == SinkFormat::Parquet {
             "; use a directory target or Iceberg format"
         } else {
@@ -91,13 +100,15 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
         )));
     }
     if let Some(cas) = &config.cas_generic_catalog {
-        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_host(
+            Arc::clone(host),
+            Arc::clone(io),
             &cas.warehouse,
             config.credentials.clone(),
         )?;
         catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
         catalog.check_no_local_symlinks(&target_loc)?;
-        if let Some(next) = config.versioned_target(&new_run_id()) {
+        if let Some(next) = config.versioned_target(&lock::new_run_id_for_host(host)) {
             // The write goes to a new directory. Only catalog-owned current files will be removed.
             catalog.check_no_local_symlinks(&next)?;
             if let Some(current) = catalog.load_generic_table(&cas.namespace, &cas.name)? {
@@ -121,7 +132,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
     if !is_remote_uri(&target_loc) {
         return Ok(());
     }
-    if config.is_single_file_target() && !config.partition_by.is_empty() {
+    if config.is_single_file_target_in(io) && !config.partition_by.is_empty() {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
             "Cannot use PARTITION BY with a single {} file target; use a directory path",
             config.part_file_extension()
@@ -178,6 +189,15 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
 /// Best-effort cleanup of remote staged objects written by workers for an aborted or cancelled
 /// sink run before commit.
 pub fn cleanup_aborted_remote_sink(config: &SinkConfig, run_id: &str) {
+    cleanup_aborted_remote_sink_in(&crate::object_store::ambient_io(), config, run_id);
+}
+
+/// Best-effort cleanup of remote staged objects bound explicitly to `io`.
+pub fn cleanup_aborted_remote_sink_in(
+    io: &crate::IoGlobalContext,
+    config: &SinkConfig,
+    run_id: &str,
+) {
     let target_loc = config.write_location(run_id);
     if !is_remote_uri(&target_loc)
         || validate_sink_run_id(run_id).is_err()
@@ -189,16 +209,17 @@ pub fn cleanup_aborted_remote_sink(config: &SinkConfig, run_id: &str) {
     {
         return;
     }
-    if let Ok(Some(driver)) = config.resolve_custom_driver() {
+    if let Ok(Some(driver)) = config.resolve_custom_driver_in(io) {
         // Cleanup hooks are best-effort and may run while a driver panic unwinds.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             driver.cleanup_aborted_remote_sink(config, run_id);
         }));
     }
-    sweep_uncommitted_remote_run_objects(config, run_id, &BTreeSet::new());
+    sweep_uncommitted_remote_run_objects(io, config, run_id, &BTreeSet::new());
 }
 
 pub(crate) fn sweep_uncommitted_remote_run_objects(
+    io: &crate::IoGlobalContext,
     config: &SinkConfig,
     run_id: &str,
     committed_uris: &BTreeSet<String>,
@@ -222,20 +243,17 @@ pub(crate) fn sweep_uncommitted_remote_run_objects(
         SinkFormat::Memory => return,
         SinkFormat::Iceberg => {
             let prefix = child_uri(trimmed, &format!("data/staged-{run_id}"));
-            if crate::IoGlobalContext::current().take_uncertain_uploads(&prefix) {
+            if io.take_uncertain_uploads(&prefix) {
                 return;
             }
             (prefix.clone(), true, format!("{prefix}/"), false)
         }
-        _ if {
-            let ctx = crate::IoGlobalContext::current();
-            ctx.has_uncertain_uploads(&catalog::uncertain_run_marker(trimmed, run_id))
-                || ctx.has_uncertain_uploads(trimmed)
-        } =>
+        _ if io.has_uncertain_uploads(&catalog::uncertain_run_marker(trimmed, run_id))
+            || io.has_uncertain_uploads(trimmed) =>
         {
             return;
         }
-        _ if config.is_single_file_target() => {
+        _ if config.is_single_file_target_in(io) => {
             let Ok(prefix) = remote_single_file_staging_prefix(trimmed, run_id) else {
                 return;
             };
@@ -311,9 +329,22 @@ pub fn commit_sink(
     schema: &Schema,
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
+    let (host, io) = crate::object_store::ambient_host_and_io();
+    commit_sink_in(&host, &io, config, schema, outcomes)
+}
+
+/// Atomically commits staged files from all driver shards bound explicitly to `host` and `io`.
+pub fn commit_sink_in(
+    host: &Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    config: &SinkConfig,
+    schema: &Schema,
+    outcomes: Vec<DriverSinkOutcome>,
+) -> exn::Result<SinkCommitSummary, IoError> {
     let raw_location = config.target_location();
     let remote = is_remote_uri(&raw_location);
     let mut cleanup = SinkCommitCleanup {
+        io,
         target_location: raw_location.clone(),
         remote,
         published_location: None,
@@ -347,7 +378,9 @@ pub fn commit_sink(
     }
     let generic = match &config.cas_generic_catalog {
         Some(cas) => {
-            let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_host(
+                Arc::clone(host),
+                Arc::clone(io),
                 &cas.warehouse,
                 config.credentials.clone(),
             )?;
@@ -363,6 +396,7 @@ pub fn commit_sink(
     }
     let summary = if let Some((cas, catalog)) = &generic {
         let sink = catalog::GenericCatalogSink {
+            io,
             config,
             cas,
             catalog,
@@ -389,7 +423,7 @@ pub fn commit_sink(
         }
     } else if config.is_custom() {
         cleanup.remote_abort = remote.then_some(config);
-        let summary = commit_custom(config, schema, &target_loc, outcomes)?;
+        let summary = commit_custom(io, config, schema, &target_loc, outcomes)?;
         cleanup.remote_abort = None;
         summary
     } else if remote {
@@ -409,7 +443,7 @@ pub fn commit_sink(
         );
         for dir in &cleanup.staging_dirs {
             if let Some(run_id) = staging_run_id(dir) {
-                sweep_uncommitted_remote_run_objects(config, run_id, &committed_uris);
+                sweep_uncommitted_remote_run_objects(io, config, run_id, &committed_uris);
             }
         }
     }
@@ -421,6 +455,7 @@ fn staging_run_id(dir: &Path) -> Option<&str> {
 }
 
 struct SinkCommitCleanup<'a> {
+    io: &'a crate::IoGlobalContext,
     target_location: String,
     remote: bool,
     /// The new directory of a versioned overwrite.
@@ -440,18 +475,19 @@ impl Drop for SinkCommitCleanup<'_> {
         }
         for dir in &self.staging_dirs {
             if !self.remote {
-                cleanup_staging_dir(dir);
+                lock::cleanup_staging_dir_in(self.io, dir);
             }
             if let Some(config) = self.remote_abort
                 && let Some(run_id) = staging_run_id(dir)
             {
-                cleanup_aborted_remote_sink(config, run_id);
+                cleanup_aborted_remote_sink_in(self.io, config, run_id);
             }
         }
     }
 }
 
 pub(crate) fn commit_custom(
+    io: &crate::IoGlobalContext,
     config: &SinkConfig,
     schema: &Schema,
     target_location: &str,
@@ -462,7 +498,7 @@ pub(crate) fn commit_custom(
         .location_policy()
         .check_write_path(target_location)?;
     let driver = config
-        .resolve_custom_driver()?
+        .resolve_custom_driver_in(io)?
         .ok_or_else(|| IoError::internal("Missing custom sink driver"))?;
     validate_partition_columns(config, schema)?;
     let mut config = config.clone();

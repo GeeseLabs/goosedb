@@ -47,7 +47,9 @@ pub fn plan_data_compaction(
     table_dir: &Path,
     config: &DataCompactionConfig,
 ) -> exn::Result<DataCompactionPlan, IoError> {
+    let io = crate::object_store::ambient_io();
     plan_with_backend(
+        &io,
         &CompactBackend::Local(table_dir.to_path_buf()),
         table_dir.to_path_buf(),
         None,
@@ -63,12 +65,14 @@ pub fn plan_data_compaction_location(
     config: &DataCompactionConfig,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
+    let io = crate::object_store::ambient_io();
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
         credentials
             .location_policy()
             .check_concrete_read_path(&local.to_string_lossy())?;
         let mut plan = plan_with_backend(
+            &io,
             &CompactBackend::Local(local.clone()),
             local,
             None,
@@ -80,8 +84,10 @@ pub fn plan_data_compaction_location(
     }
 
     let base_uri = location.trim_end_matches('/').to_owned();
-    let backend = CompactBackend::from_location(&base_uri, credentials)?;
+    let backend =
+        CompactBackend::from_location_in(std::sync::Arc::clone(&io), &base_uri, credentials)?;
     plan_with_backend(
+        &io,
         &backend,
         PathBuf::from(&base_uri),
         Some(base_uri),
@@ -98,8 +104,14 @@ pub fn plan_data_compaction_catalog(
     config: &DataCompactionConfig,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
+    let io = crate::object_store::ambient_io();
     let base_uri = location.trim_end_matches('/').to_owned();
-    let backend = CompactBackend::from_catalog(&base_uri, target.into(), credentials)?;
+    let backend = CompactBackend::from_catalog_in(
+        std::sync::Arc::clone(&io),
+        &base_uri,
+        target.into(),
+        credentials,
+    )?;
     // Local runs stage and rewrite files in the table directory, so they need the decoded
     // filesystem path of a local `file://` location rather than the URI itself.
     let table_dir = if is_remote_uri(&base_uri) {
@@ -107,10 +119,18 @@ pub fn plan_data_compaction_catalog(
     } else {
         local_path_from_location(&base_uri)?
     };
-    plan_with_backend(&backend, table_dir, Some(base_uri), config, credentials)
+    plan_with_backend(
+        &io,
+        &backend,
+        table_dir,
+        Some(base_uri),
+        config,
+        credentials,
+    )
 }
 
 fn plan_with_backend(
+    io: &crate::IoGlobalContext,
     backend: &CompactBackend,
     table_dir: PathBuf,
     table_location: Option<String>,
@@ -311,7 +331,13 @@ fn plan_with_backend(
         base_table_uuid: meta.table_uuid.clone(),
         base_schema_id: meta.current_schema_id,
         base_metadata_location: Some(loaded_table.prev_meta_uri),
-        _pin: Some(SnapshotPin::register(meta, snapshot, credentials, index)),
+        _pin: Some(SnapshotPin::register(
+            io,
+            meta,
+            snapshot,
+            credentials,
+            index,
+        )),
         base_snapshot_id: snapshot.snapshot_id,
         base_metadata_version: loaded_table.prev_ver,
         format_version: meta.format_version as u8,
