@@ -71,7 +71,13 @@ impl StorageLocation {
                 crate::LocalPathPolicy::resolve_path(&crate::local_path_from_location(location)?)?;
             crate::iceberg::metadata::path_to_file_uri(&path)?
         };
-        Ok(Self(canonical.trim_end_matches('/').to_owned()))
+        let trimmed = canonical.trim_end_matches('/');
+        let normalized = if trimmed == "file:" {
+            "file:///".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        Ok(Self(normalized))
     }
 
     /// Like [`Self::parse`], but the only remote locations accepted are S3 URIs, which catalog
@@ -97,10 +103,13 @@ impl StorageLocation {
 
     /// The path of this location below `parent`, or `None` when it is not strictly inside.
     pub(crate) fn relative_to(&self, parent: &Self) -> Option<&str> {
-        self.0
-            .strip_prefix(parent.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-            .filter(|rest| !rest.is_empty())
+        let rest = self.0.strip_prefix(parent.as_str())?;
+        let rest = if parent.as_str().ends_with('/') {
+            rest
+        } else {
+            rest.strip_prefix('/')?
+        };
+        (!rest.is_empty()).then_some(rest)
     }
 
     /// Whether this location lies strictly inside `parent`.
@@ -155,14 +164,17 @@ pub enum PurgeOutcome {
     Purged { files_deleted: usize },
 }
 
-/// Drops a text codec suffix, so `part.csv.gz` classifies like `part.csv`.
+/// Drops a text codec suffix, so `part.csv.gz` classifies like `part.csv`. A codec is stripped
+/// only when the remaining filename carries a data extension for `extension`, so foreign sidecars
+/// like `notes$folder$.gz` never look like benign markers.
 fn without_text_codec<'a>(name: &'a str, extension: &str) -> &'a str {
-    if !matches!(extension, "csv" | "tsv" | "jsonl" | "json") {
+    if !matches!(extension, "csv" | "tsv" | "jsonl" | "ndjson" | "json") {
         return name;
     }
     match name.rsplit_once('.') {
         Some((stem, codec))
-            if codec.eq_ignore_ascii_case("gz") || codec.eq_ignore_ascii_case("zst") =>
+            if (codec.eq_ignore_ascii_case("gz") || codec.eq_ignore_ascii_case("zst"))
+                && dataset_filename(stem, extension) =>
         {
             stem
         }
@@ -174,7 +186,7 @@ fn without_text_codec<'a>(name: &'a str, extension: &str) -> &'a str {
 fn dataset_extensions(format: &str) -> Vec<String> {
     let format = format.trim().to_ascii_lowercase();
     match format.as_str() {
-        "jsonl" | "ndjson" | "json" => vec!["jsonl".into(), "json".into()],
+        "jsonl" | "ndjson" | "json" => vec!["jsonl".into(), "ndjson".into(), "json".into()],
         "parquet" | "goose" | "csv" | "tsv" | "avro" => vec![format],
         _ => crate::IoGlobalContext::current()
             .format_registry()
@@ -267,13 +279,14 @@ impl DatasetInventory {
                 credentials,
             )?;
         }
-        // A table may also be one object, which is never listed below itself.
-        if inventory.files.is_empty()
-            && inventory.dirs.is_empty()
-            && has_extension(&root, extensions)
-        {
+        // A table may also be one object, which is never listed below itself. If both a file at
+        // `root` and entries below `root/` exist, ownership is ambiguous: fail closed.
+        if has_extension(&root, extensions) {
             let uri = root.clone();
             if crate::run_io(async move { store.object_exists(&uri).await })? {
+                if !inventory.files.is_empty() || !inventory.dirs.is_empty() {
+                    exn::bail!(unowned());
+                }
                 inventory.files.push(root);
             }
         }
@@ -458,12 +471,14 @@ pub fn is_parquet_dataset(root: &str, keys: &[String]) -> exn::Result<bool, IoEr
     check_dataset_keys(root, keys, parquet_member)
 }
 
-/// Require exclusive ownership of all listed CSV, TSV or JSONL files. `ext` is the uncompressed
-/// extension of the format.
+/// Require exclusive ownership of all listed CSV, TSV or JSONL files. `ext` is the format or
+/// uncompressed extension.
 pub fn is_text_dataset(root: &str, keys: &[String], ext: &str) -> exn::Result<bool, IoError> {
-    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let extensions = dataset_extensions(ext.trim_start_matches('.'));
     check_dataset_keys(root, keys, |relative| {
-        dataset_member(without_text_codec(relative, &ext), &ext)
+        extensions
+            .iter()
+            .any(|e| dataset_member(without_text_codec(relative, e), e))
     })
 }
 

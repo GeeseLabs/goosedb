@@ -81,6 +81,18 @@ pub(super) fn is_catalog_error(err: &anyhow::Error) -> bool {
         || err.is::<CatalogError>()
 }
 
+/// Ensures an unresolved commit failure is surfaced as non-retryable [`ErrorCode::CommitUnknown`]
+/// while preserving the original error frame as its cause.
+pub(super) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoError> {
+    if error.code == ErrorCode::CommitUnknown {
+        return error;
+    }
+    let detail = error.message.clone();
+    error.raise(IoError::commit_unknown(format!(
+        "Commit outcome unknown: {detail}"
+    )))
+}
+
 pub(super) fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
     let mut mapped = if err.is::<DurabilityUncertain>() {
         IoError::commit_unknown(format!("{err:#}"))

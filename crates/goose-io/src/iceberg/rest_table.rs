@@ -202,10 +202,10 @@ impl RestTable {
         match self.stage(location) {
             Err(error) if error.code == ErrorCode::TableNotFound => {
                 if !create_namespace {
-                    exn::bail!(IoError::table_not_found(format!(
+                    return Err(error.raise(IoError::table_not_found(format!(
                         "Iceberg REST namespace '{}' does not exist",
                         self.namespace.join(".")
-                    )));
+                    ))));
                 }
                 self.ensure_namespace()?;
                 self.stage(location)

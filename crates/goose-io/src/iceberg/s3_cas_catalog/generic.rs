@@ -28,6 +28,7 @@ use goose_ir::WriteOriginWire;
 
 use super::S3CasCatalogAdapter;
 use super::build_ident;
+use super::errors::ensure_commit_unknown;
 use super::map_cas_error;
 use super::schema_to_generic_column_specs;
 use crate::CommitOutcome;
@@ -60,6 +61,7 @@ impl S3CasCatalogAdapter {
             Ok(ident) => ident,
             Err(error) => return CommitOutcome::NotCommitted(error),
         };
+        let before = self.pointer_write_count(&ident);
         let created = self.with_cas_err(|inner| {
             inner.create_generic_table_with_origin(
                 &ident,
@@ -67,12 +69,15 @@ impl S3CasCatalogAdapter {
                 &crate::governance::write_origin(origin),
             )
         });
+        let pointer_attempted = self.pointer_write_count(&ident) != before;
         let outcome = match created {
             Ok(table) => CommitOutcome::Committed(table),
-            Err(error) => self.settle_generic(&ident, pointer, None, true, error),
+            Err(error) => {
+                self.settle_generic(&ident, pointer, None, true, pointer_attempted, error)
+            }
         };
-        if matches!(outcome, CommitOutcome::Committed(_)) {
-            self.unbury(&ident);
+        if let CommitOutcome::Committed(table) = &outcome {
+            self.unbury_if_unchanged(&ident, &table.etag);
         }
         outcome
     }
@@ -105,6 +110,7 @@ impl S3CasCatalogAdapter {
             Ok(ident) => ident,
             Err(error) => return CommitOutcome::NotCommitted(error),
         };
+        let before = self.pointer_write_count(&ident);
         let replaced = self.with_cas_err(|inner| {
             inner.replace_generic_table_with_origin(
                 &ident,
@@ -113,11 +119,17 @@ impl S3CasCatalogAdapter {
                 &crate::governance::write_origin(origin),
             )
         });
+        let pointer_attempted = self.pointer_write_count(&ident) != before;
         match replaced {
             Ok(table) => CommitOutcome::Committed(table),
-            Err(error) => {
-                self.settle_generic(&ident, next, Some(expected_etag), unique_location, error)
-            }
+            Err(error) => self.settle_generic(
+                &ident,
+                next,
+                Some(expected_etag),
+                unique_location,
+                pointer_attempted,
+                error,
+            ),
         }
     }
 
@@ -135,8 +147,12 @@ impl S3CasCatalogAdapter {
         intended: &GenericTablePointer,
         expected_etag: Option<&str>,
         unique: bool,
+        pointer_attempted: bool,
         error: exn::Exn<IoError>,
     ) -> CommitOutcome<LoadedGenericTable> {
+        if !pointer_attempted {
+            return CommitOutcome::NotCommitted(error);
+        }
         let conflict = error.code == ErrorCode::CasConflict;
         let current = match self.inner.load_table_pointer(ident) {
             Ok(current) => Some(current),
@@ -148,7 +164,7 @@ impl S3CasCatalogAdapter {
             {
                 None
             }
-            Err(_) => return CommitOutcome::Unknown(error),
+            Err(_) => return CommitOutcome::Unknown(ensure_commit_unknown(error)),
         };
         let create = expected_etag.is_none();
         let view_exists = || self.inner.view_exists(ident).ok();
@@ -156,11 +172,14 @@ impl S3CasCatalogAdapter {
             Some((etag, CatalogTablePointer::Generic(pointer)))
                 if unique
                     && pointer.table_uuid == intended.table_uuid
+                    && pointer.format.eq_ignore_ascii_case(&intended.format)
+                    && pointer.properties == intended.properties
+                    && pointer.schema == intended.schema
                     && StorageLocation::parse(&intended.location)
                         .is_ok_and(|location| location.matches(&pointer.location)) =>
             {
                 if create && conflict && view_exists() != Some(false) {
-                    return CommitOutcome::Unknown(error);
+                    return CommitOutcome::Unknown(ensure_commit_unknown(error));
                 }
                 CommitOutcome::Committed(LoadedGenericTable {
                     ident: ident.clone(),
@@ -168,18 +187,17 @@ impl S3CasCatalogAdapter {
                     pointer,
                 })
             }
-            // A request without an answer may still arrive.
-            _ if error.code == ErrorCode::CommitUnknown => CommitOutcome::Unknown(error),
-            // Every other code was raised before the conditional write.
-            _ if !conflict => CommitOutcome::NotCommitted(error),
+            // Any non-conflict error raised after the pointer write was attempted (e.g. a lost
+            // response or a failed post-write view check) leaves publication uncertain.
+            _ if !conflict => CommitOutcome::Unknown(ensure_commit_unknown(error)),
             Some((_, CatalogTablePointer::Generic(pointer)))
                 if create || pointer.table_uuid == intended.table_uuid =>
             {
                 CommitOutcome::NotCommitted(error)
             }
             Some(_) if create => CommitOutcome::NotCommitted(error),
-            None if create && view_exists() == Some(true) => CommitOutcome::NotCommitted(error),
-            _ => CommitOutcome::Unknown(error),
+            Some(_) => CommitOutcome::Unknown(error),
+            _ => CommitOutcome::Unknown(ensure_commit_unknown(error)),
         }
     }
 
@@ -204,30 +222,60 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<PurgeOutcome, IoError> {
         let ident = build_ident(namespace, name)?;
+        let Some(loaded) = self.load_generic_table(namespace, name)? else {
+            return self
+                .with_cas_err(|inner| {
+                    inner.drop_generic_table_with_origin(
+                        &ident,
+                        false,
+                        &crate::governance::write_origin(origin),
+                    )
+                })
+                .map(|()| PurgeOutcome::NotRequested);
+        };
+        self.drop_loaded_generic_table_with_outcome(loaded, purge, origin)
+    }
+
+    /// Drops an already-loaded generic table revision pinned by its ETag, avoiding a TOCTOU
+    /// re-load between pointer inspection and conditional deletion.
+    pub(super) fn drop_loaded_generic_table_with_outcome(
+        &self,
+        loaded: LoadedGenericTable,
+        purge: bool,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<PurgeOutcome, IoError> {
+        let ident = loaded.ident;
         let write_origin = crate::governance::write_origin(origin);
-        let loaded = if purge {
-            self.load_generic_table(namespace, name)?
-        } else {
-            None
-        };
-        let Some(loaded) = loaded else {
-            self.bury(&ident)?;
-            self.with_cas_err(|inner| {
-                inner.drop_generic_table_with_origin(&ident, false, &write_origin)
-            })?;
-            return Ok(PurgeOutcome::NotRequested);
-        };
         crate::governance::check_managed_write(
             &ident.to_string(),
             &loaded.pointer.properties,
             origin,
         )?;
+        if !purge {
+            let receipt = self.bury(&ident)?;
+            let dropped = self.with_cas_err(|inner| {
+                inner.drop_generic_table_if_match_with_origin(
+                    &ident,
+                    &loaded.etag,
+                    false,
+                    &write_origin,
+                )
+            });
+            if let Err(err) = dropped {
+                self.rollback_bury(&ident, receipt);
+                return Err(err);
+            }
+            self.ensure_buried_if_removed(&ident, receipt);
+            return Ok(PurgeOutcome::NotRequested);
+        }
+        self.check_no_local_symlinks(&loaded.pointer.location)?;
         let location = StorageLocation::parse(&loaded.pointer.location)?;
         if self.check_warehouse_child(&location).is_err() {
             exn::bail!(IoError::invalid_sql(format!(
                 "DROP TABLE '{ident}' PURGE is not supported for external table locations outside the catalog warehouse"
             )));
         }
+        crate::validate_dataset_ancestors(location.as_str(), &self.credentials)?;
         let _lock = if location.is_remote() {
             None
         } else {
@@ -240,15 +288,19 @@ impl S3CasCatalogAdapter {
             &loaded.pointer.format,
             &self.credentials,
         )?;
-        self.bury(&ident)?;
-        self.with_cas_err(|inner| {
+        let receipt = self.bury(&ident)?;
+        let dropped = self.with_cas_err(|inner| {
             inner.drop_generic_table_if_match_with_origin(
                 &ident,
                 &loaded.etag,
                 false,
                 &write_origin,
             )
-        })?;
+        });
+        if let Err(err) = dropped {
+            self.rollback_bury(&ident, receipt);
+            return Err(err);
+        }
         let files_deleted = inventory.delete(&self.credentials)?;
         self.cleanup_purged_entry(&ident);
         Ok(PurgeOutcome::Purged { files_deleted })

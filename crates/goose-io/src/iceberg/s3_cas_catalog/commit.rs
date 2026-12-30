@@ -25,6 +25,8 @@ use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
 use super::S3CasCatalogAdapter;
+use super::build_ident;
+use super::errors::ensure_commit_unknown;
 use super::map_cas_error;
 use crate::CommitOutcome;
 use crate::IoError;
@@ -307,12 +309,20 @@ impl S3CasCommit {
         bytes: Vec<u8>,
         snapshot_id: Option<i64>,
     ) -> CommitOutcome<String> {
+        let before = build_ident(&self.namespace, &self.name)
+            .ok()
+            .map(|ident| (ident.clone(), self.catalog.pointer_write_count(&ident)));
         let error = match self.publish(bytes.clone()) {
             Ok(location) => return CommitOutcome::Committed(location),
             Err(error) => error,
         };
+        let pointer_attempted =
+            before.is_none_or(|(ident, count)| self.catalog.pointer_write_count(&ident) != count);
+        if !pointer_attempted {
+            return CommitOutcome::NotCommitted(error);
+        }
         let Ok(latest) = self.catalog.load_table(&self.namespace, &self.name) else {
-            return CommitOutcome::Unknown(error);
+            return CommitOutcome::Unknown(ensure_commit_unknown(error));
         };
         let uuid = |table: &LoadedTable| table.metadata.json()["table-uuid"].clone();
         if let Some(latest) = &latest {
@@ -326,16 +336,22 @@ impl S3CasCommit {
             }
         }
         match (&self.previous, &latest, error.code) {
-            // A request without an answer may still arrive.
-            (_, _, ErrorCode::CommitUnknown) => CommitOutcome::Unknown(error),
+            // Any non-conflict error after the pointer write was attempted leaves commit status
+            // uncertain.
+            (_, _, code) if code != ErrorCode::CasConflict => {
+                CommitOutcome::Unknown(ensure_commit_unknown(error))
+            }
             (Some(previous), Some(latest), _) if uuid(previous) == uuid(latest) => {
                 CommitOutcome::NotCommitted(error)
             }
-            // The creation failed before it reached the pointer.
-            (None, None, code) if code != ErrorCode::CasConflict => {
+            (None, Some(latest), _)
+                if TableMetadata::parse(&bytes)
+                    .is_ok_and(|next| next.json()["table-uuid"] != uuid(latest)) =>
+            {
                 CommitOutcome::NotCommitted(error)
             }
-            _ => CommitOutcome::Unknown(error),
+            (Some(_), Some(_), _) => CommitOutcome::Unknown(error),
+            _ => CommitOutcome::Unknown(ensure_commit_unknown(error)),
         }
     }
 

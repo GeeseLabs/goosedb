@@ -61,6 +61,7 @@ use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 pub use store::LocalFsCasStore;
 use store::OpenDalCasStore;
+use store::PointerWriteTracker;
 #[cfg(feature = "test-utils")]
 pub use store::WINDOWS_FS_RETRY_DELAYS_MS;
 #[cfg(feature = "test-utils")]
@@ -112,6 +113,7 @@ pub struct S3CasCatalogAdapter {
     warehouse: StorageLocation,
     credentials: StorageCredentials,
     maintain_only: bool,
+    pointer_writes: PointerWriteTracker,
     inner: S3CasCatalog,
 }
 
@@ -165,28 +167,40 @@ impl S3CasCatalogAdapter {
         let location = StorageLocation::parse_s3_warehouse(warehouse)?;
         let warehouse = location.to_string();
         credentials.location_policy().check_read_path(&warehouse)?;
+        let pointer_writes = PointerWriteTracker::default();
         let store: Arc<dyn CasObjectStore> = if location.is_remote() {
             if maintain_only {
                 Arc::new(OpenDalCasStore::new_for_maintain(
                     warehouse.clone(),
                     credentials.clone(),
+                    pointer_writes.clone(),
                 ))
             } else {
-                Arc::new(OpenDalCasStore::new(warehouse.clone(), credentials.clone()))
+                Arc::new(OpenDalCasStore::new(
+                    warehouse.clone(),
+                    credentials.clone(),
+                    pointer_writes.clone(),
+                ))
             }
         } else if maintain_only {
-            Arc::new(LocalFsCasStore::new_for_maintain(
+            Arc::new(LocalFsCasStore::new_for_maintain_with_tracker(
                 &warehouse,
                 credentials.clone(),
+                pointer_writes.clone(),
             )?)
         } else {
-            Arc::new(LocalFsCasStore::new(&warehouse, credentials.clone())?)
+            Arc::new(LocalFsCasStore::new_with_tracker(
+                &warehouse,
+                credentials.clone(),
+                pointer_writes.clone(),
+            )?)
         };
         let inner = S3CasCatalog::new(&warehouse, store).map_err(map_cas_error)?;
         Ok(Self {
             warehouse: location,
             credentials,
             maintain_only,
+            pointer_writes,
             inner,
         })
     }
@@ -205,6 +219,7 @@ impl S3CasCatalogAdapter {
         let dummy = Arc::new(OpenDalCasStore::new(
             warehouse.clone(),
             StorageCredentials::default(),
+            PointerWriteTracker::default(),
         ));
         let cat = S3CasCatalog::new(&warehouse, dummy).map_err(map_cas_error)?;
         cat.default_table_location(&ident).map_err(map_cas_error)
@@ -428,8 +443,16 @@ impl S3CasCatalogAdapter {
         )
         .map_err(|err| super::ownership::catalog_error(&err))?;
         let created = self.with_cas_err(|inner| inner.create_table(&ident, metadata))?;
-        self.unbury(&ident);
+        self.unbury_if_unchanged(&ident, &created.etag);
         Ok(created)
+    }
+
+    pub(super) fn pointer_write_count(&self, ident: &TableIdent) -> u64 {
+        let Ok(relative) = self.encoded_table_relative_path(ident) else {
+            return 0;
+        };
+        let pointer_path = format!("{}/_catalog/tables/{relative}.json", self.warehouse);
+        self.pointer_writes.count(&pointer_path)
     }
 
     /// Computes the deterministic catalog-encoded `<ns>/<name>` path without the per-table UUID
@@ -599,7 +622,7 @@ impl S3CasCatalogAdapter {
         let root = crate::local_path_from_location(self.warehouse())?;
         let location = super::metadata::path_to_file_uri(&paths.table_dir)?;
         let dir = paths.table_dir.join("metadata");
-        if !dir.is_dir() || paths.tombstone.exists() {
+        if !dir.is_dir() || paths.tombstone.exists() || paths.legacy_lock.exists() {
             return Ok(None);
         }
         self.credentials
@@ -736,44 +759,57 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         let ident = build_ident(namespace, name)?;
+        let (etag, pointer) =
+            self.with_table_err(&ident, false, |inner| inner.load_table_pointer(&ident))?;
+        if let CatalogTablePointer::Generic(pointer) = pointer {
+            let loaded = LoadedGenericTable {
+                ident,
+                etag,
+                pointer,
+            };
+            return self
+                .drop_loaded_generic_table_with_outcome(loaded, purge, origin)
+                .map(drop);
+        }
+        let write_origin = super::ownership::write_origin(origin);
         let mut local_purge_dir = None;
-        if purge && let Some(location) = self.purge_location(&ident)? {
-            // The catalog crate compares spellings, and `s3a://` names the same objects.
-            self.check_not_catalog_metadata(&location)?;
-            if !location.is_remote()
-                && self.check_warehouse_child(&location).is_ok()
-                && let Ok(path) = crate::local_path_from_location(location.as_str())
-                && path.is_dir()
-            {
-                local_purge_dir = Some(path);
+        if let Some(loaded) = self.load_table(namespace, name)? {
+            goose_iceberg_catalog::check_managed_table_write(
+                &ident.to_string(),
+                &loaded.metadata,
+                &write_origin,
+            )
+            .map_err(|err| super::ownership::catalog_error(&err))?;
+            if purge && let Some(loc_str) = loaded.metadata.json()["location"].as_str() {
+                let location = StorageLocation::parse(loc_str)?;
+                // The catalog crate compares spellings, and `s3a://` names the same objects.
+                self.check_not_catalog_metadata(&location)?;
+                if !location.is_remote()
+                    && self.check_warehouse_child(&location).is_ok()
+                    && let Ok(path) = crate::local_path_from_location(location.as_str())
+                    && path.is_dir()
+                {
+                    local_purge_dir = Some(path);
+                }
             }
         }
-        self.bury(&ident)?;
-        self.with_table_err(&ident, false, |inner| {
-            inner.drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
-        })?;
+        let receipt = self.bury(&ident)?;
+        let dropped = self.with_table_err(&ident, false, |inner| {
+            inner.drop_table_with_origin(&ident, purge, &write_origin)
+        });
+        if let Err(err) = dropped {
+            self.rollback_bury(&ident, receipt);
+            return Err(err);
+        }
         if purge {
             if let Some(dir) = local_purge_dir {
                 local::remove_table_leftovers(&dir);
             }
             self.cleanup_purged_entry(&ident);
+        } else {
+            self.ensure_buried_if_removed(&ident, receipt);
         }
         Ok(())
-    }
-
-    /// The location a purge of `ident` deletes.
-    fn purge_location(&self, ident: &TableIdent) -> exn::Result<Option<StorageLocation>, IoError> {
-        let (_, pointer) =
-            self.with_table_err(ident, false, |inner| inner.load_table_pointer(ident))?;
-        let location = match pointer {
-            CatalogTablePointer::Generic(pointer) => Some(pointer.location),
-            CatalogTablePointer::Iceberg(_) => self
-                .load_table(ident.namespace.levels(), &ident.name)?
-                .and_then(|loaded| Some(loaded.metadata.json()["location"].as_str()?.to_owned())),
-        };
-        location
-            .map(|location| StorageLocation::parse(&location))
-            .transpose()
     }
 
     pub fn rename_table(
@@ -783,12 +819,13 @@ impl S3CasCatalogAdapter {
         to_namespace: &[String],
         to_name: &str,
     ) -> exn::Result<LoadedTable, IoError> {
-        let from = build_ident(from_namespace, from_name)?;
-        let to = build_ident(to_namespace, to_name)?;
-        self.bury(&from)?;
-        let renamed = self.with_table_err(&from, false, |inner| inner.rename_table(&from, &to))?;
-        self.unbury(&to);
-        Ok(renamed)
+        self.rename_table_with_origin(
+            from_namespace,
+            from_name,
+            to_namespace,
+            to_name,
+            &WriteOriginWire::Adhoc,
+        )
     }
 
     /// Renames a table after checking the caller against the current catalog metadata. The
@@ -804,11 +841,32 @@ impl S3CasCatalogAdapter {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
         self.verify_s3_cas_write_support()?;
-        self.bury(&from)?;
-        let renamed = self.with_table_err(&from, false, |inner| {
-            inner.rename_table_with_origin(&from, &to, &super::ownership::write_origin(origin))
-        })?;
-        self.unbury(&to);
+        let write_origin = super::ownership::write_origin(origin);
+        if let Some(loaded) = self.load_table(from_namespace, from_name)? {
+            goose_iceberg_catalog::check_managed_table_write(
+                &from.to_string(),
+                &loaded.metadata,
+                &write_origin,
+            )
+            .map_err(|err| super::ownership::catalog_error(&err))?;
+        }
+        if self.table_exists(to_namespace, to_name)? || self.view_exists(to_namespace, to_name)? {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Table or view '{to}' already exists in catalog"
+            )));
+        }
+        let receipt = self.bury(&from)?;
+        let renamed = match self.with_table_err(&from, false, |inner| {
+            inner.rename_table_with_origin(&from, &to, &write_origin)
+        }) {
+            Ok(renamed) => renamed,
+            Err(err) => {
+                self.rollback_bury(&from, receipt);
+                return Err(err);
+            }
+        };
+        self.ensure_buried_if_removed(&from, receipt);
+        self.unbury_if_unchanged(&to, &renamed.etag);
         Ok(renamed)
     }
 
@@ -1129,15 +1187,34 @@ impl S3CasCatalogAdapter {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
         self.verify_s3_cas_write_support()?;
-        self.bury(&from)?;
-        let renamed = self.with_cas_err(|inner| {
+        if let Some(loaded) = self.load_generic_table(from_namespace, from_name)? {
+            crate::governance::check_managed_write(
+                &from.to_string(),
+                &loaded.pointer.properties,
+                origin,
+            )?;
+        }
+        if self.table_exists(to_namespace, to_name)? || self.view_exists(to_namespace, to_name)? {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Table or view '{to}' already exists in catalog"
+            )));
+        }
+        let receipt = self.bury(&from)?;
+        let renamed = match self.with_cas_err(|inner| {
             inner.rename_generic_table_with_origin(
                 &from,
                 &to,
                 &crate::governance::write_origin(origin),
             )
-        })?;
-        self.unbury(&to);
+        }) {
+            Ok(renamed) => renamed,
+            Err(err) => {
+                self.rollback_bury(&from, receipt);
+                return Err(err);
+            }
+        };
+        self.ensure_buried_if_removed(&from, receipt);
+        self.unbury_if_unchanged(&to, &renamed.etag);
         Ok(renamed)
     }
 }

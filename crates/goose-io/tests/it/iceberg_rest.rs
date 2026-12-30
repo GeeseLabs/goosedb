@@ -643,7 +643,18 @@ async fn only_a_refusal_of_staged_creation_falls_back_to_a_plain_creation() {
         (406, "UnsupportedOperationException", None),
         (501, "", None),
         (400, "NoSuchNamespaceException", Some(ErrorCode::InvalidSql)),
+        (400, "ValidationException", Some(ErrorCode::InvalidSql)),
         (403, "ForbiddenException", Some(ErrorCode::AccessDenied)),
+        (
+            403,
+            "UnsupportedOperationException",
+            Some(ErrorCode::AccessDenied),
+        ),
+        (
+            404,
+            "NoSuchNamespaceException",
+            Some(ErrorCode::TableNotFound),
+        ),
         (409, "AlreadyExistsException", Some(ErrorCode::CasConflict)),
     ];
     for (status, kind, expected) in cases {

@@ -34,7 +34,14 @@ impl<T> CommitOutcome<T> {
     pub fn into_result(self) -> exn::Result<T, IoError> {
         match self {
             Self::Committed(value) => Ok(value),
-            Self::NotCommitted(error) | Self::Unknown(error) => Err(error),
+            Self::NotCommitted(error) => Err(error),
+            Self::Unknown(error) if error.code == goose_ir::ErrorCode::CommitUnknown => Err(error),
+            Self::Unknown(error) => {
+                let detail = error.message.clone();
+                Err(error.raise(IoError::commit_unknown(format!(
+                    "Commit outcome unknown: {detail}"
+                ))))
+            }
         }
     }
 

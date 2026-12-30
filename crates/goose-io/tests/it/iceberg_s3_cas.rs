@@ -2052,9 +2052,21 @@ fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
     let child = goose_io::StorageLocation::parse("s3a://bucket/wh/ns/tbl/").unwrap();
     assert!(child.is_child_of(&s3));
     assert!(!s3.is_child_of(&child));
+    #[cfg(unix)]
+    {
+        let root_fs = goose_io::StorageLocation::parse("/").unwrap();
+        assert_eq!(root_fs.as_str(), "file:///");
+        assert_eq!(
+            goose_io::StorageLocation::parse("file:///").unwrap(),
+            root_fs
+        );
+        let child_fs = goose_io::StorageLocation::parse("/tmp/goose-root-child").unwrap();
+        assert!(child_fs.is_child_of(&root_fs));
+        assert!(!root_fs.is_child_of(&child_fs));
+    }
 
-    // 2. Text dataset purge deletes owned part files or refuses everything if a foreign file sits
-    //    inside the directory.
+    // 2. Text dataset purge deletes owned part files (including .ndjson.gz) or refuses everything
+    //    if a foreign file (including notes$folder$.gz) sits inside the directory.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("csv_tbl");
     let part = root.join("p=A/part-00000.csv");
@@ -2081,6 +2093,18 @@ fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
     assert!(part.exists() && foreign.exists());
 
     std::fs::remove_file(&foreign).unwrap();
+    let fake_marker = root.join("notes$folder$.gz");
+    std::fs::write(&fake_marker, b"not a benign marker").unwrap();
+    let err = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(part.exists() && fake_marker.exists());
+
+    std::fs::remove_file(&fake_marker).unwrap();
     let outcome = goose_io::purge_dataset_directory_with_outcome(
         loc,
         &source,
@@ -2089,4 +2113,157 @@ fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
     .unwrap();
     assert_eq!(outcome, goose_io::PurgeOutcome::Purged { files_deleted: 1 });
     assert!(!root.exists());
+
+    // 3. Generic CAS purge handles .ndjson.gz, enforces DatasetInventory via drop_table(), blocks
+    //    symlink/ancestor escapes, avoids tombstone side-effects on denied drops, and keeps legacy
+    //    `.json.lock` discovery compatibility.
+    let wh = dir.path().join("wh");
+    let catalog =
+        S3CasCatalogAdapter::open(wh.to_str().unwrap(), StorageCredentials::default()).unwrap();
+    let ns = vec!["db".to_owned()];
+    catalog.ensure_namespace_path(&ns).unwrap();
+
+    // 3a. .ndjson + .ndjson.gz purge succeeds, is_text_dataset accepts .ndjson.gz under "jsonl",
+    //     and drop_table(..., true) on generic refuses foreign files.
+    let ndjson_dir = wh.join("db/events");
+    std::fs::create_dir_all(&ndjson_dir).unwrap();
+    let run_id = goose_io::new_run_id();
+    let ndjson_part = ndjson_dir.join(format!("part-{run_id}-w0-d0-00000.ndjson"));
+    let ndjson_gz = ndjson_dir.join(format!("part-{run_id}-w0-d0-00001.ndjson.gz"));
+    std::fs::write(&ndjson_part, "{\"id\":1}\n").unwrap();
+    std::fs::write(&ndjson_gz, b"gz-bytes").unwrap();
+    assert!(
+        goose_io::is_text_dataset(
+            ndjson_dir.to_str().unwrap(),
+            &[
+                ndjson_part.to_str().unwrap().to_owned(),
+                ndjson_gz.to_str().unwrap().to_owned(),
+            ],
+            "jsonl",
+        )
+        .unwrap()
+    );
+    let ndjson_foreign = ndjson_dir.join("keep.txt");
+    std::fs::write(&ndjson_foreign, "foreign").unwrap();
+    let ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "jsonl",
+        goose_io::StorageLocation::parse(ndjson_dir.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "events", &ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let err = catalog
+        .drop_table_with_origin(&ns, "events", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CasConflict, "{err}");
+    assert!(ndjson_foreign.exists());
+    assert!(catalog.load_generic_table(&ns, "events").unwrap().is_some());
+
+    std::fs::remove_file(&ndjson_foreign).unwrap();
+    catalog
+        .drop_table_with_origin(&ns, "events", true, &WriteOriginWire::Adhoc)
+        .unwrap();
+    assert!(!ndjson_dir.exists());
+
+    // 3b. Unauthorized drop/rename on a managed generic table leaves zero `.tombstone`.
+    let managed_dir = wh.join("db/managed_tbl");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    std::fs::write(managed_dir.join("part-00000.csv"), "id\n1\n").unwrap();
+    let mut managed_props = BTreeMap::new();
+    managed_props.insert("goose.managed_by".to_owned(), "etl".to_owned());
+    let managed_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(managed_dir.to_str().unwrap()).unwrap(),
+        managed_props,
+    )
+    .unwrap();
+    let etl = WriteOriginWire::Managed("etl".to_owned());
+    catalog
+        .create_generic_table_with_origin(&ns, "managed_tbl", &managed_ptr, &etl)
+        .unwrap();
+    let tombstone = wh.join("_catalog/tables/db/.managed_tbl.tombstone");
+    let denied_drop = catalog
+        .drop_generic_table_with_origin(&ns, "managed_tbl", false, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(denied_drop.code, ErrorCode::AccessDenied, "{denied_drop}");
+    assert!(!tombstone.exists(), "denied drop must not write tombstone");
+    let denied_rename = catalog
+        .rename_generic_table_with_origin(
+            &ns,
+            "managed_tbl",
+            &ns,
+            "managed_renamed",
+            &WriteOriginWire::Adhoc,
+        )
+        .unwrap_err();
+    assert_eq!(
+        denied_rename.code,
+        ErrorCode::AccessDenied,
+        "{denied_rename}"
+    );
+    assert!(
+        !tombstone.exists(),
+        "denied rename must not write tombstone"
+    );
+
+    // 3c. Hive partition subdir registered as a generic table is blocked by ancestor validation.
+    let parent_ds = wh.join("db/parent_ds");
+    let child_part = parent_ds.join("p=1");
+    std::fs::create_dir_all(&child_part).unwrap();
+    std::fs::write(child_part.join("part-00000.csv"), "id\n1\n").unwrap();
+    let child_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+        "csv",
+        goose_io::StorageLocation::parse(child_part.to_str().unwrap()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    catalog
+        .create_generic_table_with_origin(&ns, "child_part", &child_ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let err = catalog
+        .drop_generic_table_with_outcome(&ns, "child_part", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(child_part.join("part-00000.csv").exists());
+
+    // 3d. Replacing a registered local generic directory with a symlink is refused by PURGE.
+    #[cfg(unix)]
+    {
+        let victim = wh.join("db/victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("part-00000.csv"), "id\n9\n").unwrap();
+        let link_tbl = wh.join("db/link_tbl");
+        std::fs::create_dir_all(&link_tbl).unwrap();
+        std::fs::write(link_tbl.join("part-00000.csv"), "id\n2\n").unwrap();
+        let link_ptr = goose_io::iceberg::s3_cas_catalog::GenericTablePointer::with_generated_uuid(
+            "csv",
+            goose_io::StorageLocation::parse(link_tbl.to_str().unwrap()).unwrap(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        catalog
+            .create_generic_table_with_origin(&ns, "link_tbl", &link_ptr, &WriteOriginWire::Adhoc)
+            .unwrap();
+        std::fs::remove_dir_all(&link_tbl).unwrap();
+        std::os::unix::fs::symlink(&victim, &link_tbl).unwrap();
+        let err = catalog
+            .drop_generic_table_with_outcome(&ns, "link_tbl", true, &WriteOriginWire::Adhoc)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+        assert!(victim.join("part-00000.csv").exists());
+    }
+
+    // 3e. Legacy warehouse upgraded with `.<table>.json.lock` still blocks `discover()`.
+    let legacy_meta = wh.join("db/legacy_dropped/metadata");
+    std::fs::create_dir_all(&legacy_meta).unwrap();
+    std::fs::write(legacy_meta.join("v1.metadata.json"), "{}").unwrap();
+    let legacy_lock = wh.join("_catalog/tables/db/.legacy_dropped.json.lock");
+    std::fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_lock, b"").unwrap();
+    assert!(
+        catalog.discover(&ns, "legacy_dropped").unwrap().is_none(),
+        "legacy lock sidecar must suppress discovery after upgrade"
+    );
 }

@@ -88,8 +88,10 @@ pub(crate) fn is_rest_stage_create_unsupported(error: &exn::Exn<IoError>) -> boo
                     | "NoSuchNamespaceException"
                     | "NotAuthorizedException"
                     | "ForbiddenException"
+                    | "ValidationException"
             )
         ),
+        401 | 403 | 404 | 409 => false,
         _ => detail.error_type.as_deref() == Some("UnsupportedOperationException"),
     }
 }
