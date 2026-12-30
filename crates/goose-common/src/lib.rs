@@ -53,7 +53,6 @@ pub use global::GlobalContextBuilder;
 pub use global::GlobalContextGuard;
 pub use global::WithGlobalContext;
 pub use global::register_allocator_purge_hook;
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub fn parse_cgroup_limit(raw: &str) -> Option<usize> {
     global::parse_cgroup_limit(raw)

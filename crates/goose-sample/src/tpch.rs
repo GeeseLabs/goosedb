@@ -758,7 +758,6 @@ pub(super) fn column(
     Ok(vector)
 }
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub fn order_line_ranges(sf: f64, seed: u64) -> impl Iterator<Item = Range<u64>> {
     let generator = Generator::new(sf, seed);
