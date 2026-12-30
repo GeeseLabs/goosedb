@@ -57,21 +57,14 @@ def parse_divan_log(path: Path) -> list[dict[str, Any]]:
         if len(cols) != 6:
             continue
         first = cols[0]
-        if "fastest" in first and "slowest" in cols[1]:
-            continue
-        # Find branch marker (`├─ `, `╰─ `) to determine depth & label
-        branch_pos = -1
+        # Only tree branches change the path. Headers, throughput and allocation
+        # rows share the same columns but have no branch marker.
         for marker in ("├─ ", "╰─ "):
-            pos = first.find(marker)
-            if pos != -1:
-                branch_pos = pos
-                label_and_time = first[pos + len(marker) :]
+            branch_pos = first.find(marker)
+            if branch_pos != -1:
+                label_and_time = first[branch_pos + len(marker) :]
                 break
-        if branch_pos == -1:
-            # Top-level root row without branch prefix
-            tok = first.strip()
-            if tok:
-                stack = [(0, tok)]
+        else:
             continue
 
         # Split label and optional fastest time from first column
