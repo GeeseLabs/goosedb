@@ -46,7 +46,6 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -70,25 +69,25 @@ pub const FLOW_SAMPLE_FORMAT: &str = "goose-flow-v0";
 pub const FLOW_SAMPLE_MS_ENV: &str = "GOOSE_FLOW_SAMPLE_MS";
 pub const FLOW_SAMPLE_OUT_ENV: &str = "GOOSE_FLOW_SAMPLE_OUT";
 
-/// Host extension that opens an independent trace for each query.
+/// Host service that opens an independent trace for each query.
 pub struct FlowSink {
     pub open: fn(&Path) -> std::io::Result<Box<dyn Write + Send>>,
 }
 
-static ACTIVE_SAMPLERS: AtomicUsize = AtomicUsize::new(0);
+impl goose_ir::runtime::Service for FlowSink {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.flow_sink;
+}
 
-/// Fast global check for whether any [`FlowSampler`] is currently active in this process.
-///
-/// Used to gate optional `bytes_in` / `bytes_out` decoded-byte accounting on hot operator paths
-/// with a single relaxed atomic load and zero cost when disabled.
+/// Gates decoded-byte accounting on sampling in the active instance.
 #[inline]
 pub fn is_active() -> bool {
-    ACTIVE_SAMPLERS.load(Ordering::Relaxed) != 0
+    crate::ExecGlobalContext::current()
+        .active_samplers
+        .load(Ordering::Relaxed)
+        != 0
 }
 
 /// Record the active flow operator on the current OS thread for the duration of the guard.
-///
-/// Zero-cost no-op (one relaxed atomic load) when flow sampling is disabled.
 #[inline]
 pub(crate) fn enter_op(metrics: &OperatorMetrics) -> Option<goose_vector::ThreadFlowOpGuard> {
     if !is_active() {
@@ -689,6 +688,7 @@ struct SamplerStop {
 /// writes one terminal sample on [`Self::finish`] (or [`Drop`]) before joining the thread and
 /// flushing the output file.
 pub struct FlowSampler {
+    owner: Arc<crate::ExecGlobalContext>,
     registry: Arc<FlowRegistry>,
     stop: Arc<SamplerStop>,
     handle: Option<JoinHandle<()>>,
@@ -823,8 +823,10 @@ impl FlowSampler {
 
         match handle {
             Ok(handle) => {
-                ACTIVE_SAMPLERS.fetch_add(1, Ordering::Relaxed);
+                let owner = crate::ExecGlobalContext::current();
+                owner.active_samplers.fetch_add(1, Ordering::Relaxed);
                 Some(Self {
+                    owner,
                     registry,
                     stop,
                     handle: Some(handle),
@@ -848,7 +850,7 @@ impl FlowSampler {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
-            ACTIVE_SAMPLERS.fetch_sub(1, Ordering::Relaxed);
+            self.owner.active_samplers.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

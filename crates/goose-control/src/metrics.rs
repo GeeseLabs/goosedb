@@ -68,6 +68,18 @@ impl TenantUtilization {
 // independently of the clock used for scheduling.
 struct WorkerCpu(parking_lot::Mutex<goose_ir::WfqClock>);
 
+impl goose_ir::runtime::Service for WorkerCpu {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.worker_cpu;
+}
+
+impl goose_ir::runtime::Service for query::PlanningTotals {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.planning_totals;
+}
+
+impl goose_ir::runtime::Service for crate::local_admission::LocalAdmission {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.admission;
+}
+
 pub(super) fn record_worker_cpu(ns: u64) {
     let tenant = goose_ir::TenantTag::current();
     let cpu = goose_ir::GlobalContext::current()

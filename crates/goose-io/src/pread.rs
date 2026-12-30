@@ -32,7 +32,6 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -169,6 +168,18 @@ pub(crate) use test_internal::FdPool;
 pub(crate) use test_internal::FileIdentity;
 
 impl FdPool {
+    fn current() -> Arc<parking_lot::Mutex<Self>> {
+        crate::IoGlobalContext::current()
+            .services
+            .descriptors
+            .clone()
+    }
+
+    pub(crate) fn for_limit(limit: Option<usize>) -> Self {
+        // Reserve at least 3/4 of RLIMIT_NOFILE for rings, spill files, sockets and stdio.
+        Self::with_capacity(limit.map_or(128, |limit| (limit / 4).clamp(8, 512)))
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -269,23 +280,6 @@ impl FdPool {
         }
         Some(removed)
     }
-}
-
-fn default_fd_pool_capacity() -> usize {
-    // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill files,
-    // shuffle sockets, and stdio.
-    goose_ir::GlobalContext::current()
-        .open_file_limit()
-        .map_or(128, |limit| (limit / 4).clamp(8, 512))
-}
-
-fn global_fd_pool() -> &'static Arc<parking_lot::Mutex<FdPool>> {
-    static POOL: OnceLock<Arc<parking_lot::Mutex<FdPool>>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(
-            default_fd_pool_capacity(),
-        )))
-    })
 }
 
 pub(crate) fn is_fd_exhausted(err: &io::Error) -> bool {
@@ -589,12 +583,12 @@ impl PreadFile {
     }
 
     pub fn open(path: &Path) -> exn::Result<Self, IoError> {
-        Self::open_with_pool(path, Arc::clone(global_fd_pool()))
+        Self::open_with_pool(path, FdPool::current())
     }
 
     /// Opens a spill file, whose reads may use the device's reserved spill slots.
     pub(crate) fn open_spill(path: &Path) -> exn::Result<Self, IoError> {
-        Self::open_in(path, Arc::clone(global_fd_pool()), true)
+        Self::open_in(path, FdPool::current(), true)
     }
 
     pub(crate) fn open_with_pool(

@@ -56,6 +56,14 @@ fn isolated_host_uses_only_explicit_inputs() {
 
 #[test]
 fn nested_scopes_restore_context_and_extensions_can_initialize_other_types() {
+    struct Outer(u64);
+    struct Inner(u32);
+    impl runtime::Service for Outer {
+        const SLOT: runtime::ServiceSlot = |s| &s.io;
+    }
+    impl runtime::Service for Inner {
+        const SLOT: runtime::ServiceSlot = |s| &s.scheduler;
+    }
     let ambient = GlobalContext::current();
     let outer = GlobalContext::isolated().build();
     {
@@ -65,17 +73,19 @@ fn nested_scopes_restore_context_and_extensions_can_initialize_other_types() {
             let _entered_inner = inner.enter();
             assert!(Arc::ptr_eq(&GlobalContext::current(), &inner));
             assert_eq!(
-                *inner.extension_or_init(|context| {
-                    assert_eq!(*context.extension_or_init(|_| 32_u32), 32);
-                    64_u64
-                }),
+                inner
+                    .extension_or_init(|context| {
+                        assert_eq!(context.extension_or_init(|_| Inner(32)).0, 32);
+                        Outer(64)
+                    })
+                    .0,
                 64
             );
-            inner.set_extension(Arc::new(2_u64));
-            assert_eq!(*inner.extension::<u64>().unwrap(), 2);
+            inner.set_extension(Arc::new(Outer(2)));
+            assert_eq!(inner.extension::<Outer>().unwrap().0, 2);
         }
         assert!(Arc::ptr_eq(&GlobalContext::current(), &outer));
-        assert!(outer.extension::<u64>().is_none());
+        assert!(outer.extension::<Outer>().is_none());
     }
     assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
 }

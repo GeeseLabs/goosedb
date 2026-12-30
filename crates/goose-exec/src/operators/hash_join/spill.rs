@@ -24,8 +24,6 @@ mod writers;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
-#[cfg(feature = "test-utils")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
@@ -194,16 +192,17 @@ fn ensure_subquery_spill_supported(params: &GraceJoinParams<'_>) -> exn::Result<
 }
 
 #[cfg(feature = "test-utils")]
-static LEVEL2_IN_MEMORY_JOINS: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "test-utils")]
 pub fn reset_level2_in_memory_join_count() {
-    LEVEL2_IN_MEMORY_JOINS.store(0, Ordering::SeqCst);
+    crate::ExecGlobalContext::current()
+        .level2_in_memory_joins
+        .store(0, Ordering::SeqCst);
 }
 
 #[cfg(feature = "test-utils")]
 pub fn level2_in_memory_join_count() -> usize {
-    LEVEL2_IN_MEMORY_JOINS.load(Ordering::SeqCst)
+    crate::ExecGlobalContext::current()
+        .level2_in_memory_joins
+        .load(Ordering::SeqCst)
 }
 
 /// Observed only while partitioning a spilled build. Tracks both integer `[min, max]` bounds

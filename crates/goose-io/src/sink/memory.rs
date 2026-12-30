@@ -244,7 +244,7 @@ pub struct IcebergLayoutKey {
     pub schema: Schema,
 }
 
-/// Most Iceberg write layouts a process keeps for the drivers of running sinks.
+/// Most Iceberg write layouts an instance keeps for the drivers of running sinks.
 const SHARED_ICEBERG_WRITE_LAYOUTS: usize = 64;
 
 type IcebergWriteLayout = (Arc<IcebergSchema>, IcebergDataFormat);
@@ -252,8 +252,7 @@ type IcebergLayoutSlot = Arc<Mutex<Option<IcebergWriteLayout>>>;
 
 /// Layouts resolved for recent sink runs, oldest first. Every driver of a run opens a writer,
 /// and without sharing each one would list and read the table metadata again.
-static ICEBERG_WRITE_LAYOUTS: Mutex<VecDeque<(IcebergLayoutKey, IcebergLayoutSlot)>> =
-    Mutex::new(VecDeque::new());
+pub(crate) type IcebergWriteLayouts = Mutex<VecDeque<(IcebergLayoutKey, IcebergLayoutSlot)>>;
 
 /// Resolves the layout for `key` once per sink run. Concurrent drivers of the run wait for the
 /// first resolution, and a failed one is retried by the next driver. A writer without a
@@ -266,7 +265,8 @@ pub(crate) fn shared_iceberg_write_layout(
         return resolve();
     };
     let slot = {
-        let mut layouts = ICEBERG_WRITE_LAYOUTS.lock();
+        let io = crate::IoGlobalContext::current();
+        let mut layouts = io.layouts.lock();
         match layouts.iter().find(|(candidate, _)| *candidate == key) {
             Some((_, slot)) => Arc::clone(slot),
             None => {
