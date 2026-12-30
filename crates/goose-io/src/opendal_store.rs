@@ -596,12 +596,13 @@ impl OpenDalObjectStore {
     }
 
     async fn admit(&self, bytes: u64) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
+        let request = IoRequestContext::for_poll().await;
         crate::io_scheduler::acquire_transfer(
             &self.queue,
             &self.slots,
-            &goose_ir::TenantTag::current(),
+            request.tenant(),
             bytes,
-            IoRequestContext::for_poll().await.as_ref(),
+            &request,
         )
         .await
     }
@@ -987,7 +988,7 @@ impl OpenDalObjectStore {
         let mut permit = crate::io_scheduler::acquire_wire(
             &self.queue,
             &self.slots,
-            &goose_ir::TenantTag::current(),
+            request.tenant(),
             bytes,
             request.inherited_read(&self.queue).as_deref(),
             &limits,

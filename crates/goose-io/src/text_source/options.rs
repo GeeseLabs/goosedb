@@ -133,6 +133,9 @@ pub(crate) fn capture_input(reader: impl Read, limit: usize) -> exn::Result<Arc<
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct TextScanOptions {
+    /// Local scheduling and sample cache identity. Never read from serialized options.
+    #[serde(skip)]
+    pub tenant: goose_ir::TenantTag,
     pub delimiter: Option<u8>,
     pub has_header: Option<bool>,
     /// Discard this many records before any optional column-name header.
@@ -298,6 +301,7 @@ mod positional_column_types_serde {
 impl Default for TextScanOptions {
     fn default() -> Self {
         Self {
+            tenant: Default::default(),
             delimiter: None,
             has_header: None,
             skip_leading_records: 0,

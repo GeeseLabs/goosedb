@@ -256,6 +256,7 @@ pub enum ShedOutcome {
 /// Shared per-query spill ledger spanning local and remote runtimes for one query.
 #[derive(Debug)]
 pub struct QuerySpillAccount {
+    pub(super) tenant: goose_ir::TenantTag,
     query_id: String,
     generation: u64,
     quota_bytes: Option<u64>,
@@ -282,8 +283,25 @@ impl QuerySpillAccount {
         quota_bytes: Option<u64>,
         cancelled: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::for_tenant(
+            Default::default(),
+            query_id.into(),
+            generation,
+            quota_bytes,
+            cancelled,
+        )
+    }
+
+    pub(super) fn for_tenant(
+        tenant: goose_ir::TenantTag,
+        query_id: String,
+        generation: u64,
+        quota_bytes: Option<u64>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            query_id: query_id.into(),
+            tenant,
+            query_id,
             generation,
             quota_bytes,
             quota_lock: Mutex::new(()),

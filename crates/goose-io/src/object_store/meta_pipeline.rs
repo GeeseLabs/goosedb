@@ -454,16 +454,13 @@ where
         run_consumer(rx);
     } else {
         let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
         std::thread::scope(|scope| {
             for _ in 0..cpu_workers.saturating_sub(1) {
                 let rx_worker = rx.clone();
                 let host = host.clone();
-                let tenant = tenant.clone();
                 let run_ref = &run_consumer;
                 scope.spawn(move || {
                     let _host = host.enter();
-                    let _tenant = tenant.enter();
                     let _deadline = deadline.replace();
                     run_ref(rx_worker);
                 });

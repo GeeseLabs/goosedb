@@ -571,10 +571,19 @@ struct PreadFileInner {
 /// total open OS file descriptors bounded across multi-thousand-file tables.
 #[derive(Clone, Debug)]
 pub struct PreadFile {
+    // Keep cached descriptors shareable across tenants and the default handle allocation-free.
+    tenant_device: Option<Arc<crate::local_io::Device>>,
     inner: Arc<PreadFileInner>,
 }
 
 impl PreadFile {
+    /// Bind admission to this reader without changing other users of the descriptor.
+    pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
+        self.tenant_device =
+            (!tenant.is_default()).then(|| Arc::new(self.inner.device.clone().with_tenant(tenant)));
+        self
+    }
+
     pub(crate) fn version(&self) -> exn::Result<(u64, u64), IoError> {
         match &self.inner.backing {
             FdBacking::Pinned(file) => crate::object_store::local::file_handle_version(file),
@@ -627,6 +636,7 @@ impl PreadFile {
             pool,
         ));
         Ok(Self {
+            tenant_device: None,
             inner: Arc::new(PreadFileInner {
                 device: if spill {
                     crate::local_io::Device::for_spill_file(&metadata)
@@ -652,6 +662,7 @@ impl PreadFile {
         #[cfg(target_os = "linux")]
         let file_id = { (metadata.dev(), metadata.ino()) };
         Ok(Self {
+            tenant_device: None,
             inner: Arc::new(PreadFileInner {
                 device: crate::local_io::Device::for_file(&metadata),
                 backing: FdBacking::Pinned(file),
@@ -687,9 +698,8 @@ impl PreadFile {
         self.buffered_handle()
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn device(&self) -> &crate::local_io::Device {
-        &self.inner.device
+        self.tenant_device.as_deref().unwrap_or(&self.inner.device)
     }
 
     #[cfg(target_os = "linux")]
@@ -770,7 +780,7 @@ impl PreadFile {
             return Ok(());
         }
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        let _permit = self.inner.device.acquire(dst.len())?;
+        let _permit = self.device().acquire(dst.len())?;
         let file = self.buffered_handle().map_err(|e| {
             if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
                 return exn::Exn::new(cause.clone());
@@ -888,7 +898,7 @@ impl ChunkReader for PreadFile {
         Ok(BufReader::with_capacity(
             512,
             PreadStream {
-                device: self.inner.device.clone(),
+                device: self.device().clone(),
                 file,
                 pos: start,
                 end: self.inner.len,
@@ -913,8 +923,7 @@ impl ChunkReader for PreadFile {
         }
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self
-            .inner
-            .device
+            .device()
             .acquire(length)
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
         let file = self.parquet_handle()?;

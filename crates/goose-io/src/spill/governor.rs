@@ -200,11 +200,20 @@ impl SpillGovernor {
     /// The coordinator shares its provider across requests. Bind the current
     /// execution's budget here, never when constructing the provider.
     pub fn open_query(&self, cancel: Option<Arc<AtomicBool>>) -> Arc<QuerySpillAccount> {
+        self.open_query_for_tenant(&goose_ir::TenantTag::default(), cancel)
+    }
+
+    pub fn open_query_for_tenant(
+        &self,
+        tenant: &goose_ir::TenantTag,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Arc<QuerySpillAccount> {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let scans = goose_vector::ScanByteBudget::current();
         let id = scans.distributed_execution_id().unwrap_or(generation);
-        let account = QuerySpillAccount::new_scoped(
-            format!("{}/{id}", goose_ir::TenantTag::current().id()),
+        let account = QuerySpillAccount::for_tenant(
+            tenant.clone(),
+            format!("{}/{id}", tenant.id()),
             generation,
             self.query_quota,
             cancel.unwrap_or_default(),
@@ -1187,6 +1196,10 @@ pub struct SpillExtentReservation {
 }
 
 impl SpillExtentReservation {
+    pub(super) fn tenant(&self) -> &goose_ir::TenantTag {
+        &self.account.tenant
+    }
+
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
     }

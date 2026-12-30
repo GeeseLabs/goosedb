@@ -71,6 +71,24 @@ fn max_metadata_bytes() -> usize {
         })
 }
 
+impl ParquetTableSource {
+    /// Share validated local snapshots only within the supplied tenant.
+    pub fn open_shared_for_tenant(
+        name: &str,
+        locations: &[String],
+        credentials: StorageCredentials,
+        filename: bool,
+        tenant: TenantTag,
+    ) -> exn::Result<Arc<Self>, IoError> {
+        ParquetListing::expand(locations, &credentials)?.open_for_tenant(
+            name,
+            credentials,
+            filename,
+            tenant,
+        )
+    }
+}
+
 impl ParquetListing {
     fn local_versions(&self) -> Option<Vec<(u64, u64)>> {
         if !cfg!(unix)
@@ -94,8 +112,17 @@ impl ParquetListing {
         credentials: StorageCredentials,
         filename: bool,
     ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
+        self.open_for_tenant(name, credentials, filename, TenantTag::default())
+    }
+
+    fn open_for_tenant(
+        self,
+        name: &str,
+        credentials: StorageCredentials,
+        filename: bool,
+        tenant: TenantTag,
+    ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
         let versions = self.local_versions();
-        let tenant = TenantTag::current();
         let io = crate::IoGlobalContext::current();
         let epoch = if let Some(versions) = &versions {
             let mut state = io.parquet_snapshots.0.lock();
@@ -138,7 +165,7 @@ impl ParquetListing {
             0
         };
 
-        let source = ParquetTableSource::open_expanded_locations(
+        let mut source = ParquetTableSource::open_expanded_locations(
             name,
             &self.files,
             &self.sizes,
@@ -146,6 +173,17 @@ impl ParquetListing {
             self.has_glob_or_dir,
             true,
         )?;
+        source.object_store_opts.tenant = tenant.clone();
+        if !tenant.is_default()
+            && let super::ParquetFiles::Eager(files) = &mut source.files
+        {
+            for file in files {
+                file.pread = file
+                    .pread
+                    .take()
+                    .map(|reader| reader.with_tenant(tenant.clone()));
+            }
+        }
         let source = Arc::new(if filename {
             source.with_filename()
         } else {

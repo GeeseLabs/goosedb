@@ -913,6 +913,30 @@ fn dictionary_first_probe_skips_all_data_pages_when_no_value_matches() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_local_snapshots_separate_tenants() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
+    let dir = TestDir::new("tenant_snapshots");
+    let path = dir.join("events.parquet");
+    write_test_parquet(&path, 10, 500);
+    let locations = [path.to_str().unwrap().to_owned()];
+    let open = |id| {
+        ParquetTableSource::open_shared_for_tenant(
+            "events",
+            &locations,
+            Default::default(),
+            false,
+            goose_ir::TenantTag::new(id, 100).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = open("one");
+    assert!(!Arc::ptr_eq(&first, &open("two")));
+    assert!(Arc::ptr_eq(&first, &open("one")));
+}
+
 #[test]
 fn shared_object_admission_covers_footer_and_demand_reads() {
     use goose_ir::ErrorCode;
@@ -930,7 +954,6 @@ fn shared_object_admission_covers_footer_and_demand_reads() {
     host.set_extension(io.clone());
     let _host = host.enter();
     let tenant = TenantTag::new("probe", 1).unwrap();
-    let _tenant = tenant.enter();
     let store: Arc<dyn ObjectStore> =
         Arc::new(SimulatedObjectStore::new(simulated_store::unthrottled()));
     let open = || {
@@ -939,6 +962,7 @@ fn shared_object_admission_covers_footer_and_demand_reads() {
             vec![path.clone()],
             store.clone(),
             ObjectStoreScanOptions {
+                tenant: tenant.clone(),
                 mode: ObjectStoreScanMode::NaiveSerial,
                 ..Default::default()
             },

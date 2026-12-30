@@ -107,7 +107,7 @@ impl ScheduledTransport {
             staged_upload: matches!(request.upload, Some(Upload::Staged(_))),
             shuffle_observer: request.observer.clone(),
             deadline: request.deadline,
-            tenant: TenantTag::current(),
+            tenant: request.tenant.clone(),
             metrics: store.metrics.clone(),
             wire_reads: store.wire_reads.clone(),
             read_limits: request.budget.read_limiters(store_scope),

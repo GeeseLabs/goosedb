@@ -48,6 +48,7 @@ const MAX_PREFETCH_WINDOW_BYTES: usize = 8 << 20;
 /// Immutable attempt segments and their committed index and response.
 #[derive(Clone)]
 pub struct OpenDalShuffleStore {
+    tenant: goose_ir::TenantTag,
     observer: Option<goose_vector::source::ShuffleRequestObserver>,
     root_uri: String,
     store: Arc<OpenDalObjectStore>,
@@ -68,6 +69,7 @@ impl OpenDalShuffleStore {
         let store = OpenDalObjectStore::from_uri(&trimmed, credentials)?
             .with_metrics(io.shuffle_metrics.clone());
         Ok(Self {
+            tenant: Default::default(),
             root_uri: trimmed,
             store: Arc::new(store),
             observer: None,
@@ -76,6 +78,11 @@ impl OpenDalShuffleStore {
             read_latency: Default::default(),
             attempts: Default::default(),
         })
+    }
+
+    pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
+        self.tenant = tenant;
+        self
     }
 
     pub(crate) fn with_cancellation(mut self, cancelled: Option<Arc<AtomicBool>>) -> Self {
@@ -112,20 +119,22 @@ impl OpenDalShuffleStore {
                 () = crate::object_store::wait_for_cancellation(cancelled) => Err(error().into()),
             }
         };
-        if let Some(observer) = observer {
-            let mut request = (*IoRequestContext::for_poll().await).clone();
-            request.observer = Some(observer.clone());
-            request.run(run).await
-        } else {
-            run.await
+        let request = IoRequestContext::for_poll().await;
+        if request.tenant == self.tenant && observer.is_none() {
+            return run.await;
         }
+        let mut request = Arc::unwrap_or_clone(request).with_tenant(self.tenant.clone());
+        if let Some(observer) = observer {
+            request.observer = Some(observer.clone());
+        }
+        request.run(Box::pin(run)).await
     }
 
     fn upload_request(&self) -> IoRequestContext {
         IoRequestContext {
             upload: Some(Upload::Shuffle(self.cancelled.clone().unwrap_or_default())),
             observer: self.observer.clone(),
-            ..IoRequestContext::capture()
+            ..IoRequestContext::capture().with_tenant(self.tenant.clone())
         }
     }
 
@@ -163,7 +172,6 @@ enum UploadCmd {
         data: Option<Vec<u8>>,
         deadline: goose_vector::QueryDeadline,
         scan_budget: goose_vector::ScanByteBudget,
-        tenant: goose_ir::TenantTag,
         reply: IoOneshotSender<exn::Result<(), IoError>>,
     },
     Abort {
@@ -177,6 +185,7 @@ pub(crate) async fn abort_segment_writer_once(
 ) -> bool {
     let deadline = goose_vector::QueryDeadline::after_ms(Some(5_000));
     let cleanup = IoRequestContext {
+        tenant: IoRequestContext::for_poll().await.tenant.clone(),
         deadline,
         abort: true,
         observer: observer.cloned(),
@@ -218,8 +227,8 @@ impl SegmentUpload {
     fn spawn(store: OpenDalShuffleStore, data_uri: String, mut writer: opendal::Writer) -> Self {
         let (cmd_tx, mut cmd_rx) = asyncband::mpsc::unbounded::<UploadCmd>();
         let io = Arc::clone(&store.io);
-        let upload_cancel = store.cancelled.clone().unwrap_or_default();
-        drop(crate::object_store::spawn_io(async move {
+        let request = Arc::new(store.upload_request());
+        drop(request.spawn_io(async move {
             let mut open = true;
             let mut failure: Option<IoError> = None;
             while let Ok(cmd) = cmd_rx.recv().await {
@@ -228,7 +237,6 @@ impl SegmentUpload {
                         data,
                         deadline,
                         scan_budget,
-                        tenant,
                         reply,
                     } => {
                         if let Some(error) = &failure {
@@ -237,15 +245,10 @@ impl SegmentUpload {
                         }
                         let is_close = data.is_none();
                         let part_len = data.as_ref().map_or(0, Vec::len);
-                        let request = IoRequestContext {
-                            budget: scan_budget,
+                        let res = crate::object_store::scope_request(
+                            scan_budget,
                             deadline,
-                            upload: Some(Upload::Shuffle(upload_cancel.clone())),
-                            observer: store.observer.clone(),
-                            ..Default::default()
-                        };
-                        let res = tenant
-                            .scope(request.run(async {
+                            Box::pin(async {
                                 let _permit = store
                                     .while_active(
                                         store.store.admit_segment_part(&data_uri, part_len),
@@ -269,8 +272,9 @@ impl SegmentUpload {
                                     failure = Some((*error).clone());
                                     error
                                 })
-                            }))
-                            .await;
+                            }),
+                        )
+                        .await;
                         if is_close && res.is_ok() {
                             open = false;
                         }
@@ -327,7 +331,6 @@ impl SegmentUpload {
             data,
             deadline: crate::object_store::io_deadline(),
             scan_budget: crate::object_store::query_scan(),
-            tenant: goose_ir::TenantTag::current(),
             reply: reply_tx,
         })
         .map_err(|_| IoError::internal("Shuffle upload actor terminated unexpectedly"))?;
@@ -648,14 +651,14 @@ impl ShuffleStore for OpenDalShuffleStore {
         let data_for_open = data.clone();
         let block_bytes = self.segment_block_bytes();
         let request = self.upload_request();
-        let writer = crate::run_io(request.run(async move {
+        let writer = crate::object_store::run_io_with_request(request, async move {
             this.while_active(this.store.segment_writer(
                 &data_for_open,
                 block_bytes,
                 concurrency.max(1),
             ))
             .await
-        }))?;
+        })?;
         Ok(Box::new(SegmentUpload::spawn(self.clone(), data, writer)))
     }
 
@@ -669,10 +672,10 @@ impl ShuffleStore for OpenDalShuffleStore {
         let manifest = opendal::Buffer::from(vec![len, index.into(), completion.into()]);
         let uri = self.segment_uri(id, true);
         let this = self.clone();
-        crate::run_io(self.upload_request().run(async move {
+        crate::object_store::run_io_with_request(self.upload_request(), async move {
             this.while_active(this.store.publish_shuffle_manifest(&uri, manifest))
                 .await
-        }))?;
+        })?;
         self.io
             .shuffle_metrics
             .sealed_segments
@@ -933,7 +936,7 @@ impl ShuffleStore for OpenDalShuffleStore {
         let prefix = self.job_prefix(job);
         let known = self.attempts.lock().get(&job).cloned().unwrap_or_default();
         let this = self.clone();
-        let res = crate::object_store::run_cleanup_io(async move {
+        let res = crate::object_store::run_cleanup_io_for_tenant(self.tenant.clone(), async move {
             // The complete, private job directory is unlinked in one filesystem traversal.
             if crate::opendal_store::is_local_location(&prefix) {
                 return this.store.cleanup_local_shuffle_dir(&prefix).await;

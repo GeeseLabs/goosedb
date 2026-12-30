@@ -154,6 +154,8 @@ fn json_schema_sampling_checks_nested_numbers_and_preserves_last_duplicate() {
 
 #[test]
 fn local_schema_samples_track_file_replacements_and_scan_options() {
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _host = host.enter();
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("data.csv");
@@ -187,6 +189,20 @@ fn local_schema_samples_track_file_replacements_and_scan_options() {
             DataType::Int64
         );
     }
+    let device =
+        goose_io::test_utils::local_io::Device::for_file(&std::fs::metadata(&path).unwrap());
+    let other = TextScanOptions {
+        tenant: goose_ir::TenantTag::new("csv-sampler", 100).unwrap(),
+        ..narrow
+    };
+    assert_eq!(scan(other).schema().field(0).data_type, DataType::Int64);
+    assert!(
+        device
+            .shared
+            .snapshot()
+            .iter()
+            .any(|row| row.tenant_id == "csv-sampler" && row.completed_ops > 0)
+    );
     let replaced = dir.join("new.csv");
     std::fs::write(
         &replaced,
