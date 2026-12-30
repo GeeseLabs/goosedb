@@ -18,6 +18,13 @@ on:
   schedule:
     - cron: "40 2 * * *"
   workflow_dispatch:
+    inputs:
+      function_seed:
+        description: First function seed (unsigned decimal, defaults to today's UTC range)
+        type: string
+      parquet_seed:
+        description: Structured Parquet smoke seed (unsigned decimal, defaults to today's UTC range)
+        type: string
 
 env:
   # Include panic stacks without capturing a stack for every recoverable error.
@@ -158,19 +165,106 @@ jobs:
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf
         with:
           tool: cargo-fuzz
-      - name: Generate seed corpora for all 6 fuzz targets
+      - name: Restore discoveries and cache the pruned corpus on success
+        if: github.event_name == 'schedule'
+        id: corpus
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-v1-
+      - name: Seed and run all coverage-guided targets
+        shell: bash
         env:
           GOOSE_FUZZ_CORPUS_DIR: ${{ github.workspace }}/fuzz/corpus
-        run: cargo test --locked -p goose-test-utils --test fuzz_smoke write_seed_corpora
-      - name: Coverage-guided fuzz short run (all 6 targets)
-        shell: bash
-        working-directory: fuzz
+          CACHE_HIT: ${{ steps.corpus.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          for target in fuzz_variant fuzz_goose_v2 fuzz_wire_codec fuzz_http_parser fuzz_sql_parser fuzz_arrow_ffi; do
+          targets=(fuzz_variant fuzz_goose_v2 fuzz_wire_codec fuzz_http_parser fuzz_sql_parser fuzz_arrow_ffi)
+          # Only cache libFuzzer's content-addressed discoveries. Regenerate seed-* every run.
+          corpus() {
+            python3 - "$1" "${targets[@]}" <<'PY'
+          import hashlib, os, shutil, sys
+          from itertools import islice
+          from pathlib import Path
+
+          max_files = 512
+          restoring = sys.argv[1] == "restore"
+          root = Path("fuzz/corpus")
+          previous = root.with_name("corpus-" + sys.argv[1])
+          if root.exists() or root.is_symlink():
+              root.rename(previous)
+          root.mkdir()
+          # A prefix match returns "false", a miss or failed restore returns "".
+          if restoring and not os.environ["CACHE_HIT"]:
+              sys.exit()  # Miss or incomplete extraction.
+          if previous.is_symlink() or not previous.is_dir():
+              sys.exit()
+          for target in sys.argv[2:]:
+              source = previous / target
+              if source.is_symlink() or not source.is_dir():
+                  continue
+              dest = root / target
+              dest.mkdir()
+              remaining = 4 * 1024 * 1024
+              try:
+                  files = (list(islice(source.iterdir(), max_files + 1)) if restoring else
+                           [p for p in source.iterdir() if not p.name.startswith("seed-")])
+                  if restoring and len(files) > max_files:
+                      raise ValueError("too many entries")
+                  # Prefer recent discoveries, breaking ties by content hash.
+                  files.sort(key=lambda p: (-p.lstat().st_mtime_ns, p.name))
+                  for p in files[:max_files]:
+                      if p.is_symlink() or not p.is_file() or p.stat().st_size > remaining:
+                          if restoring:
+                              raise ValueError("invalid or oversized entry")
+                          continue
+                      data = p.read_bytes()
+                      if hashlib.sha1(data).hexdigest() != p.name:
+                          raise ValueError("corrupt entry")
+                      remaining -= len(data)
+                      p.rename(dest / p.name)
+              except (OSError, ValueError) as error:
+                  print(f"Discarding {target} corpus ({error})")
+                  shutil.rmtree(dest)
+          PY
+          }
+          corpus restore
+          generate=(cargo test --locked -p goose-test-utils --test fuzz_smoke write_seed_corpora)
+          "${generate[@]}"
+          {
+            echo 'Unpack crash artifacts under `fuzz/artifacts/` before replay.'
+            printf 'For a fresh run, generate seeds with `GOOSE_FUZZ_CORPUS_DIR="$PWD/fuzz/corpus" %s`.\n\n' "${generate[*]}"
+            echo '| Target | Result | Runs | Replay from repository root |'
+            echo '|---|---|---:|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for target in "${targets[@]}"; do
             echo "=== Fuzzing $target (30s) ==="
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" "corpus/$target" -- -max_total_time=30
+            cmd=(cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target")
+            log="$RUNNER_TEMP/$target.log"
+            result=pass
+            if ! (cd fuzz && "${cmd[@]}" "corpus/$target" -- -max_total_time=30 -print_final_stats=1) 2>&1 | tee "$log"; then
+              result=fail
+              failed=1
+            fi
+            runs=$(awk '
+              /^#[0-9]+/ {progress = ">=" substr($1, 2)}
+              /^Done [0-9]+ runs / || /^stat::number_of_executed_units:/ {total = $2}
+              END {print total != "" ? total : progress}
+            ' "$log")
+            replay="(cd fuzz && ${cmd[*]} corpus/$target -- -max_total_time=30)"
+            for file in fuzz/artifacts/"$target"/*; do
+              if [[ -f "$file" ]]; then
+                replay="(cd fuzz && ${cmd[*]} ${file#fuzz/})"
+                break
+              fi
+            done
+            printf '| %s | %s | %s | `%s` |\n' "$target" "$result" "${runs:-unknown}" "$replay" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+          if (( failed )); then exit 1; fi
+          corpus save
       - name: Upload fuzz crash artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -185,18 +279,52 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-      - name: Function registry & vector encoding differential fuzz
+      - name: Rotate function and structured Parquet seeds
+        shell: python
         env:
+          GOOSE_FUNC_FUZZ_SEED: ${{ inputs.function_seed }}
           GOOSE_FUNC_FUZZ_CASES: "25000"
-        run: >-
-          cargo test --locked --release -p goose-test-utils
-          --test primitives_differential_oracle -- --nocapture
-      - name: Structured Parquet layout, pushdown & corruption fuzz
-        env:
+          GOOSE_FUZZ_SMOKE_SEED: ${{ inputs.parquet_seed }}
           GOOSE_FUZZ_SMOKE_CASES: "1500"
-        run: >-
-          cargo test --locked --release -p goose-test-utils
-          --test fuzz_smoke -- --nocapture
+        run: |
+          import os, re, subprocess, sys
+          from datetime import datetime, timezone
+
+          day = datetime.now(timezone.utc).date()
+
+          def report(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print(message, file=summary)
+
+          def sweep(label, prefix, binary):
+              count = int(os.environ[prefix + "_CASES"])
+              raw = os.environ[prefix + "_SEED"] or str(day.toordinal() * count)
+              if not re.fullmatch(r"[0-9]{1,20}", raw) or int(raw) >= 2**64:
+                  sys.exit(f"{prefix}_SEED must be an unsigned 64-bit decimal integer")
+              seed = int(raw)
+              if prefix == "GOOSE_FUNC_FUZZ":
+                  interval = f"seeds {seed} through {(seed + count - 1) % 2**64}"
+              else:
+                  # Parquet derives file seeds from the smoke seed and case index.
+                  interval = f"smoke seed {seed}, case indices 0 through {count - 1}"
+              cmd = ["cargo", "test", "--locked", "--release", "-p", "goose-test-utils",
+                     "--test", binary, "--", "--nocapture"]
+              report(f"### {label} ({day} UTC) — {interval}\n")
+              report(f"`{prefix}_SEED={seed} {prefix}_CASES={count} {' '.join(cmd)}`\n")
+              env = os.environ | {prefix + "_SEED": str(seed)}
+              with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace") as test:
+                  for line in test.stdout:
+                      print(line, end="", flush=True)
+                      # Use the harness's exact one-case seed, including Parquet's inverse mapping.
+                      if re.fullmatch(rf"replay={prefix}_SEED=\d+ {prefix}_CASES=1 cargo test [\w -]+", line.strip()):
+                          report(f"Replay one failure with `{line.strip().removeprefix('replay=')}`\n")
+              return test.returncode
+
+          function = sweep("Function", "GOOSE_FUNC_FUZZ", "primitives_differential_oracle")
+          parquet = sweep("Structured Parquet", "GOOSE_FUZZ_SMOKE", "fuzz_smoke")
+          sys.exit(function or parquet)
       - name: Execution engine reservation-fault & morsel spill fuzz
         env:
           GOOSE_EXEC_FUZZ_SEEDS: "2000"
