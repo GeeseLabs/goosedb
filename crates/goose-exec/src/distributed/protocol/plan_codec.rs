@@ -15,14 +15,13 @@
 //! Derived `rkyv` wire codecs and post-decode semantic validators for physical plans,
 //! expressions, schemas, scalars, data types, sink specs, partitioning, and execution profiles.
 
-use std::num::NonZeroUsize;
-
 use goose_ir::AsofJoinType;
+#[cfg(feature = "test-utils")]
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::PartitionTransform;
 use goose_ir::Partitioning;
-use goose_ir::ScalarValue;
+#[cfg(feature = "test-utils")]
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
@@ -31,110 +30,27 @@ use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
 
 use crate::distributed::DistributedError;
+#[cfg(feature = "test-utils")]
 use crate::distributed::protocol::buf::BufReader;
+#[cfg(feature = "test-utils")]
 use crate::distributed::protocol::buf::BufWriter;
 use crate::distributed::protocol::wire::KeyRange;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
+pub use crate::wire_buf::decode_rkyv_bytes;
+#[cfg(feature = "test-utils")]
+use crate::wire_buf::decode_rkyv_from;
+pub use crate::wire_buf::decode_scalar;
+pub use crate::wire_buf::encode_rkyv_bytes;
+#[cfg(feature = "test-utils")]
+use crate::wire_buf::encode_rkyv_into;
+pub use crate::wire_buf::encode_scalar;
+pub use crate::wire_buf::validate_datatype;
+pub use crate::wire_buf::validate_scalar;
+pub use crate::wire_buf::validate_schema;
 
-const MAX_ARCHIVE_DEPTH: usize = 256;
 const MAX_TREE_DEPTH: usize = 96;
-
-pub(crate) fn encode_rkyv_bytes<T>(value: &T) -> Vec<u8>
-where
-    T: for<'a> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                rkyv::util::AlignedVec,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
-            >,
-        >,
-{
-    rkyv::to_bytes::<rkyv::rancor::Error>(value)
-        .expect("in-memory rkyv serialization cannot fail")
-        .into_vec()
-}
-
-pub(crate) fn decode_rkyv_bytes<T>(bytes: &[u8]) -> exn::Result<T, DistributedError>
-where
-    T: rkyv::Archive,
-    T::Archived: rkyv::Portable
-        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
-        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
-{
-    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-    aligned.extend_from_slice(bytes);
-    let mut validator = rkyv::validation::Validator::new(
-        rkyv::validation::archive::ArchiveValidator::with_max_depth(
-            &aligned,
-            NonZeroUsize::new(MAX_ARCHIVE_DEPTH),
-        ),
-        rkyv::validation::shared::SharedValidator::new(),
-    );
-    let archived = rkyv::api::access_with_context::<T::Archived, _, rkyv::rancor::Error>(
-        &aligned,
-        &mut validator,
-    )
-    .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-    let mut deserializer = rkyv::de::Pool::new();
-    rkyv::api::deserialize_using::<T, _, rkyv::rancor::Error>(archived, &mut deserializer)
-        .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
-}
-
-fn encode_rkyv_into<T>(w: &mut BufWriter, value: &T)
-where
-    T: for<'a> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                rkyv::util::AlignedVec,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
-            >,
-        >,
-{
-    let bytes = encode_rkyv_bytes(value);
-    w.bytes(&bytes);
-}
-
-fn decode_rkyv_from<T>(r: &mut BufReader) -> exn::Result<T, DistributedError>
-where
-    T: rkyv::Archive,
-    T::Archived: rkyv::Portable
-        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
-        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
-{
-    let len = r.u32()? as usize;
-    let slice = r.take(len)?;
-    decode_rkyv_bytes(slice)
-}
-
-pub(crate) fn validate_datatype(dt: &DataType) -> exn::Result<(), DistributedError> {
-    if let DataType::Decimal(p, s) = dt {
-        goose_ir::decimal::decimal_type(i32::from(*p), i32::from(*s))
-            .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_schema(schema: &Schema) -> exn::Result<(), DistributedError> {
-    for field in &schema.fields {
-        validate_datatype(&field.data_type)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedError> {
-    match sv {
-        ScalarValue::Decimal128(v, p, s) => {
-            goose_ir::decimal::checked(*v, *p, *s)
-                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-        }
-        ScalarValue::Null(dt) => validate_datatype(dt)?,
-        // `VariantValue` validates via `VariantValue::from_bytes` during rkyv deserialization.
-        _ => {}
-    }
-    Ok(())
-}
 
 #[stacksafe::stacksafe]
 pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), DistributedError> {
@@ -906,16 +822,6 @@ pub fn decode_schema(r: &mut BufReader) -> exn::Result<Schema, DistributedError>
     let schema: Schema = decode_rkyv_from(r)?;
     validate_schema(&schema)?;
     Ok(schema)
-}
-
-pub fn encode_scalar(w: &mut BufWriter, sv: &ScalarValue) {
-    encode_rkyv_into(w, sv);
-}
-
-pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedError> {
-    let sv: ScalarValue = decode_rkyv_from(r)?;
-    validate_scalar(&sv)?;
-    Ok(sv)
 }
 
 #[cfg(feature = "test-utils")]

@@ -530,9 +530,9 @@ impl TimeoutCache {
         tenant: &goose_ir::TenantTag,
     ) -> exn::Result<WireMessage, DistributedError> {
         let FrameHeader { len, tag, deadline } = header;
-        let pool = receive_pool
-            .cloned()
-            .unwrap_or_else(|| crate::ExecGlobalContext::current().receive_pool());
+        let pool = receive_pool.cloned().unwrap_or_else(|| {
+            crate::distributed::DistributedGlobalContext::current().receive_pool()
+        });
         let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
         // A pull reply is charged before the shuffle reader can arbitrate
         // its wire and decode buffers. Reclaim downstream runs here too,

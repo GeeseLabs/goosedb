@@ -12,16 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_exec::Coordinator;
 use goose_exec::ExecutionConfig;
-use goose_exec::test_utils::ext::*;
+use goose_exec::ExecutionContext;
+use goose_exec::execute_physical_plan;
 use goose_ir::ScalarValue;
 
 use super::*;
-use crate::distributed::protocol::BufReader;
-use crate::distributed::protocol::BufWriter;
-use crate::distributed::protocol::decode_physical_plan;
-use crate::distributed::protocol::encode_physical_plan;
 
 #[test]
 fn witness_extrema_merge_across_shards_and_preserve_duplicate_candidates() {
@@ -107,12 +103,15 @@ fn witness_extrema_merge_across_shards_and_preserve_duplicate_candidates() {
                 schema: left.clone(),
                 output_projection: None,
             };
-            let execute = |plan| {
-                let mut writer = BufWriter::new();
-                encode_physical_plan(&mut writer, &plan);
-                let decoded = decode_physical_plan(&mut BufReader::new(&writer.buf)).unwrap();
+            let execute = |plan: PhysicalPlan| {
+                let wire = goose_exec::wire_buf::encode_rkyv_bytes(&plan);
+                let mut decoded: PhysicalPlan =
+                    goose_exec::wire_buf::decode_rkyv_bytes(&wire).unwrap();
+                let empty_cat = HashMap::new();
+                let cfg = ExecutionConfig::default();
+                goose_exec::planner::build_side::prepare(&mut decoded, &empty_cat);
                 let (batches, _) =
-                    Coordinator::execute(&decoded, &ExecutionConfig::default(), &HashMap::new())
+                    execute_physical_plan(&decoded, &ExecutionContext::local(&cfg, &empty_cat))
                         .unwrap();
                 let mut rows: Vec<_> = batches
                     .iter()

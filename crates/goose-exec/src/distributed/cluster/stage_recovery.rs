@@ -1213,7 +1213,7 @@ impl<'a> StageRoster<'a> {
                     _ => Ok(()),
                 });
             let result = refreshed.and_then(|()| {
-                let context = crate::ExecGlobalContext::current();
+                let context = crate::distributed::DistributedGlobalContext::current();
                 let count = |record: fn(&mut SpeculationCounters)| {
                     record(&mut env.stages.speculation.lock());
                     context.record_speculation(record);

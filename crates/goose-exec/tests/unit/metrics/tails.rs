@@ -17,7 +17,6 @@ mod critical_path_tests {
 
     use goose_exec::metrics::tails::Attempt;
     use goose_exec::metrics::tails::TaskTails;
-    use goose_exec::test_utils::ext::TaskStageTestExt;
 
     fn attempt(t: &mut TaskTails, id: u64, start: u64, end: u64, spill: u64) {
         let stage = t.stages.entry(id).or_default();
@@ -136,9 +135,7 @@ mod critical_path_tests {
 }
 
 mod tails_tests {
-    use goose_exec::test_utils::ext::BucketSummaryTestExt;
     use goose_exec::test_utils::ext::DistributionTestExt;
-    use goose_exec::test_utils::ext::TaskStageTestExt;
     use goose_exec::test_utils::metrics::tails::*;
 
     #[test]

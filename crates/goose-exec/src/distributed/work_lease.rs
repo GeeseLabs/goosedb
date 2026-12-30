@@ -50,9 +50,7 @@ use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
 use crate::distributed::transport::send_control_rpc;
 use crate::error::ExecError;
-
-/// Maximum split/slice count assigned statically in the initial stage launch (0 Lease RPCs).
-pub const STATIC_LEASE_THRESHOLD: usize = 100;
+pub use crate::stage::STATIC_LEASE_THRESHOLD;
 
 /// Configuration for Guided Self-Scheduling dynamic work leasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -741,5 +739,42 @@ impl<T: Send + 'static> Drop for DynamicWorkLeaseClient<T> {
         if let Some(pool) = &self.prefetcher {
             pool.close();
         }
+    }
+}
+
+impl crate::stage::StageWorkLease for DynamicWorkLeaseClient<u32> {
+    fn next_unit(&self) -> exn::Result<Option<u32>, ExecError> {
+        DynamicWorkLeaseClient::next_unit(self)
+    }
+
+    fn next_batch(&self, max_units: usize) -> exn::Result<Vec<u32>, ExecError> {
+        DynamicWorkLeaseClient::next_batch(self, max_units)
+    }
+}
+
+/// Opens a [`DynamicWorkLeaseClient<u32>`] backed by `RpcLane::Control` for distributed scans.
+pub struct ControlLaneWorkLeaseOpener;
+
+impl crate::stage::StageWorkLeaseOpener for ControlLaneWorkLeaseOpener {
+    fn open_work_lease(
+        &self,
+        lease: &crate::stage::WorkLeaseSpec,
+        shard: u32,
+        cancelled: Arc<AtomicBool>,
+    ) -> Arc<dyn crate::stage::StageWorkLease> {
+        let fetcher = ControlLaneWorkLeaseFetcher::new(
+            &lease.server_addr,
+            lease.job_id,
+            lease.stage_id,
+            crate::distributed::transport::current_rpc_auth(),
+        );
+        Arc::new(DynamicWorkLeaseClient::new(
+            shard,
+            lease.initial_units.clone(),
+            lease.is_static,
+            LeaseConfig::default(),
+            fetcher,
+            cancelled,
+        ))
     }
 }

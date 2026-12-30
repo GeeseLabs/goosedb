@@ -98,7 +98,7 @@ pub fn build_driver_sink<'a>(
                 .as_ref()
                 .map(|p| p.driver_state(ctx.memory_pool.clone(), &ctx.config.fast_paths)),
         )),
-        PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.writer())),
+        PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.boxed_writer())),
         PipelineSinkKind::Pull(sink) => Ok(DriverSink::Pull(sink)),
         PipelineSinkKind::GracePull(sink) => {
             Ok(DriverSink::GracePull(sink, None, source_metrics.clone()))

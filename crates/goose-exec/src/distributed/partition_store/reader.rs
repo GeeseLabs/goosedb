@@ -96,7 +96,9 @@ impl ShufflePartitionStore {
         force_spill: bool,
         cfg: ShuffleReservoirConfig,
     ) -> Arc<Self> {
-        let metrics = Arc::clone(crate::ExecGlobalContext::current().shuffle_reservoir_metrics());
+        let metrics = Arc::clone(
+            crate::distributed::DistributedGlobalContext::current().shuffle_reservoir_metrics(),
+        );
         Arc::new(Self {
             pool,
             force_spill,

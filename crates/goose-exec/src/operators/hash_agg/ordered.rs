@@ -24,13 +24,13 @@ use goose_ir::VariantBuilderExt;
 use goose_ir::hash::TableMap;
 use goose_ir::types::canonical_f64_bits;
 
-use crate::distributed::protocol::BufReader;
-use crate::distributed::protocol::BufWriter;
-use crate::distributed::protocol::plan_codec::decode_scalar;
-use crate::distributed::protocol::plan_codec::encode_scalar;
 use crate::error::ExecError;
 use crate::operators::hash_agg::extended::value_bytes;
 use crate::operators::ordering::compare_scalars_with_sort;
+use crate::wire_buf::BufReader;
+use crate::wire_buf::BufWriter;
+use crate::wire_buf::decode_scalar;
+use crate::wire_buf::encode_scalar;
 
 // Find the first cumulative fraction at least as large as the requested quantile.
 // Multiplication followed by ceil can round an exact CDF boundary into the next row.

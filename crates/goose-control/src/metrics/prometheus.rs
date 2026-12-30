@@ -250,12 +250,12 @@ impl ControlPlane {
         let shuffle = goose_io::IoGlobalContext::of(&self.global)
             .shuffle_metrics
             .snapshot();
-        let exec = self
+        let dist = self
             .global
-            .service_or_init(goose_exec::ExecGlobalContext::for_host);
-        let mut reservoir = exec.shuffle_reservoir_snapshot();
+            .service_or_init(goose_exec::DistributedGlobalContext::for_host);
+        let mut reservoir = dist.shuffle_reservoir_snapshot();
         reservoir.merge_add(&self.cluster.aggregate_worker_shuffle_reservoir());
-        let speculation = exec.speculation();
+        let speculation = dist.speculation();
         for (name, help, value) in [
             (
                 "goose_shuffle_reservoir_mem_bytes",

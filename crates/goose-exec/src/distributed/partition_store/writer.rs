@@ -837,14 +837,16 @@ impl ShuffleAttemptWriter {
                     }
                 }
             }
-            let task: crate::global::PullPrefetchTask = Box::new(move |_execute: bool| {
-                let mut drain_task = drain_task;
-                if let Some(payload) = drain_task.payload.take() {
-                    execute_drain_task(payload);
-                }
-            });
+            let task: crate::distributed::global::PullPrefetchTask =
+                Box::new(move |_execute: bool| {
+                    let mut drain_task = drain_task;
+                    if let Some(payload) = drain_task.payload.take() {
+                        execute_drain_task(payload);
+                    }
+                });
 
-            let drain_pool = crate::ExecGlobalContext::current().shuffle_drain_pool();
+            let drain_pool =
+                crate::distributed::DistributedGlobalContext::current().shuffle_drain_pool();
             if let Err(err) = drain_pool.push(task) {
                 let (task, _) = err.into_item_and_wire_error("Shuffle drain pool");
                 task(true);

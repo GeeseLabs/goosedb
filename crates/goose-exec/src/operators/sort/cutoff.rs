@@ -226,7 +226,7 @@ impl TopNCutoff {
         }
     }
 
-    /// [`Self::dominates`], counting each split it skips.
+    /// `Self::dominates`, counting each split it skips.
     pub fn excludes_split(&self, bounds: Option<&SplitSortBounds>) -> bool {
         let excluded = self.dominates(bounds);
         if excluded {

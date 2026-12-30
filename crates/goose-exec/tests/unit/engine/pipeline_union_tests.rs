@@ -21,7 +21,6 @@ use goose_exec::config::ExecutionConfig;
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::metrics::MetricsSnapshot;
 use goose_exec::metrics::ProfileOperatorKind;
-use goose_exec::test_utils::ext::*;
 use parking_lot::Condvar;
 
 use super::*;
@@ -294,16 +293,10 @@ fn union_passes_filters_through_nested_membership_joins() {
             panic!("missing preserved-side filters")
         };
         assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
-        use crate::distributed::protocol::BufReader;
-        use crate::distributed::protocol::BufWriter;
-        use crate::distributed::protocol::decode_physical_plan;
-        use crate::distributed::protocol::encode_physical_plan;
-        let mut wire = BufWriter::new();
-        encode_physical_plan(&mut wire, &plan);
-        let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
-        let mut reencoded = BufWriter::new();
-        encode_physical_plan(&mut reencoded, &restored);
-        assert_eq!(wire.buf, reencoded.buf);
+        let wire = goose_exec::wire_buf::encode_rkyv_bytes(&plan);
+        let mut restored: PhysicalPlan = goose_exec::wire_buf::decode_rkyv_bytes(&wire).unwrap();
+        let reencoded = goose_exec::wire_buf::encode_rkyv_bytes(&restored);
+        assert_eq!(wire, reencoded);
         assert!(!restored.display_tree().contains("build=left"));
         crate::planner::build_side::prepare(&mut restored, &catalog);
         assert_eq!(plan.display_tree(), restored.display_tree());

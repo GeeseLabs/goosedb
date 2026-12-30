@@ -20,9 +20,9 @@ use std::time::Duration;
 use goose_ir::GlobalContext;
 pub use goose_ir::StageExecutionMode;
 
-pub use crate::distributed::DispatchEvent;
-pub use crate::distributed::DispatchObserver;
-use crate::distributed::dispatch::StageSplitPolicy;
+pub use crate::stage::DispatchEvent;
+pub use crate::stage::DispatchObserver;
+use crate::stage::StageSplitPolicy;
 
 macro_rules! fast_paths {
     ($($(#[$doc:meta])* $variant:ident => $id:literal,)*) => {
@@ -627,17 +627,18 @@ const DEFAULT_BROADCAST_BYTES: u64 = 32 * 1024 * 1024;
 /// Fallback worker shuffle inbox/retention pool ceiling when neither an explicit stage memory
 /// limit nor host/container memory capacity is available.
 pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
-const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
+/// Upper bound on automatic host-derived worker shuffle inbox capacity.
+pub const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
 const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
 /// Derives the default worker shuffle inbox ceiling from host/container memory capacity (`15%`,
 /// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
 /// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
-pub(crate) fn default_worker_inbox_limit_bytes() -> usize {
+pub fn default_worker_inbox_limit_bytes() -> usize {
     default_worker_inbox_limit_bytes_for_host(&crate::pool::active_driver_host())
 }
 
-pub(crate) fn default_worker_inbox_limit_bytes_for_host(host: &GlobalContext) -> usize {
+pub fn default_worker_inbox_limit_bytes_for_host(host: &GlobalContext) -> usize {
     inbox_limit(host.memory_capacity_bytes())
 }
 
@@ -711,7 +712,7 @@ impl ExecutionConfig {
                 DEFAULT_AQE_SWAP_BUILD_RATIO
             },
             aqe_swap_build_min_bytes: 1024 * 1024,
-            dynamic_work_lease_threshold: crate::distributed::work_lease::STATIC_LEASE_THRESHOLD,
+            dynamic_work_lease_threshold: crate::stage::STATIC_LEASE_THRESHOLD,
             result_page_inline_threshold_bytes: Some(DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES),
             virtual_shuffle_buckets: 64,
             pipeline_overlap_enabled: true,
@@ -796,7 +797,7 @@ impl ExecutionConfig {
         }
     }
 
-    pub(crate) fn stage_split_policy(&self, num_participants: usize) -> StageSplitPolicy {
+    pub fn stage_split_policy(&self, num_participants: usize) -> StageSplitPolicy {
         // Canonicalize to the wire widths before either local or remote workers see the policy.
         StageSplitPolicy {
             worker_ring: Default::default(),

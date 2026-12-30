@@ -40,11 +40,6 @@ use parking_lot::Mutex;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
-use crate::distributed::dispatch::StageScanBloom;
-use crate::distributed::dispatch::WorkLeaseUnitKind;
-use crate::distributed::work_lease::ControlLaneWorkLeaseFetcher;
-use crate::distributed::work_lease::DynamicWorkLeaseClient;
-use crate::distributed::work_lease::LeaseConfig;
 use crate::engine::ExecutionContext;
 use crate::engine::buffer_batches;
 use crate::engine::execute_node_stream;
@@ -54,8 +49,8 @@ use crate::engine::grouping::execute_grouping_filtered;
 use crate::engine::pipeline::Rank;
 use crate::engine::pipeline::scan_bloom::BloomFilteredTableSource;
 use crate::engine::pipeline::scan_bloom::CompiledScanBloom;
-pub(crate) use crate::engine::pipeline::scan_bloom::runtime_filter_from_scan_key_set;
-pub(crate) use crate::engine::pipeline::scan_bloom::utf8_runtime_filter_from_scan_bloom;
+pub use crate::engine::pipeline::scan_bloom::runtime_filter_from_scan_key_set;
+pub use crate::engine::pipeline::scan_bloom::utf8_runtime_filter_from_scan_bloom;
 pub use crate::engine::pipeline::scan_topn::ScanTopN;
 use crate::engine::pipeline::sorted_join_source::build_asof_source;
 use crate::engine::pipeline::union::execute_filtered_union;
@@ -66,6 +61,10 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::sort::TopNCutoff;
 use crate::planner::PhysicalPlan;
+use crate::stage::StageScanBloom;
+use crate::stage::StageWorkLease;
+use crate::stage::StaticWorkLease;
+use crate::stage::WorkLeaseUnitKind;
 
 /// Push join-key-only drops through the initial chain of probes to the scan.
 fn fold_elided_join_projections(
@@ -241,7 +240,7 @@ pub fn owned_whole_files(
 struct LeasedMorselCursor {
     source: Arc<dyn TableSource>,
     slots: Vec<Mutex<Vec<IoMorsel>>>,
-    client: DynamicWorkLeaseClient<u32>,
+    client: Arc<dyn StageWorkLease>,
     buffered: Mutex<VecDeque<IoMorsel>>,
     estimated: usize,
 }
@@ -303,7 +302,7 @@ struct LeasedFileCursor {
     target_drivers: usize,
     total_files: usize,
     prefetch_limit: usize,
-    client: DynamicWorkLeaseClient<u32>,
+    client: Arc<dyn StageWorkLease>,
     buffered: Mutex<VecDeque<IoMorsel>>,
     estimated: usize,
 }
@@ -550,20 +549,15 @@ pub fn build_scan_source(
         let cancelled = ctx
             .shared_cancelled()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let fetcher = ControlLaneWorkLeaseFetcher::new(
-            &lease.server_addr,
-            lease.job_id,
-            lease.stage_id,
-            crate::distributed::transport::current_rpc_auth(),
-        );
-        let client = DynamicWorkLeaseClient::new(
-            shard as u32,
-            lease.initial_units.clone(),
-            lease.is_static,
-            LeaseConfig::default(),
-            fetcher,
-            cancelled,
-        );
+        let client: Arc<dyn StageWorkLease> = if let Some(opener) = &ctx.work_lease_opener {
+            opener.open_work_lease(lease, shard as u32, cancelled)
+        } else if lease.is_static {
+            Arc::new(StaticWorkLease::new(lease.initial_units.clone()))
+        } else {
+            exn::bail!(ExecError::internal(
+                "Dynamic work lease requires ExecutionContext::work_lease_opener"
+            ));
+        };
         let is_memory_source = matches!(ts.storage(), goose_vector::source::TableStorage::Memory);
         let mut needs_stream_rf =
             !runtime_filters.is_empty() && (!ts.supports_unprojected_filters() || is_memory_source);
@@ -579,7 +573,7 @@ pub fn build_scan_source(
                     target_drivers,
                     total_files: lease.total_units as usize,
                     prefetch_limit: PrefetchLimit::current(),
-                    client,
+                    client: Arc::clone(&client),
                     buffered: Mutex::new(VecDeque::new()),
                     estimated: lease.initial_units.len().max(1),
                 };

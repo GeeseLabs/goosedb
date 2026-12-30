@@ -105,21 +105,21 @@ pub fn select(
 
 #[derive(Debug, Clone, Copy)]
 pub struct WitnessSpec {
-    pub(crate) left_key: usize,
-    pub(crate) right_key: usize,
-    pub(crate) left_value: usize,
-    pub(crate) right_value: usize,
-    pub(crate) comparison: BinaryOp,
-    pub(crate) witness_rows: u64,
-    pub(crate) candidate_rows: Option<usize>,
-    pub(crate) candidate_width: usize,
-    pub(crate) can_filter_scan: bool,
+    pub left_key: usize,
+    pub right_key: usize,
+    pub left_value: usize,
+    pub right_value: usize,
+    pub comparison: BinaryOp,
+    pub witness_rows: u64,
+    pub candidate_rows: Option<usize>,
+    pub candidate_width: usize,
+    pub can_filter_scan: bool,
 }
 
 impl WitnessSpec {
     /// A two-column witness may be reduced on each shard before the existing
     /// hash exchange. The preserved owner still sees extrema from every shard.
-    pub(crate) fn sharded(
+    pub fn sharded(
         plan: &PhysicalPlan,
         catalog: &HashMap<String, Arc<dyn TableSource>>,
     ) -> Option<Self> {
@@ -127,7 +127,7 @@ impl WitnessSpec {
         (spec.can_filter_scan && spec.right_key != spec.right_value).then_some(spec)
     }
 
-    pub(crate) fn summarize(&self, plan: PhysicalPlan) -> exn::Result<PhysicalPlan, ExecError> {
+    pub fn summarize(&self, plan: PhysicalPlan) -> exn::Result<PhysicalPlan, ExecError> {
         let schema = plan.schema();
         let key = col_ref(schema.field(self.right_key));
         let value = col_ref(schema.field(self.right_value));
@@ -292,12 +292,12 @@ impl WitnessSpec {
     }
 }
 
-pub(crate) const FILTER_RATIO: u64 = 8;
-pub(crate) fn selective(producer: f64, consumer: f64) -> bool {
+pub const FILTER_RATIO: u64 = 8;
+pub fn selective(producer: f64, consumer: f64) -> bool {
     producer * (FILTER_RATIO as f64) < consumer
 }
 
-pub(crate) fn small_preserved(rows: f64, base: f64) -> bool {
+pub fn small_preserved(rows: f64, base: f64) -> bool {
     base >= 4096.0 && selective(rows, base)
 }
 

@@ -152,7 +152,7 @@ pub(crate) struct GroupingOptions<'a> {
     pub(crate) output_steps: &'a [StreamStep],
     pub(crate) rank: Option<(usize, &'a [SortExpr])>,
     pub(crate) keep_dictionaries: Option<&'a mut Vec<GroupDictionary>>,
-    pub(crate) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
+    pub(crate) shuffle_stream: Option<&'a dyn crate::stage::StageShuffleSink>,
 }
 
 /// Streaming O(1)-memory ordered aggregation applies when upstream already delivers

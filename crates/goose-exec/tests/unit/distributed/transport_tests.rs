@@ -26,7 +26,6 @@ use std::time::Duration;
 use fastant::Instant;
 use goose_exec::distributed::pull_stream::ShuffleChunkFetcher;
 use goose_exec::test_utils::distributed::StoreTestExt;
-use goose_exec::test_utils::ext::ReceivePoolTestExt;
 use goose_exec::test_utils::ext::*;
 use parking_lot::Mutex;
 
@@ -1456,7 +1455,7 @@ fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
         .cgroup_memory_limit_bytes(Some(1 << 30))
         .build();
     let _host = host.enter();
-    let process_pool = goose_exec::ExecGlobalContext::current().receive_pool();
+    let process_pool = goose_exec::DistributedGlobalContext::current().receive_pool();
     assert_eq!(process_pool.limit_bytes(), MAX_FRAME_BYTES);
     let mut pinned = goose_exec::MemoryReservation::new(Some(process_pool.clone()), "fill process");
     pinned.try_resize(process_pool.limit_bytes()).unwrap();
@@ -1510,7 +1509,7 @@ fn process_receive_pool_scales_with_host_memory_up_to_four_frames() {
         .build();
     let _host = host.enter();
     assert_eq!(
-        goose_exec::ExecGlobalContext::current()
+        goose_exec::DistributedGlobalContext::current()
             .receive_pool()
             .limit_bytes(),
         4 * MAX_FRAME_BYTES

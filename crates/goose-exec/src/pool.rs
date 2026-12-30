@@ -15,7 +15,7 @@
 //! Schedule drivers on a shared [`MorselThreadPool`]. The morsel dispatcher
 //! assigns scan work and driver credits control when a task can resume.
 
-pub(crate) mod credit;
+pub mod credit;
 pub(crate) mod morsel;
 pub(crate) mod profiling;
 pub(crate) mod signal;
@@ -35,7 +35,7 @@ use std::sync::atomic::Ordering;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-pub(crate) use self::profiling::DriverUsage;
+pub use self::profiling::DriverUsage;
 pub use self::signal::DriverBlock;
 pub use self::signal::DriverBlockKind;
 pub use self::signal::DriverSignal;
@@ -141,7 +141,7 @@ pub(crate) fn current_driver_host() -> Option<Arc<goose_ir::GlobalContext>> {
 }
 
 #[inline]
-pub(crate) fn active_driver_host() -> Arc<goose_ir::GlobalContext> {
+pub fn active_driver_host() -> Arc<goose_ir::GlobalContext> {
     current_driver_host()
         .or_else(|| node_pool_clone().and_then(|pool| pool.host().cloned()))
         .unwrap_or_else(goose_ir::GlobalContext::current)
@@ -162,7 +162,7 @@ pub(crate) fn current_pipeline_driver() -> Option<(usize, usize)> {
     WORKER_STATE.with(|s| s.current_pipeline_driver.get())
 }
 
-pub(crate) struct NodePoolScope(Option<Arc<MorselThreadPool>>);
+pub struct NodePoolScope(Option<Arc<MorselThreadPool>>);
 impl Drop for NodePoolScope {
     fn drop(&mut self) {
         WORKER_STATE.with(|s| s.node_pool.replace(self.0.take()));
@@ -411,11 +411,11 @@ impl MorselThreadPool {
         Self::for_host(host)
     }
 
-    pub(crate) fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
+    pub fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
         NodePoolScope(WORKER_STATE.with(|s| s.node_pool.replace(pool)))
     }
 
-    pub(crate) fn for_worker(threads: usize) -> Self {
+    pub fn for_worker(threads: usize) -> Self {
         let mut pool = Self::new(threads);
         pool.worker_node = true;
         pool
@@ -552,7 +552,7 @@ impl MorselThreadPool {
         });
     }
 
-    pub(crate) fn worker_usage(&self) -> Vec<DriverUsage> {
+    pub fn worker_usage(&self) -> Vec<DriverUsage> {
         let q = self.state.queue.lock();
         let mut runnable = q.running.clone();
         for scope in &q.ready {

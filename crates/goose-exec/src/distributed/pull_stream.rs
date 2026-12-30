@@ -26,8 +26,8 @@
 //!   [`PullShuffleStream::poll_batch`] to yield `Poll::Pending` cleanly without blocking or needing
 //!   credit grants.
 //! - Multi-producer remote streams prefetch concurrently on the process-wide warm
-//!   `ExecGlobalContext::pull_prefetch_pool` (zero per-stream OS thread spawns/joins) while keeping
-//!   `buffered_wire_bytes + inflight_fetch_bytes <= max_inflight_fetch_bytes`.
+//!   `DistributedGlobalContext::pull_prefetch_pool` (zero per-stream OS thread spawns/joins) while
+//!   keeping `buffered_wire_bytes + inflight_fetch_bytes <= max_inflight_fetch_bytes`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -44,6 +44,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::distributed::decode_wire_chunk;
+use crate::distributed::global::PullPrefetchTask;
 use crate::distributed::partition_store::DEFAULT_FETCH_BATCH_BYTES;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
@@ -55,7 +56,6 @@ use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::stage_sessions::StageSessions;
 use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
-use crate::global::PullPrefetchTask;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
@@ -979,8 +979,8 @@ impl PullShuffleStream {
             && config.prefetch_workers > 0
             && !config.preserve_order
             && !config.pipelined;
-        let prefetch_pool =
-            use_prefetch.then(|| crate::ExecGlobalContext::current().pull_prefetch_pool());
+        let prefetch_pool = use_prefetch
+            .then(|| crate::distributed::DistributedGlobalContext::current().pull_prefetch_pool());
         let inner = Arc::new(PullInner {
             job_id,
             config,

@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 use crate::error::ExecError;
 
-pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
+pub type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
 
 pub trait SpillConsumer: Send + Sync {
     fn reclaimable_bytes(&self) -> usize;

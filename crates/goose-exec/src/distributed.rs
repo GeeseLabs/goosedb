@@ -23,6 +23,7 @@ pub mod cluster;
 pub mod dispatch;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod dispatch;
+mod global;
 
 #[cfg(feature = "test-utils")]
 pub mod partition_store;
@@ -66,6 +67,7 @@ pub use cluster::WorkerTunnelDispatcher;
 pub use cluster::verify_plan_layouts;
 pub use dispatch::DispatchEvent;
 pub use dispatch::DispatchObserver;
+pub use global::DistributedGlobalContext;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use protocol::key_range_codec as runtime_filter_codec;
 

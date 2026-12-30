@@ -29,7 +29,6 @@ use parking_lot::Mutex;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::FastPath;
-use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::DriverPartialAgg;
@@ -57,6 +56,7 @@ use crate::operators::unnest::UnnestOp;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::stage::StageDriverWriter;
 
 pub enum PipelineSource<'plan> {
     Table {
@@ -215,7 +215,7 @@ pub(crate) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryRe
 
 pub enum DriverSink<'a> {
     Branch(&'a ForwardBatch<'a>, usize),
-    Stream(DriverShuffleWriter<'a>),
+    Stream(Box<dyn StageDriverWriter + 'a>),
     Pull(&'a PhysicalPullSink),
     GracePull(
         &'a PhysicalPullSink,

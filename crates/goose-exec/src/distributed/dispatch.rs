@@ -15,38 +15,9 @@
 //! Distributed stage dispatch policies, dynamic work-lease descriptors, cross-stage scan
 //! bloom metadata, and coordinator dispatch observation hooks.
 
-use std::sync::Arc;
-
-pub use crate::distributed::protocol::exchange::StageScanBloom;
-pub use crate::distributed::protocol::exchange::StageSplitPolicy;
-pub use crate::distributed::protocol::exchange::WorkLeaseSpec;
-pub use crate::distributed::protocol::exchange::WorkLeaseUnitKind;
-
-/// Coordinator events emitted only at distributed execution and fragment boundaries.
-#[derive(Debug)]
-pub enum DispatchEvent<'a> {
-    Started,
-    LayoutRepair {
-        exchange: u64,
-        operator: &'static str,
-        required: &'a goose_ir::Partitioning,
-    },
-    Restart {
-        reason: &'static str,
-        error: goose_ir::ErrorCode,
-        remaining_workers: usize,
-    },
-    Fragment {
-        stage: u64,
-        shard: usize,
-        attempt: Option<u64>,
-        address: &'a str,
-        replay: bool,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct DispatchObserver {
-    pub job: Arc<str>,
-    pub emit: fn(&str, u64, DispatchEvent<'_>),
-}
+pub use crate::stage::DispatchEvent;
+pub use crate::stage::DispatchObserver;
+pub use crate::stage::StageScanBloom;
+pub use crate::stage::StageSplitPolicy;
+pub use crate::stage::WorkLeaseSpec;
+pub use crate::stage::WorkLeaseUnitKind;

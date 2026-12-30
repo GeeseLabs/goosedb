@@ -476,43 +476,9 @@ fn worker_stage_sample(
     }
 }
 
-pub(crate) fn merge_profile_trees(dst: &mut ExecutionProfileNode, src: &ExecutionProfileNode) {
-    fn merge(
-        dst: &mut ExecutionProfileNode,
-        src: &ExecutionProfileNode,
-        joins: &mut Vec<(u64, u64)>,
-    ) {
-        if dst.kind != src.kind {
-            return;
-        }
-        dst.metrics.merge_from(&src.metrics);
-        let local = &mut dst.rf_meta;
-        let remote = &src.rf_meta;
-        local.elided_exact_rf |= remote.elided_exact_rf;
-        for producer in &remote.applied_producer_join_ids {
-            if let Some((_, id)) = joins.iter().rev().find(|(remote, _)| remote == producer)
-                && !local.applied_producer_join_ids.contains(id)
-            {
-                local.applied_producer_join_ids.push(*id);
-            }
-        }
-        let join = remote.join_id != 0 && local.join_id != 0;
-        if join {
-            joins.push((remote.join_id, local.join_id));
-        }
-        for (dc, sc) in dst.children.iter_mut().zip(&src.children) {
-            merge(dc, sc, joins);
-        }
-        if join {
-            joins.pop();
-        }
-    }
-    merge(dst, src, &mut Vec::new());
-}
-
 fn merge_optional_profile(slot: &mut Option<ExecutionProfileNode>, next: ExecutionProfileNode) {
     match slot {
         None => *slot = Some(next),
-        Some(mp) => merge_profile_trees(mp, &next),
+        Some(mp) => crate::metrics::merge_profile_trees(mp, &next),
     }
 }

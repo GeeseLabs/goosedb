@@ -437,7 +437,7 @@ impl TunnelSession {
 
 /// Registers a coordinator-side worker control tunnel in the current execution context's RPC pool.
 pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
-    crate::ExecGlobalContext::current()
+    crate::distributed::DistributedGlobalContext::current()
         .rpc_pool()
         .register_tunnel(addr, session);
 }
@@ -445,7 +445,7 @@ pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
 /// Unregisters a coordinator-side worker control tunnel if the registered session matches
 /// `session`.
 pub fn unregister_worker_tunnel(addr: &str, session: &Arc<TunnelSession>) {
-    crate::ExecGlobalContext::current()
+    crate::distributed::DistributedGlobalContext::current()
         .rpc_pool()
         .unregister_tunnel(addr, session);
 }
@@ -471,7 +471,7 @@ pub fn dispatch_coordinator_tunnel_request(
                     "Scan credit worker identity does not match tunnel",
                 )
             } else {
-                crate::ExecGlobalContext::current()
+                crate::distributed::DistributedGlobalContext::current()
                     .rpc_pool()
                     .dispatch_tunnel_credit(
                         job_id,

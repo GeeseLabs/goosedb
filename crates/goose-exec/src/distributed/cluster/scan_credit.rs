@@ -150,7 +150,7 @@ pub fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
 impl Drop for CreditJob {
     fn drop(&mut self) {
         self.server.jobs.write().remove(&self.id);
-        crate::ExecGlobalContext::current()
+        crate::distributed::DistributedGlobalContext::current()
             .rpc_pool()
             .unregister_tunnel_credit(self.id);
         self.job.workers.write().take();
@@ -187,7 +187,7 @@ impl Coordinator {
         });
         server.jobs.write().insert(job_id, job.clone());
         let jobs_ref = Arc::clone(&server.jobs);
-        crate::ExecGlobalContext::current()
+        crate::distributed::DistributedGlobalContext::current()
             .rpc_pool()
             .register_tunnel_credit(job_id, Arc::new(move |msg| charge(msg, &jobs_ref)));
         Ok(CreditJob {

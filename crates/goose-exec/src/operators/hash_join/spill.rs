@@ -14,7 +14,7 @@
 
 //! Two-level radix-partitioned Grace Hash Join spill (`Inner`, `Left`, `Right`, `Full`,
 //! `LeftSemi`, `LeftAnti`, `RightSemi`, `LeftMark`, `LeftMarkIn`, `Single`) backed by
-//! [`crate::primitives::radix_scatter`] with 64B write-combining scatter, `P1=64 -> P2=4..=64`
+//! `crate::primitives::radix_scatter` with 64B write-combining scatter, `P1=64 -> P2=4..=64`
 //! orthogonal radix levels, and `Chao1` / `max_key_freq` extreme-skew chunked fallback.
 
 mod partition;

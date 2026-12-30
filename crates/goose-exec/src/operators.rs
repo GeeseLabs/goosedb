@@ -45,7 +45,7 @@ pub(crate) mod row_layout;
 /// Returns a cancellation error when either cancellation flag is set or the active
 /// `QueryDeadline` has expired.
 #[inline]
-pub(crate) fn check_cancelled(
+pub fn check_cancelled(
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
     message: &'static str,

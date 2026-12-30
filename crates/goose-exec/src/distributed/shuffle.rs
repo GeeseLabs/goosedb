@@ -580,3 +580,21 @@ impl Drop for StreamingShuffle<'_> {
         }
     }
 }
+
+impl crate::stage::StageShuffleSink for StreamingShuffle<'_> {
+    fn concurrent_writers(&self) -> bool {
+        StreamingShuffle::concurrent_writers(self)
+    }
+
+    fn writer_capacity(&self) -> usize {
+        StreamingShuffle::writer_capacity(self)
+    }
+
+    fn needs_reproducible_output(&self) -> bool {
+        StreamingShuffle::needs_reproducible_output(self)
+    }
+
+    fn boxed_writer<'a>(&'a self) -> Box<dyn crate::stage::StageDriverWriter + 'a> {
+        Box::new(self.writer())
+    }
+}

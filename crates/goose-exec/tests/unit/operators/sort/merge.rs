@@ -203,7 +203,6 @@ mod merge_budget_tests {
     use goose_exec::memory_pool::MemoryReservation;
     use goose_exec::metrics::OperatorMetrics;
     use goose_exec::pool::MorselThreadPool;
-    use goose_exec::test_utils::ext::MemoryReservationTestExt;
     use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
     use goose_exec::test_utils::operators::sort::SortPrograms;
     use goose_exec::test_utils::operators::sort::merge::*;

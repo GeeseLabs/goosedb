@@ -439,7 +439,7 @@ async fn run_worker_loop(run_ctx: WorkerRunContext) -> exn::Result<(), CliError>
                         ..
                     } => {
                         let reservoir = ctx
-                            .service_or_init(goose_exec::ExecGlobalContext::for_host)
+                            .service_or_init(goose_exec::DistributedGlobalContext::for_host)
                             .shuffle_reservoir_snapshot();
                         let heartbeat = json!({
                             "worker_id": wid,

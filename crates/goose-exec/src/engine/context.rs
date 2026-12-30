@@ -62,15 +62,15 @@ pub trait ExchangeBatchStream: Send + Sync {
     }
 }
 
-pub(crate) type ExchangeStreamOverride = Arc<
+pub type ExchangeStreamOverride = Arc<
     dyn Fn(&PhysicalPlan) -> exn::Result<Option<Arc<dyn ExchangeBatchStream>>, ExecError>
         + Send
         + Sync,
 >;
 
-pub(crate) struct SinkStagingCleanup {
-    pub(crate) runtime: Arc<dyn SinkRuntime>,
-    pub(crate) staging_dir: PathBuf,
+pub struct SinkStagingCleanup {
+    pub runtime: Arc<dyn SinkRuntime>,
+    pub staging_dir: PathBuf,
 }
 
 impl Drop for SinkStagingCleanup {
@@ -79,7 +79,7 @@ impl Drop for SinkStagingCleanup {
     }
 }
 
-pub(crate) struct RemoteSinkAbortCleanup<'a> {
+pub struct RemoteSinkAbortCleanup<'a> {
     runtime: &'a dyn SinkRuntime,
     spec: &'a SinkSpec,
     run_id: &'a str,
@@ -87,7 +87,7 @@ pub(crate) struct RemoteSinkAbortCleanup<'a> {
 }
 
 impl<'a> RemoteSinkAbortCleanup<'a> {
-    pub(crate) fn new(runtime: &'a dyn SinkRuntime, spec: &'a SinkSpec, run_id: &'a str) -> Self {
+    pub fn new(runtime: &'a dyn SinkRuntime, spec: &'a SinkSpec, run_id: &'a str) -> Self {
         Self {
             runtime,
             spec,
@@ -96,7 +96,7 @@ impl<'a> RemoteSinkAbortCleanup<'a> {
         }
     }
 
-    pub(crate) fn observe_commit<T>(&mut self, result: &exn::Result<T, goose_vector::IoError>) {
+    pub fn observe_commit<T>(&mut self, result: &exn::Result<T, goose_vector::IoError>) {
         if result.is_ok()
             || result
                 .as_ref()
@@ -216,27 +216,27 @@ impl CteResults {
 /// Primary cancellation flag for an [`ExecutionContext`], supporting either a stack-borrowed
 /// atomic (local execution/tests) or a shared `Arc` (streaming, sinks, distributed workers).
 #[derive(Clone)]
-pub(crate) enum CancelFlag<'a> {
+pub enum CancelFlag<'a> {
     Borrowed(&'a std::sync::atomic::AtomicBool),
     Shared(Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl<'a> CancelFlag<'a> {
-    pub(crate) fn as_ref(&self) -> &std::sync::atomic::AtomicBool {
+    pub fn as_ref(&self) -> &std::sync::atomic::AtomicBool {
         match self {
             Self::Borrowed(flag) => flag,
             Self::Shared(flag) => flag,
         }
     }
 
-    pub(crate) fn to_shared(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    pub fn to_shared(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         match self {
             Self::Borrowed(_) => None,
             Self::Shared(flag) => Some(Arc::clone(flag)),
         }
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.as_ref().load(std::sync::atomic::Ordering::Acquire)
     }
 }
@@ -244,14 +244,14 @@ impl<'a> CancelFlag<'a> {
 /// Coordinates staged distributed sink execution where worker shards write under a shared
 /// `run_id` and return opaque driver outcomes instead of committing locally.
 #[derive(Clone)]
-pub(crate) struct StagedSinkContext {
-    pub(crate) run_id: String,
-    pub(crate) attempt_dir: Option<PathBuf>,
-    pub(crate) outcomes: Arc<Mutex<Vec<Vec<u8>>>>,
+pub struct StagedSinkContext {
+    pub run_id: String,
+    pub attempt_dir: Option<PathBuf>,
+    pub outcomes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl StagedSinkContext {
-    pub(crate) fn new(run_id: String) -> Self {
+    pub fn new(run_id: String) -> Self {
         Self {
             run_id,
             attempt_dir: None,
@@ -264,7 +264,7 @@ impl StagedSinkContext {
 pub struct ExecutionContext<'a> {
     /// Boxed physical scan addresses distinguish occurrences, including self-joins.
     pub(crate) scan_occurrences: Option<Arc<goose_vector::ScanOccurrences>>,
-    pub(crate) cancel: Option<CancelFlag<'a>>,
+    pub cancel: Option<CancelFlag<'a>>,
     pub(crate) parent_cancelled: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) cte_results: Option<&'a CteResults>,
     pub config: &'a ExecutionConfig,
@@ -282,14 +282,13 @@ pub struct ExecutionContext<'a> {
     /// by exchange ID (used to synthesize missing `GROUPING SETS` default rows on exact owners).
     pub virtual_bucket_assignments: Arc<HashMap<u64, (usize, Vec<u16>)>>,
     /// Two sealed inputs with the same virtual bucket ownership and no skew slices.
-    pub(crate) paired_exchanges: Option<[u64; 2]>,
+    pub paired_exchanges: Option<[u64; 2]>,
     /// Every worker derives this from the common stage plan, before a join can spill.
-    pub(crate) stage_can_subdivide_scan_ranges: bool,
+    pub stage_can_subdivide_scan_ranges: bool,
     /// Shared split enumeration policy for distributed scans.
-    #[cfg(feature = "test-utils")]
-    pub stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
-    #[cfg(not(feature = "test-utils"))]
-    pub(crate) stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
+    pub stage_split_policy: Option<crate::stage::StageSplitPolicy>,
+    /// Pluggable dynamic work-lease RPC opener injected by the distributed worker runtime.
+    pub work_lease_opener: Option<Arc<dyn crate::stage::StageWorkLeaseOpener>>,
     /// Streaming exchange pull provider allowing morsel drivers to consume shuffle batches
     /// incrementally with `O(num_drivers)` memory.
     pub exchange_stream_override: Option<ExchangeStreamOverride>,
@@ -297,7 +296,7 @@ pub struct ExecutionContext<'a> {
     pub exchange_membership_facts: Arc<HashMap<u64, BuildDomainFacts>>,
     /// When `Some`, `PhysicalPlan::Sink` writes staged shards under a shared run ID and stores
     /// opaque driver outcomes instead of committing locally.
-    pub(crate) staged_sink: Option<StagedSinkContext>,
+    pub staged_sink: Option<StagedSinkContext>,
     /// Optional per-query live operator metrics registry for `GOOSE_FLOW_SAMPLE_MS`.
     pub(crate) flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
     /// Set by downstream order-consuming operators (`Sort` bypass, `OrderedAgg`, outer
@@ -360,6 +359,7 @@ impl<'a> ExecutionContext<'a> {
 
             stage_can_subdivide_scan_ranges: false,
             stage_split_policy: None,
+            work_lease_opener: None,
             exchange_stream_override: None,
             exchange_membership_facts: Arc::default(),
             staged_sink: None,

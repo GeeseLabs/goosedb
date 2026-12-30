@@ -19,13 +19,13 @@
 //! for streaming transformations, and `pipeline/stage.rs` for driver execution.
 //! The implementations that process batches live in `operators/`.
 
-pub(crate) mod affinity;
+pub mod affinity;
 mod context;
 pub(crate) mod grouping;
-pub(crate) mod pipeline;
+pub mod pipeline;
 pub(crate) mod pull;
 pub(crate) mod recursive_union;
-pub(crate) mod result_worker;
+pub mod result_worker;
 pub(crate) mod set_op_dedup;
 pub(crate) mod sort_exec;
 pub(crate) mod steps;
@@ -38,17 +38,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-pub(crate) use context::CancelFlag;
+pub use context::CancelFlag;
 pub(crate) use context::CteResults;
 pub use context::ExchangeBatchStream;
-pub(crate) use context::ExchangeStreamOverride;
+pub use context::ExchangeStreamOverride;
 pub use context::ExecutionContext;
 pub(crate) use context::LocalFlowScope;
-#[cfg(feature = "test-utils")]
 pub use context::ProfileStart;
-pub(crate) use context::RemoteSinkAbortCleanup;
-pub(crate) use context::SinkStagingCleanup;
-pub(crate) use context::StagedSinkContext;
+pub use context::RemoteSinkAbortCleanup;
+pub use context::SinkStagingCleanup;
+pub use context::StagedSinkContext;
 pub(crate) use context::ensure_tracked_flow_budget;
 pub(crate) use context::flow_sampling_enabled;
 pub use context::sink_summary_to_batch;
@@ -78,7 +77,7 @@ pub use pull::PhysicalPlanStream;
 pub use pull::RootOutput;
 pub use pull::StreamCancelHandle;
 pub use pull::execute_physical_plan_stream;
-pub(crate) use pull::execute_to_output;
+pub use pull::execute_to_output;
 use sort_exec::execute_ordered_sort;
 use sort_exec::execute_ordered_topn;
 use sort_exec::execute_sort_node;
@@ -89,12 +88,9 @@ pub(crate) use sort_exec::run_sort;
 use steps::GlobalSinkResult;
 use steps::StreamStep;
 
-#[cfg(not(feature = "test-utils"))]
-pub(crate) use self::context::ProfileStart;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::config::FastPath;
-use crate::distributed::shuffle::StreamingShuffle;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -112,6 +108,7 @@ use crate::operators::window;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::stage::StageShuffleSink;
 
 pub fn execute_physical_plan(
     plan: &PhysicalPlan,
@@ -177,10 +174,10 @@ fn finish_physical_profile(
 
 /// Direct pipeline morsels into per-driver writers. A blocking root keeps its
 /// own result ordering and releases each finished batch to the shuffle.
-pub(crate) fn execute_streaming_stage(
+pub fn execute_streaming_stage(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-    stream: &StreamingShuffle<'_>,
+    stream: &dyn StageShuffleSink,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
     execute_streaming_stage_inner(plan, ctx, stream).map_err(|err| spill_guidance(err, ctx))
@@ -189,7 +186,7 @@ pub(crate) fn execute_streaming_stage(
 fn execute_streaming_stage_inner(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-    stream: &StreamingShuffle<'_>,
+    stream: &dyn StageShuffleSink,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     if let PhysicalPlan::OrderedProducer { input } = plan {
         return with_ordered_producer(ctx, |ctx| execute_streaming_stage_inner(input, ctx, stream));

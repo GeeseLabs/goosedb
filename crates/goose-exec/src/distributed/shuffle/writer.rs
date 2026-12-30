@@ -893,6 +893,16 @@ fn summarize_typed_scalar_column(
     }
 }
 
+impl crate::stage::StageDriverWriter for DriverShuffleWriter<'_> {
+    fn push(&mut self, batch: RowVector) -> exn::Result<(), ExecError> {
+        DriverShuffleWriter::push(self, batch)
+    }
+
+    fn finish(self: Box<Self>) -> exn::Result<(), ExecError> {
+        DriverShuffleWriter::finish(*self)
+    }
+}
+
 fn summarize_composite_key_columns(
     cols: &[&goose_vector::Vector],
     num_rows: usize,

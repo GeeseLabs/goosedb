@@ -538,7 +538,7 @@ impl ConnectionPool {
 // A scan credit listener belongs to one job. Its port can be rebound before the
 // previous accepted socket has observed shutdown.
 pub(crate) fn clear_credit_connections(job: u64) {
-    crate::ExecGlobalContext::current()
+    crate::distributed::DistributedGlobalContext::current()
         .rpc_pool()
         .idle
         .lock()
@@ -599,7 +599,7 @@ fn exchange_payload_typed(
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    let pool = crate::ExecGlobalContext::current().rpc_pool();
+    let pool = crate::distributed::DistributedGlobalContext::current().rpc_pool();
     if crate::distributed::transport::tunnel::is_tunnel_addr(addr) {
         let session = pool.get_tunnel(addr).ok_or_else(|| {
             DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
@@ -654,7 +654,7 @@ fn exchange_payload_typed(
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     if crate::distributed::transport::tunnel::is_tunnel_addr(addr) {
-        let session = crate::ExecGlobalContext::current()
+        let session = crate::distributed::DistributedGlobalContext::current()
             .rpc_pool()
             .get_tunnel(addr)
             .ok_or_else(|| {

@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use goose_exec::Coordinator;
-use goose_exec::ExecGlobalContext;
+use goose_exec::DistributedGlobalContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
@@ -548,12 +548,12 @@ fn backup_replaces_straggler(object_store: bool) {
         config.shuffle_mode = ShuffleMode::ObjectStore;
         config.shuffle_uri = Some(shuffle_dir.path().to_string_lossy().into_owned());
     }
-    let before = ExecGlobalContext::current().speculation();
+    let before = DistributedGlobalContext::current().speculation();
     let (rows, profile, attempts) = run(&cluster, &exchange(scan()), &config);
 
     assert_eq!(values(&rows), (0..ROWS).collect::<Vec<_>>());
     assert_one_backup_won(&profile);
-    let total = ExecGlobalContext::current().speculation();
+    let total = DistributedGlobalContext::current().speculation();
     assert!(total.speculative_tasks_launched > before.speculative_tasks_launched);
     assert!(total.speculative_tasks_won > before.speculative_tasks_won);
 

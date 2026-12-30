@@ -17,9 +17,9 @@
 
 use std::collections::BTreeMap;
 
-pub(crate) const MAX_STAGES: usize = 64;
-pub(crate) const KEEP: usize = 5;
-pub(crate) const DETAIL: usize = 24;
+pub const MAX_STAGES: usize = 64;
+pub const KEEP: usize = 5;
+pub const DETAIL: usize = 24;
 const EXACT: usize = 32;
 
 const PHASES: [&str; 6] = [
@@ -128,7 +128,7 @@ impl Distribution {
 /// An absent or inconsistent worker sample leaves the entire dispatch unobserved.
 ///
 /// The returned `RestBreakdown` fields sum strictly to `parts[4]` (`rest`).
-pub(crate) fn partition(
+pub fn partition(
     wall: u64,
     path: Option<goose_ir::task_path::Sample>,
 ) -> ([u64; 6], goose_ir::task_path::RestBreakdown) {
@@ -318,7 +318,7 @@ impl TaskStage {
             .map_or("No dominant measured phase", |i| labels[i])
     }
 
-    pub(crate) fn record(&mut self, attempt: Attempt, detail: bool) {
+    pub fn record(&mut self, attempt: Attempt, detail: bool) {
         self.window.record(&attempt);
         self.elapsed.add(attempt.wall());
         self.failures += u64::from(!attempt.success);
@@ -368,7 +368,7 @@ pub struct BucketSummary {
 }
 
 impl BucketSummary {
-    pub(crate) fn new(rows: &[u64], bytes: &[u64]) -> Self {
+    pub fn new(rows: &[u64], bytes: &[u64]) -> Self {
         let mut s = Self::default();
         for (id, (&r, &b)) in rows.iter().zip(bytes).enumerate() {
             s.rows.add(r);

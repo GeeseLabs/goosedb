@@ -164,7 +164,7 @@ pub(crate) fn extract_null_join_keys(
 /// across the right build stage.
 /// Returns whether `filter` imposes no residual restriction on membership candidates.
 #[inline]
-pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
+pub fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
     matches!(
         filter,
         None | Some(Expr::Literal(goose_ir::ScalarValue::Boolean(true)))
@@ -176,11 +176,7 @@ pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
 /// `LeftMarkIn` requires exact type equality; other joins treat all integer widths as
 /// mutually hash-compatible and all decimal scales as normalized-hash-compatible.
 #[inline]
-pub(crate) fn join_key_types_hash_compatible(
-    a: &DataType,
-    b: &DataType,
-    join_type: JoinType,
-) -> bool {
+pub fn join_key_types_hash_compatible(a: &DataType, b: &DataType, join_type: JoinType) -> bool {
     if join_type == JoinType::LeftMarkIn {
         a == b
     } else {
@@ -190,7 +186,7 @@ pub(crate) fn join_key_types_hash_compatible(
     }
 }
 
-pub(crate) fn can_partition_uncorrelated_mark_in(
+pub fn can_partition_uncorrelated_mark_in(
     join_type: JoinType,
     on: &[(Expr, Expr)],
     filter: Option<&Expr>,
@@ -206,7 +202,7 @@ pub(crate) fn can_partition_uncorrelated_mark_in(
 /// correlation domain so all values in the same binding meet on one worker; an
 /// uncorrelated single-key membership without a residual filter can partition on the
 /// membership key itself and share globally reduced empty/NULL facts across workers.
-pub(crate) fn distribution_keys<'a>(
+pub fn distribution_keys<'a>(
     join_type: JoinType,
     on: &'a [(Expr, Expr)],
     filter: Option<&Expr>,
@@ -707,7 +703,7 @@ pub(crate) fn flip_join(
 /// Reverses the hash build of a join whose inputs are already co-partitioned, keeping
 /// the caller's positional schema. The left semi form requires no residual, matching
 /// the planner's semi flip; witness and membership builds keep their dedicated left build.
-pub(crate) fn swap_build_side(join: &PhysicalPlan) -> Option<PhysicalPlan> {
+pub fn swap_build_side(join: &PhysicalPlan) -> Option<PhysicalPlan> {
     let PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         left,

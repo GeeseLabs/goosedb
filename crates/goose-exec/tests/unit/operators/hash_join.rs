@@ -3301,12 +3301,8 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
                 "a 1 MiB pool must spill the preserved build side"
             );
 
-            let mut writer = goose_exec::distributed::protocol::BufWriter::new();
-            goose_exec::distributed::protocol::encode_physical_plan(&mut writer, &right);
-            let decoded = goose_exec::distributed::protocol::decode_physical_plan(
-                &mut goose_exec::distributed::protocol::BufReader::new(&writer.buf),
-            )
-            .unwrap();
+            let wire = goose_exec::wire_buf::encode_rkyv_bytes(&right);
+            let mut decoded: PhysicalPlan = goose_exec::wire_buf::decode_rkyv_bytes(&wire).unwrap();
             assert!(matches!(
                 decoded,
                 PhysicalPlan::HashJoin {
@@ -3314,10 +3310,11 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
                     ..
                 }
             ));
-            let (batches, _) = goose_exec::Coordinator::execute(
+            goose_exec::planner::build_side::prepare(&mut decoded, &catalog);
+            let default_cfg = goose_exec::ExecutionConfig::default();
+            let (batches, _) = goose_exec::execute_physical_plan(
                 &decoded,
-                &goose_exec::ExecutionConfig::default(),
-                &catalog,
+                &goose_exec::ExecutionContext::local(&default_cfg, &catalog),
             )
             .unwrap();
             assert_eq!(rows(&batches), expected);
@@ -3471,8 +3468,15 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     let plan = right_semi_plan(PhysicalPlan::Scan {
         spec: TableScanSpec::new("probe", probe_schema.as_ref().clone()),
     });
+    let run_local = |plan: &PhysicalPlan,
+                     cfg: &goose_exec::ExecutionConfig,
+                     cat: &HashMap<String, Arc<dyn TableSource>>| {
+        let mut prepared = plan.clone();
+        goose_exec::planner::build_side::prepare(&mut prepared, cat);
+        goose_exec::execute_physical_plan(&prepared, &goose_exec::ExecutionContext::local(cfg, cat))
+    };
     let cfg1 = goose_exec::ExecutionConfig::default().with_num_drivers(1);
-    let (batches, _) = goose_exec::Coordinator::execute(&plan, &cfg1, &catalog).unwrap();
+    let (batches, _) = run_local(&plan, &cfg1, &catalog).unwrap();
     let matched = [(Some(1), 10), (Some(1), 40), (Some(2), 20)];
     assert_eq!(rows(&batches), matched);
     assert_eq!(
@@ -3494,7 +3498,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         }),
     );
     let cfg4 = goose_exec::ExecutionConfig::default().with_num_drivers(4);
-    let (batches, _) = goose_exec::Coordinator::execute(&plan, &cfg4, &multi_catalog).unwrap();
+    let (batches, _) = run_local(&plan, &cfg4, &multi_catalog).unwrap();
     assert_eq!(rows(&batches), matched);
     assert!(
         multi_reads.load(Ordering::Relaxed) < 64,
@@ -3504,7 +3508,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
 
     // 3. Empty build side terminates immediately without scanning any probe morsel.
     let (empty_catalog, empty_reads) = make_catalog(vec![]);
-    let (batches, _) = goose_exec::Coordinator::execute(&plan, &cfg1, &empty_catalog).unwrap();
+    let (batches, _) = run_local(&plan, &cfg1, &empty_catalog).unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 0);
     assert_eq!(empty_reads.load(Ordering::Relaxed), 0);
 
@@ -3517,7 +3521,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         predicate: goose_ir::binary(lit(100i64), BinaryOp::IntDiv, col("pk")).gt(lit(0i64)),
     };
     let err_plan = right_semi_plan(fallible_probe);
-    let res = goose_exec::Coordinator::execute(&err_plan, &cfg1, &err_catalog);
+    let res = run_local(&err_plan, &cfg1, &err_catalog);
     assert!(
         res.is_err(),
         "fallible probe step must not be skipped by RightSemi early termination"
@@ -3559,7 +3563,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         schema: full_schema,
         output_projection: None,
     });
-    let (batches, _) = goose_exec::Coordinator::execute(&chained, &cfg1, &full_catalog).unwrap();
+    let (batches, _) = run_local(&chained, &cfg1, &full_catalog).unwrap();
     let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
     assert_eq!(total_rows, 2);
     assert_eq!(
@@ -3618,7 +3622,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         schema: build_schema.as_ref().clone(),
         output_projection: Some((vec![], vec![0, 1])),
     };
-    let (batches, _) = goose_exec::Coordinator::execute(&ns_plan, &cfg1, &ns_catalog).unwrap();
+    let (batches, _) = run_local(&ns_plan, &cfg1, &ns_catalog).unwrap();
     assert_eq!(rows(&batches), [(None, 30), (Some(1), 10), (Some(2), 20)]);
     assert_eq!(
         ns_reads.load(Ordering::Relaxed),
@@ -3729,7 +3733,13 @@ fn cross_join_residual_filter_lazy_materialization_and_edge_cases() {
         };
         let mut cfg = ExecutionConfig::default().with_num_drivers(1);
         cfg.batch_size = 3;
-        let (batches, _) = goose_exec::Coordinator::execute(&plan, &cfg, &catalog).unwrap();
+        let mut plan = plan;
+        goose_exec::planner::build_side::prepare(&mut plan, &catalog);
+        let (batches, _) = goose_exec::execute_physical_plan(
+            &plan,
+            &goose_exec::ExecutionContext::local(&cfg, &catalog),
+        )
+        .unwrap();
         let mut out = Vec::new();
         for batch in batches {
             for r in 0..batch.num_rows {

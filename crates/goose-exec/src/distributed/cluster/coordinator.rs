@@ -255,7 +255,7 @@ impl Drop for ShuffleJobCleanupGuard {
             && let Some(ref store) = self.store
             && store.cleanup_job(self.job_id).is_err()
         {
-            crate::ExecGlobalContext::current()
+            crate::distributed::DistributedGlobalContext::current()
                 .defer_shuffle_cleanup(Arc::clone(store), self.job_id);
         }
     }
@@ -1240,7 +1240,8 @@ impl Coordinator {
                 for try_idx in 0..MAX_COALESCE_GROUP_ATTEMPTS {
                     env.stages.check_aborted()?;
                     if try_idx > 0 {
-                        crate::ExecGlobalContext::current().record_coalesce_retry();
+                        crate::distributed::DistributedGlobalContext::current()
+                            .record_coalesce_retry();
                         group_attempt = crate::distributed::cluster::next_distributed_job_id();
                         if let Some(store) = env.shuffle_store {
                             store.register_attempt(goose_vector::ShuffleSegmentId {

@@ -40,7 +40,7 @@ struct BufferedBatch {
     reservation: Option<MemoryReservation>,
 }
 
-pub(crate) use crate::spill_arbiter::CheckCancelled;
+pub use crate::spill_arbiter::CheckCancelled;
 
 /// Best-effort pre-reserved headroom released immediately before an operator transitions from
 /// in-memory buffering into external spill partitioning/writing, ensuring 100%-full-pool spill
@@ -1359,7 +1359,7 @@ impl SpillableBatchBuffer {
         Ok(())
     }
 
-    pub(crate) fn push_with_charge(
+    pub fn push_with_charge(
         &mut self,
         batch: RowVector,
         donor: Option<&mut MemoryReservation>,
@@ -1440,7 +1440,7 @@ impl SpillableBatchBuffer {
         Ok(())
     }
 
-    pub(crate) fn extend(
+    pub fn extend(
         &mut self,
         batches: impl IntoIterator<Item = RowVector>,
     ) -> exn::Result<(), ExecError> {

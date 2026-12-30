@@ -16,10 +16,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_exec::Coordinator;
 use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionContext;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
+use goose_exec::execute_physical_plan;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -79,12 +80,15 @@ fn time_median_us(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     iters: usize,
 ) -> f64 {
+    let mut prepared = plan.clone();
+    goose_exec::planner::build_side::prepare(&mut prepared, catalog);
     // Warmup 1 pass.
-    let _ = Coordinator::execute(plan, cfg, catalog).unwrap();
+    let _ = execute_physical_plan(&prepared, &ExecutionContext::local(cfg, catalog)).unwrap();
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();
-        let (batches, _) = Coordinator::execute(plan, cfg, catalog).unwrap();
+        let (batches, _) =
+            execute_physical_plan(&prepared, &ExecutionContext::local(cfg, catalog)).unwrap();
         let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
         std::hint::black_box(batches.len());
         samples.push(elapsed);

@@ -27,7 +27,6 @@ use goose_exec::ExecError;
 use goose_exec::MemoryPool;
 use goose_exec::MemoryReservation;
 use goose_exec::distributed::decode_wire_chunk as decode_row_vector_chunk;
-use goose_exec::test_utils::ext::*;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;

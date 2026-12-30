@@ -68,10 +68,7 @@ pub mod config {
 
     pub trait ExecutionConfigTestExt {
         fn target_morsel_bytes(&self) -> usize;
-        fn stage_split_policy(
-            &self,
-            num_participants: usize,
-        ) -> crate::distributed::dispatch::StageSplitPolicy;
+        fn stage_split_policy(&self, num_participants: usize) -> crate::stage::StageSplitPolicy;
         fn effective_morsel_size(
             &self,
             schema: &Schema,
@@ -85,10 +82,7 @@ pub mod config {
             self.target_morsel_bytes()
         }
 
-        fn stage_split_policy(
-            &self,
-            num_participants: usize,
-        ) -> crate::distributed::dispatch::StageSplitPolicy {
+        fn stage_split_policy(&self, num_participants: usize) -> crate::stage::StageSplitPolicy {
             self.stage_split_policy(num_participants)
         }
 

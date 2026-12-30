@@ -16,13 +16,13 @@
 //! streaming steps, then run per-driver sinks over it.
 //!
 //! - [`decompose`] splits a plan at its pipeline breakers and builds join tables.
-//! - [`join_build`] and [`join_filters`] build hash joins and the runtime filters they publish.
+//! - `join_build` and `join_filters` build hash joins and the runtime filters they publish.
 //! - [`source`] turns scans, unions, and materialized children into a `PipelineSource`.
-//! - [`stage`] runs a decomposed pipeline; [`driver_source`] and [`table_scan`] drive its sources.
-//! - [`sink`] builds per-driver sinks and merges them; [`scheduling`] runs the driver tasks.
+//! - `stage` runs a decomposed pipeline; `driver_source` and `table_scan` drive its sources.
+//! - `sink` builds per-driver sinks and merges them; `scheduling` runs the driver tasks.
 
 pub(crate) mod cross_fanout;
-pub(crate) mod decompose;
+pub mod decompose;
 pub(crate) mod driver_source;
 pub(crate) mod join_build;
 pub(crate) mod join_filters;
@@ -32,7 +32,7 @@ pub(crate) mod scan_topn;
 pub(crate) mod scheduling;
 pub(crate) mod sink;
 pub(crate) mod sorted_join_source;
-pub(crate) mod source;
+pub mod source;
 pub(crate) mod stage;
 pub(crate) mod table_scan;
 
@@ -63,7 +63,6 @@ pub(crate) use self::table_scan::compute_scan_headroom_and_rows;
 #[cfg(feature = "test-utils")]
 pub(crate) use self::table_scan::compute_scan_slot_bytes;
 pub(crate) use self::union::execute_filtered_union;
-use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
 use crate::engine::pull::PhysicalPullSink;
@@ -78,6 +77,7 @@ use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::sort::SortPrograms;
 use crate::operators::sort::TopNCutoff;
 use crate::planner::PhysicalPlan;
+use crate::stage::StageShuffleSink;
 
 /// A global TopN consuming a pipeline: the rows it keeps, their order, and the primary-key
 /// cutoff its drivers share with the pipeline's scan.
@@ -97,7 +97,7 @@ pub enum PipelineSinkKind<'a> {
         flush: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
         ordered: bool,
     },
-    Stream(&'a StreamingShuffle<'a>),
+    Stream(&'a dyn StageShuffleSink),
     Pull(&'a PhysicalPullSink),
     GracePull(&'a PhysicalPullSink),
 

@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
-use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
 use crate::engine::steps::DriverSink;
@@ -30,6 +29,7 @@ use crate::error::ExecError;
 use crate::metrics::OutputSchedule;
 use crate::pool::credit;
 use crate::spill_buffer::BatchStream;
+use crate::stage::StageShuffleSink;
 
 pub struct Admission {
     pub requested: usize,
@@ -178,7 +178,7 @@ pub fn schedule_for_host<S, T>(
 pub(crate) fn drain(
     rows: &BatchStream,
     ordered: bool,
-    stream: &StreamingShuffle<'_>,
+    stream: &dyn StageShuffleSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
     let host = ctx
@@ -197,7 +197,7 @@ pub(crate) fn drain(
     schedule_for_host(
         &host,
         admission,
-        || stream.writer(),
+        || stream.boxed_writer(),
         || rows.next_charged_batch_checking(None, "Shuffle root", &|| ctx.check_cancelled()),
         |writer, (batch, _charge)| {
             ctx.check_cancelled()?;
@@ -212,7 +212,7 @@ pub(crate) fn drain(
 pub(crate) fn finish_stream(
     sinks: Vec<DriverSink<'_>>,
     ordered: bool,
-    stream: &StreamingShuffle<'_>,
+    stream: &dyn StageShuffleSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
     let host = ctx

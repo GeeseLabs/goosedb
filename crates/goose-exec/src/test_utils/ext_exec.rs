@@ -17,13 +17,13 @@ use std::sync::Arc;
 use goose_ir::SortExpr;
 
 use crate::ExecError;
-use crate::ExecGlobalContext;
 use crate::ExecutionContext;
 use crate::MemoryPool;
 use crate::OperatorMetrics;
 use crate::PhysicalPlan;
 use crate::ScanTiming;
 use crate::distributed::DistributedError;
+use crate::distributed::DistributedGlobalContext;
 use crate::distributed::protocol::BufReader;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::KeyRange;
@@ -177,9 +177,9 @@ impl WitnessSpecTestExt for WitnessSpec {
 pub trait ReceivePoolTestExt: Sized {
     fn receive_pool(&self) -> Arc<MemoryPool>;
 }
-impl ReceivePoolTestExt for ExecGlobalContext {
+impl ReceivePoolTestExt for DistributedGlobalContext {
     fn receive_pool(&self) -> Arc<MemoryPool> {
-        ExecGlobalContext::receive_pool(self)
+        DistributedGlobalContext::receive_pool(self)
     }
 }
 pub trait OperatorMetricsTestExt: Sized {
