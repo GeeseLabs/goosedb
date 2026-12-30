@@ -279,11 +279,12 @@ ORDER BY r.k, u.id
 ---- optimized
 Sort: [k ASC NULLS LAST, id ASC NULLS LAST]
 └─ Project: [k, id]
-   └─ Filter: (__narrow_or_0 OR ((a1 > 100.00) AND (a2 > 25.00)))
+   └─ Filter: (__narrow_or_0 OR __narrow_or_1)
       └─ Join (Inner): on=[k = id]
-         ├─ Project: [k, (((amt1 > 200.00) AND (flag = 1)) OR ((amt2 > 100.00) AND (flag = 0))) AS __narrow_or_0]
+         ├─ Project: [k, (((amt1 > 200.00) AND (flag = 1)) OR ((amt2 > 100.00) AND (flag = 0))) AS __narrow_or_1]
          │  └─ TableScan: rep_fact projection=[*]
-         └─ TableScan: uniq_keys projection=[*]
+         └─ Project: [id, ((a1 > 100.00) AND (a2 > 25.00)) AS __narrow_or_0]
+            └─ TableScan: uniq_keys projection=[*]
 
 
 == negative_left_join_not_narrowed

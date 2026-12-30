@@ -712,21 +712,25 @@ pub(super) fn join_with_cost(
             (f_ndv, d_ndv)
         })
         .collect();
-    // When the dimension is filtered, only allow costed eager pushdown if we have dimension
-    // key NDVs (so join survival/fan-out is measured) or the dimension is a single lightly
-    // filtered scan; never push blindly below an unmeasured multi-filtered dimension join.
+    // When the dimension is filtered, only allow costed eager pushdown on a single scan
+    // (when we have dimension key NDVs to measure join survival/fan-out, or the scan is
+    // lightly filtered); never push below a multi-table filtered dimension join where
+    // single-table NDVs and left-spine `base_rows` do not measure multi-table fan-out.
     if !dim_unfiltered {
+        let mut dim_leaf = dim.as_ref();
+        while let PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Exchange { input, .. } = dim_leaf
+        {
+            dim_leaf = input.as_ref();
+        }
+        if !matches!(dim_leaf, PhysicalPlan::Scan { .. }) {
+            return Ok(None);
+        }
         let has_dim_ndv = join_key_ndvs.iter().any(|(_, d)| d.is_some());
         if !has_dim_ndv {
             let dim_sel = dim_est_rows / dim_base_rows.max(1.0);
-            let mut dim_leaf = dim.as_ref();
-            while let PhysicalPlan::Project { input, .. }
-            | PhysicalPlan::Filter { input, .. }
-            | PhysicalPlan::Exchange { input, .. } = dim_leaf
-            {
-                dim_leaf = input.as_ref();
-            }
-            if !matches!(dim_leaf, PhysicalPlan::Scan { .. }) || dim_sel < 0.85 {
+            if dim_sel < 0.85 {
                 return Ok(None);
             }
         }
