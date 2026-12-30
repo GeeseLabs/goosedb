@@ -488,7 +488,15 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
             1,
         ))
     };
+    let seconds = ScalarValue::Float64(-10_000_000_000.015_625);
+    let micros = -10_000_000_000_015_625;
+    assert_eq!(epoch(stamp(micros)), Ok(seconds.clone()));
     let cases = [
+        (seconds, micros),
+        (
+            ScalarValue::Float64(9_223_372_036_854.775),
+            9_223_372_036_854_775_391,
+        ),
         (ScalarValue::Int64(-1), -1_000_000),
         (ScalarValue::Int8(i8::MIN), -128_000_000),
         (
@@ -517,8 +525,7 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
         ScalarValue::UInt64(u64::MAX),
         ScalarValue::Float64(f64::NAN),
         ScalarValue::Float64(f64::INFINITY),
-        // The nearest double to this many seconds rounds up to 2^63 microseconds.
-        ScalarValue::Float64(9_223_372_036_854.775),
+        ScalarValue::Float64(9_223_372_036_854.775_f64.next_up()),
         ScalarValue::Decimal128(10i128.pow(37), 38, 0),
     ] {
         let label = format!("{input:?}");
@@ -553,6 +560,8 @@ fn timestamp_minutes_with_optional_offset() {
 fn strftime_and_strptime_round_trip_calendar_extremes() {
     let full = "%Y-%m-%d %H:%M:%S.%f";
     let round_trips = [
+        (i64::MIN, "-290308-12-21 19:59:05.224192"),
+        (i64::MAX, "294247-01-10 04:00:54.775807"),
         (-1, "1969-12-31 23:59:59.999999"),
         (at(D_9999_12_31) + D - 1, "9999-12-31 23:59:59.999999"),
         (at(D_0000_12_31), "0000-12-31 00:00:00.000000"),
@@ -567,14 +576,6 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
             "{rendered}"
         );
     }
-    assert_eq!(
-        strftime(i64::MIN, full),
-        Ok("-290308-12-21 19:59:05.224192".into())
-    );
-    assert_eq!(
-        strftime(i64::MAX, full),
-        Ok("294247-01-10 04:00:54.775807".into())
-    );
     let formatted = [
         (at(D_2000_12_31), "%j %u %w %%", "366 7 0 %"),
         (
@@ -594,6 +595,13 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
     assert_eq!(strftime(0, "%Q"), Err(ErrorCode::InvalidSql));
 
     let parsed = [
+        ("10000-01-01", "%F", at(D_9999_12_31 + 1)),
+        ("20000229", "%Y%m%d", at(D_2000_02_29)),
+        (
+            "Sun Sunday Dec dec December 31 2000",
+            "%a %A %b %h %B %d %Y",
+            at(D_2000_12_31),
+        ),
         ("69-01-01", "%y-%m-%d", at(-365)),
         ("68-01-01", "%y-%m-%d", at(35_794)),
         ("2000 366", "%Y %j", at(D_2000_12_31)),
@@ -620,7 +628,8 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
         ("2000-01-01 24", "%Y-%m-%d %H"),
         ("2000-01-01x", "%Y-%m-%d"),
         ("2000-01", "%Y-%m-%d"),
-        ("10000-01-01", "%Y-%m-%d"),
+        ("300000-01-01", "%Y-%m-%d"),
+        ("Fri 1970-01-01", "%a %F"),
     ] {
         assert_eq!(
             strptime(input, format),

@@ -18,6 +18,8 @@
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_ir::decimal::compare_float_sum;
+use goose_ir::decimal::round_f64;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::BooleanType;
@@ -102,71 +104,6 @@ fn round_decimal(
     };
     goose_ir::decimal::checked_coefficient(coefficient, precision, out_scale)
         .map_err(|e| FunctionError::from_ir(e).into())
-}
-
-fn round_float(x: f64, digits: i64) -> f64 {
-    if digits > 308 || !x.is_finite() {
-        return x;
-    }
-    if digits < -308 {
-        return 0.0f64.copysign(x);
-    }
-    if digits == 0 {
-        return x.round();
-    }
-    if digits > 0 && x.fract() == 0.0 {
-        // Finite integers (including every `|x| >= 2^52`) are already exact at any
-        // non-negative decimal precision; scaling by `10^digits` would lose significand bits.
-        return x;
-    }
-    let factor = 10f64.powi(digits.unsigned_abs() as i32);
-    let magnitude = x.abs();
-    let scaled = if digits > 0 {
-        magnitude * factor
-    } else {
-        magnitude / factor
-    };
-    if !scaled.is_finite() {
-        return x;
-    }
-    if digits > 0 && scaled >= 9_007_199_254_740_992.0 {
-        // When `|x| * 10^digits >= 2^53`, `ulp(x) > 10^-digits`, so rounding to `digits`
-        // decimal places changes `x` by strictly less than `0.5 * ulp(x)` and rounds back to `x`.
-        return x;
-    }
-    if digits > 0 && scaled >= 4_503_599_627_370_496.0 {
-        // `2^52 <= |x| * 10^digits < 2^53`: `magnitude * factor` loses sub-integer bits, so
-        // round only the fractional part (`< 1.0`, exact when scaled) and add back `trunc`.
-        let int_part = magnitude.trunc();
-        let frac = magnitude.fract();
-        let frac_scaled = frac * factor;
-        let frac_rounded = if frac_scaled.fract() == 0.5 {
-            if frac.mul_add(factor, -frac_scaled) < 0.0 {
-                frac_scaled.floor()
-            } else {
-                frac_scaled.ceil()
-            }
-        } else {
-            frac_scaled.round()
-        };
-        return (int_part.mul_add(factor, frac_rounded) / factor).copysign(x);
-    }
-    let rounded = if scaled.fract() == 0.5 {
-        let below = if digits > 0 {
-            magnitude.mul_add(factor, -scaled) < 0.
-        } else {
-            (-scaled).mul_add(factor, magnitude) < 0.
-        };
-        if below { scaled.floor() } else { scaled.ceil() }
-    } else {
-        scaled.round()
-    };
-    let result = if digits > 0 {
-        rounded / factor
-    } else {
-        rounded * factor
-    };
-    result.copysign(x)
 }
 
 enum RoundDigits {
@@ -299,13 +236,13 @@ pub(crate) fn eval_round(
                 })+
                 FlatVector::Float32 { values, .. } => {
                     let (values, nulls) = round_values(values.as_slice(), valid.as_ref(), &digits, |value, digits| {
-                        Ok((round_float(f64::from(value), digits) as f32).canonicalize_nan())
+                        Ok((round_f64(f64::from(value), digits) as f32).canonicalize_nan())
                     })?;
                     FlatVector::Float32 { values, nulls }
                 }
                 FlatVector::Float64 { values, .. } => {
                     let (values, nulls) = round_values(values.as_slice(), valid.as_ref(), &digits, |value, digits| {
-                        Ok(round_float(value, digits).canonicalize_nan())
+                        Ok(round_f64(value, digits).canonicalize_nan())
                     })?;
                     FlatVector::Float64 { values, nulls }
                 }
@@ -589,97 +526,46 @@ fn eval_float_predicate(
     }
 }
 
-#[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bb = s - a;
-    let err = (a - (s - bb)) + (b - bb);
-    (s, err)
-}
-
-#[inline]
-fn two_diff(a: f64, b: f64) -> (f64, f64) {
-    let s = a - b;
-    let bb = s - a;
-    let err = (a - (s - bb)) - (b + bb);
-    (s, err)
-}
-
-#[inline]
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    let err = a.mul_add(b, -p);
-    (p, err)
-}
-
-#[inline]
-fn dd_mul_nonneg_i64(a: (f64, f64), n: i64) -> (f64, f64) {
-    debug_assert!(n >= 0);
-    let n_hi = ((n >> 32) as f64) * 4_294_967_296.0;
-    let n_lo = (n as u32) as f64;
-    let (p1, e1) = two_prod(a.0, n_hi);
-    let (p2, e2) = two_prod(a.0, n_lo);
-    let (s1, s2) = two_sum(p1, p2);
-    let lo = e1 + e2 + s2 + a.1 * (n_hi + n_lo);
-    two_sum(s1, lo)
-}
-
-#[inline]
-fn dd_lt(a: (f64, f64), b: (f64, f64)) -> bool {
-    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
-}
-
-/// Computes bucket `k` in `1..=count` satisfying exact `(k - 1) * span <= d * count < k * span`
-/// where `d = num_a - num_b >= 0` and `span = span_a - span_b > d`.
-fn width_bucket_exact(
-    mut num_a: f64,
-    mut num_b: f64,
-    mut span_a: f64,
-    mut span_b: f64,
-    count: i64,
-) -> i64 {
-    if !(span_a - span_b).is_finite() {
-        num_a *= 0.5;
-        num_b *= 0.5;
-        span_a *= 0.5;
-        span_b *= 0.5;
-    }
-    let mut d = two_diff(num_a, num_b);
-    let mut span = two_diff(span_a, span_b);
-    // Normalize both `d` and `span` by exact powers of two so products with `count`
-    // (up to `i64::MAX`) never overflow `f64::MAX` or underflow into subnormals.
-    const POW2_NEG512: f64 = f64::from_bits(((1023i64 - 512) as u64) << 52);
-    const POW2_POS512: f64 = f64::from_bits(((1023i64 + 512) as u64) << 52);
-    while span.0 > 1e100 {
-        d.0 *= POW2_NEG512;
-        d.1 *= POW2_NEG512;
-        span.0 *= POW2_NEG512;
-        span.1 *= POW2_NEG512;
-    }
-    while span.0 > 0.0 && span.0 < 1e-100 {
-        d.0 *= POW2_POS512;
-        d.1 *= POW2_POS512;
-        span.0 *= POW2_POS512;
-        span.1 *= POW2_POS512;
-    }
-
-    let est = ((d.0 * (count as f64)) / span.0).floor();
-    let mut bucket = if !est.is_finite() || est >= (count as f64) {
-        count
-    } else if est <= 0.0 {
-        1
+// Use a floating estimate only to locate the boundary. Compare the original
+// operands in units of 2^-1074 so even a subnormal residual keeps its sign.
+fn width_bucket_exact(x: f64, start: f64, end: f64, count: i64) -> i64 {
+    let span = end - start;
+    let fraction = if span.is_finite() {
+        (x - start) / span
     } else {
-        (est as i64).saturating_add(1).clamp(1, count)
+        (x * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
     };
-
-    let lhs = dd_mul_nonneg_i64(d, count);
-    while bucket > 1 && dd_lt(lhs, dd_mul_nonneg_i64(span, bucket - 1)) {
-        bucket -= 1;
+    // Two differences, division, count conversion and multiplication each
+    // contribute at most one epsilon of the full range. Include rounding
+    // of both endpoints. Usually both fall in the same bucket.
+    let estimate = fraction * count as f64;
+    let error = 8.0 * f64::EPSILON * count as f64;
+    let mut low = (estimate - error).max(0.0) as i64;
+    let mut high = ((estimate + error) as i64).min(count - 1);
+    let before = |k: i64| {
+        let order = compare_float_sum(
+            [
+                (x, count as u128),
+                (-start, (count - k) as u128),
+                (-end, k as u128),
+            ],
+            0,
+        );
+        if start < end {
+            order.is_lt()
+        } else {
+            order.is_gt()
+        }
+    };
+    while low < high {
+        let mid = high - (high - low) / 2;
+        if before(mid) {
+            high = mid - 1;
+        } else {
+            low = mid;
+        }
     }
-    while bucket < count && !dd_lt(lhs, dd_mul_nonneg_i64(span, bucket)) {
-        bucket += 1;
-    }
-    bucket
+    low + 1
 }
 
 fn width_bucket_one(x: f64, b1: f64, b2: f64, count: i64) -> exn::Result<Int64, FunctionError> {
@@ -703,7 +589,7 @@ fn width_bucket_one(x: f64, b1: f64, b2: f64, count: i64) -> exn::Result<Int64, 
         if x < b1 {
             return Ok(Int64(0));
         }
-        Ok(Int64(width_bucket_exact(x, b1, b2, b1, count)))
+        Ok(Int64(width_bucket_exact(x, b1, b2, count)))
     } else {
         if x.is_nan() || x > b1 {
             return Ok(Int64(0));
@@ -714,7 +600,7 @@ fn width_bucket_one(x: f64, b1: f64, b2: f64, count: i64) -> exn::Result<Int64, 
                 .ok_or_else(|| FunctionError::overflow("WIDTH_BUCKET overflow"))?;
             return Ok(Int64(hi));
         }
-        Ok(Int64(width_bucket_exact(b1, x, b1, b2, count)))
+        Ok(Int64(width_bucket_exact(x, b1, b2, count)))
     }
 }
 

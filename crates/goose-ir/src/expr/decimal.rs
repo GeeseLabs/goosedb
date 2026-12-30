@@ -80,11 +80,27 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
     })
 }
 
+/// True division of two SQL integers, including mixed signed and unsigned widths.
+pub fn integer_division(a: i128, b: i128) -> Result<f64, IrError> {
+    if b == 0 {
+        return Err(IrError::division_by_zero("Division by zero"));
+    }
+    let divisor = u64::try_from(b.unsigned_abs())
+        .map_err(|_| IrError::overflow("Integer divisor exceeds UInt64"))?;
+    let quotient = goose_types::decimal::integer_ratio(a, divisor);
+    Ok(if b < 0 { -quotient } else { quotient })
+}
+
 pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<ScalarValue, IrError> {
     let dt = arithmetic_type(&a.data_type(), op, &b.data_type())
         .ok_or_else(|| IrError::type_mismatch("Incompatible decimal operands"))?;
     if a.is_null() || b.is_null() {
         return Ok(ScalarValue::Null(dt));
+    }
+    if op == BinaryOp::Div
+        && let (Some(x), Some(y)) = (a.as_integer(), b.as_integer())
+    {
+        return integer_division(x, y).map(ScalarValue::Float64);
     }
     if dt == DataType::Float64 {
         let (ScalarValue::Float64(x), ScalarValue::Float64(y)) = (a.cast_to(&dt)?, b.cast_to(&dt)?)

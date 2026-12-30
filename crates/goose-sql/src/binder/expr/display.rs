@@ -214,6 +214,15 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
             }
             UnaryOperator::Minus => {
                 out.push('-');
+                if matches!(
+                    expr.kind,
+                    ExprKind::UnaryOp {
+                        op: UnaryOperator::Minus,
+                        ..
+                    }
+                ) {
+                    out.push(' ');
+                }
                 write_expr(out, expr)?;
             }
             UnaryOperator::BitwiseNot => {
@@ -635,13 +644,6 @@ fn write_null_treatment(out: &mut String, nt: &NullTreatment) {
 
 fn write_data_type(out: &mut String, dt: &ast::DataType) {
     let _ = write!(out, "{dt}");
-    if let Some(with_tz) = dt.time_zone {
-        out.push_str(if with_tz {
-            " WITH TIME ZONE"
-        } else {
-            " WITHOUT TIME ZONE"
-        });
-    }
 }
 
 fn binary_op_str(op: BinaryOperator) -> &'static str {

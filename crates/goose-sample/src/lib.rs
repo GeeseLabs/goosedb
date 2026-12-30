@@ -19,6 +19,7 @@ mod tpch;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use exn::Result;
 use goose_ir::DataType;
@@ -52,8 +53,22 @@ const STAGE_HEADER_LEN: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum SampleStagePayload {
-    Sample(SampleStageScan),
+    Sample {
+        #[serde(flatten)]
+        scan: SampleStageScan,
+        // Keep the numeric field for older readers. JSON float parsing can round by one ULP.
+        scale_factor_bits: Option<u64>,
+    },
     SampleMetadata(SampleMetadataStageScan),
+}
+
+impl SampleStagePayload {
+    fn sample(scan: SampleStageScan) -> Self {
+        Self::Sample {
+            scale_factor_bits: Some(scan.scale_factor.to_bits()),
+            scan,
+        }
+    }
 }
 
 fn encode_sample_stage_scan(payload: &SampleStagePayload) -> Result<Vec<u8>, IoError> {
@@ -90,7 +105,13 @@ pub fn decode_stage_source_body(name: &str, body: &[u8]) -> Result<Arc<dyn Table
         )))
     })?;
     match payload {
-        SampleStagePayload::Sample(scan) => {
+        SampleStagePayload::Sample {
+            mut scan,
+            scale_factor_bits,
+        } => {
+            if let Some(bits) = scale_factor_bits {
+                scan.scale_factor = f64::from_bits(bits);
+            }
             Ok(Arc::new(SampleTableSource::from_stage(name, scan)?))
         }
         SampleStagePayload::SampleMetadata(scan) => {
@@ -703,13 +724,17 @@ fn read_sample(
         .max(1)
         .min((max_window_bytes / schema.nominal_row_bytes()).max(1));
     let budget = ScanByteBudget::current();
+    let cancelled = budget.read_cancellation();
     let deadline = QueryDeadline::current();
     for offset in (0..morsel.len).step_by(size) {
         if deadline.remaining_ms() == Some(0) {
             exn::bail!(IoError::new(
-                ErrorCode::Cancelled,
+                ErrorCode::Timeout,
                 "Sample scan deadline exceeded"
             ));
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            exn::bail!(IoError::new(ErrorCode::Cancelled, "Sample scan cancelled"));
         }
         let len = size.min(morsel.len - offset);
         let start = morsel.offset + offset as u64;
@@ -818,7 +843,7 @@ macro_rules! sample_source {
     };
 }
 
-sample_source!(SampleTableSource, Sample);
+sample_source!(SampleTableSource, sample);
 sample_source!(SampleMetadataSource, SampleMetadata);
 
 #[doc(hidden)]

@@ -67,6 +67,7 @@ enum Token {
     Directive(char),
 }
 
+#[derive(Clone)]
 struct Format<'a> {
     source: Chars<'a>,
     expanded: Chars<'static>,
@@ -310,7 +311,18 @@ pub(super) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<Tim
                 if negative || (style == FormatStyle::Posix && text.starts_with('+')) {
                     text = &text[1..];
                 }
-                let year = number(&mut text, 4, 4)?.0 as i32;
+                // Timestamp years need up to six digits. Keep compact %Y%m%d unambiguous.
+                let delimited = match fmt.clone().token() {
+                    None => true,
+                    Some(Token::Literal(c)) => !c.is_ascii_digit(),
+                    Some(Token::Directive(c)) => matches!(c, 'a' | 'A' | 'b' | 'B' | 'h' | 'p'),
+                };
+                let width = if style == FormatStyle::Posix && delimited {
+                    6
+                } else {
+                    4
+                };
+                let year = number(&mut text, 4, width)?.0 as i32;
                 set(&mut parts.year, if negative { -year } else { year })?;
             }
             'y' => {
@@ -324,6 +336,17 @@ pub(super) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<Tim
                     &mut parts.year,
                     year + if year >= cutoff { 1900 } else { 2000 },
                 )?;
+            }
+            'a' => set(&mut parts.weekday, name(&mut text, &DAY_SHORT)?)?,
+            'b' => set(&mut parts.month, name(&mut text, &MONTH_SHORT)?)?,
+            'A' if style == FormatStyle::Posix => {
+                set(&mut parts.weekday, name(&mut text, &DAY_LONG)?)?
+            }
+            'B' if style == FormatStyle::Posix => {
+                set(&mut parts.month, name(&mut text, &MONTH_LONG)?)?
+            }
+            'h' if style == FormatStyle::Posix => {
+                set(&mut parts.month, name(&mut text, &MONTH_SHORT)?)?
             }
             'm' => set(&mut parts.month, component(&mut text, 2, 1, 12)?)?,
             'd' | 'e' => {
@@ -391,9 +414,7 @@ fn parse_date_part(directive: char, text: &mut &str, parts: &mut Parts) -> Optio
         'h' | 'l' => set(&mut parts.hour12, component(text, 2, 1, 12)?),
         'i' => set(&mut parts.minute, component(text, 2, 0, 59)?),
         's' => set(&mut parts.second, component(text, 2, 0, 59)?),
-        'b' => set(&mut parts.month, name(text, &MONTH_SHORT)?),
         'M' => set(&mut parts.month, name(text, &MONTH_LONG)?),
-        'a' => set(&mut parts.weekday, name(text, &DAY_SHORT)?),
         'W' => set(&mut parts.weekday, name(text, &DAY_LONG)?),
         'x' => set(&mut parts.iso_year, number(text, 4, 4)?.0 as i32),
         'v' => set(&mut parts.iso_week, component(text, 2, 1, 53)?),

@@ -219,10 +219,16 @@ type RelationSuffix = Box<dyn FnOnce(TableFactor) -> TableFactor>;
 fn pivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
     let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(order,true)}.map(|(_, _, v)| v);
     let any = rule! {"ANY" ~ #order?}.map(|(_, o)| PivotValueSource::Any(o.unwrap_or_default()));
-    let sub = rule! {&#query_start ~ ^#query}.map(|(_, q)| PivotValueSource::Subquery(Box::new(q)));
-    let list = comma1(aliased_expr, true).map(PivotValueSource::List);
-    let key = production(|p| p.subexpr(Precedence::Comparison));
-    let values = rule! {"IN" ~ ^"(" ~ ^(#any | #sub | #list) ~ ^")"}.map(|(_, _, v, _)| v);
+    let sub_or_list = production(|p| {
+        if super::pratt::starts_with_query(*p) {
+            Ok(PivotValueSource::Subquery(Box::new(p.accept(query)?)))
+        } else {
+            p.accept(comma1(aliased_expr, true))
+                .map(PivotValueSource::List)
+        }
+    });
+    let key = production(|p| p.subexpr(Precedence::Predicate));
+    let values = rule! {"IN" ~ ^"(" ~ ^(#any | #sub_or_list) ~ ^")"}.map(|(_, _, v, _)| v);
     let (rest, (_, _, aggregate_functions, _, value, value_source, _, alias)) = rule! {
         "PIVOT" ~ ^"(" ~ ^#comma1(aliased_expr,true) ~ ^"FOR" ~ ^#key ~ ^#values ~ ^")" ~ #opt_alias
     }

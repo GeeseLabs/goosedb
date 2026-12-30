@@ -320,6 +320,23 @@ fn check_through_variant(value: &ScalarValue, target: &DataType) {
 }
 
 #[test]
+fn binary_float_decimal_coefficients_match_across_encodings() {
+    for (value, scale, expected) in [
+        (ScalarValue::Float64(2f64.powi(63)), 0, 1i128 << 63),
+        (ScalarValue::Float32(0.1), 18, 100_000_001_490_116_119),
+        (ScalarValue::Float64(-2.675), 2, -267),
+    ] {
+        let target = DataType::Decimal(38, scale);
+        assert_eq!(
+            value.cast_to(&target),
+            Ok(ScalarValue::Decimal128(expected, 38, scale))
+        );
+        check_vectors(&value, &target);
+        check_through_variant(&value, &target);
+    }
+}
+
+#[test]
 fn every_type_pair_agrees_across_scalars_vectors_and_variants() {
     let types = types();
     let mut supported = 0;

@@ -12,14 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+
 use goose_common::ErrorCode;
 use goose_common::IrError;
+use goose_types::DataType;
 use goose_types::decimal::parse_coefficient;
 use goose_value::ScalarValue;
 use goose_value::decimal::parse;
 
 fn max_coefficient(precision: u32) -> i128 {
     10i128.pow(precision) - 1
+}
+
+#[test]
+fn signed_scale_scalars_preserve_value_and_order() {
+    let scaled = ScalarValue::Decimal128(5, 10, -2);
+    assert_eq!(scaled.to_string(), "500");
+    assert_eq!(scaled, ScalarValue::Decimal128(5000, 10, 1));
+    assert_eq!(
+        scaled.cast_to(&DataType::Int64),
+        Ok(ScalarValue::Int64(500))
+    );
+    let tiny = ScalarValue::Decimal128(1, 10, i8::MAX);
+    let huge = ScalarValue::Decimal128(1, 10, i8::MIN);
+    assert!(tiny < scaled && scaled < huge);
+    assert_eq!(tiny.cast_to(&DataType::Int64), Ok(ScalarValue::Int64(0)));
+    assert!(matches!(
+        huge.cast_to(&DataType::Int64),
+        Err(IrError::Overflow(_))
+    ));
+    let hash = |v: ScalarValue| {
+        let mut state = DefaultHasher::new();
+        v.hash(&mut state);
+        state.finish()
+    };
+    assert_eq!(hash(huge), hash(ScalarValue::Decimal128(10, 10, -127)));
 }
 
 #[test]

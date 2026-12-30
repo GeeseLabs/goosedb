@@ -194,37 +194,26 @@ pub(super) fn scalar_round(
     else {
         unreachable!("numeric ROUND input");
     };
-    let magnitude = value.abs();
-    // NaN and infinities round to themselves at every precision.
-    let result = if digits > 308 || !value.is_finite() {
-        magnitude
+    // A binary64 has at most 768 significant decimal digits (53 bits times 5^1074).
+    // Inspect the full expansion independently of the binary scaling kernel.
+    let result = if digits > 323 || !value.is_finite() || value == 0.0 {
+        value
     } else if digits < -308 {
         0.0
     } else {
-        let factor = 10f64.powi(digits.unsigned_abs() as i32);
-        let scaled = if digits >= 0 {
-            magnitude * factor
+        let exact = format!("{:.768e}", value.abs());
+        let (mantissa, exponent) = exact.split_once('e').unwrap();
+        let keep = exponent.parse::<i64>().unwrap() + digits + 1;
+        if keep < 0 {
+            0.0
+        } else if keep > 17 {
+            value
         } else {
-            magnitude / factor
-        };
-        if !scaled.is_finite() {
-            magnitude
-        } else {
-            let floor = scaled.floor();
-            let half = floor + 0.5;
-            let up = if scaled != half {
-                scaled > half
-            } else if digits >= 0 {
-                magnitude.mul_add(factor, -half) >= 0.0
-            } else {
-                (-half).mul_add(factor, magnitude) >= 0.0
-            };
-            let rounded = floor + f64::from(u8::from(up));
-            if digits >= 0 {
-                rounded / factor
-            } else {
-                rounded * factor
-            }
+            let digits_only = mantissa.replace('.', "");
+            let (head, tail) = digits_only.split_at(keep as usize);
+            let coefficient =
+                head.parse::<u64>().unwrap_or(0) + u64::from(tail.as_bytes()[0] >= b'5');
+            format!("{coefficient}e{}", -digits).parse().unwrap()
         }
     };
     ScalarValue::Float64(result.copysign(value))

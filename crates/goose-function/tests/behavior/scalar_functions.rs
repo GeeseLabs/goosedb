@@ -555,6 +555,10 @@ fn xxhash64_normalizes_equal_decimals_and_constant_fast_paths_respect_active_mas
 fn round_large_float_and_width_bucket_exact_boundary_regressions() {
     // Large exact integer floats must not lose low significand bits when scaled by 10^digits.
     for (val, digits, expected) in [
+        (f64::MAX, -6, f64::MAX),
+        (1e-310, 309, 0.0),
+        (1.6e-310, 310, 2e-310),
+        (f64::from_bits(1), 323, 0.0),
         (9_007_199_254_740_991.0f64, 1i64, 9_007_199_254_740_991.0f64),
         (-9_007_199_254_740_991.0, 2, -9_007_199_254_740_991.0),
         (4_503_599_627_370_496.0, 3, 4_503_599_627_370_496.0),
@@ -577,6 +581,25 @@ fn round_large_float_and_width_bucket_exact_boundary_regressions() {
         &DataType::Float64,
     );
     assert!(matches!(neg_zero, ScalarValue::Float64(f) if f == 0.0 && f.is_sign_negative()));
+
+    for (x, bound, expected) in [
+        (-1e-300, 1e200, 1),
+        (-f64::from_bits(1), f64::MAX, 1),
+        (0.0, f64::MAX, 2),
+    ] {
+        for sign in [1.0, -1.0] {
+            let args = [
+                ScalarValue::Float64(sign * x),
+                ScalarValue::Float64(-sign * bound),
+                ScalarValue::Float64(sign * bound),
+                ScalarValue::Int64(2),
+            ];
+            assert_eq!(
+                eval1(ScalarFunc::WidthBucket, &args, &DataType::Int64),
+                ScalarValue::Int64(expected)
+            );
+        }
+    }
 
     // Exact WIDTH_BUCKET boundaries (ascending & descending) must never fall off by one due
     // to intermediate division rounding (`(29.0 / 100.0) * 100.0 == 28.999999999999996`).

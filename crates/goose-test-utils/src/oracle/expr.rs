@@ -245,6 +245,13 @@ fn scalar_binary(
         return Ok(ScalarValue::Null(dt));
     }
     if op == Div
+        && let (Some(a), Some(b)) = (left.as_integer(), right.as_integer())
+    {
+        return goose_ir::decimal::integer_division(a, b)
+            .map(ScalarValue::Float64)
+            .map_err(TestUtilError::from_ir);
+    }
+    if op == Div
         && goose_ir::decimal::coefficient(left).is_some()
         && goose_ir::decimal::coefficient(right).is_some_and(|(c, _)| c == 0)
     {

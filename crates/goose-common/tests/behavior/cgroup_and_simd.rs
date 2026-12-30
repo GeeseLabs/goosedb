@@ -133,6 +133,52 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
 }
 
 #[test]
+fn cgroup_v1_bind_mount_observes_hidden_ancestor_limits() {
+    let unlimited = 1_u64 << 60;
+    for (local, inherited, expected) in [
+        (unlimited, 4096, Some(4096)),
+        (8192, 4096, Some(4096)),
+        (2048, 4096, Some(2048)),
+        (unlimited, unlimited, None),
+    ] {
+        let ctx = GlobalContext::isolated()
+            .host_file("/proc/self/cgroup", b"3:memory:/parent/leaf\n".to_vec())
+            .host_file(
+                "/proc/self/mountinfo",
+                b"31 22 0:28 /parent/leaf /mem rw - cgroup cgroup rw,memory\n".to_vec(),
+            )
+            .host_file("/mem/tasks", self_pid_bytes())
+            .host_file("/mem/memory.limit_in_bytes", local.to_string().into_bytes())
+            .host_file(
+                "/mem/memory.stat",
+                format!("cache 1\nhierarchical_memory_limit {inherited}\ntotal_rss 2\n")
+                    .into_bytes(),
+            )
+            .build();
+        assert_eq!(ctx.cgroup_memory_limit_bytes(), expected);
+    }
+}
+
+#[test]
+fn cgroup_namespace_path_can_repeat_mount_root_and_contain_spaces() {
+    let ctx = GlobalContext::isolated()
+        .parallelism(8)
+        .host_file("/proc/self/cgroup", b"0::/team/ job \r\n".to_vec())
+        .host_file(
+            "/proc/self/mountinfo",
+            b"29 22 0:26 /team /cg rw - cgroup2 cgroup2 rw\n".to_vec(),
+        )
+        .host_file("/cg/ job /cgroup.procs", b"0\n".to_vec())
+        .host_file("/cg/ job /memory.max", b"1\n".to_vec())
+        .host_file("/cg/team/ job /cgroup.procs", self_pid_bytes())
+        .host_file("/cg/team/ job /memory.max", b"4096\n".to_vec())
+        .host_file("/cg/team/ job /cpu.max", b"200000 100000\n".to_vec())
+        .build();
+    assert_eq!(ctx.cgroup_memory_limit_bytes(), Some(4096));
+    assert_eq!(ctx.available_parallelism(), 2);
+}
+
+#[test]
 fn cgroup_mountinfo_root_stripping_threaded_and_foreign_rejection() {
     let pid = self_pid_bytes();
 

@@ -210,8 +210,7 @@ fn parse_proc_mountinfo_cgroups(raw: &str) -> CgroupMounts {
 }
 
 fn split_cgroup_segments(path: &str) -> Vec<&str> {
-    path.trim()
-        .split('/')
+    path.split('/')
         .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
         .collect()
 }
@@ -239,19 +238,20 @@ fn cgroup_ancestor_dirs_from_segments(mount_point: &str, rel_parts: &[&str]) -> 
 fn candidate_cgroup_ancestors(mount: &CgroupMount, rel: &str) -> Vec<Vec<PathBuf>> {
     let root_parts = split_cgroup_segments(&mount.mount_root);
     let rel_parts = split_cgroup_segments(rel);
-    if rel_parts.starts_with(&root_parts) {
-        vec![cgroup_ancestor_dirs_from_segments(
+    let mut candidates = Vec::new();
+    if let Some(stripped) = rel_parts.strip_prefix(root_parts.as_slice()) {
+        candidates.push(cgroup_ancestor_dirs_from_segments(
             &mount.mount_point,
-            &rel_parts[root_parts.len()..],
-        )]
-    } else if !root_parts.is_empty() {
-        vec![cgroup_ancestor_dirs_from_segments(
+            stripped,
+        ));
+    }
+    if !root_parts.is_empty() {
+        candidates.push(cgroup_ancestor_dirs_from_segments(
             &mount.mount_point,
             &rel_parts,
-        )]
-    } else {
-        Vec::new()
+        ));
     }
+    candidates
 }
 
 /// Parses `/proc/self/cgroup` into `(v2_unified_rel, v1_memory_rel, v1_cpu_rel)`.
@@ -270,13 +270,14 @@ fn parse_proc_cgroup_paths(raw: &str) -> (Option<String>, Option<String>, Option
         let Some(path) = fields.next() else {
             continue;
         };
+        let path = path.trim_end_matches('\r');
         if id == "0" && controllers.is_empty() {
-            v2 = Some(path.trim().to_owned());
+            v2 = Some(path.to_owned());
         } else {
             for ctrl in controllers.split(',') {
                 match ctrl {
-                    "memory" => v1_mem = Some(path.trim().to_owned()),
-                    "cpu" => v1_cpu = Some(path.trim().to_owned()),
+                    "memory" => v1_mem = Some(path.to_owned()),
+                    "cpu" => v1_cpu = Some(path.to_owned()),
                     _ => {}
                 }
             }
@@ -893,9 +894,21 @@ impl GlobalContext {
                     .and_then(|raw| parse_cgroup_limit(&raw))
             },
             |dir| {
-                self.read_host_to_string(dir.join("memory.limit_in_bytes"))
+                let local = self
+                    .read_host_to_string(dir.join("memory.limit_in_bytes"))
                     .ok()
-                    .and_then(|raw| parse_cgroup_limit(&raw))
+                    .and_then(|raw| parse_cgroup_limit(&raw));
+                // A bind mount can hide the ancestor that enforces the effective limit.
+                let inherited = self
+                    .read_host_to_string(dir.join("memory.stat"))
+                    .ok()
+                    .and_then(|raw| {
+                        raw.lines()
+                            .filter_map(|line| line.split_once(char::is_whitespace))
+                            .find(|(key, _)| *key == "hierarchical_memory_limit")
+                            .and_then(|(_, value)| parse_cgroup_limit(value))
+                    });
+                local.into_iter().chain(inherited).min()
             },
         )
     }

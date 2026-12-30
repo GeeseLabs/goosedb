@@ -28,6 +28,7 @@ use super::input::token_if;
 use super::input::token_map;
 use super::name;
 use super::name_token;
+use super::pratt;
 use super::pratt::Precedence;
 use super::query;
 use crate::ast::CaseWhen;
@@ -119,17 +120,9 @@ fn orders(i: Grammar<'_>) -> Parsed<'_, Vec<OrderByExpr>> {
 
 fn unary(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let query = query::query;
-    let exists = rule! {"NOT"? ~ "EXISTS" ~ ^"(" ~ ^#query ~ ^")"}.map(|(not, _, _, q, _)| {
-        ExprKind::Exists {
-            subquery: Box::new(q),
-            negated: not.is_some(),
-        }
-    });
-    let logical = rule! {"NOT" ~ ^#production(|p|p.subexpr(Precedence::And))}.map(|(_, v)| {
-        ExprKind::UnaryOp {
-            op: UnaryOperator::Not,
-            expr: Box::new(v),
-        }
+    let exists = rule! {"EXISTS" ~ ^"(" ~ ^#query ~ ^")"}.map(|(_, _, q, _)| ExprKind::Exists {
+        subquery: Box::new(q),
+        negated: false,
     });
     let math =
         rule! {("~"|"-"|"+") ~ ^#production(|p|p.subexpr(Precedence::Prefix))}.map(|(t, v)| {
@@ -142,25 +135,25 @@ fn unary(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
                 expr: Box::new(v),
             }
         });
-    rule! {#exists | #logical | #math}.parse(i)
+    rule! {#exists | #math}.parse(i)
 }
 fn parenthesized(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    let query = query::query;
-    let nested_query = rule! {&("SELECT" | "WITH" | "VALUES" | "FROM") ~ ^#query}
-        .map(|(_, q)| ExprKind::Subquery(Box::new(q)));
-    let tuple = comma1(expr, true).map(|mut v| {
-        if v.len() == 1 {
-            ExprKind::Nested(Box::new(v.pop().unwrap()))
+    let inner = production(|p| {
+        if pratt::starts_with_query(*p) {
+            Ok(ExprKind::Subquery(Box::new(p.accept(query::query)?)))
         } else {
-            ExprKind::Tuple(v)
+            let mut v = p.accept(comma1(expr, true))?;
+            Ok(if v.len() == 1 {
+                ExprKind::Nested(Box::new(v.pop().unwrap()))
+            } else {
+                ExprKind::Tuple(v)
+            })
         }
     });
-    rule! {"(" ~ ^(#nested_query | #tuple) ~ ^")"}
-        .map(|(_, v, _)| v)
-        .parse(i)
+    rule! {"(" ~ ^#inner ~ ^")"}.map(|(_, v, _)| v).parse(i)
 }
 fn special_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    let needle = production(|p| p.subexpr(Precedence::Comparison));
+    let needle = production(|p| p.subexpr(Precedence::Predicate));
     let position = rule! {"POSITION" ~ "(" ~ ^#needle ~ ^"IN" ~ ^#boxed ~ ^")"}.map(
         |(_, _, needle, _, haystack, _)| ExprKind::Position {
             expr: Box::new(needle),
@@ -384,7 +377,7 @@ pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
             "CAST" | "TRY_CAST" => cast_expr,
             "INTERVAL" => interval,
             "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" => temporal,
-            "NOT" | "EXISTS" => unary,
+            "EXISTS" => unary,
             "POSITION" | "FLOOR" | "CEIL" | "EXTRACT" | "SUBSTRING" | "SUBSTR" | "TRIM" => special,
             "X" => hex,
             "ARRAY" => named_array,

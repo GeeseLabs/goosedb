@@ -272,8 +272,8 @@ impl ScalarValue {
                 } else {
                     match val {
                         Self::Utf8(text) => crate::decimal::parse(text, *p, *s),
-                        Self::Float32(f) => crate::decimal::parse(&f.to_string(), *p, *s),
-                        Self::Float64(f) => crate::decimal::parse(&f.to_string(), *p, *s),
+                        Self::Float32(f) => crate::decimal::float(f64::from(*f), *p, *s),
+                        Self::Float64(f) => crate::decimal::float(*f, *p, *s),
                         _ => Err(IrError::type_mismatch(format!(
                             "Unsupported cast from {:?} to {:?}",
                             val.data_type(),
@@ -802,7 +802,7 @@ pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<Scal
                 VariantRef::Int(i) => (i128::from(i), 0),
                 VariantRef::UInt(u) => (i128::from(u), 0),
                 VariantRef::Decimal(d, ds) => (d, ds),
-                VariantRef::Float(f) => return crate::decimal::parse(&f.to_string(), *p, *s),
+                VariantRef::Float(f) => return crate::decimal::float(f, *p, *s),
                 VariantRef::String(st) => return crate::decimal::parse(st, *p, *s),
                 ref other => return Err(mismatch(other, &format_args!("Decimal({p},{s})"))),
             };

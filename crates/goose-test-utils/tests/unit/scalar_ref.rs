@@ -1098,9 +1098,9 @@ fn binder_argument_types_of_modeled_functions_have_a_reference() {
 
 #[test]
 fn existing_rounding_reference_matches_the_registry() {
-    for value in numbers() {
+    for value in numbers().into_iter().chain([f(1e-310), f(2.675)]) {
         check(ScalarFunc::Round, std::slice::from_ref(&value));
-        for digits in [i64::MIN, -400, -2, 0, 1, 3, 400, i64::MAX] {
+        for digits in [i64::MIN, -400, -6, -2, 0, 1, 2, 3, 309, 323, 400, i64::MAX] {
             check(ScalarFunc::Round, &[value.clone(), i(digits)]);
         }
     }
