@@ -118,6 +118,14 @@ impl MemoryPool {
         self.host.as_ref()
     }
 
+    /// Returns the pool's explicitly bound host context, or resolves the current thread's
+    /// host context when no explicit host was bound.
+    pub(crate) fn resolve_host(pool: Option<&Arc<Self>>) -> Arc<goose_ir::GlobalContext> {
+        pool.and_then(|p| p.host.as_ref())
+            .cloned()
+            .unwrap_or_else(goose_ir::GlobalContext::current)
+    }
+
     pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
         Self::with_container(
             limit_bytes,

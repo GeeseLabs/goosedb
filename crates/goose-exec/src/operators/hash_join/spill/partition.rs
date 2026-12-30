@@ -344,9 +344,7 @@ pub fn execute_single_partition_with_facts(
             drop(build_reader);
             #[cfg(feature = "test-utils")]
             if depth >= 1 {
-                params
-                    .host
-                    .service_or_init(crate::ExecGlobalContext::for_host)
+                crate::ExecGlobalContext::of(&params.host)
                     .level2_in_memory_joins
                     .fetch_add(1, Ordering::Relaxed);
             }

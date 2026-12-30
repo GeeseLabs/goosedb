@@ -1269,9 +1269,10 @@ fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
         metrics: OperatorMetrics::new_arc(),
         spill_runtime: spill_rt,
     };
+    let host = goose_ir::GlobalContext::current();
     let params = GraceJoinParams {
         plan: &source,
-        host: goose_ir::GlobalContext::current(),
+        host: Arc::clone(&host),
         batch_size: 256,
         drivers: 1,
         memory_pool: Some(Arc::clone(&pool)),
@@ -1280,7 +1281,7 @@ fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
         fast_paths: &FastPathSwitches::default(),
     };
 
-    reset_level2_in_memory_join_count();
+    reset_level2_in_memory_join_count(&host);
     let mut matched_rows = 0usize;
     execute_single_partition(
         Some(build_reader),
@@ -1297,9 +1298,9 @@ fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
 
     assert_eq!(matched_rows, probe_rows);
     assert!(
-        level2_in_memory_join_count() >= 2,
+        level2_in_memory_join_count(&host) >= 2,
         "uniform Level-1 overflow must execute Level-2 sub-partitions in memory (got {} Level-2 in-memory joins)",
-        level2_in_memory_join_count()
+        level2_in_memory_join_count(&host)
     );
     assert_eq!(pool.reserved_bytes(), 0);
 }

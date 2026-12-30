@@ -258,10 +258,7 @@ impl HashJoinTable {
                 "Scalar and mark joins require the subquery join executor",
             )));
         }
-        let host = memory_pool
-            .as_ref()
-            .and_then(|p| p.host().cloned())
-            .unwrap_or_else(goose_ir::GlobalContext::current);
+        let host = MemoryPool::resolve_host(memory_pool.as_ref());
         let rf_memory_budget = rf_memory_budget_for_host(memory_pool.as_ref(), &host);
         let max_direct_bytes = direct_memory_budget_for_host(memory_pool.as_ref(), &host);
         let flow_build_bytes = if crate::flow::is_active() {

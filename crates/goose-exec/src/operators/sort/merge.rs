@@ -383,15 +383,7 @@ pub fn merge_layout(
     batch_size: usize,
     pool: Option<&Arc<MemoryPool>>,
 ) -> (usize, usize) {
-    match pool.and_then(|p| p.host()) {
-        Some(host) => merge_layout_for_host(schema, batch_size, pool, host),
-        None => merge_layout_for_host(
-            schema,
-            batch_size,
-            pool,
-            &goose_ir::GlobalContext::current(),
-        ),
-    }
+    merge_layout_for_host(schema, batch_size, pool, &MemoryPool::resolve_host(pool))
 }
 
 pub(crate) fn merge_layout_for_host(

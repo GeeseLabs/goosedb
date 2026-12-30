@@ -397,11 +397,7 @@ pub fn finish_kway_merge(
     t0: Instant,
     output: SortOutput,
 ) -> exn::Result<BatchStream, ExecError> {
-    let host = params
-        .memory_pool
-        .as_ref()
-        .and_then(|p| p.host().cloned())
-        .unwrap_or_else(goose_ir::GlobalContext::current);
+    let host = MemoryPool::resolve_host(params.memory_pool.as_ref());
     // Size cursors from real frames, including decompression scratch. Leave
     // half the available pool for key evaluation, output and downstream writers.
     let mut fan = merge_layout_for_host(

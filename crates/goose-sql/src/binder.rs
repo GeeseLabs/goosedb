@@ -459,6 +459,13 @@ pub trait SchemaProvider {
         false
     }
 
+    /// Wall clock supplying the statement timestamp for `CURRENT_TIMESTAMP`, `CURRENT_DATE`,
+    /// and `NOW()`. Providers bound to an explicit [`goose_ir::GlobalContext`] should override
+    /// this to read that host directly instead of ambient thread-local state.
+    fn statement_time(&self) -> std::time::SystemTime {
+        goose_ir::GlobalContext::current().now_system_time()
+    }
+
     /// Effective statement timeout ceiling in milliseconds, if active.
     fn session_timeout_ms(&self) -> Option<u64> {
         None
@@ -631,6 +638,7 @@ pub struct SqlBinder<'a> {
     outer_scopes: Vec<BindScope>,
     explain_only: bool,
     sample_fallback_dataset: Option<String>,
+    explicit_statement_time: Option<std::time::SystemTime>,
     statement_time: std::rc::Rc<std::cell::Cell<Option<i64>>>,
     folded_relation: std::rc::Rc<std::cell::Cell<bool>>,
     session_dependent: std::rc::Rc<std::cell::Cell<bool>>,
@@ -651,6 +659,7 @@ impl<'a> SqlBinder<'a> {
             outer_scopes: Vec::new(),
             explain_only: false,
             sample_fallback_dataset: None,
+            explicit_statement_time: None,
             views: Default::default(),
             statement_time: Default::default(),
             folded_relation: Default::default(),
@@ -667,6 +676,13 @@ impl<'a> SqlBinder<'a> {
         params: &'a std::collections::HashMap<&'a str, &'a ScalarValue>,
     ) -> Self {
         self.params = Some(params);
+        self
+    }
+
+    /// Pin an explicit wall-clock timestamp for `CURRENT_TIMESTAMP`, `CURRENT_DATE`, and
+    /// `NOW()` on this binder without consulting `SchemaProvider::statement_time`.
+    pub fn with_statement_time(mut self, time: std::time::SystemTime) -> Self {
+        self.explicit_statement_time = Some(time);
         self
     }
 
@@ -723,6 +739,7 @@ impl<'a> SqlBinder<'a> {
             outer_scopes: self.outer_scopes.clone(),
             explain_only: self.explain_only,
             sample_fallback_dataset: self.sample_fallback_dataset.clone(),
+            explicit_statement_time: self.explicit_statement_time,
             views: self.views.clone(),
             statement_time: std::rc::Rc::clone(&self.statement_time),
             folded_relation: self.folded_relation.clone(),
@@ -767,6 +784,7 @@ impl<'a> SqlBinder<'a> {
         provider: &dyn SchemaProvider,
     ) -> exn::Result<SqlStatement, SqlError> {
         let mut binder = SqlBinder::new(provider);
+        binder.explicit_statement_time = self.explicit_statement_time;
         binder.statement_time = self.statement_time.clone();
         binder.folded_relation = self.folded_relation.clone();
         binder.session_dependent = self.session_dependent.clone();
