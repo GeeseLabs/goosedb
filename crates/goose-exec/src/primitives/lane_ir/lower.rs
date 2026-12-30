@@ -388,7 +388,21 @@ impl LaneLowerer {
     #[cfg(feature = "test-utils")]
     pub fn lower_expr(&mut self, expr: &Expr, schema: &Schema) -> Option<LoweredVal> {
         let program = ExprCompiler::compile_one(expr, schema, None).ok()?;
-        self.lower_single(program.block_for_schema(schema)?)
+        self.lower_checked(schema, None, &program)
+    }
+
+    /// Lower an already bound filter and single output without timing type checking.
+    #[cfg(feature = "test-utils")]
+    pub fn lower_checked(
+        &mut self,
+        schema: &Schema,
+        filter: Option<&CompiledProgram>,
+        output: &CompiledProgram,
+    ) -> Option<LoweredVal> {
+        if let Some(predicate) = filter {
+            self.lower_bound_filter(predicate, schema)?;
+        }
+        self.lower_single(output.block_for_schema(schema)?)
     }
 
     fn lower_single(&mut self, block: &DagBlock) -> Option<LoweredVal> {
