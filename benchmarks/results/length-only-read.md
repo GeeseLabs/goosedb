@@ -42,6 +42,41 @@ Referer is still needed for the regex, so length pushdown intentionally does not
 
 All 22 queries produce identical results. Timings are within ±7% run-to-run noise (e.g. Q01 264→275 ms, Q05 322→345 ms, Q09 505→476 ms, Q10 396→353 ms); no systematic regression.
 
+## TPC-H SF100 (`.goose`, 8 threads, 2026-12-31)
+
+Dataset: existing standard TPC-H SF100 Parquet (`/DATA/disk1/jaysonhuang/tpch/sf100/parquet`, verified row counts: lineitem 600,037,902 rows) converted to `.goose` at `/DATA/disk1/jaysonhuang/projects/db/tpch-sf100/` (~27 GB). Both binaries read the same new-format files; page cache was warmed before the run. Baseline (`/tmp/goose-baseline`) and new (`/tmp/goose-length-only`, branch HEAD `2870cf2f`) ran 3 interleaved rounds per query; values below are medians.
+
+| Query | Baseline (ms) | New (ms) | Change |
+| --- | ---: | ---: | ---: |
+| Q01 | 2576.5 | 2467.6 | -4.2% |
+| Q02 | 258.7 | 253.4 | -2.0% |
+| Q03 | 1732.1 | 1698.7 | -1.9% |
+| Q04 | 1734.1 | 1716.4 | -1.0% |
+| Q05 | 3378.1 | 3224.0 | -4.6% |
+| Q06 | 680.4 | 687.9 | +1.1% |
+| Q07 | 2380.7 | 2368.2 | -0.5% |
+| Q08 | 1865.8 | 1843.2 | -1.2% |
+| Q09 | 5518.5 | 5580.8 | +1.1% |
+| Q10 | 3658.1 | 3617.1 | -1.1% |
+| Q11 | 185.1 | 186.8 | +1.0% |
+| Q12 | 1775.1 | 1758.1 | -1.0% |
+| Q13 | 3701.4 | 3787.1 | +2.3% |
+| Q14 | 1016.3 | 1058.4 | +4.1% |
+| Q15 | 833.5 | 835.2 | +0.2% |
+| Q16 | 835.6 | 815.9 | -2.4% |
+| Q17 | 1283.5 | 1270.0 | -1.1% |
+| Q18 | 5709.6 | 5718.2 | +0.2% |
+| Q19 | 1273.0 | 1258.8 | -1.1% |
+| Q20 | 1553.7 | 1519.9 | -2.2% |
+| Q21 | 5124.5 | 5143.2 | +0.4% |
+| Q22 | 623.6 | 621.4 | -0.4% |
+
+- Sum of per-query medians: 47.698 s -> 47.430 s (**-0.6%**; geometric mean ratio 0.9933)
+- Sum of per-query minimums: 47.176 s -> 46.631 s (**-1.2%**)
+- Per-query ratio range: 0.954–1.041 (normal run-to-run noise; Q14's +4.1% is ~42 ms)
+- Output: all 22 queries byte-identical between baseline and new
+- Raw results: `/tmp/tpch100-compare.json`, log `/tmp/tpch100-compare.log`
+
 ## Tests run
 
 - `cargo test -p goose-format --test unit lengths`
