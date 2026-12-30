@@ -52,23 +52,23 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
-use super::IcebergAdaptedMorsel;
-use super::IcebergTableSource;
-use super::TrackedFile;
-use super::evolution::FileColumnSource;
-use super::evolution::build_file_column_mapping;
-use super::goose_file;
-use super::goose_file::GooseScanPlanner;
-use super::goose_file::IcebergGooseMorsel;
-use super::morsel;
-use super::morsel::PhysicalColumns;
-use super::morsel::RowFilterMode;
-use super::morsel::stream_adapted_iceberg_morsel;
-use super::normalize_data_file_key;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::reader::IcebergAdaptedMorsel;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::evolution::FileColumnSource;
+use crate::iceberg::reader::evolution::build_file_column_mapping;
+use crate::iceberg::reader::goose_file;
+use crate::iceberg::reader::goose_file::GooseScanPlanner;
+use crate::iceberg::reader::goose_file::IcebergGooseMorsel;
+use crate::iceberg::reader::morsel;
+use crate::iceberg::reader::morsel::PhysicalColumns;
+use crate::iceberg::reader::morsel::RowFilterMode;
+use crate::iceberg::reader::morsel::stream_adapted_iceberg_morsel;
+use crate::iceberg::reader::normalize_data_file_key;
 use crate::parquet_reader::parquet_supports_exact_filter;
 use crate::parquet_reader::parquet_supports_exact_runtime_filter;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
@@ -367,14 +367,14 @@ impl IcebergDiffTableSource {
 
             if IcebergDataFormat::of_manifest(&df.file_format) == Some(IcebergDataFormat::Goose) {
                 self.to_source.plan_goose_diff_file(
-                    &super::goose_file::GooseDiffScanRequest {
+                    &crate::iceberg::reader::goose_file::GooseDiffScanRequest {
                         diff_schema: &self.schema,
                         proj_indices: &proj_indices,
                         filters,
                         runtime_filters,
                         rf_arc: &rf_arc,
                     },
-                    super::goose_file::GooseDiffFileInput {
+                    crate::iceberg::reader::goose_file::GooseDiffFileInput {
                         resolved_key: &resolved_key,
                         tracked: &task.tracked,
                         lineage: task.lineage,
@@ -603,9 +603,9 @@ fn collect_snapshot_live_state(
 
     let surviving_refs: Vec<(String, &TrackedFile)> =
         order.iter().map(|k| (k.clone(), &files[k].0)).collect();
-    let resolved =
+    let (pos_deletes, eq_deletes) =
         source.resolve_deletes_for_surviving_files(&surviving_refs, &legacy_pos, &[], &[])?;
-    if !resolved.eq.is_empty() {
+    if !eq_deletes.is_empty() {
         exn::bail!(IoError::invalid_sql(
             "Iceberg incremental diff scan does not support equality delete files"
         ));
@@ -614,7 +614,7 @@ fn collect_snapshot_live_state(
     Ok(SnapshotLiveState {
         order,
         files,
-        pos_deletes: resolved.pos,
+        pos_deletes,
     })
 }
 

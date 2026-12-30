@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Resident-metadata costing, row-count estimation, and manifest column statistics for
-//! [`super::IcebergTableSource`].
+//! [`crate::iceberg::reader::IcebergTableSource`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -25,19 +25,19 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use serde_json::Value;
 
-use super::CachedIcebergFooter;
-use super::FileOrigin;
-use super::IcebergTableSource;
-use super::TrackedFile;
-use super::deletes;
-use super::eq_delete_applies;
-use super::evolution;
-use super::evolution::FileColumnSource;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::local_iceberg_path;
 use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::reader::CachedIcebergFooter;
+use crate::iceberg::reader::FileOrigin;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes;
+use crate::iceberg::reader::eq_delete_applies;
+use crate::iceberg::reader::evolution;
+use crate::iceberg::reader::evolution::FileColumnSource;
 use crate::table_source::TableSource;
 
 /// Iceberg stores column sizes under primitive field IDs, including list elements
@@ -185,7 +185,7 @@ impl IcebergTableSource {
 
     /// Live data-file rows bound the surviving rows even when the snapshot has deletes.
     /// Use complete manifest-list counts or the already loaded files without opening objects.
-    pub(super) fn manifest_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+    pub(crate) fn manifest_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         let from_list = self
             .data_manifest_indices
             .iter()
@@ -219,7 +219,7 @@ impl IcebergTableSource {
     ///
     /// Negative, out-of-range, or reversed metrics are normalized to `None` so external
     /// writers using `-1` for unknown null counts can never cause false `IS NULL` pruning.
-    pub(super) fn decode_column_metrics(
+    pub(crate) fn decode_column_metrics(
         &self,
         index: usize,
         file: &DataFileEntry,
@@ -282,7 +282,7 @@ impl IcebergTableSource {
 
     /// Decodes one data file's column bounds and counts for `index`, falling back to the
     /// file's identity partition value when per-file bounds are absent.
-    pub(super) fn decode_file_column_stats(
+    pub(crate) fn decode_file_column_stats(
         &self,
         index: usize,
         file: &DataFileEntry,
@@ -354,7 +354,7 @@ impl IcebergTableSource {
 }
 
 impl IcebergTableSource {
-    pub(super) fn estimated_size_bytes_impl(&self) -> Option<u64> {
+    pub(crate) fn estimated_size_bytes_impl(&self) -> Option<u64> {
         if let Some(sz) = self
             .active_snapshot_summary
             .get("total-files-size")
@@ -374,7 +374,7 @@ impl IcebergTableSource {
         })
     }
 
-    pub(super) fn estimated_scan_input_bytes_impl(
+    pub(crate) fn estimated_scan_input_bytes_impl(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -464,7 +464,7 @@ impl IcebergTableSource {
         })
     }
 
-    pub(super) fn estimated_decoded_column_bytes_impl(&self, index: usize) -> Option<u64> {
+    pub(crate) fn estimated_decoded_column_bytes_impl(&self, index: usize) -> Option<u64> {
         let field = self.schema.fields.get(index)?;
         if !field.data_type.is_variable_width() {
             return self

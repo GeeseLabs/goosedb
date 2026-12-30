@@ -24,23 +24,22 @@ use goose_parquet::filter::SparseRowGroups;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 
-use super::IcebergTableSource;
-use super::PrunedManifestScan;
-use super::SurvivingDataEntry;
-use super::TrackedFile;
-use super::deletes::ResolvedDeletes;
-use super::deletes::bind_equality_deletes;
-use super::evolution;
-use super::evolution::adapted_rg_stats;
-use super::evolution::build_direct_parquet_plan;
-use super::evolution::build_file_column_mapping;
-use super::goose_file::GooseScanPlanner;
-use super::goose_file::GooseScanRequest;
-use super::morsel;
-use super::morsel::IcebergAdaptedMorsel;
-use super::morsel::RowFilterMode;
 use crate::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::PrunedManifestScan;
+use crate::iceberg::reader::SurvivingDataEntry;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes::bind_equality_deletes;
+use crate::iceberg::reader::evolution;
+use crate::iceberg::reader::evolution::adapted_rg_stats;
+use crate::iceberg::reader::evolution::build_direct_parquet_plan;
+use crate::iceberg::reader::evolution::build_file_column_mapping;
+use crate::iceberg::reader::goose_file::GooseScanPlanner;
+use crate::iceberg::reader::goose_file::GooseScanRequest;
+use crate::iceberg::reader::morsel;
+use crate::iceberg::reader::morsel::IcebergAdaptedMorsel;
+use crate::iceberg::reader::morsel::RowFilterMode;
 use crate::parquet_reader::page_index::BloomProbeState;
 use crate::parquet_reader::page_index::IndexFile;
 use crate::parquet_reader::page_index::PageIndexProbeState;
@@ -167,7 +166,7 @@ impl IcebergTableSource {
 
     /// Zone-map predicates of a scan under `filters` and `runtime_filters`, and whether a
     /// runtime filter admits no row.
-    pub(super) fn zone_filters(
+    pub(crate) fn zone_filters(
         &self,
         filters: &[Expr],
         runtime_filters: &[RuntimeFilter],
@@ -184,7 +183,7 @@ impl IcebergTableSource {
 
     /// Plans the scan's splits, of only the data files whose manifest paths `owned` holds
     /// when it is given.
-    pub(super) fn plan_scan(
+    pub(crate) fn plan_scan(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -246,10 +245,7 @@ impl IcebergTableSource {
             .iter()
             .map(|entry| (entry.file_key.clone(), entry.tracked))
             .collect();
-        let ResolvedDeletes {
-            pos: pos_deletes,
-            eq: eq_deletes_map,
-        } = self.resolve_deletes_for_surviving_files(
+        let (pos_deletes, eq_deletes_map) = self.resolve_deletes_for_surviving_files(
             &surviving_refs,
             &legacy_pos_deletes,
             &legacy_eq_deletes,
@@ -297,7 +293,7 @@ impl IcebergTableSource {
                 let planned = goose_planner.len();
                 self.plan_goose_data_file(
                     &goose_request,
-                    super::goose_file::GooseFilePlanInput {
+                    crate::iceberg::reader::goose_file::GooseFilePlanInput {
                         resolved_key: &resolved_key,
                         tracked,
                         lineage,

@@ -34,13 +34,13 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::SinkOptions;
 
-use super::compact::TrackedManifestEntry;
-use super::compact::bound;
-use super::compact::canonical_partition_key;
-use super::manifest::ManifestEntry;
-use super::metadata::IcebergField;
-use super::metadata::IcebergTableMetadata;
-use super::metadata::iceberg_schema_to_ir;
+use crate::iceberg::compact::TrackedManifestEntry;
+use crate::iceberg::compact::bound;
+use crate::iceberg::compact::canonical_partition_key;
+use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
 
 /// Data files strictly smaller than 64 MiB count toward `goose.small_data_files`.
 pub const SMALL_DATA_FILE_BYTES: u64 = 64 << 20;

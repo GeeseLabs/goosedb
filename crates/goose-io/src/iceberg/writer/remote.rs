@@ -24,30 +24,6 @@ use goose_ir::CommitPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
-use super::IcebergCommitMode;
-use super::IcebergCommitResult;
-use super::IcebergStagedFile;
-use super::IcebergTableWriter;
-use super::commit::validate_claimed_row_count;
-use super::commit::validate_distinct_staged_files;
-use super::commit::validate_format_version;
-use super::prepare::CommitStorageTarget;
-use super::prepare::CommitWriteSpec;
-use super::prepare::advanced_by_pure_replace;
-use super::prepare::check_write_origin;
-use super::prepare::find_idempotent_snapshot;
-use super::prepare::idempotent_commit_result;
-use super::prepare::prepare_commit_state;
-use super::prepare::validate_bound_table;
-use super::publish::RemoteMetadataPublish;
-use super::publish::current_timestamp_ms;
-use super::publish::publish_remote_metadata_cas;
-use super::publish::serialize_iceberg_metadata_json;
-use super::publish::write_remote_version_hint;
-use super::snapshot::PreparedStagedEntry;
-use super::snapshot::build_snapshot_artifacts;
-use super::stats::compute_data_file_stats;
-use super::stats::validate_precomputed_footer_stats;
 use crate::CommitOutcome;
 use crate::IoError;
 use crate::child_uri;
@@ -64,6 +40,30 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::normalize_data_file_key;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
 use crate::iceberg::rest_table::commit_backoff;
+use crate::iceberg::writer::IcebergCommitMode;
+use crate::iceberg::writer::IcebergCommitResult;
+use crate::iceberg::writer::IcebergStagedFile;
+use crate::iceberg::writer::IcebergTableWriter;
+use crate::iceberg::writer::commit::validate_claimed_row_count;
+use crate::iceberg::writer::commit::validate_distinct_staged_files;
+use crate::iceberg::writer::commit::validate_format_version;
+use crate::iceberg::writer::prepare::CommitStorageTarget;
+use crate::iceberg::writer::prepare::CommitWriteSpec;
+use crate::iceberg::writer::prepare::advanced_by_pure_replace;
+use crate::iceberg::writer::prepare::check_write_origin;
+use crate::iceberg::writer::prepare::find_idempotent_snapshot;
+use crate::iceberg::writer::prepare::idempotent_commit_result;
+use crate::iceberg::writer::prepare::prepare_commit_state;
+use crate::iceberg::writer::prepare::validate_bound_table;
+use crate::iceberg::writer::publish::RemoteMetadataPublish;
+use crate::iceberg::writer::publish::current_timestamp_ms;
+use crate::iceberg::writer::publish::publish_remote_metadata_cas;
+use crate::iceberg::writer::publish::serialize_iceberg_metadata_json;
+use crate::iceberg::writer::publish::write_remote_version_hint;
+use crate::iceberg::writer::snapshot::PreparedStagedEntry;
+use crate::iceberg::writer::snapshot::build_snapshot_artifacts;
+use crate::iceberg::writer::stats::compute_data_file_stats;
+use crate::iceberg::writer::stats::validate_precomputed_footer_stats;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -145,7 +145,7 @@ impl IcebergTableWriter {
 
     /// Commits staged files through the object store at `location`: a remote table, or a
     /// table of a REST catalog on any storage.
-    pub(super) fn commit_uploaded_files(
+    pub(crate) fn commit_uploaded_files(
         location: &str,
         schema: &Schema,
         partition_by: &[String],
@@ -488,7 +488,7 @@ impl IcebergTableWriter {
                         if options.expected_version.is_checked()
                             && let Ok(latest) = commit.load_latest_existing()
                         {
-                            super::prepare::validate_expected_snapshot_id(
+                            crate::iceberg::writer::prepare::validate_expected_snapshot_id(
                                 latest.as_ref().map(|(_, _, meta)| meta),
                                 options.expected_version,
                             )?;
@@ -650,7 +650,7 @@ impl IcebergTableWriter {
                             Some(CatalogCommit::S3Cas(_)) => Ok(None),
                         };
                         if let Ok(latest) = latest {
-                            super::prepare::validate_expected_snapshot_id(
+                            crate::iceberg::writer::prepare::validate_expected_snapshot_id(
                                 latest.as_ref().map(|(_, _, meta)| meta),
                                 options.expected_version,
                             )?;

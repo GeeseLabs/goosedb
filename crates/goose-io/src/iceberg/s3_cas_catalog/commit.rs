@@ -24,10 +24,6 @@ use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
-use super::S3CasCatalogAdapter;
-use super::build_ident;
-use super::errors::ensure_commit_unknown;
-use super::map_cas_error;
 use crate::CommitOutcome;
 use crate::IoError;
 use crate::OpenDalObjectStore;
@@ -35,6 +31,10 @@ use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use crate::iceberg::s3_cas_catalog::build_ident;
+use crate::iceberg::s3_cas_catalog::errors::ensure_commit_unknown;
+use crate::iceberg::s3_cas_catalog::map_cas_error;
 use crate::iceberg::writer::prepare::advanced_by_pure_replace;
 use crate::iceberg::writer::prepare::find_idempotent_snapshot;
 use crate::iceberg::writer::prepare::is_pure_replace_chain;
@@ -480,7 +480,7 @@ pub(crate) fn pinned_write_metadata(
     }
 }
 
-pub(super) fn check_metadata_location(
+pub(crate) fn check_metadata_location(
     root: &StorageLocation,
     location: &StorageLocation,
 ) -> exn::Result<(), IoError> {

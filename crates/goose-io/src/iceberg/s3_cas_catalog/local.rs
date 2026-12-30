@@ -21,24 +21,24 @@ use std::path::PathBuf;
 
 use goose_iceberg_catalog::s3_cas::TableIdent;
 
-use super::S3CasCatalogAdapter;
-use super::store;
 use crate::IoError;
 use crate::dataset_layout::is_foreign_benign_sidecar;
 use crate::dataset_layout::is_goose_lock_sidecar;
+use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use crate::iceberg::s3_cas_catalog::store;
 use crate::local_access_error;
 
-pub(super) struct LocalEntryPaths {
-    pub(super) pointer: PathBuf,
-    pub(super) legacy_lock: PathBuf,
-    pub(super) tombstone: PathBuf,
+pub(crate) struct LocalEntryPaths {
+    pub(crate) pointer: PathBuf,
+    pub(crate) legacy_lock: PathBuf,
+    pub(crate) tombstone: PathBuf,
     /// The directory `discover` would find the table in.
-    pub(super) table_dir: PathBuf,
+    pub(crate) table_dir: PathBuf,
 }
 
 impl S3CasCatalogAdapter {
     /// Where a local catalog keeps the files of `ident`, or `None` for a remote warehouse.
-    pub(super) fn local_entry_paths(
+    pub(crate) fn local_entry_paths(
         &self,
         ident: &TableIdent,
     ) -> exn::Result<Option<LocalEntryPaths>, IoError> {
@@ -112,7 +112,7 @@ impl S3CasCatalogAdapter {
 
     /// Drops the marker of a name that has a pointer again, serialized against pointer mutations
     /// and guarded by the created pointer's ETag so a concurrent drop's tombstone is never removed.
-    pub(super) fn unbury_if_unchanged(&self, ident: &TableIdent, expected_etag: &str) {
+    pub(crate) fn unbury_if_unchanged(&self, ident: &TableIdent, expected_etag: &str) {
         if let Ok(Some(paths)) = self.local_entry_paths(ident) {
             let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
                 if current_etag == Some(expected_etag) {
@@ -125,7 +125,7 @@ impl S3CasCatalogAdapter {
 
     /// Removes the marker and the pointer lock of a purged table. The marker stays while files
     /// of an older table could still be discovered under the name.
-    pub(super) fn cleanup_purged_entry(&self, ident: &TableIdent) {
+    pub(crate) fn cleanup_purged_entry(&self, ident: &TableIdent) {
         if let Ok(Some(paths)) = self.local_entry_paths(ident) {
             let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
                 if current_etag.is_none() && !paths.table_dir.join("metadata").exists() {
@@ -149,7 +149,7 @@ fn remove_marker(path: &Path) {
 
 /// Removes the locks, staging files and empty directories a purge leaves in `dir`, then the locks
 /// beside it. A file the table does not own stays, together with its parents.
-pub(super) fn remove_table_leftovers(dir: &Path) {
+pub(crate) fn remove_table_leftovers(dir: &Path) {
     let mut dirs = vec![(dir.to_path_buf(), false)];
     let mut next = 0;
     while let Some((current, internal)) = dirs.get(next).cloned() {

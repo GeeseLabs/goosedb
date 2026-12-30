@@ -98,7 +98,7 @@ fn parquet_root_matches(
     }
 }
 
-pub(super) fn find_parquet_col(
+pub(crate) fn find_parquet_col(
     cols: &[Arc<ColumnDescriptor>],
     field_id: i32,
     name: &str,
@@ -117,7 +117,7 @@ pub(super) fn find_parquet_col(
     })
 }
 
-pub(super) fn match_parquet_column(
+pub(crate) fn match_parquet_column(
     meta: &ParquetMetaData,
     ice_field: &IcebergField,
     name_mapping: Option<&HashMap<String, i32>>,
@@ -186,16 +186,16 @@ fn row_locator_source(ice_field: &IcebergField, df: &DataFileEntry) -> Option<Fi
 /// Native `ParquetMorsel` projection plan built strictly from Iceberg `field_id`
 /// mappings, independent of physical column ordinals, dropped columns, renames, or
 /// unprojected evolved columns.
-pub(super) struct DirectParquetPlan {
-    pub(super) file_schema: Arc<Schema>,
-    pub(super) projection: Arc<[usize]>,
-    pub(super) is_identity: bool,
+pub(crate) struct DirectParquetPlan {
+    pub(crate) file_schema: Arc<Schema>,
+    pub(crate) projection: Arc<[usize]>,
+    pub(crate) is_identity: bool,
 }
 
 /// Builds a native `ParquetMorsel` direct projection plan when every output column and
 /// every column referenced by `filters` / `runtime_filters` resolves via Iceberg `field_id`
 /// to `FileColumnSource::Direct { file_col_idx }` in a flat Parquet file.
-pub(super) fn build_direct_parquet_plan(
+pub(crate) fn build_direct_parquet_plan(
     meta: &ParquetMetaData,
     table_schema: &Schema,
     column_sources: &[FileColumnSource],
@@ -269,7 +269,7 @@ pub(super) fn build_direct_parquet_plan(
     })
 }
 
-pub(super) fn build_file_column_mapping(
+pub(crate) fn build_file_column_mapping(
     meta: &ParquetMetaData,
     table_schema: &Schema,
     ice_fields: &[IcebergField],
@@ -375,13 +375,13 @@ pub(super) fn build_file_column_mapping(
 }
 
 /// Shared table-schema, partition, and lineage context for mapping data-file columns.
-pub(super) struct ColumnMappingContext<'a> {
-    pub(super) table_schema: &'a Schema,
-    pub(super) ice_fields: &'a [IcebergField],
-    pub(super) name_mapping: Option<&'a HashMap<String, i32>>,
-    pub(super) df: &'a DataFileEntry,
-    pub(super) part_spec: Option<&'a PartitionSpec>,
-    pub(super) lineage: (Option<i64>, i64),
+pub(crate) struct ColumnMappingContext<'a> {
+    pub(crate) table_schema: &'a Schema,
+    pub(crate) ice_fields: &'a [IcebergField],
+    pub(crate) name_mapping: Option<&'a HashMap<String, i32>>,
+    pub(crate) df: &'a DataFileEntry,
+    pub(crate) part_spec: Option<&'a PartitionSpec>,
+    pub(crate) lineage: (Option<i64>, i64),
 }
 
 /// Maps the columns of a `.goose` data file onto the table schema, like
@@ -390,7 +390,7 @@ pub(super) struct ColumnMappingContext<'a> {
 /// mapping or by name. The mapping is the identity when every table column is stored at its
 /// own position with its own type. A renamed column keeps the identity: a scan reads it under
 /// the table's name.
-pub(super) fn build_goose_column_mapping(
+pub(crate) fn build_goose_column_mapping(
     file_schema: &Schema,
     file_ids: Option<&[u32]>,
     ctx: &ColumnMappingContext<'_>,
@@ -468,7 +468,7 @@ pub(super) fn build_goose_column_mapping(
 
 /// Row lineage column `ice_field` (`_row_id` or `_last_updated_sequence_number`) read from
 /// `file_col_idx` when the file stores it, and otherwise inherited from the manifest entry.
-pub(super) fn lineage_source(
+pub(crate) fn lineage_source(
     ice_field: &IcebergField,
     lineage: (Option<i64>, i64),
     file_col_idx: Option<usize>,
@@ -488,7 +488,7 @@ pub(super) fn lineage_source(
 
 /// Resolves an identity-partition constant value for `ice_field` from `df.partition` when
 /// `part_spec` maps `ice_field.id` via an `identity` transform.
-pub(super) fn identity_partition_value(
+pub(crate) fn identity_partition_value(
     field: &goose_ir::Field,
     ice_field: &IcebergField,
     df: &DataFileEntry,
@@ -541,7 +541,7 @@ pub fn absent_column_source(
     }
 }
 
-pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<Vector, IoError> {
+pub(crate) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<Vector, IoError> {
     let flat = vec.to_flat();
     match (flat, target_dt) {
         (FlatVector::Int32 { values, nulls }, DataType::Int64) => {
@@ -618,7 +618,7 @@ pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<
     }
 }
 
-pub(super) fn widen_scalar_stat(sv: ScalarValue, target_dt: &DataType) -> Option<ScalarValue> {
+pub(crate) fn widen_scalar_stat(sv: ScalarValue, target_dt: &DataType) -> Option<ScalarValue> {
     if sv.data_type() == *target_dt {
         return Some(sv);
     }
@@ -631,7 +631,7 @@ pub(super) fn widen_scalar_stat(sv: ScalarValue, target_dt: &DataType) -> Option
     }
 }
 
-pub(super) fn adapted_rg_stats(
+pub(crate) fn adapted_rg_stats(
     column_sources: &[FileColumnSource],
     schema: &Schema,
     rg_meta: &RowGroupMetaData,
@@ -686,7 +686,7 @@ pub(super) fn adapted_rg_stats(
 
 /// Physical Parquet leaves required by the scan, after resolving Iceberg field IDs
 /// and virtual columns. A leaf used by both a filter and the output is charged once.
-pub(super) fn planned_leaves(
+pub(crate) fn planned_leaves(
     sources: &[FileColumnSource],
     columns: impl IntoIterator<Item = usize>,
 ) -> Vec<usize> {

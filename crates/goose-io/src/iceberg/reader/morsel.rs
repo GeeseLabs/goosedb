@@ -31,12 +31,12 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
-use super::IcebergTableSource;
-use super::deletes::BoundEqualityDelete;
-use super::evolution::FileColumnSource;
-use super::evolution::planned_leaves;
-use super::evolution::promote_vector;
 use crate::IoError;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::deletes::BoundEqualityDelete;
+use crate::iceberg::reader::evolution::FileColumnSource;
+use crate::iceberg::reader::evolution::planned_leaves;
+use crate::iceberg::reader::evolution::promote_vector;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
 use crate::parquet_reader::indexed_morsel;
@@ -47,16 +47,16 @@ use crate::table_source::IoMorsel;
 use crate::table_source::ParquetMorsel;
 
 type VariantPaths = Vec<(usize, Arc<[Vec<String>]>)>;
-pub(super) struct PhysicalColumns {
-    pub(super) delete_projections: HashMap<usize, crate::parquet_variant::ArrowScanCache>,
-    pub(super) projected: std::sync::OnceLock<(
+pub(crate) struct PhysicalColumns {
+    pub(crate) delete_projections: HashMap<usize, crate::parquet_variant::ArrowScanCache>,
+    pub(crate) projected: std::sync::OnceLock<(
         VariantPaths,
         Option<Arc<crate::parquet_variant::ArrowScanCache>>,
     )>,
 
-    pub(super) template: crate::table_source::ParquetMorsel,
-    pub(super) metadata: Arc<parquet::file::metadata::ParquetMetaData>,
-    pub(super) cache: crate::parquet_variant::ArrowScanCache,
+    pub(crate) template: crate::table_source::ParquetMorsel,
+    pub(crate) metadata: Arc<parquet::file::metadata::ParquetMetaData>,
+    pub(crate) cache: crate::parquet_variant::ArrowScanCache,
 }
 
 impl PhysicalColumns {
@@ -130,7 +130,7 @@ impl PhysicalColumns {
 
 /// Row-level positional filter applied when adapting an Iceberg data file.
 #[derive(Clone)]
-pub(super) enum RowFilterMode {
+pub(crate) enum RowFilterMode {
     /// Emit rows NOT in `delete_positions`.
     Exclude(Option<Arc<RoaringTreemap>>),
     /// Emit ONLY rows in `keep_positions` (e.g. `del_to \ del_from` for a surviving file).
@@ -138,20 +138,22 @@ pub(super) enum RowFilterMode {
 }
 
 impl RowFilterMode {
-    pub(super) fn skips_range(&self, start: u64, rows: u64) -> bool {
+    pub(crate) fn skips_range(&self, start: u64, rows: u64) -> bool {
         if rows == 0 {
             return true;
         }
         match self {
-            Self::Include(keep) => super::goose_file::deleted_in_range(keep, start, rows) == 0,
+            Self::Include(keep) => {
+                crate::iceberg::reader::goose_file::deleted_in_range(keep, start, rows) == 0
+            }
             Self::Exclude(Some(del)) => {
-                super::goose_file::deleted_in_range(del, start, rows) >= rows
+                crate::iceberg::reader::goose_file::deleted_in_range(del, start, rows) >= rows
             }
             Self::Exclude(None) => false,
         }
     }
 
-    pub(super) fn build_selectivity(
+    pub(crate) fn build_selectivity(
         &self,
         num_rows: usize,
         start: u64,
@@ -169,8 +171,8 @@ impl RowFilterMode {
 
 #[derive(Clone)]
 pub struct IcebergAdaptedMorsel {
-    pub(super) projected: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
-    pub(super) pages: Option<Arc<crate::parquet_reader::page_index::PageScanPlan>>,
+    pub(crate) projected: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
+    pub(crate) pages: Option<Arc<crate::parquet_reader::page_index::PageScanPlan>>,
     pub(crate) file_key: String,
     pub(crate) row_group_idx: usize,
     pub(crate) start_row_in_rg: usize,
@@ -181,9 +183,9 @@ pub struct IcebergAdaptedMorsel {
     pub(crate) projection: Option<Vec<usize>>,
     pub(crate) full_schema: Schema,
     pub(crate) column_sources: Arc<Vec<FileColumnSource>>,
-    pub(super) row_filter: RowFilterMode,
+    pub(crate) row_filter: RowFilterMode,
     pub(crate) eq_deletes: Arc<Vec<BoundEqualityDelete>>,
-    pub(super) physical: Arc<PhysicalColumns>,
+    pub(crate) physical: Arc<PhysicalColumns>,
     pub(crate) runtime_filters: Arc<Vec<RuntimeFilter>>,
     pub(crate) scan_filters: Arc<Vec<Expr>>,
 }
@@ -208,7 +210,7 @@ impl IcebergAdaptedMorsel {
     }
 }
 
-pub(super) fn parquet_integer_bounds(split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
+pub(crate) fn parquet_integer_bounds(split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
     if let Some((m, _)) = indexed_morsel_parts(split) {
         // A rename can preserve physical ordinals, but Parquet resolves statistics by name.
         let root = match &m.projection {
@@ -248,18 +250,18 @@ pub(super) fn parquet_integer_bounds(split: &IoMorsel, output: usize) -> Option<
         .integer_bounds(desc.get_column_root_idx(leaf))
 }
 
-pub(super) struct ParquetTail<'a> {
+pub(crate) struct ParquetTail<'a> {
     file: &'a ParquetMorsel,
     adapted: Option<&'a IcebergAdaptedMorsel>,
     existing_pages: Option<&'a Arc<PageScanPlan>>,
     group: usize,
     start: usize,
-    pub(super) rows: usize,
+    pub(crate) rows: usize,
     leaves: Cow<'a, [usize]>,
 }
 
 impl<'a> ParquetTail<'a> {
-    pub(super) fn new(split: &'a IoMorsel) -> Option<Self> {
+    pub(crate) fn new(split: &'a IoMorsel) -> Option<Self> {
         let adapted = split.downcast_custom::<IcebergAdaptedMorsel>();
         let (file, existing_pages, group, start, rows) = if let Some(m) = adapted {
             if !m.scan_filters.is_empty() || !m.runtime_filters.is_empty() {
@@ -320,7 +322,7 @@ impl<'a> ParquetTail<'a> {
         })
     }
 
-    pub(super) fn split(
+    pub(crate) fn split(
         self,
         source: &IcebergTableSource,
         grain: usize,
@@ -598,7 +600,7 @@ fn adapted_window_rows(
     (max_bytes / width.max(1)).max(1).min(batch_size.max(1))
 }
 
-pub(super) struct AdaptedIcebergCursor {
+pub(crate) struct AdaptedIcebergCursor {
     morsel: IcebergAdaptedMorsel,
     max_bytes: usize,
     window_rows: usize,
@@ -606,7 +608,7 @@ pub(super) struct AdaptedIcebergCursor {
 }
 
 impl AdaptedIcebergCursor {
-    pub(super) fn new(morsel: &IcebergAdaptedMorsel, batch_size: usize, max_bytes: usize) -> Self {
+    pub(crate) fn new(morsel: &IcebergAdaptedMorsel, batch_size: usize, max_bytes: usize) -> Self {
         let empty = morsel
             .runtime_filters
             .iter()
@@ -638,7 +640,7 @@ impl MorselBatchCursor for AdaptedIcebergCursor {
     }
 }
 
-pub(super) fn stream_adapted_iceberg_morsel(
+pub(crate) fn stream_adapted_iceberg_morsel(
     morsel: &IcebergAdaptedMorsel,
     batch_size: usize,
     max_bytes: usize,
@@ -863,7 +865,7 @@ fn load_table_columns(
     Ok(())
 }
 
-pub(super) fn eval_lineage_column(
+pub(crate) fn eval_lineage_column(
     start_row: u64,
     num_rows: usize,
     stored: Option<&Vector>,

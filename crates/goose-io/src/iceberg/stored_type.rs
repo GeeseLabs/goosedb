@@ -29,11 +29,11 @@ use parquet::basic::LogicalType;
 use parquet::basic::Type as PhysicalType;
 use parquet::schema::types::ColumnDescriptor;
 
-use super::manifest::decode_iceberg_bound;
-use super::manifest::encode_iceberg_bound;
-use super::metadata::IcebergField;
-use super::partition::transform_value;
 use crate::IoError;
+use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::partition::transform_value;
 use crate::parquet_reader::map_parquet_type;
 
 const NANOS_PER_MICRO: i64 = 1_000;
@@ -137,7 +137,7 @@ impl StoredType {
     }
 
     /// The annotation of a column this engine stages for a table.
-    pub(super) fn is_staged_as(self, column: &ColumnDescriptor) -> bool {
+    pub(crate) fn is_staged_as(self, column: &ColumnDescriptor) -> bool {
         self.check_column(column).is_ok()
             && match self {
                 Self::Uuid => column.logical_type_ref() == Some(&LogicalType::Uuid),
@@ -249,7 +249,7 @@ impl IcebergField {
     }
 
     /// Whether the Iceberg specification defines `transform` for this field.
-    pub(super) fn supports_transform(&self, transform: PartitionTransform) -> bool {
+    pub(crate) fn supports_transform(&self, transform: PartitionTransform) -> bool {
         !matches!(transform, PartitionTransform::Truncate(_))
             || (self.stored_type().is_none() && self.primitive_type() != Some("time"))
     }
@@ -257,7 +257,7 @@ impl IcebergField {
 
 /// The execution type a data file column decodes to. It must read as, or promote to,
 /// `target`.
-pub(super) fn check_parquet_column(
+pub(crate) fn check_parquet_column(
     column: &ColumnDescriptor,
     field: &IcebergField,
     target: &DataType,
@@ -266,7 +266,11 @@ pub(super) fn check_parquet_column(
         return stored.check_column(column);
     }
     let file_type = map_parquet_type(column)?;
-    super::reader::evolution::validate_iceberg_type_compat(&file_type, target, &field.name)?;
+    crate::iceberg::reader::evolution::validate_iceberg_type_compat(
+        &file_type,
+        target,
+        &field.name,
+    )?;
     Ok(file_type)
 }
 

@@ -22,36 +22,36 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::WriteOriginWire;
 
-use super::Attempt;
-use super::CatalogTableTarget;
-use super::CompactBackend;
-use super::CompactionGroupOutcome;
-use super::CompactionStagedOutput;
-use super::DataCompactionPlan;
-use super::DataCompactionReport;
-use super::FileRefKey;
-use super::LoadedSnapshotEntries;
-use super::ManifestFileNaming;
-use super::ManifestWriteGuard;
-use super::RewriteManifestsReport;
-use super::SnapshotManifestWriteCtx;
-use super::SnapshotVersionIds;
-use super::TrackedManifestEntry;
-use super::assign_compaction_manifest_row_ids;
-use super::maintain_guard::RowsetVerifyCtx;
-use super::maintain_guard::validate_maintain_commit_operation;
-use super::maintain_guard::verify_compaction_rowset_equivalence;
-use super::partition_lookup_schema;
-use super::partition_specs_map;
-use super::retry_overtaken;
-use super::validate_compaction_staging;
-use super::validate_maintenance_layout;
-use super::validate_output_specs;
-use super::write_snapshot_manifests;
 use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::compact::Attempt;
+use crate::iceberg::compact::CatalogTableTarget;
+use crate::iceberg::compact::CompactBackend;
+use crate::iceberg::compact::CompactionGroupOutcome;
+use crate::iceberg::compact::CompactionStagedOutput;
+use crate::iceberg::compact::DataCompactionPlan;
+use crate::iceberg::compact::DataCompactionReport;
+use crate::iceberg::compact::FileRefKey;
+use crate::iceberg::compact::LoadedSnapshotEntries;
+use crate::iceberg::compact::ManifestFileNaming;
+use crate::iceberg::compact::ManifestWriteGuard;
+use crate::iceberg::compact::RewriteManifestsReport;
+use crate::iceberg::compact::SnapshotManifestWriteCtx;
+use crate::iceberg::compact::SnapshotVersionIds;
+use crate::iceberg::compact::TrackedManifestEntry;
+use crate::iceberg::compact::assign_compaction_manifest_row_ids;
+use crate::iceberg::compact::maintain_guard::RowsetVerifyCtx;
+use crate::iceberg::compact::maintain_guard::validate_maintain_commit_operation;
+use crate::iceberg::compact::maintain_guard::verify_compaction_rowset_equivalence;
+use crate::iceberg::compact::partition_lookup_schema;
+use crate::iceberg::compact::partition_specs_map;
+use crate::iceberg::compact::retry_overtaken;
+use crate::iceberg::compact::validate_compaction_staging;
+use crate::iceberg::compact::validate_maintenance_layout;
+use crate::iceberg::compact::validate_output_specs;
+use crate::iceberg::compact::write_snapshot_manifests;
 use crate::iceberg::health::compute_physical_health_tracked;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
@@ -227,7 +227,7 @@ fn commit_data_compaction_remote(
     });
     for dir in &staging_dirs {
         // Managed local catalog runs can still have other groups writing here.
-        if !dir.join(super::RUN_LOCK).exists() {
+        if !dir.join(crate::iceberg::compact::RUN_LOCK).exists() {
             cleanup_staging_dir(dir);
         }
     }

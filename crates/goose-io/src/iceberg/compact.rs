@@ -471,7 +471,7 @@ impl Drop for CompactionRun {
     }
 }
 
-pub(super) fn open_run_lock(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_run_lock(path: &Path) -> std::io::Result<std::fs::File> {
     let marker = path.join(RUN_LOCK);
     if !marker.symlink_metadata()?.is_file() {
         return Err(std::io::Error::other("Invalid compaction lock file"));
@@ -508,7 +508,7 @@ fn reap_compaction_run(dir: &Path) -> exn::Result<(), IoError> {
     }
 }
 
-pub(super) fn validate_compaction_staging(table: &Path, dir: &Path) -> exn::Result<bool, IoError> {
+pub(crate) fn validate_compaction_staging(table: &Path, dir: &Path) -> exn::Result<bool, IoError> {
     let root = table.join(COMPACTION_STAGING);
     if dir.parent() != Some(&root) {
         validate_staging_dir(table, dir)?;

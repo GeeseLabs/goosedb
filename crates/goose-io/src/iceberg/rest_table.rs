@@ -33,24 +33,24 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
-use super::catalog::CatalogRebasePolicy;
-use super::metadata::IcebergSnapshotSelector;
-use super::metadata::IcebergTableMetadata;
-use super::metadata::parse_metadata_filename_version;
-use super::reader::IcebergTableSource;
-use super::rest_client::CommitTableRequest;
-use super::rest_client::CreateTableRequest;
-use super::rest_client::IcebergRestClient;
-use super::rest_client::LoadTableResponse;
-use super::rest_client::TableIdentifier;
-use super::writer::prepare::advanced_by_pure_replace;
-use super::writer::prepare::find_idempotent_snapshot;
-use super::writer::prepare::is_pure_replace_chain;
-use super::writer::publish::RemoteMetadataPublish;
-use super::writer::serialize_iceberg_metadata_json;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::error_detail::is_rest_stage_create_unsupported;
+use crate::iceberg::catalog::CatalogRebasePolicy;
+use crate::iceberg::metadata::IcebergSnapshotSelector;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::parse_metadata_filename_version;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::rest_client::CommitTableRequest;
+use crate::iceberg::rest_client::CreateTableRequest;
+use crate::iceberg::rest_client::IcebergRestClient;
+use crate::iceberg::rest_client::LoadTableResponse;
+use crate::iceberg::rest_client::TableIdentifier;
+use crate::iceberg::writer::prepare::advanced_by_pure_replace;
+use crate::iceberg::writer::prepare::find_idempotent_snapshot;
+use crate::iceberg::writer::prepare::is_pure_replace_chain;
+use crate::iceberg::writer::publish::RemoteMetadataPublish;
+use crate::iceberg::writer::serialize_iceberg_metadata_json;
 use crate::object_store::before_deadline;
 use crate::opendal_store::retry_backoff;
 use crate::run_io;
@@ -400,7 +400,7 @@ impl RestTable {
         }
     }
 
-    pub(super) fn create_unlocated(&self, bytes: &[u8]) -> exn::Result<LoadedRestTable, IoError> {
+    pub(crate) fn create_unlocated(&self, bytes: &[u8]) -> exn::Result<LoadedRestTable, IoError> {
         let response = self.create_empty(&parse_next(bytes)?, false)?;
         self.parse_loaded(response)
     }
@@ -496,7 +496,7 @@ fn table_uri(location: &str) -> exn::Result<String, IoError> {
     if crate::is_remote_uri(location) {
         return Ok(location.trim_end_matches('/').to_owned());
     }
-    super::metadata::path_to_file_uri(&crate::local_path_from_location(location)?)
+    crate::iceberg::metadata::path_to_file_uri(&crate::local_path_from_location(location)?)
 }
 
 /// Waits before a write that lost commit attempt `attempt` builds on the newer revision. The
@@ -565,7 +565,7 @@ impl RestCommit {
                     (None, Some(_)) => true,
                 }
             {
-                super::writer::prepare::validate_expected_snapshot_id(
+                crate::iceberg::writer::prepare::validate_expected_snapshot_id(
                     previous.as_ref().map(|loaded| &loaded.metadata),
                     policy.expected_snapshot,
                 )?;
@@ -656,7 +656,7 @@ impl RestCommit {
         Ok(Some((version, latest.metadata_location, latest.metadata)))
     }
 
-    pub(super) fn staged_uuid(&self) -> Option<&str> {
+    pub(crate) fn staged_uuid(&self) -> Option<&str> {
         self.table
             .staged_uuid
             .as_deref()

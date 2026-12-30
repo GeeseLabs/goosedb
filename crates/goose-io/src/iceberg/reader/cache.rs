@@ -24,7 +24,7 @@ use std::sync::Weak;
 ///
 /// While any caller holds an `Arc<V>`, repeated lookups hit the weak map even after eviction
 /// from the bounded resident ring. Eviction is governed by `max_entries` and `max_bytes`.
-pub(super) struct BoundedWeakCache<K, V> {
+pub(crate) struct BoundedWeakCache<K, V> {
     entries: HashMap<K, Weak<V>>,
     resident: VecDeque<(Arc<V>, usize)>,
     resident_bytes: usize,
@@ -33,7 +33,7 @@ pub(super) struct BoundedWeakCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> BoundedWeakCache<K, V> {
-    pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             resident: VecDeque::new(),
@@ -43,7 +43,7 @@ impl<K: Eq + Hash, V> BoundedWeakCache<K, V> {
         }
     }
 
-    pub(super) fn get<Q>(&self, key: &Q) -> Option<Arc<V>>
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<Arc<V>>
     where
         K: std::borrow::Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -51,14 +51,14 @@ impl<K: Eq + Hash, V> BoundedWeakCache<K, V> {
         self.entries.get(key)?.upgrade()
     }
 
-    pub(super) fn live(&self) -> impl Iterator<Item = (&K, Arc<V>)> {
+    pub(crate) fn live(&self) -> impl Iterator<Item = (&K, Arc<V>)> {
         self.entries
             .iter()
             .filter_map(|(key, value)| Some((key, value.upgrade()?)))
     }
 
     #[cfg(feature = "test-utils")]
-    pub(super) fn live_len(&self) -> usize {
+    pub(crate) fn live_len(&self) -> usize {
         self.entries
             .values()
             .filter(|weak| weak.strong_count() > 0)
@@ -67,7 +67,7 @@ impl<K: Eq + Hash, V> BoundedWeakCache<K, V> {
 
     /// Inserts `value` if not already live, pinning it in the resident ring when `bytes <=
     /// max_bytes`.
-    pub(super) fn insert(&mut self, key: K, value: Arc<V>, bytes: usize) -> (Arc<V>, bool) {
+    pub(crate) fn insert(&mut self, key: K, value: Arc<V>, bytes: usize) -> (Arc<V>, bool) {
         if let Some(existing) = self.entries.get(&key).and_then(Weak::upgrade) {
             return (existing, false);
         }

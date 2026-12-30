@@ -69,7 +69,7 @@ use crate::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 
 /// Recheck an unpublished candidate against the metadata loaded for this attempt.
-pub(super) fn allocate_snapshot_id(
+pub(crate) fn allocate_snapshot_id(
     metadata: Option<&IcebergTableMetadata>,
     retry_id: Option<i64>,
 ) -> exn::Result<i64, IoError> {

@@ -23,9 +23,9 @@ use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantBuilderExt;
 
-use super::IcebergField;
-use super::IcebergSchema;
 use crate::IoError;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::nanos_to_micros;
 use crate::iceberg::stored_type::parse_uuid;
@@ -232,7 +232,7 @@ pub fn parse_iceberg_default_value(
 /// Parses an Iceberg v3 Appendix D single-value JSON default according to its full Iceberg
 /// schema type (handling `time`, stored primitives such as `uuid`/`fixed`/`timestamp_ns`, and
 /// nested `struct`/`list`/`map` schemas).
-pub(super) fn parse_iceberg_typed_default(
+pub(crate) fn parse_iceberg_typed_default(
     field_type: &serde_json::Value,
     value: &serde_json::Value,
 ) -> exn::Result<ScalarValue, IoError> {

@@ -21,30 +21,30 @@ use std::path::Path;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
-use super::IcebergCommitMode;
-use super::IcebergCommitResult;
-use super::IcebergStagedFile;
-use super::IcebergTableWriter;
-use super::prepare::CommitStorageTarget;
-use super::prepare::CommitWriteSpec;
-use super::prepare::check_write_origin;
-use super::prepare::find_idempotent_snapshot;
-use super::prepare::idempotent_commit_result;
-use super::prepare::prepare_commit_state;
-use super::prepare::validate_bound_table;
-use super::publish::CommitArtifacts;
-use super::publish::current_timestamp_ms;
-use super::publish::load_existing_metadata_version;
-use super::publish::local_file_len;
-use super::publish::move_file;
-use super::publish::write_metadata_and_hint;
-use super::snapshot::PreparedStagedEntry;
-use super::snapshot::build_snapshot_artifacts;
-use super::stats::compute_data_file_stats;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::writer::IcebergCommitMode;
+use crate::iceberg::writer::IcebergCommitResult;
+use crate::iceberg::writer::IcebergStagedFile;
+use crate::iceberg::writer::IcebergTableWriter;
+use crate::iceberg::writer::prepare::CommitStorageTarget;
+use crate::iceberg::writer::prepare::CommitWriteSpec;
+use crate::iceberg::writer::prepare::check_write_origin;
+use crate::iceberg::writer::prepare::find_idempotent_snapshot;
+use crate::iceberg::writer::prepare::idempotent_commit_result;
+use crate::iceberg::writer::prepare::prepare_commit_state;
+use crate::iceberg::writer::prepare::validate_bound_table;
+use crate::iceberg::writer::publish::CommitArtifacts;
+use crate::iceberg::writer::publish::current_timestamp_ms;
+use crate::iceberg::writer::publish::load_existing_metadata_version;
+use crate::iceberg::writer::publish::local_file_len;
+use crate::iceberg::writer::publish::move_file;
+use crate::iceberg::writer::publish::write_metadata_and_hint;
+use crate::iceberg::writer::snapshot::PreparedStagedEntry;
+use crate::iceberg::writer::snapshot::build_snapshot_artifacts;
+use crate::iceberg::writer::stats::compute_data_file_stats;
 use crate::sink::SinkWriteMode;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
@@ -208,7 +208,7 @@ impl IcebergTableWriter {
             let footer_stats =
                 compute_data_file_stats(&sf.staged_path, schema, &state.active_schema)?;
             validate_claimed_row_count(sf.rows_written, footer_stats.record_count)?;
-            super::snapshot::validate_staged_partition_map(
+            crate::iceberg::writer::snapshot::validate_staged_partition_map(
                 &sf.partition_values,
                 &state.active_schema,
                 state.active_part_spec.as_ref(),
@@ -284,7 +284,7 @@ impl IcebergTableWriter {
     }
 }
 
-pub(super) fn validate_distinct_staged_files(
+pub(crate) fn validate_distinct_staged_files(
     staged_files: &[IcebergStagedFile],
 ) -> exn::Result<(), IoError> {
     let mut seen = HashSet::new();
@@ -299,7 +299,7 @@ pub(super) fn validate_distinct_staged_files(
     Ok(())
 }
 
-pub(super) fn validate_claimed_row_count(
+pub(crate) fn validate_claimed_row_count(
     rows_written: u64,
     record_count: i64,
 ) -> exn::Result<(), IoError> {
@@ -313,7 +313,7 @@ pub(super) fn validate_claimed_row_count(
     Ok(())
 }
 
-pub(super) fn validate_format_version(v: u8) -> exn::Result<(), IoError> {
+pub(crate) fn validate_format_version(v: u8) -> exn::Result<(), IoError> {
     if v == 2 || v == 3 {
         Ok(())
     } else {

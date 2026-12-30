@@ -22,18 +22,18 @@ use std::time::UNIX_EPOCH;
 use fastant::Instant;
 use goose_ir::WriteOriginWire;
 
-use super::Attempt;
-use super::CatalogTableTarget;
-use super::CompactBackend;
-use super::ExpireSnapshotsReport;
-use super::OrphanFilesReport;
-use super::maintain_guard::validate_snapshot_gc_transition;
-use super::retry_overtaken;
-use super::validate_maintenance_layout;
-use super::validate_maintenance_version;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::compact::Attempt;
+use crate::iceberg::compact::CatalogTableTarget;
+use crate::iceberg::compact::CompactBackend;
+use crate::iceberg::compact::ExpireSnapshotsReport;
+use crate::iceberg::compact::OrphanFilesReport;
+use crate::iceberg::compact::maintain_guard::validate_snapshot_gc_transition;
+use crate::iceberg::compact::retry_overtaken;
+use crate::iceberg::compact::validate_maintenance_layout;
+use crate::iceberg::compact::validate_maintenance_version;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::check_manifest_entry_count;
 use crate::iceberg::manifest::parse_manifest_file_bytes;
@@ -614,7 +614,7 @@ fn remove_orphan_files_remote_inner(
         unreachable!();
     };
 
-    let referenced_keys = |head: &super::LoadedTable| {
+    let referenced_keys = |head: &crate::iceberg::compact::LoadedTable| {
         if !dry_run {
             check_gc_enabled(&head.metadata)?;
         }
@@ -833,7 +833,7 @@ fn local_live_files(
 
 fn remote_live_files(
     obj_store: &Arc<dyn ObjectStore>,
-    head: &super::LoadedTable,
+    head: &crate::iceberg::compact::LoadedTable,
 ) -> exn::Result<HashSet<String>, IoError> {
     let metadata = &head.metadata;
     let mut keys =

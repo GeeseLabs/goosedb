@@ -577,7 +577,7 @@ fn staging_writer<'a>(
 
 impl StagedDmlWriter<'_> {
     pub fn push_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
-        super::checkpoint()?;
+        crate::iceberg::dml::checkpoint()?;
         check_batch_nullability(&self.expected, batch)?;
         if self.trailing
             && batch
@@ -657,7 +657,7 @@ impl StagedDmlWriter<'_> {
         values: PartitionValues,
         batch: &RowVector,
     ) -> exn::Result<(), IoError> {
-        super::checkpoint()?;
+        crate::iceberg::dml::checkpoint()?;
         if !self.parts.contains_key(&key) {
             // Cap file descriptors even on high-cardinality partition specs.
             const MAX_OPEN_PARTS: usize = 8;
@@ -719,7 +719,7 @@ impl StagedDmlWriter<'_> {
 
     fn close_parts(&mut self) -> exn::Result<(), IoError> {
         for (_, mut part) in std::mem::take(&mut self.parts) {
-            super::checkpoint()?;
+            crate::iceberg::dml::checkpoint()?;
             part.file.bytes_written = part.writer.finish()?.bytes_written;
             self.staged.files.push(part.file);
         }
@@ -732,17 +732,17 @@ impl StagedDmlWriter<'_> {
     }
 }
 
-pub(super) struct StagedIngestCtx<'a> {
-    pub(super) backend: &'a CompactBackend,
-    pub(super) base_uri: &'a str,
-    pub(super) ir_schema: &'a Schema,
-    pub(super) active_schema: &'a IcebergSchema,
-    pub(super) spec_id: i32,
-    pub(super) part_spec: Option<&'a PartitionSpec>,
-    pub(super) next_snap: i64,
-    pub(super) next_seq: i64,
-    pub(super) commit_id: &'a str,
-    pub(super) live_keys: &'a HashMap<FileRefKey, usize>,
+pub(crate) struct StagedIngestCtx<'a> {
+    pub(crate) backend: &'a CompactBackend,
+    pub(crate) base_uri: &'a str,
+    pub(crate) ir_schema: &'a Schema,
+    pub(crate) active_schema: &'a IcebergSchema,
+    pub(crate) spec_id: i32,
+    pub(crate) part_spec: Option<&'a PartitionSpec>,
+    pub(crate) next_snap: i64,
+    pub(crate) next_seq: i64,
+    pub(crate) commit_id: &'a str,
+    pub(crate) live_keys: &'a HashMap<FileRefKey, usize>,
 }
 
 fn validate_claimed_rows(claimed: u64, actual: i64) -> exn::Result<(), IoError> {
@@ -757,7 +757,7 @@ fn validate_claimed_rows(claimed: u64, actual: i64) -> exn::Result<(), IoError> 
 /// Validates and ingests a staged data file into the new DML snapshot, returning `None` if a
 /// local staged file legitimately has zero rows. Validates stats, row counts, URI containment,
 /// and partition values BEFORE moving or uploading any bytes.
-pub(super) fn ingest_staged_file(
+pub(crate) fn ingest_staged_file(
     ctx: &StagedIngestCtx<'_>,
     idx: usize,
     staged: &IcebergStagedFile,

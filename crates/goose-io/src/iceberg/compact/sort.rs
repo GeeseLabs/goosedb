@@ -24,11 +24,11 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 
-use super::CompactionExecution;
-use super::CompactionStrategy;
-use super::execute::RollingPartWriter;
-use super::execute::checkpoint;
 use crate::IoError;
+use crate::iceberg::compact::CompactionExecution;
+use crate::iceberg::compact::CompactionStrategy;
+use crate::iceberg::compact::execute::RollingPartWriter;
+use crate::iceberg::compact::execute::checkpoint;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::spill::DiskSpillFileReader;
 use crate::spill::DiskSpillFileWriter;
@@ -38,7 +38,7 @@ use crate::table_source::TableSource;
 const MERGE_FAN_IN: usize = 8;
 const BATCH_ROWS: usize = 8192;
 
-pub(super) fn compact_sorted(
+pub(crate) fn compact_sorted(
     src: &IcebergTableSource,
     morsels: &[crate::IoMorsel],
     keys: &SortSpec<'_>,
@@ -137,10 +137,10 @@ fn write_blocks(
 
 type Emit<'a> = dyn FnMut(&RowVector) -> exn::Result<(), IoError> + 'a;
 
-pub(super) struct SortSpec<'a> {
-    pub(super) columns: Vec<usize>,
-    pub(super) work: CompactionExecution<'a>,
-    pub(super) bounds: Vec<(u128, u128)>,
+pub(crate) struct SortSpec<'a> {
+    pub(crate) columns: Vec<usize>,
+    pub(crate) work: CompactionExecution<'a>,
+    pub(crate) bounds: Vec<(u128, u128)>,
 }
 
 fn coordinate(value: ScalarValue) -> u128 {
@@ -171,7 +171,7 @@ fn coordinate(value: ScalarValue) -> u128 {
     }
 }
 
-pub(super) fn curve_bounds(
+pub(crate) fn curve_bounds(
     src: &IcebergTableSource,
     morsels: &[crate::IoMorsel],
     keys: &[usize],
@@ -181,7 +181,7 @@ pub(super) fn curve_bounds(
     let mut bounds = vec![(u128::MAX, 0); keys.len()];
     for (slot, &k) in bounds.iter_mut().zip(keys) {
         let decode = |b: &std::collections::HashMap<i32, Vec<u8>>| {
-            super::plan::bound(
+            crate::iceberg::compact::plan::bound(
                 &src.iceberg_fields()[k],
                 b.get(&ids[k])?,
                 &src.schema().fields[k].data_type,

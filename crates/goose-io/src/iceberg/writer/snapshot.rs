@@ -22,12 +22,6 @@ use std::path::PathBuf;
 use goose_ir::ScalarValue;
 use goose_ir::SinkOptions;
 
-use super::IcebergCommitMode;
-use super::IcebergCommitResult;
-use super::prepare::PreparedCommitState;
-use super::prepare::SnapshotTotals;
-use super::stats::ParquetFooterStats;
-use super::stats::is_nan_scalar;
 use crate::IoError;
 use crate::child_uri;
 use crate::iceberg::health::PhysicalHealthWatermarks;
@@ -50,24 +44,30 @@ use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::stored_type::transform_stored_value;
+use crate::iceberg::writer::IcebergCommitMode;
+use crate::iceberg::writer::IcebergCommitResult;
+use crate::iceberg::writer::prepare::PreparedCommitState;
+use crate::iceberg::writer::prepare::SnapshotTotals;
+use crate::iceberg::writer::stats::ParquetFooterStats;
+use crate::iceberg::writer::stats::is_nan_scalar;
 
 /// A data file stored at its final location, ready to enter the snapshot's manifest.
-pub(super) struct PreparedStagedEntry<'a> {
-    pub(super) data_uri: String,
-    pub(super) file_len: i64,
-    pub(super) partition_values: &'a HashMap<String, Option<ScalarValue>>,
-    pub(super) footer_stats: ParquetFooterStats,
+pub(crate) struct PreparedStagedEntry<'a> {
+    pub(crate) data_uri: String,
+    pub(crate) file_len: i64,
+    pub(crate) partition_values: &'a HashMap<String, Option<ScalarValue>>,
+    pub(crate) footer_stats: ParquetFooterStats,
 }
 
 /// Location, format, size, and partition values for a data file manifest entry.
-pub(super) struct DataFileDescriptor {
-    pub(super) file_path: String,
-    pub(super) file_format: IcebergDataFormat,
-    pub(super) partition: HashMap<String, Option<ScalarValue>>,
-    pub(super) file_size_in_bytes: i64,
+pub(crate) struct DataFileDescriptor {
+    pub(crate) file_path: String,
+    pub(crate) file_format: IcebergDataFormat,
+    pub(crate) partition: HashMap<String, Option<ScalarValue>>,
+    pub(crate) file_size_in_bytes: i64,
 }
 
-pub(super) fn build_data_manifest_entry(
+pub(crate) fn build_data_manifest_entry(
     snapshot_id: i64,
     sequence_number: i64,
     desc: DataFileDescriptor,
@@ -101,7 +101,7 @@ pub(super) fn build_data_manifest_entry(
     }
 }
 
-pub(super) fn build_commit_summary(
+pub(crate) fn build_commit_summary(
     mode: IcebergCommitMode,
     added_files: usize,
     added_rows: i64,
@@ -156,7 +156,7 @@ pub(super) fn build_commit_summary(
     Ok(summary)
 }
 
-pub(super) fn apply_snapshot_to_metadata(
+pub(crate) fn apply_snapshot_to_metadata(
     metadata: &mut IcebergTableMetadata,
     snapshot: IcebergSnapshot,
     next_row_id: Option<i64>,
@@ -304,7 +304,7 @@ pub(crate) fn validate_staged_partition_map_with_lookup(
     Ok(())
 }
 
-pub(super) fn build_snapshot_artifacts(
+pub(crate) fn build_snapshot_artifacts(
     mut state: PreparedCommitState,
     commit_id: &str,
     staged: Vec<PreparedStagedEntry<'_>>,

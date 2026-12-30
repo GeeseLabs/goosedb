@@ -48,23 +48,23 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
-use super::IcebergTableSource;
-use super::TrackedFile;
-use super::cache::BoundedWeakCache;
-use super::deletes::BoundEqualityDelete;
-use super::deletes::EqualityDeleteSet;
-use super::evolution::ColumnMappingContext;
-use super::evolution::FileColumnSource;
-use super::evolution::build_goose_column_mapping;
-use super::evolution::planned_leaves;
-use super::evolution::promote_vector;
-use super::evolution::widen_scalar_stat;
-use super::morsel::RowFilterMode;
-use super::morsel::eval_lineage_column;
 use crate::IoError;
 use crate::goose_db::GooseFile;
 use crate::goose_db::GooseTableSource;
 use crate::goose_db::read_goose_morsel_streaming_with_driver;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::cache::BoundedWeakCache;
+use crate::iceberg::reader::deletes::BoundEqualityDelete;
+use crate::iceberg::reader::deletes::EqualityDeleteSet;
+use crate::iceberg::reader::evolution::ColumnMappingContext;
+use crate::iceberg::reader::evolution::FileColumnSource;
+use crate::iceberg::reader::evolution::build_goose_column_mapping;
+use crate::iceberg::reader::evolution::planned_leaves;
+use crate::iceberg::reader::evolution::promote_vector;
+use crate::iceberg::reader::evolution::widen_scalar_stat;
+use crate::iceberg::reader::morsel::RowFilterMode;
+use crate::iceberg::reader::morsel::eval_lineage_column;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
 use crate::parquet_decoder::EarlyPredicate;
@@ -84,11 +84,11 @@ pub struct GooseDataFile {
     /// Iceberg field IDs of the stored columns, when the writer assigned them.
     field_ids: Option<Vec<u32>>,
     /// `stripe_id -> (first_row, num_rows, stripe_idx)`, positions counted in row order.
-    pub(super) stripes: HashMap<u64, (u64, u64, usize)>,
+    pub(crate) stripes: HashMap<u64, (u64, u64, usize)>,
 }
 
 impl GooseDataFile {
-    pub(super) fn open(
+    pub(crate) fn open(
         file: &GooseFile,
         opts: &ObjectStoreScanOptions,
     ) -> exn::Result<Self, IoError> {
@@ -122,7 +122,7 @@ const RESIDENT_GOOSE_FILES: usize = 256;
 
 /// The opened `.goose` data files of one table source, bounded to
 /// [`RESIDENT_GOOSE_FILES`] resident files.
-pub(super) struct GooseFileCache(BoundedWeakCache<String, GooseDataFile>);
+pub(crate) struct GooseFileCache(BoundedWeakCache<String, GooseDataFile>);
 
 impl Default for GooseFileCache {
     fn default() -> Self {
@@ -131,12 +131,12 @@ impl Default for GooseFileCache {
 }
 
 impl GooseFileCache {
-    pub(super) fn get(&self, key: &str) -> Option<Arc<GooseDataFile>> {
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<GooseDataFile>> {
         self.0.get(key)
     }
 
     /// Every file still reachable, with its key.
-    pub(super) fn live(&self) -> impl Iterator<Item = (&String, Arc<GooseDataFile>)> {
+    pub(crate) fn live(&self) -> impl Iterator<Item = (&String, Arc<GooseDataFile>)> {
         self.0.live()
     }
 
@@ -172,7 +172,7 @@ pub struct IcebergGooseMorsel {
     pub inner: IoMorsel,
     pub adapt: Option<Arc<GooseAdaptPlan>>,
     /// Position in the file of the first row `inner` reads.
-    pub(super) first_row: u64,
+    pub(crate) first_row: u64,
 }
 
 impl fmt::Debug for IcebergGooseMorsel {
@@ -274,14 +274,14 @@ struct PendingGooseSplit {
 
 /// The `.goose` splits of one scan. Their remote prefetch plans are served by one hub, and
 /// files that keep the table's column positions share the scan's filter feedback.
-pub(super) struct GooseScanPlanner {
+pub(crate) struct GooseScanPlanner {
     filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
     prefetch_plans: Vec<RgPrefetchPlan>,
     pending: Vec<PendingGooseSplit>,
 }
 
 impl GooseScanPlanner {
-    pub(super) fn new(filter_feedback: Option<Arc<AdaptiveFilterFeedback>>) -> Self {
+    pub(crate) fn new(filter_feedback: Option<Arc<AdaptiveFilterFeedback>>) -> Self {
         Self {
             filter_feedback,
             prefetch_plans: Vec::new(),
@@ -290,13 +290,13 @@ impl GooseScanPlanner {
     }
 
     /// Number of splits planned so far.
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.pending.len()
     }
 
     /// Starts one prefetch hub over every planned split and returns the splits in planning
     /// order.
-    pub(super) fn finish(
+    pub(crate) fn finish(
         self,
         store: Option<&Arc<dyn ObjectStore>>,
         opts: &ObjectStoreScanOptions,
@@ -335,45 +335,45 @@ impl GooseScanPlanner {
 }
 
 /// The scan inputs shared by every data file of one plan.
-pub(super) struct GooseScanRequest<'a> {
-    pub(super) projection: Option<&'a [usize]>,
-    pub(super) proj_indices: &'a [usize],
-    pub(super) filters: &'a [Expr],
-    pub(super) runtime_filters: &'a [RuntimeFilter],
-    pub(super) zone_filters: &'a [Expr],
-    pub(super) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
-    pub(super) drivers: usize,
+pub(crate) struct GooseScanRequest<'a> {
+    pub(crate) projection: Option<&'a [usize]>,
+    pub(crate) proj_indices: &'a [usize],
+    pub(crate) filters: &'a [Expr],
+    pub(crate) runtime_filters: &'a [RuntimeFilter],
+    pub(crate) zone_filters: &'a [Expr],
+    pub(crate) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
+    pub(crate) drivers: usize,
 }
 
 /// Per-file inputs for planning one `.goose` data file in a table scan.
-pub(super) struct GooseFilePlanInput<'a> {
-    pub(super) resolved_key: &'a str,
-    pub(super) tracked: &'a TrackedFile,
-    pub(super) lineage: (Option<i64>, i64),
-    pub(super) delete_positions: Option<Arc<RoaringTreemap>>,
-    pub(super) raw_eq_deletes: Option<&'a Arc<Vec<Arc<EqualityDeleteSet>>>>,
+pub(crate) struct GooseFilePlanInput<'a> {
+    pub(crate) resolved_key: &'a str,
+    pub(crate) tracked: &'a TrackedFile,
+    pub(crate) lineage: (Option<i64>, i64),
+    pub(crate) delete_positions: Option<Arc<RoaringTreemap>>,
+    pub(crate) raw_eq_deletes: Option<&'a Arc<Vec<Arc<EqualityDeleteSet>>>>,
 }
 
 /// Shared scan inputs for planning `.goose` data files in an incremental diff scan.
-pub(super) struct GooseDiffScanRequest<'a> {
-    pub(super) diff_schema: &'a Schema,
-    pub(super) proj_indices: &'a [usize],
-    pub(super) filters: &'a [Expr],
-    pub(super) runtime_filters: &'a [RuntimeFilter],
-    pub(super) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
+pub(crate) struct GooseDiffScanRequest<'a> {
+    pub(crate) diff_schema: &'a Schema,
+    pub(crate) proj_indices: &'a [usize],
+    pub(crate) filters: &'a [Expr],
+    pub(crate) runtime_filters: &'a [RuntimeFilter],
+    pub(crate) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
 }
 
 /// Per-file inputs for planning one `.goose` data file in an incremental diff scan.
-pub(super) struct GooseDiffFileInput<'a> {
-    pub(super) resolved_key: &'a str,
-    pub(super) tracked: &'a TrackedFile,
-    pub(super) lineage: (Option<i64>, i64),
-    pub(super) weight: i64,
-    pub(super) row_filter: RowFilterMode,
+pub(crate) struct GooseDiffFileInput<'a> {
+    pub(crate) resolved_key: &'a str,
+    pub(crate) tracked: &'a TrackedFile,
+    pub(crate) lineage: (Option<i64>, i64),
+    pub(crate) weight: i64,
+    pub(crate) row_filter: RowFilterMode,
 }
 
 /// Number of positions in `[start, start + len)` that `deleted` holds.
-pub(super) fn deleted_in_range(deleted: &RoaringTreemap, start: u64, len: u64) -> u64 {
+pub(crate) fn deleted_in_range(deleted: &RoaringTreemap, start: u64, len: u64) -> u64 {
     if len == 0 {
         return 0;
     }
@@ -417,7 +417,7 @@ fn adapted_stripe_stats(
 }
 
 impl IcebergTableSource {
-    pub(super) fn store_goose_file(
+    pub(crate) fn store_goose_file(
         &self,
         resolved_key: String,
         file: Arc<GooseDataFile>,
@@ -432,7 +432,7 @@ impl IcebergTableSource {
 
     /// Opens a `.goose` data file once per source. A manifest length opens a remote file
     /// with a single tail read and no length request.
-    pub(super) fn load_goose_cached(
+    pub(crate) fn load_goose_cached(
         &self,
         resolved_key: &str,
         known_len: Option<u64>,
@@ -452,7 +452,7 @@ impl IcebergTableSource {
     }
 
     /// Plans the splits of one surviving `.goose` data file into `planner`.
-    pub(super) fn plan_goose_data_file(
+    pub(crate) fn plan_goose_data_file(
         &self,
         request: &GooseScanRequest<'_>,
         input: GooseFilePlanInput<'_>,
@@ -471,7 +471,7 @@ impl IcebergTableSource {
         let file = self.load_goose_cached(resolved_key, known_len)?;
         let file_schema = file.source.schema();
         let (target_schema, target_fields, eq_deletes) =
-            super::deletes::bind_equality_deletes(self, raw_eq_deletes)?;
+            crate::iceberg::reader::deletes::bind_equality_deletes(self, raw_eq_deletes)?;
         let (column_sources, is_identity) = build_goose_column_mapping(
             file_schema,
             file.field_ids.as_deref(),
@@ -672,7 +672,7 @@ impl IcebergTableSource {
 
     /// Plans an adapted `.goose` split for an incremental diff scan (always positional so `_pos`,
     /// `delete_positions`, and `keep_positions` resolve against exact 0-based file row positions).
-    pub(super) fn plan_goose_diff_file(
+    pub(crate) fn plan_goose_diff_file(
         &self,
         scan: &GooseDiffScanRequest<'_>,
         input: GooseDiffFileInput<'_>,
@@ -892,7 +892,7 @@ impl MorselBatchCursor for AdaptedGooseCursor {
     }
 }
 
-pub(super) fn wrap_adapted_goose_cursor(
+pub(crate) fn wrap_adapted_goose_cursor(
     morsel: &IcebergGooseMorsel,
     inner: Option<Box<dyn MorselBatchCursor>>,
 ) -> Option<Box<dyn MorselBatchCursor>> {
@@ -914,7 +914,7 @@ pub(super) fn wrap_adapted_goose_cursor(
 
 /// Streams the rows of a `.goose` split in the scanned schema. Adapted splits read at most
 /// `max_window_bytes` per stored batch and filter each batch before emitting it.
-pub(super) fn stream_goose_morsel(
+pub(crate) fn stream_goose_morsel(
     morsel: &IcebergGooseMorsel,
     batch_size: usize,
     max_window_bytes: usize,
@@ -929,7 +929,7 @@ pub(super) fn stream_goose_morsel(
 /// Streams the rows of a `.goose` split in the scanned schema, reading its stored split through
 /// a scan driver's `io_uring` ring. Takes `handle` once the stored split is read; a split that
 /// reads nothing, such as one an empty runtime filter excludes, leaves it in place.
-pub(super) fn stream_goose_morsel_with_driver(
+pub(crate) fn stream_goose_morsel_with_driver(
     driver: &LocalUringDriver,
     morsel: &IcebergGooseMorsel,
     handle: &mut Option<Box<dyn Any + Send>>,

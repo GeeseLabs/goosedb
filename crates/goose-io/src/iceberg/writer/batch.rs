@@ -25,30 +25,6 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
-use super::IcebergCommitMode;
-use super::IcebergTableWriter;
-use super::POS_DELETE_FILE_PATH_FIELD_ID;
-use super::POS_DELETE_POS_FIELD_ID;
-use super::PartitionConfig;
-use super::allocate_snapshot_id;
-use super::commit::validate_format_version;
-use super::prepare::SnapshotTotals;
-use super::prepare::new_empty_metadata;
-use super::publish::CommitArtifacts;
-use super::publish::current_timestamp_ms;
-use super::publish::load_existing_metadata_version;
-use super::publish::local_file_len;
-use super::publish::write_metadata_and_hint;
-use super::schema::build_partition_spec;
-use super::schema::ir_schema_to_iceberg;
-use super::snapshot::DataFileDescriptor;
-use super::snapshot::apply_snapshot_to_metadata;
-use super::snapshot::build_commit_summary;
-use super::snapshot::build_data_manifest_entry;
-use super::snapshot::compute_partition_summaries;
-use super::stats::compute_batch_bounds;
-use super::stats::compute_parquet_footer_stats;
-use super::stats::goose_file_stats;
 use crate::IoError;
 use crate::child_uri;
 use crate::goose_db::GooseFragment;
@@ -64,6 +40,30 @@ use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::partition::transform_value;
+use crate::iceberg::writer::IcebergCommitMode;
+use crate::iceberg::writer::IcebergTableWriter;
+use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
+use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
+use crate::iceberg::writer::PartitionConfig;
+use crate::iceberg::writer::allocate_snapshot_id;
+use crate::iceberg::writer::commit::validate_format_version;
+use crate::iceberg::writer::prepare::SnapshotTotals;
+use crate::iceberg::writer::prepare::new_empty_metadata;
+use crate::iceberg::writer::publish::CommitArtifacts;
+use crate::iceberg::writer::publish::current_timestamp_ms;
+use crate::iceberg::writer::publish::load_existing_metadata_version;
+use crate::iceberg::writer::publish::local_file_len;
+use crate::iceberg::writer::publish::write_metadata_and_hint;
+use crate::iceberg::writer::schema::build_partition_spec;
+use crate::iceberg::writer::schema::ir_schema_to_iceberg;
+use crate::iceberg::writer::snapshot::DataFileDescriptor;
+use crate::iceberg::writer::snapshot::apply_snapshot_to_metadata;
+use crate::iceberg::writer::snapshot::build_commit_summary;
+use crate::iceberg::writer::snapshot::build_data_manifest_entry;
+use crate::iceberg::writer::snapshot::compute_partition_summaries;
+use crate::iceberg::writer::stats::compute_batch_bounds;
+use crate::iceberg::writer::stats::compute_parquet_footer_stats;
+use crate::iceberg::writer::stats::goose_file_stats;
 use crate::parquet_writer::write_parquet_file_with_field_ids;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
@@ -396,7 +396,7 @@ fn write_goose_data_file(
     batch: &RowVector,
     stripe_rows: usize,
     ice_schema: &crate::iceberg::metadata::IcebergSchema,
-) -> exn::Result<super::ParquetFooterStats, IoError> {
+) -> exn::Result<crate::iceberg::writer::ParquetFooterStats, IoError> {
     let options = GooseWriteOptions {
         stripe_rows: Some(stripe_rows.clamp(1, 1 << 20)),
         ..GooseWriteOptions::default()

@@ -31,16 +31,6 @@ use parquet::file::reader::RowGroupReader;
 use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
 
-use super::BoundEqualityDelete;
-use super::DELETE_DECODE_CHARGE_STRIDE;
-use super::EqualityDeleteSet;
-use super::ResolvedDeletes;
-use super::SurvivingDataIndex;
-use super::collapse_file_equality_deletes;
-use super::equality::Keys;
-use super::equality::delete_budget;
-use super::estimate_pos_delete_map_bytes;
-use super::estimate_roaring_bytes;
 use crate::IoError;
 use crate::iceberg::deletion_vector::decode_puffin_dv_blob;
 use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
@@ -50,6 +40,18 @@ use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes::BoundEqualityDelete;
+use crate::iceberg::reader::deletes::DELETE_DECODE_CHARGE_STRIDE;
+use crate::iceberg::reader::deletes::EqDeleteMap;
+use crate::iceberg::reader::deletes::EqualityDeleteSet;
+use crate::iceberg::reader::deletes::PosDeleteMap;
+use crate::iceberg::reader::deletes::ResolvedDeletes;
+use crate::iceberg::reader::deletes::SurvivingDataIndex;
+use crate::iceberg::reader::deletes::collapse_file_equality_deletes;
+use crate::iceberg::reader::deletes::equality::Keys;
+use crate::iceberg::reader::deletes::equality::delete_budget;
+use crate::iceberg::reader::deletes::estimate_pos_delete_map_bytes;
+use crate::iceberg::reader::deletes::estimate_roaring_bytes;
 use crate::iceberg::reader::evolution::find_parquet_col;
 use crate::iceberg::reader::evolution::match_parquet_column;
 use crate::iceberg::reader::evolution::promote_vector;
@@ -99,7 +101,7 @@ pub fn bind_equality_deletes(
     let mut scan_fields = source.ice_fields.clone();
     let mut scan_indices = source.id_to_col_idx.clone();
     let mut bound_list = Vec::new();
-    for sets in super::equality::group_by_ids(eq_list.iter().cloned()) {
+    for sets in crate::iceberg::reader::deletes::equality::group_by_ids(eq_list.iter().cloned()) {
         let mut columns = Vec::new();
         let mut nested = Vec::new();
         for &id in &sets[0].equality_ids {
@@ -136,7 +138,7 @@ pub fn bind_equality_deletes(
 }
 
 impl IcebergTableSource {
-    pub(in crate::iceberg::reader) fn collect_candidate_deletes(
+    pub(crate) fn collect_candidate_deletes(
         &self,
         legacy_pos_deletes: &[TrackedFile],
         legacy_eq_deletes: &[TrackedFile],
@@ -158,22 +160,19 @@ impl IcebergTableSource {
 
     /// Lazily loads only the positional deletes, Puffin DVs, and equality deletes that apply to
     /// the surviving (unpruned) `surviving_data` files.
-    pub(in crate::iceberg::reader) fn resolve_deletes_for_surviving_files(
+    pub(crate) fn resolve_deletes_for_surviving_files(
         &self,
         surviving_data: &[(String, &TrackedFile)],
         legacy_pos_deletes: &[TrackedFile],
         legacy_eq_deletes: &[TrackedFile],
         zone_filters: &[Expr],
-    ) -> exn::Result<ResolvedDeletes, IoError> {
+    ) -> exn::Result<(PosDeleteMap, EqDeleteMap), IoError> {
         if surviving_data.is_empty()
             || (self.delete_manifest_indices.is_empty()
                 && legacy_pos_deletes.is_empty()
                 && legacy_eq_deletes.is_empty())
         {
-            return Ok(ResolvedDeletes {
-                pos: HashMap::new(),
-                eq: HashMap::new(),
-            });
+            return Ok((HashMap::new(), HashMap::new()));
         }
 
         let (candidate_pos, candidate_eq) =
@@ -336,7 +335,8 @@ impl IcebergTableSource {
             })
             .collect();
 
-        Ok(ResolvedDeletes { pos: pos_map, eq })
+        let ResolvedDeletes { pos, eq } = ResolvedDeletes { pos: pos_map, eq };
+        Ok((pos, eq))
     }
 
     fn delete_io_concurrency(&self) -> usize {

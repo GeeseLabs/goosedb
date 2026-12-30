@@ -185,7 +185,7 @@ pub fn decode_iceberg_bound(bytes: &[u8], dt: &DataType) -> Option<ScalarValue> 
 
 /// A manifest carries the schema that was current when it was written. Rewrites
 /// must encode and compare all tuples in the result type of the destination spec.
-pub(super) fn normalize_partition_value<'a>(
+pub(crate) fn normalize_partition_value<'a>(
     value: &'a ScalarValue,
     target: &DataType,
 ) -> exn::Result<Cow<'a, ScalarValue>, IoError> {
@@ -636,7 +636,7 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
 }
 
 /// The stored type of partition values that keep the type of their source.
-pub(super) fn identity_stored_type(
+pub(crate) fn identity_stored_type(
     source: &IcebergField,
     transform: PartitionTransform,
 ) -> Option<StoredType> {
@@ -787,7 +787,7 @@ pub(crate) fn read_manifest_file_at_with_schemas(
 }
 
 /// Fetch and decode concurrently, returning results in input order.
-pub(super) fn read_remote_manifests<T: Send>(
+pub(crate) fn read_remote_manifests<T: Send>(
     store: &std::sync::Arc<dyn crate::ObjectStore>,
     keys: Vec<String>,
     decode: impl Fn(&[u8], &str) -> exn::Result<T, IoError> + Sync,
@@ -802,7 +802,7 @@ pub(super) fn read_remote_manifests<T: Send>(
 }
 
 /// Reduce each decoded manifest on its worker so count backfills only retain totals.
-pub(super) fn map_manifest_files<T: Send + Sync>(
+pub(crate) fn map_manifest_files<T: Send + Sync>(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     keys: Vec<String>,
     map: impl Fn(Vec<ManifestEntry>) -> exn::Result<T, IoError> + Sync,
@@ -810,7 +810,7 @@ pub(super) fn map_manifest_files<T: Send + Sync>(
     map_manifest_files_with_schemas(store, keys, &[], map)
 }
 
-pub(super) fn map_manifest_files_with_schemas<T: Send + Sync>(
+pub(crate) fn map_manifest_files_with_schemas<T: Send + Sync>(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     keys: Vec<String>,
     historical_schemas: &[IcebergSchema],

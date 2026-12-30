@@ -19,15 +19,15 @@ use std::sync::Arc;
 
 use goose_ir::Expr;
 
-use super::CachedIcebergFooter;
-use super::IcebergTableSource;
-use super::ParsedManifest;
-use super::TrackedFile;
-use super::goose_file::GooseDataFile;
 use crate::IoError;
 use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
 use crate::iceberg::manifest::parse_snapshot_manifest_bytes_with_schemas;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::reader::CachedIcebergFooter;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::ParsedManifest;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::goose_file::GooseDataFile;
 use crate::object_store::meta_pipeline::metadata_decode_threads;
 use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
 use crate::parquet_reader::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
@@ -44,7 +44,7 @@ impl IcebergTableSource {
     ///
     /// Returns the `.goose` data files it opened or found open, so they stay reachable while
     /// the caller plans the scan.
-    pub(super) fn prefetch_staged_manifests_and_footers(
+    pub(crate) fn prefetch_staged_manifests_and_footers(
         &self,
         zone_filters: &[Expr],
         has_empty_rf: bool,
@@ -442,8 +442,8 @@ impl IcebergTableSource {
 /// A scan driver's `io_uring` reads of an Iceberg table's local data files. Parquet splits and
 /// the stored split of every `.goose` split, adapted or not, read through the driver's ring.
 /// Parquet splits that adapt an evolved schema read through the table source.
-pub(super) struct IcebergLocalPrefetcher {
-    pub(super) driver: crate::local_scan::LocalUringDriver,
+pub(crate) struct IcebergLocalPrefetcher {
+    pub(crate) driver: crate::local_scan::LocalUringDriver,
 }
 
 impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
@@ -452,7 +452,9 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
         morsel: &crate::table_source::IoMorsel,
         budget_bytes: usize,
     ) -> Option<Box<dyn std::any::Any + Send>> {
-        if let Some(goose) = morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>() {
+        if let Some(goose) =
+            morsel.downcast_custom::<crate::iceberg::reader::goose_file::IcebergGooseMorsel>()
+        {
             return crate::goose_db::prefetch_goose_morsel(
                 &self.driver,
                 &goose.inner,
@@ -460,7 +462,7 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
             );
         }
         if morsel
-            .downcast_custom::<super::IcebergAdaptedMorsel>()
+            .downcast_custom::<crate::iceberg::reader::IcebergAdaptedMorsel>()
             .is_some()
         {
             return None;
@@ -476,7 +478,9 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
         batch_size: usize,
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
-        if let Some(goose) = morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>() {
+        if let Some(goose) =
+            morsel.downcast_custom::<crate::iceberg::reader::goose_file::IcebergGooseMorsel>()
+        {
             let inner = crate::goose_db::open_goose_morsel_cursor_with_driver(
                 &self.driver,
                 &goose.inner,
@@ -484,14 +488,18 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
                 batch_size,
                 max_window_bytes,
             )?;
-            return Ok(super::goose_file::wrap_adapted_goose_cursor(goose, inner));
+            return Ok(crate::iceberg::reader::goose_file::wrap_adapted_goose_cursor(goose, inner));
         }
-        if let Some(adapted) = morsel.downcast_custom::<super::IcebergAdaptedMorsel>() {
-            return Ok(Some(Box::new(super::morsel::AdaptedIcebergCursor::new(
-                adapted,
-                batch_size,
-                max_window_bytes,
-            ))));
+        if let Some(adapted) =
+            morsel.downcast_custom::<crate::iceberg::reader::IcebergAdaptedMorsel>()
+        {
+            return Ok(Some(Box::new(
+                crate::iceberg::reader::morsel::AdaptedIcebergCursor::new(
+                    adapted,
+                    batch_size,
+                    max_window_bytes,
+                ),
+            )));
         }
         crate::parquet_reader::open_parquet_morsel_cursor(
             &self.driver,
@@ -513,9 +521,9 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
     ) -> exn::Result<(), IoError> {
         let mut handle = handle;
         let result = if let Some(goose) =
-            morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>()
+            morsel.downcast_custom::<crate::iceberg::reader::goose_file::IcebergGooseMorsel>()
         {
-            super::goose_file::stream_goose_morsel_with_driver(
+            crate::iceberg::reader::goose_file::stream_goose_morsel_with_driver(
                 &self.driver,
                 goose,
                 &mut handle,
@@ -524,7 +532,7 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
                 on_batch,
             )
         } else if morsel
-            .downcast_custom::<super::IcebergAdaptedMorsel>()
+            .downcast_custom::<crate::iceberg::reader::IcebergAdaptedMorsel>()
             .is_some()
         {
             source.read_morsel_streaming(morsel, batch_size, max_window_bytes, on_batch)

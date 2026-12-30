@@ -14,11 +14,11 @@
 
 use std::collections::HashMap;
 
-use super::ColumnRangeReq;
-use super::LocalIoMode;
 use crate::IoError;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
+use crate::uring::ColumnRangeReq;
+use crate::uring::LocalIoMode;
 
 #[derive(Clone, Default)]
 pub struct ScanStrategyCache;

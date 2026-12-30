@@ -30,7 +30,7 @@ use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 
-pub(super) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
+pub(crate) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
 
 /// Describes a single Deletion Vector blob written inside an Apache Iceberg v3 Puffin file.
 #[derive(Debug, Clone)]
@@ -318,7 +318,7 @@ fn validate_puffin_dv_bounds(
     Ok((start, size, end))
 }
 
-pub(super) fn validate_puffin_tail(
+pub(crate) fn validate_puffin_tail(
     tail: &[u8],
     file_len: u64,
     end: u64,
