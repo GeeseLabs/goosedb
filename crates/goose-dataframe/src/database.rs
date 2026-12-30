@@ -651,6 +651,16 @@ impl Session {
             .map(str::to_owned)
     }
 
+    /// Reports whether `name` resolves to a catalog table, view, or built-in metadata view
+    /// without falling back to ad-hoc file path scanning.
+    pub fn catalog_table_exists(&self, name: &str) -> exn::Result<bool, DataFrameError> {
+        use goose_sql::SchemaProvider;
+        self.ctx
+            .lock()
+            .catalog_table_exists(name)
+            .map_err(DataFrameError::from_sql)
+    }
+
     /// Captures the session catalog before inspecting external mounts without holding session
     /// locks.
     #[doc(hidden)]
