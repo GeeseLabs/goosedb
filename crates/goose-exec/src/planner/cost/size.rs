@@ -905,11 +905,10 @@ impl<'a> PlanSizer<'a> {
             }
             LogicalPlan::Union { inputs, .. } => {
                 let children: Vec<_> = inputs.iter().map(|i| self.size(i)).collect();
-                let bound = rows::set_bound(None, children.iter().map(|c| c.cardinality()));
-                let union_rows = children.iter().map(|c| c.est_rows).sum();
+                let bound = rows::set_bound(children.iter().map(|c| c.cardinality()));
                 let combined = PlanSizeEstimate {
-                    est_rows: union_rows,
-                    base_rows: children.iter().map(|c| c.base_rows).sum(),
+                    est_rows: bound.est_rows,
+                    base_rows: bound.base_rows,
                     est_bytes: children
                         .iter()
                         .fold(0u64, |n, c| n.saturating_add(c.est_bytes)),

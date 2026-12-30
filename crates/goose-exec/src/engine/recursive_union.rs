@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 use goose_ir::GlobalContext;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 
 use super::CteResults;
 use super::ExecutionContext;
@@ -31,6 +30,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
+use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
 use crate::operators::distinct::SetResources;
 use crate::operators::hash_agg::GenericAggTable;

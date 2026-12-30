@@ -45,6 +45,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::spill_partitions;
+use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
 use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::operators::sort::FinishSortParams;
@@ -1122,7 +1123,7 @@ impl DistinctAggregation<'_> {
                     parent_cancelled: self.parent_cancelled,
                     resources: self.resources.clone(),
                     schema,
-                    op: goose_ir::SetOp::Except,
+                    op: SetOp::Except,
                     all: false,
                     batch_size: self.batch_size,
                 };

@@ -3,9 +3,9 @@ source: crates/goose-optimizer/tests/transform_trace.rs
 expression: result.render_trace(&options)
 ---
 == Initial Logical Plan == [verify: ok]
-Filter: (r > 0.5)
+Filter: ((r > 0.5) AND (r > lim))
 │ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
-└─ Project: [RANDOM() AS r]
+└─ Project: [RANDOM() AS r, r AS lim]
    └─ TableScan: t projection=[*]
 
 == Optimization Passes ==
@@ -13,7 +13,7 @@ Filter: (r > 0.5)
 (0 passes modified the plan)
 
 == Final Logical Plan == [verify: ok]
-Filter: (r > 0.5)
+Filter: ((r > 0.5) AND (r > lim))
 │ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
-└─ Project: [RANDOM() AS r]
+└─ Project: [RANDOM() AS r, r AS lim]
    └─ TableScan: t projection=[*]

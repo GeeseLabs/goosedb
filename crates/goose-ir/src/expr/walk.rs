@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use goose_types::ColumnId;
 use goose_types::Schema;
 
+use crate::LogicalPlan;
 use crate::expr::Expr;
 use crate::expr::ScalarFunc;
 
@@ -162,22 +163,68 @@ pub(crate) use impl_expr_walk;
 
 impl_expr_walk!(Expr);
 
+impl LogicalPlan {
+    /// Visit expressions in operator order, including CTE definitions and expression subqueries.
+    /// The first visitor error stops the entire walk.
+    pub fn try_visit_exprs_with_subqueries<'a, E>(
+        &'a self,
+        visit: &mut impl FnMut(&'a Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.try_visit(&mut |plan| {
+            plan.try_for_each_expression(|expr| expr.try_visit_exprs_with_subqueries(visit))
+        })
+    }
+
+    /// Like [`Self::any_expr`], crossing subquery boundaries until the first match.
+    pub fn any_expr_with_subqueries<'a>(&'a self, test: &mut impl FnMut(&'a Expr) -> bool) -> bool {
+        self.try_visit_exprs_with_subqueries(&mut |e| if test(e) { Err(()) } else { Ok(()) })
+            .is_err()
+    }
+}
+
 impl Expr {
+    pub(crate) fn subquery_plan(&self) -> Option<&LogicalPlan> {
+        match self {
+            Self::InSubquery { subquery, .. }
+            | Self::Exists { subquery, .. }
+            | Self::ScalarSubquery(subquery) => Some(subquery),
+            _ => None,
+        }
+    }
+
+    /// Visit this node, its expression children, then its subquery plan, stopping on error.
+    /// In particular the left operand of IN precedes the subquery.
+    #[stacksafe::stacksafe]
+    pub fn try_visit_exprs_with_subqueries<'a, E>(
+        &'a self,
+        visit: &mut impl FnMut(&'a Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        visit(self)?;
+        self.try_for_each_child(|child| child.try_visit_exprs_with_subqueries(visit))?;
+        if let Some(plan) = self.subquery_plan() {
+            plan.try_visit_exprs_with_subqueries(visit)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::any_expr`], crossing subquery boundaries until the first match.
+    pub fn any_expr_with_subqueries<'a>(&'a self, test: &mut impl FnMut(&'a Expr) -> bool) -> bool {
+        self.try_visit_exprs_with_subqueries(&mut |e| if test(e) { Err(()) } else { Ok(()) })
+            .is_err()
+    }
+
     fn walk_scope_refs<'a>(&'a self, visit: &mut impl FnMut(ScopeRef<'a>)) {
         self.any_expr(&mut |expr| {
-            match expr {
-                Self::Column {
-                    id,
-                    qualifier,
-                    name,
-                    ..
-                } => {
-                    visit(ScopeRef::Column(*id, qualifier.as_deref(), name));
-                }
-                Self::InSubquery { subquery, .. }
-                | Self::Exists { subquery, .. }
-                | Self::ScalarSubquery(subquery) => visit(ScopeRef::Subquery(subquery)),
-                _ => {}
+            if let Self::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = expr
+            {
+                visit(ScopeRef::Column(*id, qualifier.as_deref(), name));
+            } else if let Some(subquery) = expr.subquery_plan() {
+                visit(ScopeRef::Subquery(subquery));
             }
             false
         });
@@ -220,12 +267,7 @@ impl Expr {
     }
 
     pub fn contains_subquery(&self) -> bool {
-        self.any_expr(&mut |expr| {
-            matches!(
-                expr,
-                Self::ScalarSubquery(_) | Self::InSubquery { .. } | Self::Exists { .. }
-            )
-        })
+        self.any_expr(&mut |expr| expr.subquery_plan().is_some())
     }
 
     pub fn contains_aggregate(&self) -> bool {

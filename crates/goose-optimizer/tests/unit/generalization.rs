@@ -23,6 +23,50 @@ use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::project_named;
 use goose_optimizer::test_utils::scan;
 
+#[test]
+fn id_substitution_is_simultaneous_and_local_to_the_query() {
+    let field = Field::new("x", DataType::Int64, false).with_id(ColumnId(1));
+    let x = col_ref(&field);
+    let y = col_with_id(ColumnId(2), Some("t".into()), "y", DataType::Int64);
+    let null = lit(ScalarValue::Null(DataType::Int64));
+    let map = [
+        (ColumnId(1), y.clone()),
+        (ColumnId(2), null.clone()),
+        (ColumnId::UNBOUND, null.clone()),
+    ]
+    .into();
+    let membership = |operand: Expr| Expr::InSubquery {
+        expr: Box::new(operand),
+        comparison: BinaryOp::Eq,
+        subquery: Box::new(LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::empty(Schema::new(vec![field.clone()]))),
+            predicate: x.clone().gt(lit(0_i64)),
+        }),
+        negated: false,
+    };
+    for nullable in [false, true] {
+        let outer = Expr::OuterColumn {
+            id: ColumnId(1),
+            qualifier: None,
+            name: "x".into(),
+            data_type: DataType::Int64,
+            nullable,
+            depth: 1,
+        };
+        let input = membership(x.clone()).and(y.clone().eq(outer.clone()));
+        let expected = membership(y.clone()).and(null.clone().eq(outer));
+        let actual = bindings::substitute_by_id(input, &map);
+        assert!(bindings::same_physical_expr(&actual, &expected));
+    }
+    for unmapped in [
+        col("x"),
+        col_with_id(ColumnId(3), None, "x", DataType::Int64),
+    ] {
+        let actual = bindings::substitute_by_id(unmapped.clone(), &map);
+        assert!(bindings::same_physical_expr(&actual, &unmapped));
+    }
+}
+
 fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
     let agg = count_star();
     let schema = Schema::new(vec![agg.to_field(&p.schema()).unwrap()]);

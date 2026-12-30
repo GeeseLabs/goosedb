@@ -149,7 +149,6 @@ pub use plan::PERMISSION_CTE_ID_BIT;
 pub use plan::ParquetEncoderProfile;
 pub use plan::Partitioning;
 pub use plan::ScanKeySet;
-pub use plan::SetOp;
 pub use plan::SinkFormat;
 pub use plan::SinkOptions;
 pub use plan::SinkSortField;

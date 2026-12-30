@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
@@ -50,6 +49,13 @@ impl SetResources {
     pub fn charge(&self) -> MemoryReservation {
         MemoryReservation::new(self.pool.clone(), "SetOperationExec")
     }
+}
+
+/// Which left rows to emit when probing the right-hand set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Intersect,
+    Except,
 }
 
 pub struct SetOperation<'a> {

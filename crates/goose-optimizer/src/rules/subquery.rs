@@ -45,6 +45,7 @@ use goose_ir::transform_expr_up;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::map_inner_columns;
 
 pub struct SubqueryDecorrelation;
 
@@ -310,17 +311,8 @@ impl<'a> InnerColumns<'a> {
         expr: Expr,
         replacement: impl Fn(usize) -> Option<Expr>,
     ) -> Result<Expr, IrError> {
-        Ok(transform_expr_up(expr, &mut |e| {
-            if !matches!(e, Expr::Column { .. }) {
-                return Ok(Transformed::no(e));
-            }
-            let replacement = self
-                .slot(&e)
-                .and_then(&replacement)
-                .ok_or_else(|| IrError::invalid_plan("Missing inner subquery column"))?;
-            Ok(Transformed::yes(replacement))
-        })?
-        .data)
+        map_inner_columns(expr, |column| self.slot(column).and_then(&replacement))
+            .ok_or_else(|| IrError::invalid_plan("Missing inner subquery column"))
     }
 }
 

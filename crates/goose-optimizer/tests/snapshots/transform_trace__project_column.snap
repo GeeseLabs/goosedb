@@ -3,22 +3,22 @@ source: crates/goose-optimizer/tests/transform_trace.rs
 expression: result.render_trace(&options)
 ---
 == Initial Logical Plan == [verify: ok]
-Filter: (r > 0.5)
+Filter: ((r > 0.5) AND (r > lim))
 │ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
-└─ Project: [x AS r]
+└─ Project: [x AS r, r AS lim]
    └─ TableScan: t projection=[*]
 
 == Optimization Passes ==
 [main iter 0] PredicatePushdown (APPLIED) [verify: ok]
-Project: [x AS r]
+Project: [x AS r, r AS lim]
 │ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
-└─ Filter: (x > 0.5)
+└─ Filter: ((x > 0.5) AND (x > r))
    │ facts: not_null=[x], bounds={x: [0.5000000000000001, inf] | NaN}
-   └─ TableScan: t projection=[*], filters=[(x > 0.5)]
+   └─ TableScan: t projection=[*], filters=[(x > 0.5), (x > r)]
 
 == Final Logical Plan == [verify: ok]
-Project: [x AS r]
+Project: [x AS r, r AS lim]
 │ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
-└─ Filter: (x > 0.5)
+└─ Filter: ((x > 0.5) AND (x > r))
    │ facts: not_null=[x], bounds={x: [0.5000000000000001, inf] | NaN}
-   └─ TableScan: t projection=[*], filters=[(x > 0.5)]
+   └─ TableScan: t projection=[*], filters=[(x > 0.5), (x > r)]

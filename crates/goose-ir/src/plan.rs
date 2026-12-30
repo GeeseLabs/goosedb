@@ -88,15 +88,6 @@ impl TableScanSpec {
     }
 }
 
-/// Relational logical algebra node.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub enum SetOp {
-    Intersect,
-    Except,
-}
-
 /// Expansion semantics for [`LogicalPlan::Unnest`].
 #[derive(
     Debug,
@@ -466,9 +457,9 @@ macro_rules! logical_inputs {
             }
         }
 
-        pub(crate) fn $expressions<E>(
-            &$($mutable)? self,
-            mut visit: impl FnMut(&$($mutable)? Expr) -> Result<(), E>,
+        pub(crate) fn $expressions<'a, E>(
+            &'a $($mutable)? self,
+            mut visit: impl FnMut(&'a $($mutable)? Expr) -> Result<(), E>,
         ) -> Result<(), E> {
             match self {
                 Self::Unnest { exprs, outer_on, .. } => exprs.$iter().chain(outer_on).try_for_each(visit),
@@ -819,15 +810,7 @@ impl LogicalPlan {
             if let LogicalPlan::TableScan(spec) = plan {
                 names.insert(spec.table_name.clone());
             }
-            plan.any_direct_expr(&mut |expr| {
-                match expr {
-                    Expr::ScalarSubquery(subquery)
-                    | Expr::InSubquery { subquery, .. }
-                    | Expr::Exists { subquery, .. } => collect(subquery, names),
-                    _ => {}
-                }
-                false
-            });
+            plan.visit_direct_subqueries(&mut |subquery| collect(subquery, names));
             for child in plan.children() {
                 collect(child, names);
             }
@@ -867,11 +850,8 @@ impl LogicalPlan {
     /// without recursing into relational child plans.
     pub fn visit_direct_subqueries(&self, visit: &mut impl FnMut(&Self)) {
         self.any_direct_expr(&mut |expr| {
-            match expr {
-                Expr::ScalarSubquery(sub)
-                | Expr::Exists { subquery: sub, .. }
-                | Expr::InSubquery { subquery: sub, .. } => visit(sub),
-                _ => {}
+            if let Some(sub) = expr.subquery_plan() {
+                visit(sub);
             }
             false
         });

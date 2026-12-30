@@ -22,7 +22,6 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

@@ -176,7 +176,7 @@ fn charge_expr<'a, 'b>(
 
 // Charge each occurrence of a replacement before cloning any of them. Missing
 // bindings leave both budgets intact so an affine inverse can still be tried.
-pub(super) fn substitute_columns<'a>(
+fn map_with_budget<'a>(
     predicate: &Expr,
     replacement: impl Fn(&Expr) -> Option<&'a Expr>,
     budget: &mut usize,
@@ -432,7 +432,7 @@ pub(super) fn split_mapped_conjuncts(
             }
             Some(r)
         };
-        if let Some(mapped) = substitute_columns(c, tracked_replacement, &mut budget, &mut bytes)
+        if let Some(mapped) = map_with_budget(c, tracked_replacement, &mut budget, &mut bytes)
             && (!substituted_literal.get()
                 || crate::verify::expr_preserves_derived_types(&mapped)
                 || !crate::verify::expr_preserves_derived_types(c))
