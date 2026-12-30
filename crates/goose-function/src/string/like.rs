@@ -29,11 +29,11 @@ use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::VectorView;
 
-use super::find_literal;
-use super::find_literal_bytes;
-use super::match_text;
-use super::valid_rows;
 use crate::error::FunctionError;
+use crate::string::find_literal;
+use crate::string::find_literal_bytes;
+use crate::string::match_text;
+use crate::string::valid_rows;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LiteralPattern<'a> {
@@ -369,7 +369,7 @@ impl PatternKind {
     }
 }
 
-pub(super) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
+pub(crate) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
     let mut chars = escape.chars();
     let first = chars.next();
     if chars.next().is_some() {
@@ -394,7 +394,7 @@ fn validate_escape(pattern: &str, escape: Option<char>) -> exn::Result<(), Funct
     Ok(())
 }
 
-pub(super) fn eval_like_pattern(
+pub(crate) fn eval_like_pattern(
     text: &str,
     pattern: &str,
     escape: Option<char>,
@@ -821,7 +821,7 @@ impl CompiledLikeMatcher {
         Some(Self::from_kind(pattern, kind, lowercase))
     }
 
-    pub(super) fn literal(pattern: &str, literal: LiteralPattern<'_>) -> Self {
+    pub(crate) fn literal(pattern: &str, literal: LiteralPattern<'_>) -> Self {
         let kind = literal.into_kind(pattern);
         Self::from_kind(pattern, kind, false)
     }
@@ -904,7 +904,7 @@ pub fn match_literal_like(
     LiteralLikeMatcher::new(pattern, input.len()).eval_ref(input, lowercase, active)
 }
 
-pub(super) fn match_escaped_like(
+pub(crate) fn match_escaped_like(
     input: VectorView<'_, Utf8Type>,
     pattern: &str,
     escape: &str,

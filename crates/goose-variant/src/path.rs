@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! JSONPath / dot-bracket path parsing and navigation over [`super::VariantRef`].
+//! JSONPath / dot-bracket path parsing and navigation over [`crate::VariantRef`].
 
 use goose_common::error::IrError;
 
-use super::json::decode_unicode_escape;
+use crate::json::decode_unicode_escape;
 
 /// One navigation step in a [`VariantPath`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

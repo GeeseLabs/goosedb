@@ -58,7 +58,7 @@ fn coerce_temporal_in_place(slot: &mut Expr) {
     }
 }
 
-pub(super) fn check_scalar_function(
+pub(crate) fn check_scalar_function(
     func: ScalarFunc,
     mut args: Vec<Expr>,
     sites: &[InputSite],

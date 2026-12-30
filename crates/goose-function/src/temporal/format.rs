@@ -19,17 +19,17 @@ use goose_ir::civil_from_days;
 use goose_ir::types::days_from_civil_wide;
 use goose_vector::TimestampMicros;
 
-use super::DAY;
-use super::checked_day;
-use super::day_of;
-use super::iso_weekday;
-use super::iso_year_start;
-use super::timestamp;
 use crate::MAX_STRING_BYTES;
 use crate::error::FunctionError;
+use crate::temporal::DAY;
+use crate::temporal::checked_day;
+use crate::temporal::day_of;
+use crate::temporal::iso_weekday;
+use crate::temporal::iso_year_start;
+use crate::temporal::timestamp;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormatStyle {
+pub(crate) enum FormatStyle {
     Posix,
     DateParse,
 }
@@ -119,7 +119,7 @@ fn two_digits(out: &mut String, value: i64) -> std::fmt::Result {
     Ok(())
 }
 
-pub(super) fn format_into(
+pub(crate) fn format_into(
     micros: i128,
     fmt: &str,
     out: &mut String,
@@ -294,7 +294,7 @@ fn set<T: Copy + Eq>(slot: &mut Option<T>, value: T) -> Option<()> {
     Some(())
 }
 
-pub(super) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<TimestampMicros> {
+pub(crate) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<TimestampMicros> {
     let mut fmt = Format::new(fmt, style);
     let mut parts = Parts::default();
     while let Some(token) = fmt.token() {

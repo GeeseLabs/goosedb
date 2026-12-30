@@ -556,7 +556,7 @@ fn swar_zero_bytes(w: u64) -> u64 {
 
 /// Portable 64-bit word-at-a-time single-byte search (8 bytes per step, zero arch gates).
 #[inline]
-pub(super) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
     let splat = u64::from(needle).wrapping_mul(SWAR_LO);
     let mut i = 0;
@@ -581,7 +581,7 @@ pub(super) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
 /// `needle` simultaneously across 8 candidate offsets per iteration, verifying the full
 /// needle only on candidate hits.
 #[inline]
-pub(super) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
         return Some(0);
@@ -630,7 +630,7 @@ pub(super) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize
 /// Fast portable substring search over UTF-8 strings (every nonempty UTF-8 byte match
 /// starts on a valid UTF-8 codepoint boundary).
 #[inline]
-pub(super) fn find_literal(text: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_literal(text: &str, needle: &str) -> Option<usize> {
     find_literal_bytes(text.as_bytes(), needle.as_bytes())
 }
 
@@ -926,7 +926,7 @@ fn eval_transform(
     }
 }
 
-pub(super) fn valid_rows(
+pub(crate) fn valid_rows(
     nulls: Option<&Bitmap>,
     active: Option<&SelectivityVector>,
 ) -> Option<Bitmap> {
@@ -935,7 +935,7 @@ pub(super) fn valid_rows(
 
 // Storage predicates consume the flat hit bitmap directly. A NULL or
 // unselected row must have both its hit bit and its validity bit cleared.
-pub(super) fn match_text(
+pub(crate) fn match_text(
     input: VectorView<'_, Utf8Type>,
     active: Option<&SelectivityVector>,
     mut matcher: impl FnMut(&str) -> exn::Result<bool, FunctionError>,
@@ -1585,11 +1585,11 @@ fn eval_mixed_concat(
     Ok(Vector::Flat(output.finish()))
 }
 
-pub(super) fn string_overflow() -> FunctionError {
+pub(crate) fn string_overflow() -> FunctionError {
     FunctionError::overflow("String result exceeds 16 MiB")
 }
 
-pub(super) fn push_bounded_guarded(
+pub(crate) fn push_bounded_guarded(
     out: &mut String,
     s: &str,
     guard: &mut EvalScratchGuard,

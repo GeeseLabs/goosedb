@@ -30,7 +30,7 @@ use goose_vector::vector::FlatVector;
 use goose_vector::vector::Vector;
 
 #[inline]
-pub(super) fn op_matches_ord(op: BinaryOp, ord: Ordering) -> bool {
+pub(crate) fn op_matches_ord(op: BinaryOp, ord: Ordering) -> bool {
     match op {
         BinaryOp::Eq => ord.is_eq(),
         BinaryOp::NotEq => ord.is_ne(),
@@ -55,7 +55,7 @@ pub(crate) fn compare_constants(
     )))
 }
 
-pub(super) fn map_dictionary_bits(
+pub(crate) fn map_dictionary_bits(
     d: &DictionaryVector,
     active: Option<&Bitmap>,
     bits: &Bitmap,
@@ -91,7 +91,7 @@ pub(crate) fn map_dictionary_selection(
 }
 
 // Fixed-point and wide integer/float comparisons read the original operands directly.
-pub(super) fn comparison_codes(
+pub(crate) fn comparison_codes(
     d: &DictionaryVector,
     active: Option<&Bitmap>,
     target: &DataType,
@@ -202,7 +202,7 @@ pub(crate) fn eval_prim_slice_words<T: Copy>(
 }
 
 #[inline]
-pub(super) fn eval_prim_pair_words<T: Copy>(
+pub(crate) fn eval_prim_pair_words<T: Copy>(
     l_vals: &[T],
     r_vals: &[T],
     active_bm: Option<&Bitmap>,
@@ -231,14 +231,14 @@ pub(super) fn eval_prim_pair_words<T: Copy>(
     })
 }
 
-pub(super) enum FloatValues<'a> {
+pub(crate) enum FloatValues<'a> {
     Float32(&'a [f32]),
     Float64(&'a [f64]),
     Constant(f64),
 }
 
 impl<'a> FloatValues<'a> {
-    pub(super) fn new(vector: &'a Vector) -> Option<Self> {
+    pub(crate) fn new(vector: &'a Vector) -> Option<Self> {
         match vector {
             Vector::Flat(FlatVector::Float32 { values, .. }) => {
                 Some(Self::Float32(values.as_slice()))
@@ -255,7 +255,7 @@ impl<'a> FloatValues<'a> {
         }
     }
 
-    pub(super) fn get(&self, row: usize) -> f64 {
+    pub(crate) fn get(&self, row: usize) -> f64 {
         match self {
             Self::Float32(values) => f64::from(values[row]),
             Self::Float64(values) => values[row],
@@ -264,7 +264,7 @@ impl<'a> FloatValues<'a> {
     }
 }
 
-pub(super) fn eval_order_words(
+pub(crate) fn eval_order_words(
     len: usize,
     active: Option<&Bitmap>,
     left: Option<&Bitmap>,
@@ -279,7 +279,7 @@ pub(super) fn eval_order_words(
     })
 }
 
-pub(super) fn byte_lane(input: &Vector, row: usize) -> Option<&[u8]> {
+pub(crate) fn byte_lane(input: &Vector, row: usize) -> Option<&[u8]> {
     Some(match input.decoded_row(row)? {
         goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
             views[i].as_bytes(buffers)
@@ -295,7 +295,7 @@ pub(super) fn byte_lane(input: &Vector, row: usize) -> Option<&[u8]> {
 
 // Only a projected Boolean needs a separate validity bitmap. Selection
 // loops intersect the active and operand words directly in eval_masked_words.
-pub(super) fn combine_three_nulls(
+pub(crate) fn combine_three_nulls(
     a: Option<&Bitmap>,
     b: Option<&Bitmap>,
     c: Option<&Bitmap>,
@@ -318,7 +318,7 @@ pub(super) fn combine_three_nulls(
     }
 }
 
-pub(super) fn eval_encoded_order(
+pub(crate) fn eval_encoded_order(
     lhs: &Vector,
     op: BinaryOp,
     rhs: &Vector,

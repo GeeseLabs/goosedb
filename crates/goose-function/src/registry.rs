@@ -91,16 +91,16 @@ pub enum DictPolicy {
     IfNoNulls,
 }
 
-pub(super) type ScalarEvalFn = fn(
+pub(crate) type ScalarEvalFn = fn(
     &[&Vector],
     Option<&SelectivityVector>,
     &DataType,
     usize,
 ) -> exn::Result<Vector, FunctionError>;
 
-pub(super) type ScalarRangeFn = fn(&[&DataRange], &DataType) -> Option<DataRange>;
+pub(crate) type ScalarRangeFn = fn(&[&DataRange], &DataType) -> Option<DataRange>;
 
-pub(super) type BinaryEvalFn = fn(
+pub(crate) type BinaryEvalFn = fn(
     BinaryOp,
     &Vector,
     &Vector,
@@ -108,17 +108,17 @@ pub(super) type BinaryEvalFn = fn(
     &DataType,
 ) -> exn::Result<Vector, FunctionError>;
 
-pub(super) type BinaryRangeFn =
+pub(crate) type BinaryRangeFn =
     fn(BinaryOp, &DataRange, &DataRange, &DataType) -> Option<DataRange>;
 
-pub(super) type UnaryEvalFn = fn(
+pub(crate) type UnaryEvalFn = fn(
     UnaryOp,
     &Vector,
     Option<&SelectivityVector>,
     &DataType,
 ) -> exn::Result<Vector, FunctionError>;
 
-pub(super) type UnaryRangeFn = fn(UnaryOp, &DataRange, &DataType) -> Option<DataRange>;
+pub(crate) type UnaryRangeFn = fn(UnaryOp, &DataRange, &DataType) -> Option<DataRange>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ArgumentType {
@@ -317,14 +317,14 @@ pub struct UnaryOpEntry {
 }
 
 pub struct FuncRegistry {
-    pub(super) scalars: HashMap<ScalarFunc, ScalarFuncEntry>,
-    pub(super) sql_scalar_names: HashMap<&'static str, ScalarFunc>,
-    pub(super) binaries: HashMap<BinaryOp, BinaryOpEntry>,
-    pub(super) unaries: HashMap<UnaryOp, UnaryOpEntry>,
-    pub(super) aggregates: HashMap<AggFunc, AggregateDescriptor>,
-    pub(super) sql_aggregate_names: HashMap<&'static str, AggFunc>,
-    pub(super) windows: HashMap<WindowFunc, WindowDescriptor>,
-    pub(super) sql_window_names: HashMap<&'static str, WindowFunc>,
+    pub(crate) scalars: HashMap<ScalarFunc, ScalarFuncEntry>,
+    pub(crate) sql_scalar_names: HashMap<&'static str, ScalarFunc>,
+    pub(crate) binaries: HashMap<BinaryOp, BinaryOpEntry>,
+    pub(crate) unaries: HashMap<UnaryOp, UnaryOpEntry>,
+    pub(crate) aggregates: HashMap<AggFunc, AggregateDescriptor>,
+    pub(crate) sql_aggregate_names: HashMap<&'static str, AggFunc>,
+    pub(crate) windows: HashMap<WindowFunc, WindowDescriptor>,
+    pub(crate) sql_window_names: HashMap<&'static str, WindowFunc>,
 }
 
 static REGISTRY: OnceLock<FuncRegistry> = OnceLock::new();

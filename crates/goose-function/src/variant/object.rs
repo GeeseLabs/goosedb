@@ -29,10 +29,10 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use stacksafe::stacksafe;
 
-use super::append_row_to_variant;
-use super::eval_unary_variant_transform;
-use super::text_at;
 use crate::error::FunctionError;
+use crate::variant::append_row_to_variant;
+use crate::variant::eval_unary_variant_transform;
+use crate::variant::text_at;
 
 fn parse_strict_path(raw: &str) -> exn::Result<VariantPath, FunctionError> {
     VariantPath::parse_strict_json_path(raw)

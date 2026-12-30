@@ -54,7 +54,7 @@ use crate::vectorize::vectorize_2_nullable;
 use crate::vectorize::vectorize_3_fallible;
 
 pub const MICROS_PER_DAY: i64 = goose_ir::types::MICROS_PER_DAY_I64;
-pub(super) const DAY: i128 = MICROS_PER_DAY as i128;
+pub(crate) const DAY: i128 = MICROS_PER_DAY as i128;
 const WEEK: i128 = 7 * DAY;
 const MONDAY_OFFSET: i128 = 3 * DAY;
 
@@ -160,7 +160,7 @@ pub(crate) fn eval_extract_part(
     ))
 }
 
-pub(super) fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
+pub(crate) fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -194,7 +194,7 @@ fn date_overflow() -> FunctionError {
     FunctionError::overflow("Date or timestamp overflow")
 }
 
-pub(super) fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
+pub(crate) fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
     i32::try_from(micros.div_euclid(DAY)).map_err(|_| date_overflow().into())
 }
 
@@ -267,17 +267,17 @@ fn date_trunc(unit: TemporalUnit, micros: i128) -> exn::Result<i128, FunctionErr
     Ok(i128::from(days) * DAY)
 }
 
-pub(super) fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
+pub(crate) fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
     i64::try_from(micros)
         .map(TimestampMicros)
         .map_err(|_| date_overflow().into())
 }
 
-pub(super) fn iso_weekday(days: i64) -> i64 {
+pub(crate) fn iso_weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7) + 1
 }
 
-pub(super) fn iso_year_start(year: i32) -> i64 {
+pub(crate) fn iso_year_start(year: i32) -> i64 {
     let jan4 = days_from_civil_wide(year, 1, 4);
     jan4 - iso_weekday(jan4) + 1
 }

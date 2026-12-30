@@ -26,11 +26,11 @@ use goose_types::temporal::write_date32;
 use goose_types::types::cmp_integer_f64;
 use stacksafe::stacksafe;
 
-use super::builder::VariantBuilder;
-use super::entry::Entry;
-use super::json::write_variant_json;
-use super::path::PathSegment;
-use super::path::VariantPath;
+use crate::builder::VariantBuilder;
+use crate::entry::Entry;
+use crate::json::write_variant_json;
+use crate::path::PathSegment;
+use crate::path::VariantPath;
 
 /// Validates serialized Variant payloads during `rkyv` deserialization so an invalid
 /// `VariantValue` cannot be constructed from untrusted wire bytes.
@@ -191,7 +191,7 @@ impl VariantValue {
     /// Keeps numeric timestamp values in JSON used by existing protocols and persisted keys.
     pub fn to_json_with_numeric_timestamps(&self) -> String {
         let mut out = String::new();
-        super::json::write_json_with_timestamp_mode(self.as_ref(), &mut out, true)
+        crate::json::write_json_with_timestamp_mode(self.as_ref(), &mut out, true)
             .expect("write to String");
         out
     }
@@ -205,7 +205,7 @@ impl fmt::Debug for VariantValue {
 
 impl fmt::Display for VariantValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        super::json::write_variant_json_to(self.as_ref(), f)
+        crate::json::write_variant_json_to(self.as_ref(), f)
     }
 }
 

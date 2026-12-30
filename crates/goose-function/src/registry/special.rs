@@ -27,7 +27,7 @@ use crate::error::FunctionError;
 use crate::kernels::cast_vector_with_active;
 use crate::kernels::eval_cmp_selection_with_active;
 
-pub(super) fn eval_coalesce(
+pub(crate) fn eval_coalesce(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out_type: &DataType,
@@ -220,7 +220,7 @@ pub fn nullif_keep(
         .difference(&equal))
 }
 
-pub(super) fn eval_nullif(
+pub(crate) fn eval_nullif(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out_type: &DataType,

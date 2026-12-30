@@ -43,7 +43,7 @@ use crate::vectorize::vectorize_2_fallible;
 
 // Read native coefficients without constructing a scalar for every operand.
 #[derive(Clone, Copy)]
-pub(super) enum Coefficients<'a> {
+pub(crate) enum Coefficients<'a> {
     Decimal(&'a [i128]),
     I8(&'a [i8]),
     I16(&'a [i16]),
@@ -74,7 +74,7 @@ fn codes_in_range(indices: &[u32], len: usize) -> bool {
 }
 
 impl<'a> Coefficients<'a> {
-    pub(super) fn from_vector(v: &'a Vector) -> Option<(Self, i8)> {
+    pub(crate) fn from_vector(v: &'a Vector) -> Option<(Self, i8)> {
         Some(match v {
             Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) => {
                 (Self::Decimal(values.as_slice()), *scale)
@@ -122,7 +122,7 @@ impl<'a> Coefficients<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn get(&self, i: usize) -> i128 {
+    pub(crate) fn get(&self, i: usize) -> i128 {
         match self {
             Self::Decimal(v) => v[i],
             Self::I8(v) => i128::from(v[i]),
@@ -746,7 +746,7 @@ fn unscaled_arithmetic(
     })))
 }
 
-pub(super) fn eval_decimal_binary(
+pub(crate) fn eval_decimal_binary(
     lhs: &Vector,
     op: BinaryOp,
     rhs: &Vector,
@@ -915,7 +915,7 @@ pub(super) fn eval_decimal_binary(
     }))
 }
 
-pub(super) fn eval_fixed_decimal(
+pub(crate) fn eval_fixed_decimal(
     lhs: &Vector,
     op: BinaryOp,
     rhs: &Vector,

@@ -37,7 +37,7 @@ fn widen_float32_for_exact_cmp(expr: Expr) -> Expr {
     }
 }
 
-pub(super) fn check_binary(
+pub(crate) fn check_binary(
     l: Expr,
     op: BinaryOp,
     r: Expr,
@@ -277,7 +277,7 @@ pub fn comparison_operands(
     Ok((coerce_to(l, &common), coerce_to(r, &common)))
 }
 
-pub(super) fn check_between(
+pub(crate) fn check_between(
     expr: Expr,
     negated: bool,
     low: Expr,
@@ -328,7 +328,7 @@ pub(super) fn check_between(
     })
 }
 
-pub(super) fn check_in_list(
+pub(crate) fn check_in_list(
     lhs: Expr,
     list: Vec<Expr>,
     negated: bool,
@@ -349,7 +349,7 @@ pub(super) fn check_in_list(
     })
 }
 
-pub(super) fn check_case(
+pub(crate) fn check_case(
     mut operand: Option<Expr>,
     mut when_then: Vec<(Expr, Expr)>,
     mut else_expr: Option<Expr>,

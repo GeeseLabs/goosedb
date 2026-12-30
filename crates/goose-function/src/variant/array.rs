@@ -31,10 +31,10 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
-use super::append_row_to_variant;
-use super::eval_unary_variant_transform;
-use super::text_at;
 use crate::error::FunctionError;
+use crate::variant::append_row_to_variant;
+use crate::variant::eval_unary_variant_transform;
+use crate::variant::text_at;
 
 fn strict_array_at<'a>(
     v: &'a Vector,

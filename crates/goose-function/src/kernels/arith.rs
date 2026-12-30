@@ -56,7 +56,7 @@ impl FloatCanonical for f64 {
     }
 }
 
-pub(super) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>, VectorError> {
+pub(crate) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>, VectorError> {
     if matches!(input, Vector::Dictionary(_)) {
         Ok(Cow::Owned(Vector::Flat(input.try_to_flat()?)))
     } else {

@@ -45,13 +45,13 @@ use crate::error::FunctionError;
 use crate::registry::FuncRegistry;
 
 #[derive(Clone, Copy)]
-pub(super) struct InputSite {
-    pub(super) span: Option<goose_ir::SourceSpan>,
-    pub(super) literal: bool,
+pub(crate) struct InputSite {
+    pub(crate) span: Option<goose_ir::SourceSpan>,
+    pub(crate) literal: bool,
 }
 
 impl InputSite {
-    pub(super) fn of(expr: &UntypedExpr) -> Self {
+    pub(crate) fn of(expr: &UntypedExpr) -> Self {
         match expr {
             UntypedExpr::Located { span, expr } => Self {
                 span: Some(*span),
@@ -64,7 +64,7 @@ impl InputSite {
         }
     }
 
-    pub(super) fn input(self, expr: &Expr) -> TypeInput<'_> {
+    pub(crate) fn input(self, expr: &Expr) -> TypeInput<'_> {
         TypeInput::expression(expr, self.span, self.literal)
     }
 }
@@ -612,7 +612,7 @@ pub fn type_check_expr(expr: Expr, schema: &Schema) -> exn::Result<Expr, Functio
 
 /// Attempts lossless literal narrowing so `col = lit` predicates avoid wrapping the column
 /// in a `Cast` and stay eligible for Parquet pushdown and zone-map pruning.
-pub(super) fn try_coerce_literal(expr: &Expr, target: &DataType) -> Option<Expr> {
+pub(crate) fn try_coerce_literal(expr: &Expr, target: &DataType) -> Option<Expr> {
     let Expr::Literal(sv) = expr else {
         return None;
     };
@@ -644,7 +644,7 @@ pub fn coerce_to(expr: Expr, target: &DataType) -> Expr {
     }
 }
 
-pub(super) fn coerce_in_place(slot: &mut Expr, target: &DataType) {
+pub(crate) fn coerce_in_place(slot: &mut Expr, target: &DataType) {
     let from = slot.get_type();
     if &from != target && *target != DataType::Null {
         let expr = slot.take();
@@ -662,7 +662,7 @@ fn widen_u64_average(args: &mut [Expr]) {
     }
 }
 
-pub(super) fn check_aggregate_filter(
+pub(crate) fn check_aggregate_filter(
     expr: UntypedExpr,
     schema: &Schema,
 ) -> exn::Result<Box<Expr>, FunctionError> {
@@ -701,7 +701,7 @@ pub fn variant_quantile_probability(elem: goose_ir::VariantRef<'_>) -> Option<f6
     (q.is_finite() && (0.0..=1.0).contains(&q)).then_some(q)
 }
 
-pub(super) fn common_super_type(
+pub(crate) fn common_super_type(
     types: impl IntoIterator<Item = DataType>,
     context: &str,
 ) -> exn::Result<DataType, FunctionError> {

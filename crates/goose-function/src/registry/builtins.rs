@@ -273,7 +273,7 @@ fn eval_sample_priority(
 }
 
 impl FuncRegistry {
-    pub(super) fn register_default_binaries(&mut self) {
+    pub(crate) fn register_default_binaries(&mut self) {
         let mut insert_bin = |op: BinaryOp,
                               name: &'static str,
                               fallible: bool,
@@ -363,7 +363,7 @@ impl FuncRegistry {
         }
     }
 
-    pub(super) fn register_default_unaries(&mut self) {
+    pub(crate) fn register_default_unaries(&mut self) {
         self.unaries.insert(
             UnaryOp::Not,
             UnaryOpEntry {
@@ -393,7 +393,7 @@ impl FuncRegistry {
         );
     }
 
-    pub(super) fn register_default_scalars(&mut self) {
+    pub(crate) fn register_default_scalars(&mut self) {
         let entries = [
             scalar_entry!(
                 Upper,
@@ -1181,7 +1181,7 @@ impl FuncRegistry {
         }
     }
 
-    pub(super) fn register_default_aggregates(&mut self) {
+    pub(crate) fn register_default_aggregates(&mut self) {
         const NONE: &[&str] = &[];
         for (func, name, sql_callable, aliases) in [
             (AggFunc::Count, "COUNT", true, NONE),
@@ -1246,7 +1246,7 @@ impl FuncRegistry {
         }
     }
 
-    pub(super) fn register_default_windows(&mut self) {
+    pub(crate) fn register_default_windows(&mut self) {
         const NONE: &[&str] = &[];
         for (func, name, aliases) in [
             (WindowFunc::RowNumber, "ROW_NUMBER", NONE),

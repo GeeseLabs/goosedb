@@ -42,7 +42,7 @@ use crate::kernels::variant_display_bytes;
 use crate::kernels::variant_json_bytes;
 use crate::kernels::variant_scratch_bytes;
 
-pub(super) fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
+pub(crate) fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
     match v.decoded_row(row) {
         None => Ok(None),
         Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
@@ -53,7 +53,7 @@ pub(super) fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, Funct
     }
 }
 
-pub(super) fn append_row_to_variant(
+pub(crate) fn append_row_to_variant(
     arg: &Vector,
     row: usize,
     builder: &mut VariantBuilder,
@@ -81,7 +81,7 @@ pub(super) fn append_row_to_variant(
 
 /// Shared unary `Variant -> Variant` transform driver (handles empty/null/constant/active lanes
 /// and per-row memory admission for `STRIP_NULL_VALUES`, `ARRAY_COMPACT`, `ARRAY_DISTINCT`, etc.).
-pub(super) fn eval_unary_variant_transform<S>(
+pub(crate) fn eval_unary_variant_transform<S>(
     arg: &Vector,
     active: Option<&SelectivityVector>,
     len: usize,
