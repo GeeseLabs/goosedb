@@ -3130,15 +3130,8 @@ fn distinct_self_join_preserves_per_pair_draws() {
 fn subquery_guard_tree_inner_empty_join_and_chained_non_cross_snapshots() {
     let options = TraceOptions::default().with_facts(true).with_verify(true);
 
-    // Positive: nullable multi-table outer join (`f.fk = d.dk`) chaining:
-    //   1) `d.dseq IN (SELECT t.tsval FROM sub_zero t JOIN (SELECT 1 / (sval - 10) AS v FROM
-    //      sub_two) u ON t.tsval = u.v)` (verifies inner join leaves use an untagged evaluation
-    //      gate CTE rather than a `PERMISSION_CTE_ID_BIT` CTE so empty `sub_zero` short-circuits
-    //      `sub_two`),
-    //   2) `NOT EXISTS (SELECT 1 FROM sub_err WHERE 1 / (eval - 5) = 1)`,
-    //   3) `CAST(CAST(d.dseq AS Int32) AS Int64) <= (SELECT rval FROM one_row)`.
-    // All three fallible uncorrelated subquery conjuncts chain without any multi-table `Cross`
-    // join.
+    // The IN subquery has a fallible cast behind an empty-side gate. Its result
+    // controls a fallible NOT EXISTS and then a checked outer cast.
     let fact = bound_scan("fact", &[(1, "fk", DataType::Int32, true)]);
     let dim = bound_scan(
         "dim",
@@ -3369,6 +3362,9 @@ fn subquery_guard_tree_inner_empty_join_and_chained_non_cross_snapshots() {
         ]),
     };
 
+    let options = options
+        .with_all_passes(true)
+        .with_why_not("SubqueryDecorrelation");
     let neg_result = Optimizer::new()
         .optimize_with_trace_options(neg_plan, None, &options)
         .unwrap();

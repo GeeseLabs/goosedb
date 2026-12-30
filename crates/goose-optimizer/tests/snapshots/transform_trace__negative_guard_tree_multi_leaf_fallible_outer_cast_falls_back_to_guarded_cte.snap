@@ -42,6 +42,12 @@ WithCtes
                         │ facts: not_null=[__subquery_1]
                         └─ CteRef 1
                              facts: not_null=[__subquery_1]
+[normalize iter 0] InlineCte (unchanged)
+[normalize iter 1] SubqueryDecorrelation (unchanged) -- why-not: no subquery expressions in plan
+[normalize iter 1] InlineCte (unchanged)
+[main iter 0] InlineCte (unchanged)
+[main iter 0] ConstantFolding (unchanged)
+[main iter 0] MergeSameTableAggregates (unchanged)
 [main iter 0] Canonicalize (APPLIED) [verify: ok]
 WithCtes
 │ facts: rows=1..=1, not_null=[cnt]
@@ -72,6 +78,11 @@ WithCtes
                         │ facts: not_null=[__subquery_1]
                         └─ CteRef 1
                              facts: not_null=[__subquery_1]
+[main iter 0] JoinReductions (unchanged)
+[main iter 0] EquivalencePropagation (unchanged)
+[main iter 0] PredicatePushdown (unchanged)
+[main iter 0] WindowTopNPushdown (unchanged)
+[main iter 0] ReorderWindows (unchanged)
 [main iter 0] ProjectionPruning (APPLIED) [verify: ok]
 WithCtes
 │ facts: rows=1..=1, not_null=[cnt]
@@ -102,6 +113,33 @@ WithCtes
                         │ facts: not_null=[__subquery_1]
                         └─ CteRef 1
                              facts: not_null=[__subquery_1]
+[main iter 0] ExistentialSelfJoin (unchanged)
+[main iter 0] LimitPushdown (unchanged)
+[main iter 0] RedundantElimination (unchanged)
+[main iter 1] InlineCte (unchanged)
+[main iter 1] ConstantFolding (unchanged)
+[main iter 1] MergeSameTableAggregates (unchanged)
+[main iter 1] Canonicalize (unchanged) [verify: ok]
+[main iter 1] JoinReductions (unchanged)
+[main iter 1] EquivalencePropagation (unchanged)
+[main iter 1] PredicatePushdown (unchanged)
+[main iter 1] WindowTopNPushdown (unchanged)
+[main iter 1] ReorderWindows (unchanged)
+[main iter 1] ProjectionPruning (unchanged)
+[main iter 1] ExistentialSelfJoin (unchanged)
+[main iter 1] LimitPushdown (unchanged)
+[main iter 1] RedundantElimination (unchanged)
+[pre-reorder iter 2] GroupedMembership (unchanged)
+[pre-reorder iter 2] IntersectInputs (unchanged)
+[pre-reorder iter 2] CommonSubplans (unchanged)
+[pre-reorder iter 2] ProjectionPruning (unchanged)
+[pre-reorder iter 2] RedundantElimination (unchanged)
+[join-reorder iter 2] JoinReorder (unchanged)
+[post-layout iter 3] CommonSubplans (unchanged)
+[post-layout iter 3] ProjectionPruning (unchanged)
+[post-layout iter 3] RedundantElimination (unchanged)
+[post-layout iter 3] EagerDistinctPushdown (unchanged)
+[post-layout iter 3] Canonicalize (unchanged) [verify: ok]
 
 == Join Search Trace ==
 join path=abandoned reason=disconnected equijoin graph
