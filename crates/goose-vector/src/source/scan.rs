@@ -554,6 +554,14 @@ pub trait TableSource: Send + Sync {
         Vec::new()
     }
 
+    /// Rebind catalog-declared identity partition columns onto this reader, if supported.
+    fn with_declared_partition_columns(
+        &self,
+        _declared: &[String],
+    ) -> Option<Arc<dyn TableSource>> {
+        None
+    }
+
     /// Options for appending to this source, if supported. The caller must still
     /// establish write authority over the target location.
     fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {

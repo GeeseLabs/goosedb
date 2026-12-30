@@ -119,6 +119,10 @@ impl TableSource for ParquetTableSource {
         self.partition_columns()
     }
 
+    fn with_declared_partition_columns(&self, declared: &[String]) -> Option<Arc<dyn TableSource>> {
+        Some(Arc::new(self.with_declared_partition_columns(declared)))
+    }
+
     fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
         Ok(Some(Default::default()))
     }

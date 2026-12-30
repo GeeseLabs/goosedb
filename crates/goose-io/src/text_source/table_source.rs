@@ -516,6 +516,12 @@ impl TableSource for TextTableSource {
         self.partition_columns()
     }
 
+    fn with_declared_partition_columns(&self, declared: &[String]) -> Option<Arc<dyn TableSource>> {
+        Some(Arc::new(
+            self.clone_with_declared_partition_columns(declared),
+        ))
+    }
+
     fn prefers_cache_affinity(&self) -> bool {
         true
     }

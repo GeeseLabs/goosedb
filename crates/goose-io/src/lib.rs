@@ -81,7 +81,6 @@ mod uring;
 mod windows_file;
 pub mod workspace;
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 
@@ -201,10 +200,8 @@ pub use object_store::ObjectStore;
 pub use object_store::ObjectStoreMetrics;
 pub use object_store::ObjectStoreMetricsSnapshot;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use object_store::SimulatedObjectStore;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use object_store::io_runtime;
 pub use object_store::run_io;
@@ -260,7 +257,6 @@ pub use spill::governor::ShedVictim;
 pub use spill::governor::SpillCapacityPolicy;
 pub use spill::governor::SpillExtentReservation;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use spill::governor::SpillFaultHook;
 pub use spill::governor::SpillGovernor;
 pub use spill::governor::SpillPressureState;
@@ -783,17 +779,10 @@ pub fn open_cas_generic_table(
         credentials,
         registry,
     )?;
-    if !cas_partitions.is_empty() {
-        if let Some(parquet) = source.as_any().downcast_ref::<ParquetTableSource>() {
-            return Ok(std::sync::Arc::new(
-                parquet.with_declared_partition_columns(&cas_partitions),
-            ));
-        }
-        if let Some(text) = source.as_any().downcast_ref::<TextTableSource>() {
-            return Ok(std::sync::Arc::new(
-                text.clone_with_declared_partition_columns(&cas_partitions),
-            ));
-        }
+    if !cas_partitions.is_empty()
+        && let Some(rebound) = source.with_declared_partition_columns(&cas_partitions)
+    {
+        return Ok(rebound);
     }
     Ok(source)
 }
