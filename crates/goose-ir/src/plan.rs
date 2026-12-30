@@ -297,6 +297,28 @@ macro_rules! impl_plan_traits {
     };
 }
 
+// Partition each non-TableScan/non-WithCtes operator into its shallow metadata/schema
+// fields and recursive relational child fields so physical memo interning and shallow
+// hashing share one variant table with LogicalPlan.
+macro_rules! for_each_plan_shallow_variant {
+    ($mac:ident) => {
+        $mac! {
+            Unnest { shallow: [mode, outer_on, fields, exprs], children: [input] },
+            Window { shallow: [partition_limit, schema, window_exprs], children: [input] },
+            CteRef { shallow: [id, schema], children: [] },
+            Filter { shallow: [predicate], children: [input] },
+            Project { shallow: [schema, exprs], children: [input] },
+            Aggregate { shallow: [grouping_sets, schema, default_groups, group_exprs, aggr_exprs], children: [input] },
+            Join { shallow: [kind, schema, condition], children: [left, right] },
+            Sort { shallow: [exprs], children: [input] },
+            Limit { shallow: [skip, fetch], children: [input] },
+            Union { shallow: [schema], children: [inputs] },
+            Values { shallow: [schema, rows], children: [] }
+        }
+    };
+}
+pub(crate) use for_each_plan_shallow_variant;
+
 impl_plan_traits! {
     Unnest { mode, outer_on, input, exprs, fields },
     Window { input, window_exprs, partition_limit, schema },

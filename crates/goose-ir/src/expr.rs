@@ -283,6 +283,26 @@ impl Hash for LiteralIdentity {
 // Equality and hashing must use the same semantic fields. Bound columns are identified
 // by ID, and the result type cached on an operator is not part of its identity.
 // Keep each field's existing hash order for consumers that fingerprint expressions.
+macro_rules! for_each_expr_identity_variant {
+    ($mac:ident) => {
+        $mac! {
+            ScalarSubquery, Try, IsNull, IsNotNull;
+            Exists { subquery, negated },
+            InSubquery { expr, subquery, negated, comparison },
+            BinaryExpr { left, op, right } ignoring data_type,
+            UnaryExpr { op, expr } ignoring data_type,
+            Cast { expr, data_type },
+            TryCast { expr, data_type },
+            Aggregate { order_by, func, filter, args, distinct, ignore_nulls, limit } ignoring data_type,
+            ScalarFunction { func, args } ignoring data_type,
+            Case { operand, when_then, else_expr } ignoring data_type,
+            Between { expr, negated, low, high },
+            InList { expr, list, negated }
+        }
+    };
+}
+pub(crate) use for_each_expr_identity_variant;
+
 macro_rules! impl_expr_identity {
     ($($tuple:ident),*; $($variant:ident { $($field:ident),+ } $(ignoring $cached:ident)?),*) => {
         impl PartialEq for Expr {
@@ -326,20 +346,7 @@ macro_rules! impl_expr_identity {
     };
 }
 
-impl_expr_identity! {
-    ScalarSubquery, Try, IsNull, IsNotNull;
-    Exists { subquery, negated },
-    InSubquery { expr, subquery, negated, comparison },
-    BinaryExpr { left, op, right } ignoring data_type,
-    UnaryExpr { op, expr } ignoring data_type,
-    Cast { expr, data_type },
-    TryCast { expr, data_type },
-    Aggregate { order_by, func, filter, args, distinct, ignore_nulls, limit } ignoring data_type,
-    ScalarFunction { func, args } ignoring data_type,
-    Case { operand, when_then, else_expr } ignoring data_type,
-    Between { expr, negated, low, high },
-    InList { expr, list, negated }
-}
+for_each_expr_identity_variant!(impl_expr_identity);
 
 impl Eq for Expr {}
 
