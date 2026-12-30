@@ -102,6 +102,10 @@ const SCHEMA_SAMPLE_FILES: usize = 8;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
+fn jsonl_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    document::sequence(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw), false)
+}
+
 /// Path values of the physical columns of one file, by column index.
 pub(crate) type PhysicalHiveValues = Arc<HashMap<usize, ScalarValue>>;
 
@@ -1311,17 +1315,45 @@ impl TextTableSource {
                     stats.bytes_scanned += file_len;
                     let mut start = 0u64;
                     let mut stripe_idx = 0u64;
+                    let mut skip = self.options.skip_leading_records;
                     while start < file_len {
-                        let end = start.saturating_add(stripe_bytes).min(file_len);
+                        let mut end = start.saturating_add(stripe_bytes).min(file_len);
+                        // A skipped prefix may span several independently scheduled stripes.
+                        // Count only complete records and leave the final stripe lazy.
+                        if skip > 0 && end < file_len {
+                            end = end.min(start.saturating_add(64 * 1024));
+                            let raw = read_jsonl_aligned_stripe(
+                                &entry.key,
+                                self.store.as_ref(),
+                                start,
+                                end,
+                                file_len,
+                                false,
+                            )?;
+                            let count = jsonl_records(&raw)
+                                .filter(|r| !r.trim_ascii().is_empty())
+                                .take(skip)
+                                .count();
+                            if count < skip {
+                                skip -= count;
+                                start = end;
+                                continue;
+                            }
+                        }
                         stats.total_row_groups += 1;
-                        morsels.push(self.build_morsel(
+                        let mut morsel = self.build_morsel(
                             (entry, file_len),
                             (stripe_idx, start, end, start == 0 && end == file_len),
                             compression,
                             None,
                             proj_opt.clone(),
                             hive_values.clone(),
-                        ));
+                        );
+                        if stripe_idx == 0 && skip != self.options.skip_leading_records {
+                            Arc::make_mut(&mut morsel.options).skip_leading_records = skip;
+                        }
+                        morsels.push(morsel);
+                        skip = 0;
                         start = end;
                         stripe_idx += 1;
                     }

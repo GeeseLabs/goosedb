@@ -57,6 +57,78 @@ fn unprojected_csv_spelling_proofs_preserve_overflow_and_calendar_errors() {
 }
 
 #[test]
+fn csv_float_overflow_rejects_the_same_rows_under_projection() {
+    let data = b"id,x\n1,340000000000000000000000000000000000000\n2,-350000000000000000000000000000000000000\n3,inf\n";
+    let source = TextTableSource::open_input_bytes(
+        "t",
+        data.to_vec().into(),
+        Some(TextFormat::Csv),
+        TextScanOptions {
+            ignore_errors: true,
+            column_types: [("x".into(), DataType::Float32)].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for projection in [None, Some(&[0][..]), Some(&[][..])] {
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(projection, &[], 16))
+            .unwrap();
+        let rows: usize = splits
+            .iter()
+            .flat_map(|m| source.read_morsel(m, 16).unwrap())
+            .map(|b| b.num_rows)
+            .sum();
+        assert_eq!(rows, 2, "{projection:?}");
+    }
+}
+
+#[test]
+fn jsonl_stripes_skip_records_once_and_preserve_decimal_digits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("amounts.jsonl");
+    let data = br#"{"header":1}
+
+{"header":2}
+{"x":0.12345678901234567890}
+{"x":-1234567890123456789e-20}
+"#;
+    std::fs::write(&path, data).unwrap();
+    let options = TextScanOptions {
+        skip_leading_records: 2,
+        column_types: [("x".into(), DataType::Decimal(21, 20))].into(),
+        ..Default::default()
+    };
+    for stripe in [5, 1024] {
+        let source = TextTableSource::open_locations_with_options(
+            "t",
+            vec![path.to_string_lossy().into()],
+            None,
+            options.clone(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_stripe_bytes(stripe);
+        assert_eq!(source.schema().field(0).name, "x");
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1))
+            .unwrap();
+        let values: Vec<_> = splits
+            .iter()
+            .flat_map(|m| source.read_morsel(m, 1).unwrap())
+            .map(|b| b.get_row(0)[0].clone())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ScalarValue::Decimal128(12345678901234567890, 21, 20),
+                ScalarValue::Decimal128(-1234567890123456789, 21, 20),
+            ]
+        );
+    }
+}
+
+#[test]
 fn json_schema_sampling_checks_nested_numbers_and_preserves_last_duplicate() {
     let bytes = br#"{"b":[{"nested":1e9999}],"bad":1}
 {"a":1,"a":"text","b":[{"nested":1e100}]}

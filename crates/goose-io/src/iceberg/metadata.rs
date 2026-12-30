@@ -24,6 +24,7 @@ use goose_ir::SinkOptions;
 use goose_ir::plan::IcebergTemporalType;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::stored_type::StoredType;
 use crate::IoError;
@@ -65,10 +66,14 @@ pub(super) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), I
 
 /// Values execute in microseconds, so rewriting data files would drop stored nanoseconds.
 pub(super) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
-    if let Some(field) = fields
-        .iter()
-        .find(|f| matches!(f.stored_type(), Some(StoredType::TimestampNanos { .. })))
-    {
+    if let Some(field) = fields.iter().find(|field| {
+        field.any_field(|_, ty| {
+            matches!(
+                ty.as_str().and_then(StoredType::parse),
+                Some(StoredType::TimestampNanos { .. })
+            )
+        })
+    }) {
         exn::bail!(IoError::invalid_sql(format!(
             "Cannot rewrite data files of a table with nanosecond timestamp column '{}': \
              values are read in microseconds",
@@ -79,6 +84,32 @@ pub(super) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(
 }
 
 impl IcebergField {
+    /// Visit only schema nodes, excluding names, documentation and default values.
+    pub(super) fn any_field(&self, predicate: impl Fn(Option<i32>, &Value) -> bool) -> bool {
+        fn visit(
+            id: Option<i32>,
+            ty: &Value,
+            predicate: &impl Fn(Option<i32>, &Value) -> bool,
+        ) -> bool {
+            if predicate(id, ty) {
+                return true;
+            }
+            let child = |node: &Value, id: &str, kind: &str| {
+                let id = node[id].as_i64().and_then(|v| i32::try_from(v).ok());
+                visit(id, &node[kind], predicate)
+            };
+            match ty.get("type").and_then(Value::as_str) {
+                Some("struct") => ty["fields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|f| child(f, "id", "type"))),
+                Some("list") => child(ty, "element-id", "element"),
+                Some("map") => child(ty, "key-id", "key") || child(ty, "value-id", "value"),
+                _ => false,
+            }
+        }
+        visit(Some(self.id), &self.field_type, &predicate)
+    }
+
     pub fn primitive_type(&self) -> Option<&str> {
         self.field_type.as_str()
     }

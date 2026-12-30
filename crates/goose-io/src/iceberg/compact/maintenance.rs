@@ -59,6 +59,19 @@ struct PreparedExpiration {
     expired_snapshots: Vec<IcebergSnapshot>,
 }
 
+fn check_gc_enabled(metadata: &IcebergTableMetadata) -> exn::Result<(), IoError> {
+    if metadata
+        .properties
+        .get("gc.enabled")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg garbage collection is disabled by gc.enabled=false"
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_snapshot_expiration(
     metadata: &mut IcebergTableMetadata,
     retain_count: usize,
@@ -212,6 +225,7 @@ fn expire_snapshots_once(
 ) -> exn::Result<Attempt<ExpireSnapshotsReport>, IoError> {
     let mut loaded_table = backend.load_for_write("No Iceberg table found", origin)?;
     let metadata = &mut loaded_table.metadata;
+    check_gc_enabled(metadata)?;
     let snapshots_before = metadata.snapshots.len();
     let retain_count = retain_last.max(1);
     if snapshots_before <= retain_count {
@@ -496,6 +510,9 @@ fn remove_orphan_files_local_inner(
     };
 
     validate_maintenance_version(&metadata)?;
+    if !dry_run {
+        check_gc_enabled(&metadata)?;
+    }
     // A manager may stage files that only its next commit references.
     crate::iceberg::ownership::check_table_write(
         &table_dir.display().to_string(),
@@ -597,7 +614,12 @@ fn remove_orphan_files_remote_inner(
         unreachable!();
     };
 
-    let referenced_keys = |head: &super::LoadedTable| remote_live_files(obj_store, head);
+    let referenced_keys = |head: &super::LoadedTable| {
+        if !dry_run {
+            check_gc_enabled(&head.metadata)?;
+        }
+        remote_live_files(obj_store, head)
+    };
     let mut live_keys = referenced_keys(&head)?;
     // Staged files are invisible to the head. Writers taking longer than the retention window
     // need a longer cutoff to protect their earliest uploads until commit.
@@ -688,23 +710,33 @@ fn retained_snapshot_ids(
         .iter()
         .map(|s| (s.snapshot_id, s))
         .collect();
-    if let Some(refs) = metadata.extra.get("refs") {
-        for reference in refs
-            .as_object()
-            .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg snapshot refs"))?
-            .values()
-        {
-            let id = reference
-                .get("snapshot-id")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| IoError::invalid_sql("Invalid snapshot ref ID"))?;
-            let mut head = *by_id
-                .get(&id)
-                .ok_or_else(|| IoError::internal("Snapshot ref points to missing snapshot"))?;
-            keep_ids.insert(id);
-            if reference.get("type").and_then(|v| v.as_str()) != Some("branch") {
-                continue;
-            }
+    let refs = metadata
+        .extra
+        .get("refs")
+        .map(|v| {
+            v.as_object()
+                .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg snapshot refs"))
+        })
+        .transpose()?;
+    // An omitted main ref inherits the table retention policy just like an explicit branch.
+    let main = metadata
+        .current_snapshot_id
+        .filter(|&id| id >= 0 && !refs.is_some_and(|r| r.contains_key("main")))
+        .map(|id| serde_json::json!({"type": "branch", "snapshot-id": id}));
+    for reference in refs
+        .into_iter()
+        .flat_map(|r| r.values())
+        .chain(main.as_ref())
+    {
+        let id = reference
+            .get("snapshot-id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| IoError::invalid_sql("Invalid snapshot ref ID"))?;
+        let mut head = *by_id
+            .get(&id)
+            .ok_or_else(|| IoError::internal("Snapshot ref points to missing snapshot"))?;
+        keep_ids.insert(id);
+        if reference.get("type").and_then(|v| v.as_str()) == Some("branch") {
             let read_retention = |key: &str| -> exn::Result<Option<u64>, IoError> {
                 if let Some(value) = reference.get(key) {
                     return value.as_u64().map(Some).ok_or_else(|| {

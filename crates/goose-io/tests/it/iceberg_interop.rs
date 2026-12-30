@@ -3590,6 +3590,49 @@ fn filtered_ids(source: &IcebergTableSource, filter: Expr) -> (Vec<i64>, usize, 
 }
 
 #[test]
+fn nanosecond_survivors_block_copy_on_write_and_nested_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let high = stored_entry(dir.path(), 3, "high.parquet", &STORED_HIGH, &[]);
+    let mut request = goose_io::iceberg::IcebergDmlRequest::new(1);
+    request
+        .deleted_positions
+        .insert(high.data_file.file_path.clone(), vec![1]);
+    publish_stored_table(dir.path(), 3, &[high]);
+    let error = goose_io::iceberg::commit_iceberg_dml_location(
+        dir.path().to_str().unwrap(),
+        request,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("nanosecond"), "{error}");
+
+    let mut meta = IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    assert_eq!(meta.current_snapshot_id, Some(1));
+    let fields = &mut meta.schemas[0].fields;
+    fields.truncate(4);
+    fields[3].field_type = serde_json::json!({
+        "type": "struct", "fields": [{"id": 5, "name": "events", "required": false,
+            "type": {"type": "list", "element-id": 6, "element-required": false,
+                "element": {"type": "map", "key-id": 7, "key": "string",
+                    "value-id": 8, "value": "timestamptz_ns", "value-required": false}}}]
+    });
+    std::fs::write(
+        dir.path().join("metadata/v1.metadata.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    let error = goose_io::iceberg::plan_data_compaction(
+        dir.path(),
+        &goose_io::iceberg::DataCompactionConfig {
+            force_rewrite_all: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(error.message.contains("nanosecond"), "{error}");
+}
+
+#[test]
 fn external_uuid_fixed_and_nanosecond_columns_read_filter_and_prune() {
     let column = goose_ir::col;
     let uuid = |byte: &str| {
@@ -3860,7 +3903,7 @@ fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
     config.iceberg_partitions = options.iceberg_partitions;
     config.iceberg_temporal_columns = options.iceberg_temporal_columns;
     config.iceberg_base_spec = options.iceberg_base_spec.map(|b| *b);
-    let append = |rows: &[Vec<ScalarValue>]| {
+    let batch = |rows: &[Vec<ScalarValue>]| {
         let columns = schema
             .fields
             .iter()
@@ -3870,7 +3913,10 @@ fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
                 Vector::from_scalars(&field.data_type, &values).unwrap()
             })
             .collect();
-        let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
+        RowVector::new(Arc::new(schema.clone()), columns).unwrap()
+    };
+    let append = |rows: &[Vec<ScalarValue>]| {
+        let batch = batch(rows);
         let staging = staging_dir_for(&dir, &goose_io::new_run_id());
         let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), &staging, 0, 0)?;
         writer.write_batch(&batch)?;
@@ -3898,6 +3944,17 @@ fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
         .collect::<Vec<_>>();
     let time = 1_510_871_468_000_001;
     let valid = row(1, DEFAULT_UUID, vec![7; 8], time);
+    let staged = goose_io::iceberg::stage_dml_batches_to_parquet(
+        &goose_io::iceberg::DmlStagingMetadata::from_metadata(&metadata).unwrap(),
+        &[batch(std::slice::from_ref(&valid))],
+        dir.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        staged.files()[0].partition_values["u_bucket"],
+        Some(ScalarValue::Int32(12))
+    );
     // UUID text is stored in one form, whatever its case.
     append(&[
         row(1, &DEFAULT_UUID.to_uppercase(), vec![7; 8], time),
