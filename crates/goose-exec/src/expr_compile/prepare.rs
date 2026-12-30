@@ -783,7 +783,7 @@ pub(crate) fn validate_inputs(
     Ok(())
 }
 
-fn physical_type_compatible(col: &Vector, expected: &DataType) -> bool {
+pub(crate) fn physical_type_compatible(col: &Vector, expected: &DataType) -> bool {
     let physical = col.data_type();
     physical == *expected || expected.allows_narrow_i64_physical(&physical)
 }
@@ -833,7 +833,7 @@ fn decimal_flat_within_precision(flat: &FlatVector, limit128: u128, limit64: Opt
     }
 }
 
-fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+pub(crate) fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
     let limit128 = 10_u128.pow(u32::from(precision));
     let limit64 = (1..=18)
         .contains(&precision)
@@ -909,19 +909,18 @@ impl CompiledProgram {
     /// precision-based infallibility, verifies referenced decimal coefficients
     /// are within contract (falling back to conservative evaluation otherwise).
     pub(crate) fn matches_batch_schema(&self, batch: &RowVector) -> bool {
-        if batch.schema.fields.len() != self.input_schema.len()
-            || !self.matches_batch_physical(batch)
-        {
-            return false;
-        }
-        same_input_layout(&batch.schema, &self.input_schema)
-            || self.bound_slots.iter().all(|b| {
-                batch
-                    .schema
-                    .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
-                    == Some(b.slot)
-                    && batch.schema.field(b.slot).data_type == b.data_type
-            })
+        self.matches_input_schema(&batch.schema) && self.matches_batch_physical(batch)
+    }
+
+    /// A scan may omit the plan's table qualifier. Accept a different layout
+    /// only if every original reference still resolves to its bound slot and type.
+    pub(crate) fn matches_input_schema(&self, schema: &Schema) -> bool {
+        same_input_layout(schema, &self.input_schema)
+            || (schema.len() == self.input_schema.len()
+                && self.bound_slots.iter().all(|b| {
+                    schema.resolve_column(b.id, b.qualifier.as_deref(), &b.name) == Some(b.slot)
+                        && schema.field(b.slot).data_type == b.data_type
+                }))
     }
 
     pub(crate) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {

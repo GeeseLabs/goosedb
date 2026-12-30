@@ -13,14 +13,21 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+#[cfg(feature = "test-utils")]
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 
+use crate::expr_compile::CompiledProgram;
+#[cfg(feature = "test-utils")]
+use crate::expr_compile::ExprCompiler;
+use crate::expr_compile::dag::DagBlock;
+use crate::expr_compile::dag::Op;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyKind;
@@ -42,8 +49,24 @@ pub struct LoweredVal {
     pub data_type: DataType,
 }
 
-/// Lowers `Filter* -> Project* -> (GroupExprs, AggArgExprs)` from `goose_ir::Expr` into
-/// a single deduplicated [`LaneProgram`] with automatic CSE.
+/// Each checked block has a separate SSA namespace. A nested guard can read
+/// dominating inputs but its computed values cannot escape to a sibling.
+pub(in crate::primitives) struct LaneRegion<'a> {
+    block: &'a DagBlock,
+    values: Vec<Option<LoweredVal>>,
+}
+
+impl<'a> LaneRegion<'a> {
+    pub(in crate::primitives) fn new(block: &'a DagBlock) -> Self {
+        Self {
+            block,
+            values: vec![None; block.nodes.len()],
+        }
+    }
+}
+
+/// Lower checked expression blocks into one tile program. The environment maps
+/// the current pipeline schema to base columns or earlier projection registers.
 pub struct LaneLowerer {
     insts: Vec<LaneInst>,
     reg_types: Vec<LaneType>,
@@ -53,14 +76,12 @@ pub struct LaneLowerer {
     /// across `Project` steps).
     env_base_utf8: Vec<Option<usize>>,
     /// Base input schema (before any fused `Project` steps).
-    base_schema: Schema,
+    base_schema: Arc<Schema>,
     /// CSE cache for loaded columns and constant expressions in the current scope.
     col_cache: HashMap<(u16, LaneType), Reg>,
     str_pack_cache: HashMap<(u16, u8), Reg>,
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
-    /// A cast can alias an older register, so roll back expression entries by insertion order.
-    expr_cache: HashMap<(Expr, DataType), (usize, LoweredVal)>,
     last_filter: Option<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
@@ -69,6 +90,10 @@ pub struct LaneLowerer {
 
 impl LaneLowerer {
     pub fn new(base_schema: &Schema) -> Self {
+        Self::from_schema(Arc::new(base_schema.clone()))
+    }
+
+    pub(in crate::primitives) fn from_schema(base_schema: Arc<Schema>) -> Self {
         let n = base_schema.len();
         let env_base_utf8 = (0..n)
             .map(|i| (base_schema.field(i).data_type == DataType::Utf8).then_some(i))
@@ -78,12 +103,11 @@ impl LaneLowerer {
             reg_types: Vec::with_capacity(32),
             env: vec![None; n],
             env_base_utf8,
-            base_schema: base_schema.clone(),
+            base_schema,
             col_cache: HashMap::new(),
             str_pack_cache: HashMap::new(),
             const64_cache: HashMap::new(),
             const128_cache: HashMap::new(),
-            expr_cache: HashMap::new(),
             last_filter: None,
             intermediate_filters: Vec::new(),
             mask_depth: 0,
@@ -158,10 +182,21 @@ impl LaneLowerer {
         }
     }
 
-    /// Lowers a filter predicate expression and appends `EmitMask`.
-    /// Splits top-level `AND` conjunctions sequentially so earlier predicates narrow
-    /// `active_mask` before later (potentially fallible) predicates execute.
+    #[cfg(feature = "test-utils")]
     pub fn lower_filter(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
+        let program = ExprCompiler::compile_filter(predicate, schema, None).ok()?;
+        self.lower_bound_filter(&program, schema)
+    }
+
+    pub(in crate::primitives) fn lower_bound_filter(
+        &mut self,
+        program: &CompiledProgram,
+        schema: &Schema,
+    ) -> Option<()> {
+        let block = program.block_for_schema(schema)?;
+        let [id] = block.outputs[..] else {
+            return None;
+        };
         // One physical filter can emit several masks. Only an intermediate filter
         // needs separate outputs, since the tile already returns the final mask.
         if let Some(start) = self.last_filter.replace(self.insts.len()) {
@@ -175,72 +210,79 @@ impl LaneLowerer {
                     .collect(),
             );
         }
-        self.lower_conjuncts(predicate, schema)
+        self.lower_conjuncts(&mut LaneRegion::new(block), id)
     }
 
-    fn lower_conjuncts(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
-        if let Expr::BinaryExpr {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } = predicate
-        {
-            self.lower_conjuncts(left, schema)?;
-            return self.lower_conjuncts(right, schema);
+    // WHERE drops false and NULL before evaluating the next conjunct. A
+    // projected AND uses the broader NotFalse mask to preserve three-valued logic.
+    #[stacksafe::stacksafe]
+    fn lower_conjuncts(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<()> {
+        let node = region.block.nodes.get(id)?;
+        match (node.op.as_ref(), node.inputs.as_slice()) {
+            (Op::Binary(entry), &[left, right]) if entry.op == BinaryOp::And => {
+                self.lower_conjuncts(region, left)?;
+                return self.lower_conjuncts(region, right);
+            }
+            (Op::Guard(entry, rhs), &[left]) if entry.op == BinaryOp::And => {
+                self.lower_conjuncts(region, left)?;
+                let [right] = rhs.outputs[..] else {
+                    return None;
+                };
+                return self.lower_conjuncts(&mut LaneRegion::new(rhs), right);
+            }
+            _ => {}
         }
-        let val = self.lower_expr(predicate, schema)?;
+        let val = self.lower_node(region, id)?;
         if val.lane_ty != LaneType::Bool {
             return None;
         }
         self.emit(LaneInst::EmitMask { src: val.reg });
-        self.expr_cache.clear();
         Some(())
     }
 
-    /// Lowers a `Project` step by rebinding `self.env` to the lowered output expressions.
-    pub fn lower_project(&mut self, exprs: &[Expr], input_schema: &Schema) -> Option<()> {
-        let mut next_env = Vec::with_capacity(exprs.len());
-        let mut next_utf8 = Vec::with_capacity(exprs.len());
-        for expr in exprs {
-            // Preserve bare inline UTF-8 column pass-throughs by original base column index
-            // so column renames/swaps (`SELECT a AS b, b AS a`) never collide on name lookup.
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = expr
+    #[cfg(feature = "test-utils")]
+    pub fn lower_project(&mut self, exprs: &[Expr], schema: &Schema) -> Option<()> {
+        let program = ExprCompiler::compile(exprs, schema, None).ok()?;
+        self.lower_bound_project(&program, schema)
+    }
+
+    /// Rebind only after every output is known. A renamed UTF-8 input still
+    /// refers to its original column when packed as an inline group key.
+    pub(in crate::primitives) fn lower_bound_project(
+        &mut self,
+        program: &CompiledProgram,
+        schema: &Schema,
+    ) -> Option<()> {
+        let block = program.block_for_schema(schema)?;
+        let mut region = LaneRegion::new(block);
+        let mut next_env = Vec::with_capacity(block.outputs.len());
+        let mut next_utf8 = Vec::with_capacity(block.outputs.len());
+        for &id in &block.outputs {
+            let node = &block.nodes[id];
+            if let Op::Column(idx) = node.op.as_ref()
+                && node.output_type == DataType::Utf8
             {
-                let idx = input_schema.resolve_column(*id, qualifier.as_deref(), name)?;
-                let dt = input_schema.field(idx).data_type.clone();
-                if dt == DataType::Utf8 && self.env.get(idx).and_then(|v| v.as_ref()).is_none() {
-                    let base_slot = self.env_base_utf8.get(idx).copied().flatten()?;
-                    next_env.push(None);
-                    next_utf8.push(Some(base_slot));
-                    continue;
-                }
+                let slot = self.env_base_utf8.get(*idx).copied().flatten()?;
+                next_env.push(None);
+                next_utf8.push(Some(slot));
+                continue;
             }
-            let val = self.lower_expr(expr, input_schema)?;
-            next_env.push(Some(val));
+            next_env.push(Some(self.lower_node(&mut region, id)?));
             next_utf8.push(None);
         }
         self.env = next_env;
         self.env_base_utf8 = next_utf8;
-        self.expr_cache.clear();
         Some(())
     }
 
     /// Lowers an inline UTF-8 group key column (must trace to a base `Utf8` column).
+    #[cfg(feature = "test-utils")]
     pub fn lower_str_key(
         &mut self,
         expr: &Expr,
         schema: &Schema,
         max_bytes: u8,
     ) -> Option<LoweredVal> {
-        if max_bytes > 12 {
-            return None;
-        }
         let Expr::Column {
             id,
             qualifier,
@@ -251,6 +293,17 @@ impl LaneLowerer {
             return None;
         };
         let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+        self.lower_str_column(slot, max_bytes)
+    }
+
+    pub(in crate::primitives) fn lower_str_column(
+        &mut self,
+        slot: usize,
+        max_bytes: u8,
+    ) -> Option<LoweredVal> {
+        if max_bytes > 12 {
+            return None;
+        }
         let base_slot = self.env_base_utf8.get(slot).copied().flatten()?;
         if self.base_schema.field(base_slot).data_type != DataType::Utf8 {
             return None;
@@ -281,15 +334,14 @@ impl LaneLowerer {
     /// Scalar lowering appends instructions and registers without rebinding columns or filters.
     pub(in crate::primitives) fn try_lower_output(
         &mut self,
-        expr: &Expr,
-        schema: &Schema,
+        region: &mut LaneRegion<'_>,
+        id: usize,
         output: &DataType,
     ) -> Option<Reg> {
         let insts = self.insts.len();
         let regs = self.reg_types.len();
-        let cached = self.expr_cache.len();
         let depth = self.mask_depth;
-        if let Some(value) = self.lower_expr(expr, schema)
+        if let Some(value) = self.lower_node(region, id)
             && value.data_type == *output
         {
             return Some(value.reg);
@@ -300,75 +352,88 @@ impl LaneLowerer {
         if self.reg_types.len() != regs {
             self.reg_types.truncate(regs);
             self.col_cache.retain(|_, reg| usize::from(reg.0) < regs);
-            self.str_pack_cache
-                .retain(|_, reg| usize::from(reg.0) < regs);
             self.const64_cache
                 .retain(|_, reg| usize::from(reg.0) < regs);
             self.const128_cache
                 .retain(|_, reg| usize::from(reg.0) < regs);
-        }
-        if self.expr_cache.len() != cached {
-            self.expr_cache.retain(|_, (order, _)| *order < cached);
+            for value in &mut region.values {
+                if value.as_ref().is_some_and(|v| usize::from(v.reg.0) >= regs) {
+                    *value = None;
+                }
+            }
         }
         None
     }
 
-    /// Lowers a scalar expression against `schema` into an SSA register.
+    #[cfg(feature = "test-utils")]
     pub fn lower_expr(&mut self, expr: &Expr, schema: &Schema) -> Option<LoweredVal> {
-        let dt = expr.data_type(schema).ok()?;
-        let cacheable = !matches!(expr, Expr::Column { .. });
-        let cache_key = cacheable.then(|| (expr.clone(), dt.clone()));
-        if let Some(key) = &cache_key
-            && let Some((_, hit)) = self.expr_cache.get(key)
-        {
-            return Some(hit.clone());
-        }
+        let program = ExprCompiler::compile_one(expr, schema, None).ok()?;
+        self.lower_single(program.block_for_schema(schema)?)
+    }
 
-        let lowered = match expr {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => {
-                let idx = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-                if let Some(bound) = self.env.get(idx).and_then(|v| v.clone()) {
-                    bound
-                } else {
-                    let base_idx =
-                        self.base_schema
-                            .resolve_column(*id, qualifier.as_deref(), name)?;
-                    let lane_ty = Self::lane_type_of(&dt)?;
-                    let col_idx = u16::try_from(base_idx).ok()?;
-                    let reg = if let Some(&r) = self.col_cache.get(&(col_idx, lane_ty)) {
-                        r
-                    } else {
-                        let dst = self.alloc_reg(lane_ty)?;
-                        self.emit(LaneInst::LoadCol {
-                            dst,
-                            col_idx,
-                            ty: lane_ty,
-                        });
-                        if self.mask_depth == 0 {
-                            self.col_cache.insert((col_idx, lane_ty), dst);
-                        }
-                        dst
-                    };
-                    LoweredVal {
-                        reg,
-                        lane_ty,
-                        data_type: dt.clone(),
-                    }
-                }
+    fn lower_single(&mut self, block: &DagBlock) -> Option<LoweredVal> {
+        let [id] = block.outputs[..] else {
+            return None;
+        };
+        self.lower_node(&mut LaneRegion::new(block), id)
+    }
+
+    fn lower_column(&mut self, base_idx: usize, dt: &DataType) -> Option<LoweredVal> {
+        if let Some(bound) = self.env.get(base_idx)? {
+            return (bound.data_type == *dt).then(|| bound.clone());
+        }
+        if self.base_schema.fields.get(base_idx)?.data_type != *dt {
+            return None;
+        }
+        let lane_ty = Self::lane_type_of(dt)?;
+        let col_idx = u16::try_from(base_idx).ok()?;
+        let reg = if let Some(&r) = self.col_cache.get(&(col_idx, lane_ty)) {
+            r
+        } else {
+            let dst = self.alloc_reg(lane_ty)?;
+            self.emit(LaneInst::LoadCol {
+                dst,
+                col_idx,
+                ty: lane_ty,
+            });
+            if self.mask_depth == 0 {
+                self.col_cache.insert((col_idx, lane_ty), dst);
             }
-            Expr::Literal(sv) => self.lower_literal(sv, &dt)?,
-            Expr::IsNull(inner) => {
-                let v = self.lower_expr(inner, schema)?;
+            dst
+        };
+        Some(LoweredVal {
+            reg,
+            lane_ty,
+            data_type: dt.clone(),
+        })
+    }
+
+    /// Lower only nodes reachable from demanded outputs. A register is reusable
+    /// by node ID in this block, including when two names reference the same slot.
+    #[stacksafe::stacksafe]
+    pub(in crate::primitives) fn lower_node(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        id: usize,
+    ) -> Option<LoweredVal> {
+        if let Some(value) = region.values.get(id)? {
+            return Some(value.clone());
+        }
+        let node = &region.block.nodes[id];
+        let dt = &node.output_type;
+        if node.inputs.iter().any(|&input| input >= id) {
+            return None;
+        }
+        let lowered = match (node.op.as_ref(), node.inputs.as_slice()) {
+            (Op::Column(slot), []) => self.lower_column(*slot, dt)?,
+            (Op::Literal(sv), []) => self.lower_literal(sv, dt)?,
+            (Op::IsNull(negated), &[input]) => {
+                let v = self.lower_node(region, input)?;
                 let dst = self.alloc_reg(LaneType::Bool)?;
                 self.emit(LaneInst::IsNull {
                     dst,
                     src: v.reg,
-                    negated: false,
+                    negated: *negated,
                 });
                 LoweredVal {
                     reg: dst,
@@ -376,25 +441,9 @@ impl LaneLowerer {
                     data_type: DataType::Boolean,
                 }
             }
-            Expr::IsNotNull(inner) => {
-                let v = self.lower_expr(inner, schema)?;
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::IsNull {
-                    dst,
-                    src: v.reg,
-                    negated: true,
-                });
-                LoweredVal {
-                    reg: dst,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
-                }
-            }
-            Expr::UnaryExpr {
-                op, expr: inner, ..
-            } => {
-                let v = self.lower_expr(inner, schema)?;
-                match op {
+            (Op::Unary(entry), &[input]) => {
+                let v = self.lower_node(region, input)?;
+                match entry.op {
                     UnaryOp::Not => {
                         if v.lane_ty != LaneType::Bool {
                             return None;
@@ -436,21 +485,44 @@ impl LaneLowerer {
                     _ => return None,
                 }
             }
-            Expr::BinaryExpr {
-                left,
-                op,
-                right,
-                data_type: out_dt,
-            } => self.lower_binary(left, *op, right, out_dt, schema)?,
-            Expr::Between {
-                expr: inner,
-                negated,
-                low,
-                high,
-            } => {
-                let v = self.lower_expr(inner, schema)?;
-                let lo = self.lower_expr(low, schema)?;
-                let hi = self.lower_expr(high, schema)?;
+            (Op::Binary(entry), &[left, right]) => {
+                let lv = self.lower_node(region, left)?;
+                let rv = self.lower_node(region, right)?;
+                self.lower_binary(lv, entry.op, rv, dt)?
+            }
+            (Op::AdjustedDecimalProduct(adjust), &[factor, column]) => {
+                let factor = self.lower_node(region, factor)?;
+                let col = self.lower_node(region, column)?;
+                let literal = self.lower_literal(&adjust.literal, &adjust.literal.data_type())?;
+                let (lhs, rhs) = if adjust.left_constant {
+                    (literal, col)
+                } else {
+                    (col, literal)
+                };
+                let adjusted = self.lower_binary(lhs, adjust.inner.op, rhs, &adjust.inner_type)?;
+                let (lhs, rhs) = if adjust.factor_first {
+                    (factor, adjusted)
+                } else {
+                    (adjusted, factor)
+                };
+                self.lower_binary(lhs, adjust.mul.op, rhs, dt)?
+            }
+            (Op::Guard(entry, rhs), &[left]) => {
+                let mode = match entry.op {
+                    BinaryOp::And => MaskPushMode::NotFalse,
+                    BinaryOp::Or => MaskPushMode::NotTrue,
+                    _ => return None,
+                };
+                let lv = self.lower_node(region, left)?;
+                self.push_mask(lv.reg, mode)?;
+                let rv = self.lower_single(rhs)?;
+                self.pop_mask();
+                self.lower_binary(lv, entry.op, rv, dt)?
+            }
+            (Op::Between { negated }, &[input, low, high]) => {
+                let v = self.lower_node(region, input)?;
+                let lo = self.lower_node(region, low)?;
+                let hi = self.lower_node(region, high)?;
                 let ge = self.lower_cmp_vals(&v, CmpOp::GtEq, &lo)?;
                 let le = self.lower_cmp_vals(&v, CmpOp::LtEq, &hi)?;
                 let both = self.alloc_reg(LaneType::Bool)?;
@@ -472,41 +544,33 @@ impl LaneLowerer {
                     data_type: DataType::Boolean,
                 }
             }
-            Expr::Cast {
-                expr: inner,
-                data_type: target_dt,
-            } => {
-                let v = self.lower_expr(inner, schema)?;
-                self.lower_cast(&v, target_dt, false)?
+            (Op::Cast(try_cast), &[input]) => {
+                let v = self.lower_node(region, input)?;
+                self.lower_cast(&v, dt, *try_cast)?
             }
-            Expr::TryCast {
-                expr: inner,
-                data_type: target_dt,
-            } => {
-                let v = self.lower_expr(inner, schema)?;
-                self.lower_cast(&v, target_dt, true)?
-            }
-            Expr::Case {
-                operand: None,
-                when_then,
-                else_expr,
-                data_type: out_dt,
-            } if !when_then.is_empty() => {
+            (
+                Op::Case {
+                    operand: None,
+                    branches: when_then,
+                    otherwise: else_expr,
+                    ..
+                },
+                [],
+            ) if !when_then.is_empty() => {
                 if self.mask_depth + when_then.len() + 1 > MAX_MASK_STACK {
                     return None;
                 }
+                let out_dt = dt;
                 let target_lane = Self::lane_type_of(out_dt)?;
-                // Evaluate WHEN/THEN branches left-to-right under narrowed active masks so
-                // fallible expressions in unselected branches never write to `err_bits`.
                 let mut branches: Vec<(Reg, Reg)> = Vec::with_capacity(when_then.len());
                 let mut pushed_not_true = 0usize;
                 for (cond_expr, then_expr) in when_then {
-                    let cond = self.lower_expr(cond_expr, schema)?;
+                    let cond = self.lower_single(cond_expr)?;
                     if cond.lane_ty != LaneType::Bool {
                         return None;
                     }
                     self.push_mask(cond.reg, MaskPushMode::TrueOnly)?;
-                    let then_v = self.lower_expr(then_expr, schema)?;
+                    let then_v = self.lower_single(then_expr)?;
                     let then_coerced = self.coerce_val(&then_v, out_dt)?;
                     self.pop_mask();
                     branches.push((cond.reg, then_coerced.reg));
@@ -516,7 +580,7 @@ impl LaneLowerer {
                 }
                 let mut acc = match else_expr {
                     Some(e) => {
-                        let ev = self.lower_expr(e, schema)?;
+                        let ev = self.lower_single(e)?;
                         self.coerce_val(&ev, out_dt)?
                     }
                     None => {
@@ -555,12 +619,10 @@ impl LaneLowerer {
             _ => return None,
         };
 
-        if self.mask_depth == 0
-            && let Some(key) = cache_key
-        {
-            self.expr_cache
-                .insert(key, (self.expr_cache.len(), lowered.clone()));
+        if lowered.data_type != *dt {
+            return None;
         }
+        region.values[id] = Some(lowered.clone());
         Some(lowered)
     }
 
@@ -806,7 +868,11 @@ impl LaneLowerer {
         }
     }
 
-    fn coerce_val(&mut self, v: &LoweredVal, target_dt: &DataType) -> Option<LoweredVal> {
+    pub(in crate::primitives) fn coerce_val(
+        &mut self,
+        v: &LoweredVal,
+        target_dt: &DataType,
+    ) -> Option<LoweredVal> {
         if &v.data_type == target_dt {
             return Some(v.clone());
         }
@@ -815,65 +881,35 @@ impl LaneLowerer {
 
     fn lower_binary(
         &mut self,
-        left: &Expr,
+        lv: LoweredVal,
         op: BinaryOp,
-        right: &Expr,
+        rv: LoweredVal,
         out_dt: &DataType,
-        schema: &Schema,
     ) -> Option<LoweredVal> {
-        match op {
-            BinaryOp::And => {
-                let l = self.lower_expr(left, schema)?;
-                if l.lane_ty != LaneType::Bool {
-                    return None;
-                }
-                self.push_mask(l.reg, MaskPushMode::NotFalse)?;
-                let r = self.lower_expr(right, schema)?;
-                self.pop_mask();
-                if r.lane_ty != LaneType::Bool {
-                    return None;
-                }
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::BoolAnd {
-                    dst,
-                    lhs: l.reg,
-                    rhs: r.reg,
-                });
-                return Some(LoweredVal {
-                    reg: dst,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
-                });
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            if lv.lane_ty != LaneType::Bool || rv.lane_ty != LaneType::Bool {
+                return None;
             }
-            BinaryOp::Or => {
-                let l = self.lower_expr(left, schema)?;
-                if l.lane_ty != LaneType::Bool {
-                    return None;
-                }
-                self.push_mask(l.reg, MaskPushMode::NotTrue)?;
-                let r = self.lower_expr(right, schema)?;
-                self.pop_mask();
-                if r.lane_ty != LaneType::Bool {
-                    return None;
-                }
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::BoolOr {
+            let dst = self.alloc_reg(LaneType::Bool)?;
+            self.emit(if op == BinaryOp::And {
+                LaneInst::BoolAnd {
                     dst,
-                    lhs: l.reg,
-                    rhs: r.reg,
-                });
-                return Some(LoweredVal {
-                    reg: dst,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
-                });
-            }
-            _ => {}
+                    lhs: lv.reg,
+                    rhs: rv.reg,
+                }
+            } else {
+                LaneInst::BoolOr {
+                    dst,
+                    lhs: lv.reg,
+                    rhs: rv.reg,
+                }
+            });
+            return Some(LoweredVal {
+                reg: dst,
+                lane_ty: LaneType::Bool,
+                data_type: DataType::Boolean,
+            });
         }
-
-        let lv = self.lower_expr(left, schema)?;
-        let rv = self.lower_expr(right, schema)?;
-
         if let Some(cmp_op) = CmpOp::from_binary_op(op) {
             return self.lower_cmp_vals(&lv, cmp_op, &rv);
         }
@@ -902,70 +938,72 @@ impl LaneLowerer {
         // Arithmetic operators
         match out_dt {
             DataType::Decimal(p, s) => {
-                let p = *p;
-                let s = *s;
-                match op {
-                    BinaryOp::Add | BinaryOp::Sub => {
-                        let lc = self.coerce_val(&lv, &DataType::Decimal(38, s))?;
-                        let rc = self.coerce_val(&rv, &DataType::Decimal(38, s))?;
-                        let dst = self.alloc_reg(LaneType::Wide128)?;
-                        let inst = if op == BinaryOp::Add {
-                            LaneInst::Add128 {
-                                dst,
-                                lhs: lc.reg,
-                                rhs: rc.reg,
-                                max_precision: p,
-                            }
-                        } else {
-                            LaneInst::Sub128 {
-                                dst,
-                                lhs: lc.reg,
-                                rhs: rc.reg,
-                                max_precision: p,
-                            }
-                        };
-                        self.emit(inst);
-                        Some(LoweredVal {
-                            reg: dst,
-                            lane_ty: LaneType::Wide128,
-                            data_type: DataType::Decimal(p, s),
-                        })
-                    }
-                    BinaryOp::Mul => {
-                        let lc = match lv.data_type {
-                            DataType::Decimal(..) => lv,
-                            _ => self.coerce_val(&lv, &DataType::Decimal(38, 0))?,
-                        };
-                        let rc = match rv.data_type {
-                            DataType::Decimal(..) => rv,
-                            _ => self.coerce_val(&rv, &DataType::Decimal(38, 0))?,
-                        };
-                        let (DataType::Decimal(_, sx), DataType::Decimal(_, sy)) =
-                            (&lc.data_type, &rc.data_type)
-                        else {
+                let left = match lv.data_type {
+                    DataType::Decimal(..) => lv,
+                    _ => self.coerce_val(&lv, &DataType::Decimal(38, 0))?,
+                };
+                let right = match rv.data_type {
+                    DataType::Decimal(..) => rv,
+                    _ => self.coerce_val(&rv, &DataType::Decimal(38, 0))?,
+                };
+                let (DataType::Decimal(_, sx), DataType::Decimal(_, sy)) =
+                    (left.data_type, right.data_type)
+                else {
+                    return None;
+                };
+                let (p, s) = (*p, *s);
+                let (lhs, rhs) = (left.reg, right.reg);
+                let dst = self.alloc_reg(LaneType::Wide128)?;
+                let inst = match op {
+                    BinaryOp::Add | BinaryOp::Sub if sx != s || sy != s => {
+                        // Only implicit alignment can be folded into the operation. A cast
+                        // may also be read by a projection or aggregate outside this program.
+                        if sx > s || sy > s || s.abs_diff(sx) > 38 || s.abs_diff(sy) > 38 {
                             return None;
-                        };
-                        let raw_scale = i16::from(*sx) + i16::from(*sy);
+                        }
+                        LaneInst::ScaledAddSub128 {
+                            dst,
+                            lhs: (lhs, sx),
+                            rhs: (rhs, sy),
+                            subtract: op == BinaryOp::Sub,
+                            max_precision: p,
+                            target_scale: s,
+                        }
+                    }
+                    BinaryOp::Add => LaneInst::Add128 {
+                        dst,
+                        lhs,
+                        rhs,
+                        max_precision: p,
+                    },
+                    BinaryOp::Sub => LaneInst::Sub128 {
+                        dst,
+                        lhs,
+                        rhs,
+                        max_precision: p,
+                    },
+                    BinaryOp::Mul => {
+                        let raw_scale = i16::from(sx) + i16::from(sy);
                         let shift = i8::try_from(i16::from(s) - raw_scale).ok()?;
                         if shift.unsigned_abs() > 38 {
                             return None;
                         }
-                        let dst = self.alloc_reg(LaneType::Wide128)?;
-                        self.emit(LaneInst::Mul128 {
+                        LaneInst::Mul128 {
                             dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
+                            lhs,
+                            rhs,
                             scale_shift: shift,
                             max_precision: p,
-                        });
-                        Some(LoweredVal {
-                            reg: dst,
-                            lane_ty: LaneType::Wide128,
-                            data_type: DataType::Decimal(p, s),
-                        })
+                        }
                     }
-                    _ => None,
-                }
+                    _ => return None,
+                };
+                self.emit(inst);
+                Some(LoweredVal {
+                    reg: dst,
+                    lane_ty: LaneType::Wide128,
+                    data_type: out_dt.clone(),
+                })
             }
             DataType::Int64 | DataType::UInt64 | DataType::Float64 => {
                 let lc = self.coerce_val(&lv, out_dt)?;
@@ -1315,11 +1353,31 @@ impl LaneLowerer {
     }
 
     pub fn finish(self) -> LaneProgram {
+        self.finish_with_inputs(&[])
+    }
+
+    /// Include fallback and pass-through inputs in admission without adding loads.
+    pub(in crate::primitives) fn finish_with_inputs(
+        self,
+        projection_inputs: &[usize],
+    ) -> LaneProgram {
         let mut used_cols = vec![false; self.base_schema.len()];
         for col in self.loaded_columns() {
             used_cols[col] = true;
         }
+        let mut checked_slots: Vec<_> = used_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &used)| used.then_some(i))
+            .collect();
+        if !projection_inputs.is_empty() {
+            checked_slots.extend_from_slice(projection_inputs);
+            checked_slots.sort_unstable();
+            checked_slots.dedup();
+        }
         LaneProgram {
+            input_schema: self.base_schema,
+            checked_slots,
             insts: self.insts,
             reg_types: self.reg_types,
             used_cols,

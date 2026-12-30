@@ -60,10 +60,20 @@ impl FilterOp {
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
         let schema_arc = Arc::new(input_schema.clone());
-        self.compiled = OnceLock::from(
-            ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&schema_arc), None).ok(),
+        let program =
+            ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&schema_arc), None).ok();
+        self.lane_filter = OnceLock::from(
+            program
+                .as_ref()
+                .and_then(|bound| LaneFilterEval::try_compile(bound, schema_arc)),
         );
-        self.lane_filter = OnceLock::from(LaneFilterEval::try_compile(&self.predicate, schema_arc));
+        self.compiled = OnceLock::from(program);
+    }
+
+    pub(crate) fn compiled_program(&self, input_schema: &Schema) -> Option<&CompiledProgram> {
+        self.compiled
+            .get_or_init(|| ExprCompiler::compile_filter(&self.predicate, input_schema, None).ok())
+            .as_ref()
     }
 
     /// Only comparisons of already materialized values can move across the output
@@ -107,22 +117,17 @@ impl FilterOp {
         }
 
         let selection = batch.selection.as_ref();
-        let lane = self.lane_filter.get_or_init(|| {
-            LaneFilterEval::try_compile(&self.predicate, Arc::clone(&batch.schema))
-        });
-        let combined = if let Some(result) =
-            lane.as_ref().and_then(|lf| lf.try_eval(&batch, selection))
+        let compiled = self.compiled_program(&batch.schema);
+        let lane = self
+            .lane_filter
+            .get_or_init(|| LaneFilterEval::try_compile(compiled?, Arc::clone(&batch.schema)));
+        let combined = if let Some(result) = lane
+            .as_ref()
+            .and_then(|lf| lf.try_eval(compiled?, &batch, selection))
         {
             result?
         } else {
-            let compiled = self.compiled.get_or_init(|| {
-                ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&batch.schema), None)
-                    .ok()
-            });
-            match compiled
-                .as_ref()
-                .and_then(|program| program.try_eval_filter_trusted(&batch, selection))
-            {
+            match compiled.and_then(|program| program.try_eval_filter_trusted(&batch, selection)) {
                 Some(result) => result?,
                 None => eval_filter_with_active(&self.predicate, &batch, selection)?,
             }

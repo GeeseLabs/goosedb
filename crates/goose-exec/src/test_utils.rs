@@ -649,7 +649,11 @@ pub mod operators {
             project: &ProjectOp,
             batch: &goose_vector::RowVector,
         ) -> Option<exn::Result<Vec<goose_vector::Vector>, crate::ExecError>> {
-            project.lane_project.get()?.as_ref()?.try_eval(batch)
+            project
+                .lane_project
+                .get()?
+                .as_ref()?
+                .try_eval(project.compiled.get()?.as_ref()?, batch)
         }
     }
     pub mod semi_filter {
@@ -866,6 +870,21 @@ pub mod primitives {
     }
     pub mod lane_ir {
         pub use crate::primitives::lane_ir::*;
+
+        pub fn aggregate_registers(
+            agg: &std::sync::Arc<crate::operators::hash_agg::HashAggExec>,
+            schema: &goose_ir::Schema,
+        ) -> Option<Vec<Option<Reg>>> {
+            let plan = crate::primitives::pipeline::FusedAggPlan::try_compile(
+                agg,
+                schema,
+                &mut Vec::new(),
+                0,
+                1,
+                crate::pool::active_driver_host(),
+            )?;
+            Some(plan.agg_arg_regs.clone())
+        }
     }
     pub mod open_addr {
         pub use crate::primitives::open_addr::*;

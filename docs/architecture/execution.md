@@ -48,6 +48,14 @@ GooseDB eliminates scan long tails via cooperative **tail work stealing**: when 
 
 ## Inside the Core Operators
 
+### Vector expressions and the 64-row CPU tile
+
+`ExprCompiler` binds each input column to a slot and assigns a type to each node in an expression DAG. For supported filters, projections and single-stage hash aggregates, `LaneLowerer` translates the demanded nodes into a `LaneProgram`. Each register has a single definition within its block. A guarded branch has its own block, so a division inside a `CASE` can report an error only on the rows that selected that branch.
+
+The CPU backend evaluates up to 64 rows at a time. Each register carries a validity mask. A separate active mask tracks the rows that still participate. For `SELECT x + 1 AS a, x + 1 AS b`, the two outputs share one computed column and its validity bitmap. Standalone projection retains the input row positions. A fused filter and projection can pack surviving rows directly into the output. Unsupported projection expressions use their original bound nodes on those same rows.
+
+The aggregate driver advances its input cursor only after accepting a tile. On a handoff it transfers the accumulated prefix and feeds only the unconsumed rows to the ordinary operators. Before migrating existing groups, the driver checks the pending expressions in batch order. This prevents a migration failure from hiding a SQL error even when the handoff began with a rejected input layout or a memory limit. Each physical filter keeps its own row counts.
+
 ### Hash Aggregation (`AggHashTable<K>`)
 
 `AggHashTable<K>` is specialized by key width and stores keys packed column-wise to maximize cache density:

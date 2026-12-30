@@ -17,6 +17,7 @@
 //!   release on `Drop` (including nested views and early `None` exits).
 //! - `LaneFilterEval` `out_indices` reuse + `LaneProjectEval` multi-batch parity with canonical
 //!   expression evaluation under dense/sparse selections, NULLs, and error fallback.
+//! - Filter, projection and aggregate fusion over unqualified memory scans.
 //! - Fused aggregate replay when the memory pool denies hash table growth.
 
 use std::collections::HashMap;
@@ -40,8 +41,12 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::count_star;
 use goose_ir::lit;
+use goose_ir::timeline::Activity;
+use goose_ir::timeline::Event;
+use goose_ir::timeline::Observer;
 use goose_test_kit::fixtures::batches_to_rows;
 use goose_test_kit::fixtures::row_batch;
 use goose_vector::AlignedBuffer;
@@ -310,19 +315,17 @@ fn multi_batch_chained_filter_and_project_matches_canonical_evaluator() {
     assert_eq!(prim_rows, collect_rows(&out_schema, &single_batches));
 }
 
-#[test]
-fn fused_group_growth_replays_only_unconsumed_rows() {
-    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+fn grouped_filter_project(schema: &Schema, project: Expr) -> PhysicalPlan {
     let filter = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", schema.clone()),
         }),
         predicate: goose_ir::binary(col("x"), BinaryOp::GtEq, lit(0_i64)),
     };
-    let plan = PhysicalPlan::HashAgg {
+    PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Project {
             input: Box::new(filter),
-            exprs: vec![col("x")],
+            exprs: vec![project],
             schema: schema.clone(),
         }),
         group_exprs: vec![col("x")],
@@ -334,7 +337,101 @@ fn fused_group_growth_replays_only_unconsumed_rows() {
             Field::new("x", DataType::Int64, false),
             Field::new("n", DataType::Int64, false),
         ]),
+    }
+}
+
+#[test]
+fn unqualified_scan_fuses_filter_project_and_grouping() {
+    // The timeline observer is process-wide. Capture only these two plans in a child.
+    const CHILD: &str = "GOOSE_TEST_FUSION_TRACE";
+    if GlobalContext::current().env_var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unqualified_scan_fuses_filter_project_and_grouping",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{trace}");
+        let ops: Vec<_> = trace
+            .lines()
+            .filter_map(|s| s.strip_prefix("op "))
+            .collect();
+        // HashAggregate would also appear if the fused sink replayed its input.
+        assert_eq!(
+            ops,
+            [
+                "Filter 3",
+                "Project 2",
+                "Filter 3",
+                "Project 2",
+                "HashAggregate 2",
+                "FusedFilterProject 3",
+                "FusedPrimitivesAgg 3",
+            ]
+        );
+        return;
+    }
+    assert!(
+        goose_ir::timeline::install(Observer {
+            current_operator: || None,
+            timestamp: || 0,
+            operator_cost: |_| None,
+            event: |event| {
+                if let Event::Enter(Activity::Compute { operator, rows, .. }) = event
+                    && matches!(
+                        operator,
+                        "Filter"
+                            | "Project"
+                            | "HashAggregate"
+                            | "FusedFilterProject"
+                            | "FusedPrimitivesAgg"
+                    )
+                {
+                    eprintln!("op {operator} {rows}");
+                }
+            },
+        })
+        .is_ok()
+    );
+
+    // Scan binding adds a table qualifier. The memory source and references omit it.
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let plan = grouped_filter_project(&schema, col_ref(schema.field(0)) + lit(1_i64));
+    let PhysicalPlan::HashAgg { input, .. } = &plan else {
+        unreachable!()
     };
+    let values = [-1, 7, 7].into_iter().map(ScalarValue::Int64).collect();
+    let batch = row_batch(&schema, &[values]);
+    let source = MemoryTableSource::new("t", schema, vec![batch]);
+    let tables = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+    for enabled in ["0", "1"] {
+        let _guard = GlobalContext::isolated()
+            .env("GOOSE_EXEC_PRIMITIVES", enabled)
+            .build()
+            .enter();
+        let cfg = ExecutionConfig::default().with_num_drivers(1);
+        let ctx = ExecutionContext::local(&cfg, &tables);
+        let (projected, _) = execute_physical_plan(input, &ctx).unwrap();
+        assert_eq!(
+            batches_to_rows(&projected),
+            vec![vec![ScalarValue::Int64(8)]; 2]
+        );
+        let (grouped, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(
+            batches_to_rows(&grouped),
+            vec![vec![ScalarValue::Int64(8), ScalarValue::Int64(2)]]
+        );
+    }
+}
+
+#[test]
+fn fused_group_growth_replays_only_unconsumed_rows() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let plan = grouped_filter_project(&schema, col("x"));
     let cfg = ExecutionConfig::default()
         .with_num_drivers(1)
         .with_batch_size(1024)

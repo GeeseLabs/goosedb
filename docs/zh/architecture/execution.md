@@ -24,6 +24,16 @@ source: /architecture/execution
 
 ## 核心向量化算子设计
 
+### 向量表达式与 CPU 分块执行
+
+`ExprCompiler` 把输入列绑定到具体位置，并确定表达式 DAG 中每个节点的类型。对支持的过滤、投影和单阶段哈希聚合，`LaneLowerer` 将输出依赖的节点编译为 `LaneProgram`。每个寄存器在所属块内只定义一次。受条件保护的分支拥有独立的块，因此 `CASE` 分支内的除法只会在选中该分支的行上报错。
+
+CPU 后端每次处理最多 64 行。每个寄存器用有效性掩码记录非空值，另一个活动掩码记录仍参与计算的行。执行 `SELECT x + 1 AS a, x + 1 AS b` 时，两列共享一次计算产生的数据和有效性位图。独立投影保留原行号，过滤与投影融合后可以直接紧凑输出。无法编译到寄存器的投影表达式仍用已绑定的 DAG 节点在相同的活动行上求值。
+
+聚合驱动只在成功接收一块数据后推进游标。切换执行路径时，驱动迁移已累计的状态，只把尚未消费的行交给常规算子。迁移已累计的分组前，驱动先按批次求值顺序检查剩余表达式。即便输入列布局变化或内存不足触发了切换，迁移失败也不会掩盖 SQL 错误。每个物理过滤算子分别记录输入和输出行数。
+
+### 聚合与关联
+
 - **哈希聚合（`AggHashTable<K>`）**：按 Key 宽度特化列式紧致存储；字符串 Key 内联高位哈希标签（`TAG_SLOTS`）避免无效比较；`StringArena` 直接接管稠密输入 Slab 减少拷贝；字符串 `MIN`/`MAX` 通过 `ViewExtrema` 零拷贝借用视图；重复整型 Key 批内预聚合；`COUNT(DISTINCT)` 区分窄整型连续表与 UTF-8 64 KiB 页；规划器证明输入唯一时走 `StreamStep::UniqueGroup` 免建表直出。
 - **哈希关联与延迟物化（`HashJoinTable`、`AsofJoin`、`SubqueryJoin`）**：支持 `IS NOT DISTINCT FROM`、唯一键并行直索引/平表构建、关联内融合 Decimal 乘积、匹配后再投影残余列；当唯一键 Join 衔接 `HashAgg -> TopN` 时，甚至跨多跳延迟到最终排名阶段再融合取回负载列。外/半连接使用连续 `WitnessGroups`。
 - **窗口、排序与 Top-N**：无 `ORDER BY` 的整分区 Decimal 窗口直接广播标量；`Sort` 做前导位归一化并支持拉取式外部归并（`MergeCursor`、`SortOutput`）；`TopN` 维护有界堆避免全量排序。

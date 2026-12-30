@@ -25,17 +25,25 @@ pub(crate) mod load;
 pub(crate) mod lower;
 pub(crate) mod operators;
 
+use std::sync::Arc;
+
 pub use eval::eval_tile;
 pub(crate) use eval::eval_tile_masked;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::Schema;
+use goose_vector::RowVector;
 pub use lower::LaneLowerer;
 pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
 
 #[cfg(feature = "test-utils")]
 use crate::error::ExecError;
+use crate::expr_compile::prepare::decimal_column_within_precision;
+use crate::expr_compile::prepare::physical_type_compatible;
+use crate::expr_compile::prepare::same_input_layout;
 use crate::primitives::span::Wide128;
 
 /// Number of lanes processed per word-aligned CPU tile (1 bit per lane in `u64`).
@@ -130,7 +138,7 @@ pub enum MaskPushMode {
 /// Maximum nesting depth of [`LaneInst::PushMask`] / [`LaneInst::PopMask`] scopes.
 pub const MAX_MASK_STACK: usize = 16;
 
-/// Typed ~34-op lane-level SSA micro-instruction set.
+/// Typed lane-level SSA instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaneInst {
     /// Load fixed-width column `col_idx` into register `dst` (widening sub-64b scalars).
@@ -220,6 +228,16 @@ pub enum LaneInst {
         lhs: Reg,
         rhs: Reg,
         max_precision: u8,
+    },
+    /// Align decimal operands as part of addition or subtraction. An explicit
+    /// cast is a separate definition even if the requested scale is identical.
+    ScaledAddSub128 {
+        dst: Reg,
+        lhs: (Reg, i8),
+        rhs: (Reg, i8),
+        subtract: bool,
+        max_precision: u8,
+        target_scale: i8,
     },
     /// 128-bit signed multiplication with optional power-of-10 `scale_shift` (`to - (sx + sy)`)
     /// and decimal precision check.
@@ -348,17 +366,37 @@ pub enum LaneInst {
     PopMask,
 }
 
-/// Compiled sequence of typed SSA micro-instructions ready for CPU tile execution
-/// or CUDA C code generation.
+/// Typed SSA instructions and their input contract for CPU tile execution.
 #[derive(Clone, Debug)]
 pub struct LaneProgram {
     pub insts: Vec<LaneInst>,
     pub reg_types: Vec<LaneType>,
     pub used_cols: Vec<bool>,
+    input_schema: Arc<Schema>,
+    checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
 }
 
 impl LaneProgram {
+    /// Validate the entire input binding once before exposing physical column spans.
+    /// Decimal casts and guards may rely on the declared coefficient precision.
+    pub(crate) fn matches_input(&self, batch: &RowVector) -> bool {
+        same_input_layout(&self.input_schema, &batch.schema) && self.matches_columns(batch)
+    }
+
+    fn matches_columns(&self, batch: &RowVector) -> bool {
+        self.input_schema.len() == batch.columns.len()
+            && self.checked_slots.iter().all(|&slot| {
+                let dt = &self.input_schema.field(slot).data_type;
+                let col = &batch.columns[slot];
+                physical_type_compatible(col, dt)
+                    && match dt {
+                        DataType::Decimal(p, _) => decimal_column_within_precision(col, *p),
+                        _ => true,
+                    }
+            })
+    }
+
     #[inline]
     pub fn num_regs(&self) -> usize {
         self.reg_types.len()

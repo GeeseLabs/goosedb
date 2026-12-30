@@ -15,6 +15,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Query execution
 
+- Projected decimals retain their declared precision and scale when the input stores coefficients in narrow integers.
 - Consecutive filters in a fused pipeline now report the input and output row counts for each filter.
 - Fused aggregation preserves batch error order and counts each consumed row once when switching to disk spill.
 

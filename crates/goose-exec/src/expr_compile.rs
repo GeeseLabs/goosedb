@@ -106,6 +106,11 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    /// DAG column indices are local to the schema used for binding.
+    pub(crate) fn block_for_schema(&self, input: &Schema) -> Option<&DagBlock> {
+        self.matches_input_schema(input).then_some(&self.block)
+    }
+
     #[cfg(feature = "test-utils")]
     pub(crate) fn bound_slots_ref(&self) -> &[BoundSlot] {
         &self.bound_slots

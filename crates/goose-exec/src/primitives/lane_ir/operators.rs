@@ -19,7 +19,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableMap;
@@ -33,8 +32,10 @@ use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
-use crate::expr_compile::ExprCompiler;
-use crate::expr_compile::prepare::same_input_layout;
+use crate::expr_compile::dag::DagBlock;
+use crate::expr_compile::dag::Op;
+use crate::expr_compile::filter::schedule;
+use crate::expr_compile::widen_column;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
@@ -43,6 +44,7 @@ use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
@@ -740,7 +742,6 @@ impl LaneMaterializer {
 /// Compiled 64-lane register-tile evaluator for standalone [`crate::operators::filter::FilterOp`].
 #[derive(Clone, Debug)]
 pub(crate) struct LaneFilterEval {
-    input_schema: Arc<Schema>,
     program: LaneProgram,
     /// Single-column simple comparisons keep `CompiledFilter`'s `O(dict_size)` fast path when
     /// the column is dictionary-encoded.
@@ -748,13 +749,15 @@ pub(crate) struct LaneFilterEval {
 }
 
 impl LaneFilterEval {
-    pub(crate) fn try_compile(predicate: &Expr, input_schema: Arc<Schema>) -> Option<Self> {
-        let mut lowerer = LaneLowerer::new(&input_schema);
-        lowerer.lower_filter(predicate, &input_schema)?;
+    pub(crate) fn try_compile(
+        predicate: &CompiledProgram,
+        input_schema: Arc<Schema>,
+    ) -> Option<Self> {
+        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema));
+        lowerer.lower_bound_filter(predicate, &input_schema)?;
         let simple_single_col = lowerer.simple_filter_column();
         let program = lowerer.finish();
         Some(Self {
-            input_schema,
             program,
             simple_single_col,
         })
@@ -762,6 +765,7 @@ impl LaneFilterEval {
 
     pub(crate) fn try_eval(
         &self,
+        bound: &CompiledProgram,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> Option<exn::Result<SelectivityVector, ExecError>> {
@@ -770,7 +774,7 @@ impl LaneFilterEval {
         ) {
             return None;
         }
-        if !same_input_layout(&self.input_schema, &batch.schema) {
+        if !bound.matches_input_schema(&batch.schema) || !self.program.matches_columns(batch) {
             return None;
         }
         if self
@@ -904,6 +908,12 @@ impl LaneFilterEval {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ProjectSource {
+    Column(usize),
+    Register(Reg),
+}
+
 #[derive(Clone, Debug)]
 enum ProjectSlot {
     PassThrough(usize),
@@ -917,46 +927,36 @@ enum ProjectSlot {
 /// these slots at the original row positions or packs the surviving rows into a dense batch.
 #[derive(Clone, Debug)]
 pub(in crate::primitives) struct LaneProjection {
-    input_schema: Arc<Schema>,
     dictionary_inputs: Option<Vec<usize>>,
     pub(in crate::primitives) program: LaneProgram,
     pub(in crate::primitives) lane_outputs: Vec<LaneOutSpec>,
     slots: Vec<ProjectSlot>,
-    pub(in crate::primitives) fallback_program: Option<CompiledProgram>,
+    pub(in crate::primitives) fallback_program: Option<Arc<DagBlock>>,
 }
 
 impl LaneProjection {
     pub(in crate::primitives) fn try_compile(
-        exprs: &[Expr],
+        bound: &CompiledProgram,
         input_schema: Arc<Schema>,
         output_schema: &Schema,
         filters: Option<LaneLowerer>,
     ) -> Option<Self> {
-        if exprs.len() != output_schema.fields.len() {
+        let block = bound.block_for_schema(&input_schema)?;
+        if block.outputs.len() != output_schema.len() {
             return None;
         }
         let has_filters = filters.is_some();
-        let mut lowerer = filters.unwrap_or_else(|| LaneLowerer::new(&input_schema));
-        let mut slots = Vec::with_capacity(exprs.len());
+        let mut lowerer = filters.unwrap_or_else(|| LaneLowerer::from_schema(input_schema));
+        let mut region = LaneRegion::new(block);
+        let mut slots = Vec::with_capacity(block.outputs.len());
         let mut lane_outputs = Vec::new();
         let mut materialized = TableMap::default();
-        let mut fallback_exprs = Vec::new();
+        let mut fallback = Vec::new();
 
-        for (i, expr) in exprs.iter().enumerate() {
+        for (i, &id) in block.outputs.iter().enumerate() {
             let out_dt = &output_schema.field(i).data_type;
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = expr
-                && let Some(col_idx) = input_schema.resolve_column(*id, qualifier.as_deref(), name)
-                && input_schema.field(col_idx).data_type == *out_dt
-            {
-                slots.push(ProjectSlot::PassThrough(col_idx));
-                continue;
-            }
-            if let Expr::Literal(sv) = expr {
+            let node = &block.nodes[id];
+            if let Op::Literal(sv) = node.op.as_ref() {
                 if sv.is_null() {
                     slots.push(ProjectSlot::Constant(ScalarValue::Null(out_dt.clone())));
                     continue;
@@ -966,37 +966,45 @@ impl LaneProjection {
                     continue;
                 }
             }
-            if supports_lane_materialization(out_dt)
-                && let Some(reg) = lowerer.try_lower_output(expr, &input_schema, out_dt)
+            let source = if let Op::Column(idx) = node.op.as_ref()
+                && node.output_type == *out_dt
             {
-                // A widening cast can reuse a register with a different logical type.
-                if exprs.len() > 1 {
-                    let first = *materialized.entry((reg, out_dt)).or_insert(i);
-                    if first != i {
-                        slots.push(ProjectSlot::Reuse(first));
-                        continue;
-                    }
-                }
-                lane_outputs.push(LaneOutSpec {
-                    reg,
-                    data_type: out_dt.clone(),
-                });
-                slots.push(ProjectSlot::LaneOut);
+                ProjectSource::Column(*idx)
+            } else if supports_lane_materialization(out_dt)
+                && let Some(reg) = lowerer.try_lower_output(&mut region, id, out_dt)
+            {
+                ProjectSource::Register(reg)
             } else {
-                fallback_exprs.push(expr.clone());
+                fallback.push(id);
                 slots.push(ProjectSlot::Fallback);
+                continue;
+            };
+            // A widening cast can reuse a register with a different logical type.
+            if block.outputs.len() > 1 {
+                let first = *materialized.entry((source, out_dt)).or_insert(i);
+                if first != i {
+                    slots.push(ProjectSlot::Reuse(first));
+                    continue;
+                }
+            }
+            match source {
+                ProjectSource::Column(idx) => slots.push(ProjectSlot::PassThrough(idx)),
+                ProjectSource::Register(reg) => {
+                    lane_outputs.push(LaneOutSpec {
+                        reg,
+                        data_type: out_dt.clone(),
+                    });
+                    slots.push(ProjectSlot::LaneOut);
+                }
             }
         }
         // Filters still produce a selection when no projected value needs a register.
         if !has_filters && lane_outputs.is_empty() {
             return None;
         }
-        let program = lowerer.finish();
-        let fallback_program = if fallback_exprs.is_empty() {
-            None
-        } else {
-            Some(ExprCompiler::compile_arc(&fallback_exprs, Arc::clone(&input_schema), None).ok()?)
-        };
+        let program = lowerer.finish_with_inputs(&block.used_slots);
+        // Retain the bound kernels and nested guards of unsupported outputs.
+        let fallback_program = (!fallback.is_empty()).then(|| schedule(block, &fallback));
         // Only register inputs count for the dictionary shortcut.
         let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5).then(|| {
             program
@@ -1007,7 +1015,6 @@ impl LaneProjection {
                 .collect()
         });
         Some(Self {
-            input_schema,
             dictionary_inputs,
             program,
             lane_outputs,
@@ -1033,13 +1040,21 @@ impl LaneProjection {
         mut passthrough: impl FnMut(usize) -> Vector,
         lanes: Vec<LaneMaterializer>,
         fallback: Vec<Vector>,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         let mut lanes = lanes.into_iter();
         let mut fallback = fallback.into_iter();
         let mut cols: Vec<Vector> = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             let col = match slot {
-                ProjectSlot::PassThrough(idx) => passthrough(*idx),
+                ProjectSlot::PassThrough(idx) => {
+                    let col = passthrough(*idx);
+                    let dt = &self.program.input_schema.field(*idx).data_type;
+                    if dt.is_narrow_decimal() {
+                        widen_column(&col, dt)?
+                    } else {
+                        col
+                    }
+                }
                 ProjectSlot::Constant(sv) => Vector::new_constant(sv.clone(), rows),
                 ProjectSlot::LaneOut => lanes.next().expect("lane output").into_vector(rows),
                 ProjectSlot::Reuse(first) => cols[*first].clone(),
@@ -1049,12 +1064,7 @@ impl LaneProjection {
         }
         debug_assert_eq!(lanes.len(), 0);
         debug_assert_eq!(fallback.len(), 0);
-        cols
-    }
-
-    #[inline]
-    pub(in crate::primitives) fn matches_input(&self, batch: &RowVector) -> bool {
-        same_input_layout(&self.input_schema, &batch.schema)
+        Ok(cols)
     }
 
     #[inline]
@@ -1072,15 +1082,16 @@ pub(crate) struct LaneProjectEval(LaneProjection);
 
 impl LaneProjectEval {
     pub(crate) fn try_compile(
-        exprs: &[Expr],
+        bound: &CompiledProgram,
         input_schema: Arc<Schema>,
         output_schema: &Schema,
     ) -> Option<Self> {
-        LaneProjection::try_compile(exprs, input_schema, output_schema, None).map(Self)
+        LaneProjection::try_compile(bound, input_schema, output_schema, None).map(Self)
     }
 
     pub(crate) fn try_eval(
         &self,
+        bound: &CompiledProgram,
         batch: &RowVector,
     ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
         if !crate::primitives::pipeline::primitives_enabled_for_host(
@@ -1088,7 +1099,10 @@ impl LaneProjectEval {
         ) {
             return None;
         }
-        if !self.0.matches_input(batch) || self.0.prefers_dictionary(batch) {
+        if !bound.matches_input_schema(&batch.schema)
+            || !self.0.program.matches_columns(batch)
+            || self.0.prefers_dictionary(batch)
+        {
             return None;
         }
 
@@ -1209,11 +1223,10 @@ impl LaneProjectEval {
         }
 
         let fb_cols = if let Some(fb) = fallback_program {
-            match fb.eval_checked_active(batch, batch.selection.as_ref()) {
+            match fb.eval(batch, batch.selection.as_ref(), false) {
                 Ok(cols) => cols,
                 Err(err)
                     if batch.selection.is_some()
-                        && !fb.is_infallible()
                         && !matches!(
                             err.code,
                             goose_ir::ErrorCode::Cancelled
@@ -1228,9 +1241,9 @@ impl LaneProjectEval {
             Vec::new()
         };
 
-        let cols = self
-            .0
-            .assemble(num_rows, |idx| batch.columns[idx].clone(), mats, fb_cols);
-        Some(Ok(cols))
+        Some(
+            self.0
+                .assemble(num_rows, |idx| batch.columns[idx].clone(), mats, fb_cols),
+        )
     }
 }

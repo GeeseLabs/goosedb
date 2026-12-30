@@ -89,10 +89,11 @@ impl FusedFilterProjectOp {
             return Err(Box::new((filters, project, project_name)));
         }
 
-        let mut lowerer = LaneLowerer::new(&input_schema);
+        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema));
         for (filter_op, _) in &filters {
-            if lowerer
-                .lower_filter(&filter_op.predicate, &input_schema)
+            if filter_op
+                .compiled_program(&input_schema)
+                .and_then(|p| lowerer.lower_bound_filter(p, &input_schema))
                 .is_none()
             {
                 return Err(Box::new((filters, project, project_name)));
@@ -100,12 +101,9 @@ impl FusedFilterProjectOp {
         }
         let simple_single_dict_filter_col = lowerer.simple_filter_column();
 
-        let Some(projection) = LaneProjection::try_compile(
-            &project.exprs,
-            input_schema,
-            &project.output_schema,
-            Some(lowerer),
-        ) else {
+        let Some(projection) = project.compiled_program(&input_schema).and_then(|p| {
+            LaneProjection::try_compile(p, input_schema, &project.output_schema, Some(lowerer))
+        }) else {
             return Err(Box::new((filters, project, project_name)));
         };
         let need_kept_indices = projection.needs_kept_indices();
@@ -199,7 +197,7 @@ impl FusedFilterProjectOp {
     }
 
     pub(crate) fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
-        if !self.projection.matches_input(&batch) {
+        if !self.projection.program.matches_input(&batch) {
             return self.replay_original(batch);
         }
 
@@ -460,7 +458,7 @@ impl FusedFilterProjectOp {
                 |idx| batch.columns[idx].clone(),
                 Vec::new(),
                 Vec::new(),
-            );
+            )?;
             let sel = SelectivityVector::from_sorted_u32_indices(num_rows, kept_slice);
             let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
                 .map_err(ExecError::from_vector)?
@@ -473,10 +471,10 @@ impl FusedFilterProjectOp {
 
         let fb_cols = if let Some(fb) = fallback_program {
             let eval_res = if all_dense_survived {
-                fb.eval_checked_active(&batch, None)
+                fb.eval(&batch, None, false)
             } else {
                 let compact_fb = batch.take_shared(kept_slice);
-                fb.eval_checked_active(&compact_fb, None)
+                fb.eval(&compact_fb, None, false)
             };
             match eval_res {
                 Ok(cols) => cols,
@@ -514,7 +512,7 @@ impl FusedFilterProjectOp {
             },
             mats.unwrap_or_default(),
             fb_cols,
-        );
+        )?;
 
         let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, kept_rows)
             .map_err(ExecError::from_vector)?;

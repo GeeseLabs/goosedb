@@ -24,6 +24,7 @@ use goose_exec::execute_physical_plan;
 use goose_exec::metrics::OperatorMetrics;
 use goose_exec::test_utils::operators::filter::FilterOp;
 use goose_exec::test_utils::operators::project::ProjectOp;
+use goose_exec::test_utils::operators::project::eval_lane_outputs;
 use goose_exec::test_utils::primitives::compact::compact_tile_mask;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -37,8 +38,10 @@ use goose_ir::Schema;
 use goose_ir::lit;
 use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -95,6 +98,7 @@ fn build_rich_batch(n: usize) -> RowVector {
         Field::new("d", DataType::Decimal(12, 2), true),
         Field::new("s", DataType::Utf8, true),
         Field::new("dict_k", DataType::Int64, true),
+        Field::nullable("price", DataType::Decimal(8, 2)),
     ]));
 
     let id: Vec<V> = (0..n).map(|i| V::Int64(i as i64)).collect();
@@ -156,6 +160,20 @@ fn build_rich_batch(n: usize) -> RowVector {
         nulls: None,
     });
 
+    // Repeated narrow coefficients, with NULLs both in the dictionary and on rows.
+    let price = Vector::from_dictionary(
+        AlignedBuffer::from_fn(n, |i| (i % 3) as u32),
+        Vector::from_scalars(
+            &DataType::Int64,
+            &[V::Int64(-2), V::Null(DataType::Int64), V::Int64(3)],
+        )
+        .unwrap(),
+        Some(Bitmap::from_bools(
+            &(0..n).map(|i| i % 7 != 0).collect::<Vec<_>>(),
+        )),
+    )
+    .unwrap();
+
     RowVector::new(
         schema,
         vec![
@@ -166,6 +184,7 @@ fn build_rich_batch(n: usize) -> RowVector {
             Vector::from_scalars(&DataType::Decimal(12, 2), &d).unwrap(),
             Vector::from_scalars(&DataType::Utf8, &s).unwrap(),
             dict_k,
+            price,
         ],
     )
     .unwrap()
@@ -197,6 +216,7 @@ fn standalone_lane_filter_and_project_match_baseline_across_shapes() {
         "SELECT id, dict_k * 2 + a, dict_k + 1
          FROM t
          WHERE dict_k >= 20 AND dict_k + a > 15",
+        "SELECT price AS p, price AS q, id + 1 FROM t WHERE id % 3 <> 2",
         // Unconditional error parity: active lane division by zero must match exact error code
         "SELECT id, 100 DIV (a - a) FROM t WHERE a IS NOT NULL",
     ];
@@ -296,6 +316,76 @@ fn repeated_lane_outputs_share_values_and_validity() {
 }
 
 #[test]
+fn narrow_decimal_aliases_reserve_one_widened_dictionary() {
+    let _guard = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let n = 4096;
+    let decimal = DataType::Decimal(8, 2);
+    let schema = Arc::new(Schema::from_fields([
+        Field::new("d", decimal.clone(), false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let d = goose_ir::col_ref(schema.field(0));
+    let project = ProjectOp::new_compiled(
+        vec![
+            d.clone(),
+            d,
+            goose_ir::col_ref(schema.field(1)) + lit(1_i64),
+        ],
+        &schema,
+        Arc::new(Schema::from_fields([
+            Field::new("a", decimal.clone(), false),
+            Field::new("b", decimal, false),
+            Field::new("next", DataType::Int64, false),
+        ])),
+        OperatorMetrics::new_arc(),
+    );
+    let coefficients = |len| {
+        Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(len, |i| i as i64),
+            nulls: None,
+        })
+    };
+    let lane_bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
+        + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+    for entries in [2048, 2049] {
+        let dictionary = Vector::from_dictionary(
+            AlignedBuffer::from_fn(n, |i| (i % entries) as u32),
+            coefficients(entries),
+            None,
+        )
+        .unwrap();
+        let batch = RowVector::new(schema.clone(), vec![dictionary, coefficients(n)]).unwrap();
+        let bytes = lane_bytes + MutableBuffer::<i128>::allocation_bytes_for_capacity(entries);
+        for limit in [bytes - 1, bytes] {
+            let pool = goose_exec::MemoryPool::new(limit);
+            let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
+            let result = eval_lane_outputs(&project, &batch).expect("mixed lane projection");
+            if limit < bytes {
+                assert!(
+                    result.is_err_and(|e| e.code == ErrorCode::MemoryLimitExceeded),
+                    "entries={entries} limit={limit}"
+                );
+            } else {
+                let cols = result.unwrap();
+                assert_eq!(pool.peak_bytes(), bytes);
+                let id = cols[0].storage_identity().unwrap();
+                assert_eq!(cols[1].storage_identity(), Some(id));
+                assert_eq!(
+                    cols[0].get_scalar(entries - 1),
+                    V::Decimal128((entries - 1) as i128, 8, 2)
+                );
+                assert_eq!(cols[2].get_scalar(n - 1), V::Int64(n as i64));
+            }
+            drop(scope);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn mixed_projection_restores_the_active_mask_after_case_fallback() {
     let global = GlobalContext::isolated()
         .env("GOOSE_EXEC_PRIMITIVES", "1")
@@ -317,6 +407,8 @@ fn mixed_projection_restores_the_active_mask_after_case_fallback() {
             col(6),
             col(0) + lit(1i64),
             col(0).lt(lit(64i64)),
+            col(7),
+            col(7),
         ],
         Arc::new(Schema::new(vec![
             Field::new("missing", DataType::Boolean, false),
@@ -324,6 +416,8 @@ fn mixed_projection_restores_the_active_mask_after_case_fallback() {
             batch.schema.field(6).clone(),
             Field::new("next", DataType::Int64, false),
             Field::new("first_tile", DataType::Boolean, false),
+            Field::nullable("p", DataType::Decimal(8, 2)),
+            Field::nullable("q", DataType::Decimal(8, 2)),
         ])),
         OperatorMetrics::new_arc(),
     );
@@ -332,16 +426,22 @@ fn mixed_projection_restores_the_active_mask_after_case_fallback() {
             .step_by(stride)
             .collect::<Vec<_>>();
         let sel = SelectivityVector::from_sorted_u32_indices(batch.num_rows, &indices);
-        let out = project.process(batch.clone().with_selection(sel)).unwrap();
-        assert!(
-            project.compiled.get().is_none(),
-            "unexpected whole-project fallback"
-        );
+        let selected = batch.clone().with_selection(sel);
+        let out = project.process(selected.clone()).unwrap();
+        let lanes = eval_lane_outputs(&project, &selected)
+            .expect("mixed projection should execute its lane region")
+            .unwrap();
         assert_eq!(out.num_rows, batch.num_rows);
         assert!(out.active_indices().eq(indices.iter().map(|&r| r as usize)));
         assert_eq!(out.columns[1].data_type(), DataType::Int64);
         assert!(matches!(out.columns[2], Vector::Dictionary(_)));
+        let price = out.column(5).storage_identity().unwrap();
+        assert_eq!(out.column(6).storage_identity(), Some(price));
         for r in out.active_indices() {
+            assert_eq!(
+                out.get_row(r),
+                lanes.iter().map(|v| v.get_scalar(r)).collect::<Vec<_>>()
+            );
             assert_eq!(
                 out.columns[0].get_scalar(r),
                 V::Boolean(r < 64 && batch.columns[5].get_scalar(r).is_null())
@@ -350,6 +450,12 @@ fn mixed_projection_restores_the_active_mask_after_case_fallback() {
             assert_eq!(out.columns[2].get_scalar(r), batch.columns[6].get_scalar(r));
             assert_eq!(out.columns[3].get_scalar(r), V::Int64(r as i64 + 1));
             assert_eq!(out.columns[4].get_scalar(r), V::Boolean(r < 64));
+            let expected = match batch.column(7).get_scalar(r) {
+                V::Int64(v) => V::Decimal128(i128::from(v), 8, 2),
+                V::Null(_) => V::Null(DataType::Decimal(8, 2)),
+                other => panic!("unexpected coefficient {other:?}"),
+            };
+            assert_eq!(out.column(5).get_scalar(r), expected);
         }
     }
 }
@@ -476,7 +582,7 @@ fn compact_tile_mask_lut_matches_scalar_reference() {
 #[test]
 fn standalone_lane_expr_cache_distinguishes_qualified_and_distinct_column_ids() {
     // 1. Qualified `a.b` vs unqualified `"a.b"` share identical `Display` text (`(a.b + 1)`),
-    // yet must never collide in `LaneLowerer::expr_cache`.
+    // yet must never share a DAG node.
     let dummy_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let dummy_batch = RowVector::new(
         dummy_schema,
