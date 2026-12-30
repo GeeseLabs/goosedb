@@ -24,10 +24,10 @@ use goose_ir::next_column_id;
 use goose_ir::recursion;
 use goose_ir::recursion::RecursiveCte;
 
-use super::allocate_cte_id;
-use super::set_operation::align;
-use super::set_operation::common_types;
 use crate::binder::SqlBinder;
+use crate::binder::query::allocate_cte_id;
+use crate::binder::query::set_operation::align;
+use crate::binder::query::set_operation::common_types;
 use crate::binder::scan::rename_table_columns;
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -40,7 +40,7 @@ const MAX_DECIMAL_PRECISION: u8 = 38;
 
 impl SqlBinder<'_> {
     /// Binds a definition under WITH RECURSIVE. Returns `None` when it does not reference itself.
-    pub(super) fn bind_recursive_cte(
+    pub(crate) fn bind_recursive_cte(
         &mut self,
         name: &str,
         cte: &ast::Cte,

@@ -33,10 +33,10 @@ use goose_ir::col_with_id;
 use goose_ir::next_column_id;
 use goose_ir::transform_expr_up_infallible;
 
-use super::transform::reject_unnest;
 use crate::binder::SqlBinder;
 use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
+use crate::binder::query::transform::reject_unnest;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::error::SqlError;
@@ -47,20 +47,20 @@ use crate::syntax::ast::OrderBy;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::Value;
 
-pub(super) enum PlannedOrderKey {
+pub(crate) enum PlannedOrderKey {
     Slot(usize),
     OutExpr(Expr),
 }
 
-pub(super) struct DistinctOnPlan {
-    pub(super) keys: Vec<PlannedOrderKey>,
-    pub(super) prospective_slot_by_id: HashMap<ColumnId, usize>,
+pub(crate) struct DistinctOnPlan {
+    pub(crate) keys: Vec<PlannedOrderKey>,
+    pub(crate) prospective_slot_by_id: HashMap<ColumnId, usize>,
 }
 
-pub(super) struct OrderPlan {
-    pub(super) keys: Vec<(PlannedOrderKey, bool, bool)>,
-    pub(super) prospective_slot_by_id: HashMap<ColumnId, usize>,
-    pub(super) visible_len: usize,
+pub(crate) struct OrderPlan {
+    pub(crate) keys: Vec<(PlannedOrderKey, bool, bool)>,
+    pub(crate) prospective_slot_by_id: HashMap<ColumnId, usize>,
+    pub(crate) visible_len: usize,
 }
 
 impl PlannedOrderKey {
@@ -117,7 +117,7 @@ impl PlannedOrderKey {
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn plan_select_order(
+    pub(crate) fn plan_select_order(
         &mut self,
         order_by: Option<&ast::OrderBy>,
         distinct: bool,
@@ -189,7 +189,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn plan_distinct_on(
+    pub(crate) fn plan_distinct_on(
         &mut self,
         distinct_on: &[SqlExpr],
         order: &OrderPlan,
@@ -264,7 +264,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn apply_distinct_on(
+    pub(crate) fn apply_distinct_on(
         &mut self,
         plan: LogicalPlan,
         out_scope: &BindScope,
@@ -330,7 +330,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn apply_planned_order(
+    pub(crate) fn apply_planned_order(
         &self,
         mut plan: LogicalPlan,
         mut out_scope: BindScope,
@@ -377,7 +377,7 @@ impl SqlBinder<'_> {
         Ok((plan, out_scope))
     }
 
-    pub(in crate::binder) fn bind_order_by(
+    pub(crate) fn bind_order_by(
         &mut self,
         plan: LogicalPlan,
         out_scope: &BindScope,

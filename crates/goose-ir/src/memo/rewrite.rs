@@ -16,14 +16,14 @@
 
 use stacksafe::stacksafe;
 
-use super::CteEnv;
-use super::PlanFeatures;
-use super::PlanId;
-use super::PlanMemo;
-use super::ScopeId;
 use crate::IrError;
 use crate::LogicalPlan;
 use crate::Transformed;
+use crate::memo::CteEnv;
+use crate::memo::PlanFeatures;
+use crate::memo::PlanId;
+use crate::memo::PlanMemo;
+use crate::memo::ScopeId;
 
 struct LazyRewrite<'a, F> {
     pass_tag: Option<(u8, bool)>,

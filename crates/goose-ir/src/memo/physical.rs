@@ -36,7 +36,7 @@ fn physical_scalar_hash<H: Hasher>(v: &ScalarValue, state: &mut H) {
     crate::expr::literal_identity_hash(v, state);
 }
 
-pub(super) fn physical_field_eq(a: &Field, b: &Field) -> bool {
+pub(crate) fn physical_field_eq(a: &Field, b: &Field) -> bool {
     a.id == b.id
         && a.nullable == b.nullable
         && a.name == b.name
@@ -62,7 +62,7 @@ fn physical_field_hash<H: Hasher>(f: &Field, state: &mut H) {
     }
 }
 
-pub(super) fn physical_schema_eq(a: &Schema, b: &Schema) -> bool {
+pub(crate) fn physical_schema_eq(a: &Schema, b: &Schema) -> bool {
     a.fields.len() == b.fields.len()
         && a.fields
             .iter()
@@ -70,7 +70,7 @@ pub(super) fn physical_schema_eq(a: &Schema, b: &Schema) -> bool {
             .all(|(x, y)| physical_field_eq(x, y))
 }
 
-pub(super) fn physical_schema_hash<H: Hasher>(s: &Schema, state: &mut H) {
+pub(crate) fn physical_schema_hash<H: Hasher>(s: &Schema, state: &mut H) {
     s.fields.len().hash(state);
     for f in &s.fields {
         physical_field_hash(f, state);
@@ -154,7 +154,7 @@ fn physical_window_frame_hash<H: Hasher>(f: &WindowFrame, state: &mut H) {
     }
 }
 
-pub(super) fn physical_sort_expr_eq(a: &SortExpr, b: &SortExpr) -> bool {
+pub(crate) fn physical_sort_expr_eq(a: &SortExpr, b: &SortExpr) -> bool {
     a.asc == b.asc && a.nulls_first == b.nulls_first && physical_expr_eq(&a.expr, &b.expr)
 }
 
@@ -164,7 +164,7 @@ fn physical_sort_expr_hash<H: Hasher>(s: &SortExpr, state: &mut H) {
     physical_expr_hash(&s.expr, state);
 }
 
-pub(super) fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
+pub(crate) fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
     a.func == b.func
         && a.ignore_nulls == b.ignore_nulls
         && a.data_type == b.data_type
@@ -634,7 +634,7 @@ pub fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
     }
 }
 
-pub(super) fn physical_join_kind_eq(a: &JoinKind, b: &JoinKind) -> bool {
+pub(crate) fn physical_join_kind_eq(a: &JoinKind, b: &JoinKind) -> bool {
     match (a, b) {
         (JoinKind::Regular(x), JoinKind::Regular(y)) => x == y,
         (JoinKind::Asof(x), JoinKind::Asof(y)) => {
@@ -693,7 +693,7 @@ fn physical_scan_hash<H: Hasher>(s: &TableScanSpec, state: &mut H) {
     }
 }
 
-pub(super) fn physical_rows_eq(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
+pub(crate) fn physical_rows_eq(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(ra, rb)| {
             ra.len() == rb.len() && ra.iter().zip(rb).all(|(x, y)| x.structural_eq(y))
@@ -930,7 +930,7 @@ fn physical_plan_hash_deep<H: Hasher>(plan: &LogicalPlan, state: &mut H) {
     });
 }
 
-pub(super) fn hash_shallow_op<H: Hasher>(plan: &LogicalPlan, state: &mut H) {
+pub(crate) fn hash_shallow_op<H: Hasher>(plan: &LogicalPlan, state: &mut H) {
     std::mem::discriminant(plan).hash(state);
     match plan {
         LogicalPlan::TableScan(spec) => physical_scan_hash(spec, state),

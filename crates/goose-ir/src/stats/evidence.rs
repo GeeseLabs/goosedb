@@ -54,7 +54,7 @@ pub enum Provenance {
 }
 
 impl Provenance {
-    pub(super) fn combine(self, previous: Option<Self>) -> Self {
+    pub(crate) fn combine(self, previous: Option<Self>) -> Self {
         match previous {
             None => self,
             Some(p) if p == self => self,

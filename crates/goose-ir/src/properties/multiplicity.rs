@@ -17,18 +17,18 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use super::LogicalProperties as Facts;
-use super::MAX_FUNCTIONAL_DEPS;
-use super::bounds::non_null_domain;
-use super::bounds::nullable_domain;
-use super::bounds::union_domains;
-use super::equal_key_slots;
-use super::equal_slots;
-use super::is_substitutable_eq_type;
 use crate::BinaryOp;
 use crate::Expr;
 use crate::JoinType;
 use crate::Schema;
+use crate::properties::LogicalProperties as Facts;
+use crate::properties::MAX_FUNCTIONAL_DEPS;
+use crate::properties::bounds::non_null_domain;
+use crate::properties::bounds::nullable_domain;
+use crate::properties::bounds::union_domains;
+use crate::properties::equal_key_slots;
+use crate::properties::equal_slots;
+use crate::properties::is_substitutable_eq_type;
 
 fn product(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     match (a, b) {
@@ -149,7 +149,7 @@ fn semi(
 
 /// Joining on a unique key can copy a row at most once. A coercion may
 /// collapse distinct input keys, so only equal-type direct key pairs count.
-pub(super) fn join(
+pub(crate) fn join(
     kind: JoinType,
     on: &[(Expr, Expr)],
     residual: Option<&Expr>,
@@ -337,7 +337,7 @@ fn determinant_separates_branches(det: &[usize], live: &[&Facts], schema: &Schem
     true
 }
 
-pub(super) fn union(inputs: &[Cow<'_, Facts>], schema: &Schema) -> Facts {
+pub(crate) fn union(inputs: &[Cow<'_, Facts>], schema: &Schema) -> Facts {
     let mut min_rows = inputs.first().map_or(0, |p| p.min_rows);
     let mut max_rows = inputs.first().map_or(Some(0), |p| p.max_rows);
     for input in inputs.iter().skip(1) {

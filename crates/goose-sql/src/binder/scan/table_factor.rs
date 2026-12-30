@@ -30,21 +30,21 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
 
-use super::IcebergMetadataTable;
-use super::ResolvedTableSource;
-use super::ScanFileFormat;
-use super::TableFunctionSpec;
-use super::TimeTravel;
-use super::rename_table_columns;
-use super::table_fn::apply_insert_csv_hint;
-use super::table_fn::bind_file_table_function;
-use super::validate_column_aliases;
 use crate::binder::SqlBinder;
 use crate::binder::declared_name;
 use crate::binder::expr::object_name_str;
 use crate::binder::join;
 use crate::binder::query::reject_unnest;
 use crate::binder::sample;
+use crate::binder::scan::IcebergMetadataTable;
+use crate::binder::scan::ResolvedTableSource;
+use crate::binder::scan::ScanFileFormat;
+use crate::binder::scan::TableFunctionSpec;
+use crate::binder::scan::TimeTravel;
+use crate::binder::scan::rename_table_columns;
+use crate::binder::scan::table_fn::apply_insert_csv_hint;
+use crate::binder::scan::table_fn::bind_file_table_function;
+use crate::binder::scan::validate_column_aliases;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::binder::scope::fold_unquoted_parts;
@@ -67,7 +67,7 @@ struct UnnestJoinPlan<'a> {
 }
 
 impl SqlBinder<'_> {
-    pub(in crate::binder) fn unnest_field(&mut self, input: &Schema) -> Field {
+    pub(crate) fn unnest_field(&mut self, input: &Schema) -> Field {
         loop {
             let name = self.next_unique_col("unnest");
             if input.index_of(&name).is_none() {
@@ -76,7 +76,7 @@ impl SqlBinder<'_> {
         }
     }
 
-    pub(in crate::binder) fn bind_table_unnest(
+    pub(crate) fn bind_table_unnest(
         &mut self,
         plan: LogicalPlan,
         scope: BindScope,
@@ -85,7 +85,7 @@ impl SqlBinder<'_> {
         self.bind_unnest_join(plan, scope, factor, false, None)
     }
 
-    pub(in crate::binder) fn bind_unnest_join(
+    pub(crate) fn bind_unnest_join(
         &mut self,
         plan: LogicalPlan,
         mut scope: BindScope,
@@ -171,7 +171,7 @@ impl SqlBinder<'_> {
     }
 
     #[inline(never)]
-    pub(in crate::binder) fn bind_table_flatten(
+    pub(crate) fn bind_table_flatten(
         &mut self,
         plan: LogicalPlan,
         scope: BindScope,
@@ -181,7 +181,7 @@ impl SqlBinder<'_> {
     }
 
     #[inline(never)]
-    pub(in crate::binder) fn bind_flatten_join(
+    pub(crate) fn bind_flatten_join(
         &mut self,
         plan: LogicalPlan,
         mut scope: BindScope,
@@ -408,7 +408,7 @@ impl SqlBinder<'_> {
         Self::bind_scan(name, schema, visible_len, alias, qualifier)
     }
 
-    pub(in crate::binder) fn table_sample(
+    pub(crate) fn table_sample(
         &mut self,
         input: LogicalPlan,
         sample: &ast::TableSample,
@@ -541,7 +541,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_table_version(
+    pub(crate) fn bind_table_version(
         &self,
         version: &ast::TableVersion,
     ) -> exn::Result<TimeTravel, SqlError> {
@@ -662,7 +662,7 @@ impl SqlBinder<'_> {
     }
 
     #[stacksafe::stacksafe]
-    pub(in crate::binder) fn bind_table_factor(
+    pub(crate) fn bind_table_factor(
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {

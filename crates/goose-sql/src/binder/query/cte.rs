@@ -20,9 +20,9 @@ use goose_ir::CteDef;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 
-use super::allocate_cte_id;
 use crate::binder::SqlBinder;
 use crate::binder::declared_name;
+use crate::binder::query::allocate_cte_id;
 use crate::binder::scan::rename_table_columns;
 use crate::binder::scope::IdentRef;
 use crate::error::SqlError;
@@ -36,14 +36,14 @@ struct Definition {
 
 /// A definition sees earlier siblings and the outer columns visible at its declaration.
 #[derive(Clone)]
-pub(in crate::binder) struct CteScope {
+pub(crate) struct CteScope {
     definitions: Rc<Vec<Definition>>,
     visible: usize,
     outer_depth: usize,
     /// Under RECURSIVE, `definitions[visible]` is in scope while it is being bound.
     recursive: bool,
     /// What a self-reference reads. Absent outside the recursive term.
-    pub(super) working_table: Option<(u64, Schema)>,
+    pub(crate) working_table: Option<(u64, Schema)>,
 }
 
 impl CteScope {
@@ -66,11 +66,11 @@ impl CteScope {
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_with(
+    pub(crate) fn bind_with(
         &mut self,
         query: &ast::Query,
         with: &ast::With,
-        sites: super::OutputSites<'_>,
+        sites: crate::binder::query::OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
         let ctes = &with.cte_tables;
         let mut names = HashSet::new();
@@ -123,7 +123,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bound_ctes(&self) -> Vec<CteDef> {
+    pub(crate) fn bound_ctes(&self) -> Vec<CteDef> {
         self.ctes
             .iter()
             .flat_map(|scope| scope.definitions[..scope.visible].iter())
@@ -134,7 +134,7 @@ impl SqlBinder<'_> {
     }
 
     #[stacksafe::stacksafe]
-    pub(in crate::binder) fn resolve_cte(
+    pub(crate) fn resolve_cte(
         &self,
         name: IdentRef<'_>,
     ) -> exn::Result<Option<(String, u64, Schema)>, SqlError> {

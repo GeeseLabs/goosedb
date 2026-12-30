@@ -42,22 +42,28 @@ use crate::syntax::from_parser_partition_transform;
 use crate::syntax::from_parser_span;
 
 #[derive(Debug)]
-pub(super) struct EtlOptionBuilder {
-    pub(super) column_overrides: Vec<ColumnOverride>,
-    pub(super) format: SinkFormat,
-    pub(super) format_explicit: bool,
-    pub(super) write_mode: SinkWriteMode,
+struct DeferredFormatOption {
+    value: String,
+    span: SourceSpan,
+}
+
+#[derive(Debug)]
+pub(crate) struct EtlOptionBuilder {
+    pub(crate) column_overrides: Vec<ColumnOverride>,
+    pub(crate) format: SinkFormat,
+    pub(crate) format_explicit: bool,
+    pub(crate) write_mode: SinkWriteMode,
     overwrite_explicit: bool,
     append_explicit: bool,
-    pub(super) location: Option<String>,
-    pub(super) partition_by: Vec<PartitionExpr>,
-    pub(super) partition_span: Option<SourceSpan>,
-    pub(super) options: SinkOptions,
-    unknown_options: BTreeMap<String, (String, SourceSpan)>,
+    pub(crate) location: Option<String>,
+    pub(crate) partition_by: Vec<PartitionExpr>,
+    pub(crate) partition_span: Option<SourceSpan>,
+    pub(crate) options: SinkOptions,
+    unknown_options: BTreeMap<String, DeferredFormatOption>,
 }
 
 impl EtlOptionBuilder {
-    pub(super) fn new(
+    pub(crate) fn new(
         format: SinkFormat,
         format_explicit: bool,
         write_mode: SinkWriteMode,
@@ -77,7 +83,7 @@ impl EtlOptionBuilder {
         }
     }
 
-    pub(super) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
+    pub(crate) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
         if !self.column_overrides.is_empty() && !self.format.supports_column_options() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "{} does not support column ENCODING/COMPRESSION",
@@ -135,7 +141,7 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn bind_partitions(
+    pub(crate) fn bind_partitions(
         &mut self,
         schema: &Schema,
         has_query: bool,
@@ -434,7 +440,13 @@ impl EtlOptionBuilder {
             other => {
                 if self
                     .unknown_options
-                    .insert(other.to_owned(), (raw.to_owned(), span))
+                    .insert(
+                        other.to_owned(),
+                        DeferredFormatOption {
+                            value: raw.to_owned(),
+                            span,
+                        },
+                    )
                     .is_some()
                 {
                     exn::bail!(SqlError::invalid_sql(format!(
@@ -446,11 +458,11 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
+    pub(crate) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
         self.finish_format_options_for_table(None, context)
     }
 
-    pub(super) fn finish_format_options_for_table(
+    pub(crate) fn finish_format_options_for_table(
         &mut self,
         table_name: Option<&str>,
         context: &str,
@@ -459,12 +471,12 @@ impl EtlOptionBuilder {
             self.options.format_options.extend(
                 std::mem::take(&mut self.unknown_options)
                     .into_iter()
-                    .map(|(k, (value, _))| (k, value)),
+                    .map(|(k, entry)| (k, entry.value)),
             );
-        } else if let Some((name, (_, span))) = self.unknown_options.first_key_value() {
+        } else if let Some((name, entry)) = self.unknown_options.first_key_value() {
             exn::bail!(
                 SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"))
-                    .with_span(*span)
+                    .with_span(entry.span)
             );
         }
         if matches!(self.format, SinkFormat::Csv | SinkFormat::Jsonl) {
@@ -490,7 +502,7 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn is_sink_option(prop: &SqlOption) -> bool {
+    pub(crate) fn is_sink_option(prop: &SqlOption) -> bool {
         let key = prop.key_text();
         if key == "write.format.default" && is_null_option(&prop.value) {
             return false;
@@ -505,7 +517,7 @@ impl EtlOptionBuilder {
                 .is_some_and(|(prefix, _)| column_setting(prefix).is_some())
     }
 
-    pub(super) fn table_properties(&mut self, props: Vec<SqlOption>) -> exn::Result<(), SqlError> {
+    pub(crate) fn table_properties(&mut self, props: Vec<SqlOption>) -> exn::Result<(), SqlError> {
         let parsed = parse_scalar_properties(props, "table", PropertyNullHandling::Remove)?;
         for (key, value) in parsed {
             if self.options.table_properties.contains_key(&key) {
@@ -518,7 +530,7 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         options: Vec<SqlOption>,
         statement: &str,
@@ -648,7 +660,7 @@ fn partition_identifier(value: OptionAtom) -> exn::Result<PartitionExpr, SqlErro
     }
 }
 
-pub(super) fn resolve_partition_col(
+pub(crate) fn resolve_partition_col(
     name: IdentRef<'_>,
     fields: &[Field],
 ) -> exn::Result<Option<usize>, SqlError> {
@@ -666,7 +678,7 @@ pub(super) fn resolve_partition_col(
     Ok(matched)
 }
 
-pub(super) fn partition_source<'s>(
+pub(crate) fn partition_source<'s>(
     name: IdentRef<'_>,
     schema: &'s Schema,
     has_query: bool,
@@ -687,7 +699,7 @@ pub(super) fn partition_source<'s>(
     Ok(&schema.fields[index])
 }
 
-pub(super) fn normalize_partition_cols<'a>(
+pub(crate) fn normalize_partition_cols<'a>(
     raw: impl IntoIterator<Item = IdentRef<'a>>,
     schema: &Schema,
 ) -> exn::Result<Vec<String>, SqlError> {

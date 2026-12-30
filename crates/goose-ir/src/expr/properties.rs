@@ -731,7 +731,7 @@ fn scalar_call_is_total<F: Fn(ScalarFunc) -> bool>(
                 _ => false,
             }))
         || (func == ScalarFunc::Like
-            && super::like_pattern_is_total(args)
+            && crate::expr::like_pattern_is_total(args)
             && args.iter().all(|arg| ctx.ty(arg) == DataType::Utf8))
         || (matches!(
             func,

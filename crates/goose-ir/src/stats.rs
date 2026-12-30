@@ -747,12 +747,11 @@ pub fn estimate_join_cardinality_with_ndvs(
     }
 }
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
-    pub use super::join_risk::input_product;
-    pub use super::range_selectivity::ColumnDistribution;
-    pub use super::range_selectivity::disjoint_branch_fraction;
-    pub use super::range_selectivity::estimate_filter_selectivity;
-    pub use super::range_selectivity::with_frequency;
+    pub use crate::stats::join_risk::input_product;
+    pub use crate::stats::range_selectivity::ColumnDistribution;
+    pub use crate::stats::range_selectivity::disjoint_branch_fraction;
+    pub use crate::stats::range_selectivity::estimate_filter_selectivity;
+    pub use crate::stats::range_selectivity::with_frequency;
 }

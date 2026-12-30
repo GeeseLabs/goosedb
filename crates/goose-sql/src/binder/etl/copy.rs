@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use goose_ir::LogicalPlan;
@@ -22,13 +21,13 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 
-use super::dml::InsertColumns;
-use super::lookup_catalog_name;
-use super::options::EtlOptionBuilder;
 use crate::binder::ScanFileFormat;
 use crate::binder::SqlBinder;
 use crate::binder::SqlStatement;
 use crate::binder::TableFunctionSpec;
+use crate::binder::etl::dml::InsertColumns;
+use crate::binder::etl::lookup_catalog_name;
+use crate::binder::etl::options::EtlOptionBuilder;
 use crate::binder::expr::object_name_str;
 use crate::binder::scan::custom_format_spec;
 use crate::binder::scan::supports_bool_file_option;
@@ -62,10 +61,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_copy(
-        &mut self,
-        copy: ParsedCopy,
-    ) -> exn::Result<SqlStatement, SqlError> {
+    pub(crate) fn bind_copy(&mut self, copy: ParsedCopy) -> exn::Result<SqlStatement, SqlError> {
         let ParsedCopy {
             source,
             target_path,
@@ -126,7 +122,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_copy_from(
+    pub(crate) fn bind_copy_from(
         &self,
         copy: ParsedCopyFrom,
     ) -> exn::Result<SqlStatement, SqlError> {
@@ -228,7 +224,7 @@ impl SqlBinder<'_> {
         self.provider.validate_source_read()?;
 
         let spec = if self.provider.has_custom_format(&inferred) {
-            let mut custom_options = BTreeMap::new();
+            let mut custom_options = Vec::with_capacity(raw_options.len());
             for (key, value, span) in raw_options {
                 let OptionValue::Scalar(atom) = value else {
                     exn::bail!(
@@ -238,7 +234,7 @@ impl SqlBinder<'_> {
                         .with_span(span)
                     );
                 };
-                custom_options.insert(key, atom.into_text());
+                custom_options.push((key, atom.into_text()));
             }
             custom_format_spec(&inferred, &location, custom_options)?
         } else {

@@ -74,13 +74,13 @@ pub use show::system_table_schema;
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
 
-pub(super) enum PropertyNullHandling {
+pub(crate) enum PropertyNullHandling {
     AsText,
     Remove,
     Reject(&'static str),
 }
 
-pub(super) fn is_null_option(value: &crate::syntax::ast::OptionValue) -> bool {
+pub(crate) fn is_null_option(value: &crate::syntax::ast::OptionValue) -> bool {
     matches!(
         value,
         crate::syntax::ast::OptionValue::Scalar(crate::syntax::ast::OptionAtom::Identifier(id))
@@ -88,7 +88,7 @@ pub(super) fn is_null_option(value: &crate::syntax::ast::OptionValue) -> bool {
     )
 }
 
-pub(super) fn parse_scalar_properties(
+pub(crate) fn parse_scalar_properties(
     options: Vec<crate::syntax::ast::SqlOption>,
     kind: &str,
     null_handling: PropertyNullHandling,
@@ -126,7 +126,7 @@ pub(super) fn parse_scalar_properties(
     Ok(entries)
 }
 
-type BoundSelect = (LogicalPlan, BindScope);
+pub(crate) type BoundSelect = (LogicalPlan, BindScope);
 
 fn locate_error(sql: &str, err: exn::Exn<SqlError>) -> exn::Exn<SqlError> {
     if err.span.is_none() {
@@ -608,7 +608,7 @@ pub enum SqlStatement {
 }
 
 #[derive(Clone)]
-pub(super) enum InsertCsvHint {
+pub(crate) enum InsertCsvHint {
     ByName(Vec<(String, goose_ir::DataType)>),
     ByPosition(Vec<goose_ir::DataType>),
 }

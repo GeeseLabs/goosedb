@@ -126,7 +126,7 @@ pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
     Schema::new(match statement {
         ContextStatement::Use { .. } => vec![text("catalog"), text("schema")],
         ContextStatement::SetRecursionDepth(_) | ContextStatement::SetSandbox(_) => {
-            return super::settings::settings_schema();
+            return crate::binder::settings::settings_schema();
         }
         ContextStatement::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
         ContextStatement::Optimize { .. } => vec![
@@ -145,7 +145,7 @@ fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> 
     if id.value.is_empty() {
         exn::bail!(SqlError::invalid_sql("Session identifiers cannot be empty").with_span(id.span));
     }
-    Ok(super::declared_name(&id))
+    Ok(crate::binder::declared_name(&id))
 }
 
 /// Table formats that `REGISTER TABLE` can adopt into a writable CAS catalog.
@@ -163,7 +163,7 @@ pub(crate) fn bind_catalog_command(
             namespace: namespace.map(catalog_name).transpose()?,
         },
         CatalogCommand::Set { name, value } => {
-            super::settings::bind_setting(&name.value, value.as_deref())
+            crate::binder::settings::bind_setting(&name.value, value.as_deref())
                 .map_err(|e| SqlError::at_span(e, name.span))?
         }
         CatalogCommand::RegisterTable {
@@ -246,5 +246,5 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
     crate::syntax::catalog_command(sql)?
         .map(bind_catalog_command)
         .transpose()
-        .map_err(|e| super::locate_error(sql, e))
+        .map_err(|e| crate::binder::locate_error(sql, e))
 }

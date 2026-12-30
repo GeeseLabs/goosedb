@@ -20,10 +20,10 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_parser::CreateConflict;
 
-use super::SampleCatalogKind;
-use super::SqlBinder;
-use super::SqlStatement;
-use super::TableFunctionSpec;
+use crate::binder::SampleCatalogKind;
+use crate::binder::SqlBinder;
+use crate::binder::SqlStatement;
+use crate::binder::TableFunctionSpec;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::OptionAtom;
@@ -76,7 +76,7 @@ pub struct SampleLoadSpec {
 }
 
 #[derive(Debug)]
-pub(super) enum BoundSampleCall {
+pub(crate) enum BoundSampleCall {
     Load(Box<SampleLoadSpec>),
     Query(SampleQueryCall),
 }
@@ -98,7 +98,7 @@ pub fn load_sample_result_schema() -> Schema {
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_sample_call(
+    pub(crate) fn bind_sample_call(
         &mut self,
         call: SampleCall,
     ) -> exn::Result<SqlStatement, SqlError> {
@@ -125,7 +125,7 @@ impl SqlBinder<'_> {
                 let sql = self.provider.sample_query(&call.dataset, call.query_nr)?;
                 if !["SELECT", "WITH", "VALUES"]
                     .iter()
-                    .any(|word| super::first_word(sql).eq_ignore_ascii_case(word))
+                    .any(|word| crate::binder::first_word(sql).eq_ignore_ascii_case(word))
                 {
                     exn::bail!(SqlError::invalid_sql("Sample query must be a SELECT query"));
                 }
@@ -141,7 +141,7 @@ impl SqlBinder<'_> {
     }
 }
 
-pub(super) fn parse_sample_call(call: &SampleCall) -> exn::Result<BoundSampleCall, SqlError> {
+pub(crate) fn parse_sample_call(call: &SampleCall) -> exn::Result<BoundSampleCall, SqlError> {
     let args = call.arguments.as_slice();
     let (dataset, rest) = match call.procedure {
         SampleProcedure::LoadSample | SampleProcedure::SampleQuery => {
@@ -191,11 +191,11 @@ pub(super) fn parse_sample_call(call: &SampleCall) -> exn::Result<BoundSampleCal
     }))
 }
 
-pub(super) fn is_sample_table_function(name: &str) -> bool {
+pub(crate) fn is_sample_table_function(name: &str) -> bool {
     matches!(name, "sample" | "sample_datasets" | "sample_queries")
 }
 
-pub(super) fn bind_sample_table_function(
+pub(crate) fn bind_sample_table_function(
     func: &str,
     args: &[ast::FunctionArg],
 ) -> exn::Result<TableFunctionSpec, SqlError> {

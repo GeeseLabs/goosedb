@@ -24,13 +24,13 @@ use goose_ir::SinkFormat;
 use goose_ir::cast;
 use goose_ir::plan::IcebergTemporalType;
 
-use super::SqlBinder;
-use super::expr::bind_data_type;
+use crate::binder::SqlBinder;
+use crate::binder::expr::bind_data_type;
 use crate::error::SqlError;
 use crate::syntax::ast;
 
 impl SqlBinder<'_> {
-    pub(super) fn validate_registered_format(
+    pub(crate) fn validate_registered_format(
         &self,
         format: &SinkFormat,
     ) -> exn::Result<(), SqlError> {
@@ -47,7 +47,7 @@ impl SqlBinder<'_> {
 }
 
 /// The execution type of a declared column and the Iceberg type it stands for, if ambiguous.
-pub(super) fn bind_column_type(
+pub(crate) fn bind_column_type(
     ty: &ast::DataType,
 ) -> exn::Result<(DataType, Option<IcebergTemporalType>), SqlError> {
     let data_type = if ty.name == "TIME"
