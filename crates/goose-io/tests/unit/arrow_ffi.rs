@@ -770,6 +770,12 @@ fn exported_descriptors_survive_moves_and_reimport() {
     let (schema, array) = *moved;
     assert_eq!(schema.n_children, 3);
     assert_eq!(array.n_children, 3);
+    let Vector::Flat(FlatVector::Int64 { values, .. }) = batch.column(0) else {
+        panic!("expected a flat primitive column");
+    };
+    // SAFETY: Child zero is a live primitive export with its values in slot one.
+    let exported = unsafe { *(**array.children).buffers.add(1) };
+    assert_eq!(exported, buf(values.as_slice()));
     // SAFETY: The exporter keeps every child descriptor alive until release.
     let child = unsafe { &**array.children.add(1) };
     assert_eq!(child.n_buffers, 3);
@@ -855,4 +861,54 @@ mod export_tests {
             assert_eq!(calls.load(Ordering::Relaxed), 2);
         }
     }
+}
+
+#[test]
+fn arrow_buffers_accept_unaligned_slices_and_null_empty_storage() {
+    let mut bytes = [0u8; 16];
+    let start = usize::from(bytes.as_ptr().cast::<i32>().is_aligned());
+    let bytes = &mut bytes[start..];
+    for (i, value) in [0i32, 1, 3].into_iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    let mut ints = array_node(1, 0, vec![ptr::null(), buf(bytes)], vec![]);
+    ints.raw.offset = 1;
+    let mut text = array_node(1, 0, vec![ptr::null(), buf(bytes), buf(b"abc")], vec![]);
+    text.raw.offset = 1;
+    let row = import_columns(vec![leaf("i", "i"), leaf("u", "s")], vec![ints, text], 1).unwrap();
+    assert_eq!(
+        row.get_row(0),
+        [ScalarValue::Int32(1), ScalarValue::Utf8("bc".into())]
+    );
+
+    for format in ["i", "b", "u", "vu", "w:4"] {
+        let empty = array_node(0, 0, vec![ptr::null(); 3], vec![]);
+        assert_eq!(
+            import_columns(vec![leaf(format, "x")], vec![empty], 0)
+                .unwrap()
+                .num_rows,
+            0
+        );
+    }
+}
+
+#[test]
+fn arrow_rejects_invalid_counts_and_cleared_descriptors() {
+    for count in [-1, i64::MAX] {
+        let mut field = leaf("i", "x");
+        field.raw.n_children = count;
+        assert!(import_columns(vec![field], vec![int32_column(&[1])], 1).is_err());
+        for children in [true, false] {
+            let mut column = int32_column(&[1]);
+            if children {
+                column.raw.n_children = count;
+            } else {
+                column.raw.n_buffers = count;
+            }
+            assert!(import_columns(vec![leaf("i", "x")], vec![column], 1).is_err());
+        }
+    }
+    let schema = export_arrow_schema(&Schema::new(vec![])).unwrap();
+    // SAFETY: Both slots are initialized and contain no child or data pointers.
+    assert!(unsafe { import_arrow_batch(&schema, &ArrowArray::empty()) }.is_err());
 }

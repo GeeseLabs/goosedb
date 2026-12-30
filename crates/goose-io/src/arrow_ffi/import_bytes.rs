@@ -16,9 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
-use std::ptr;
 use std::sync::Arc;
 
+use arrow_buffer::ArrowNativeType;
 use goose_ir::VariantBuilder;
 use goose_ir::variant::parse_json_into;
 use goose_vector::AlignedBuffer;
@@ -31,13 +31,11 @@ use goose_vector::StringView;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::vector::StringViewBuilder;
 
-use super::ArrowArray;
-use super::import::check_offsets_extent;
-use super::import::read_buffer_ptr;
 use super::import_schema::ImportedColKind;
+use super::raw::ArrowArrayView;
 use crate::IoError;
 
-pub(super) trait ArrowOffset: Copy {
+pub(super) trait ArrowOffset: ArrowNativeType {
     const LABEL: &'static str;
     fn into_non_neg_usize(self) -> Option<usize>;
 }
@@ -129,87 +127,50 @@ struct ViewSlab<'a> {
 
 type ImportedViews<T> = (AlignedBuffer<T>, Arc<Vec<StringBuffer>>);
 
-/// Borrows variadic data buffer `k` of a view array.
-///
-/// # Safety
-/// `k` must be below the array's variadic buffer count and `sizes` must hold its sizes.
-unsafe fn view_slab<'a>(
-    array: &'a ArrowArray,
-    sizes: *const i64,
-    k: usize,
-) -> exn::Result<ViewSlab<'a>, IoError> {
-    // SAFETY: The sizes buffer contains one size per variadic buffer.
-    let size = usize::try_from(unsafe { sizes.add(k).read_unaligned() })
-        .ok()
-        .filter(|&v| v <= isize::MAX as usize)
-        .ok_or_else(|| IoError::data_corruption("Invalid Arrow byte view buffer size"))?;
-    let raw = unsafe { read_buffer_ptr(array, k + 2)? }.cast::<u8>();
-    let bytes = if size == 0 {
-        &[]
-    } else {
-        if raw.is_null() {
-            exn::bail!(IoError::data_corruption("Missing Arrow byte view data"));
-        }
-        // SAFETY: The producer supplies size readable bytes through release of this batch.
-        unsafe { std::slice::from_raw_parts(raw, size) }
-    };
-    Ok(ViewSlab {
-        bytes,
-        copied: None,
-    })
-}
-
-pub(super) unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
-    array: &ArrowArray,
-    offset: usize,
-    len: usize,
+pub(super) fn import_views<T: Copy + Default + Send + Sync + 'static>(
+    array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     text: bool,
     convert: impl Fn(StringView) -> T,
 ) -> exn::Result<ImportedViews<T>, IoError> {
-    if array.n_buffers < 2 {
+    let len = array.len();
+    if array.n_buffers() < 2 {
         exn::bail!(IoError::data_corruption(
             "Arrow view requires validity and view buffers"
         ));
     }
-    let data = unsafe { read_buffer_ptr(array, 1)? }.cast::<u8>();
-    if len != 0 && (data.is_null() || offset + len > isize::MAX as usize / 16) {
-        exn::bail!(IoError::data_corruption("Invalid Arrow byte view buffer"));
-    }
     // Buffers are validity, views, `n` variadic data buffers and their sizes. Inline-only
     // producers may omit the empty sizes buffer. Views address data buffers with an `i32`.
-    let n = usize::try_from(array.n_buffers)
-        .unwrap_or(0)
-        .saturating_sub(3);
+    let n = array.n_buffers().saturating_sub(3);
     if n > i32::MAX as usize {
         exn::bail!(IoError::data_corruption("Too many Arrow byte view buffers"));
     }
     let sizes = if n > 0 {
-        unsafe { read_buffer_ptr(array, n + 2)? }.cast::<i64>()
+        let bytes = n
+            .checked_mul(8)
+            .ok_or_else(|| IoError::data_corruption("Invalid Arrow byte view sizes"))?;
+        array.byte_buffer(n + 2, bytes)?.as_chunks::<8>().0
     } else {
-        std::ptr::null()
+        &[]
     };
-    if n > 0 && sizes.is_null() {
-        exn::bail!(IoError::data_corruption("Missing Arrow byte view sizes"));
-    }
+    let views_data = array.fixed_bytes(16)?;
     // The declared buffer count is untrusted, so resolve only the buffers that views reference.
     let mut slabs = BTreeMap::<usize, ViewSlab<'_>>::new();
     let mut buffers = Vec::new();
     let mut views = MutableBuffer::with_capacity(len);
-    for row in 0..len {
+    for (row, view) in views_data.as_chunks::<16>().0.iter().enumerate() {
         if nulls.is_some_and(|valid| !valid.is_set(row)) {
             views.push(T::default());
             continue;
         }
-        // SAFETY: Every non-null row has a complete, possibly unaligned 16-byte Arrow view.
-        let view = unsafe { data.add(16 * (offset + row)) };
+        let words = view.as_chunks::<4>().0;
         let word = |n: usize| {
-            usize::try_from(unsafe { view.add(n * 4).cast::<i32>().read_unaligned() })
+            usize::try_from(i32::from_ne_bytes(words[n]))
                 .map_err(|_| IoError::data_corruption("Negative Arrow byte view extent"))
         };
         let size = word(0)?;
         let value = if size <= StringView::INLINE_MAX {
-            let bytes = unsafe { std::slice::from_raw_parts(view.add(4), size) };
+            let bytes = &view[4..4 + size];
             if text {
                 std::str::from_utf8(bytes)
                     .map_err(|_| IoError::data_corruption("Invalid inline Arrow UTF-8 view"))?;
@@ -222,9 +183,14 @@ pub(super) unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
             }
             let slab = match slabs.entry(k) {
                 btree_map::Entry::Occupied(slab) => slab.into_mut(),
-                // SAFETY: `k < n`, so data buffer `k + 2` and size slot `k` exist.
                 btree_map::Entry::Vacant(slot) => {
-                    slot.insert(unsafe { view_slab(array, sizes, k)? })
+                    let len = usize::try_from(i64::from_ne_bytes(sizes[k])).map_err(|_| {
+                        IoError::data_corruption("Invalid Arrow byte view buffer size")
+                    })?;
+                    slot.insert(ViewSlab {
+                        bytes: array.byte_buffer(k + 2, len)?,
+                        copied: None,
+                    })
                 }
             };
             let pos = word(3)?;
@@ -262,63 +228,36 @@ pub(super) unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
     Ok((views.freeze(), Arc::new(buffers)))
 }
 
-unsafe fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
+fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
     mut sink: S,
-    off_ptr: *const O,
-    data_ptr: *const u8,
-    offset: usize,
-    len: usize,
+    offsets: &[O],
+    data: &[u8],
     nulls: Option<&Bitmap>,
 ) -> exn::Result<FlatVector, IoError> {
     let label = O::LABEL;
-    for i in 0..len {
-        // SAFETY: `offset + i + 1 <= array.offset + array.length`.
-        let start = unsafe { ptr::read_unaligned(off_ptr.add(offset + i)) };
-        let end = unsafe { ptr::read_unaligned(off_ptr.add(offset + i + 1)) };
-        let (Some(start), Some(end)) = (start.into_non_neg_usize(), end.into_non_neg_usize())
-        else {
-            exn::bail!(IoError::data_corruption(format!(
-                "Invalid ArrowArray {label} offset range"
-            )));
-        };
-        if end < start {
-            exn::bail!(IoError::data_corruption(format!(
-                "Invalid ArrowArray {label} offset range"
-            )));
-        }
-        if end > isize::MAX as usize {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArray {label} data extent overflow"
-            )));
-        }
-        if data_ptr.is_null() && end != 0 {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArray {label} data buffer is null for non-empty string"
-            )));
-        }
+    for (i, pair) in offsets.windows(2).enumerate() {
+        let bytes = pair[0]
+            .into_non_neg_usize()
+            .zip(pair[1].into_non_neg_usize())
+            .and_then(|(start, end)| data.get(start..end))
+            .ok_or_else(|| {
+                IoError::data_corruption(format!("Invalid ArrowArray {label} offset range"))
+            })?;
         if nulls.is_some_and(|b| !b.is_set(i)) {
             sink.append_null();
-            continue;
-        }
-        let slice_len = end - start;
-        let bytes = if slice_len == 0 {
-            &[][..]
         } else {
-            // SAFETY: Offset range is valid within Arrow string data buffer.
-            unsafe { std::slice::from_raw_parts(data_ptr.add(start), slice_len) }
-        };
-        sink.append_bytes(bytes, label)?;
+            sink.append_bytes(bytes, label)?;
+        }
     }
     Ok(sink.finish())
 }
 
-pub(super) unsafe fn import_arrow_bytes<O: ArrowOffset>(
-    array: &ArrowArray,
-    offset: usize,
-    len: usize,
+pub(super) fn import_arrow_bytes<O: ArrowOffset>(
+    array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     kind: &ImportedColKind,
 ) -> exn::Result<FlatVector, IoError> {
+    let len = array.len();
     let as_variant = matches!(
         kind,
         ImportedColKind::VariantJsonUtf8 | ImportedColKind::VariantJsonLargeUtf8
@@ -333,39 +272,20 @@ pub(super) unsafe fn import_arrow_bytes<O: ArrowOffset>(
             StringViewBuilder::with_capacity(0).finish()
         });
     }
-    check_offsets_extent::<O>(offset, len)?;
-    // SAFETY: Buffer 1 = `O` offsets (length >= offset + len + 1), Buffer 2 = UTF-8 bytes.
-    let off_ptr = unsafe { read_buffer_ptr(array, 1)? } as *const O;
-    let data_ptr = unsafe { read_buffer_ptr(array, 2)? } as *const u8;
-    if off_ptr.is_null() {
-        exn::bail!(IoError::data_corruption(format!(
-            "ArrowArray {} offsets buffer is null",
-            O::LABEL
-        )));
-    }
+    let offsets = array.offsets::<O>()?;
+    let end = offsets[len]
+        .into_non_neg_usize()
+        .ok_or_else(|| IoError::data_corruption("Invalid ArrowArray final offset"))?;
+    let data = array.byte_buffer(2, end)?;
     if as_variant {
         let sink = VariantJsonSink {
             builder: VariantVectorBuilder::with_capacity(len),
             scratch: VariantBuilder::new(),
         };
-        // SAFETY: `off_ptr` and `data_ptr` validated above and bounds match Arrow C layout.
-        unsafe { fill_byte_sink(sink, off_ptr, data_ptr, offset, len, nulls) }
+        fill_byte_sink(sink, &offsets, data, nulls)
+    } else if as_binary {
+        fill_byte_sink(BinaryViewBuilder::with_capacity(len), &offsets, data, nulls)
     } else {
-        if as_binary {
-            // SAFETY: Buffers and offsets follow Arrow C variable-width layout.
-            return unsafe {
-                fill_byte_sink(
-                    BinaryViewBuilder::with_capacity(len),
-                    off_ptr,
-                    data_ptr,
-                    offset,
-                    len,
-                    nulls,
-                )
-            };
-        }
-        let sink = StringViewBuilder::with_capacity(len);
-        // SAFETY: `off_ptr` and `data_ptr` validated above and bounds match Arrow C layout.
-        unsafe { fill_byte_sink(sink, off_ptr, data_ptr, offset, len, nulls) }
+        fill_byte_sink(StringViewBuilder::with_capacity(len), &offsets, data, nulls)
     }
 }

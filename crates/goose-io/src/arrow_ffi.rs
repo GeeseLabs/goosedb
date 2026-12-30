@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Dependency-free Apache Arrow C Data Interface (`ArrowSchema`, `ArrowArray`) and
+//! Apache Arrow C Data Interface (`ArrowSchema`, `ArrowArray`) and
 //! C Stream Interface (`ArrowArrayStream`) export and import.
 //!
 //! - Zero-copy buffer export for flat primitive Goose vectors (`AlignedBuffer<T>` kept alive until
@@ -32,6 +32,7 @@ mod import;
 mod import_bytes;
 mod import_nested;
 mod import_schema;
+mod raw;
 
 pub use export::export_arrow_array;
 pub use export::export_arrow_batch;

@@ -38,76 +38,86 @@ use super::VARIANT_EXTENSION_NAME;
 use super::catch_ffi_panic;
 use crate::IoError;
 
-struct SchemaPrivateData {
-    _format: CString,
-    _name: CString,
-    _metadata: Option<Vec<u8>>,
-    _children_ptrs: Vec<*mut ArrowSchema>,
-    _children: Box<[ArrowSchema]>,
+/// A descriptor owns its payload, pointer tables and child descriptors together.
+/// Dropping the boxed slice invokes each child's own release callback.
+pub struct PrivateData<T, Payload, Buffers> {
+    pub _kept_alive: Payload,
+    pub _buffer_ptrs: Buffers,
+    pub _children_ptrs: Vec<*mut T>,
+    pub _children: Box<[T]>,
 }
 
-unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
+type SchemaPrivateData = PrivateData<ArrowSchema, (CString, CString, Option<Vec<u8>>), ()>;
+pub type ArrayPrivateData = PrivateData<ArrowArray, Vec<Box<dyn Any>>, Vec<*const c_void>>;
+
+impl<T, Payload, Buffers> PrivateData<T, Payload, Buffers> {
+    fn new(payload: Payload, buffers: Buffers, children: Vec<T>) -> Box<Self> {
+        Box::new(Self {
+            _kept_alive: payload,
+            _buffer_ptrs: buffers,
+            _children_ptrs: Vec::with_capacity(children.len()),
+            _children: children.into_boxed_slice(),
+        })
+    }
+
+    fn children(&mut self) -> *mut *mut T {
+        self._children_ptrs
+            .extend(self._children.iter_mut().map(ptr::from_mut));
+        table_ptr(&mut self._children_ptrs)
+    }
+}
+
+fn table_ptr<T>(entries: &mut [T]) -> *mut T {
+    if entries.is_empty() {
+        ptr::null_mut()
+    } else {
+        entries.as_mut_ptr()
+    }
+}
+
+/// # Safety
+/// A non-null slot must be exclusively owned and detach must take its matching Box once.
+unsafe fn release_box<T: Default, D>(slot: *mut T, detach: impl FnOnce(&mut T) -> Option<*mut D>) {
     catch_ffi_panic(
         || {
-            if schema.is_null() {
-                return;
-            }
-            // SAFETY: Caller passes a valid non-null `ArrowSchema` created by Goose.
-            let s = unsafe { &mut *schema };
-            if s.release.is_none() {
-                return;
-            }
-            s.release = None;
-            let priv_ptr = s.private_data as *mut SchemaPrivateData;
-            s.private_data = ptr::null_mut();
-            s.format = ptr::null();
-            s.name = ptr::null();
-            s.metadata = ptr::null();
-            s.children = ptr::null_mut();
-            s.n_children = 0;
-            if !priv_ptr.is_null() {
-                // SAFETY: `priv_ptr` was allocated via `Box::into_raw` in `build_arrow_schema`.
-                drop(unsafe { Box::from_raw(priv_ptr) });
+            // SAFETY: The callback has exclusive access to the live descriptor.
+            if let Some(slot) = unsafe { slot.as_mut() }
+                && let Some(data) = detach(slot)
+            {
+                // Clear the descriptor before any child or payload destructor can panic.
+                *slot = T::default();
+                if !data.is_null() {
+                    // SAFETY: Taking release transfers sole ownership of the original Box.
+                    drop(unsafe { Box::from_raw(data) });
+                }
             }
         },
         |_| (),
     );
 }
 
-pub struct ArrayPrivateData {
-    pub _kept_alive: Vec<Box<dyn Any>>,
-    pub _buffer_ptrs: Vec<*const c_void>,
-    pub _children_ptrs: Vec<*mut ArrowArray>,
-    pub _children: Box<[ArrowArray]>,
+unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
+    // SAFETY: This callback is installed only with a boxed SchemaPrivateData.
+    unsafe {
+        release_box(schema, |s| {
+            s.release
+                .take()
+                .map(|_| s.private_data.cast::<SchemaPrivateData>())
+        })
+    }
 }
 
 /// # Safety
 /// `array` must be null or point to a valid `ArrowArray` produced by Goose's Arrow C Data exporter.
 pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
-    catch_ffi_panic(
-        || {
-            if array.is_null() {
-                return;
-            }
-            // SAFETY: Caller passes a valid non-null `ArrowArray` created by Goose.
-            let a = unsafe { &mut *array };
-            if a.release.is_none() {
-                return;
-            }
-            a.release = None;
-            let priv_ptr = a.private_data as *mut ArrayPrivateData;
-            a.private_data = ptr::null_mut();
-            a.buffers = ptr::null_mut();
-            a.n_buffers = 0;
-            a.children = ptr::null_mut();
-            a.n_children = 0;
-            if !priv_ptr.is_null() {
-                // SAFETY: `priv_ptr` was allocated via `Box::into_raw` in `build_arrow_array`.
-                drop(unsafe { Box::from_raw(priv_ptr) });
-            }
-        },
-        |_| (),
-    );
+    // SAFETY: This callback is installed only with a boxed ArrayPrivateData.
+    unsafe {
+        release_box(array, |a| {
+            a.release
+                .take()
+                .map(|_| a.private_data.cast::<ArrayPrivateData>())
+        })
+    }
 }
 
 struct StreamPrivateData {
@@ -225,29 +235,14 @@ unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *co
 }
 
 unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
-    catch_ffi_panic(
-        || {
-            if stream.is_null() {
-                return;
-            }
-            // SAFETY: Caller provides a valid `stream` pointer.
-            let st = unsafe { &mut *stream };
-            if st.release.is_none() {
-                return;
-            }
-            st.release = None;
-            st.get_schema = None;
-            st.get_next = None;
-            st.get_last_error = None;
-            let priv_ptr = st.private_data as *mut StreamPrivateData;
-            st.private_data = ptr::null_mut();
-            if !priv_ptr.is_null() {
-                // SAFETY: `priv_ptr` was allocated via `Box::into_raw` in `export_arrow_stream`.
-                drop(unsafe { Box::from_raw(priv_ptr) });
-            }
-        },
-        |_| (),
-    );
+    // SAFETY: This callback is installed only with a boxed StreamPrivateData.
+    unsafe {
+        release_box(stream, |s| {
+            s.release
+                .take()
+                .map(|_| s.private_data.cast::<StreamPrivateData>())
+        })
+    }
 }
 
 fn encode_arrow_metadata(pairs: &[(&str, &str)]) -> Vec<u8> {
@@ -305,27 +300,13 @@ fn build_arrow_schema(
     let c_name = CString::new(name)
         .map_err(|_| IoError::data_corruption("Arrow schema field name contains interior NUL"))?;
 
-    // Pin the private state at its final heap address before deriving any exported pointer, so
-    // no later move of an owning `Box` invalidates the pointers handed to the consumer.
-    let priv_ptr = Box::into_raw(Box::new(SchemaPrivateData {
-        _format: c_format,
-        _name: c_name,
-        _metadata: metadata,
-        _children_ptrs: Vec::with_capacity(children.len()),
-        _children: children.into_boxed_slice(),
-    }));
-    // SAFETY: `priv_ptr` is a fresh, uniquely owned allocation that stays pinned until
-    // `release_arrow_schema` reclaims it.
-    let priv_data = unsafe { &mut *priv_ptr };
-    let SchemaPrivateData {
-        _format: format,
-        _name: name,
-        _metadata: metadata,
-        _children_ptrs: children_ptrs,
-        _children: children,
-    } = priv_data;
-    children_ptrs.extend(children.iter_mut().map(ptr::from_mut));
-    let n_children = children_ptrs.len() as i64;
+    // Derive all exported pointers after the final move. The release callback reclaims the box.
+    let data = Box::leak(SchemaPrivateData::new(
+        (c_format, c_name, metadata),
+        (),
+        children,
+    ));
+    let (format, name, metadata) = &data._kept_alive;
     Ok(ArrowSchema {
         format: format.as_ptr(),
         name: name.as_ptr(),
@@ -333,15 +314,11 @@ fn build_arrow_schema(
             .as_ref()
             .map_or(ptr::null(), |m| m.as_ptr().cast::<c_char>()),
         flags,
-        n_children,
-        children: if children_ptrs.is_empty() {
-            ptr::null_mut()
-        } else {
-            children_ptrs.as_mut_ptr()
-        },
+        n_children: data._children.len() as i64,
+        children: data.children(),
         dictionary: ptr::null_mut(),
         release: Some(release_arrow_schema),
-        private_data: priv_ptr.cast::<c_void>(),
+        private_data: ptr::from_mut(data).cast(),
     })
 }
 
@@ -413,43 +390,18 @@ fn build_arrow_array(
     kept_alive: Vec<Box<dyn Any>>,
     children: Vec<ArrowArray>,
 ) -> ArrowArray {
-    // Pin the private state at its final heap address before deriving any exported pointer, so
-    // no later move of an owning `Box` invalidates the pointers handed to the consumer.
-    let priv_ptr = Box::into_raw(Box::new(ArrayPrivateData {
-        _kept_alive: kept_alive,
-        _buffer_ptrs: buffer_ptrs,
-        _children_ptrs: Vec::with_capacity(children.len()),
-        _children: children.into_boxed_slice(),
-    }));
-    // SAFETY: `priv_ptr` is a fresh, uniquely owned allocation that stays pinned until
-    // `release_arrow_array` reclaims it.
-    let priv_data = unsafe { &mut *priv_ptr };
-    let ArrayPrivateData {
-        _buffer_ptrs: buffer_ptrs,
-        _children_ptrs: children_ptrs,
-        _children: children,
-        ..
-    } = priv_data;
-    children_ptrs.extend(children.iter_mut().map(ptr::from_mut));
+    let data = Box::leak(ArrayPrivateData::new(kept_alive, buffer_ptrs, children));
     ArrowArray {
         length,
         null_count,
         offset: 0,
-        n_buffers: buffer_ptrs.len() as i64,
-        n_children: children_ptrs.len() as i64,
-        buffers: if buffer_ptrs.is_empty() {
-            ptr::null_mut()
-        } else {
-            buffer_ptrs.as_mut_ptr()
-        },
-        children: if children_ptrs.is_empty() {
-            ptr::null_mut()
-        } else {
-            children_ptrs.as_mut_ptr()
-        },
+        n_buffers: data._buffer_ptrs.len() as i64,
+        n_children: data._children.len() as i64,
+        buffers: table_ptr(&mut data._buffer_ptrs),
+        children: data.children(),
         dictionary: ptr::null_mut(),
         release: Some(release_arrow_array),
-        private_data: priv_ptr.cast::<c_void>(),
+        private_data: ptr::from_mut(data).cast(),
     }
 }
 

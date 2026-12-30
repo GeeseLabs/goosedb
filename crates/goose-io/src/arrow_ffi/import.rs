@@ -14,10 +14,10 @@
 
 use std::ffi::CStr;
 use std::os::raw::c_int;
-use std::os::raw::c_void;
 use std::ptr;
 use std::sync::Arc;
 
+use arrow_buffer::ArrowNativeType;
 use goose_ir::DataType;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
@@ -26,7 +26,6 @@ use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
@@ -42,156 +41,22 @@ use super::import_bytes::import_views;
 use super::import_schema::ImportedColKind;
 pub use super::import_schema::import_arrow_schema;
 use super::import_schema::import_arrow_schema_internal;
+use super::raw::ArrowArrayView;
 use crate::IoError;
 
-#[inline]
-pub(super) unsafe fn arrow_bit_is_set(buf: *const u8, abs_bit: usize) -> bool {
-    // SAFETY: Caller ensures `abs_bit / 8` is within the valid Arrow bitmap buffer.
-    let byte = unsafe { *buf.add(abs_bit >> 3) };
-    ((byte >> (abs_bit & 7)) & 1) != 0
-}
-
-unsafe fn import_arrow_bitmap(buf: *const c_void, offset: usize, len: usize) -> Option<Bitmap> {
-    if buf.is_null() || len == 0 {
-        return None;
-    }
-    let bytes_ptr = buf as *const u8;
-    let mut mb = MutableBitmap::with_capacity(len);
-    let mut any_null = false;
-    for i in 0..len {
-        // SAFETY: Caller guarantees buffer holds at least `(offset + len).div_ceil(8)` bytes.
-        let valid = unsafe { arrow_bit_is_set(bytes_ptr, offset + i) };
-        if !valid {
-            any_null = true;
-        }
-        mb.push(valid);
-    }
-    any_null.then(|| mb.freeze())
-}
-
-pub(super) unsafe fn read_buffer_ptr(
-    array: &ArrowArray,
-    idx: usize,
-) -> exn::Result<*const c_void, IoError> {
-    if array.n_buffers < 0 || idx >= array.n_buffers as usize || array.buffers.is_null() {
-        exn::bail!(IoError::data_corruption(format!(
-            "ArrowArray missing required buffer {idx} (n_buffers={})",
-            array.n_buffers
-        )));
-    }
-    // SAFETY: `idx < array.n_buffers` and `array.buffers` is non-null.
-    Ok(unsafe { *array.buffers.add(idx) })
-}
-
-/// Rejects a null count outside `-1..=length`, where `-1` means the count was not computed.
-pub(super) fn check_null_count(array: &ArrowArray) -> exn::Result<(), IoError> {
-    if !(-1..=array.length).contains(&array.null_count) {
-        exn::bail!(IoError::data_corruption(format!(
-            "ArrowArray null_count {} is outside -1..={}",
-            array.null_count, array.length
-        )));
-    }
-    Ok(())
-}
-
-/// Imports the validity bitmap for `len` slots starting at `offset`.
-///
-/// Rejects a positive null count without a bitmap, which would otherwise import every slot as
-/// valid.
-pub(super) unsafe fn import_validity(
-    array: &ArrowArray,
-    offset: usize,
-    len: usize,
-) -> exn::Result<Option<Bitmap>, IoError> {
-    if array.null_count == 0 {
-        return Ok(None);
-    }
-    // SAFETY: Buffer 0 is the validity bitmap of every array that carries one.
-    let validity = unsafe { read_buffer_ptr(array, 0)? };
-    if validity.is_null() && array.null_count > 0 {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArray reports nulls without a validity bitmap"
-        ));
-    }
-    // SAFETY: A non-null bitmap covers `(offset + len).div_ceil(8)` bytes.
-    Ok(unsafe { import_arrow_bitmap(validity, offset, len) })
-}
-
-/// Rejects an offsets buffer whose `offset + len + 1` entries of `O` exceed `isize::MAX` bytes.
-pub(super) fn check_offsets_extent<O>(offset: usize, len: usize) -> exn::Result<(), IoError> {
-    if offset
-        .checked_add(len)
-        .and_then(|n| n.checked_add(1))
-        .is_none_or(|n| n > isize::MAX as usize / size_of::<O>())
-    {
-        exn::bail!(IoError::data_corruption(
-            "Arrow offsets buffer extent overflow"
-        ));
-    }
-    Ok(())
-}
-
-unsafe fn read_primitive_slice<T: Copy + Default + Send + Sync + 'static>(
-    array: &ArrowArray,
-    buf_idx: usize,
-    offset: usize,
-    len: usize,
-) -> exn::Result<AlignedBuffer<T>, IoError> {
-    if len == 0 {
-        return Ok(AlignedBuffer::empty());
-    }
-    // SAFETY: Bounds checked inside `read_buffer_ptr`.
-    let raw = unsafe { read_buffer_ptr(array, buf_idx)? };
-    if raw.is_null() {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArray primitive data buffer is null for non-empty array"
-        ));
-    }
-    if offset
-        .checked_add(len)
-        .and_then(|n| n.checked_mul(size_of::<T>()))
-        .is_none_or(|bytes| bytes > isize::MAX as usize)
-    {
-        exn::bail!(IoError::data_corruption(
-            "Arrow primitive buffer extent overflow"
-        ));
-    }
-    // SAFETY: The producer supplies storage through offset + len and the byte extent fits isize.
-    let base = unsafe { raw.cast::<T>().add(offset) };
-    if base.is_aligned() {
-        // SAFETY: The typed Arrow buffer is aligned and contains len initialized values.
-        return Ok(AlignedBuffer::from_slice(unsafe {
-            std::slice::from_raw_parts(base, len)
-        }));
-    }
-    let mut out = MutableBuffer::with_capacity(len);
-    for i in 0..len {
-        // SAFETY: The Arrow C buffer covers each slot even when the producer omits alignment.
-        out.push(unsafe { ptr::read_unaligned(base.add(i)) });
-    }
-    Ok(out.freeze())
-}
-
-unsafe fn decode_dictionary_indices<T: Copy + TryInto<u32>>(
-    raw: *const c_void,
-    offset: usize,
-    len: usize,
+fn decode_dictionary_indices<T: ArrowNativeType + TryInto<u32>>(
+    array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     count: usize,
 ) -> exn::Result<AlignedBuffer<u32>, IoError> {
-    if len != 0 && (raw.is_null() || offset + len > isize::MAX as usize / size_of::<T>()) {
-        exn::bail!(IoError::data_corruption(
-            "Invalid Arrow dictionary index buffer"
-        ));
-    }
-    let mut result = MutableBuffer::with_capacity(len);
-    for i in 0..len {
+    let indices = array.values::<T>()?;
+    let mut result = MutableBuffer::with_capacity(indices.len());
+    for (i, &index) in indices.iter().enumerate() {
         if nulls.is_some_and(|b| !b.is_set(i)) {
             result.push(0);
             continue;
         }
-        // SAFETY: The integer buffer covers offset + len elements; unaligned input is supported.
-        let index = unsafe { raw.cast::<T>().add(offset + i).read_unaligned() }
+        let index = index
             .try_into()
             .ok()
             .filter(|index| (*index as usize) < count)
@@ -201,35 +66,18 @@ unsafe fn decode_dictionary_indices<T: Copy + TryInto<u32>>(
     Ok(result.freeze())
 }
 
-pub(super) unsafe fn import_arrow_column(
-    array: &ArrowArray,
+pub(super) fn import_arrow_column(
+    array: ArrowArrayView<'_>,
     kind: &ImportedColKind,
     start: usize,
     len: usize,
     parent_valid: Option<&Bitmap>,
 ) -> exn::Result<Vector, IoError> {
-    let child_len = usize::try_from(array.length)
-        .map_err(|_| IoError::data_corruption("ArrowArray has an invalid length"))?;
-    if start.checked_add(len).is_none_or(|end| end > child_len) {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArray child does not cover the struct slice"
-        ));
-    }
-    let offset = usize::try_from(array.offset)
-        .ok()
-        .and_then(|offset| offset.checked_add(start))
-        .filter(|offset| {
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= isize::MAX as usize)
-        })
-        .ok_or_else(|| IoError::data_corruption("ArrowArray has an invalid offset"))?;
-    check_null_count(array)?;
+    let array = array.slice(start, len)?;
     if matches!(kind, ImportedColKind::Null) {
         return Ok(Vector::new_null(DataType::Null, len));
     }
-    // SAFETY: Buffer 0 is the validity bitmap for non-Null Arrow arrays.
-    let child_valid = unsafe { import_validity(array, offset, len)? };
+    let child_valid = array.validity()?;
     let nulls = match (child_valid, parent_valid) {
         (Some(child), Some(parent)) => Some(child.bitwise_and(parent)),
         (None, Some(parent)) => Some(parent.clone()),
@@ -239,33 +87,21 @@ pub(super) unsafe fn import_arrow_column(
     macro_rules! direct_prim {
         ($T:ty, $Variant:ident) => {
             FlatVector::$Variant {
-                // SAFETY: Buffer 1 holds `$T` elements.
-                values: unsafe { read_primitive_slice::<$T>(array, 1, offset, len)? },
+                values: AlignedBuffer::from_slice(&array.values::<$T>()?),
                 nulls,
             }
         };
     }
 
     let flat = match kind {
-        ImportedColKind::Nested(layout) => {
-            // SAFETY: The recursive schema and array descriptors come from the same Arrow batch.
-            unsafe { layout.import(array, offset, len, nulls.as_ref())? }
-        }
+        ImportedColKind::Nested(layout) => layout.import(array, nulls.as_ref())?,
         ImportedColKind::Dictionary { index, values } => {
-            // SAFETY: Dictionary descriptors are live for the lifetime of their parent.
-            let dictionary = unsafe { array.dictionary.as_ref() }
-                .ok_or_else(|| IoError::data_corruption("Missing Arrow dictionary values"))?;
-            let count = usize::try_from(dictionary.length)
-                .map_err(|_| IoError::data_corruption("Invalid Arrow dictionary length"))?;
-            // SAFETY: Dictionary values have their own offset and index validity is independent.
-            let values = unsafe { import_arrow_column(dictionary, values, 0, count, None)? };
-            // SAFETY: Buffer 1 is the index data with the schema-validated integer width.
-            let data = unsafe { read_buffer_ptr(array, 1)? };
+            let dictionary = array.dictionary()?;
+            let count = dictionary.len();
+            let values = import_arrow_column(dictionary, values, 0, count, None)?;
             macro_rules! decode {
                 ($ty:ty) => {
-                    unsafe {
-                        decode_dictionary_indices::<$ty>(data, offset, len, nulls.as_ref(), count)?
-                    }
+                    decode_dictionary_indices::<$ty>(array, nulls.as_ref(), count)?
                 };
             }
             let codes = match index.as_ref() {
@@ -284,47 +120,23 @@ pub(super) unsafe fn import_arrow_column(
             }
             return Vector::from_dictionary(codes, values, nulls).map_err(IoError::from_vector);
         }
-        ImportedColKind::Boolean => {
-            let mut mb = MutableBitmap::with_capacity(len);
-            if len > 0 {
-                // SAFETY: Buffer 1 is the boolean bitpacked values buffer.
-                let data_ptr = unsafe { read_buffer_ptr(array, 1)? } as *const u8;
-                if data_ptr.is_null() {
-                    exn::bail!(IoError::data_corruption(
-                        "ArrowArray boolean data buffer is null"
-                    ));
-                }
-                for i in 0..len {
-                    // SAFETY: Buffer holds `(offset + len).div_ceil(8)` bytes.
-                    mb.push(unsafe { arrow_bit_is_set(data_ptr, offset + i) });
-                }
-            }
-            FlatVector::Boolean {
-                values: mb.freeze(),
-                nulls,
-            }
-        }
+        ImportedColKind::Boolean => FlatVector::Boolean {
+            values: array.bitmap(1)?.ok_or_else(|| {
+                IoError::data_corruption("ArrowArray boolean data buffer is null")
+            })?,
+            nulls,
+        },
         ImportedColKind::View { binary, variant } => {
-            // SAFETY: The producer supplies the declared view and variadic data buffers.
             let imported = if *binary {
-                let (views, buffers) =
-                    unsafe { import_views(array, offset, len, nulls.as_ref(), false, BinaryView)? };
+                let (views, buffers) = import_views(array, nulls.as_ref(), false, BinaryView)?;
                 FlatVector::Binary {
                     views,
                     buffers,
                     nulls,
                 }
             } else {
-                let (views, buffers) = unsafe {
-                    import_views(
-                        array,
-                        offset,
-                        len,
-                        nulls.as_ref(),
-                        true,
-                        std::convert::identity,
-                    )?
-                };
+                let (views, buffers) =
+                    import_views(array, nulls.as_ref(), true, std::convert::identity)?;
                 if *variant {
                     let mut sink = VariantJsonSink {
                         builder: VariantVectorBuilder::with_capacity(len),
@@ -349,35 +161,21 @@ pub(super) unsafe fn import_arrow_column(
             imported.repack_sparse_slabs_opt().unwrap_or(imported)
         }
         ImportedColKind::FixedBinary(width) => {
+            let data = array.fixed_bytes(*width)?;
             let mut out = BinaryViewBuilder::with_capacity(len);
-            if len == 0 {
-                return Ok(Vector::Flat(out.finish()));
-            }
-            let data = unsafe { read_buffer_ptr(array, 1)? }.cast::<u8>();
-            if (offset + len)
-                .checked_mul(*width)
-                .is_none_or(|n| n > isize::MAX as usize || n > 0 && data.is_null())
-            {
-                exn::bail!(IoError::data_corruption("Invalid fixed binary buffer"));
-            }
             for i in 0..len {
                 if nulls.as_ref().is_some_and(|v| !v.is_set(i)) {
                     out.append_null();
                 } else {
-                    let bytes = if *width == 0 {
-                        &[]
-                    } else {
-                        unsafe {
-                            std::slice::from_raw_parts(data.add((offset + i) * width), *width)
-                        }
-                    };
+                    let start = i * width;
+                    let bytes = &data[start..start + width];
                     out.try_append(bytes).map_err(IoError::from_vector)?;
                 }
             }
             out.finish()
         }
         ImportedColKind::Float16 => {
-            let raw = unsafe { read_primitive_slice::<u16>(array, 1, offset, len)? };
+            let raw = array.values::<u16>()?;
             let values = raw
                 .iter()
                 .map(|&bits| {
@@ -398,7 +196,7 @@ pub(super) unsafe fn import_arrow_column(
             }
         }
         ImportedColKind::Date64 => {
-            let raw = unsafe { read_primitive_slice::<i64>(array, 1, offset, len)? };
+            let raw = array.values::<i64>()?;
             let values = raw
                 .iter()
                 .enumerate()
@@ -418,10 +216,10 @@ pub(super) unsafe fn import_arrow_column(
         }
         ImportedColKind::Ticks { narrow, scale, div } => {
             let raw = if *narrow {
-                let ticks = unsafe { read_primitive_slice::<i32>(array, 1, offset, len)? };
-                AlignedBuffer::from_slice(&ticks.iter().map(|&n| i64::from(n)).collect::<Vec<_>>())
+                let ticks = array.values::<i32>()?;
+                std::borrow::Cow::Owned(ticks.iter().map(|&n| i64::from(n)).collect::<Vec<_>>())
             } else {
-                unsafe { read_primitive_slice::<i64>(array, 1, offset, len)? }
+                array.values::<i64>()?
             };
             let scaled = raw
                 .iter()
@@ -458,13 +256,11 @@ pub(super) unsafe fn import_arrow_column(
             unit_scale_to_micros,
             div,
         } => {
-            // SAFETY: Buffer 1 holds `i64` timestamp ticks.
-            let raw = unsafe { read_primitive_slice::<i64>(array, 1, offset, len)? };
+            let raw = array.values::<i64>()?;
             let values = if *unit_scale_to_micros == 1 && *div == 1 {
-                raw
+                AlignedBuffer::from_slice(&raw)
             } else {
                 let scaled: Vec<i64> = raw
-                    .as_slice()
                     .iter()
                     .enumerate()
                     .map(|(row, &v)| {
@@ -483,10 +279,9 @@ pub(super) unsafe fn import_arrow_column(
             FlatVector::TimestampMicros { values, nulls }
         }
         ImportedColKind::Decimal128 { precision, scale } => {
-            // SAFETY: Buffer 1 holds 128-bit little-endian signed integers.
-            let values = unsafe { read_primitive_slice::<i128>(array, 1, offset, len)? };
+            let values = array.values::<i128>()?;
             let limit = 10i128.pow(u32::from(*precision));
-            if values.as_slice().iter().enumerate().any(|(row, &value)| {
+            if values.iter().enumerate().any(|(row, &value)| {
                 nulls.as_ref().is_none_or(|valid| valid.is_set(row))
                     && (value <= -limit || value >= limit)
             }) {
@@ -495,22 +290,18 @@ pub(super) unsafe fn import_arrow_column(
                 ));
             }
             FlatVector::Decimal128 {
-                values,
+                values: AlignedBuffer::from_slice(&values),
                 precision: *precision,
                 scale: *scale,
                 nulls,
             }
         }
         ImportedColKind::Utf8 | ImportedColKind::VariantJsonUtf8 | ImportedColKind::Binary => {
-            // SAFETY: Buffers 1 (i32 offsets) and 2 (value bytes) use Arrow variable-width layout.
-            unsafe { import_arrow_bytes::<i32>(array, offset, len, nulls.as_ref(), kind)? }
+            import_arrow_bytes::<i32>(array, nulls.as_ref(), kind)?
         }
         ImportedColKind::LargeUtf8
         | ImportedColKind::VariantJsonLargeUtf8
-        | ImportedColKind::LargeBinary => {
-            // SAFETY: Buffers 1 (i64 offsets) and 2 (value bytes) use Arrow variable-width layout.
-            unsafe { import_arrow_bytes::<i64>(array, offset, len, nulls.as_ref(), kind)? }
-        }
+        | ImportedColKind::LargeBinary => import_arrow_bytes::<i64>(array, nulls.as_ref(), kind)?,
         ImportedColKind::Null => unreachable!("handled above"),
     };
     Ok(Vector::Flat(flat))
@@ -547,8 +338,9 @@ pub unsafe fn import_arrow_batch(
 ) -> exn::Result<RowVector, IoError> {
     // SAFETY: The caller guarantees readable descriptors and schema storage.
     let (goose_schema, kinds) = unsafe { import_arrow_schema_internal(schema, false)? };
-    // SAFETY: Caller guarantees `array` conforms to `schema`.
-    unsafe { import_arrow_array_with_schema(&goose_schema, &kinds, array) }
+    // SAFETY: The caller supplies the entire array tree for the parsed schema.
+    let array = unsafe { ArrowArrayView::new(array)? };
+    import_arrow_array_with_schema(&goose_schema, &kinds, array)
 }
 
 /// One statement-local Arrow table with its independently owned batches.
@@ -578,30 +370,28 @@ pub unsafe fn import_arrow_parameter_row(
     }
     // SAFETY: The parameter schema and all its children are borrowed for this call.
     let (schema, kinds) = unsafe { import_arrow_schema_internal(schema, true)? };
-    let offset = usize::try_from(row.offset)
-        .ok()
-        .filter(|i| *i < isize::MAX as usize)
-        .ok_or_else(|| IoError::invalid_sql("Invalid Arrow parameter offset"))?;
-    // SAFETY: The caller supplies the buffer slots and the validity bitmap for this row.
-    let validity = unsafe { read_buffer_ptr(row, 0)? };
-    if validity.is_null() && row.null_count == -1 {
-        exn::bail!(IoError::invalid_sql(
-            "Missing Arrow parameter validity bitmap"
-        ));
-    }
-    // SAFETY: The bitmap covers the sliced row at `offset`.
-    if !validity.is_null() && !unsafe { arrow_bit_is_set(validity.cast(), offset) } {
-        exn::bail!(IoError::invalid_sql("Arrow parameter struct row is null"));
+    if !(0..isize::MAX as i64).contains(&row.offset) {
+        exn::bail!(IoError::invalid_sql("Invalid Arrow parameter offset"));
     }
     if usize::try_from(row.n_children).ok() != Some(kinds.len())
         || (!kinds.is_empty() && row.children.is_null())
     {
         exn::bail!(IoError::invalid_sql("Arrow parameter field count mismatch"));
     }
-    for (i, kind) in kinds.iter().enumerate() {
-        // SAFETY: The child pointer array contains n_children initialized slots.
-        let child = unsafe { (*row.children.add(i)).as_ref() }
-            .ok_or_else(|| IoError::invalid_sql("Missing Arrow parameter field"))?;
+    // SAFETY: The caller supplies the parameter row and all its scalar fields.
+    let row = unsafe { ArrowArrayView::new(row)? };
+    let validity = row.bitmap(0)?;
+    if validity.is_none() && row.null_count() == -1 {
+        exn::bail!(IoError::invalid_sql(
+            "Missing Arrow parameter validity bitmap"
+        ));
+    }
+    if validity.is_some_and(|bits| !bits.is_set(0)) {
+        exn::bail!(IoError::invalid_sql("Arrow parameter struct row is null"));
+    }
+    for (child, kind) in row.children().zip(kinds.iter()) {
+        let child =
+            child.map_err(|_| IoError::invalid_sql("Invalid Arrow parameter field layout"))?;
         let buffers = match kind {
             ImportedColKind::Null => 0,
             ImportedColKind::Utf8
@@ -612,76 +402,50 @@ pub unsafe fn import_arrow_parameter_row(
             | ImportedColKind::VariantJsonLargeUtf8 => 3,
             _ => 2,
         };
-        if !child.dictionary.is_null()
-            || child.n_children != 0
+        if child.has_dictionary()
+            || child.children().len() != 0
             || if matches!(kind, ImportedColKind::View { .. }) {
-                child.n_buffers < 2
+                child.n_buffers() < 2
             } else {
-                child.n_buffers != buffers
+                child.n_buffers() != buffers
             }
-            || child.length < 0
-            || !(-1..=child.length).contains(&child.null_count)
         {
             exn::bail!(IoError::invalid_sql("Invalid Arrow parameter field layout"));
         }
-        if buffers > 0 && child.null_count > 0 {
-            // SAFETY: This non-null scalar type has a validity buffer slot.
-            if unsafe { read_buffer_ptr(child, 0)? }.is_null() {
-                exn::bail!(IoError::invalid_sql(
-                    "Missing Arrow parameter validity bitmap"
-                ));
-            }
+        if buffers > 0 && child.null_count() > 0 && !child.has_validity()? {
+            exn::bail!(IoError::invalid_sql(
+                "Missing Arrow parameter validity bitmap"
+            ));
         }
     }
-    // SAFETY: The caller borrows the validated struct and scalar arrays for this call.
-    unsafe { import_arrow_array_with_schema(&schema, &kinds, row) }
+    import_arrow_array_with_schema(&schema, &kinds, row)
 }
 
-unsafe fn import_arrow_array_with_schema(
+fn import_arrow_array_with_schema(
     schema: &Schema,
     kinds: &[ImportedColKind],
-    array: &ArrowArray,
+    array: ArrowArrayView<'_>,
 ) -> exn::Result<RowVector, IoError> {
-    let num_rows = usize::try_from(array.length)
-        .map_err(|_| IoError::data_corruption("ArrowArray struct batch has an invalid length"))?;
-    let start = usize::try_from(array.offset)
-        .ok()
-        .filter(|start| {
-            start
-                .checked_add(num_rows)
-                .is_some_and(|end| end <= isize::MAX as usize)
-        })
-        .ok_or_else(|| IoError::data_corruption("ArrowArray struct batch has an invalid offset"))?;
-    check_null_count(array)?;
-    // SAFETY: The struct validity bitmap covers its offset and logical length.
-    let parent_valid = unsafe { import_validity(array, start, num_rows)? };
-    if array.n_children < 0 || array.n_children as usize != kinds.len() {
+    let num_rows = array.len();
+    let start = array.offset();
+    let parent_valid = array.validity()?;
+    let children = array.children();
+    if children.len() != kinds.len() {
         exn::bail!(IoError::data_corruption(format!(
             "ArrowArray child count {} does not match schema field count {}",
-            array.n_children,
+            children.len(),
             kinds.len()
         )));
     }
-    if !kinds.is_empty() && array.children.is_null() {
-        exn::bail!(IoError::data_corruption(
-            "ArrowArray has non-zero n_children but null children pointer"
-        ));
-    }
     let mut columns = Vec::with_capacity(kinds.len());
-    for (i, kind) in kinds.iter().enumerate() {
-        // SAFETY: `i < array.n_children` and `array.children` is non-null.
-        let child_ptr = unsafe { *array.children.add(i) };
-        if child_ptr.is_null() {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArray child {i} is null"
-            )));
-        }
-        // SAFETY: `child_ptr` points to a valid child `ArrowArray`.
-        let child = unsafe { &*child_ptr };
-        // SAFETY: Child array buffers match the declared kind.
-        let vec =
-            unsafe { import_arrow_column(child, kind, start, num_rows, parent_valid.as_ref())? };
-        columns.push(vec);
+    for (child, kind) in children.zip(kinds) {
+        columns.push(import_arrow_column(
+            child?,
+            kind,
+            start,
+            num_rows,
+            parent_valid.as_ref(),
+        )?);
     }
     let mut schema = schema.clone();
     if parent_valid.is_some() {
@@ -720,8 +484,7 @@ pub unsafe fn import_arrow_stream_checked(
     }
     // Move ownership into a local `ArrowArrayStream` so `Drop` guarantees `release` is called
     // on every return path, leaving the caller's slot marked released
-    // (`ArrowArrayStream::empty()`). SAFETY: Caller transferred ownership of a valid
-    // `ArrowArrayStream` at `stream`.
+    // SAFETY: The caller transferred ownership of the initialized stream slot.
     let mut owned = unsafe { ptr::replace(stream, ArrowArrayStream::empty()) };
     if owned.release.is_none() {
         exn::bail!(IoError::invalid_sql(
@@ -781,7 +544,8 @@ pub unsafe fn import_arrow_stream_checked(
             break;
         }
         // SAFETY: `c_array` conforms to `schema` returned by `get_schema`.
-        let batch = unsafe { import_arrow_array_with_schema(&schema, &kinds, &c_array)? };
+        let array = unsafe { ArrowArrayView::new(&c_array)? };
+        let batch = import_arrow_array_with_schema(&schema, &kinds, array)?;
         drop(c_array);
         if batch.schema.as_ref() != &schema {
             // A producer may supply a parent validity bitmap only in a later batch.

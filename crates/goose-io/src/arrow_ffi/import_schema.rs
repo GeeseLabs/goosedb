@@ -14,10 +14,6 @@
 
 //! Apache Arrow C Data Interface schema metadata and format-string parsing.
 
-use std::ffi::CStr;
-use std::os::raw::c_char;
-use std::ptr;
-
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
@@ -27,56 +23,8 @@ use super::ARROW_FLAG_NULLABLE;
 use super::ArrowSchema;
 use super::VARIANT_EXTENSION_NAME;
 use super::import_nested as nested;
+use super::raw::ArrowSchemaView;
 use crate::IoError;
-
-unsafe fn read_meta_bytes<'a>(
-    cur: &mut *const u8,
-    neg_err: &'static str,
-) -> exn::Result<&'a [u8], IoError> {
-    // SAFETY: Caller advances `cur` sequentially over valid Arrow C metadata bytes.
-    let mut len_bytes = [0u8; 4];
-    unsafe { ptr::copy_nonoverlapping(*cur, len_bytes.as_mut_ptr(), 4) };
-    unsafe { *cur = cur.add(4) };
-    let len = i32::from_ne_bytes(len_bytes);
-    if len < 0 {
-        exn::bail!(IoError::data_corruption(neg_err));
-    }
-    // SAFETY: Caller guarantees `len` bytes follow inside the Arrow metadata buffer.
-    let slice = unsafe { std::slice::from_raw_parts(*cur, len as usize) };
-    unsafe { *cur = cur.add(len as usize) };
-    Ok(slice)
-}
-
-fn parse_arrow_metadata(meta_ptr: *const c_char) -> exn::Result<Vec<(String, String)>, IoError> {
-    if meta_ptr.is_null() {
-        return Ok(Vec::new());
-    }
-    let mut cur = meta_ptr as *const u8;
-    // SAFETY: Non-null `ArrowSchema::metadata` follows the Arrow C Data Interface binary layout:
-    // `[i32 count][i32 klen][kbytes][i32 vlen][vbytes]...`.
-    let count = unsafe {
-        let mut b = [0u8; 4];
-        ptr::copy_nonoverlapping(cur, b.as_mut_ptr(), 4);
-        cur = cur.add(4);
-        i32::from_ne_bytes(b)
-    };
-    if !(0..=4096).contains(&count) {
-        exn::bail!(IoError::data_corruption(format!(
-            "Invalid Arrow schema metadata pair count: {count}"
-        )));
-    }
-    let mut pairs = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        // SAFETY: Reading bounded length-prefixed UTF-8 metadata entries per Arrow C spec.
-        let kslice = unsafe { read_meta_bytes(&mut cur, "Negative Arrow metadata key length")? };
-        let vslice = unsafe { read_meta_bytes(&mut cur, "Negative Arrow metadata value length")? };
-        pairs.push((
-            String::from_utf8_lossy(kslice).into_owned(),
-            String::from_utf8_lossy(vslice).into_owned(),
-        ));
-    }
-    Ok(pairs)
-}
 
 #[derive(Debug, Clone)]
 pub(super) enum ImportedColKind {
@@ -278,24 +226,20 @@ fn parse_arrow_field_format(
 }
 
 pub(super) fn column_kind(
-    field: &ArrowSchema,
+    field: ArrowSchemaView<'_>,
     depth: usize,
 ) -> exn::Result<ImportedColKind, IoError> {
-    if field.format.is_null() || depth > 64 {
+    if depth > 64 {
         exn::bail!(IoError::data_corruption(
             "Invalid or over-nested Arrow field"
         ));
     }
-    // SAFETY: ArrowSchema formats are live NUL-terminated strings.
-    let fmt = unsafe { CStr::from_ptr(field.format) }
-        .to_str()
-        .map_err(|_| IoError::data_corruption("Invalid Arrow field format"))?;
+    let fmt = field.format;
     let kind = match nested::Layout::parse(fmt, field, depth)? {
         Some(layout) => ImportedColKind::Nested(layout),
-        None => parse_arrow_field_format(fmt, &parse_arrow_metadata(field.metadata)?)?,
+        None => parse_arrow_field_format(fmt, &field.metadata()?)?,
     };
-    // SAFETY: A non-null dictionary descriptor belongs to this schema.
-    if let Some(dictionary) = unsafe { field.dictionary.as_ref() } {
+    if let Some(dictionary) = field.dictionary()? {
         if !kind.is_index_integer() {
             exn::bail!(IoError::data_corruption(
                 "Arrow dictionary indices must be integers"
@@ -315,72 +259,32 @@ pub(super) unsafe fn import_arrow_schema_internal(
     schema: &ArrowSchema,
     named_parameters: bool,
 ) -> exn::Result<(Schema, Vec<ImportedColKind>), IoError> {
-    if schema.format.is_null() {
-        exn::bail!(IoError::data_corruption(
-            "ArrowSchema has null format pointer"
-        ));
-    }
-    // SAFETY: Caller passed a valid initialized `ArrowSchema` with NUL-terminated `format`.
-    let root_fmt = unsafe { CStr::from_ptr(schema.format) }
-        .to_str()
-        .map_err(|_| IoError::data_corruption("ArrowSchema root format is not UTF-8"))?;
+    // SAFETY: The caller borrows the complete schema tree for this call.
+    let schema = unsafe { ArrowSchemaView::new(schema)? };
+    let root_fmt = schema.format;
     if root_fmt != "+s" {
         exn::bail!(IoError::data_corruption(format!(
             "Expected Arrow struct schema '+s', got '{root_fmt}'"
         )));
     }
-    if schema.n_children < 0 {
-        exn::bail!(IoError::data_corruption(
-            "ArrowSchema has negative n_children"
-        ));
-    }
-    let n = schema.n_children as usize;
-    if n > 0 && schema.children.is_null() {
-        exn::bail!(IoError::data_corruption(
-            "ArrowSchema has non-zero n_children but null children pointer"
-        ));
-    }
-    let mut fields = Vec::with_capacity(n);
-    let mut kinds = Vec::with_capacity(n);
-    for i in 0..n {
-        // SAFETY: `i < n` and `schema.children` points to `n` valid child pointers per Arrow spec.
-        let child_ptr = unsafe { *schema.children.add(i) };
-        if child_ptr.is_null() {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowSchema child {i} is null"
-            )));
-        }
-        // SAFETY: `child_ptr` is non-null and valid for the lifetime of `schema`.
-        let child = unsafe { &*child_ptr };
-        if child.format.is_null() {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowSchema child {i} has null format"
-            )));
-        }
-        if named_parameters
-            && (!child.dictionary.is_null() || child.n_children != 0 || child.name.is_null())
-        {
+    let mut fields = Vec::new();
+    let mut kinds = Vec::new();
+    for (i, child) in schema.children().enumerate() {
+        let child = child?;
+        let dictionary = child.has_dictionary();
+        if named_parameters && (dictionary || child.children().len() != 0 || child.name.is_none()) {
             exn::bail!(IoError::invalid_sql(
                 "Arrow parameters require named scalar fields without dictionaries"
             ));
         }
-        let name = if child.name.is_null() {
-            format!("col_{i}")
-        } else {
-            // SAFETY: NUL-terminated UTF-8 field name per Arrow C Data Interface spec.
-            unsafe { CStr::from_ptr(child.name) }
-                .to_str()
-                .map_err(|_| IoError::data_corruption("ArrowSchema child name is not UTF-8"))?
-                .to_owned()
-        };
+        let name = child.name.map_or_else(|| format!("col_{i}"), str::to_owned);
         if named_parameters && name.is_empty() {
             exn::bail!(IoError::invalid_sql(
                 "Arrow parameter field names must not be empty"
             ));
         }
         let kind = column_kind(child, 0)?;
-        let nullable = ((schema.flags | child.flags) & ARROW_FLAG_NULLABLE) != 0
-            || !child.dictionary.is_null();
+        let nullable = ((schema.flags() | child.flags()) & ARROW_FLAG_NULLABLE) != 0 || dictionary;
         fields.push(Field::new(name, kind.data_type(), nullable));
         kinds.push(kind);
     }
