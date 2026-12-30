@@ -203,14 +203,15 @@ impl SessionContext {
         if !always_refresh {
             let cached = self.adhoc_sources.read().get(name).cloned();
             if let Some(src) = cached
-                && self.mounted_source_current(name, &src)?
+                && let Some(current) = self.checked_adhoc_source(name, src)?
             {
-                return Ok(Some(src));
+                return Ok(Some(current));
             }
         }
         let Some(arc) = self.inspect_adhoc_location(name)? else {
             return Ok(None);
         };
+        let arc = self.adhoc_reader(name, arc)?;
         let mut guard = self.adhoc_sources.write();
         if always_refresh {
             if guard.len() >= MAX_ADHOC_SOURCES && !guard.contains_key(name) {
@@ -244,6 +245,52 @@ impl SessionContext {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
+    fn adhoc_reader(
+        &self,
+        name: &str,
+        source: Arc<dyn TableSource>,
+    ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
+        let root = if let Some(query) = name.strip_prefix("goose_scan://parquet?") {
+            Some(codec::parse_scan_uri_options("parquet", query, name)?.uri)
+        } else if !name.starts_with("goose_scan://")
+            && self.runtime.name_parts(name).is_none()
+            && goose_io::looks_like_data_location_with_registry(name, &self.format_registry)
+        {
+            Some(name.to_owned())
+        } else {
+            None
+        };
+        Ok(source
+            .refresh_snapshot(root.as_ref().map(std::slice::from_ref))?
+            .unwrap_or(source))
+    }
+
+    pub(super) fn statement_reader(
+        &self,
+        name: &str,
+        source: Arc<dyn TableSource>,
+    ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
+        let name = self.resolve_registered_key(name).unwrap_or(name);
+        let epoch = self
+            .statement_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some((checked, reader)) = self.file_snapshots.read().get(name)
+            && *checked == epoch
+        {
+            return Ok(reader.clone());
+        }
+        let fresh = source.refresh_snapshot(self.external_locations(name))?;
+        if fresh.is_none() && source.snapshot_files().is_none() {
+            return Ok(source);
+        }
+        let reader = fresh.unwrap_or(source);
+        self.check_registered_source_policy(name, reader.as_ref())?;
+        self.file_snapshots
+            .write()
+            .insert(name.to_owned(), (epoch, reader.clone()));
+        Ok(reader)
+    }
+
     fn mark_mounted_checked(&self, name: &str) {
         let epoch = self
             .statement_epoch
@@ -256,52 +303,65 @@ impl SessionContext {
         checked.insert(name.to_owned(), epoch);
     }
 
-    /// Whether `cached`, the reader of `name`, may serve the current statement. The reader
-    /// of a mounted Iceberg catalog table qualifies while the table's catalog pointer still
-    /// names the metadata it was opened from; otherwise it is evicted. One read of the
-    /// pointer per statement decides: table metadata is never listed, so a metadata file no
-    /// commit published is never picked up. A name that is both a table and a view fails
-    /// closed. Other sources always qualify.
-    fn mounted_source_current(
+    /// Check a cached source once per statement. A changed REST registration
+    /// supplies both the new metadata pointer and its matching storage grants.
+    fn checked_adhoc_source(
         &self,
         name: &str,
-        cached: &Arc<dyn TableSource>,
-    ) -> exn::Result<bool, goose_io::IoError> {
-        let Some((mount, namespace, table)) = self.runtime.name_parts(name) else {
-            return Ok(true);
-        };
-        if mount.kind != goose_io::mounts::MountKind::Iceberg {
-            return Ok(true);
-        }
+        cached: Arc<dyn TableSource>,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         let epoch = self
             .statement_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         if self.adhoc_checked.lock().get(name) == Some(&epoch) {
-            return Ok(true);
+            return Ok(Some(cached));
         }
         let _context = self.enter_context();
-        let opened = cached
-            .as_any()
-            .downcast_ref::<IcebergTableSource>()
-            .and_then(IcebergTableSource::metadata_location);
-        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-            &mount.source,
-            self.mount_credentials(mount, &mount.source)?,
-        )?;
-        let id = super::runtime::directory_table_id(namespace, table);
-        let committed = catalog.load_table(&id.namespace, &id.name)?;
-        let current = matches!(
-            (opened, &committed),
-            (Some(opened), Some(loaded))
-                if goose_io::same_storage_location(opened, &loaded.pointer.metadata_location)
-        );
-        if current {
-            self.mark_mounted_checked(name);
-        } else {
-            let mut guard = self.adhoc_sources.write();
-            if guard.get(name).is_some_and(|src| Arc::ptr_eq(src, cached)) {
-                guard.remove(name);
+        let matches = |location: &str| {
+            cached
+                .snapshot_metadata_location()
+                .is_some_and(|old| goose_io::same_storage_location(old, location))
+        };
+        let current: Option<Arc<dyn TableSource>> = match self.runtime.name_parts(name) {
+            Some((mount, _, _)) if mount.kind == goose_io::mounts::MountKind::IcebergRest => {
+                match self.mounted_iceberg_metadata_location(name)? {
+                    Some((location, _)) if matches(&location) => Some(cached.clone()),
+                    Some((location, credentials)) => Some(Arc::new(
+                        IcebergTableSource::open_location(name, &location, None, credentials)?,
+                    )),
+                    None => None,
+                }
             }
+            Some((mount, namespace, table))
+                if mount.kind == goose_io::mounts::MountKind::Iceberg =>
+            {
+                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    &mount.source,
+                    self.mount_credentials(mount, &mount.source)?,
+                )?;
+                let id = super::runtime::directory_table_id(namespace, table);
+                catalog
+                    .load_table(&id.namespace, &id.name)?
+                    .filter(|loaded| matches(&loaded.pointer.metadata_location))
+                    .map(|_| cached.clone())
+            }
+            _ => Some(self.adhoc_reader(name, cached.clone())?),
+        };
+        if current
+            .as_ref()
+            .is_none_or(|src| !Arc::ptr_eq(src, &cached))
+        {
+            let mut guard = self.adhoc_sources.write();
+            if guard.get(name).is_some_and(|src| Arc::ptr_eq(src, &cached)) {
+                if let Some(reader) = &current {
+                    guard.insert(name.to_owned(), reader.clone());
+                } else {
+                    guard.remove(name);
+                }
+            }
+        }
+        if current.is_some() {
+            self.mark_mounted_checked(name);
         }
         Ok(current)
     }

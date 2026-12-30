@@ -444,6 +444,8 @@ pub struct ParquetTableSource {
     pub(crate) object_store: Option<Arc<dyn ObjectStore>>,
     pub(crate) object_store_opts: ObjectStoreScanOptions,
     storage_credentials: crate::credentials::StorageCredentials,
+    hive_partitioning: bool,
+    revision: Option<crate::object_store::FileStamps>,
     pre_pruned_files: usize,
     /// First position of each file key in `files`, built on first lookup.
     file_slots: OnceLock<HashMap<String, usize>>,
@@ -546,6 +548,8 @@ impl ParquetTableSource {
             object_store: None,
             object_store_opts: ObjectStoreScanOptions::default(),
             storage_credentials: Default::default(),
+            hive_partitioning: true,
+            revision: None,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }
@@ -596,6 +600,7 @@ impl ParquetTableSource {
                 .map(|e| crate::local_path_from_location(&e.uri))
                 .collect::<exn::Result<Vec<_>, _>>()?;
             let mut source = Self::open(name, paths)?;
+            source.hive_partitioning = hive_partitioning;
             source.storage_credentials = credentials;
             return Ok(source);
         }
@@ -718,6 +723,8 @@ impl ParquetTableSource {
             object_store: store,
             object_store_opts: opts,
             storage_credentials: credentials,
+            hive_partitioning,
+            revision: None,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }
@@ -787,6 +794,8 @@ impl ParquetTableSource {
             object_store: Some(store),
             object_store_opts: opts,
             storage_credentials: Default::default(),
+            hive_partitioning: true,
+            revision: None,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }
@@ -828,6 +837,8 @@ impl ParquetTableSource {
             object_store: self.object_store.clone(),
             object_store_opts: opts,
             storage_credentials: self.storage_credentials.clone(),
+            hive_partitioning: self.hive_partitioning,
+            revision: self.revision.clone(),
             pre_pruned_files: self.pre_pruned_files,
             file_slots: OnceLock::new(),
         }
@@ -1180,6 +1191,8 @@ impl ParquetTableSource {
             object_store,
             object_store_opts: ObjectStoreScanOptions::default(),
             storage_credentials: credentials,
+            hive_partitioning: true,
+            revision: None,
             pre_pruned_files: scan.pre_pruned_files,
             file_slots: OnceLock::new(),
         }))
@@ -1522,6 +1535,8 @@ pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> Parqu
         object_store: None,
         object_store_opts: Default::default(),
         storage_credentials: Default::default(),
+        hive_partitioning: true,
+        revision: None,
         pre_pruned_files: 0,
         file_slots: Default::default(),
     }

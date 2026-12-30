@@ -321,7 +321,7 @@ impl SessionContext {
             || self.runtime_mount_for_table(name).is_none()
     }
 
-    fn registered_source_direct(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    pub(super) fn registered_source_direct(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         match self.pending_tables.read().get(name) {
             Some(table) => table.as_ref().map(|t| t.source.clone()),
             None => self.catalog.get(name).cloned(),
@@ -356,7 +356,14 @@ impl SessionContext {
 
     pub(super) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         let key = self.resolve_registered_key(name)?;
-        self.registered_source_direct(key)
+        if let Some(table) = self.pending_tables.read().get(key) {
+            return table.as_ref().map(|t| t.source.clone());
+        }
+        self.file_snapshots
+            .read()
+            .get(key)
+            .map(|(_, source)| source.clone())
+            .or_else(|| self.catalog.get(key).cloned())
     }
 
     pub(super) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
@@ -373,6 +380,9 @@ impl SessionContext {
 
     pub(super) fn registered_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
         let mut catalog = self.catalog.clone();
+        for (name, (_, source)) in self.file_snapshots.read().iter() {
+            catalog.insert(name.clone(), source.clone());
+        }
         for (name, table) in self.pending_tables.read().iter() {
             if let Some(table) = table {
                 catalog.insert(name.clone(), table.source.clone());
@@ -631,6 +641,7 @@ impl SessionContext {
         if self.catalog.remove(name).is_some() {
             self.catalog_changed();
         }
+        self.file_snapshots.get_mut().remove(name);
         self.pending_tables.get_mut().remove(name);
         self.sink_origins.remove(name);
         self.sink_targets.remove(name);
@@ -660,6 +671,7 @@ impl SessionContext {
         target: Option<SinkTableTarget>,
         ownership: TableStorageOwnership,
     ) {
+        self.file_snapshots.get_mut().remove(&name);
         self.pending_tables.get_mut().remove(&name);
         self.sink_origins.remove(&name);
         match target {

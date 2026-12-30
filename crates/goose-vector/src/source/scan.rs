@@ -489,6 +489,27 @@ impl<'a> ScanPlanRequest<'a> {
 }
 
 pub trait TableSource: Send + Sync {
+    /// At statement binding, return a replacement when a mutable file set
+    /// changed. Workspace roots retain the original directory or glob.
+    /// A replacement owns the revision used for both planning and execution.
+    fn refresh_snapshot(
+        &self,
+        _roots: Option<&[String]>,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, IoError> {
+        Ok(None)
+    }
+
+    /// File revisions (location, length, version) captured with this reader.
+    /// Never probe live storage when identifying an already bound snapshot.
+    fn snapshot_files(&self) -> Option<&[(String, u64, u64)]> {
+        None
+    }
+
+    /// Immutable metadata location pinned by a catalog-backed reader.
+    fn snapshot_metadata_location(&self) -> Option<&str> {
+        None
+    }
+
     /// An unbounded scan can be repeated within a query with identical logical
     /// rows, in any order. One-shot and mutable sources must keep the default.
     fn supports_stable_rescan(&self) -> bool {

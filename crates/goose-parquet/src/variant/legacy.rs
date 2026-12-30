@@ -16,6 +16,7 @@ use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::TimeUnit;
 use goose_vector::IoError;
+use parquet::arrow::arrow_reader::RowSelector;
 use parquet::column::reader::ColumnReader;
 use parquet::file::reader::RowGroupReader;
 
@@ -25,8 +26,7 @@ pub(super) fn validate_selected(
     row_group: &dyn RowGroupReader,
     schema: &SchemaRef,
     leaves: &[usize],
-    start: usize,
-    rows: usize,
+    selectors: &[RowSelector],
 ) -> exn::Result<(), IoError> {
     if leaves.is_empty() {
         return Ok(());
@@ -53,21 +53,29 @@ pub(super) fn validate_selected(
                 "Invalid nested Parquet INT96 column storage"
             ));
         };
-        if start != 0
-            && column
-                .skip_records(start)
-                .map_err(crate::parquet_error_to_io)?
-                != start
-        {
-            exn::bail!(IoError::data_corruption(
-                "Truncated nested Parquet INT96 column"
-            ));
-        }
         let mut values = Vec::new();
         let mut definitions = Vec::new();
         let mut repetitions = Vec::new();
-        let mut remaining = rows;
-        while remaining != 0 {
+        // Skip whole records so repeated leaves and null parents stay aligned.
+        let mut runs = selectors.iter();
+        let mut remaining = 0usize;
+        loop {
+            if remaining == 0 {
+                let Some(run) = runs.next() else { break };
+                if run.skip {
+                    if column
+                        .skip_records(run.row_count)
+                        .map_err(crate::parquet_error_to_io)?
+                        != run.row_count
+                    {
+                        exn::bail!(IoError::data_corruption(
+                            "Truncated nested Parquet INT96 column"
+                        ));
+                    }
+                    continue;
+                }
+                remaining = run.row_count;
+            }
             values.clear();
             definitions.clear();
             repetitions.clear();

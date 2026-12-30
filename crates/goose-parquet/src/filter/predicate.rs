@@ -130,10 +130,20 @@ impl ColumnPredicate {
     }
 }
 
+/// A file schema can be in physical order with logical IDs. Only ID-less
+/// schemas need the scan's canonical name, without its SQL qualifier.
 fn slot(schema: &Schema, expr: &Expr) -> Option<usize> {
-    let Expr::Column { name, .. } = expr else {
+    let Expr::Column { id, name, .. } = expr else {
         return None;
     };
+    if id.is_bound() {
+        if let Some(slot) = schema.match_id(*id) {
+            return slot.unique.then_some(slot.first);
+        }
+        if schema.column_id_index().bound_count() != 0 {
+            return None;
+        }
+    }
     schema.index_of(name)
 }
 

@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_function::stats::ColumnStats;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -194,17 +194,30 @@ pub(super) fn build_direct_parquet_plan(
         return None;
     }
     let pq_cols = meta.file_metadata().schema_descr().columns();
-    let mut needed: HashSet<usize> = proj_indices.iter().copied().collect();
+    // Preserve the planner identity at the physical leaf selected by the
+    // Iceberg field mapping. A planner ID and a field ID are separate domains.
+    let mut needed = HashMap::<usize, ColumnId>::new();
+    for &slot in proj_indices {
+        needed.insert(slot, table_schema.fields.get(slot)?.id);
+    }
     for expr in filters {
-        let mut ids = HashSet::new();
-        expr.referenced_column_ids(&mut ids);
-        for id in ids {
-            needed.insert(table_schema.index_of_id(id)?);
-        }
-        let mut names = HashSet::new();
-        expr.referenced_columns(&mut names);
-        for name in names {
-            needed.insert(table_schema.index_of(&name)?);
+        let unresolved = expr.any_expr(&mut |node| {
+            if let Expr::Column { id, .. } = node {
+                let Some(slot) = goose_ir::properties::column_slot(node, table_schema) else {
+                    return true;
+                };
+                let binding = needed.entry(slot).or_insert(*id);
+                if id.is_bound() {
+                    if binding.is_bound() && binding != id {
+                        return true;
+                    }
+                    *binding = *id;
+                }
+            }
+            false
+        });
+        if unresolved {
+            return None;
         }
     }
     for rf in runtime_filters {
@@ -214,7 +227,7 @@ pub(super) fn build_direct_parquet_plan(
                 .iter()
                 .position(|f| f.name.eq_ignore_ascii_case(&rf.column_name))
         })?;
-        needed.insert(idx);
+        needed.entry(idx).or_insert(table_schema.field(idx).id);
     }
     let direct_col = |ti: usize| match column_sources.get(ti)? {
         FileColumnSource::Direct { file_col_idx } if *file_col_idx < pq_cols.len() => {
@@ -222,23 +235,19 @@ pub(super) fn build_direct_parquet_plan(
         }
         _ => None,
     };
-    for &ti in &needed {
-        direct_col(ti)?;
-    }
     let mapped_proj: Vec<usize> = proj_indices
         .iter()
         .map(|&ti| direct_col(ti))
         .collect::<Option<_>>()?;
     let is_identity = pq_cols.len() >= table_schema.len()
-        && needed.iter().all(|&ti| direct_col(ti) == Some(ti))
         && (0..table_schema.len()).all(|ti| direct_col(ti) == Some(ti));
 
     let mut fields: Vec<Field> = (0..pq_cols.len())
         .map(|j| Field::new(format!("\0__goose_unmapped_{j}"), DataType::Null, true))
         .collect();
-    for &ti in &needed {
+    for (ti, id) in needed {
         let file_col_idx = direct_col(ti)?;
-        fields[file_col_idx] = table_schema.field(ti).clone();
+        fields[file_col_idx] = table_schema.field(ti).clone().with_id(id);
     }
     Some(DirectParquetPlan {
         file_schema: Arc::new(Schema::new(fields)),

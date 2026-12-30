@@ -90,7 +90,25 @@ impl PhysicalSearchEngine<'_, '_> {
                 .optimize_any_winner(logical, scope, cte_env, false)
                 .map(Some),
             LogicalPlan::TableScan(spec) => {
-                let raw = PhysicalPlan::Scan { spec: spec.clone() };
+                // Storage schemas need not carry planner IDs. Resolve each bound
+                // reference before shipping filters to pruning and decoding.
+                let mut spec = spec.clone();
+                let mut canonical = |mut node: Expr| {
+                    if let Expr::Column { id, name, .. } = &mut node
+                        && let Some(slot) = spec.schema.unique_index_of_id(*id)
+                        && *name != spec.schema.field(slot).name
+                    {
+                        name.clone_from(&spec.schema.field(slot).name);
+                        return goose_ir::Transformed::yes(node);
+                    }
+                    goose_ir::Transformed::no(node)
+                };
+                spec.filters = spec
+                    .filters
+                    .into_iter()
+                    .map(|expr| goose_ir::transform_expr_up_infallible(expr, &mut canonical).data)
+                    .collect();
+                let raw = PhysicalPlan::Scan { spec };
                 let raw_del = DeliveredProps::any(self.workers);
                 let self_cost = self.scan_cost(logical);
                 self.finish_single_candidate(

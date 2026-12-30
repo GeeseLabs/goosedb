@@ -198,16 +198,12 @@ pub(super) enum SourceProbe {
         format_version: i32,
         metadata: Option<FileStamp>,
     },
-    ParquetReady {
+    Files {
+        kind: &'static str,
         stamps: Vec<FileStamp>,
     },
     ParquetPending {
         keys: Vec<String>,
-        creds: StorageCredentials,
-    },
-    TextPending {
-        keys: Vec<String>,
-        registered_location: Option<String>,
         creds: StorageCredentials,
     },
     GoosePending {
@@ -308,7 +304,7 @@ fn extract_source_probe(
             _ => (None, None),
         };
         let active_snapshot_id = iceberg.active_snapshot_id();
-        let metadata_location = iceberg.metadata_location().map(str::to_owned);
+        let metadata_location = source.snapshot_metadata_location().map(str::to_owned);
         if active_snapshot_id.is_none() && metadata_location.is_none() && metadata.is_none() {
             return None;
         }
@@ -322,14 +318,31 @@ fn extract_source_probe(
             metadata,
         });
     }
+    if let Some(stamps) = source.snapshot_files() {
+        let kind = if any.is::<TextTableSource>() {
+            "text"
+        } else if any.is::<ParquetTableSource>() {
+            "parquet"
+        } else {
+            return None;
+        };
+        return (!stamps.is_empty()).then(|| SourceProbe::Files {
+            kind,
+            stamps: stamps.to_vec(),
+        });
+    }
     if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
+        if state.session.external_locations(table_name).is_some() {
+            return None;
+        }
         if let Some(Registration::Parquet {
             files: Some(stamps),
             ..
         }) = reg_stamp.map(|s| &s.registration)
             && !stamps.is_empty()
         {
-            return Some(SourceProbe::ParquetReady {
+            return Some(SourceProbe::Files {
+                kind: "parquet",
                 stamps: stamps.clone(),
             });
         }
@@ -340,31 +353,6 @@ fn extract_source_probe(
         let creds = source_credentials(state, table_name, source.as_ref());
         return Some(SourceProbe::ParquetPending {
             keys: keys.to_vec(),
-            creds,
-        });
-    }
-    if let Some(text) = any.downcast_ref::<TextTableSource>() {
-        let keys = text.keys();
-        // Only cache explicit single-file text sources; bypass multi-file/glob/directory datasets.
-        if keys.len() != 1 || goose_io::contains_glob(&keys[0]) {
-            return None;
-        }
-        let registered_location = reg_stamp.map(|s| s.location.clone()).or_else(|| {
-            state
-                .session
-                .registered_table_location(table_name)
-                .map(str::to_owned)
-        });
-        if registered_location
-            .as_deref()
-            .is_some_and(|loc| goose_io::contains_glob(loc) || loc.ends_with('/'))
-        {
-            return None;
-        }
-        let creds = source_credentials(state, table_name, source.as_ref());
-        return Some(SourceProbe::TextPending {
-            keys: keys.to_vec(),
-            registered_location,
             creds,
         });
     }
@@ -446,10 +434,7 @@ pub(super) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerpri
             format_version,
             metadata,
         }),
-        SourceProbe::ParquetReady { stamps } => Some(SourceFingerprint::Files {
-            kind: "parquet",
-            stamps,
-        }),
+        SourceProbe::Files { kind, stamps } => Some(SourceFingerprint::Files { kind, stamps }),
         SourceProbe::ParquetPending { keys, creds } => {
             let stamps = parquet_location_stamps(&keys, &creds).ok().flatten()?;
             if stamps.is_empty() {
@@ -457,42 +442,6 @@ pub(super) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerpri
             }
             Some(SourceFingerprint::Files {
                 kind: "parquet",
-                stamps,
-            })
-        }
-        SourceProbe::TextPending {
-            keys,
-            registered_location,
-            creds,
-        } => {
-            if let Some(loc) = registered_location.as_deref() {
-                if goose_io::is_remote_uri(loc) {
-                    if !goose_io::same_storage_location(loc, &keys[0]) {
-                        return None;
-                    }
-                } else {
-                    let path = goose_io::local_path_from_location(loc).ok()?;
-                    if path.is_dir() {
-                        return None;
-                    }
-                }
-            } else if !goose_io::is_remote_uri(&keys[0]) {
-                let path = goose_io::local_path_from_location(&keys[0]).ok()?;
-                if path.is_dir() {
-                    return None;
-                }
-            }
-            let stamps = location_stamps(&keys, |first| {
-                goose_io::open_store_for_location(first, creds.clone())
-                    .map_err(crate::ControlError::from_io)
-            })
-            .ok()
-            .flatten()?;
-            if stamps.is_empty() {
-                return None;
-            }
-            Some(SourceFingerprint::Files {
-                kind: "text",
                 stamps,
             })
         }
