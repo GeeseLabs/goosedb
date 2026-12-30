@@ -36,6 +36,8 @@ use crate::config;
 use crate::dataset::Dataset;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
+use crate::repl::ident;
+use crate::repl::ident::quote_string_literal;
 use crate::stdin_sniff;
 
 /// Resolved SQL statements for a file/stream copy request.
@@ -105,9 +107,8 @@ fn format_reader_expr(
     delimiter: Option<u8>,
     no_header: bool,
 ) -> String {
-    let escaped = location.replace('\'', "''");
     let Some(fmt) = format else {
-        return format!("'{escaped}'");
+        return quote_string_literal(location);
     };
     let func = fmt.reader_fn();
     let mut opts = Vec::new();
@@ -122,9 +123,13 @@ fn format_reader_expr(
         }
     }
     if opts.is_empty() {
-        format!("{func}('{escaped}')")
+        ident::file_relation(location, Some(func))
     } else {
-        format!("{func}('{escaped}', {})", opts.join(", "))
+        format!(
+            "{func}({}, {})",
+            quote_string_literal(location),
+            opts.join(", ")
+        )
     }
 }
 
@@ -173,8 +178,7 @@ fn build_copy_options(
         if trimmed.is_empty() {
             exn::bail!(CliError::invalid_arg("--compression cannot be empty"));
         }
-        let escaped = trimmed.replace('\'', "''");
-        parts.push(format!("COMPRESSION '{escaped}'"));
+        parts.push(format!("COMPRESSION {}", quote_string_literal(trimmed)));
     }
     if for_copy_to {
         parts.push(if overwrite {
@@ -224,10 +228,8 @@ pub fn compile_copy_sql(
             args.overwrite,
             true,
         )?;
-        let escaped_dst = dst.replace('\'', "''");
-        Some(format!(
-            "COPY ({select_sql}) TO '{escaped_dst}' WITH ({opts})"
-        ))
+        let target = quote_string_literal(dst);
+        Some(format!("COPY ({select_sql}) TO {target} WITH ({opts})"))
     } else {
         // Still validate compression / delimiter compatibility for stdout mode.
         let _ = build_copy_options(
@@ -245,19 +247,6 @@ pub fn compile_copy_sql(
         copy_sql,
         dst_format,
     })
-}
-
-fn quote_table_target(target: &str) -> exn::Result<String, CliError> {
-    if target.split('.').count() > 3 || !target.split('.').all(crate::drilldown::identifier) {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a table name with up to three identifier parts"
-        ));
-    }
-    Ok(target
-        .split('.')
-        .map(|part| format!(r#""{part}""#))
-        .collect::<Vec<_>>()
-        .join("."))
 }
 
 fn classify_destination(
@@ -307,12 +296,15 @@ fn classify_destination(
         });
     }
 
-    let parts: Vec<&str> = dst.split('.').collect();
-    let valid_table_name =
-        (1..=3).contains(&parts.len()) && parts.iter().copied().all(crate::drilldown::identifier);
-    if valid_table_name && (parts.len() != 2 || has_table_context) {
+    if let Some(parts) = ident::parse_dotted_segments(dst)
+        && parts.len() <= 3
+        && (parts.len() != 2 || has_table_context)
+        && parts
+            .iter()
+            .all(|p| p.was_quoted || crate::drilldown::identifier(&p.text))
+    {
         return Ok(CopyDest::Table {
-            quoted: quote_table_target(dst)?,
+            quoted: ident::quote_qualified(&parts)?,
         });
     }
 
@@ -588,10 +580,14 @@ fn local_dataset(args: &CopyArgs) -> exn::Result<Dataset, CliError> {
 
 fn local_source_expr(args: &CopyArgs, delimiter: Option<u8>) -> exn::Result<String, CliError> {
     let data = local_dataset(args)?;
-    let path = data.sql_path()?;
     match CopyFormat::from_reader_fn(data.reader) {
-        None => Ok(format!("{}('{}')", data.reader, path.replace('\'', "''"))),
-        format => Ok(format_reader_expr(&path, format, delimiter, args.no_header)),
+        None => data.sql(),
+        format => Ok(format_reader_expr(
+            &data.sql_path()?,
+            format,
+            delimiter,
+            args.no_header,
+        )),
     }
 }
 
@@ -753,10 +749,14 @@ async fn run_copy_to_table(
                 let detected_fmt = args
                     .from_format
                     .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
-                let staged_path = extract_quoted_path(&staged.source_sql)
-                    .ok_or_else(|| CliError::internal("Cannot locate staged stdin file path"))?;
+                let expr = format_reader_expr(
+                    &staged.path().to_string_lossy(),
+                    Some(detected_fmt),
+                    delimiter,
+                    args.no_header,
+                );
                 _staged_stdin = Some(staged);
-                format_reader_expr(&staged_path, Some(detected_fmt), delimiter, args.no_header)
+                expr
             } else {
                 let abs = goose_ir::GlobalContext::current()
                     .absolute_path(Path::new(&args.source))
@@ -1015,8 +1015,12 @@ async fn run_copy_to_file_or_stdout(
                 .from_format
                 .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
             let expr = if delimiter.is_some() || args.no_header {
-                let path = extract_quoted_path(&staged.source_sql).unwrap_or_default();
-                format_reader_expr(&path, Some(fmt), delimiter, args.no_header)
+                format_reader_expr(
+                    &staged.path().to_string_lossy(),
+                    Some(fmt),
+                    delimiter,
+                    args.no_header,
+                )
             } else {
                 staged.source_sql.clone()
             };
@@ -1182,8 +1186,7 @@ async fn run_remote_copy_to_file(
         .map_err(crate::repl::output_error)?;
     crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
     let staged_goose = tmp_dir.path().join(format!("{}.goose", output.query_id));
-    let escaped = staged_goose.to_string_lossy().replace('\'', "''");
-    let staged_src = format!("read_goose('{escaped}')");
+    let staged_src = ident::file_relation(&staged_goose.to_string_lossy(), Some("read_goose"));
     let db =
         Database::open(":memory:", DatabaseOptions::default()).map_err(CliError::from_dataframe)?;
     // Filter and limit were already applied remotely on the coordinator.
@@ -1297,11 +1300,8 @@ fn execute_local_db_copy(
             true,
         )?;
         let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
-        let escaped = temp_path.replace('\'', "''");
-        let copy_sql = format!(
-            "COPY ({}) TO '{escaped}' WITH ({copy_opts})",
-            plan.select_sql
-        );
+        let target = quote_string_literal(&temp_path);
+        let copy_sql = format!("COPY ({}) TO {target} WITH ({copy_opts})", plan.select_sql);
         let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &copy_sql)?;
         while stream
             .next_batch()
@@ -1329,15 +1329,6 @@ fn execute_local_db_copy(
     )?;
     out.flush().map_err(CliError::from_output)?;
     Ok(())
-}
-
-fn extract_quoted_path(source_sql: &str) -> Option<String> {
-    let start = source_sql.find('\'')?;
-    let end = source_sql.rfind('\'')?;
-    if end <= start {
-        return None;
-    }
-    Some(source_sql[start + 1..end].replace("''", "'"))
 }
 
 fn write_batches_to_local_text_file(
@@ -1408,8 +1399,7 @@ fn write_batches_as_text(
             Ok(())
         }
         CopyFormat::Csv | CopyFormat::Tsv => {
-            let is_tsv = format == CopyFormat::Tsv;
-            let delim = if is_tsv {
+            let delim = if format == CopyFormat::Tsv {
                 b'\t'
             } else {
                 delimiter.unwrap_or(b',')
@@ -1419,13 +1409,13 @@ fn write_batches_as_text(
                     if i > 0 {
                         out.write_all(&[delim]).map_err(CliError::from_output)?;
                     }
-                    write_delimited_field(out, &field.name, delim, is_tsv)
+                    write_delimited_field(out, &field.name, delim)
                         .map_err(CliError::from_output)?;
                 }
                 out.write_all(b"\n").map_err(CliError::from_output)?;
             }
             for batch in batches {
-                write_delimited_batch(out, batch, delim, is_tsv).map_err(CliError::from_output)?;
+                write_delimited_batch(out, batch, delim).map_err(CliError::from_output)?;
             }
             Ok(())
         }
@@ -1471,8 +1461,7 @@ fn stream_text_stdout(
             Ok(())
         }
         CopyFormat::Csv | CopyFormat::Tsv => {
-            let is_tsv = format == CopyFormat::Tsv;
-            let delim = if is_tsv {
+            let delim = if format == CopyFormat::Tsv {
                 b'\t'
             } else {
                 delimiter.unwrap_or(b',')
@@ -1482,13 +1471,13 @@ fn stream_text_stdout(
                     if i > 0 {
                         out.write_all(&[delim]).map_err(CliError::from_output)?;
                     }
-                    write_delimited_field(out, &field.name, delim, is_tsv)
+                    write_delimited_field(out, &field.name, delim)
                         .map_err(CliError::from_output)?;
                 }
                 out.write_all(b"\n").map_err(CliError::from_output)?;
             }
             while let Some(batch) = stream.next_batch().map_err(CliError::from_dataframe)? {
-                write_delimited_batch(out, &batch, delim, is_tsv).map_err(CliError::from_output)?;
+                write_delimited_batch(out, &batch, delim).map_err(CliError::from_output)?;
             }
             Ok(())
         }
@@ -1504,12 +1493,7 @@ fn write_json_row(out: &mut dyn Write, schema: &Schema, row: &[ScalarValue]) -> 
     serde_json::to_writer(out, &serde_json::Value::Object(map)).map_err(io::Error::other)
 }
 
-fn write_delimited_batch(
-    out: &mut dyn Write,
-    batch: &RowVector,
-    delim: u8,
-    is_tsv: bool,
-) -> io::Result<()> {
+fn write_delimited_batch(out: &mut dyn Write, batch: &RowVector, delim: u8) -> io::Result<()> {
     let batch = batch.compact();
     for row_idx in 0..batch.num_rows {
         let row = batch.get_row(row_idx);
@@ -1524,36 +1508,16 @@ fn write_delimited_batch(
                 ScalarValue::Utf8(s) => s.clone(),
                 other => other.to_string(),
             };
-            write_delimited_field(out, &text, delim, is_tsv)?;
+            write_delimited_field(out, &text, delim)?;
         }
         out.write_all(b"\n")?;
     }
     Ok(())
 }
 
-fn write_delimited_field(
-    out: &mut dyn Write,
-    text: &str,
-    delim: u8,
-    is_tsv: bool,
-) -> io::Result<()> {
-    if is_tsv {
-        let mut start = 0;
-        for (idx, byte) in text.bytes().enumerate() {
-            let escaped: &[u8] = match byte {
-                b'\t' => b"\\t",
-                b'\r' => b"\\r",
-                b'\n' => b"\\n",
-                b'\\' => b"\\\\",
-                _ => continue,
-            };
-            out.write_all(&text.as_bytes()[start..idx])?;
-            out.write_all(escaped)?;
-            start = idx + 1;
-        }
-        return out.write_all(&text.as_bytes()[start..]);
-    }
+fn write_delimited_field(out: &mut dyn Write, text: &str, delim: u8) -> io::Result<()> {
     if !text.is_empty()
+        && !text.eq_ignore_ascii_case("null")
         && !text
             .bytes()
             .any(|b| b == delim || matches!(b, b'"' | b'\r' | b'\n'))

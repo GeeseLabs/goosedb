@@ -37,6 +37,8 @@ use crate::inspect::QueryRunner;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
 use crate::output::truncate_agent_value;
+use crate::repl::ident::quote_ident;
+use crate::repl::ident::quote_string_literal;
 
 /// Output format for `goose diff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -117,6 +119,13 @@ pub struct TypeChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NullabilityChange {
+    pub name: String,
+    pub left_nullable: bool,
+    pub right_nullable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrderChange {
     pub name: String,
     pub left_index: usize,
@@ -136,6 +145,8 @@ pub struct SchemaDiff {
     pub added: Vec<ColumnDef>,
     pub removed: Vec<ColumnDef>,
     pub type_changed: Vec<TypeChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nullability_changed: Vec<NullabilityChange>,
     pub reordered: Vec<OrderChange>,
     #[serde(skip)]
     pub shared: Vec<SharedColumn>,
@@ -210,10 +221,6 @@ struct ResolvedSource {
     from_expr: String,
 }
 
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
 fn is_orderable_type(data_type: &str) -> bool {
     let upper = data_type.to_ascii_uppercase();
     !upper.starts_with("VARIANT")
@@ -249,7 +256,7 @@ fn resolve_named_source(raw: &str) -> exn::Result<ResolvedSource, CliError> {
     if is_uri(raw) {
         return Ok(ResolvedSource {
             display: goose_io::redact_uri(raw),
-            describe_expr: format!("'{}'", raw.replace('\'', "''")),
+            describe_expr: quote_string_literal(raw),
             from_expr: dataset::uri_sql(raw),
         });
     }
@@ -292,7 +299,7 @@ fn resolve_source(
             let sql_path = data.sql_path()?;
             Ok(ResolvedSource {
                 display: raw.to_owned(),
-                describe_expr: format!("'{}'", sql_path.replace('\'', "''")),
+                describe_expr: quote_string_literal(&sql_path),
                 from_expr: data.sql()?,
             })
         }
@@ -315,6 +322,7 @@ pub fn compute_schema_diff(left: &[ColumnDef], right: &[ColumnDef]) -> SchemaDif
 
     let mut removed = Vec::new();
     let mut type_changed = Vec::new();
+    let mut nullability_changed = Vec::new();
     let mut shared = Vec::new();
     let mut shared_positions = Vec::new();
 
@@ -325,6 +333,13 @@ pub fn compute_schema_diff(left: &[ColumnDef], right: &[ColumnDef]) -> SchemaDif
                     name: l_col.name.clone(),
                     left_type: l_col.data_type.clone(),
                     right_type: r_col.data_type.clone(),
+                });
+            }
+            if l_col.nullable != r_col.nullable {
+                nullability_changed.push(NullabilityChange {
+                    name: l_col.name.clone(),
+                    left_nullable: l_col.nullable,
+                    right_nullable: r_col.nullable,
                 });
             }
             shared.push(SharedColumn {
@@ -363,13 +378,17 @@ pub fn compute_schema_diff(left: &[ColumnDef], right: &[ColumnDef]) -> SchemaDif
         }
     }
 
-    let identical =
-        added.is_empty() && removed.is_empty() && type_changed.is_empty() && reordered.is_empty();
+    let identical = added.is_empty()
+        && removed.is_empty()
+        && type_changed.is_empty()
+        && nullability_changed.is_empty()
+        && reordered.is_empty();
     SchemaDiff {
         identical,
         added,
         removed,
         type_changed,
+        nullability_changed,
         reordered,
         shared,
     }
@@ -706,6 +725,13 @@ fn render_table(report: &DiffReport, out: &mut impl Write) -> io::Result<()> {
         }
         for tc in &report.schema_diff.type_changed {
             writeln!(out, "  ~ {} {} -> {}", tc.name, tc.left_type, tc.right_type)?;
+        }
+        for change in &report.schema_diff.nullability_changed {
+            writeln!(
+                out,
+                "  ~ {} nullable {} -> {}",
+                change.name, change.left_nullable, change.right_nullable
+            )?;
         }
         for ord in &report.schema_diff.reordered {
             writeln!(

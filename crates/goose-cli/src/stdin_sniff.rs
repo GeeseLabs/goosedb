@@ -742,8 +742,7 @@ fn write_staged_file(
         .path()
         .to_str()
         .ok_or_else(|| CliError::invalid_arg("Temporary stdin path is not valid UTF-8"))?;
-    let escaped = path.replace('\'', "''");
-    let source_sql = format!("{}('{escaped}')", format.reader_fn());
+    let source_sql = crate::repl::ident::file_relation(path, Some(format.reader_fn()));
     Ok(StagedStdin {
         format,
         source_sql,

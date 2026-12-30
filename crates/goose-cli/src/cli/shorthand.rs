@@ -388,12 +388,7 @@ pub(crate) fn preview_row_limit(max_rows: Option<usize>, agent_mode: bool) -> Op
 }
 
 pub(crate) fn file_source_sql(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let escaped = raw.replace('\'', "''");
-    match crate::dataset::reader(&raw) {
-        Some(func) => format!("{func}('{escaped}')"),
-        None => format!("'{escaped}'"),
-    }
+    crate::dataset::uri_sql(&path.to_string_lossy())
 }
 
 pub(crate) fn sanitized_file_stem(path: &Path) -> Option<String> {

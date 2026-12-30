@@ -72,14 +72,22 @@ fn begin_drain(control: &ControlPlane, timeout: Duration) -> u64 {
 pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) -> u64 {
     let deadline_ns = begin_drain(control, drain_timeout);
     let clock = goose_ir::GlobalContext::current();
+    // An async submission can finish its HTTP request long before its result is ready.
+    let mut saw_work = false;
+    let mut completed_at = None;
     loop {
-        let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+        let now = clock.monotonic_ns();
+        let remaining_ns = deadline_ns.saturating_sub(now);
         if remaining_ns == 0 {
             control.jobs.cancel_all();
             return deadline_ns;
         }
-        if control.cluster.active_queries() == 0
-            && control.jobs.active_job_count() == 0
+        if control.cluster.active_queries() != 0 || control.jobs.active_job_count() != 0 {
+            saw_work = true;
+            completed_at = None;
+        } else if (!saw_work
+            || Duration::from_nanos(now.saturating_sub(*completed_at.get_or_insert(now)))
+                >= RESULT_PICKUP)
             && control.job_requests.quiet_for(RESULT_PICKUP)
         {
             return deadline_ns;

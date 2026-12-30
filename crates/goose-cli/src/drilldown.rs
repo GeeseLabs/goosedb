@@ -234,8 +234,7 @@ pub(crate) fn add_inputs(
             .ok_or_else(|| CliError::invalid_arg("Expected a regular local input file"))?;
         let reader = crate::dataset::reader(name)
             .ok_or_else(|| CliError::invalid_arg("Unsupported input format"))?;
-        let file = name.replace('\'', "''");
-        let source = format!("{reader}('{file}')");
+        let source = crate::repl::ident::file_relation(name, Some(reader));
         spec.views.insert(
             alias,
             ViewSpec {

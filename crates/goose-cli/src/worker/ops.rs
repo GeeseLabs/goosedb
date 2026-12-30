@@ -216,71 +216,25 @@ pub(super) async fn run_worker_drain(
     let id = validate_worker_id_arg(&args.id)?;
     let remote = resolve_worker_remote(files, &args.remote, console)?;
     let path = format!("/api/v1/workers/{id}");
-    let draining_body = json!({"state": "draining"});
-    let mut result = remote
-        .call(Method::PATCH, &path, Some(&draining_body))
-        .await?;
+    let drain = drain_worker(&remote, &path, id, args.wait);
 
-    if args.wait {
+    // One deadline covers the initial PATCH, poll delays, and every HTTP response body.
+    let result = if args.wait {
         let timeout = args
             .timeout
             .map(crate::config::DurationSecs::as_duration)
             .unwrap_or(Duration::from_secs(60));
-        let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
-        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        let deadline_ns = start_ns.saturating_add(timeout_ns);
-
-        loop {
-            let active = result["active_tasks"].as_u64().unwrap_or(0);
-            let releasable = result["releasable"].as_bool().unwrap_or(false);
-            if active == 0 && releasable {
-                break;
-            }
-            if goose_ir::GlobalContext::current().monotonic_ns() >= deadline_ns {
-                exn::bail!(CliError::new(
-                    goose_ir::ErrorCode::Timeout,
-                    format!("Timed out waiting for worker '{id}' to drain (active_tasks={active})")
-                ));
-            }
-            worker_sleep(Duration::from_millis(200)).await;
-            let cluster = remote.call(Method::GET, "/api/v1/cluster", None).await?;
-            let worker = cluster["workers"]
-                .as_array()
-                .and_then(|workers| workers.iter().find(|w| w["worker_id"].as_str() == Some(id)));
-            let Some(worker) = worker else {
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("state".into(), json!("Offline"));
-                    obj.insert("active_tasks".into(), json!(0));
-                    obj.insert("releasable".into(), json!(true));
-                }
-                break;
-            };
-            let state = worker["state"].as_str().unwrap_or_default();
-            if state == "Offline" {
-                result = worker.clone();
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("releasable".into(), json!(true));
-                }
-                break;
-            }
-            if state == "Healthy" {
-                exn::bail!(CliError::transport(format!(
-                    "Worker '{id}' returned to Healthy state while waiting to drain"
-                )));
-            }
-            let current_active = worker["active_tasks"].as_u64().unwrap_or(0);
-            if current_active == 0 {
-                result = remote
-                    .call(Method::PATCH, &path, Some(&draining_body))
-                    .await?;
-            } else {
-                result = worker.clone();
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("releasable".into(), json!(false));
-                }
-            }
+        tokio::select! {
+            biased;
+            () = worker_sleep(timeout) => exn::bail!(CliError::new(
+                goose_ir::ErrorCode::Timeout,
+                format!("Timed out waiting for worker '{id}' to drain"),
+            )),
+            result = drain => result?,
         }
-    }
+    } else {
+        drain.await?
+    };
 
     if args.format == TableJsonFormat::Json {
         return crate::output::stdout_line(format_args!("{result}"));
@@ -291,6 +245,67 @@ pub(super) async fn run_worker_drain(
     crate::output::stdout_line(format_args!(
         "Worker '{id}': state={state}, active_tasks={active}, releasable={releasable}"
     ))
+}
+
+async fn drain_worker(
+    remote: &Remote,
+    path: &str,
+    id: &str,
+    wait: bool,
+) -> exn::Result<serde_json::Value, CliError> {
+    let mut body = json!({"state": "draining"});
+    let mut result = remote.call(Method::PATCH, path, Some(&body)).await?;
+    if !wait {
+        return Ok(result);
+    }
+    let mut from_patch = true;
+    loop {
+        if let Some(generation) = body.get("generation") {
+            if result["generation"] != *generation {
+                exn::bail!(CliError::transport(format!(
+                    "Worker '{id}' registration changed while waiting to drain"
+                )));
+            }
+        } else if !result["generation"].is_null() {
+            // Fence every confirmation PATCH to the original registration.
+            body["generation"] = result["generation"].clone();
+        }
+        let active = result["active_tasks"].as_u64().ok_or_else(|| {
+            CliError::transport(format!("Missing active_tasks for worker '{id}'"))
+        })?;
+        if result["state"] == "Offline" {
+            if active != 0 {
+                exn::bail!(CliError::transport(format!(
+                    "Worker '{id}' went offline with {active} in-flight tasks"
+                )));
+            }
+            result["releasable"] = json!(true);
+            return Ok(result);
+        }
+        if result["state"] == "Healthy" {
+            exn::bail!(CliError::transport(format!(
+                "Worker '{id}' returned to Healthy state while waiting to drain"
+            )));
+        }
+        if from_patch && active == 0 && result["releasable"] == true {
+            return Ok(result);
+        }
+        if !from_patch && active == 0 {
+            from_patch = true;
+            result = remote.call(Method::PATCH, path, Some(&body)).await?;
+            continue;
+        }
+        from_patch = false;
+        worker_sleep(Duration::from_millis(200)).await;
+        let cluster = remote.call(Method::GET, "/api/v1/cluster", None).await?;
+        result = cluster["workers"]
+            .as_array()
+            .and_then(|workers| workers.iter().find(|w| w["worker_id"].as_str() == Some(id)))
+            .cloned()
+            .ok_or_else(|| {
+                CliError::transport(format!("Worker '{id}' disappeared while waiting to drain"))
+            })?;
+    }
 }
 
 pub(super) async fn run_worker_undrain(
