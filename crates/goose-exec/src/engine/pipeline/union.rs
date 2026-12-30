@@ -36,7 +36,7 @@ use goose_ir::Schema;
 use goose_ir::stats::reduction::ReductionInput;
 use parking_lot::Mutex;
 
-use super::ExecutionContext;
+use crate::engine::pipeline::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::BuildSide;
@@ -47,7 +47,7 @@ use crate::pool::MorselThreadPool;
 const UNION_PARALLEL_EXTRA_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum extra working memory for concurrent branches beyond the largest branch.
-pub(super) fn union_parallel_extra_budget_cap() -> u64 {
+pub(crate) fn union_parallel_extra_budget_cap() -> u64 {
     goose_ir::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| ((bytes / 64) as u64).clamp(32 << 20, 256 << 20))
@@ -63,7 +63,7 @@ pub struct BranchEstimate {
 
 #[derive(Debug)]
 pub struct UnionSchedule {
-    pub(super) extra_budget: u64,
+    pub(crate) extra_budget: u64,
     pub max_concurrency: usize,
     pub ordered: Vec<BranchEstimate>,
 }
@@ -163,7 +163,7 @@ pub fn schedule_from_estimates(
 /// Plans a budget-bounded parallel schedule for `inputs`, returning `None` when
 /// sequential execution is preferable (at most one branch can run at a time, or the
 /// pool has only a single worker).
-pub(super) fn plan_union_schedule(
+pub(crate) fn plan_union_schedule(
     inputs: &[PhysicalPlan],
     drivers: usize,
     ctx: &ExecutionContext<'_>,
@@ -211,7 +211,7 @@ fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
 
 /// An unknown estimate (for example, a pending CTE) is not a reservation failure.
 /// Leave the aggregate registered for arbitration while there is room to continue.
-pub(super) fn should_flush_before(
+pub(crate) fn should_flush_before(
     plan: &PhysicalPlan,
     drivers: usize,
     ctx: &ExecutionContext<'_>,
@@ -224,7 +224,7 @@ pub(super) fn should_flush_before(
     })
 }
 
-pub(super) fn tight_branch_budget(ctx: &ExecutionContext<'_>) -> bool {
+pub(crate) fn tight_branch_budget(ctx: &ExecutionContext<'_>) -> bool {
     ctx.memory_pool.as_ref().is_some_and(|pool| {
         let threshold = union_parallel_extra_budget_cap().min(64 << 20) * 4;
         pool.is_constrained() && (pool.available_bytes() as u64) < threshold
@@ -556,9 +556,9 @@ pub fn execute_filtered_union(
         let (out, profile) = if routed.is_empty() {
             crate::engine::execute_node_stream(input, ctx, sink)?
         } else {
-            let run = super::run_pipeline_with_filters(
+            let run = crate::engine::pipeline::run_pipeline_with_filters(
                 input,
-                super::PipelineSinkKind::Collect,
+                crate::engine::pipeline::PipelineSinkKind::Collect,
                 ctx,
                 routed,
             )?;

@@ -30,12 +30,12 @@ use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 
-use super::CrossJoinFanout;
-use super::PipelineSinkKind;
-use super::ScanTopN;
-use super::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
+use crate::engine::pipeline::CrossJoinFanout;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::ScanTopN;
+use crate::engine::pipeline::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
@@ -240,21 +240,21 @@ pub(crate) fn compute_scan_headroom_and_rows(input: ScanHeadroomInput) -> (usize
     (headroom, read_rows)
 }
 
-pub(super) struct TableSourceSpec {
-    pub(super) source: Arc<dyn TableSource>,
-    pub(super) morsels: ScanMorsels,
-    pub(super) scan_schema_override: Option<Arc<Schema>>,
-    pub(super) scan_pass: Option<goose_vector::ScanPass>,
-    pub(super) topn: Option<ScanTopN>,
+pub(crate) struct TableSourceSpec {
+    pub(crate) source: Arc<dyn TableSource>,
+    pub(crate) morsels: ScanMorsels,
+    pub(crate) scan_schema_override: Option<Arc<Schema>>,
+    pub(crate) scan_pass: Option<goose_vector::ScanPass>,
+    pub(crate) topn: Option<ScanTopN>,
 }
 
-pub(super) struct TableScanRunOptions {
-    pub(super) ordered: bool,
-    pub(super) has_limit: bool,
-    pub(super) num_drivers: usize,
+pub(crate) struct TableScanRunOptions {
+    pub(crate) ordered: bool,
+    pub(crate) has_limit: bool,
+    pub(crate) num_drivers: usize,
 }
 
-pub(super) fn run_table_source<'a>(
+pub(crate) fn run_table_source<'a>(
     spec: TableSourceSpec,
     opts: TableScanRunOptions,
     source_metrics: &Arc<OperatorMetrics>,

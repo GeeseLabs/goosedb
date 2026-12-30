@@ -31,21 +31,21 @@ use goose_vector::TableSource;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::CteResults;
-use super::ExecutionContext;
-use super::PhysicalPlan;
-use super::PipelineSinkKind;
-use super::ProfileStart;
-use super::RootBatches;
-use super::SinkRuntime;
-use super::finish_physical_profile;
-use super::grouping::partial::PartialSink;
-use super::grouping::partial::try_streaming_partial;
-use super::result_worker::ResultProducer;
-use super::result_worker::ResultWorkers;
-use super::root_streams_through_pipeline;
-use super::run_streaming_pipeline;
 use crate::ExecutionConfig;
+use crate::engine::CteResults;
+use crate::engine::ExecutionContext;
+use crate::engine::PhysicalPlan;
+use crate::engine::PipelineSinkKind;
+use crate::engine::ProfileStart;
+use crate::engine::RootBatches;
+use crate::engine::SinkRuntime;
+use crate::engine::finish_physical_profile;
+use crate::engine::grouping::partial::PartialSink;
+use crate::engine::grouping::partial::try_streaming_partial;
+use crate::engine::result_worker::ResultProducer;
+use crate::engine::result_worker::ResultWorkers;
+use crate::engine::root_streams_through_pipeline;
+use crate::engine::run_streaming_pipeline;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -549,11 +549,11 @@ impl PhysicalPullSink {
         })
     }
 
-    pub(super) fn push(&self, batch: RowVector) -> exn::Result<(), ExecError> {
+    pub(crate) fn push(&self, batch: RowVector) -> exn::Result<(), ExecError> {
         self.push_with_charge(batch, None)
     }
 
-    pub(super) fn push_with_charge(
+    pub(crate) fn push_with_charge(
         &self,
         batch: RowVector,
         donor: Option<&mut MemoryReservation>,
@@ -573,7 +573,7 @@ impl PhysicalPullSink {
 
     /// A live Grace table may own the bytes required for the output batch. Defer
     /// only a failed reservation, before calling the consumer or sending any rows.
-    pub(super) fn push_or_defer(
+    pub(crate) fn push_or_defer(
         &self,
         batch: RowVector,
     ) -> exn::Result<Option<RowVector>, ExecError> {
@@ -595,7 +595,7 @@ impl PhysicalPullSink {
     /// error, so a direct output cannot finish as if it had delivered every row. A
     /// sibling's failure (`cancel_producer`) only retires the driver: that failure is
     /// reported on its own.
-    pub(super) fn producer_retired(&self) -> exn::Result<bool, ExecError> {
+    pub(crate) fn producer_retired(&self) -> exn::Result<bool, ExecError> {
         if self.cancelled.load(Ordering::Acquire) {
             exn::bail!(ExecError::cancelled("Result stream was cancelled"));
         }
@@ -613,7 +613,7 @@ impl PhysicalPullSink {
         Ok(())
     }
 
-    pub(super) fn cancel_producer(&self) {
+    pub(crate) fn cancel_producer(&self) {
         self.abort.store(true, Ordering::Release);
         self.slot.close();
     }
@@ -694,21 +694,21 @@ pub fn execute_to_output(
     let _deadline = ctx.config.query_deadline.enter();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
-    let mut flow = super::LocalFlowScope::start(plan, ctx, &pool, false);
+    let mut flow = crate::engine::LocalFlowScope::start(plan, ctx, &pool, false);
     // The output sink and every check derived from this context share one flag.
     let cancelled = ctx.shared_cancelled().unwrap_or_default();
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
         flow_registry: flow.registry(),
-        cancel: Some(super::CancelFlag::Shared(Arc::clone(&cancelled))),
+        cancel: Some(crate::engine::CancelFlag::Shared(Arc::clone(&cancelled))),
         ..ctx.clone()
     };
     let sink = PhysicalPullSink::for_output(output.clone(), pool.clone(), cancelled);
     let mut summary = None;
     let body = cache.register_root_ctes(plan, ctx.flow_registry.as_deref());
     let node = stream_plan_into_sink(body, &sink, &ctx, &mut summary)
-        .map_err(|e| super::spill_guidance(e, &ctx))?;
+        .map_err(|e| crate::engine::spill_guidance(e, &ctx))?;
     // Drivers stop early once the output cancels the query; that is not a full result.
     ctx.check_cancelled()?;
     let profile = finish_physical_profile(started, node, summary, &ctx, &pool);
@@ -777,7 +777,9 @@ impl LocalStreamContext {
         let _cpu = self.config.scan_byte_budget.enter_query_cpu();
         let ctx = ExecutionContext {
             cte_results: Some(&self.ctes),
-            cancel: Some(super::CancelFlag::Shared(Arc::clone(&self.cancelled))),
+            cancel: Some(crate::engine::CancelFlag::Shared(Arc::clone(
+                &self.cancelled,
+            ))),
             parent_cancelled: self.parent_cancelled.as_deref(),
             sink_runtime: self.sink.clone(),
             spill_runtime: self.spill.clone(),
@@ -789,7 +791,7 @@ impl LocalStreamContext {
             .unwrap_or_else(
                 |_| Err(ExecError::internal("Physical result producer panicked").into()),
             )
-            .map_err(|e| super::spill_guidance(e, &ctx))
+            .map_err(|e| crate::engine::spill_guidance(e, &ctx))
     }
 
     fn start_flow_sampler(
@@ -891,10 +893,10 @@ impl LocalStreamContext {
         let simulated = self.global.simulation().is_some();
         let flow_enabled = {
             let _global = self.global.enter();
-            super::flow_sampling_enabled()
+            crate::engine::flow_sampling_enabled()
         };
         if flow_enabled {
-            self.config.scan_byte_budget = super::ensure_tracked_flow_budget(
+            self.config.scan_byte_budget = crate::engine::ensure_tracked_flow_budget(
                 &self.config.scan_byte_budget,
                 self.config.num_drivers,
             );
@@ -1091,7 +1093,7 @@ impl BoundedBatchCollector {
         self.batches
     }
 
-    pub(super) fn collect(
+    pub(crate) fn collect(
         stream: &BatchStream,
         pool: &Arc<MemoryPool>,
         check: crate::spill_buffer::CheckCancelled<'_>,

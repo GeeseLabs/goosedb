@@ -55,7 +55,7 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
 
 #[derive(Debug, Default)]
 #[repr(align(64))]
-pub(super) struct CachePadded<T>(pub(super) T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
 /// Minimum pool limit (`32 MiB`) required before [`MemoryReservation`] engages adaptive local
 /// wholesale quantum caching. Pools below this threshold remain strictly byte-exact so tight

@@ -30,13 +30,13 @@ use goose_ir::JoinType;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use super::PipelineSinkKind;
-use super::scheduling::SinkDriverState;
-use super::scheduling::schedule_sink_drivers;
-use super::sink::build_driver_sink;
 use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::scheduling::SinkDriverState;
+use crate::engine::pipeline::scheduling::schedule_sink_drivers;
+use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::apply_steps_and_feed_with_bytes;
@@ -100,7 +100,7 @@ fn sink_supports_cross_fanout(sink_kind: &PipelineSinkKind<'_>) -> bool {
 
 /// Coordinates lazy multi-driver fan-out for keyless cross joins when the
 /// pipeline source launched fewer drivers than `num_drivers`.
-pub(in crate::engine) struct CrossJoinFanout<'a, 'b, 'ctx> {
+pub(crate) struct CrossJoinFanout<'a, 'b, 'ctx> {
     sink_kind: &'b PipelineSinkKind<'a>,
     source_metrics: &'b Arc<OperatorMetrics>,
     ctx: &'b ExecutionContext<'ctx>,
@@ -113,7 +113,7 @@ pub(in crate::engine) struct CrossJoinFanout<'a, 'b, 'ctx> {
 }
 
 impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
-    pub(super) fn maybe_new(
+    pub(crate) fn maybe_new(
         sink_kind: &'b PipelineSinkKind<'a>,
         steps: &[StreamStep],
         ordered: bool,
@@ -166,7 +166,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
 
     /// Returns any extra driver sinks created during fan-out so the stage can
     /// merge them alongside its source driver sinks.
-    pub(super) fn take_sinks(&self) -> Vec<DriverSink<'a>> {
+    pub(crate) fn take_sinks(&self) -> Vec<DriverSink<'a>> {
         std::mem::take(&mut *self.sinks.lock())
     }
 
@@ -176,7 +176,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
     /// Returns `Ok(true)` when fan-out executed the probe and fed `tail` into
     /// parallel sinks, or `Ok(false)` when the caller should run the normal
     /// single-driver probe path.
-    pub(in crate::engine) fn try_probe_cross(
+    pub(crate) fn try_probe_cross(
         &self,
         table: &Arc<HashJoinTable>,
         probe_batch: &RowVector,

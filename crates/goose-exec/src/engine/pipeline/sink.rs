@@ -20,11 +20,11 @@ use fastant::Instant;
 use goose_ir::Schema;
 use parking_lot::Mutex;
 
-use super::PipelineSinkKind;
-use super::scheduling::run_driver_tasks;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::DriverPartialAgg;
 use crate::engine::grouping::sink::AggregateSink;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::scheduling::run_driver_tasks;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::StreamStep;
@@ -36,7 +36,7 @@ use crate::operators::sort::SortPrograms;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(in crate::engine) fn topn_state(
+pub(crate) fn topn_state(
     fetch: usize,
     schema: &Arc<Schema>,
     programs: &Arc<SortPrograms>,
@@ -195,7 +195,7 @@ pub fn collect_global_sink_result(
 ) -> exn::Result<GlobalSinkResult, ExecError> {
     match sink_kind {
         PipelineSinkKind::Stream(stream) => {
-            *schedule = Some(Box::new(super::output::finish_stream(
+            *schedule = Some(Box::new(crate::engine::pipeline::output::finish_stream(
                 sinks, ordered, stream, ctx,
             )?));
             Ok(GlobalSinkResult::Batches(BatchStream::default()))
@@ -338,7 +338,7 @@ pub fn collect_global_sink_result(
 /// Keep physical row identity when the query can observe which row received an
 /// ordinal. If only the ordinals reach a permutation-invariant aggregate, every
 /// assignment presents exactly the same input multiset 1..=N to that operator.
-pub(super) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkKind<'_>) -> bool {
+pub(crate) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkKind<'_>) -> bool {
     let Some(index) = steps
         .iter()
         .position(|step| matches!(step, StreamStep::RowNumbers { .. }))

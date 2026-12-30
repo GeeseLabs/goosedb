@@ -163,7 +163,7 @@ pub fn schedule<S, T>(
 
 /// Hash exchanges may consume an unordered result in any batch order. Pull
 /// sources such as an external sort must preserve their ordered cursor.
-pub(in crate::engine) fn drain(
+pub(crate) fn drain(
     rows: &BatchStream,
     ordered: bool,
     stream: &StreamingShuffle<'_>,
@@ -191,7 +191,7 @@ pub(in crate::engine) fn drain(
 
 /// All unmatched join rows have been emitted. Transfer each writer exactly
 /// once; a single lane consumes in driver order when the edge requires it.
-pub(super) fn finish_stream(
+pub(crate) fn finish_stream(
     sinks: Vec<DriverSink<'_>>,
     ordered: bool,
     stream: &StreamingShuffle<'_>,

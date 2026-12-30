@@ -24,12 +24,12 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 
-use super::ExecutionContext;
-use super::ProfileStart;
-use super::execute_node_stream;
-use super::execute_uncorrelated_single_build;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::engine::ExecutionContext;
+use crate::engine::ProfileStart;
+use crate::engine::execute_node_stream;
+use crate::engine::execute_uncorrelated_single_build;
 use crate::error::ExecError;
 use crate::expr_eval::KeyPrograms;
 use crate::memory_pool::MemoryPool;
@@ -37,7 +37,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join;
-pub(super) use crate::operators::not_in::Membership as NotInMembership;
+pub(crate) use crate::operators::not_in::Membership as NotInMembership;
 use crate::operators::not_in::NotInBuildSpec;
 use crate::operators::ordering::concat_batches;
 use crate::operators::subquery_join;
@@ -51,17 +51,17 @@ use crate::spill_buffer::SpillableBatchBuffer;
 use crate::spill_buffer::charge_batch;
 
 /// Engine wiring for fusing a consumed, uncorrelated NOT IN mark into a probe-side selection.
-pub(super) struct NotInSpec<'a> {
+pub(crate) struct NotInSpec<'a> {
     plan: &'a PhysicalPlan,
-    pub(super) left: &'a PhysicalPlan,
-    pub(super) right: &'a PhysicalPlan,
+    pub(crate) left: &'a PhysicalPlan,
+    pub(crate) right: &'a PhysicalPlan,
     probe: usize,
     member: usize,
     schema: &'a Schema,
 }
 
 impl<'a> NotInSpec<'a> {
-    pub(super) fn new(plan: &'a PhysicalPlan) -> Option<Self> {
+    pub(crate) fn new(plan: &'a PhysicalPlan) -> Option<Self> {
         let matched = FusedNotInPlan::match_plan(plan)?;
         Some(Self {
             plan: matched.plan,
@@ -76,7 +76,7 @@ impl<'a> NotInSpec<'a> {
     /// Rejects in-memory `NOT IN` fusion when a spill runtime is active under a bounded memory
     /// pool that cannot comfortably fit the membership build, allowing execution to fall through
     /// to `execute_subquery_join` Grace spill.
-    pub(super) fn admitted(&self, ctx: &ExecutionContext<'_>) -> bool {
+    pub(crate) fn admitted(&self, ctx: &ExecutionContext<'_>) -> bool {
         if ctx.spill_runtime.is_none() {
             return true;
         }
@@ -92,7 +92,7 @@ impl<'a> NotInSpec<'a> {
         })
     }
 
-    pub(super) fn build(
+    pub(crate) fn build(
         self,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<NotInMembership, ExecError> {
@@ -594,7 +594,7 @@ fn flush_subquery_output_for_grace(
     Ok(spilled)
 }
 
-pub(super) fn execute_subquery_join(
+pub(crate) fn execute_subquery_join(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,

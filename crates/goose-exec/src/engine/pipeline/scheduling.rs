@@ -21,10 +21,10 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
-use super::PipelineSinkKind;
-use super::sink::build_driver_sink;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
@@ -35,7 +35,7 @@ use crate::pool::DriverBlock;
 use crate::pool::MorselThreadPool;
 use crate::pool::QuantumStep;
 
-pub(super) fn run_driver_tasks<T: Send>(
+pub(crate) fn run_driver_tasks<T: Send>(
     count: usize,
     missing_msg: &'static str,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
@@ -61,7 +61,7 @@ pub struct SinkDriverState<'a, S> {
     pub has_open_claim: bool,
 }
 
-pub(super) fn run_sink_driver_tasks_quanta<'a, S: Send>(
+pub(crate) fn run_sink_driver_tasks_quanta<'a, S: Send>(
     sink_kind: &PipelineSinkKind<'a>,
     count: usize,
     steps: &[StreamStep],

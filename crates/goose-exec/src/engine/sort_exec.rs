@@ -19,14 +19,14 @@ use std::sync::Arc;
 use goose_ir::SortExpr;
 use goose_vector::SinkCommitInfo;
 
-use super::ExecutionContext;
-use super::RootBatches;
-use super::execute_node_stream;
-use super::pipeline;
-use super::pipeline::PipelineSinkKind;
-use super::pipeline::run_streaming_pipeline;
-use super::steps::GlobalSinkResult;
 use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExecutionContext;
+use crate::engine::RootBatches;
+use crate::engine::execute_node_stream;
+use crate::engine::pipeline;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::run_streaming_pipeline;
+use crate::engine::steps::GlobalSinkResult;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
@@ -38,7 +38,7 @@ use crate::operators::sort::merge_topn_states;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 
-pub(super) fn execute_sort_node(
+pub(crate) fn execute_sort_node(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
@@ -47,7 +47,7 @@ pub(super) fn execute_sort_node(
     execute_ordered_sort(Some(plan), input, exprs, ctx, false, 0, None)
 }
 
-pub(super) fn execute_sort_node_with_spill_output(
+pub(crate) fn execute_sort_node_with_spill_output(
     input: &PhysicalPlan,
     exprs: &[SortExpr],
     ctx: &ExecutionContext<'_>,
@@ -56,7 +56,7 @@ pub(super) fn execute_sort_node_with_spill_output(
     execute_ordered_sort(None, input, exprs, ctx, spill_output, 0, None)
 }
 
-pub(super) fn execute_ordered_sort(
+pub(crate) fn execute_ordered_sort(
     plan: Option<&PhysicalPlan>,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
@@ -86,7 +86,7 @@ pub(super) fn execute_ordered_sort(
 }
 
 #[inline(never)]
-pub(super) fn open_ordered_sort_bypass(
+pub(crate) fn open_ordered_sort_bypass(
     input: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     summary: &mut Option<SinkCommitInfo>,
@@ -101,7 +101,7 @@ pub(super) fn open_ordered_sort_bypass(
 }
 
 #[inline(never)]
-pub(super) fn execute_ordered_sort_bypass(
+pub(crate) fn execute_ordered_sort_bypass(
     input: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
@@ -157,7 +157,7 @@ pub(crate) fn run_sort(
     Ok((out, node_prof))
 }
 
-pub(super) fn execute_ordered_topn(
+pub(crate) fn execute_ordered_topn(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
@@ -230,7 +230,7 @@ pub(super) fn execute_ordered_topn(
     Ok((out_batches, node_prof))
 }
 
-pub(super) fn ordered_range(plan: &PhysicalPlan) -> bool {
+pub(crate) fn ordered_range(plan: &PhysicalPlan) -> bool {
     let PhysicalPlan::Limit { input, skip, fetch } = plan else {
         return false;
     };

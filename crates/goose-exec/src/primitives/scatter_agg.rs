@@ -18,10 +18,6 @@
 //! All inner reduction kernels operate strictly on pre-allocated bounded buffers with
 //! zero `MemoryPool` calls and zero intermediate `Vector` materialization.
 
-pub use super::scatter_agg_acc::PrimitiveAccCol;
-pub use super::scatter_agg_acc::PrimitiveAccSpec;
-pub use super::scatter_agg_acc::PrimitiveAccTable;
-pub use super::scatter_agg_acc::required_arg_lane_type;
 use crate::operators::ordering::sql_cmp_f64;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::hash::hash_mix64;
@@ -30,6 +26,10 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
+pub use crate::primitives::scatter_agg_acc::PrimitiveAccCol;
+pub use crate::primitives::scatter_agg_acc::PrimitiveAccSpec;
+pub use crate::primitives::scatter_agg_acc::PrimitiveAccTable;
+pub use crate::primitives::scatter_agg_acc::required_arg_lane_type;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
 

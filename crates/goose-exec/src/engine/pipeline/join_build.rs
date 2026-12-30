@@ -25,18 +25,18 @@ use goose_vector::SpillFileReader;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
-use super::PipelineSinkKind;
-use super::join_filters::ElisionCandidate;
-use super::join_filters::ElisionTarget;
-use super::join_filters::collect_join_advisory_filters;
-use super::join_filters::try_build_elided_exact_rf;
-use super::run_pipeline_with_filters;
-use super::stage::run_decomposed_pipeline;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::join_filters::ElisionCandidate;
+use crate::engine::pipeline::join_filters::ElisionTarget;
+use crate::engine::pipeline::join_filters::collect_join_advisory_filters;
+use crate::engine::pipeline::join_filters::try_build_elided_exact_rf;
+use crate::engine::pipeline::run_pipeline_with_filters;
+use crate::engine::pipeline::stage::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
@@ -86,7 +86,7 @@ pub struct GraceSpilledJoin {
 
 impl GraceSpilledJoin {
     /// The key range of the spilled build, for the scan that feeds its probe.
-    pub(super) fn take_filter(&mut self) -> Option<RuntimeFilter> {
+    pub(crate) fn take_filter(&mut self) -> Option<RuntimeFilter> {
         self.filter.take()
     }
 }
@@ -550,7 +550,7 @@ pub fn drain_grace_build(
     Ok(())
 }
 
-pub(super) fn full_join_step(
+pub(crate) fn full_join_step(
     node: &PhysicalPlan,
     table: Arc<HashJoinTable>,
     probe_keys: JoinKeys,
@@ -592,7 +592,7 @@ pub(super) fn full_join_step(
     }
 }
 
-pub(super) fn elided_join_step(
+pub(crate) fn elided_join_step(
     node: &PhysicalPlan,
     charge: MemoryReservation,
     metrics: Arc<OperatorMetrics>,
@@ -618,7 +618,7 @@ pub(super) fn elided_join_step(
 }
 
 /// Resume a regular join from captured candidates before consuming its witness subtree.
-pub(in crate::engine) fn join_materialized_probe<'plan>(
+pub(crate) fn join_materialized_probe<'plan>(
     node: &PhysicalPlan,
     source: PipelineSource<'plan>,
     filters: Option<Vec<RuntimeFilter>>,
@@ -637,7 +637,7 @@ pub(in crate::engine) fn join_materialized_probe<'plan>(
     attach_built_join(node, built, source, &mut Vec::new(), filtered, ctx)
 }
 
-pub(super) fn attach_built_join<'plan>(
+pub(crate) fn attach_built_join<'plan>(
     node: &PhysicalPlan,
     built: BuiltJoin,
     source: PipelineSource<'plan>,
@@ -682,7 +682,7 @@ pub(super) fn attach_built_join<'plan>(
     }
 }
 
-pub(super) fn execute_grace_join_step(
+pub(crate) fn execute_grace_join_step(
     node: &PhysicalPlan,
     probe: PipelineSource<'_>,
     probe_steps: Vec<StreamStep>,

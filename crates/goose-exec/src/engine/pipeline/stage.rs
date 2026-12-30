@@ -21,25 +21,25 @@ use fastant::Instant;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use super::CrossJoinFanout;
-use super::PipelineSinkKind;
-use super::driver_source::DriverSourcePlan;
-use super::driver_source::emit_after_drivers;
-use super::driver_source::emit_unmatched_right_rows;
-use super::driver_source::prepare_driver_source;
-use super::driver_source::run_exchange_stream_source;
-use super::run_pipeline_with_filters;
-use super::scheduling::run_sink_driver_tasks_quanta;
-use super::sink::build_driver_sink;
-use super::sink::collect_global_sink_result;
-use super::sink::needs_ordered_numbering;
-use super::table_scan::TableScanRunOptions;
-use super::table_scan::TableSourceSpec;
-use super::table_scan::run_table_source;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
+use crate::engine::pipeline::CrossJoinFanout;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::driver_source::DriverSourcePlan;
+use crate::engine::pipeline::driver_source::emit_after_drivers;
+use crate::engine::pipeline::driver_source::emit_unmatched_right_rows;
+use crate::engine::pipeline::driver_source::prepare_driver_source;
+use crate::engine::pipeline::driver_source::run_exchange_stream_source;
+use crate::engine::pipeline::run_pipeline_with_filters;
+use crate::engine::pipeline::scheduling::run_sink_driver_tasks_quanta;
+use crate::engine::pipeline::sink::build_driver_sink;
+use crate::engine::pipeline::sink::collect_global_sink_result;
+use crate::engine::pipeline::sink::needs_ordered_numbering;
+use crate::engine::pipeline::table_scan::TableScanRunOptions;
+use crate::engine::pipeline::table_scan::TableSourceSpec;
+use crate::engine::pipeline::table_scan::run_table_source;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineResult;
@@ -71,7 +71,7 @@ pub fn run_decomposed_pipeline(
 
 // A downstream build or blocking sink can keep memory across partitions. Finish the join
 // before admitting that state, so even a serial Grace retry has its full working budget.
-pub(super) fn seal_pipeline_output<'plan>(
+pub(crate) fn seal_pipeline_output<'plan>(
     source: PipelineSource<'plan>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'plan>, ExecError> {
@@ -177,7 +177,7 @@ fn enable_right_semi_early_stop(
     }
 }
 
-pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
+pub(crate) fn run_decomposed_pipeline_in_stage(
     mut source: PipelineSource,
     mut steps: Vec<StreamStep>,
     ordered: bool,
@@ -336,7 +336,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     apply_steps_and_feed(batch, &steps, scratches, sink, ctx)
                 };
             let parallel_sink_ok = !has_limit
-                && !super::union::tight_branch_budget(ctx)
+                && !crate::engine::pipeline::union::tight_branch_budget(ctx)
                 && !matches!(
                     sink_kind.target(),
                     PipelineSinkKind::Pull(_)
@@ -348,13 +348,13 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                         )
                 );
             let parallel_schedule = if parallel_sink_ok {
-                super::union::plan_union_schedule(inputs, drivers, ctx)
+                crate::engine::pipeline::union::plan_union_schedule(inputs, drivers, ctx)
             } else {
                 None
             };
             let started = Instant::now();
             let children = if let Some(schedule) = parallel_schedule {
-                super::union::run_parallel_union_branches(
+                crate::engine::pipeline::union::run_parallel_union_branches(
                     schedule,
                     bounded && sink_kind.can_flush_memory(),
                     ctx,
@@ -404,7 +404,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     if bounded
                         && sink_kind.can_flush_memory()
                         && let Some(next) = inputs.get(idx + 1)
-                        && super::union::should_flush_before(next, drivers, ctx)
+                        && crate::engine::pipeline::union::should_flush_before(next, drivers, ctx)
                     {
                         flush()?;
                     }

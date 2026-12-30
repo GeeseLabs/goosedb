@@ -21,17 +21,17 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 
-use super::CmpOp;
-use super::LaneInst;
-use super::LaneProgram;
-use super::LaneType;
-use super::MAX_MASK_STACK;
-use super::MaskPushMode;
-use super::Reg;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyKind;
 use crate::primitives::key_pack::PackedKeyWidth;
+use crate::primitives::lane_ir::CmpOp;
+use crate::primitives::lane_ir::LaneInst;
+use crate::primitives::lane_ir::LaneProgram;
+use crate::primitives::lane_ir::LaneType;
+use crate::primitives::lane_ir::MAX_MASK_STACK;
+use crate::primitives::lane_ir::MaskPushMode;
+use crate::primitives::lane_ir::Reg;
 use crate::primitives::span::Wide128;
 
 /// Typed SSA value emitted by [`LaneLowerer`], preserving logical `DataType` alongside register ID.

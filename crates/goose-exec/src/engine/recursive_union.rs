@@ -21,11 +21,11 @@ use std::sync::Arc;
 use goose_ir::GlobalContext;
 use goose_ir::Schema;
 
-use super::CteResults;
-use super::ExecutionContext;
-use super::execute_node_stream;
 use crate::ProfileOperatorKind as Kind;
 use crate::distributed::cluster::merge_profile_trees;
+use crate::engine::CteResults;
+use crate::engine::ExecutionContext;
+use crate::engine::execute_node_stream;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -39,7 +39,7 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::ReplayableBatches;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(super) fn execute(
+pub(crate) fn execute(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<goose_vector::SinkCommitInfo>,

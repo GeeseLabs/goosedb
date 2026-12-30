@@ -25,13 +25,13 @@ use goose_ir::SortExpr;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::GroupingRequest;
-use super::bare_column_index;
-use super::lineage::Hop;
-use super::lineage::single_integer_inner_keys;
-use super::lineage::slots;
-use super::lineage::trace;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::GroupingRequest;
+use crate::engine::grouping::bare_column_index;
+use crate::engine::grouping::lineage::Hop;
+use crate::engine::grouping::lineage::single_integer_inner_keys;
+use crate::engine::grouping::lineage::slots;
+use crate::engine::grouping::lineage::trace;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
@@ -46,21 +46,21 @@ pub struct DeferredFdRecovery {
     anchor_reduced_idx: usize,
     /// For each original group position `0..orig_group_len`:
     /// `Ok(reduced_idx)` for kept group keys, or `Err(orig_right_col)` for deferred FD keys.
-    pub(super) group_slots: Vec<Result<usize, usize>>,
-    pub(super) reduced_group_len: usize,
+    pub(crate) group_slots: Vec<Result<usize, usize>>,
+    pub(crate) reduced_group_len: usize,
 }
 
-pub(super) struct BuildLineage<'a> {
-    pub(super) group_input: &'a Schema,
-    pub(super) columns: Vec<Option<usize>>,
-    pub(super) protected: HashSet<usize>,
-    pub(super) suffix_joins: Vec<usize>,
+pub(crate) struct BuildLineage<'a> {
+    pub(crate) group_input: &'a Schema,
+    pub(crate) columns: Vec<Option<usize>>,
+    pub(crate) protected: HashSet<usize>,
+    pub(crate) suffix_joins: Vec<usize>,
 }
 
 /// Trace a build's columns structurally through direct projections and subsequent
 /// single-integer inner probes. Records suffix join indices whose uniqueness must
 /// be verified before committing deferral.
-pub(super) fn through_single_int_probes<'a>(
+pub(crate) fn through_single_int_probes<'a>(
     steps: &'a [StreamStep],
     schema: &'a Schema,
 ) -> Option<BuildLineage<'a>> {
@@ -327,7 +327,7 @@ fn defer_build_keys(
 }
 
 impl DeferredFdRecovery {
-    pub(super) fn rank_order(
+    pub(crate) fn rank_order(
         &self,
         reduced: &Schema,
         order: &[SortExpr],
@@ -356,7 +356,7 @@ impl DeferredFdRecovery {
     }
 }
 
-pub(super) fn rank_before_recovery(
+pub(crate) fn rank_before_recovery(
     batches: BatchStream,
     schema: Arc<Schema>,
     order: Vec<SortExpr>,
@@ -388,7 +388,7 @@ pub(super) fn rank_before_recovery(
     )
 }
 
-pub(super) fn reconstruct_deferred_fd_batches(
+pub(crate) fn reconstruct_deferred_fd_batches(
     fd: &DeferredFdRecovery,
     schema: &Schema,
     needed_output_cols: Option<&[bool]>,
@@ -428,7 +428,7 @@ pub(super) fn reconstruct_deferred_fd_batches(
     map_group_output(out_batches, ctx, metrics, reconstruct)
 }
 
-pub(super) fn map_group_output(
+pub(crate) fn map_group_output(
     out_batches: BatchStream,
     ctx: &ExecutionContext<'_>,
     metrics: &Arc<OperatorMetrics>,

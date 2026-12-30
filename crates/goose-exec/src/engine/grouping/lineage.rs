@@ -19,12 +19,12 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 
-use super::bare_column_index;
+use crate::engine::grouping::bare_column_index;
 use crate::operators::hash_join::HashJoinTable;
 use crate::planner::properties::join_input_slots;
 
 /// How one pipeline step or plan node maps its input columns to its output columns.
-pub(super) enum Hop<'a, T> {
+pub(crate) enum Hop<'a, T> {
     /// Every column stays in place.
     Keep,
     /// A computed column carries no value. Without `allow_computed` it ends the trace.
@@ -49,14 +49,14 @@ pub(super) enum Hop<'a, T> {
 }
 
 /// The value of every column of `schema`, holding its own slot.
-pub(super) fn slots(schema: &Schema) -> Vec<Option<usize>> {
+pub(crate) fn slots(schema: &Schema) -> Vec<Option<usize>> {
     (0..schema.len()).map(Some).collect()
 }
 
 /// Carries a value per column of `schema` through `steps` and returns the output schema with
 /// the value each output column carries. `enter` sees the schema and values before each step.
 /// It returns `None` to end the trace at a step the caller cannot see through.
-pub(super) fn trace<'a, S, T: Copy>(
+pub(crate) fn trace<'a, S, T: Copy>(
     steps: impl IntoIterator<Item = S>,
     mut schema: &'a Schema,
     mut columns: Vec<Option<T>>,
@@ -110,7 +110,7 @@ pub(super) fn trace<'a, S, T: Copy>(
 }
 
 /// Slot of a bare probe key whose values compare losslessly with an integer build key.
-pub(super) fn integer_probe_slot(
+pub(crate) fn integer_probe_slot(
     probe: &Expr,
     probe_schema: &Schema,
     build_type: &DataType,
@@ -127,7 +127,7 @@ pub(super) fn integer_probe_slot(
 
 /// O(1) structural check for a single-integer inner join whose build key can
 /// stand in for an equal, losslessly comparable probe column once verified unique.
-pub(super) fn single_integer_inner_keys(
+pub(crate) fn single_integer_inner_keys(
     table: &HashJoinTable,
     probe_keys: &[Expr],
     probe_schema: &Schema,

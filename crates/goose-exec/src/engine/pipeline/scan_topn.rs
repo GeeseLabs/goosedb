@@ -40,7 +40,7 @@ impl ScanTopN {
     ///
     /// A skipped split also skips every error its rows would raise, so the scan filters,
     /// every step expression and every ordering key must be infallible over their inputs.
-    pub(super) fn new(
+    pub(crate) fn new(
         cutoff: &Arc<TopNCutoff>,
         steps: &[StreamStep],
         scan: &Schema,
@@ -257,17 +257,13 @@ impl ScanTopN {
 
     /// Whether no row of `split` can reach the TopN result, checked before it is read.
     /// Counts the split as pruned; the caller must then skip it.
-    pub(in crate::engine) fn excludes(&self, source: &dyn TableSource, split: &IoMorsel) -> bool {
+    pub(crate) fn excludes(&self, source: &dyn TableSource, split: &IoMorsel) -> bool {
         self.decide(source, split, TopNCutoff::excludes_split)
     }
 
     /// [`Self::excludes`] without counting, for readiness probes and lookahead that must
     /// neither wait on nor start reads of a split that will be skipped.
-    pub(in crate::engine) fn would_exclude(
-        &self,
-        source: &dyn TableSource,
-        split: &IoMorsel,
-    ) -> bool {
+    pub(crate) fn would_exclude(&self, source: &dyn TableSource, split: &IoMorsel) -> bool {
         self.decide(source, split, TopNCutoff::dominates)
     }
 }
