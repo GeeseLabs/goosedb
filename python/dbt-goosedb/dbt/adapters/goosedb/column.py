@@ -43,6 +43,7 @@ _ARROW_TYPES = {
     "u": "VARCHAR",
     "U": "VARCHAR",
     "vu": "VARCHAR",
+    "goose.variant_json": "VARIANT",
     "tdD": "DATE",
 }
 

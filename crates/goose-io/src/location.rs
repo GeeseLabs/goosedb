@@ -117,10 +117,31 @@ impl StorageLocation {
         self.relative_to(parent).is_some()
     }
 
+    /// The directory a versioned overwrite of this table writes to: a sibling named after the
+    /// run, replacing the version suffix of an earlier overwrite.
+    pub(crate) fn next_version(&self, run_id: &str) -> Self {
+        Self(format!("{}-v-{run_id}", strip_version_suffix(&self.0)))
+    }
+
     /// Whether both locations name the same table, ignoring which version directory holds it.
     pub(crate) fn same_generic_root(&self, location: &str) -> bool {
         Self::parse(location)
             .is_ok_and(|other| strip_version_suffix(&other.0) == strip_version_suffix(&self.0))
+    }
+
+    /// The directory that contains this location.
+    pub(crate) fn parent(&self) -> Option<&str> {
+        let (parent, leaf) = self.0.rsplit_once('/')?;
+        if leaf.is_empty() {
+            return None;
+        }
+        if parent == "file://" {
+            return Some("file:///");
+        }
+        if let Some(rest) = parent.strip_prefix("file://") {
+            return (!rest.is_empty()).then_some(parent);
+        }
+        (parent.contains("://") && !parent.ends_with("://")).then_some(parent)
     }
 
     /// Whether `location` is another spelling of this one. An unreadable spelling never matches.
@@ -143,7 +164,7 @@ impl From<StorageLocation> for String {
 
 /// Drops the `-v-<run_id>` a versioned overwrite appended. A user may also name a directory
 /// `x-v-y`, so the ID must be one this engine generates, or follow a generated table UUID.
-fn strip_version_suffix(location: &str) -> &str {
+pub(crate) fn strip_version_suffix(location: &str) -> &str {
     let leaf = location.rfind('/').map_or(0, |slash| slash + 1);
     let Some(split) = location[leaf..].rfind("-v-") else {
         return location;
@@ -384,6 +405,16 @@ impl DatasetInventory {
             self.files.push(key.to_owned());
         }
         Ok(())
+    }
+
+    pub(crate) fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    /// Leaves out files that must stay.
+    pub(crate) fn without(mut self, keep: &std::collections::BTreeSet<String>) -> Self {
+        self.files.retain(|file| !keep.contains(file));
+        self
     }
 
     /// Deletes the listed files, then the directories they leave empty. Anything that arrived

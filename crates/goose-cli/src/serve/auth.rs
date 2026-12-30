@@ -23,17 +23,23 @@ use goose_control::ControlError;
 use crate::cli::ServeArgs;
 use crate::config;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::platform::resolve_string;
 
 pub(super) fn cluster_tokens(
     args: &ServeArgs,
     auth: &config::AuthSection,
+    console: ConsoleLog,
 ) -> exn::Result<ClusterTokens, CliError> {
-    let tokens = config::cluster_credentials(args.cluster_token_file.as_deref(), auth)?
-        .into_iter()
-        .map(BearerToken::new)
-        .collect::<exn::Result<Vec<_>, ControlError>>()
-        .map_err(CliError::from_control)?;
+    let tokens = config::cluster_credentials_with_console(
+        args.cluster_token_file.as_deref(),
+        auth,
+        console,
+    )?
+    .into_iter()
+    .map(BearerToken::new)
+    .collect::<exn::Result<Vec<_>, ControlError>>()
+    .map_err(CliError::from_control)?;
     Ok(ClusterTokens::new(tokens))
 }
 
@@ -48,6 +54,7 @@ pub(super) fn server_auth(
     auth: &config::AuthSection,
     has_bearer_token: bool,
     existing_dev_secret: Option<&str>,
+    console: ConsoleLog,
 ) -> exn::Result<ServerAuth, CliError> {
     use goose_control::jobs::Authenticator;
     use goose_io::auth::JwtClaimsPolicy;
@@ -114,7 +121,7 @@ pub(super) fn server_auth(
     let authenticator = if hmac_mode {
         let secret = match (hmac_secret, hmac_file) {
             (Some(secret), None) => secret,
-            (None, Some(file)) => config::read_token(&file)?,
+            (None, Some(file)) => config::read_token_with_console(&file, console)?,
             _ => {
                 return Err(CliError::invalid_arg(
                     "Configure one of hmac_secret or hmac_secret_file",

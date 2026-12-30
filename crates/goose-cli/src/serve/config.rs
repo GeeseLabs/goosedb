@@ -27,6 +27,7 @@ use crate::config;
 use crate::config::ByteSize;
 use crate::config::ServerConfigFile;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::platform::resolve_default_timeout;
 use crate::platform::resolve_drain_timeout;
 use crate::platform::resolve_idle_exit;
@@ -129,9 +130,18 @@ fn resolve_pool_config(
     Ok(pool)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn resolve_serve_config(
     args: &ServeArgs,
     file: &ServerConfigFile,
+) -> exn::Result<ResolvedServeConfig, CliError> {
+    resolve_serve_config_with_console(args, file, ConsoleLog::default())
+}
+
+pub(super) fn resolve_serve_config_with_console(
+    args: &ServeArgs,
+    file: &ServerConfigFile,
+    console: ConsoleLog,
 ) -> exn::Result<ResolvedServeConfig, CliError> {
     let allow_local_paths = config::resolve_allow_local_paths(
         args.allow_local_paths,
@@ -305,10 +315,11 @@ pub fn resolve_serve_config(
 
     let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
-    let bearer = config::resolve_bearer_credential(
+    let bearer = config::resolve_bearer_credential_with_console(
         args.token.as_deref(),
         args.token_file.as_deref(),
-        || file.auth_credential(),
+        || file.auth_credential_with_console(console),
+        console,
     )?;
 
     let common_threads = resolve_optional_threads(args.common.threads, file.execution.threads)?;
@@ -354,7 +365,7 @@ pub fn resolve_serve_config(
         max_input_bytes,
         drain_timeout,
         idle_exit,
-        cluster_tokens: cluster_tokens(args, &file.auth)?,
+        cluster_tokens: cluster_tokens(args, &file.auth, console)?,
         access_policy: config::load_access_policy(&file.auth)?,
         bearer,
         common_threads,

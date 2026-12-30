@@ -28,9 +28,12 @@ pub(crate) use commit::S3CasCommit;
 use commit::check_metadata_location;
 pub(crate) use commit::goose_metadata;
 pub(crate) use commit::pinned_write_metadata;
+pub(crate) use errors::ensure_commit_unknown;
 pub(super) use errors::io_to_anyhow;
 use errors::is_catalog_error;
 use errors::map_cas_error;
+pub use generic::CAS_MANAGED_LOCATION_PROPERTY;
+pub(crate) use generic::pointer_has_managed_location;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::CatalogError;
 pub use goose_iceberg_catalog::CatalogMeta;
@@ -1183,6 +1186,15 @@ impl S3CasCatalogAdapter {
         removals: &[String],
         origin: &WriteOriginWire,
     ) -> exn::Result<GenericTablePropertiesUpdate, IoError> {
+        if updates.contains_key(CAS_MANAGED_LOCATION_PROPERTY)
+            || removals
+                .iter()
+                .any(|key| key == CAS_MANAGED_LOCATION_PROPERTY)
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot modify reserved catalog property '{CAS_MANAGED_LOCATION_PROPERTY}'"
+            )));
+        }
         let ident = build_ident(namespace, name)?;
         self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| {
@@ -1483,9 +1495,12 @@ pub(crate) fn strip_uuid_v4_suffix(path: &str) -> &str {
         return path;
     }
     let uuid = &suffix[1..];
-    let is_uuid = uuid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-        && uuid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
-    if is_uuid { prefix } else { path }
+    let bytes = uuid.as_bytes();
+    let is_uuid_v4 = uuid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && bytes.iter().all(|&b| b == b'-' || b.is_ascii_hexdigit())
+        && bytes[14] == b'4'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B');
+    if is_uuid_v4 { prefix } else { path }
 }
 
 fn schema_to_generic_column_specs(

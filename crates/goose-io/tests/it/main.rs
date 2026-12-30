@@ -21,6 +21,7 @@ mod dst_iceberg;
 mod etl_hardening;
 mod format_edge_cases;
 mod format_spi;
+mod generic_cas_sink;
 mod goose_format_edge_cases;
 mod grant_policy;
 mod iceberg_alter;

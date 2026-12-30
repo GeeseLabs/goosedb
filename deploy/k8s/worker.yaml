@@ -45,6 +45,9 @@ spec:
             matchLabels:
               app: goose-worker
       volumes:
+        # For a shared warehouse, enable the volume, mount and grant together.
+        # - name: warehouse
+        #   persistentVolumeClaim: {claimName: warehouse}
         - name: scratch
           emptyDir:
             sizeLimit: 8Gi
@@ -66,6 +69,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            # - name: warehouse
+            #   mountPath: /warehouse
             - name: scratch
               mountPath: /scratch
             - name: auth
@@ -98,6 +103,8 @@ spec:
             - "/scratch"
             - "--id"
             - "$(POD_NAME)"
+            # - "--grant"
+            # - "rw:/warehouse"
           env:
             - name: POD_NAME
               valueFrom:

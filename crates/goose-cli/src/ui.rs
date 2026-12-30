@@ -286,7 +286,10 @@ pub(crate) fn try_open_browser(url: &str) -> Option<Child> {
     .ok()
 }
 
-pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    args: UiArgs,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<(), CliError> {
     let file = config::layers::Settings::load(&args.files, false)?.file;
     let resolved = resolve_ui_config(&args, &file)?;
     let mount = resolve_ui_mount(args.path.clone(), args.catalog.clone())?;
@@ -301,10 +304,11 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
     let binding = crate::workspace::ServerWorkspace::open(workspace_arg.as_deref()).await?;
     let mut workspace_spec = if workspace_arg.is_some() {
-        crate::workspace::load_server(
+        crate::workspace::load_server_with_console(
             workspace_arg.as_deref(),
             profile_arg.as_deref(),
             binding.text(),
+            console,
         )
         .await?
     } else {
@@ -381,10 +385,11 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
                 .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
                 .or_else(|| file.server.workspace.clone());
             let mut spec = if ws_arg.is_some() {
-                reload_rt.block_on(crate::workspace::load_server(
+                reload_rt.block_on(crate::workspace::load_server_with_console(
                     ws_arg.as_deref(),
                     reload_profile.as_deref(),
                     remote,
+                    console,
                 ))?
             } else {
                 WorkspaceSpec::default()
@@ -420,15 +425,26 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     // Install SIGTERM before printing the readiness URL so callers that signal immediately
     // after reading the URL trigger graceful drain and cleanup.
     let shutdown_signal = ShutdownSignal::install();
-    eprintln!(
-        "GooseDB {} local console (loopback only):\n\
-         \x20 URL        : {url}\n\
-         \x20 Mounted    : {}{focused_note}\n\
-         \x20 Engine     : {threads} threads, {memory_label} memory ({spill_note})\n\
-         \x20 Press Ctrl+C to stop.",
-        env!("CARGO_PKG_VERSION"),
-        mount.root.display(),
-    );
+    if console.shows_text(log::Level::Info) {
+        crate::output::stderr_line(format_args!(
+            "GooseDB {} local console (loopback only):\n\
+             \x20 URL        : {url}\n\
+             \x20 Mounted    : {}{focused_note}\n\
+             \x20 Engine     : {threads} threads, {memory_label} memory ({spill_note})\n\
+             \x20 Press Ctrl+C to stop.",
+            env!("CARGO_PKG_VERSION"),
+            mount.root.display(),
+        ))?;
+    } else if console.is_json() {
+        console.notice(
+            log::Level::Info,
+            format_args!(
+                "GooseDB {} local console listening: url={url} mounted={} threads={threads}",
+                env!("CARGO_PKG_VERSION"),
+                mount.root.display(),
+            ),
+        );
+    }
 
     let mut browser_child = if !ui_args_shared.no_open {
         try_open_browser(&url)
@@ -457,7 +473,10 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
             res
         }
         _ = shutdown_signal.wait() => {
-            eprintln!("Shutting down GooseDB local console...");
+            console.notice(
+                log::Level::Info,
+                format_args!("Shutting down GooseDB local console..."),
+            );
             crate::serve::drain_coordinator(&control, UI_DRAIN_TIMEOUT).await;
             shutdown.request_shutdown();
             server_fut.await

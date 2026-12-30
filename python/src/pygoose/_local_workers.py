@@ -78,6 +78,15 @@ class LocalWorkers:
                 raise RuntimeError(f"{worker_id} exited unexpectedly ({child.returncode})")
 
     def close(self) -> None:
-        for _, child in self.children:
-            stop(child)
-        self.children.clear()
+        failed = []
+        first_error = None
+        for worker_id, child in self.children:
+            try:
+                stop(child)
+            except BaseException as error:
+                failed.append((worker_id, child))
+                if first_error is None:
+                    first_error = error
+        self.children = failed
+        if first_error is not None:
+            raise first_error

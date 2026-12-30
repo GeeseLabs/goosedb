@@ -68,9 +68,10 @@ fn validate_worker_id_arg(id: &str) -> exn::Result<&str, CliError> {
 fn resolve_worker_remote(
     files: &ConfigFiles,
     remote: &WorkerRemoteArgs,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Remote, CliError> {
     let conn_args = remote.to_connection_args(files);
-    let target = resolve_admin_coordinator_target(&conn_args)?.ok_or_else(|| {
+    let target = resolve_admin_coordinator_target(&conn_args, console)?.ok_or_else(|| {
         CliError::invalid_arg(
             "Worker management commands require a coordinator. Pass --connect (-C) <URL> or configure [client].connect.",
         )
@@ -106,8 +107,9 @@ fn format_worker_version(engine_version: Option<&str>, git_sha: Option<&str>) ->
 pub(super) async fn run_worker_list(
     files: &ConfigFiles,
     args: WorkerListArgs,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    let remote = resolve_worker_remote(files, &args.remote)?;
+    let remote = resolve_worker_remote(files, &args.remote, console)?;
     let cluster = remote.call(Method::GET, "/api/v1/cluster", None).await?;
     let now_ms = goose_ir::GlobalContext::current().now_unix_millis().max(0) as u64;
     let raw_workers = cluster["workers"].as_array().cloned().unwrap_or_default();
@@ -209,9 +211,10 @@ pub(super) async fn run_worker_list(
 pub(super) async fn run_worker_drain(
     files: &ConfigFiles,
     args: WorkerDrainArgs,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<(), CliError> {
     let id = validate_worker_id_arg(&args.id)?;
-    let remote = resolve_worker_remote(files, &args.remote)?;
+    let remote = resolve_worker_remote(files, &args.remote, console)?;
     let path = format!("/api/v1/workers/{id}");
     let draining_body = json!({"state": "draining"});
     let mut result = remote
@@ -293,9 +296,10 @@ pub(super) async fn run_worker_drain(
 pub(super) async fn run_worker_undrain(
     files: &ConfigFiles,
     args: WorkerUndrainArgs,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<(), CliError> {
     let id = validate_worker_id_arg(&args.id)?;
-    let remote = resolve_worker_remote(files, &args.remote)?;
+    let remote = resolve_worker_remote(files, &args.remote, console)?;
     let path = format!("/api/v1/workers/{id}");
     let healthy_body = json!({"state": "healthy"});
     let result = remote

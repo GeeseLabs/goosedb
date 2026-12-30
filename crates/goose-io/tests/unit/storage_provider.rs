@@ -60,6 +60,196 @@ fn named_iceberg_workers_receive_only_the_table_prefix() {
     );
 }
 
+/// Workers overwriting an existing catalog-owned generic table write the next version beside the
+/// current one. Initial creates, appends, explicit locations, custom formats, user paths without
+/// a catalog UUID suffix, and `_catalog` namespaces stay strictly scoped to their own path.
+#[test]
+fn generic_table_workers_receive_the_namespace_or_their_own_directory() {
+    let warehouse = "s3://fixture/lake";
+    let entry = |root: &str| goose_io::WireGrantEntry::new(root, Vec::new(), None);
+    let credentials = StorageCredentials::from_wire_entries(vec![entry("s3://fixture")]).unwrap();
+    let provider = IoStorageProvider::with_credentials(credentials);
+    let managed_base = goose_ir::CasGenericCatalogBase {
+        etag: "etag-1".into(),
+        table_uuid: "11111111-1111-4111-8111-111111111111".into(),
+        format: "parquet".into(),
+        properties: std::collections::BTreeMap::from([(
+            "goose.catalog.managed_location".into(),
+            "true".into(),
+        )]),
+    };
+    let unmanaged_base = goose_ir::CasGenericCatalogBase {
+        etag: "etag-1".into(),
+        table_uuid: "11111111-1111-4111-8111-111111111111".into(),
+        format: "parquet".into(),
+        properties: Default::default(),
+    };
+    let owned_uuid = "s3://fixture/lake/sales/events-11111111-1111-4111-8111-111111111111";
+    let owned_versioned =
+        "s3://fixture/lake/sales/events-11111111-1111-4111-8111-111111111111-v-run1";
+    let nil_uuid = "s3://fixture/lake/sales/events-00000000-0000-0000-0000-000000000000";
+    let v1_uuid = "s3://fixture/lake/sales/events-11111111-1111-1111-8111-111111111111";
+    let bad_variant_uuid = "s3://fixture/lake/sales/events-11111111-1111-4111-1111-111111111111";
+    let catalog_ns_uuid = "s3://fixture/lake/_catalog/events-11111111-1111-4111-8111-111111111111";
+    for (label, namespace, format, mode, explicit_location, base, target, granted) in [
+        (
+            "existing catalog-owned overwrite grants namespace",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            owned_uuid,
+            "s3://fixture/lake/sales",
+        ),
+        (
+            "already-versioned catalog-owned overwrite grants namespace",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            owned_versioned,
+            "s3://fixture/lake/sales",
+        ),
+        (
+            "UUID-suffixed table without managed_location property stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(unmanaged_base),
+            owned_uuid,
+            owned_uuid,
+        ),
+        (
+            "nil UUID suffix fails v4 validation and stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            nil_uuid,
+            nil_uuid,
+        ),
+        (
+            "non-v4 UUID suffix fails v4 validation and stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            v1_uuid,
+            v1_uuid,
+        ),
+        (
+            "non-RFC4122 variant UUID suffix stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            bad_variant_uuid,
+            bad_variant_uuid,
+        ),
+        (
+            "initial create with base=None stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            None,
+            owned_uuid,
+            owned_uuid,
+        ),
+        (
+            "explicit LOCATION stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            true,
+            Some(managed_base.clone()),
+            owned_uuid,
+            owned_uuid,
+        ),
+        (
+            "user directory without catalog UUID stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            "s3://fixture/lake/sales/fixed_export",
+            "s3://fixture/lake/sales/fixed_export",
+        ),
+        (
+            "_catalog namespace never widens to _catalog parent",
+            vec!["_catalog".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            catalog_ns_uuid,
+            catalog_ns_uuid,
+        ),
+        (
+            "append stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Append,
+            false,
+            Some(managed_base.clone()),
+            owned_uuid,
+            owned_uuid,
+        ),
+        (
+            "custom format stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Custom("myfmt".into()),
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            owned_uuid,
+            owned_uuid,
+        ),
+        (
+            "warehouse path outside namespace stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base.clone()),
+            "s3://fixture/lake/imported",
+            "s3://fixture/lake/imported",
+        ),
+        (
+            "external path outside warehouse stays scoped to target",
+            vec!["sales".into()],
+            goose_ir::SinkFormat::Parquet,
+            goose_ir::SinkWriteMode::Overwrite,
+            false,
+            Some(managed_base),
+            "s3://fixture/ext/events",
+            "s3://fixture/ext/events",
+        ),
+    ] {
+        let mut spec = SinkSpec::new(target, format, mode);
+        spec.options.explicit_location = explicit_location;
+        spec.options.cas_generic_catalog = Some(Box::new(goose_ir::CasGenericCatalogWrite {
+            warehouse: warehouse.into(),
+            namespace,
+            name: "events".into(),
+            base,
+            is_dml_write: false,
+        }));
+        assert_eq!(
+            provider.sink_credentials_wire(&spec).unwrap(),
+            [entry(granted)],
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
     let policy = goose_io::LocationPolicy::confined(Vec::new());

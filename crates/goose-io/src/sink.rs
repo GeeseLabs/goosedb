@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod catalog;
 mod dataset;
 mod driver;
 mod hive;
@@ -189,6 +190,9 @@ pub struct SinkConfig {
         with = "crate::goose_db::write::write_options_serde"
     )]
     pub goose_options: Option<GooseWriteOptions>,
+    /// Whether the SQL statement bound an explicit `LOCATION` path that must stay in place.
+    #[serde(default)]
+    pub explicit_location: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -241,6 +245,7 @@ impl SinkConfig {
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
+            explicit_location: false,
             iceberg_catalog: None,
             cas_generic_catalog: None,
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
@@ -277,6 +282,7 @@ impl SinkConfig {
         options.sort_order = self.sort_order.iter().map(|k| k.0.clone()).collect();
         options.write_origin.clone_from(&self.write_origin);
         options.table_properties.clone_from(&self.table_properties);
+        options.explicit_location = self.explicit_location;
         options.iceberg_catalog = self.iceberg_catalog.clone().map(Box::new);
         options.cas_generic_catalog = self.cas_generic_catalog.clone().map(Box::new);
         if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
@@ -667,6 +673,7 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         .as_deref()
         .map(str::to_owned)
         .or_else(|| spec.table_name.clone());
+    cfg.explicit_location = spec.options.explicit_location;
     cfg.iceberg_catalog = spec.options.iceberg_catalog.as_deref().cloned();
     cfg.cas_generic_catalog = spec.options.cas_generic_catalog.as_deref().cloned();
     cfg.partition_by = spec.partition_by.clone();
@@ -869,6 +876,27 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
             config.credentials.clone(),
         )?;
         catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
+        catalog.check_no_local_symlinks(&target_loc)?;
+        if let Some(next) = config.versioned_target(&new_run_id()) {
+            // The write goes to a new directory. Only catalog-owned current files will be removed.
+            catalog.check_no_local_symlinks(&next)?;
+            if let Some(current) = catalog.load_generic_table(&cas.namespace, &cas.name)? {
+                let location = crate::StorageLocation::parse(&current.pointer.location)?;
+                if crate::iceberg::s3_cas_catalog::pointer_has_managed_location(
+                    &current.pointer.properties,
+                ) && catalog::catalog_owned_location(cas, location.as_str()).is_some()
+                {
+                    catalog.check_no_local_symlinks(&current.pointer.location)?;
+                    crate::validate_dataset_ancestors(location.as_str(), &config.credentials)?;
+                    crate::location::DatasetInventory::validate(
+                        location.as_str(),
+                        &current.pointer.format,
+                        &config.credentials,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
     }
     if !is_remote_uri(&target_loc) {
         return Ok(());
@@ -930,7 +958,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
 /// Best-effort cleanup of remote staged objects written by workers for an aborted or cancelled
 /// sink run before commit.
 pub fn cleanup_aborted_remote_sink(config: &SinkConfig, run_id: &str) {
-    let target_loc = config.target_location();
+    let target_loc = config.write_location(run_id);
     if !is_remote_uri(&target_loc)
         || validate_sink_run_id(run_id).is_err()
         || config
@@ -955,7 +983,7 @@ fn sweep_uncommitted_remote_run_objects(
     run_id: &str,
     committed_uris: &BTreeSet<String>,
 ) {
-    let target_loc = config.target_location();
+    let target_loc = config.write_location(run_id);
     if validate_sink_run_id(run_id).is_err()
         || config
             .credentials
@@ -981,8 +1009,8 @@ fn sweep_uncommitted_remote_run_objects(
         }
         _ if {
             let ctx = crate::IoGlobalContext::current();
-            ctx.take_uncertain_uploads(&child_uri(trimmed, &format!("part-{run_id}")))
-                || ctx.take_uncertain_uploads(trimmed)
+            ctx.has_uncertain_uploads(&catalog::uncertain_run_marker(trimmed, run_id))
+                || ctx.has_uncertain_uploads(trimmed)
         } =>
         {
             return;
@@ -1071,6 +1099,7 @@ pub fn commit_sink(
     let mut cleanup = SinkCommitCleanup {
         target_location: raw_location.clone(),
         remote,
+        published_location: None,
         remote_abort: None,
         staging_dirs: BTreeSet::new(),
     };
@@ -1099,22 +1128,51 @@ pub fn commit_sink(
     if !config.is_custom() {
         config.validate_write_options(schema)?;
     }
-    if let Some(cas) = &config.cas_generic_catalog {
-        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-            &cas.warehouse,
-            config.credentials.clone(),
-        )?;
-        catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
-    }
+    let generic = match &config.cas_generic_catalog {
+        Some(cas) => {
+            let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &cas.warehouse,
+                config.credentials.clone(),
+            )?;
+            catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
+            Some((cas, catalog))
+        }
+        None => None,
+    };
     if remote {
         cleanup.remote_abort = Some(config);
         config.validate_dataset_target(&target_loc)?;
         cleanup.remote_abort = None;
     }
-    let summary = if config.is_custom() {
+    let summary = if let Some((cas, catalog)) = &generic {
+        let sink = catalog::GenericCatalogSink {
+            config,
+            cas,
+            catalog,
+            schema,
+            target: &target_loc,
+            run_ids: cleanup
+                .staging_dirs
+                .iter()
+                .filter_map(|dir| staging_run_id(dir).map(str::to_owned))
+                .collect(),
+        };
+        match sink.commit(outcomes) {
+            Ok(outcome) => {
+                let summary = outcome.into_result()?;
+                cleanup.published_location = summary.target_path.to_str().map(str::to_owned);
+                summary
+            }
+            Err(error) => {
+                if remote && !IoError::sink_output_published(&error) {
+                    cleanup.remote_abort = Some(config);
+                }
+                return Err(error);
+            }
+        }
+    } else if config.is_custom() {
         cleanup.remote_abort = remote.then_some(config);
-        let mut summary = commit_custom(config, schema, &target_loc, outcomes)?;
-        summary.format = config.format.clone();
+        let summary = commit_custom(config, schema, &target_loc, outcomes)?;
         cleanup.remote_abort = None;
         summary
     } else if remote {
@@ -1125,45 +1183,6 @@ pub fn commit_sink(
         let _lock = lock::lock_dataset_target(&local)?;
         commit_sink_inner(&local, &target_loc, schema, outcomes)?
     };
-    if let Some(cas) = &config.cas_generic_catalog {
-        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-            &cas.warehouse,
-            config.credentials.clone(),
-        )?;
-        match catalog.publish_generic_sink_outcome(
-            cas,
-            config.format.as_str(),
-            &target_loc,
-            Some(schema),
-            &config.partition_by,
-            &config.table_properties,
-            false,
-            &config.write_origin,
-        ) {
-            CommitOutcome::Committed(()) => {}
-            CommitOutcome::NotCommitted(err) => return Err(err),
-            CommitOutcome::Unknown(err) => {
-                if remote {
-                    let trimmed = target_loc.trim_end_matches('/');
-                    let ctx = crate::IoGlobalContext::current();
-                    let mut retained_any = false;
-                    for dir in &cleanup.staging_dirs {
-                        if let Some(run_id) = staging_run_id(dir) {
-                            ctx.retain_uncertain_prefix(&child_uri(
-                                trimmed,
-                                &format!("part-{run_id}"),
-                            ));
-                            retained_any = true;
-                        }
-                    }
-                    if !retained_any {
-                        ctx.retain_uncertain_prefix(trimmed);
-                    }
-                }
-                return CommitOutcome::<SinkCommitSummary>::Unknown(err).into_result();
-            }
-        }
-    }
     if remote {
         committed_uris.extend(
             summary
@@ -1187,17 +1206,21 @@ fn staging_run_id(dir: &Path) -> Option<&str> {
 struct SinkCommitCleanup<'a> {
     target_location: String,
     remote: bool,
+    /// The new directory of a versioned overwrite.
+    published_location: Option<String>,
     remote_abort: Option<&'a SinkConfig>,
     staging_dirs: BTreeSet<PathBuf>,
 }
 
 impl Drop for SinkCommitCleanup<'_> {
     fn drop(&mut self) {
-        if !self.remote {
-            crate::location::invalidate_local_snapshots(&self.target_location);
+        for location in std::iter::once(&self.target_location).chain(&self.published_location) {
+            if !self.remote {
+                crate::location::invalidate_local_snapshots(location);
+            }
+            crate::caching::invalidate_process_cache_version(location);
+            crate::caching::invalidate_process_cache_version_prefix(location);
         }
-        crate::caching::invalidate_process_cache_version(&self.target_location);
-        crate::caching::invalidate_process_cache_version_prefix(&self.target_location);
         for dir in &self.staging_dirs {
             if !self.remote {
                 cleanup_staging_dir(dir);
@@ -1225,21 +1248,27 @@ fn commit_custom(
         .resolve_custom_driver()?
         .ok_or_else(|| IoError::internal("Missing custom sink driver"))?;
     validate_partition_columns(config, schema)?;
-    let files = collect_and_validate_staged_files(config, target_location, outcomes)?;
+    let files =
+        collect_and_validate_staged_files(config, target_location, target_location, outcomes)?;
     let mut config = config.clone();
-    if is_remote_uri(target_location) {
+    let mut summary = if is_remote_uri(target_location) {
         config.target_path = PathBuf::from(target_location);
         driver.commit_sink(&config, schema, files)
     } else {
         config.target_path = absolute_local_path(target_location)?;
         let _lock = lock::lock_dataset_target(&config)?;
         driver.commit_sink(&config, schema, files)
-    }
+    }?;
+    summary.format = config.format;
+    Ok(summary)
 }
 
+/// Checks that the parts belong to the run staged beside `target_location`. Remote parts must be
+/// inside `write_location`, which differs from the target in a versioned overwrite.
 fn collect_and_validate_staged_files(
     config: &SinkConfig,
     target_location: &str,
+    write_location: &str,
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<Vec<StagedDataFile>, IoError> {
     let remote_target = is_remote_uri(target_location);
@@ -1250,7 +1279,14 @@ fn collect_and_validate_staged_files(
     } else {
         target_location
     };
-    let trimmed_target = target_location.trim_end_matches('/');
+    let canonical_write;
+    let write_location = if remote_target {
+        canonical_write = crate::canonicalize_remote_uri(write_location)?;
+        canonical_write.as_str()
+    } else {
+        write_location
+    };
+    let trimmed_target = write_location.trim_end_matches('/');
     let target_prefix = format!("{trimmed_target}/");
     let mut staged_files: Vec<StagedDataFile> = Vec::new();
     let mut seen_paths = BTreeSet::new();
@@ -1346,6 +1382,29 @@ fn collect_staged_layouts(
     Ok(staged_layouts)
 }
 
+/// Writes validated parts of a dataset into `target_location`.
+fn publish_dataset(
+    config: &SinkConfig,
+    target_location: &str,
+    schema: &Schema,
+    staged_files: Vec<StagedDataFile>,
+    rules: dataset::PublishRules<'_>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    if matches!(
+        config.format,
+        SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom(_)
+    ) {
+        exn::bail!(IoError::internal(
+            "A generic catalog table needs a dataset sink format"
+        ));
+    }
+    if is_remote_uri(target_location) {
+        dataset::commit_remote(config, target_location, schema, staged_files, rules)
+    } else {
+        dataset::commit_local(config, schema, staged_files, rules)
+    }
+}
+
 fn commit_sink_remote(
     config: &SinkConfig,
     target_location: &str,
@@ -1354,7 +1413,8 @@ fn commit_sink_remote(
 ) -> exn::Result<SinkCommitSummary, IoError> {
     validate_partition_columns(config, schema)?;
     let staged_layouts = collect_staged_layouts(config, &outcomes)?;
-    let staged_files = collect_and_validate_staged_files(config, target_location, outcomes)?;
+    let staged_files =
+        collect_and_validate_staged_files(config, target_location, target_location, outcomes)?;
     match config.format {
         SinkFormat::Custom(_) => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
@@ -1382,7 +1442,8 @@ fn commit_sink_inner(
 ) -> exn::Result<SinkCommitSummary, IoError> {
     validate_partition_columns(config, schema)?;
     let staged_layouts = collect_staged_layouts(config, &outcomes)?;
-    let staged_files = collect_and_validate_staged_files(config, target_location, outcomes)?;
+    let staged_files =
+        collect_and_validate_staged_files(config, target_location, target_location, outcomes)?;
 
     match config.format {
         SinkFormat::Custom(_) => exn::bail!(IoError::internal("Missing custom sink driver")),

@@ -32,6 +32,7 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.sql import SQLConnectionManager
 from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
+from pygoose._params import _source_tokens, statements
 
 from dbt.adapters.goosedb.column import arrow_type_name
 
@@ -40,6 +41,7 @@ logger = AdapterLogger("GooseDB")
 MEMORY = ":memory:"
 # Result columns of a statement that writes data.
 _WRITE_SUMMARY = ("rows_written", "files_written", "bytes_written", "target")
+_WRITE_COMMANDS = {"INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "CREATE", "ALTER", "DROP", "TRUNCATE"}
 
 
 @dataclass
@@ -143,9 +145,11 @@ class GooseDBCursor:
     def execute(self, sql: str, bindings: Any = None) -> "GooseDBCursor":
         self._buffer = self.rows_written = None
         self._cursor.execute(sql, bindings)
-        if tuple(column[0] for column in self.description or ()) == _WRITE_SUMMARY:
+        if (tuple(column[0] for column in self.description or ()) == _WRITE_SUMMARY
+                and next(_source_tokens(statements(sql)[-1]), "").upper() in _WRITE_COMMANDS):
             self._buffer = self._cursor.fetchall()
-            self.rows_written = sum(row[0] for row in self._buffer)
+            if all(type(row[0]) is int and row[0] >= 0 for row in self._buffer):
+                self.rows_written = sum(row[0] for row in self._buffer)
         return self
 
     def fetchone(self):

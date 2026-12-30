@@ -351,6 +351,9 @@ pub(super) fn table_properties_rows(
                 .and_then(|cat| cat.load_table_pointer(&id.namespace, &id.name))
             {
                 for (k, v) in generic.properties {
+                    if k == goose_io::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY {
+                        continue;
+                    }
                     entries.insert(
                         (catalog.to_owned(), schema_name.clone(), table.to_owned(), k),
                         v,
