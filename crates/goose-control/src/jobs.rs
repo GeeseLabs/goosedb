@@ -94,7 +94,6 @@ use self::types::ResultMode;
 pub(crate) use self::types::SessionNamespace;
 pub(crate) use self::types::SubmissionOptions;
 pub use self::types::default_max_concurrent_jobs;
-pub use self::types::default_max_input_bytes;
 pub use self::types::default_max_input_bytes_for_host;
 pub use self::types::default_max_queued_jobs;
 pub(crate) use self::types::is_stream_result_mode;
@@ -135,15 +134,7 @@ fn runtime() -> tokio::runtime::Handle {
 }
 
 impl JobManager {
-    pub fn in_memory(store: Arc<dyn JobStore>) -> Self {
-        Self::in_memory_with_global(
-            store,
-            Arc::clone(goose_ir::GlobalContext::global()),
-            Arc::default(),
-        )
-    }
-
-    pub(crate) fn in_memory_with_global(
+    pub fn in_memory_with_global(
         store: Arc<dyn JobStore>,
         global: Arc<goose_ir::GlobalContext>,
         ids: Arc<JobIdGenerator>,
@@ -165,16 +156,7 @@ impl JobManager {
         )
     }
 
-    pub fn new(store: Arc<dyn JobStore>, options: JobOptions) -> exn::Result<Self, ControlError> {
-        Self::new_with_global(
-            store,
-            options,
-            Arc::clone(goose_ir::GlobalContext::global()),
-            Arc::default(),
-        )
-    }
-
-    pub(crate) fn new_with_global(
+    pub fn new_with_global(
         store: Arc<dyn JobStore>,
         options: JobOptions,
         global: Arc<goose_ir::GlobalContext>,

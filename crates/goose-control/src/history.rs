@@ -249,12 +249,8 @@ pub struct QueryHistory {
 }
 
 impl QueryHistory {
-    pub fn new(max_entries: usize) -> Self {
-        Self::with_global_and_ids(
-            max_entries,
-            Arc::clone(goose_ir::GlobalContext::global()),
-            Arc::default(),
-        )
+    pub fn with_global_context(max_entries: usize, global: Arc<goose_ir::GlobalContext>) -> Self {
+        Self::with_global_and_ids(max_entries, global, Arc::default())
     }
 
     pub(crate) fn with_global_and_ids(
@@ -348,7 +344,8 @@ pub fn now_epoch_ms_for_host(host: &goose_ir::GlobalContext) -> u64 {
 }
 
 pub fn now_epoch_ms() -> u64 {
-    now_epoch_ms_for_host(goose_ir::GlobalContext::global())
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    now_epoch_ms_for_host(&host)
 }
 
 pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
