@@ -213,7 +213,7 @@ impl ParquetMorselCursor {
             let (start, len) = self.checked_col_byte_range(col_idx)?;
             return Ok(Some(PendingIndexedWindowIo::Whole {
                 col_idx,
-                slot: spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?,
+                slot: spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?,
             }));
         };
         let base = self.morsel.start_row_in_rg;
@@ -236,7 +236,13 @@ impl ParquetMorselCursor {
                 let (start, len) = self.checked_col_byte_range(col_idx)?;
                 return Ok(Some(PendingIndexedWindowIo::Whole {
                     col_idx,
-                    slot: spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?,
+                    slot: spawn_object_chunk_fetch(
+                        &self.io,
+                        ctx,
+                        &self.morsel.file_key,
+                        start,
+                        len,
+                    )?,
                 }));
             };
             let decoded = page
@@ -247,7 +253,13 @@ impl ParquetMorselCursor {
                 let (start, len) = self.checked_col_byte_range(col_idx)?;
                 return Ok(Some(PendingIndexedWindowIo::Whole {
                     col_idx,
-                    slot: spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?,
+                    slot: spawn_object_chunk_fetch(
+                        &self.io,
+                        ctx,
+                        &self.morsel.file_key,
+                        start,
+                        len,
+                    )?,
                 }));
             }
             let range = page.bytes;
@@ -259,6 +271,7 @@ impl ParquetMorselCursor {
                     col_idx,
                     page_start: range.start,
                     slot: spawn_object_chunk_fetch(
+                        &self.io,
                         ctx,
                         &self.morsel.file_key,
                         range.start,
@@ -526,7 +539,7 @@ impl ParquetMorselCursor {
                 unreachable!();
             };
             let (start, len) = self.checked_col_byte_range(missing_idx)?;
-            let slot = spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?;
+            let slot = spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?;
             self.phase = CursorPhase::GatherSingleWindow {
                 active,
                 cached,
@@ -766,7 +779,8 @@ impl ParquetMorselCursor {
                 unreachable!();
             };
             let (c_start, c_len) = self.checked_col_byte_range(missing_col)?;
-            let slot = spawn_object_chunk_fetch(ctx, &self.morsel.file_key, c_start, c_len)?;
+            let slot =
+                spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, c_start, c_len)?;
             ws.pending_io = Some(PendingIndexedWindowIo::Whole {
                 col_idx: missing_col,
                 slot,

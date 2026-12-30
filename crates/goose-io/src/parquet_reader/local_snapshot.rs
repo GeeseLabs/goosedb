@@ -63,9 +63,8 @@ pub(crate) const MAX_FILES: usize = 1024;
 const MAX_ENTRIES: usize = 16;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 
-fn max_metadata_bytes() -> usize {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
+fn max_metadata_bytes(host: &goose_ir::GlobalContext) -> usize {
+    host.memory_capacity_bytes()
         .map_or(MAX_METADATA_BYTES, |mem| {
             (mem / 64).clamp(4 << 20, 256 << 20)
         })
@@ -80,7 +79,26 @@ impl ParquetTableSource {
         filename: bool,
         tenant: TenantTag,
     ) -> exn::Result<Arc<Self>, IoError> {
-        ParquetListing::expand(locations, &credentials)?.open_for_tenant(
+        Self::open_shared_for_tenant_for_host(
+            crate::parquet_reader::ambient_host(),
+            name,
+            locations,
+            credentials,
+            filename,
+            tenant,
+        )
+    }
+
+    pub fn open_shared_for_tenant_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: &str,
+        locations: &[String],
+        credentials: StorageCredentials,
+        filename: bool,
+        tenant: TenantTag,
+    ) -> exn::Result<Arc<Self>, IoError> {
+        ParquetListing::expand(locations, &credentials)?.open_for_tenant_for_host(
+            host,
             name,
             credentials,
             filename,
@@ -112,18 +130,34 @@ impl ParquetListing {
         credentials: StorageCredentials,
         filename: bool,
     ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
-        self.open_for_tenant(name, credentials, filename, TenantTag::default())
+        self.open_shared_for_host(
+            crate::parquet_reader::ambient_host(),
+            name,
+            credentials,
+            filename,
+        )
     }
 
-    fn open_for_tenant(
+    pub(crate) fn open_shared_for_host(
         self,
+        host: Arc<goose_ir::GlobalContext>,
+        name: &str,
+        credentials: StorageCredentials,
+        filename: bool,
+    ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
+        self.open_for_tenant_for_host(host, name, credentials, filename, TenantTag::default())
+    }
+
+    fn open_for_tenant_for_host(
+        self,
+        host: Arc<goose_ir::GlobalContext>,
         name: &str,
         credentials: StorageCredentials,
         filename: bool,
         tenant: TenantTag,
     ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
         let versions = self.local_versions();
-        let io = crate::IoGlobalContext::current();
+        let io = crate::IoGlobalContext::of(&host);
         let epoch = if let Some(versions) = &versions {
             let mut state = io.parquet_snapshots.0.lock();
             let epoch = state.epoch;
@@ -145,12 +179,14 @@ impl ParquetListing {
                 let mut unchanged = true;
                 for file in source.files.eager_slice() {
                     let pread = file.pread.as_ref().expect("cached local file");
-                    let (metadata, _) = crate::parquet_reader::metadata::read_local_with_exactness(
-                        pread,
-                        &file.path,
-                        &mut scratch,
-                        &crate::parquet_reader::uninterrupted,
-                    )?;
+                    let (metadata, _) =
+                        crate::parquet_reader::metadata::read_local_with_exactness_in(
+                            &io,
+                            pread,
+                            &file.path,
+                            &mut scratch,
+                            &crate::parquet_reader::uninterrupted,
+                        )?;
                     if !Arc::ptr_eq(&metadata, &file.metadata) {
                         unchanged = false;
                         break;
@@ -165,7 +201,8 @@ impl ParquetListing {
             0
         };
 
-        let mut source = ParquetTableSource::open_expanded_locations(
+        let mut source = ParquetTableSource::open_expanded_locations_for_host(
+            Arc::clone(&host),
             name,
             &self.files,
             &self.sizes,
@@ -215,7 +252,7 @@ impl ParquetListing {
                     }
                     total.saturating_add(size)
                 });
-            if bytes <= max_metadata_bytes()
+            if bytes <= max_metadata_bytes(&host)
                 && source.files.eager_slice().len() == versions.len()
                 && source
                     .files
@@ -225,7 +262,7 @@ impl ParquetListing {
                     .all(|(file, v)| file.pread.as_ref().and_then(|p| p.version().ok()) == Some(*v))
             {
                 let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
-                    goose_vector::ContainerMemory::current(),
+                    goose_vector::ContainerMemory::current_for_host(&host),
                     bytes,
                 ) else {
                     return Ok(source);

@@ -283,6 +283,7 @@ impl MorselBatchCursor for FilteredCursor {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn open_scan_cursor(
     morsel: &IoMorsel,
     prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
@@ -290,7 +291,19 @@ pub(crate) fn open_scan_cursor(
     batch_size: usize,
     max_window_bytes: usize,
 ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
-    let cursor = cursor::open_parquet_or_hive_cursor(
+    open_scan_cursor_in(None, morsel, prefetched, ring, batch_size, max_window_bytes)
+}
+
+pub(crate) fn open_scan_cursor_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
+    morsel: &IoMorsel,
+    prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
+    ring: Option<Arc<parking_lot::Mutex<crate::uring::PooledUring>>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+    let cursor = cursor::open_parquet_or_hive_cursor_in(
+        io,
         morsel,
         prefetched,
         ring,
@@ -334,8 +347,20 @@ pub(crate) fn open_parquet_morsel_cursor(
     batch_size: usize,
     max_window_bytes: usize,
 ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+    open_parquet_morsel_cursor_in(None, driver, morsel, handle, batch_size, max_window_bytes)
+}
+
+fn open_parquet_morsel_cursor_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
+    driver: &LocalUringDriver,
+    morsel: &IoMorsel,
+    handle: &mut Option<Box<dyn Any + Send>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
     let prefetched = driver.reap_handle(handle.take())?;
-    open_scan_cursor(
+    open_scan_cursor_in(
+        io,
         morsel,
         prefetched,
         Some(driver.ring_arc()),
@@ -349,14 +374,39 @@ pub(crate) fn open_parquet_morsel_cursor(
 pub(crate) fn read_parquet_morsel_streaming(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
+    handle: Option<Box<dyn Any + Send>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    read_parquet_morsel_streaming_in(
+        None,
+        driver,
+        morsel,
+        handle,
+        batch_size,
+        max_window_bytes,
+        on_batch,
+    )
+}
+
+fn read_parquet_morsel_streaming_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
+    driver: &LocalUringDriver,
+    morsel: &IoMorsel,
     mut handle: Option<Box<dyn Any + Send>>,
     batch_size: usize,
     max_window_bytes: usize,
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    if let Some(cursor) =
-        open_parquet_morsel_cursor(driver, morsel, &mut handle, batch_size, max_window_bytes)?
-    {
+    if let Some(cursor) = open_parquet_morsel_cursor_in(
+        io,
+        driver,
+        morsel,
+        &mut handle,
+        batch_size,
+        max_window_bytes,
+    )? {
         crate::table_source::drive_cursor_blocking(cursor, on_batch)?;
     }
     Ok(())
@@ -365,6 +415,7 @@ pub(crate) fn read_parquet_morsel_streaming(
 /// A scan driver's `io_uring` reads of local Parquet files.
 pub(crate) struct ParquetLocalPrefetcher {
     pub(crate) driver: LocalUringDriver,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
 }
 
 impl LocalScanPrefetcher for ParquetLocalPrefetcher {
@@ -380,7 +431,14 @@ impl LocalScanPrefetcher for ParquetLocalPrefetcher {
         batch_size: usize,
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
-        open_parquet_morsel_cursor(&self.driver, morsel, handle, batch_size, max_window_bytes)
+        open_parquet_morsel_cursor_in(
+            Some(Arc::clone(&self.io)),
+            &self.driver,
+            morsel,
+            handle,
+            batch_size,
+            max_window_bytes,
+        )
     }
 
     fn read_morsel_streaming(
@@ -392,7 +450,8 @@ impl LocalScanPrefetcher for ParquetLocalPrefetcher {
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        read_parquet_morsel_streaming(
+        read_parquet_morsel_streaming_in(
+            Some(Arc::clone(&self.io)),
             &self.driver,
             morsel,
             handle,
@@ -472,7 +531,18 @@ pub(crate) fn stream_parquet_or_hive(
     max_window_bytes: usize,
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    if let Some(cursor) = open_scan_cursor(morsel, None, None, batch_size, max_window_bytes)? {
+    stream_parquet_or_hive_in(None, morsel, batch_size, max_window_bytes, on_batch)
+}
+
+pub(crate) fn stream_parquet_or_hive_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
+    morsel: &IoMorsel,
+    batch_size: usize,
+    max_window_bytes: usize,
+    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    if let Some(cursor) = open_scan_cursor_in(io, morsel, None, None, batch_size, max_window_bytes)?
+    {
         crate::table_source::drive_cursor_blocking(cursor, on_batch)?;
     }
     Ok(())

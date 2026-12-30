@@ -26,7 +26,7 @@ use crate::credentials::StorageCredentials;
 use crate::dataset_layout::PartitionLayoutSpec;
 use crate::glob_hive::HivePartitionSpec;
 use crate::opendal_store::is_remote_uri;
-use crate::opendal_store::open_store_for_location;
+use crate::opendal_store::open_store_for_location_for_host;
 use crate::stage_scan::IoStageScanPayload;
 use crate::stage_scan::TextStageFile;
 use crate::stage_scan::TextStageScan;
@@ -43,6 +43,15 @@ use crate::text_source::TextTableSource;
 
 impl TextTableSource {
     pub(crate) fn from_stage_scan(
+        name: &str,
+        scan: TextStageScan,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::from_stage_scan_for_host(crate::text_source::ambient_host(), name, scan, credentials)
+    }
+
+    pub(crate) fn from_stage_scan_for_host(
+        host: Arc<goose_ir::GlobalContext>,
         name: &str,
         scan: TextStageScan,
         credentials: StorageCredentials,
@@ -67,8 +76,13 @@ impl TextTableSource {
             .iter()
             .find(|f| is_remote_uri(&f.key))
             .map(|f| f.key.as_str());
+        let io = crate::IoGlobalContext::of(&host);
         let store = if let Some(remote) = first_remote {
-            Some(open_store_for_location(remote, credentials.clone())?)
+            Some(open_store_for_location_for_host(
+                Arc::clone(&host),
+                remote,
+                credentials.clone(),
+            )?)
         } else {
             None
         };
@@ -132,6 +146,8 @@ impl TextTableSource {
             per_file_values,
         };
         Ok(Self {
+            host,
+            io,
             name: name.to_owned(),
             options: Arc::new(scan.options),
             format,

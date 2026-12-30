@@ -286,7 +286,15 @@ fn decode_cloud_rel_key(raw_rel: &str, full_uri: &str) -> exn::Result<String, Io
     Ok(out)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
+    parse_location_for_host(&crate::opendal_store::ambient_host(), key)
+}
+
+pub fn parse_location_for_host(
+    host: &goose_ir::GlobalContext,
+    key: &str,
+) -> exn::Result<ParsedLocation, IoError> {
     if key.is_empty() {
         exn::bail!(IoError::invalid_sql("Object storage key must not be empty"));
     }
@@ -383,8 +391,7 @@ pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
     } else if Path::new(key).is_absolute() {
         key.to_owned()
     } else {
-        goose_ir::GlobalContext::current()
-            .absolute_path(key)
+        host.absolute_path(key)
             .map_err(|e| IoError::transport(format!("Failed to resolve cwd: {e}")))?
             .to_string_lossy()
             .into_owned()
@@ -413,7 +420,14 @@ pub(crate) fn remote_uri_from_key(base: &str, key: &str) -> String {
 
 /// Returns a canonical storage URI using the same key representation as object listings.
 pub fn canonicalize_remote_uri(uri: &str) -> exn::Result<String, IoError> {
-    let parsed = parse_location(uri)?;
+    canonicalize_remote_uri_for_host(&crate::opendal_store::ambient_host(), uri)
+}
+
+pub fn canonicalize_remote_uri_for_host(
+    host: &goose_ir::GlobalContext,
+    uri: &str,
+) -> exn::Result<String, IoError> {
+    let parsed = parse_location_for_host(host, uri)?;
     match parsed.scheme {
         ParsedScheme::Fs { .. } => {
             exn::bail!(IoError::invalid_sql("Expected a remote object URI"))

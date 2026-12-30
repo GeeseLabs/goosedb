@@ -30,8 +30,8 @@ use crate::text_source::TextFormat;
 use crate::text_source::TextScanOptions;
 use crate::text_source::document;
 use crate::text_source::infer_schema_from_sample;
-use crate::text_source::open_text_file;
-use crate::text_source::read_sample_prefix;
+use crate::text_source::open_text_file_in;
+use crate::text_source::read_sample_prefix_in;
 use crate::text_source::resolve_compression;
 use crate::text_source::resolve_file_len;
 use crate::text_source::sniff_delimiter;
@@ -94,18 +94,19 @@ fn fields_fit(fields: &[SampleField]) -> bool {
 }
 
 pub(crate) fn sample_file(
+    (host, io): (&goose_ir::GlobalContext, &Arc<crate::IoGlobalContext>),
     entry: &TextFileEntry,
     store: Option<&Arc<dyn ObjectStore>>,
     format: TextFormat,
     options: &mut TextScanOptions,
-    byte_limit: usize,
-    samples: usize,
+    (byte_limit, samples): (usize, usize),
 ) -> exn::Result<Option<Vec<SampleField>>, IoError> {
     let path = Path::new(&entry.key);
     let local = if is_remote_uri(&entry.key) {
         None
     } else {
-        let mut file = AdmittedFile::open(path).map_err(|e| crate::local_access_error(path, e))?;
+        let mut file =
+            AdmittedFile::open_in(io, path).map_err(|e| crate::local_access_error(path, e))?;
         file.set_tenant(&options.tenant);
         Some(file)
     };
@@ -116,9 +117,7 @@ pub(crate) fn sample_file(
         .as_ref()
         .filter(|_| {
             cfg!(unix)
-                && goose_ir::GlobalContext::current()
-                    .cgroup_memory_limit_bytes()
-                    .is_none()
+                && host.cgroup_memory_limit_bytes().is_none()
                 && options_fit(&entry.key, options)
         })
         .and_then(AdmittedFile::regular_file_version)
@@ -132,7 +131,7 @@ pub(crate) fn sample_file(
         });
     let cache = cache_key
         .as_ref()
-        .map(|_| goose_ir::GlobalContext::current().service_or_init(|_| Samples::default()));
+        .map(|_| host.service_or_init(|_| Samples::default()));
     if let (Some(cache), Some(key)) = (&cache, &cache_key) {
         let entries = cache.0.lock();
         if let Some((_, sample)) = entries.iter().rev().find(|(k, _)| k == key) {
@@ -162,12 +161,12 @@ pub(crate) fn sample_file(
         (sample, truncated, compression)
     } else {
         let len = resolve_file_len(entry, store)?;
-        let compression = resolve_compression(entry, store)?;
+        let compression = resolve_compression(io, entry, store)?;
         let (sample, truncated) = if compression == TextCompression::None {
-            read_sample_prefix(&entry.key, store, len, byte_limit)?
+            read_sample_prefix_in(io, &entry.key, store, len, byte_limit)?
         } else {
             read_prefix(
-                compression.decode(open_text_file(&entry.key, store, len)?)?,
+                compression.decode(open_text_file_in(io, &entry.key, store, len)?)?,
                 byte_limit,
             )?
         };

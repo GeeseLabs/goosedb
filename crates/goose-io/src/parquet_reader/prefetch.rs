@@ -42,8 +42,13 @@ const MAX_SEMAPHORE_PERMITS: usize = 1_048_576;
 
 /// Process-wide shared async I/O concurrency semaphore preventing concurrent scans from
 /// multiplying in-flight object-store requests unboundedly.
+#[cfg(feature = "test-utils")]
 pub fn global_io_semaphore() -> Arc<Semaphore> {
-    crate::IoGlobalContext::current().io_semaphore.clone()
+    global_io_semaphore_in(&crate::parquet_reader::ambient_io())
+}
+
+pub fn global_io_semaphore_in(io: &crate::IoGlobalContext) -> Arc<Semaphore> {
+    io.io_semaphore.clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,13 +164,16 @@ impl ObjectStoreScanOptions {
             .min(query_cap)
             .max(1)
     }
+    pub fn default_for_host(host: &goose_ir::GlobalContext) -> Self {
+        let container_limit =
+            goose_vector::ContainerMemory::current_for_host(host).map(|b| b.effective_limit());
+        Self::for_host(host, container_limit)
+    }
 }
 
 impl Default for ObjectStoreScanOptions {
     fn default() -> Self {
-        let host = goose_ir::GlobalContext::current();
-        let container_limit = goose_vector::ContainerMemory::current().map(|b| b.effective_limit());
-        Self::for_host(&host, container_limit)
+        Self::default_for_host(&crate::parquet_reader::ambient_host())
     }
 }
 
@@ -983,7 +991,29 @@ impl MorselPrefetchHub {
         plans: Vec<RgPrefetchPlan>,
         sparse_pages: HashMap<usize, HashMap<usize, SparsePrefetchColumn>>,
     ) -> Arc<Self> {
-        Self::with_global_io_sem_and_sparse(store, opts, plans, sparse_pages, global_io_semaphore())
+        let host = crate::parquet_reader::ambient_host();
+        let io = crate::IoGlobalContext::of(&host);
+        Self::new_deferred_with_sparse_in(&host, io, store, opts, plans, sparse_pages)
+    }
+
+    pub(crate) fn new_deferred_with_sparse_in(
+        host: &goose_ir::GlobalContext,
+        io: Arc<crate::IoGlobalContext>,
+        store: Arc<dyn ObjectStore>,
+        opts: ObjectStoreScanOptions,
+        plans: Vec<RgPrefetchPlan>,
+        sparse_pages: HashMap<usize, HashMap<usize, SparsePrefetchColumn>>,
+    ) -> Arc<Self> {
+        let global_io_sem = global_io_semaphore_in(&io);
+        Self::with_global_io_sem_and_sparse_in(
+            host,
+            io,
+            store,
+            opts,
+            plans,
+            sparse_pages,
+            global_io_sem,
+        )
     }
 
     #[cfg(feature = "test-utils")]
@@ -993,10 +1023,22 @@ impl MorselPrefetchHub {
         plans: Vec<RgPrefetchPlan>,
         global_io_sem: Arc<Semaphore>,
     ) -> Arc<Self> {
-        Self::with_global_io_sem_and_sparse(store, opts, plans, HashMap::new(), global_io_sem)
+        let host = crate::parquet_reader::ambient_host();
+        let io = crate::IoGlobalContext::of(&host);
+        Self::with_global_io_sem_and_sparse_in(
+            &host,
+            io,
+            store,
+            opts,
+            plans,
+            HashMap::new(),
+            global_io_sem,
+        )
     }
 
-    fn with_global_io_sem_and_sparse(
+    fn with_global_io_sem_and_sparse_in(
+        host: &goose_ir::GlobalContext,
+        io: Arc<crate::IoGlobalContext>,
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
         plans: Vec<RgPrefetchPlan>,
@@ -1006,7 +1048,7 @@ impl MorselPrefetchHub {
         let slots: Vec<RgSlot> = plans.iter().map(|p| RgSlot::new(p.morsel_count)).collect();
         let window_cap = opts.prefetch_morsels.clamp(1, MAX_SEMAPHORE_PERMITS);
         let io_cap = opts.io_concurrency.clamp(1, MAX_SEMAPHORE_PERMITS);
-        let memory = goose_vector::ContainerMemory::current();
+        let memory = goose_vector::ContainerMemory::current_for_host(host);
         let mut opts = opts;
         opts.max_prefetch_bytes = opts.effective_max_prefetch_bytes(memory.as_ref());
         let max_bytes = opts.max_prefetch_bytes;
@@ -1027,7 +1069,7 @@ impl MorselPrefetchHub {
         let inner = Arc::new(MorselPrefetchHubInner {
             request: Arc::new(IoRequestContext::capture().with_tenant(opts.tenant.clone())),
             memory,
-            io: crate::IoGlobalContext::current(),
+            io,
             store,
             opts,
             planned_bytes: AtomicU64::new(0),
@@ -1278,6 +1320,10 @@ impl PrefetchMorselTicket {
     /// Identifies this ticket's hub among live hubs.
     pub(crate) fn hub_id(&self) -> usize {
         Arc::as_ptr(&self.hub) as usize
+    }
+
+    pub(crate) fn io(&self) -> &Arc<crate::IoGlobalContext> {
+        &self.hub.inner.io
     }
 
     /// Sets the read-ahead order and skip checks of this ticket's hub before it is armed.

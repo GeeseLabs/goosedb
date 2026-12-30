@@ -45,7 +45,10 @@ use operators::grant_prop;
 pub(crate) use operators::is_oss_endpoint;
 use operators::normalize_etag;
 pub(crate) use operators::open_reader_store;
+pub(crate) use operators::open_reader_store_for_host;
+pub(crate) use operators::open_reader_store_in;
 pub use operators::open_store_for_location;
+pub use operators::open_store_for_location_for_host;
 use operators::parse_content_length;
 use operators::read_limit_scope;
 pub use operators::redact_storage_error;
@@ -57,6 +60,7 @@ use reqwest::Client;
 use reqwest::StatusCode;
 use uri::ParsedScheme;
 pub use uri::canonicalize_remote_uri;
+pub use uri::canonicalize_remote_uri_for_host;
 pub use uri::child_uri;
 pub(crate) use uri::http_request_error;
 pub use uri::is_local_location;
@@ -65,7 +69,7 @@ pub use uri::local_path_from_location;
 use uri::map_http_status_error;
 pub use uri::map_opendal_error;
 use uri::map_opendal_error_with_context;
-use uri::parse_location;
+use uri::parse_location_for_host;
 pub(crate) use uri::percent_encode_uri_path;
 pub use uri::redact_uri;
 pub use uri::redact_uri_in_text;
@@ -108,10 +112,29 @@ pub(crate) async fn write_error_detail(mut body: opendal::HttpBody) -> String {
     .unwrap_or_default()
 }
 
+pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
+    crate::caching::ambient_host()
+}
+
 pub(crate) async fn send_admitted<
     G,
     F: std::future::Future<Output = exn::Result<G, IoError>> + Send,
 >(
+    request: reqwest::RequestBuilder,
+    context: &str,
+    retry: bool,
+    transient_status: impl Fn(StatusCode) -> bool,
+    admit: impl Fn() -> F,
+) -> exn::Result<(reqwest::Response, G), IoError> {
+    let host = ambient_host();
+    send_admitted_for_host(&host, request, context, retry, transient_status, admit).await
+}
+
+pub(crate) async fn send_admitted_for_host<
+    G,
+    F: std::future::Future<Output = exn::Result<G, IoError>> + Send,
+>(
+    host: &goose_ir::GlobalContext,
     request: reqwest::RequestBuilder,
     context: &str,
     retry: bool,
@@ -133,7 +156,7 @@ pub(crate) async fn send_admitted<
             let permit = admit().await?;
             let delay = match next.send().await {
                 Ok(response) if request.is_some() && transient_status(response.status()) => {
-                    let hint = transport::retry_after(response.headers());
+                    let hint = transport::retry_after_for_host(host, response.headers());
                     if hint
                         .zip(deadline.remaining_ms())
                         .is_some_and(|(d, ms)| d >= Duration::from_millis(ms))
@@ -162,7 +185,7 @@ pub(crate) async fn send_admitted<
                 }
             };
             drop(permit);
-            retry_backoff(delay, attempt).await;
+            retry_backoff_for_host(host, delay, attempt).await;
         }
         unreachable!("final attempt returns its response or error")
     })
@@ -172,9 +195,17 @@ pub(crate) async fn send_admitted<
 /// Waits after failed attempt `attempt`, at least for `floor`. The jitter spreads clients that
 /// failed together.
 pub(crate) async fn retry_backoff(floor: Duration, attempt: usize) {
+    let host = ambient_host();
+    retry_backoff_for_host(&host, floor, attempt).await;
+}
+
+pub(crate) async fn retry_backoff_for_host(
+    host: &goose_ir::GlobalContext,
+    floor: Duration,
+    attempt: usize,
+) {
     let jitter = u64::from(
-        goose_ir::GlobalContext::current()
-            .now_system_time()
+        host.now_system_time()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos(),
@@ -257,6 +288,8 @@ pub struct ListedEntry {
 /// Real cloud and filesystem object store backed by Apache OpenDAL.
 #[derive(Clone)]
 pub struct OpenDalObjectStore {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) slots: Arc<asyncband::semaphore::Semaphore>,
     pub(crate) root_uri: Option<String>,
@@ -290,18 +323,46 @@ impl OpenDalObjectStore {
         Self::with_credentials(StorageCredentials::default())
     }
 
+    /// Creates an anonymous URI-routing OpenDAL object store bound to `host`.
+    pub fn new_for_host(host: Arc<goose_ir::GlobalContext>) -> Self {
+        Self::with_credentials_for_host(host, StorageCredentials::default())
+    }
+
     /// Creates a URI-routing OpenDAL object store parameterized with scoped [`StorageCredentials`].
     pub fn with_credentials(credentials: StorageCredentials) -> Self {
-        let io = crate::IoGlobalContext::current();
+        Self::with_credentials_for_host(ambient_host(), credentials)
+    }
+
+    /// Creates a URI-routing OpenDAL object store bound to `host` and parameterized with
+    /// `credentials`.
+    pub fn with_credentials_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        credentials: StorageCredentials,
+    ) -> Self {
+        let io = crate::IoGlobalContext::of(&host);
+        Self::with_host_and_io(host, io, credentials)
+    }
+
+    pub(crate) fn with_host_and_io(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        credentials: StorageCredentials,
+    ) -> Self {
+        let client = io.http_client(crate::HttpUrlPolicy::default(), true);
+        let queue = io.weighted_io.clone();
+        let slots = io.io_semaphore.clone();
+        let wire_reads = io.wire_reads.clone();
         Self {
-            queue: io.weighted_io.clone(),
-            slots: io.io_semaphore.clone(),
+            host,
+            io,
+            queue,
+            slots,
             root_uri: None,
             credentials,
-            client: io.http_client(crate::HttpUrlPolicy::default(), true),
+            client,
             operators: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(ObjectStoreMetrics::new()),
-            wire_reads: io.wire_reads.clone(),
+            wire_reads,
             maintain_only: false,
         }
     }
@@ -311,7 +372,14 @@ impl OpenDalObjectStore {
     /// Reserved strictly for Iceberg table maintenance (`OPTIMIZE` / `EXPIRE SNAPSHOTS` /
     /// `REWRITE MANIFESTS` / `REMOVE ORPHANS`).
     pub(crate) fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
-        let mut store = Self::with_credentials(credentials);
+        Self::with_credentials_for_maintain_for_host(ambient_host(), credentials)
+    }
+
+    pub(crate) fn with_credentials_for_maintain_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        credentials: StorageCredentials,
+    ) -> Self {
+        let mut store = Self::with_credentials_for_host(host, credentials);
         store.maintain_only = true;
         store
     }
@@ -322,7 +390,15 @@ impl OpenDalObjectStore {
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let mut store = Self::from_uri(root_uri, credentials)?;
+        Self::from_uri_for_maintain_for_host(ambient_host(), root_uri, credentials)
+    }
+
+    pub(crate) fn from_uri_for_maintain_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        root_uri: impl Into<String>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let mut store = Self::from_uri_for_host(host, root_uri, credentials)?;
         store.maintain_only = true;
         Ok(store)
     }
@@ -340,8 +416,28 @@ impl OpenDalObjectStore {
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::from_uri_for_host(ambient_host(), root_uri, credentials)
+    }
+
+    /// Creates an OpenDAL object store bound to `host`, validated for `root_uri`, and configured
+    /// with `credentials`.
+    pub fn from_uri_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        root_uri: impl Into<String>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let io = crate::IoGlobalContext::of(&host);
+        Self::from_uri_with_host_and_io(host, io, root_uri, credentials)
+    }
+
+    pub(crate) fn from_uri_with_host_and_io(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        root_uri: impl Into<String>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let root_uri = root_uri.into();
-        let mut store = Self::with_credentials(credentials);
+        let mut store = Self::with_host_and_io(host, io, credentials);
         store.root_uri = Some(root_uri.clone());
         // Eagerly validate URI and initial operator configuration so misconfiguration fails fast.
         let _ = store.resolve_target(&root_uri)?;
@@ -393,7 +489,7 @@ impl OpenDalObjectStore {
         let request = IoRequestContext::for_poll().await;
         let budget = &request.budget;
         let limits = if budget.read_limits().is_some() {
-            budget.read_limiters(&read_limit_scope(url)?)
+            budget.read_limiters(&read_limit_scope(&self.host, url)?)
         } else {
             Default::default()
         };
@@ -406,7 +502,9 @@ impl OpenDalObjectStore {
             &limits,
         )
         .await;
-        self.credentials.lookup_location_now_async(url).await?;
+        self.credentials
+            .lookup_location_for_host_async(&self.host, url)
+            .await?;
         permit.transferred(0);
         Ok(permit)
     }
@@ -436,11 +534,15 @@ impl OpenDalObjectStore {
             .head(url)
             .timeout(DEFAULT_OP_TIMEOUT);
         let context = format!("HTTP HEAD failed for '{}'", redact_uri(url));
-        let (resp, permit) =
-            send_admitted(request, &context, true, transient_direct_status, || {
-                self.direct_permit(url, 0)
-            })
-            .await?;
+        let (resp, permit) = send_admitted_for_host(
+            &self.host,
+            request,
+            &context,
+            true,
+            transient_direct_status,
+            || self.direct_permit(url, 0),
+        )
+        .await?;
         if matches!(resp.status().as_u16(), 403 | 405 | 501) {
             drop(resp);
             drop(permit);
@@ -466,11 +568,15 @@ impl OpenDalObjectStore {
             .timeout(DEFAULT_OP_TIMEOUT)
             .header(reqwest::header::RANGE, "bytes=0-0");
         let context = format!("HTTP size probe failed for '{}'", redact_uri(url));
-        let (response, _permit) =
-            send_admitted(req, &context, true, transient_direct_status, || {
-                self.direct_read_permit(url, 1)
-            })
-            .await?;
+        let (response, _permit) = send_admitted_for_host(
+            &self.host,
+            req,
+            &context,
+            true,
+            transient_direct_status,
+            || self.direct_read_permit(url, 1),
+        )
+        .await?;
         let range = response
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
@@ -506,7 +612,7 @@ impl OpenDalObjectStore {
         self.authorize_read_async(key).await?;
         // Plain HTTP keys are normalized and escaped by OpenDAL. Use its normal
         // path whenever the original URL could identify a different resource.
-        let parsed = parse_location(key)?;
+        let parsed = parse_location_for_host(&self.host, key)?;
         if matches!(parsed.scheme, ParsedScheme::Http { .. })
             && (key != format!("{}/{}", parsed.base_uri, parsed.rel_key)
                 || !parsed
@@ -524,11 +630,15 @@ impl OpenDalObjectStore {
             .header(reqwest::header::RANGE, format!("bytes=-{limit}"));
         let context = format!("HTTP suffix GET failed for '{}'", redact_uri(key));
         let t0 = fastant::Instant::now();
-        let (response, mut read) =
-            send_admitted(req, &context, true, transient_direct_status, || {
-                self.direct_read_permit(key, limit as u64)
-            })
-            .await?;
+        let (response, mut read) = send_admitted_for_host(
+            &self.host,
+            req,
+            &context,
+            true,
+            transient_direct_status,
+            || self.direct_read_permit(key, limit as u64),
+        )
+        .await?;
         let (length, span) = match response.status().as_u16() {
             206 => {
                 let reply = http_range::RangeReply::parse(response.headers())?;
@@ -575,11 +685,15 @@ impl OpenDalObjectStore {
                 .fetch_add(end - start, Ordering::Relaxed);
         }
         let context = format!("HTTP GET failed for '{}'", redact_uri(url));
-        let (response, mut read) =
-            send_admitted(req, &context, true, transient_direct_status, || {
-                self.direct_read_permit(url, range.map_or(0, |(start, end)| end - start))
-            })
-            .await?;
+        let (response, mut read) = send_admitted_for_host(
+            &self.host,
+            req,
+            &context,
+            true,
+            transient_direct_status,
+            || self.direct_read_permit(url, range.map_or(0, |(start, end)| end - start)),
+        )
+        .await?;
         if !response.status().is_success() {
             return Err(map_http_status_error(response.status(), "GET", url));
         }
@@ -601,22 +715,24 @@ impl ObjectStore for OpenDalObjectStore {
 
     fn authorize_read(&self, key: &str) -> exn::Result<(), IoError> {
         self.credentials.location_policy().check_read_path(key)?;
-        self.credentials.lookup_location_now(key)?;
+        self.credentials.lookup_location_for_host(&self.host, key)?;
         Ok(())
     }
 
     fn authorize_read_async<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<(), IoError>> {
         Box::pin(async move {
             self.credentials.location_policy().check_read_path(key)?;
-            self.credentials.lookup_location_now_async(key).await?;
+            self.credentials
+                .lookup_location_for_host_async(&self.host, key)
+                .await?;
             Ok(())
         })
     }
 
     fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
         self.credentials.location_policy().check_read_path(key)?;
-        let parsed = parse_location(key)?;
-        let credential = self.credentials.lookup_location_now(key)?;
+        let parsed = parse_location_for_host(&self.host, key)?;
+        let credential = self.credentials.lookup_location_for_host(&self.host, key)?;
         Ok(self.namespace_for_cred(parsed.scheme, credential))
     }
 
@@ -626,14 +742,17 @@ impl ObjectStore for OpenDalObjectStore {
     ) -> BoxFuture<'a, exn::Result<Option<String>, IoError>> {
         Box::pin(async move {
             self.credentials.location_policy().check_read_path(key)?;
-            let parsed = parse_location(key)?;
-            let credential = self.credentials.lookup_location_now_async(key).await?;
+            let parsed = parse_location_for_host(&self.host, key)?;
+            let credential = self
+                .credentials
+                .lookup_location_for_host_async(&self.host, key)
+                .await?;
             Ok(self.namespace_for_cred(parsed.scheme, credential))
         })
     }
 
     fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {
-        let parsed = parse_location(key).ok()?;
+        let parsed = parse_location_for_host(&self.host, key).ok()?;
         if crate::goose_db::has_native_extension(parsed.rel_key.trim_end_matches('/')) {
             return None;
         }

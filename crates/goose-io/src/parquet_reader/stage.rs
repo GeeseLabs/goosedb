@@ -54,6 +54,22 @@ impl ParquetTableSource {
         footer_blobs: &[bytes::Bytes],
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Arc<Self>, IoError> {
+        Self::from_stage_scan_for_host(
+            crate::parquet_reader::ambient_host(),
+            name,
+            scan,
+            footer_blobs,
+            credentials,
+        )
+    }
+
+    pub(crate) fn from_stage_scan_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: &str,
+        scan: ParquetStageScan,
+        footer_blobs: &[bytes::Bytes],
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Arc<Self>, IoError> {
         let physical_schema = scan.physical_schema.into_ir()?;
         let mut hive_fields = Vec::with_capacity(scan.hive_fields.len());
         for f in scan.hive_fields {
@@ -73,8 +89,13 @@ impl ParquetTableSource {
             .iter()
             .find(|f| crate::is_remote_uri(&f.key))
             .map(|f| f.key.as_str());
+        let io = crate::IoGlobalContext::of(&host);
         let object_store: Option<Arc<dyn ObjectStore>> = if let Some(remote) = first_remote {
-            Some(crate::open_store_for_location(remote, credentials.clone())?)
+            Some(crate::opendal_store::open_store_for_location_for_host(
+                Arc::clone(&host),
+                remote,
+                credentials.clone(),
+            )?)
         } else {
             // Local filesystem paths read directly via OS page cache / pread;
             // never duplicate local NVMe bytes into the remote object disk cache.
@@ -181,18 +202,17 @@ impl ParquetTableSource {
                 sizes: HashMap::new(),
                 has_glob_or_dir: false,
             };
-            if let Ok(Some(source)) =
-                listing
-                    .open_shared(name, credentials.clone(), false)
-                    .map(|s| {
-                        Some(s).filter(|source| {
-                            source.physical_schema == physical_schema
-                                && source.schema == schema
-                                && source.visible_schema == visible_schema
-                                && source.keys == keys
-                                && source.hive.per_file_values == hive.per_file_values
-                        })
+            if let Ok(Some(source)) = listing
+                .open_shared_for_host(Arc::clone(&host), name, credentials.clone(), false)
+                .map(|s| {
+                    Some(s).filter(|source| {
+                        source.physical_schema == physical_schema
+                            && source.schema == schema
+                            && source.visible_schema == visible_schema
+                            && source.keys == keys
+                            && source.hive.per_file_values == hive.per_file_values
                     })
+                })
             {
                 return Ok(source);
             }
@@ -210,7 +230,10 @@ impl ParquetTableSource {
         } else {
             ParquetFiles::Lazy(lazy_files)
         };
+        let object_store_opts = ObjectStoreScanOptions::default_for_host(&host);
         Ok(Arc::new(Self {
+            host,
+            io,
             name: name.to_owned(),
             paths,
             keys,
@@ -234,7 +257,7 @@ impl ParquetTableSource {
             },
             total_bytes,
             object_store,
-            object_store_opts: ObjectStoreScanOptions::default(),
+            object_store_opts,
             storage_credentials: credentials,
             hive_partitioning: true,
             revision: None,
@@ -376,9 +399,14 @@ pub(crate) fn validate_physical_hive_consistency(
 
 #[cfg(feature = "test-utils")]
 pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> ParquetTableSource {
+    let host = crate::parquet_reader::ambient_host();
+    let io = crate::IoGlobalContext::of(&host);
+    let object_store_opts = ObjectStoreScanOptions::default_for_host(&host);
     let schema = cached.file_schema.clone();
     let total = cached.total_rows;
     ParquetTableSource {
+        host,
+        io,
         name: "synthetic".to_string(),
         paths: vec![],
         keys: vec!["synthetic.parquet".to_string()],
@@ -396,7 +424,7 @@ pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> Parqu
         },
         total_bytes: 0,
         object_store: None,
-        object_store_opts: Default::default(),
+        object_store_opts,
         storage_credentials: Default::default(),
         hive_partitioning: true,
         revision: None,

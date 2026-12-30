@@ -32,7 +32,7 @@ use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::physical_hive_value;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
-use crate::opendal_store::open_store_for_location;
+use crate::opendal_store::open_store_for_location_for_host;
 use crate::text_source::PhysicalHiveValues;
 use crate::text_source::SCHEMA_INFER_SAMPLE_BYTES;
 use crate::text_source::SCHEMA_SAMPLE_FILES;
@@ -40,13 +40,15 @@ use crate::text_source::TextFileEntry;
 use crate::text_source::TextFormat;
 use crate::text_source::TextScanOptions;
 use crate::text_source::infer::SampleField;
-use crate::text_source::options::read_byte_range;
+use crate::text_source::options::read_byte_range_in;
 use crate::text_source::sample;
 use crate::text_stream::TextCompression;
 
 /// Infers the columns of a dataset from a few of its files, and returns the names each of those
 /// files stores.
 pub(crate) fn sample_dataset(
+    host: &goose_ir::GlobalContext,
+    io: &Arc<crate::IoGlobalContext>,
     files: &mut [TextFileEntry],
     store: Option<&Arc<dyn ObjectStore>>,
     format: TextFormat,
@@ -58,8 +60,14 @@ pub(crate) fn sample_dataset(
     let mut file_schemas = Vec::with_capacity(samples);
     for (n, index) in sampled_indices(files.len()).enumerate() {
         let entry = &mut files[index];
-        let Some(schema) =
-            sample::sample_file(entry, store, format, options, byte_budget, samples)?
+        let Some(schema) = sample::sample_file(
+            (host, io),
+            entry,
+            store,
+            format,
+            options,
+            (byte_budget, samples),
+        )?
         else {
             continue;
         };
@@ -118,7 +126,8 @@ pub(crate) fn sample_text_layout(
         Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    sample_text_layout_from_expanded(location, &expanded, format, options, credentials)
+    let host = crate::text_source::ambient_host();
+    sample_text_layout_from_expanded(&host, location, &expanded, format, options, credentials)
 }
 
 /// Samples an explicit list of already-discovered dataset keys relative to `location`, without
@@ -140,24 +149,28 @@ pub(crate) fn sample_text_layout_from_keys(
             scan_root: Some(location.to_owned()),
         })
         .collect();
-    sample_text_layout_from_expanded(location, &expanded, format, options, credentials)
+    let host = crate::text_source::ambient_host();
+    sample_text_layout_from_expanded(&host, location, &expanded, format, options, credentials)
 }
 
 fn sample_text_layout_from_expanded(
+    host: &Arc<goose_ir::GlobalContext>,
     location: &str,
     expanded: &[ExpandedFile],
     format: TextFormat,
     mut options: TextScanOptions,
     credentials: &StorageCredentials,
 ) -> exn::Result<Option<SampledTextLayout>, IoError> {
+    let io = crate::IoGlobalContext::of(host);
     let store = is_remote_uri(location)
-        .then(|| open_store_for_location(location, credentials.clone()))
+        .then(|| open_store_for_location_for_host(Arc::clone(host), location, credentials.clone()))
         .transpose()?;
     let mut files: Vec<TextFileEntry> = expanded
         .iter()
         .map(|file| TextFileEntry::new(&file.uri, format))
         .collect();
-    let (fields, file_schemas) = sample_dataset(&mut files, store.as_ref(), format, &mut options)?;
+    let (fields, file_schemas) =
+        sample_dataset(host, &io, &mut files, store.as_ref(), format, &mut options)?;
     if fields.is_empty() {
         let hive = discover_text_hive(expanded, &Schema::empty(), &options.column_types)?;
         if hive.partition_columns.is_empty() {
@@ -289,6 +302,7 @@ pub(crate) fn resolve_file_len(
 }
 
 pub(crate) fn resolve_compression(
+    io: &crate::IoGlobalContext,
     entry: &TextFileEntry,
     store: Option<&Arc<dyn ObjectStore>>,
 ) -> exn::Result<TextCompression, IoError> {
@@ -298,7 +312,7 @@ pub(crate) fn resolve_compression(
     let (_, mut compression) = TextCompression::location(&entry.key);
     if compression == TextCompression::None {
         let len = resolve_file_len(entry, store)?;
-        let header = read_byte_range(&entry.key, store, 0, len.min(4) as usize)?;
+        let header = read_byte_range_in(io, &entry.key, store, 0, len.min(4) as usize)?;
         compression = TextCompression::detect(&header);
     }
     let _ = entry.compression.set(compression);
