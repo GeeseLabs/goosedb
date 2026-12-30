@@ -344,13 +344,11 @@ impl RowVector {
     /// conservatively understate what the buffer will free.
     pub fn exclusive_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>() + self.columns.capacity() * size_of::<Vector>();
-        for column in &self.columns {
-            column.visit_backing_classified(true, &mut |_, size, exclusive| {
-                if exclusive {
-                    bytes = bytes.saturating_add(size);
-                }
-            });
-        }
+        self.visit_allocations_classified(|_, size, exclusive| {
+            if exclusive {
+                bytes = bytes.saturating_add(size);
+            }
+        });
         bytes
     }
 
@@ -388,33 +386,28 @@ impl RowVector {
     /// Computes the logical byte footprint of this batch's live rows without charging unreferenced
     /// capacity from shared parent slabs.
     pub fn logical_byte_size(&self) -> usize {
-        fn vector_logical_bytes(v: &Vector) -> usize {
-            match v {
-                Vector::Constant(c) => {
-                    16 + match c.value() {
-                        ScalarValue::Utf8(s) => s.len(),
-                        ScalarValue::Binary(b) => b.len(),
-                        ScalarValue::Variant(v) => v.as_bytes().len(),
-                        _ => 16,
-                    }
-                }
-                Vector::Dictionary(d) => {
-                    if d.values.len() <= d.indices.len() {
-                        d.indices.len() * 4
-                            + d.nulls.as_ref().map_or(0, |b| b.len().div_ceil(8))
-                            + vector_logical_bytes(&d.values.to_vector())
-                    } else {
-                        v.decoded_bytes()
-                    }
-                }
-                Vector::Flat(_) => v.decoded_bytes(),
-            }
+        let selection = self.selection.as_ref().filter(|s| !s.is_all_selected());
+        let mask_bytes = selection.map_or(0, |s| s.len().div_ceil(8));
+        let rows = self.active_rows();
+        if rows == 0 {
+            return mask_bytes;
         }
-        let sel_bytes = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.bitmap())
-            .map_or(0, |b| b.len().div_ceil(8));
-        sel_bytes + self.columns.iter().map(vector_logical_bytes).sum::<usize>()
+        let vector_logical_bytes = |v: &Vector| match v {
+            Vector::Constant(c) => {
+                16 + match c.value() {
+                    ScalarValue::Utf8(s) => s.len(),
+                    ScalarValue::Binary(b) => b.len(),
+                    ScalarValue::Variant(v) => v.as_bytes().len(),
+                    _ => 16,
+                }
+            }
+            Vector::Dictionary(d) if d.values.len() <= rows => {
+                rows * size_of::<u32>()
+                    + d.nulls.as_ref().map_or(0, |_| rows.div_ceil(8))
+                    + d.values.to_vector().decoded_bytes()
+            }
+            _ => v.decoded_bytes_for(0..self.num_rows, selection, rows),
+        };
+        mask_bytes + self.columns.iter().map(vector_logical_bytes).sum::<usize>()
     }
 }

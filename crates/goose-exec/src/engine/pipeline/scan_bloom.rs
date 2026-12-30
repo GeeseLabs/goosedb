@@ -42,44 +42,7 @@ pub(crate) fn runtime_filter_from_scan_key_set(
     field: &goose_ir::Field,
     set: &goose_ir::ScanKeySet,
 ) -> Option<RuntimeFilter> {
-    if matches!(field.data_type, DataType::Int32 | DataType::Int64) {
-        return Some(RuntimeFilter::from_exchange_keys(field, set));
-    }
-    if !matches!(
-        field.data_type,
-        DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(..)
-    ) {
-        return None;
-    }
-    let span = set.max.abs_diff(set.base);
-    let capacity = (set.words.len() as u64).saturating_mul(64);
-    let is_bloom = set.is_bloom || span >= capacity;
-    let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
-    let domain = if is_bloom {
-        capacity
-    } else {
-        span.saturating_add(1).min(capacity)
-    };
-    let density = occupied as f64 / domain.max(1) as f64;
-    let (bitset, sel) = if is_bloom {
-        (None, density.powi(3))
-    } else {
-        (Some(set.words.clone().into()), density)
-    };
-    let mut rf = RuntimeFilter::from_int_domain(
-        &field.name,
-        &field.data_type,
-        set.base,
-        set.max,
-        bitset,
-        sel,
-    )?;
-    if is_bloom && let RuntimeFilterKind::Int { membership, .. } = &mut rf.kind {
-        *membership = goose_vector::IntMembership::Bloom(Arc::new(BloomFilter::from_blocks(
-            set.words.clone(),
-        )));
-    }
-    Some(rf)
+    RuntimeFilter::try_from_exchange_keys(field, set)
 }
 
 /// Converts a single-column `Utf8` [`StageScanBloom`] with bounds into a native
@@ -91,7 +54,7 @@ pub(crate) fn utf8_runtime_filter_from_scan_bloom(
     if bloom.is_empty {
         return Some(RuntimeFilter::empty_for_type(&field.name, &field.data_type));
     }
-    if field.data_type != DataType::Utf8 || bloom.words.is_empty() {
+    if field.data_type != DataType::Utf8 || !bloom.words.len().is_power_of_two() {
         return None;
     }
     let (min, max) = bloom.utf8_bounds.as_ref()?;
