@@ -602,4 +602,23 @@ mod simulated {
         assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
         assert!(stream.next().is_none());
     }
+
+    #[test]
+    fn explicit_host_simulated_stream_runs_without_ambient_enter() {
+        let (_runtime, context) = simulation(31);
+        let (plan, catalog) = large_table();
+        let config = ExecutionConfig::for_host(&context)
+            .with_num_drivers(2)
+            .with_batch_size(ROWS);
+        let pool = MemoryPool::for_host(192 * 1024, Arc::clone(&context));
+        let empty = HashMap::new();
+        let ctx = ExecutionContext::local(&config, &empty).with_memory_pool(pool.clone());
+        let mut stream = LocalStreamContext::capture(&ctx)
+            .unwrap()
+            .open(plan, catalog)
+            .unwrap();
+        assert!(stream.next().unwrap().is_ok());
+        stream.cancel_handle().cancel();
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

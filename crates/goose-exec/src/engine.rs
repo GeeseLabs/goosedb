@@ -45,7 +45,6 @@ pub(crate) use context::ExchangeStreamOverride;
 pub use context::ExecutionContext;
 pub(crate) use context::LocalFlowScope;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use context::ProfileStart;
 pub(crate) use context::RemoteSinkAbortCleanup;
 pub(crate) use context::SinkStagingCleanup;
@@ -256,7 +255,6 @@ fn root_streams_through_pipeline(plan: &PhysicalPlan) -> bool {
 /// Convenience helper that executes a `PhysicalPlan::Sink` and returns the committed
 /// [`SinkCommitInfo`] alongside [`ExecutionProfile`].
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn execute_sink_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,

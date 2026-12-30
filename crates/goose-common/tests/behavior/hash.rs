@@ -33,19 +33,32 @@ fn simulated_tables_hash_by_seed_and_keep_their_hasher() {
         let context = GlobalContext::isolated()
             .simulation(SimRuntime::from_seed(seed))
             .build();
-        let _entered = context.enter();
-        let table: TableSet<u64> = (0..64).collect();
+        let state = TableHashState::for_host(&context);
+        let mut table = TableSet::with_hasher(state);
+        table.extend(0..64_u64);
         let order: Vec<_> = table.iter().copied().collect();
-        (TableHashState::default().hash_one(42_u64), order, table)
+        // Default TableHashState stays deterministic and ignores ambient thread-local simulation.
+        {
+            let _entered = context.enter();
+            assert_eq!(
+                TableHashState::default().hash_one(42_u64),
+                TableHashBuilder.hash_one(42_u64)
+            );
+        }
+        (state.hash_one(42_u64), order, table)
     };
     let (first, order, table) = digest(9);
     let (second, replay, _) = digest(9);
     assert_eq!(first, second);
     assert_eq!(order, replay);
     assert_ne!(first, digest(10).0);
-    // The table was built under the simulation and is probed outside it.
+    // The table was built for the simulation host and is probed outside it.
     assert!((0..64).all(|key| table.contains(&key)));
     assert_eq!(table.iter().copied().collect::<Vec<_>>(), order);
+    assert_eq!(
+        TableHashState::default().hash_one(42_u64),
+        TableHashState::with_seed(0).hash_one(42_u64)
+    );
     assert_eq!(
         TableHashState::default().hash_one(42_u64),
         TableHashBuilder.hash_one(42_u64)
