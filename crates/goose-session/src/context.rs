@@ -635,7 +635,6 @@ impl SessionContext {
     }
 
     /// Forks a planning session that ignores cached offline filter samples.
-    #[doc(hidden)]
     pub fn fork_for_inspection(&self) -> Self {
         let mut session = self.fork();
         session.filter_samples = Arc::default();
@@ -644,7 +643,6 @@ impl SessionContext {
 
     /// Forks a catalog for binding that may execute a data-dependent subquery.
     /// Its drivers participate in the request's scan, timeout and cancellation scopes.
-    #[doc(hidden)]
     pub fn fork_for_discovery(&self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let mut session = self.fork();
         session.execution = self.execution.clone();
@@ -661,7 +659,6 @@ impl SessionContext {
     /// Forks a session for executing a pre-bound direct DML statement outside the catalog lock,
     /// preserving any statement-scoped `adhoc_sources` (table functions, URI scans, time-travel
     /// scans, and metadata tables) created during binding.
-    #[doc(hidden)]
     pub fn fork_for_direct_execution(
         &self,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,

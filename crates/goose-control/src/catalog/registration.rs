@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::discover_parquet_files;
 use goose_io::iceberg::metadata::is_iceberg_table_dir;
@@ -393,27 +394,37 @@ impl ControlCatalog {
                 Default::default(),
             )
             .map_err(ControlError::from_io)?;
-        let goose = source
-            .as_any()
-            .downcast_ref::<goose_io::GooseTableSource>()
-            .ok_or_else(|| ControlError::internal("Expected GooseTableSource"))?;
+        let goose_vector::source::TableStorage::Goose(keys) = source.storage() else {
+            exn::bail!(ControlError::internal("Expected GooseTableSource"));
+        };
+        let keys = keys.to_vec();
+        let options = source
+            .append_options()
+            .map_err(ControlError::from_io)?
+            .unwrap_or_default();
         Ok(Self::register_goose_source(
             &mut self.state.write(),
             name,
             location,
-            Arc::clone(&source),
-            goose,
+            source,
+            keys,
+            options,
             credentials,
             revision,
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "registration helper passes typed table metadata into the state write lock"
+    )]
     fn register_goose_source(
         state: &mut CatalogState,
         name: String,
         location: &str,
-        source_arc: Arc<dyn goose_io::TableSource>,
-        source: &goose_io::GooseTableSource,
+        source: Arc<dyn goose_io::TableSource>,
+        keys: Vec<String>,
+        options: goose_ir::SinkOptions,
         credentials: goose_io::credentials::StorageCredentials,
         revision: Option<String>,
     ) -> TableRecord {
@@ -421,18 +432,17 @@ impl ControlCatalog {
             name.clone(),
             TableKind::Goose,
             location.to_owned(),
-            source.keys().to_vec(),
+            keys,
             Registration::Goose { credentials },
             source.schema(),
         )
-        .with_source_stats(source);
+        .with_source_stats(source.as_ref());
         if let Some(revision) = revision {
             record.revision = revision;
         }
-        let options = source.write_options().to_sink_options();
         state.session.register_table_with_sink_target(
             &name,
-            source_arc,
+            source,
             Some(goose_sql::SinkTableTarget {
                 path: location.to_owned(),
                 format: SinkFormat::Goose,

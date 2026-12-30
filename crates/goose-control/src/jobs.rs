@@ -91,7 +91,7 @@ pub use self::types::JobState;
 pub use self::types::JobStoreTier;
 pub(crate) use self::types::QueryInclude;
 use self::types::ResultMode;
-pub use self::types::SessionNamespace;
+pub(crate) use self::types::SessionNamespace;
 pub(crate) use self::types::SubmissionOptions;
 pub use self::types::default_max_concurrent_jobs;
 pub use self::types::default_max_input_bytes;

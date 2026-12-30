@@ -504,7 +504,6 @@ impl SessionContext {
     }
 
     /// Report physical publications even when a later catalog refresh fails.
-    #[doc(hidden)]
     pub fn track_storage_commits<T>(
         &mut self,
         run: impl FnOnce(&mut Self) -> T,
@@ -790,15 +789,18 @@ impl SessionContext {
 
 pub(super) fn goose_sink_target(
     path: String,
-    source: &goose_io::GooseTableSource,
-) -> SinkTableTarget {
-    let options = source.write_options().to_sink_options();
-    SinkTableTarget {
+    source: &dyn TableSource,
+) -> exn::Result<SinkTableTarget, DataFrameError> {
+    let options = source
+        .append_options()
+        .map_err(DataFrameError::from_io)?
+        .unwrap_or_default();
+    Ok(SinkTableTarget {
         path,
         format: SinkFormat::Goose,
         partition_by: Vec::new(),
         options,
-    }
+    })
 }
 
 pub(super) fn infer_storage_ownership(

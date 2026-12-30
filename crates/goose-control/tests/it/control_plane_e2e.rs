@@ -969,11 +969,9 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
             .and_then(|s| s.parse().ok())
             .unwrap();
         workers[preferred_idx].stop();
-        let req = JobRequest {
-            idempotency_key: Some("once".into()),
-            result_mode: stream.then(|| "stream_arrow".into()),
-            ..JobRequest::sql(sql)
-        };
+        let mut req = JobRequest::sql(sql);
+        req.idempotency_key = Some("once".into());
+        req.result_mode = stream.then(|| "stream_arrow".into());
         let submitted = control.jobs.submit(control.clone(), req).unwrap();
         if stream {
             goose_io::io_runtime().block_on(async {

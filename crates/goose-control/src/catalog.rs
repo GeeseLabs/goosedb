@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
-use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::LogicalPlan;
@@ -100,8 +99,10 @@ impl CatalogState {
             stamp.location.clone()
         } else if let Some(path) = self.session.registered_table_location(name) {
             path.to_owned()
-        } else if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
-            iceberg.table_location().to_owned()
+        } else if let goose_vector::source::TableStorage::Iceberg { location, .. } =
+            source.storage()
+        {
+            location.to_owned()
         } else {
             "memory://".into()
         };

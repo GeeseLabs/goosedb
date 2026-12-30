@@ -308,16 +308,13 @@ impl SessionContext {
                 .read()
                 .get(name)
                 .map_or_else(|| table.source.clone(), |(_, src)| src.clone());
-            let source = reader.as_any();
-            let files = source
-                .downcast_ref::<goose_io::ParquetTableSource>()
-                .map(goose_io::ParquetTableSource::keys)
-                .or_else(|| {
-                    source
-                        .downcast_ref::<goose_io::TextTableSource>()
-                        .map(goose_io::TextTableSource::keys)
-                })
-                .unwrap_or_default();
+            let files = match reader.storage() {
+                goose_vector::source::TableStorage::Parquet { keys, .. }
+                | goose_vector::source::TableStorage::Csv(keys)
+                | goose_vector::source::TableStorage::Tsv(keys)
+                | goose_vector::source::TableStorage::Jsonl(keys) => keys,
+                _ => &[],
+            };
             for path in table.locations.iter().chain(files) {
                 if super::location_within_directory(path, target)
                     || super::location_within_directory(target, path)

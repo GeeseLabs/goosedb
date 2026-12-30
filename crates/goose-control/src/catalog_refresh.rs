@@ -451,9 +451,12 @@ impl ControlCatalog {
                 .catalog()
                 .iter()
                 .filter_map(|(name, source)| {
-                    source
-                        .as_any()
-                        .downcast_ref::<goose_io::GooseTableSource>()?;
+                    if !matches!(
+                        source.storage(),
+                        goose_vector::source::TableStorage::Goose(_)
+                    ) {
+                        return None;
+                    }
                     let location = state.session.registered_table_location(name)?;
                     if replaced == Some(name) || !affected(location) {
                         return None;

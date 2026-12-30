@@ -322,9 +322,12 @@ impl SessionContext {
         let _context = self.enter_context();
         if let Some(target) = self.registered_target(name)
             && target.format == SinkFormat::Iceberg
-            && self
-                .registered_source(name)
-                .is_some_and(|src| !src.as_any().is::<IcebergTableSource>())
+            && self.registered_source(name).is_some_and(|src| {
+                !matches!(
+                    src.storage(),
+                    goose_vector::source::TableStorage::Iceberg { .. }
+                )
+            })
         {
             return Ok(Some(target.path.clone()));
         }
@@ -564,15 +567,11 @@ impl SessionContext {
                 }
                 if let Some(src) = self.registered_source(scan_name) {
                     return self.registered_target(scan_name).is_some()
-                        && src
-                            .as_any()
-                            .downcast_ref::<IcebergTableSource>()
-                            .is_some_and(|ice| {
-                                goose_io::same_storage_location(
-                                    ice.table_location(),
-                                    &target_loc_for_match,
-                                )
-                            });
+                        && matches!(
+                            src.storage(),
+                            goose_vector::source::TableStorage::Iceberg { location, .. }
+                                if goose_io::same_storage_location(location, &target_loc_for_match)
+                        );
                 }
                 self.runtime_mount_for_table(scan_name).is_some()
                     && self
