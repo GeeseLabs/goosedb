@@ -1075,6 +1075,7 @@ dependencies = [
  "datasketches",
  "exn",
  "fastant",
+ "goose-format",
  "goose-function",
  "goose-ir",
  "goose-vector",
