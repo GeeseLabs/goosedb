@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cache sizing settings, hints, and runtime statistics for [`super::CachingObjectStore`].
+//! Cache sizing settings, hints, and runtime statistics for [`crate::caching::CachingObjectStore`].
 
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -31,8 +31,8 @@ use cache2::StorageOptions;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::instance_storage;
 use crate::IoError;
+use crate::caching::instance_storage;
 use crate::spill::governor::SpillCapacityPolicy;
 use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
@@ -241,7 +241,7 @@ impl CacheSettings {
         self.configs_at(self.cache_dir.as_deref(), parallelism)
     }
 
-    pub(super) fn configs_at(
+    pub(crate) fn configs_at(
         &self,
         dir: Option<&Path>,
         parallelism: usize,

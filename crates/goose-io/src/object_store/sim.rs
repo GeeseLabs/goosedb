@@ -31,15 +31,15 @@ use parking_lot::RwLock;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 
-use super::BoxFuture;
-use super::ByteRange;
-use super::CoalesceOptions;
-use super::JoinAllResults;
-use super::ObjectStore;
-use super::ObjectStoreMetrics;
-use super::prepare_coalesced_requests;
-use super::reassemble_span_into_outputs;
 use crate::IoError;
+use crate::object_store::BoxFuture;
+use crate::object_store::ByteRange;
+use crate::object_store::CoalesceOptions;
+use crate::object_store::JoinAllResults;
+use crate::object_store::ObjectStore;
+use crate::object_store::ObjectStoreMetrics;
+use crate::object_store::prepare_coalesced_requests;
+use crate::object_store::reassemble_span_into_outputs;
 use crate::pread::PreadFile;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;

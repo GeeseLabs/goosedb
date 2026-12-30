@@ -22,30 +22,30 @@ use bytes::Bytes;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
-use super::AVRO_MAGIC;
-use super::MAX_DECOMPRESSED_BLOCK_BYTES;
-use super::MAX_EXPANDED_SCHEMA_NODES;
-use super::MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK;
-use super::SYNC_MARKER_LEN;
-use super::schema::AvroCodec;
-use super::schema::AvroFileHeader;
-use super::schema::AvroType;
-use super::schema::ByteCursor;
-use super::schema::parse_avro_schema;
 use crate::CachedObjectReader;
 use crate::IoError;
+use crate::avro_source::AVRO_MAGIC;
+use crate::avro_source::MAX_DECOMPRESSED_BLOCK_BYTES;
+use crate::avro_source::MAX_EXPANDED_SCHEMA_NODES;
+use crate::avro_source::MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK;
+use crate::avro_source::SYNC_MARKER_LEN;
+use crate::avro_source::schema::AvroCodec;
+use crate::avro_source::schema::AvroFileHeader;
+use crate::avro_source::schema::AvroType;
+use crate::avro_source::schema::ByteCursor;
+use crate::avro_source::schema::parse_avro_schema;
 
-pub(super) struct RangeCursor<'a> {
-    pub(super) reader: &'a CachedObjectReader,
-    pub(super) pos: u64,
-    pub(super) end: u64,
-    pub(super) prefetch: usize,
-    pub(super) base: u64,
-    pub(super) buf: Bytes,
+pub(crate) struct RangeCursor<'a> {
+    pub(crate) reader: &'a CachedObjectReader,
+    pub(crate) pos: u64,
+    pub(crate) end: u64,
+    pub(crate) prefetch: usize,
+    pub(crate) base: u64,
+    pub(crate) buf: Bytes,
 }
 
 impl<'a> RangeCursor<'a> {
-    pub(super) fn new(reader: &'a CachedObjectReader, pos: u64, end: u64, prefetch: usize) -> Self {
+    pub(crate) fn new(reader: &'a CachedObjectReader, pos: u64, end: u64, prefetch: usize) -> Self {
         Self {
             reader,
             pos,
@@ -56,11 +56,11 @@ impl<'a> RangeCursor<'a> {
         }
     }
 
-    pub(super) fn remaining(&self) -> u64 {
+    pub(crate) fn remaining(&self) -> u64 {
         self.end - self.pos
     }
 
-    pub(super) fn skip(&mut self, len: usize) -> exn::Result<(), IoError> {
+    pub(crate) fn skip(&mut self, len: usize) -> exn::Result<(), IoError> {
         if len as u64 > self.remaining() {
             exn::bail!(IoError::data_corruption("Unexpected end of Avro input"));
         }
@@ -68,7 +68,7 @@ impl<'a> RangeCursor<'a> {
         Ok(())
     }
 
-    pub(super) fn peek(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
+    pub(crate) fn peek(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
         if len as u64 > self.remaining() {
             exn::bail!(IoError::data_corruption("Unexpected end of Avro input"));
         }
@@ -81,13 +81,13 @@ impl<'a> RangeCursor<'a> {
         Ok(self.buf.slice(start..start + len))
     }
 
-    pub(super) fn read_exact(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
+    pub(crate) fn read_exact(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
         let bytes = self.peek(len)?;
         self.pos += len as u64;
         Ok(bytes)
     }
 
-    pub(super) fn read_long(&mut self) -> exn::Result<i64, IoError> {
+    pub(crate) fn read_long(&mut self) -> exn::Result<i64, IoError> {
         let data = self.peek(self.remaining().min(10) as usize)?;
         let mut cur = ByteCursor::new(&data);
         let value = cur.read_long()?;
@@ -95,14 +95,14 @@ impl<'a> RangeCursor<'a> {
         Ok(value)
     }
 
-    pub(super) fn read_len(&mut self) -> exn::Result<usize, IoError> {
+    pub(crate) fn read_len(&mut self) -> exn::Result<usize, IoError> {
         let n = self.read_long()?;
         usize::try_from(n).map_err(|_| {
             IoError::data_corruption(format!("Negative or oversized Avro length: {n}")).into()
         })
     }
 
-    pub(super) fn block_header(&mut self) -> exn::Result<(u64, usize), IoError> {
+    pub(crate) fn block_header(&mut self) -> exn::Result<(u64, usize), IoError> {
         let count = self.read_long()?;
         if count < 0 {
             exn::bail!(IoError::data_corruption(format!(
@@ -119,7 +119,7 @@ impl<'a> RangeCursor<'a> {
     }
 }
 
-pub(super) fn parse_ocf_header(cur: &mut RangeCursor<'_>) -> exn::Result<AvroFileHeader, IoError> {
+pub(crate) fn parse_ocf_header(cur: &mut RangeCursor<'_>) -> exn::Result<AvroFileHeader, IoError> {
     let magic = cur.read_exact(4)?;
     if magic.as_ref() != AVRO_MAGIC {
         exn::bail!(IoError::data_corruption(
@@ -202,7 +202,7 @@ pub(super) fn parse_ocf_header(cur: &mut RangeCursor<'_>) -> exn::Result<AvroFil
     })
 }
 
-pub(super) fn decompress_block<'a>(
+pub(crate) fn decompress_block<'a>(
     codec: &AvroCodec,
     compressed: &'a [u8],
 ) -> exn::Result<Cow<'a, [u8]>, IoError> {
@@ -421,7 +421,7 @@ fn decode_json_value(
     })
 }
 
-pub(super) fn decode_scalar(
+pub(crate) fn decode_scalar(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
     target_dt: &DataType,

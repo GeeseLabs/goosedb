@@ -35,19 +35,19 @@ use parquet::schema::types::ColumnPath;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::EncoderProfile;
-use super::MAX_DATA_PAGE_BYTES;
-use super::MAX_DICTIONARY_PAGE_BYTES;
-use super::MIN_DATA_PAGE_BYTES;
-use super::MORSEL_ALIGNMENT;
-use super::PROBE_BYTES;
-use super::SAMPLE_BYTES;
-use super::SAMPLE_ROWS;
 use crate::IoError;
+use crate::adaptive_encoder::EncoderProfile;
+use crate::adaptive_encoder::MAX_DATA_PAGE_BYTES;
+use crate::adaptive_encoder::MAX_DICTIONARY_PAGE_BYTES;
+use crate::adaptive_encoder::MIN_DATA_PAGE_BYTES;
+use crate::adaptive_encoder::MORSEL_ALIGNMENT;
+use crate::adaptive_encoder::PROBE_BYTES;
+use crate::adaptive_encoder::SAMPLE_BYTES;
+use crate::adaptive_encoder::SAMPLE_ROWS;
 
 pub(crate) mod encoder_profile_serde {
     #[derive(serde::Serialize, serde::Deserialize)]
-    #[serde(remote = "super::EncoderProfile")]
+    #[serde(remote = "crate::adaptive_encoder::EncoderProfile")]
     pub(crate) enum EncoderProfileDef {
         FastQuery,
         Balanced,
@@ -55,7 +55,7 @@ pub(crate) mod encoder_profile_serde {
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(
-        profile: &super::EncoderProfile,
+        profile: &crate::adaptive_encoder::EncoderProfile,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         EncoderProfileDef::serialize(profile, serializer)
@@ -63,7 +63,7 @@ pub(crate) mod encoder_profile_serde {
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<super::EncoderProfile, D::Error> {
+    ) -> Result<crate::adaptive_encoder::EncoderProfile, D::Error> {
         EncoderProfileDef::deserialize(deserializer)
     }
 }
@@ -209,7 +209,7 @@ pub struct ColumnProfile {
 
 // Select one bounded prefix across batch boundaries, even when the first input
 // alone is larger than the window.
-pub(super) fn sample_rows(batches: &[RowVector]) -> usize {
+pub(crate) fn sample_rows(batches: &[RowVector]) -> usize {
     let mut rows = 0;
     let mut remaining = SAMPLE_BYTES;
     for batch in batches {
@@ -228,7 +228,7 @@ pub(super) fn sample_rows(batches: &[RowVector]) -> usize {
     rows
 }
 
-pub(super) fn measure(
+pub(crate) fn measure(
     batches: &[RowVector],
     rows: usize,
     index: usize,
@@ -429,7 +429,7 @@ impl ParquetEncodePlan {
     }
 }
 
-pub(super) fn group_rows(config: &AdaptiveEncoderConfig, row_bytes: u64, widest: u64) -> usize {
+pub(crate) fn group_rows(config: &AdaptiveEncoderConfig, row_bytes: u64, widest: u64) -> usize {
     if let Some(rows) = config.row_group_rows_override {
         return rows.max(1);
     }
@@ -539,14 +539,14 @@ pub fn plan_parquet_encoding(
     })
 }
 
-pub(super) fn parse_codec_override(value: &str) -> exn::Result<Option<String>, IoError> {
+pub(crate) fn parse_codec_override(value: &str) -> exn::Result<Option<String>, IoError> {
     if value.trim().eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     Ok(Some(parse_compression_spec(value)?.1))
 }
 
-pub(super) fn column_encoding(
+pub(crate) fn column_encoding(
     name: &str,
     ty: &DataType,
     value: &str,
@@ -618,7 +618,7 @@ pub(crate) fn parse_compression_spec(spec: &str) -> exn::Result<(Compression, St
     }
 }
 
-pub(super) fn parse_encoding_spec(spec: &str) -> exn::Result<Encoding, IoError> {
+pub(crate) fn parse_encoding_spec(spec: &str) -> exn::Result<Encoding, IoError> {
     match spec.trim().to_ascii_uppercase().as_str() {
         "PLAIN" => Ok(Encoding::PLAIN),
         "DELTA_BINARY_PACKED" => Ok(Encoding::DELTA_BINARY_PACKED),

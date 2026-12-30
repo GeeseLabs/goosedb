@@ -27,16 +27,16 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
-use super::ARROW_EXTENSION_NAME_KEY;
-use super::ARROW_FLAG_NULLABLE;
-use super::ArrowArray;
-use super::ArrowArrayStream;
-use super::ArrowSchema;
-use super::ERRNO_EINVAL;
-use super::ERRNO_EIO;
-use super::VARIANT_EXTENSION_NAME;
-use super::catch_ffi_panic;
 use crate::IoError;
+use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
+use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
+use crate::arrow_ffi::ArrowArray;
+use crate::arrow_ffi::ArrowArrayStream;
+use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::ERRNO_EINVAL;
+use crate::arrow_ffi::ERRNO_EIO;
+use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
+use crate::arrow_ffi::catch_ffi_panic;
 
 /// A descriptor owns its payload, pointer tables and child descriptors together.
 /// Dropping the boxed slice invokes each child's own release callback.

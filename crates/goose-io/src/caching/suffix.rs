@@ -19,9 +19,9 @@ use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
 
-use super::CachingObjectStore;
 use crate::ByteRange;
 use crate::IoError;
+use crate::caching::CachingObjectStore;
 use crate::object_store::ObjectReadMetadata;
 
 // The suffix can start in the middle of a hot page. Its own record identifies
@@ -112,7 +112,7 @@ impl CachingObjectStore {
         Ok((current == Some(metadata)).then(|| (metadata, Bytes::copy_from_slice(bytes))))
     }
 
-    pub(super) async fn read_suffix(
+    pub(crate) async fn read_suffix(
         &self,
         key: &str,
         max_bytes: usize,

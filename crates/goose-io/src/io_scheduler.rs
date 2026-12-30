@@ -31,18 +31,18 @@ pub(crate) mod test_internal {
     }
 
     pub struct HostTransfer {
-        pub(super) _slot: asyncband::semaphore::OwnedSemaphorePermit,
-        pub(super) weighted: super::WeightedIoPermit<'static>,
-        pub(super) _read_limits: [Vec<super::WeightedIoPermit<'static>>; 2],
+        pub(crate) _slot: asyncband::semaphore::OwnedSemaphorePermit,
+        pub(crate) weighted: crate::io_scheduler::WeightedIoPermit<'static>,
+        pub(crate) _read_limits: [Vec<crate::io_scheduler::WeightedIoPermit<'static>>; 2],
     }
 
     // Opaque third-party stores may forward one already-admitted logical read to this backend.
     // The first physical HTTP attempt takes ownership of that credit, so releasing its body
     // also releases the real host slot. Subsequent attempts compete with other tenants.
     pub struct AdmittedRead {
-        pub(super) queue: std::sync::Arc<super::WeightedIoLimiter>,
-        pub(super) credit: parking_lot::Mutex<Option<HostTransfer>>,
-        pub(super) children: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(crate) queue: std::sync::Arc<crate::io_scheduler::WeightedIoLimiter>,
+        pub(crate) credit: parking_lot::Mutex<Option<HostTransfer>>,
+        pub(crate) children: std::sync::Arc<asyncband::semaphore::Semaphore>,
     }
 }
 pub(crate) use test_internal::AdmittedRead;

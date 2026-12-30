@@ -27,11 +27,11 @@ use reqsign_core::Context;
 use reqsign_core::HttpSend;
 use reqsign_core::StaticEnv;
 
-use super::chain::Chain;
-use super::chain::Contexts;
-use super::chain::Resolver;
-use super::chain::Source;
 use crate::IoError;
+use crate::aws_credentials::chain::Chain;
+use crate::aws_credentials::chain::Contexts;
+use crate::aws_credentials::chain::Resolver;
+use crate::aws_credentials::chain::Source;
 use crate::object_store::BoxFuture;
 use crate::object_store::ObjectStore;
 
@@ -112,7 +112,7 @@ impl opendal::HttpTransport for Receiver {
         Ok(response
             .header("Content-Length", len)
             .body(opendal::HttpBody::new(
-                super::transport::SavedBody(Some(data.into())),
+                crate::aws_credentials::transport::SavedBody(Some(data.into())),
                 Some(len as u64),
             ))
             .unwrap())

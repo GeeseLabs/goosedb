@@ -18,9 +18,9 @@ use goose_vector::RowVector;
 use goose_vector::SinkMemoryReservation;
 use goose_vector::SinkMemoryReservations;
 
-use super::AdaptiveParquetWriter;
-use super::WriterState;
 use crate::IoError;
+use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::WriterState;
 
 /// Charge shared by the query and container pools, independently held by each part through
 /// final footer creation and remote upload. Bounds retained engine payload and encoder inputs.

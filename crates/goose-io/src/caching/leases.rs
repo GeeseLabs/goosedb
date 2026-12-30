@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Single-flight fill coordination, version leases, lazy disk-tier opening, and disk-error
-//! circuit breaking for [`super::CachingObjectStore`].
+//! circuit breaking for [`crate::caching::CachingObjectStore`].
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -102,14 +102,14 @@ pub enum RefillMode {
 
 /// Upper bound on cached version leases. Each lease costs roughly a path plus 64 bytes, so the
 /// cap keeps the map near a few MiB while covering tables with tens of thousands of files.
-pub(super) const MAX_VERSION_LEASES: usize = 32_768;
-pub(super) const MAX_LEASE_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_VERSION_LEASES: usize = 32_768;
+pub(crate) const MAX_LEASE_PATH_BYTES: usize = 4096;
 
-pub(super) struct LeaseProbe {
-    pub(super) key: LeaseKey,
-    pub(super) ttl: Duration,
-    pub(super) sampled: Instant,
-    pub(super) generation: u64,
+pub(crate) struct LeaseProbe {
+    pub(crate) key: LeaseKey,
+    pub(crate) ttl: Duration,
+    pub(crate) sampled: Instant,
+    pub(crate) generation: u64,
 }
 
 /// Drops the older half of live leases so a working set larger than the cap keeps reusing its
@@ -137,12 +137,12 @@ pub(crate) fn evict_oldest_half(entries: &mut HashMap<LeaseKey, VersionLease>) {
 }
 
 #[derive(Default)]
-pub(super) struct VersionLeases {
-    pub(super) entries: HashMap<LeaseKey, VersionLease>,
-    pub(super) generation: u64,
+pub(crate) struct VersionLeases {
+    pub(crate) entries: HashMap<LeaseKey, VersionLease>,
+    pub(crate) generation: u64,
 }
 
-pub(super) fn invalidation_location(key: &str) -> String {
+pub(crate) fn invalidation_location(key: &str) -> String {
     if crate::is_remote_uri(key) {
         let uri = crate::canonicalize_remote_uri(key).unwrap_or_else(|_| key.to_owned());
         crate::redact_uri(&uri)
@@ -152,14 +152,14 @@ pub(super) fn invalidation_location(key: &str) -> String {
 }
 
 pub struct LazyTier {
-    pub(super) read_admission_fallbacks: AtomicU64,
-    pub(super) path: PathBuf,
+    pub(crate) read_admission_fallbacks: AtomicU64,
+    pub(crate) path: PathBuf,
     pub config: CacheConfig,
-    pub(super) persisted: asyncband::once::OnceCell<bool>,
-    pub(super) device: OnceLock<crate::local_io::Device>,
+    pub(crate) persisted: asyncband::once::OnceCell<bool>,
+    pub(crate) device: OnceLock<crate::local_io::Device>,
     pub opened: OnceLock<(Cache, crate::local_io::IoMemoryCharge)>,
     pub opening: Arc<asyncband::mutex::Mutex<()>>,
-    pub(super) closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
 }
 
 async fn open_cache(path: PathBuf, config: CacheConfig) -> exn::Result<Cache, IoError> {
@@ -283,8 +283,8 @@ impl LazyTier {
     }
 }
 
-pub(super) const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
-pub(super) const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+pub(crate) const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 
 struct CircuitBreakerState {
     consecutive_failures: u32,
@@ -421,7 +421,7 @@ impl CacheCircuitBreaker {
     }
 }
 
-pub(super) fn probe_device_id(dir: &Path) -> u64 {
+pub(crate) fn probe_device_id(dir: &Path) -> u64 {
     for candidate in dir.ancestors() {
         let target = if candidate.as_os_str().is_empty() {
             Path::new(".")

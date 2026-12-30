@@ -18,12 +18,12 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use super::CUSTOM_STAGE_SCAN;
-use super::STAGE_HEADER_LEN;
-use super::stage_scan_header;
 use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::format_spi::validate_driver_name;
+use crate::stage_scan::CUSTOM_STAGE_SCAN;
+use crate::stage_scan::STAGE_HEADER_LEN;
+use crate::stage_scan::stage_scan_header;
 
 const MAX_CUSTOM_DRIVER_NAME_LEN: usize = 64;
 pub const MAX_CUSTOM_LOCATION_LEN: usize = 16 * 1024;

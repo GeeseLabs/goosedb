@@ -359,8 +359,8 @@ pub(crate) mod test_internal {
     /// buffers, or memory-backed (`tmpfs`/`ramfs`) spill pages.
     #[derive(Default)]
     pub struct IoMemoryCharge {
-        pub(super) budget: Option<goose_vector::ContainerMemory>,
-        pub(super) bytes: usize,
+        pub(crate) budget: Option<goose_vector::ContainerMemory>,
+        pub(crate) bytes: usize,
     }
 }
 pub(crate) use test_internal::IoMemoryCharge;

@@ -38,7 +38,7 @@ const FILESYSTEMS: &[&str] = &["ext4", "xfs", "btrfs", "f2fs"];
 
 /// Picks the largest mounted instance storage volume and returns the cache directory on it.
 /// The choice depends on volume sizes but never on free space, so it is stable across restarts.
-pub(super) fn detect(probe: &dyn SpillVolumeProbe) -> Option<PathBuf> {
+pub(crate) fn detect(probe: &dyn SpillVolumeProbe) -> Option<PathBuf> {
     let host = GlobalContext::current();
     let mounts = host.read_host_to_string("/proc/self/mountinfo").ok()?;
     mounts
