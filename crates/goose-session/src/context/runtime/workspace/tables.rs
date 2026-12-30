@@ -28,11 +28,11 @@ use goose_io::workspace::TableSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
 
-use super::ExternalTable;
-use super::SessionContext;
 use crate::DataFrameError;
+use crate::context::runtime::workspace::ExternalTable;
+use crate::context::runtime::workspace::SessionContext;
 
-pub(super) fn validate_format(format: &TableFormatSpec) -> exn::Result<(), DataFrameError> {
+pub(crate) fn validate_format(format: &TableFormatSpec) -> exn::Result<(), DataFrameError> {
     if let TableFormatSpec::Csv {
         delimiter: Some(c), ..
     } = format
@@ -55,7 +55,7 @@ pub(super) fn validate_format(format: &TableFormatSpec) -> exn::Result<(), DataF
 }
 
 impl SessionContext {
-    pub(super) fn bind_external(
+    pub(crate) fn bind_external(
         &self,
         name: &str,
         table: &TableSpec,
@@ -66,7 +66,7 @@ impl SessionContext {
             .uri
             .as_ref()
             .iter()
-            .map(|uri| super::location(uri, posture))
+            .map(|uri| crate::context::runtime::workspace::location(uri, posture))
             .collect::<exn::Result<Vec<_>, _>>()?;
         let mut credentials =
             StorageCredentials::default().with_location_policy(self.location_policy().clone());
@@ -80,7 +80,7 @@ impl SessionContext {
                 exn::bail!(IoError::access_denied("External table access denied"));
             }
             if let Some(auth) = table.auth.as_deref().filter(|a| *a != "none") {
-                let mount = super::Binding {
+                let mount = crate::context::runtime::workspace::Binding {
                     spec,
                     posture,
                     policy: self.location_policy(),

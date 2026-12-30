@@ -32,7 +32,7 @@ fn encode_sql_scan_param(raw: &str) -> String {
     out
 }
 
-pub(in crate::context) fn encode_table_function_uri(
+pub(crate) fn encode_table_function_uri(
     spec: &goose_sql::TableFunctionSpec,
 ) -> exn::Result<String, goose_io::IoError> {
     use std::fmt::Write;
@@ -196,7 +196,7 @@ pub(in crate::context) fn encode_table_function_uri(
 }
 
 #[cfg(feature = "test-utils")]
-pub(super) fn scan_uri_key(
+pub(crate) fn scan_uri_key(
     format: &str,
     location: &str,
     options: &BTreeMap<String, String>,
@@ -234,7 +234,7 @@ fn push_scan_param(out: &mut String, value: &str) {
     }
 }
 
-pub(super) fn parse_custom_scan_query(
+pub(crate) fn parse_custom_scan_query(
     query: &str,
 ) -> exn::Result<(String, BTreeMap<String, String>), goose_io::IoError> {
     let mut options = BTreeMap::new();
@@ -260,7 +260,7 @@ pub(super) fn parse_custom_scan_query(
     Ok((location, options))
 }
 
-pub(super) fn percent_decode_scan_param(raw: &str) -> exn::Result<String, goose_io::IoError> {
+pub(crate) fn percent_decode_scan_param(raw: &str) -> exn::Result<String, goose_io::IoError> {
     goose_io::percent::decode_strict(raw, &[]).map_err(|error| {
         let message = match error {
             goose_io::percent::PercentDecodeError::InvalidUtf8 => "Scan parameter is not UTF-8",
@@ -270,20 +270,20 @@ pub(super) fn percent_decode_scan_param(raw: &str) -> exn::Result<String, goose_
     })
 }
 
-pub(super) struct ScanUriOptions {
-    pub(super) uri: String,
-    pub(super) table: Option<String>,
-    pub(super) metadata_table: Option<String>,
-    pub(super) snapshot_id: Option<i64>,
-    pub(super) as_of_timestamp_ms: Option<i64>,
-    pub(super) branch: Option<String>,
-    pub(super) tag: Option<String>,
-    pub(super) from_snapshot_id: Option<i64>,
-    pub(super) to_snapshot_id: Option<i64>,
-    pub(super) text_options: goose_io::TextScanOptions,
+pub(crate) struct ScanUriOptions {
+    pub(crate) uri: String,
+    pub(crate) table: Option<String>,
+    pub(crate) metadata_table: Option<String>,
+    pub(crate) snapshot_id: Option<i64>,
+    pub(crate) as_of_timestamp_ms: Option<i64>,
+    pub(crate) branch: Option<String>,
+    pub(crate) tag: Option<String>,
+    pub(crate) from_snapshot_id: Option<i64>,
+    pub(crate) to_snapshot_id: Option<i64>,
+    pub(crate) text_options: goose_io::TextScanOptions,
 }
 
-pub(super) fn parse_scan_uri_options(
+pub(crate) fn parse_scan_uri_options(
     kind: &str,
     query: &str,
     canonical_name: &str,

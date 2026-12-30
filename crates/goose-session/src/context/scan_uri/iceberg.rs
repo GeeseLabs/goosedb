@@ -21,12 +21,12 @@ use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::TableSource;
 
-use super::codec::ScanUriOptions;
-use super::codec::percent_decode_scan_param;
 use crate::context::SessionContext;
+use crate::context::scan_uri::codec::ScanUriOptions;
+use crate::context::scan_uri::codec::percent_decode_scan_param;
 
 impl SessionContext {
-    pub(super) fn open_iceberg_snapshot_scan(
+    pub(crate) fn open_iceberg_snapshot_scan(
         &self,
         canonical_name: &str,
         params: &ScanUriOptions,
@@ -68,7 +68,7 @@ impl SessionContext {
         })
     }
 
-    pub(super) fn open_iceberg_metadata_scan(
+    pub(crate) fn open_iceberg_metadata_scan(
         &self,
         canonical_name: &str,
         kind: &str,
@@ -139,7 +139,7 @@ impl SessionContext {
         )
     }
 
-    pub(super) fn open_iceberg_diff_scan(
+    pub(crate) fn open_iceberg_diff_scan(
         &self,
         canonical_name: &str,
         params: &ScanUriOptions,
@@ -194,7 +194,7 @@ impl SessionContext {
         )?))
     }
 
-    pub(super) fn open_iceberg_time_travel_scan(
+    pub(crate) fn open_iceberg_time_travel_scan(
         &self,
         canonical_name: &str,
         uri: &str,
@@ -218,7 +218,7 @@ impl SessionContext {
     }
 }
 
-pub(super) fn open_sample_scan(
+pub(crate) fn open_sample_scan(
     name: &str,
     kind: &str,
     query: &str,

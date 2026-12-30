@@ -20,7 +20,7 @@ use goose_io::workspace::AuthSpec;
 use goose_io::workspace::WorkspaceSpec;
 
 /// Delegated grants belong to the resource and are resolved with the current caller.
-pub(super) fn attach(
+pub(crate) fn attach(
     kind: &str,
     uri: &str,
     props: &mut BTreeMap<String, String>,
@@ -47,9 +47,9 @@ pub(super) fn attach(
             scope,
         } => {
             if kind != "iceberg_rest"
-                && scope
-                    .as_ref()
-                    .is_some_and(|root| !super::super::location_within_directory(root, uri))
+                && scope.as_ref().is_some_and(|root| {
+                    !crate::context::runtime::location_within_directory(root, uri)
+                })
             {
                 exn::bail!(IoError::access_denied("Invalid delegated storage scope"));
             }

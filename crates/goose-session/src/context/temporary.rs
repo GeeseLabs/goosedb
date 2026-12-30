@@ -24,7 +24,7 @@ use goose_ir::SinkSpec;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
 
-use super::SessionContext;
+use crate::context::SessionContext;
 use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 
@@ -50,7 +50,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn write_temp_table(
+    pub(crate) fn write_temp_table(
         &mut self,
         name: &str,
         schema: Schema,
@@ -204,7 +204,7 @@ impl SessionContext {
         ))
     }
 
-    pub(super) fn execute_temp_input(
+    pub(crate) fn execute_temp_input(
         &mut self,
         plan: LogicalPlan,
         spec: &SinkSpec,

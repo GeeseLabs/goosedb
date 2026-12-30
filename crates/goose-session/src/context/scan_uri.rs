@@ -19,17 +19,17 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(in crate::context) use codec::encode_table_function_uri;
+pub(crate) use codec::encode_table_function_uri;
 use goose_io::BuiltinFileFormat;
 use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 
-use super::SessionContext;
+use crate::context::SessionContext;
 use crate::error::DataFrameError;
 
 const MAX_ADHOC_SOURCES: usize = 64;
 
-pub(in crate::context) fn cache_adhoc_source(
+pub(crate) fn cache_adhoc_source(
     cache: &mut HashMap<String, Arc<dyn TableSource>>,
     name: &str,
     source: Arc<dyn TableSource>,
@@ -79,7 +79,7 @@ impl SessionContext {
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         let _context = self.enter_context();
-        if super::is_builtin_metadata_table(name) {
+        if crate::context::is_builtin_metadata_table(name) {
             return Ok(None);
         }
         let is_scan_fn = name.starts_with("goose_scan://");
@@ -172,7 +172,7 @@ impl SessionContext {
         self.register_format_with_options(name, format, location, &BTreeMap::new())
     }
 
-    pub(super) fn register_format_with_options(
+    pub(crate) fn register_format_with_options(
         &mut self,
         name: impl Into<String>,
         format: &str,
@@ -187,7 +187,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn resolve_adhoc_uri_source_checked(
+    pub(crate) fn resolve_adhoc_uri_source_checked(
         &self,
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
@@ -231,7 +231,7 @@ impl SessionContext {
         Ok(Some(source))
     }
 
-    pub(super) fn resolve_adhoc_uri_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    pub(crate) fn resolve_adhoc_uri_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         self.resolve_adhoc_uri_source_checked(name).ok().flatten()
     }
 
@@ -269,7 +269,7 @@ impl SessionContext {
             .unwrap_or(source))
     }
 
-    pub(super) fn statement_reader(
+    pub(crate) fn statement_reader(
         &self,
         name: &str,
         source: Arc<dyn TableSource>,
@@ -346,7 +346,7 @@ impl SessionContext {
                     &mount.source,
                     self.mount_credentials(mount, &mount.source)?,
                 )?;
-                let id = super::runtime::directory_table_id(namespace, table);
+                let id = crate::context::runtime::directory_table_id(namespace, table);
                 catalog
                     .load_table(&id.namespace, &id.name)?
                     .filter(|loaded| matches(&loaded.pointer.metadata_location))
