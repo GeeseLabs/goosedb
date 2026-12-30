@@ -48,7 +48,7 @@ use crate::opendal_store::uri::is_local_location;
 use crate::opendal_store::uri::local_path_from_location;
 use crate::opendal_store::uri::map_opendal_error;
 use crate::opendal_store::uri::map_opendal_error_with_context;
-use crate::opendal_store::uri::parse_location;
+use crate::opendal_store::uri::parse_location_for_host;
 use crate::opendal_store::uri::redact_uri;
 use crate::opendal_store::uri::remote_uri_from_key;
 
@@ -158,9 +158,11 @@ impl OpenDalObjectStore {
         exclusive: bool,
     ) -> exn::Result<(), IoError> {
         self.credentials.location_policy().check_read_path(source)?;
-        self.credentials.lookup_location_now_async(source).await?;
-        let src = parse_location(source)?;
-        let dst = parse_location(target)?;
+        self.credentials
+            .lookup_location_for_host_async(&self.host, source)
+            .await?;
+        let src = parse_location_for_host(&self.host, source)?;
+        let dst = parse_location_for_host(&self.host, target)?;
         if src.base_uri != dst.base_uri {
             exn::bail!(IoError::invalid_sql(
                 "Staged object belongs to a different store"
@@ -193,7 +195,7 @@ impl OpenDalObjectStore {
         }
         // Providers without conditional server-side copies stream through one
         // bounded range at a time, retaining the destination precondition.
-        let _invalidate = InvalidateCacheLease::Object(target);
+        let _invalidate = InvalidateCacheLease::Object(&self.io, target);
         let chunk = crate::opendal_store::upload::PART_BYTES;
         let mut writer = self.sink_writer(target, chunk, 1, exclusive).await?;
         let result = async {
@@ -349,7 +351,10 @@ impl OpenDalObjectStore {
         key: &str,
         len: usize,
     ) -> exn::Result<Option<crate::io_scheduler::ObjectIoPermit>, IoError> {
-        let _grant = self.credentials.lookup_location_now_async(key).await?;
+        let _grant = self
+            .credentials
+            .lookup_location_for_host_async(&self.host, key)
+            .await?;
         before_deadline(io_deadline(), self.admit_file(key, len as u64)).await
     }
 
@@ -374,7 +379,10 @@ impl OpenDalObjectStore {
         let staging = format!("{key}.pending");
         self.write_buffer(&staging, bytes).await?;
         self.credentials.location_policy().check_write_path(key)?;
-        let _grant = self.credentials.lookup_location_now_async(key).await?;
+        let _grant = self
+            .credentials
+            .lookup_location_for_host_async(&self.host, key)
+            .await?;
         let _slot = self.admit_file(key, 0).await?;
         let target = local_path_from_location(key)?;
         tokio::fs::rename(local_path_from_location(&staging)?, &target)
@@ -395,7 +403,7 @@ impl OpenDalObjectStore {
         Fut: std::future::Future<Output = exn::Result<T, IoError>>,
     {
         self.check_mutation_path(key)?;
-        let _invalidate = InvalidateCacheLease::Object(key);
+        let _invalidate = InvalidateCacheLease::Object(&self.io, key);
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, bytes).await?;
             let (op, parsed, anonymous_s3) = self
@@ -635,7 +643,7 @@ impl OpenDalObjectStore {
                 ErrorCode::CasConflict | ErrorCode::TableNotFound
             )
         }) {
-            crate::caching::invalidate_process_cache_version(key);
+            crate::caching::invalidate_process_cache_version_in(&self.io, key);
         }
         result
     }
@@ -794,7 +802,7 @@ impl OpenDalObjectStore {
         &self,
         catalog_root: &str,
     ) -> exn::Result<(), IoError> {
-        let parsed = parse_location(catalog_root.trim_end_matches('/'))?;
+        let parsed = parse_location_for_host(&self.host, catalog_root.trim_end_matches('/'))?;
         let ParsedScheme::S3 { bucket } = parsed.scheme else {
             exn::bail!(IoError::invalid_sql(format!(
                 "S3 conditional write verification requires an s3:// catalog root, got '{}'",
@@ -812,7 +820,7 @@ impl OpenDalObjectStore {
         };
         let resolved_cred = self
             .credentials
-            .lookup_enclosing_async(&normalized_root)
+            .lookup_enclosing_async_for_host(&self.host, &normalized_root)
             .await?;
         let grant = resolved_cred.as_deref().map(|(g, _)| g);
         let endpoint = grant_prop(grant, &["s3.endpoint"])
@@ -824,7 +832,7 @@ impl OpenDalObjectStore {
             bucket,
             catalog_root: normalized_root.clone(),
         };
-        let io = crate::IoGlobalContext::current().services.clone();
+        let io = &self.io.services;
         if let Some(cached) = io.s3_probes.lock().get(&cache_key).cloned() {
             return match cached {
                 S3CasProbeOutcome::Supported => Ok(()),
@@ -849,7 +857,7 @@ impl OpenDalObjectStore {
                  refusing writable zero-catalog S3 CAS",
                 redact_uri(&normalized_root)
             );
-            cache_s3_cas_probe_outcome(&io, cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
+            cache_s3_cas_probe_outcome(io, cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
             exn::bail!(IoError::invalid_sql(msg));
         }
 
@@ -910,7 +918,7 @@ impl OpenDalObjectStore {
                     redact_uri(&normalized_root)
                 );
                 cache_s3_cas_probe_outcome(
-                    &io,
+                    io,
                     cache_key,
                     S3CasProbeOutcome::Unsupported(msg.clone()),
                 );
@@ -930,7 +938,7 @@ impl OpenDalObjectStore {
                         redact_uri(&normalized_root)
                     );
                     cache_s3_cas_probe_outcome(
-                        &io,
+                        io,
                         cache_key,
                         S3CasProbeOutcome::Unsupported(msg.clone()),
                     );
@@ -940,7 +948,7 @@ impl OpenDalObjectStore {
             }
         }
 
-        cache_s3_cas_probe_outcome(&io, cache_key, S3CasProbeOutcome::Supported);
+        cache_s3_cas_probe_outcome(io, cache_key, S3CasProbeOutcome::Supported);
         Ok(())
     }
 
@@ -1046,7 +1054,7 @@ impl OpenDalObjectStore {
             .await?;
         let fingerprint = self
             .credentials
-            .lookup_location_now_async(prefix)
+            .lookup_location_for_host_async(&self.host, prefix)
             .await?
             .map(|(_, hash)| hash);
         let directory = format!("{}/", parent.rel_key.trim_end_matches('/'));
@@ -1054,13 +1062,13 @@ impl OpenDalObjectStore {
             let mut names = Vec::with_capacity(batch.len());
             for key in batch {
                 self.credentials.location_policy().check_write_path(key)?;
-                let child = parse_location(key)?;
+                let child = parse_location_for_host(&self.host, key)?;
                 if child.scheme != parent.scheme || !child.rel_key.starts_with(&directory) {
                     exn::bail!(IoError::access_denied("Shuffle cleanup key outside job"));
                 }
                 if self
                     .credentials
-                    .lookup_location_now_async(key)
+                    .lookup_location_for_host_async(&self.host, key)
                     .await?
                     .map(|(_, hash)| hash)
                     == fingerprint
@@ -1092,7 +1100,10 @@ impl OpenDalObjectStore {
         self.credentials
             .location_policy()
             .check_write_path(prefix)?;
-        let _grant = self.credentials.lookup_location_now_async(prefix).await?;
+        let _grant = self
+            .credentials
+            .lookup_location_for_host_async(&self.host, prefix)
+            .await?;
         let _slot = self.admit_file(prefix, 0).await?;
         match tokio::fs::remove_dir_all(path).await {
             Ok(()) => Ok(()),
@@ -1103,7 +1114,7 @@ impl OpenDalObjectStore {
 
     /// Recursively deletes all objects under `prefix_uri`.
     pub async fn delete_prefix(&self, prefix_uri: &str) -> exn::Result<usize, IoError> {
-        let _invalidate = InvalidateCacheLease::Prefix(prefix_uri);
+        let _invalidate = InvalidateCacheLease::Prefix(&self.io, prefix_uri);
         let entries = match self.list_entries(prefix_uri, true).await {
             Ok(e) => e,
             Err(e) if e.code == ErrorCode::TableNotFound => return Ok(0),
@@ -1127,12 +1138,15 @@ impl OpenDalObjectStore {
         &self,
         prefix_uri: &str,
     ) -> exn::Result<usize, IoError> {
-        let parsed = parse_location(prefix_uri)?;
+        let parsed = parse_location_for_host(&self.host, prefix_uri)?;
         let ParsedScheme::S3 { ref bucket } = parsed.scheme else {
             return Ok(0);
         };
         self.check_mutation_path(prefix_uri)?;
-        let resolved = self.credentials.lookup_enclosing_async(prefix_uri).await?;
+        let resolved = self
+            .credentials
+            .lookup_enclosing_async_for_host(&self.host, prefix_uri)
+            .await?;
         let grant = resolved.as_deref().map(|(g, _)| g);
         let endpoint_policy = grant
             .map(ScopedGrant::endpoint_policy)

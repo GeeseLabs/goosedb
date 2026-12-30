@@ -604,6 +604,15 @@ impl PreadFile {
         Self::open_for_kind(path, true)
     }
 
+    /// Opens a spill file, whose reads may use the device's reserved spill slots,
+    /// bound to an explicit [`crate::IoGlobalContext`].
+    pub fn open_spill_for_context(
+        io: &crate::IoGlobalContext,
+        path: &Path,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_in_context(io, path, FdPool::of(io), true)
+    }
+
     #[cfg(feature = "test-utils")]
     pub(crate) fn open_with_pool(
         path: &Path,
@@ -613,7 +622,7 @@ impl PreadFile {
     }
 
     fn open_for_kind(path: &Path, spill: bool) -> exn::Result<Self, IoError> {
-        let io = crate::IoGlobalContext::current();
+        let io = crate::caching::ambient_io();
         Self::open_in_context(&io, path, FdPool::of(&io), spill)
     }
 

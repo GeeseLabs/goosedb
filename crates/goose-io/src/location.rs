@@ -205,14 +205,36 @@ fn without_text_codec<'a>(name: &'a str, extension: &str) -> &'a str {
     }
 }
 
+fn ambient_host() -> std::sync::Arc<goose_ir::GlobalContext> {
+    crate::caching::ambient_host()
+}
+
+fn ambient_io() -> std::sync::Arc<crate::IoGlobalContext> {
+    crate::IoGlobalContext::of(&ambient_host())
+}
+
 /// Extensions of the data files of a dataset in `format`.
-fn dataset_extensions(format: &str) -> Vec<String> {
+fn dataset_extensions_in(io: &crate::IoGlobalContext, format: &str) -> Vec<String> {
     let format = format.trim().to_ascii_lowercase();
     match format.as_str() {
         "jsonl" | "ndjson" | "json" => vec!["jsonl".into(), "ndjson".into(), "json".into()],
         "parquet" | "goose" | "csv" | "tsv" | "avro" => vec![format],
-        _ => dataset_extensions_from_registry(&crate::IoGlobalContext::current(), &format),
+        _ => dataset_extensions_from_registry(io, &format),
     }
+}
+
+fn builtin_dataset_extensions(format: &str) -> Option<Vec<String>> {
+    let format = format.trim().to_ascii_lowercase();
+    match format.as_str() {
+        "jsonl" | "ndjson" | "json" => Some(vec!["jsonl".into(), "ndjson".into(), "json".into()]),
+        "parquet" | "goose" | "csv" | "tsv" | "avro" => Some(vec![format]),
+        _ => None,
+    }
+}
+
+fn dataset_extensions(format: &str) -> Vec<String> {
+    builtin_dataset_extensions(format)
+        .unwrap_or_else(|| dataset_extensions_in(&ambient_io(), format))
 }
 
 fn dataset_extensions_from_registry(io: &crate::IoGlobalContext, format: &str) -> Vec<String> {
@@ -248,11 +270,22 @@ fn classify_dataset_member(
 }
 
 /// The entries of a dataset directory, each of which its table owns or may sweep.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct DatasetInventory {
+    host: Option<std::sync::Arc<goose_ir::GlobalContext>>,
     root: String,
     files: Vec<String>,
     dirs: Vec<String>,
+}
+
+impl std::fmt::Debug for DatasetInventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatasetInventory")
+            .field("root", &self.root)
+            .field("files", &self.files)
+            .field("dirs", &self.dirs)
+            .finish()
+    }
 }
 
 impl DatasetInventory {
@@ -263,25 +296,42 @@ impl DatasetInventory {
         format: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::validate_for_host(&ambient_host(), location, format, credentials)
+    }
+
+    pub(crate) fn validate_for_host(
+        host: &std::sync::Arc<goose_ir::GlobalContext>,
+        location: &str,
+        format: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let policy = credentials.location_policy();
         policy.check_read_path(location)?;
         policy.check_write_path(location)?;
-        let extensions = dataset_extensions(format);
-        if crate::is_remote_uri(location) {
-            Self::validate_remote(location, &extensions, credentials)
+        let io = crate::IoGlobalContext::of(host);
+        let extensions = dataset_extensions_in(&io, format);
+        let mut inv = if crate::is_remote_uri(location) {
+            Self::validate_remote(host, location, &extensions, credentials)?
         } else {
-            Self::validate_local(location, &extensions, credentials)
-        }
+            Self::validate_local(&io, location, &extensions, credentials)?
+        };
+        inv.host = Some(std::sync::Arc::clone(host));
+        Ok(inv)
     }
 
     fn validate_remote(
+        host: &std::sync::Arc<goose_ir::GlobalContext>,
         location: &str,
         extensions: &[String],
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let root = String::from(StorageLocation::parse(location)?);
         let prefix = format!("{root}/");
-        let store = crate::OpenDalObjectStore::from_uri(&root, credentials.clone())?;
+        let store = crate::OpenDalObjectStore::from_uri_for_host(
+            std::sync::Arc::clone(host),
+            &root,
+            credentials.clone(),
+        )?;
         let mut inventory = Self {
             root: root.clone(),
             ..Self::default()
@@ -322,6 +372,7 @@ impl DatasetInventory {
     }
 
     fn validate_local(
+        io: &crate::IoGlobalContext,
         location: &str,
         extensions: &[String],
         credentials: &StorageCredentials,
@@ -351,7 +402,9 @@ impl DatasetInventory {
         }
         let mut pending = vec![path.clone()];
         while let Some(dir) = pending.pop() {
-            for entry in crate::local_io::read_dir(&dir).map_err(|e| local_access_error(&dir, e))? {
+            for entry in
+                crate::local_io::read_dir_in(io, &dir).map_err(|e| local_access_error(&dir, e))?
+            {
                 let entry = entry.map_err(|e| local_access_error(&dir, e))?;
                 let child = entry.path();
                 let kind = entry
@@ -428,11 +481,17 @@ impl DatasetInventory {
         mut self,
         credentials: &StorageCredentials,
     ) -> exn::Result<usize, IoError> {
+        let host = self.host.take().unwrap_or_else(ambient_host);
+        let io = crate::IoGlobalContext::of(&host);
         if crate::is_remote_uri(&self.root) {
-            let store = crate::OpenDalObjectStore::from_uri(&self.root, credentials.clone())?;
+            let store = crate::OpenDalObjectStore::from_uri_for_host(
+                host,
+                &self.root,
+                credentials.clone(),
+            )?;
             crate::sink::lock::delete_remote_objects(&store, &self.files, false)?;
         } else if !self.root.is_empty() {
-            delete_location_files(&self.files, credentials)?;
+            delete_location_files_for_host(&host, &self.files, credentials)?;
             self.dirs.push(self.root.clone());
             // A child path is longer than its parent.
             self.dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
@@ -451,7 +510,7 @@ impl DatasetInventory {
                     _ => {}
                 }
             }
-            invalidate_local_snapshots(&self.root);
+            invalidate_local_snapshots_in(&io, &self.root);
         }
         Ok(self.files.len())
     }
@@ -888,6 +947,16 @@ pub fn purge_dataset_directory_with_outcome(
     source: &dyn TableSource,
     credentials: &StorageCredentials,
 ) -> exn::Result<PurgeOutcome, IoError> {
+    purge_dataset_directory_with_outcome_for_host(&ambient_host(), location, source, credentials)
+}
+
+fn purge_dataset_directory_with_outcome_for_host(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
+    location: &str,
+    source: &dyn TableSource,
+    credentials: &StorageCredentials,
+) -> exn::Result<PurgeOutcome, IoError> {
+    let io = crate::IoGlobalContext::of(host);
     let policy = credentials.location_policy();
     policy.check_read_path(location)?;
     policy.check_write_path(location)?;
@@ -912,7 +981,7 @@ pub fn purge_dataset_directory_with_outcome(
             keys.iter()
                 .map(|key| storage_key(key))
                 .collect::<exn::Result<HashSet<_>, _>>()?,
-            dataset_extensions(storage.format_name()),
+            dataset_extensions_in(&io, storage.format_name()),
             !matches!(storage, TableStorage::Goose(_)),
         ),
         TableStorage::Iceberg { .. } => (
@@ -981,7 +1050,11 @@ pub fn purge_dataset_directory_with_outcome(
         Ok(())
     };
     if remote {
-        let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
+        let store = crate::OpenDalObjectStore::from_uri_for_host(
+            std::sync::Arc::clone(host),
+            location,
+            credentials.clone(),
+        )?;
         let uri = root.clone();
         for entry in crate::run_io(async move { store.list_entries(&uri, true).await })? {
             check(entry.uri, entry.is_dir, entry.content_length)?;
@@ -989,7 +1062,9 @@ pub fn purge_dataset_directory_with_outcome(
     } else {
         let mut pending = vec![Path::new(&root).to_owned()];
         while let Some(dir) = pending.pop() {
-            for entry in crate::local_io::read_dir(&dir).map_err(|e| local_access_error(&dir, e))? {
+            for entry in
+                crate::local_io::read_dir_in(&io, &dir).map_err(|e| local_access_error(&dir, e))?
+            {
                 let entry = entry.map_err(|e| local_access_error(&dir, e))?;
                 let path = entry.path();
                 let kind = entry
@@ -1022,7 +1097,7 @@ pub fn purge_dataset_directory_with_outcome(
     if files.is_empty() || (require_all_files && !expected.iter().all(|k| files.contains(k))) {
         exn::bail!(unowned());
     }
-    delete_location_files(&files, credentials)?;
+    delete_location_files_for_host(host, &files, credentials)?;
     if !remote {
         // Sort deepest directories first so child sidecar dirs (e.g. `_temporary/0`) are removed
         // before their parents.
@@ -1030,7 +1105,7 @@ pub fn purge_dataset_directory_with_outcome(
         for dir in dirs.iter().chain([&root]) {
             std::fs::remove_dir(dir).map_err(|e| local_access_error(Path::new(dir), e))?;
         }
-        invalidate_local_snapshots(location);
+        invalidate_local_snapshots_in(&io, location);
     }
     Ok(PurgeOutcome::Purged {
         files_deleted: files.len(),
@@ -1087,10 +1162,22 @@ pub fn delete_location_directory(
     location: &str,
     credentials: &crate::credentials::StorageCredentials,
 ) -> exn::Result<(), crate::IoError> {
-    delete_location_directory_with(location, credentials, invalidate_local_snapshots)
+    delete_location_directory_for_host(&ambient_host(), location, credentials)
+}
+
+pub fn delete_location_directory_for_host(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
+    location: &str,
+    credentials: &crate::credentials::StorageCredentials,
+) -> exn::Result<(), crate::IoError> {
+    let io = crate::IoGlobalContext::of(host);
+    delete_location_directory_with(host, location, credentials, |loc| {
+        invalidate_local_snapshots_in(&io, loc);
+    })
 }
 
 fn delete_location_directory_with(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
     location: &str,
     credentials: &crate::credentials::StorageCredentials,
     invalidate: impl FnOnce(&str),
@@ -1099,7 +1186,11 @@ fn delete_location_directory_with(
         return Ok(());
     }
     if crate::is_remote_uri(location) {
-        let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
+        let store = crate::OpenDalObjectStore::from_uri_for_host(
+            std::sync::Arc::clone(host),
+            location,
+            credentials.clone(),
+        )?;
         let loc = location.to_owned();
         crate::run_io(async move { store.delete_prefix(&loc).await })?;
         return Ok(());
@@ -1121,10 +1212,22 @@ pub fn delete_location_files(
     paths: &[String],
     credentials: &crate::credentials::StorageCredentials,
 ) -> exn::Result<(), crate::IoError> {
-    delete_location_files_with(paths, credentials, invalidate_local_snapshots)
+    delete_location_files_for_host(&ambient_host(), paths, credentials)
+}
+
+pub fn delete_location_files_for_host(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
+    paths: &[String],
+    credentials: &crate::credentials::StorageCredentials,
+) -> exn::Result<(), crate::IoError> {
+    let io = crate::IoGlobalContext::of(host);
+    delete_location_files_with(host, paths, credentials, |loc| {
+        invalidate_local_snapshots_in(&io, loc);
+    })
 }
 
 fn delete_location_files_with(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
     paths: &[String],
     credentials: &crate::credentials::StorageCredentials,
     mut invalidate: impl FnMut(&str),
@@ -1136,7 +1239,8 @@ fn delete_location_files_with(
         }
         if crate::is_remote_uri(loc) {
             if remote_store.is_none() {
-                remote_store = Some(crate::OpenDalObjectStore::from_uri(
+                remote_store = Some(crate::OpenDalObjectStore::from_uri_for_host(
+                    std::sync::Arc::clone(host),
                     loc,
                     credentials.clone(),
                 )?);
@@ -1167,7 +1271,7 @@ fn delete_location_files_with(
 }
 
 pub(crate) fn invalidate_local_snapshots(location: &str) {
-    invalidate_local_snapshots_in(&crate::IoGlobalContext::current(), location);
+    invalidate_local_snapshots_in(&ambient_io(), location);
 }
 
 pub(crate) fn invalidate_local_snapshots_in(io: &crate::IoGlobalContext, location: &str) {

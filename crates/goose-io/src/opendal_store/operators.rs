@@ -47,7 +47,7 @@ use crate::opendal_store::uri::ParsedLocation;
 use crate::opendal_store::uri::ParsedScheme;
 use crate::opendal_store::uri::is_remote_uri;
 use crate::opendal_store::uri::map_opendal_error;
-use crate::opendal_store::uri::parse_location;
+use crate::opendal_store::uri::parse_location_for_host;
 use crate::opendal_store::uri::redact_uri;
 use crate::opendal_store::uri::redact_uri_in_text;
 
@@ -194,21 +194,26 @@ pub(crate) struct OperatorCacheKey {
 }
 
 pub(crate) enum InvalidateCacheLease<'a> {
-    Object(&'a str),
-    Prefix(&'a str),
+    Object(&'a crate::IoGlobalContext, &'a str),
+    Prefix(&'a crate::IoGlobalContext, &'a str),
 }
 
 impl Drop for InvalidateCacheLease<'_> {
     fn drop(&mut self) {
         match self {
-            Self::Object(key) => crate::caching::invalidate_process_cache_version(key),
-            Self::Prefix(key) => crate::caching::invalidate_process_cache_version_prefix(key),
+            Self::Object(io, key) => crate::caching::invalidate_process_cache_version_in(io, key),
+            Self::Prefix(io, key) => {
+                crate::caching::invalidate_process_cache_version_prefix_in(io, key);
+            }
         }
     }
 }
 
-pub(crate) fn read_limit_scope(uri: &str) -> exn::Result<String, IoError> {
-    let scope = parse_location(uri)?.base_uri;
+pub(crate) fn read_limit_scope(
+    host: &goose_ir::GlobalContext,
+    uri: &str,
+) -> exn::Result<String, IoError> {
+    let scope = parse_location_for_host(host, uri)?.base_uri;
     if scope.is_empty() {
         exn::bail!(IoError::invalid_sql(
             "A per-store read limit requires a remote storage location"
@@ -468,7 +473,7 @@ impl OpenDalObjectStore {
         let client = if matches!(scheme, ParsedScheme::Http { .. }) {
             self.http_scan_client()
         } else {
-            crate::IoGlobalContext::current().http_client(endpoint_policy, false)
+            self.io.http_client(endpoint_policy, false)
         };
         Ok(Self::wrap_operators(
             op,
@@ -481,7 +486,7 @@ impl OpenDalObjectStore {
         self.credentials
             .location_policy()
             .check_concrete_read_path(key)?;
-        let parsed = parse_location(key)?;
+        let parsed = parse_location_for_host(&self.host, key)?;
         if self.root_uri.as_deref().is_some_and(crate::is_remote_uri)
             && matches!(parsed.scheme, ParsedScheme::Fs { .. })
         {
@@ -492,7 +497,9 @@ impl OpenDalObjectStore {
         // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
-        let resolved_cred = self.credentials.lookup_enclosing(key)?;
+        let resolved_cred = self
+            .credentials
+            .lookup_enclosing_for_host(&self.host, key)?;
         self.resolve_target_with_cred(
             key,
             parsed,
@@ -510,7 +517,7 @@ impl OpenDalObjectStore {
         self.credentials
             .location_policy()
             .check_concrete_read_path(key)?;
-        let parsed = parse_location(key)?;
+        let parsed = parse_location_for_host(&self.host, key)?;
         if self.root_uri.as_deref().is_some_and(crate::is_remote_uri)
             && matches!(parsed.scheme, ParsedScheme::Fs { .. })
         {
@@ -521,7 +528,10 @@ impl OpenDalObjectStore {
         // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
-        let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
+        let resolved_cred = self
+            .credentials
+            .lookup_enclosing_async_for_host(&self.host, key)
+            .await?;
         self.resolve_target_with_cred(
             key,
             parsed,
@@ -665,7 +675,7 @@ impl OpenDalObjectStore {
         match policy {
             crate::HttpUrlPolicy::BlockMetadataAndLinkLocal => self.client.clone(),
             crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => {
-                crate::IoGlobalContext::current().http_client(policy, true)
+                self.io.http_client(policy, true)
             }
         }
     }
@@ -745,19 +755,42 @@ pub fn open_store_for_location(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    open_store_for_location_for_host(crate::opendal_store::ambient_host(), location, credentials)
+}
+
+pub fn open_store_for_location_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    let io = crate::IoGlobalContext::of(&host);
+    open_store_for_location_with_host_and_io(host, &io, location, credentials)
+}
+
+fn open_store_for_location_with_host_and_io(
+    host: Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
     let replay = credentials.location_policy().replay_off_owner;
-    Ok(crate::caching::wrap_stage_cache(
-        store_backend(location, credentials)?,
+    Ok(crate::caching::wrap_stage_cache_in(
+        io,
+        store_backend_with_host_and_io(host, Arc::clone(io), location, credentials)?,
         replay,
     ))
 }
 
-fn store_backend(
+fn store_backend_with_host_and_io(
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
     if is_remote_uri(location) {
-        Ok(Arc::new(OpenDalObjectStore::from_uri(
+        Ok(Arc::new(OpenDalObjectStore::from_uri_with_host_and_io(
+            host,
+            io,
             location,
             credentials,
         )?))
@@ -773,14 +806,54 @@ pub(crate) fn open_reader_store(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    open_reader_store_for_host(crate::opendal_store::ambient_host(), location, credentials)
+}
+
+pub(crate) fn open_reader_store_for_host(
+    host: Arc<goose_ir::GlobalContext>,
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    let io = crate::IoGlobalContext::of(&host);
+    open_reader_store_with_host_and_io(host, &io, location, credentials)
+}
+
+pub(crate) fn open_reader_store_in(
+    io: &Arc<crate::IoGlobalContext>,
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
     if !is_remote_uri(location) {
         credentials
             .location_policy()
             .local
             .check_path(&crate::local_path_from_location(location)?)?;
-        return store_backend(location, credentials);
+        return Ok(Arc::new(LocalFileStore::with_policy(
+            credentials.location_policy().local.clone(),
+        )));
     }
-    open_store_for_location(location, credentials)
+    open_store_for_location_with_host_and_io(
+        crate::opendal_store::ambient_host(),
+        io,
+        location,
+        credentials,
+    )
+}
+
+fn open_reader_store_with_host_and_io(
+    host: Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    if !is_remote_uri(location) {
+        credentials
+            .location_policy()
+            .local
+            .check_path(&crate::local_path_from_location(location)?)?;
+        return store_backend_with_host_and_io(host, Arc::clone(io), location, credentials);
+    }
+    open_store_for_location_with_host_and_io(host, io, location, credentials)
 }
 
 /// Best-effort remote object cleanup guard that deletes uncommitted uploaded objects on error.

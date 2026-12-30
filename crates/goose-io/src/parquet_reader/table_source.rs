@@ -37,10 +37,10 @@ use crate::parquet_reader::ParquetLocalPrefetcher;
 use crate::parquet_reader::ParquetTableSource;
 use crate::parquet_reader::arm_parquet_prefetch;
 use crate::parquet_reader::indexed_morsel;
-use crate::parquet_reader::open_scan_cursor;
+use crate::parquet_reader::open_scan_cursor_in;
 use crate::parquet_reader::parquet_supports_exact_runtime_filter;
 use crate::parquet_reader::plan_parquet_prefetch;
-use crate::parquet_reader::stream_parquet_or_hive;
+use crate::parquet_reader::stream_parquet_or_hive_in;
 use crate::parquet_reader::tail_morsel;
 use crate::stage_scan::IoStageScanPayload;
 use crate::stage_scan::ParquetStageFile;
@@ -629,7 +629,14 @@ impl TableSource for ParquetTableSource {
         batch_size: usize,
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
-        open_scan_cursor(morsel, None, None, batch_size, max_window_bytes)
+        open_scan_cursor_in(
+            Some(Arc::clone(&self.io)),
+            morsel,
+            None,
+            None,
+            batch_size,
+            max_window_bytes,
+        )
     }
 
     fn read_morsel_streaming(
@@ -639,14 +646,22 @@ impl TableSource for ParquetTableSource {
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        stream_parquet_or_hive(morsel, batch_size, max_window_bytes, on_batch)
+        stream_parquet_or_hive_in(
+            Some(Arc::clone(&self.io)),
+            morsel,
+            batch_size,
+            max_window_bytes,
+            on_batch,
+        )
     }
 
     fn create_local_prefetchers(&self, num_drivers: usize) -> Vec<Box<dyn LocalScanPrefetcher>> {
         if self.object_store.is_some() {
             return Vec::new();
         }
-        LocalUringDriver::acquire_for_files(
+        LocalUringDriver::acquire_for_files_for_host(
+            Arc::clone(&self.host),
+            Arc::clone(&self.io),
             self.files
                 .eager_slice()
                 .iter()
@@ -654,7 +669,12 @@ impl TableSource for ParquetTableSource {
             num_drivers,
         )
         .into_iter()
-        .map(|driver| Box::new(ParquetLocalPrefetcher { driver }) as Box<dyn LocalScanPrefetcher>)
+        .map(|driver| {
+            Box::new(ParquetLocalPrefetcher {
+                driver,
+                io: Arc::clone(&self.io),
+            }) as Box<dyn LocalScanPrefetcher>
+        })
         .collect()
     }
 }

@@ -40,7 +40,15 @@ use crate::io_scheduler::acquire_wire;
 use crate::object_store::IoRequestContext;
 use crate::object_store::Upload;
 
+#[cfg(feature = "test-utils")]
 pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+    retry_after_for_host(&crate::opendal_store::ambient_host(), headers)
+}
+
+pub(crate) fn retry_after_for_host(
+    host: &goose_ir::GlobalContext,
+    headers: &http::HeaderMap,
+) -> Option<Duration> {
     let text = headers
         .get(http::header::RETRY_AFTER)?
         .to_str()
@@ -57,7 +65,7 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
         SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, ts.subsec_nanosecond() as u32))?;
     Some(
         target
-            .duration_since(goose_ir::GlobalContext::current().now_system_time())
+            .duration_since(host.now_system_time())
             .unwrap_or_default(),
     )
 }
@@ -65,6 +73,7 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
 pub(crate) struct ScheduledTransport {
+    host: Arc<goose_ir::GlobalContext>,
     staged_upload: bool,
     staged_cancel: Option<Arc<AtomicBool>>,
     shuffle_observer: Option<goose_vector::source::ShuffleRequestObserver>,
@@ -99,6 +108,7 @@ impl ScheduledTransport {
         expiry: Option<i64>,
     ) -> Self {
         Self {
+            host: Arc::clone(&store.host),
             inner,
             staged_cancel: match &request.upload {
                 Some(Upload::Staged(cancel)) => cancel.clone(),
@@ -325,7 +335,7 @@ impl HttpTransport for ScheduledTransport {
         }
         if self
             .expiry
-            .is_some_and(|expiry| expiry <= crate::credentials::current_epoch_ms())
+            .is_some_and(|expiry| expiry <= crate::credentials::epoch_ms_for(&self.host))
         {
             return Err(opendal::Error::new(
                 opendal::ErrorKind::PermissionDenied,
@@ -400,10 +410,10 @@ impl HttpTransport for ScheduledTransport {
                 self.previous_throttle
                     .store(status, std::sync::atomic::Ordering::Relaxed);
             }
-            let delay = retry_after(response.headers())
+            let delay = retry_after_for_host(&self.host, response.headers())
                 .unwrap_or_default()
                 .max(Duration::from_secs(1));
-            let now = crate::credentials::current_epoch_ms().max(0) as u64;
+            let now = crate::credentials::epoch_ms_for(&self.host).max(0) as u64;
             self.metrics.hedge_cooldown_until_ms.fetch_max(
                 now.saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
                 std::sync::atomic::Ordering::Relaxed,
@@ -417,7 +427,7 @@ impl HttpTransport for ScheduledTransport {
         {
             // Respect a short cooldown without holding a transfer slot. A longer
             // Retry-After would consume the fragment budget across replacements.
-            let delay = retry_after(response.headers()).unwrap_or_default();
+            let delay = retry_after_for_host(&self.host, response.headers()).unwrap_or_default();
             let status = response.status();
             let detail = crate::opendal_store::write_error_detail(response.into_body()).await;
             drop(permit);
@@ -455,7 +465,7 @@ impl HttpTransport for ScheduledTransport {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        if let Some(delay) = retry_after(response.headers())
+        if let Some(delay) = retry_after_for_host(&self.host, response.headers())
             .filter(|_| response.status().is_client_error() || response.status().is_server_error())
         {
             let mut wait = wait.lock();

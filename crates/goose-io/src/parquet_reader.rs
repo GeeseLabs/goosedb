@@ -40,7 +40,9 @@ pub(crate) use alignment::arm_parquet_prefetch;
 pub(crate) use alignment::indexed_morsel;
 pub(crate) use alignment::indexed_morsel_parts;
 pub(crate) use alignment::open_parquet_morsel_cursor;
+#[cfg(feature = "test-utils")]
 pub(crate) use alignment::open_scan_cursor;
+pub(crate) use alignment::open_scan_cursor_in;
 pub(crate) use alignment::parallel_row_group_threshold;
 pub(crate) use alignment::plan_parquet_prefetch;
 pub(crate) use alignment::prefetch_parquet_morsel;
@@ -48,6 +50,7 @@ pub(crate) use alignment::read_parquet_morsel_streaming;
 use alignment::requested_columns;
 pub(crate) use alignment::row_group_stride;
 pub(crate) use alignment::stream_parquet_or_hive;
+pub(crate) use alignment::stream_parquet_or_hive_in;
 use alignment::tail_morsel;
 use alignment::unify_file_schemas;
 pub use cached_file::CachedParquetFile;
@@ -101,7 +104,17 @@ use crate::table_source::ParquetMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
+pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
+    crate::caching::ambient_host()
+}
+
+pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
+    crate::IoGlobalContext::of(&ambient_host())
+}
+
 pub struct ParquetTableSource {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) name: String,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) keys: Vec<String>,
@@ -128,6 +141,14 @@ pub struct ParquetTableSource {
 impl ParquetTableSource {
     /// Opens an in-memory Parquet buffer without touching the local filesystem or disk cache.
     pub fn from_bytes(name: impl Into<String>, bytes: bytes::Bytes) -> exn::Result<Self, IoError> {
+        Self::from_bytes_for_host(ambient_host(), name, bytes)
+    }
+
+    pub fn from_bytes_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        bytes: bytes::Bytes,
+    ) -> exn::Result<Self, IoError> {
         let name = name.into();
         let key = format!("memory://{name}.parquet");
         let store: Arc<dyn ObjectStore> = Arc::new(MemoryBytesStore {
@@ -135,27 +156,40 @@ impl ParquetTableSource {
             data: bytes,
             local_replay: false,
         });
-        Self::open_keys_with_object_store(name, vec![key], store, ObjectStoreScanOptions::default())
+        let opts = ObjectStoreScanOptions::default_for_host(&host);
+        Self::open_keys_with_object_store_for_host(host, name, vec![key], store, opts)
     }
 
     pub fn open(name: impl Into<String>, paths: Vec<PathBuf>) -> exn::Result<Self, IoError> {
+        Self::open_for_host(ambient_host(), name, paths)
+    }
+
+    pub fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        paths: Vec<PathBuf>,
+    ) -> exn::Result<Self, IoError> {
         if paths.is_empty() {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "ParquetTableSource requires at least one file",
             )));
         }
+        let io = crate::IoGlobalContext::of(&host);
         let keys: Vec<String> = paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let mut files = metadata::load_local_files_parallel(&keys, None)?;
+        let mut files = metadata::load_local_files_parallel_for_host(&host, &io, &keys, None)?;
         let total_rows: u64 = files.iter().map(|cf| cf.total_rows).sum();
         let total_bytes: u64 = files.iter().map(|cf| cf.file_size).sum();
         let revision = initial_revision(&files);
         let schema = unify_file_schemas(&mut files)?;
         let partition_layout = footer_partition_layout(&files, &[], None);
+        let object_store_opts = ObjectStoreScanOptions::default_for_host(&host);
 
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             paths,
             keys,
@@ -173,7 +207,7 @@ impl ParquetTableSource {
             },
             total_bytes,
             object_store: None,
-            object_store_opts: ObjectStoreScanOptions::default(),
+            object_store_opts,
             storage_credentials: Default::default(),
             hive_partitioning: true,
             revision,
@@ -194,6 +228,15 @@ impl ParquetTableSource {
         Self::open_locations_with_hive(name, &locations, credentials, true)
     }
 
+    pub fn open_locations_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        locations: Vec<String>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_locations_with_hive_for_host(host, name, &locations, credentials, true)
+    }
+
     /// Open the same listing and reader grants with optional partition discovery.
     pub fn open_locations_with_hive(
         name: impl Into<String>,
@@ -201,8 +244,25 @@ impl ParquetTableSource {
         credentials: crate::credentials::StorageCredentials,
         hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
+        Self::open_locations_with_hive_for_host(
+            ambient_host(),
+            name,
+            locations,
+            credentials,
+            hive_partitioning,
+        )
+    }
+
+    pub fn open_locations_with_hive_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        locations: &[String],
+        credentials: crate::credentials::StorageCredentials,
+        hive_partitioning: bool,
+    ) -> exn::Result<Self, IoError> {
         let listing = ParquetListing::expand(locations, &credentials)?;
-        Self::open_expanded_locations(
+        Self::open_expanded_locations_for_host(
+            host,
             name,
             &listing.files,
             &listing.sizes,
@@ -220,24 +280,48 @@ impl ParquetTableSource {
         has_glob_or_dir: bool,
         hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
+        Self::open_expanded_locations_for_host(
+            ambient_host(),
+            name,
+            expanded,
+            listed_sizes,
+            credentials,
+            has_glob_or_dir,
+            hive_partitioning,
+        )
+    }
+
+    pub(crate) fn open_expanded_locations_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        expanded: &[ExpandedFile],
+        listed_sizes: &HashMap<String, u64>,
+        credentials: crate::credentials::StorageCredentials,
+        has_glob_or_dir: bool,
+        hive_partitioning: bool,
+    ) -> exn::Result<Self, IoError> {
         let any_remote = expanded.iter().any(|e| crate::is_remote_uri(&e.uri));
         if !any_remote && !has_glob_or_dir && !expanded.iter().any(|file| file.uri.contains('=')) {
             let paths = expanded
                 .iter()
                 .map(|e| crate::local_path_from_location(&e.uri))
                 .collect::<exn::Result<Vec<_>, _>>()?;
-            let mut source = Self::open(name, paths)?;
+            let mut source = Self::open_for_host(host, name, paths)?;
             source.hive_partitioning = hive_partitioning;
             source.storage_credentials = credentials;
             return Ok(source);
         }
 
+        let io = crate::IoGlobalContext::of(&host);
         let store: Option<Arc<dyn ObjectStore>> = if any_remote {
-            let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
+            let opendal = Arc::new(crate::OpenDalObjectStore::from_uri_with_host_and_io(
+                Arc::clone(&host),
+                Arc::clone(&io),
                 expanded[0].uri.clone(),
                 credentials.clone(),
             )?);
-            Some(crate::caching::wrap_with_process_cache(
+            Some(crate::caching::wrap_with_process_cache_in(
+                &io,
                 opendal as Arc<dyn ObjectStore>,
             ))
         } else {
@@ -246,18 +330,47 @@ impl ParquetTableSource {
             None
         };
 
-        Self::open_expanded(
+        let opts = ObjectStoreScanOptions::default_for_host(&host);
+        Self::open_expanded_for_host(
+            host,
             name,
             expanded,
             listed_sizes,
             store,
-            Default::default(),
+            opts,
             credentials,
             hive_partitioning,
         )
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn open_expanded(
+        name: impl Into<String>,
+        expanded: &[ExpandedFile],
+        listed_sizes: &HashMap<String, u64>,
+        store: Option<Arc<dyn ObjectStore>>,
+        opts: ObjectStoreScanOptions,
+        credentials: crate::credentials::StorageCredentials,
+        hive_partitioning: bool,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_expanded_for_host(
+            ambient_host(),
+            name,
+            expanded,
+            listed_sizes,
+            store,
+            opts,
+            credentials,
+            hive_partitioning,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwards pre-expanded locations, sizes, store, options, and credentials"
+    )]
+    pub(crate) fn open_expanded_for_host(
+        host: Arc<goose_ir::GlobalContext>,
         name: impl Into<String>,
         expanded: &[ExpandedFile],
         listed_sizes: &HashMap<String, u64>,
@@ -271,13 +384,16 @@ impl ParquetTableSource {
                 "ParquetTableSource requires at least one file",
             )));
         }
+        let io = crate::IoGlobalContext::of(&host);
         // Other partition files may extend the physical schema. For remote Hive discovery,
         // read only the trailer and footer so pruned files never supply data pages.
         let partition_files = if hive_partitioning { expanded } else { &[] };
         let footer_only = store.is_some()
             && !discover_hive_partitions(partition_files, &Schema::empty()).is_empty();
         let mut files = if let Some(store) = store.as_ref() {
-            metadata::load_remote_files(
+            metadata::load_remote_files_for_host(
+                &host,
+                &io,
                 store,
                 expanded.iter().map(|file| file.uri.as_str()),
                 listed_sizes,
@@ -286,7 +402,7 @@ impl ParquetTableSource {
             )?
         } else {
             let local_keys: Vec<String> = expanded.iter().map(|file| file.uri.clone()).collect();
-            metadata::load_local_files_parallel(&local_keys, None)?
+            metadata::load_local_files_parallel_for_host(&host, &io, &local_keys, None)?
         };
         let physical_schema = unify_file_schemas(&mut files)?;
         let discovered = discover_hive_partitions_full(partition_files, &physical_schema);
@@ -332,6 +448,8 @@ impl ParquetTableSource {
         schema.fields.extend(hive.fields.iter().cloned());
         let revision = initial_revision(&files);
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             paths: files.iter().map(|f| f.path.clone()).collect(),
             keys: files.iter().map(|f| f.key.clone()).collect(),
@@ -385,12 +503,25 @@ impl ParquetTableSource {
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
     ) -> exn::Result<Self, IoError> {
+        Self::open_keys_with_object_store_for_host(ambient_host(), name, keys, store, opts)
+    }
+
+    pub fn open_keys_with_object_store_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        keys: Vec<String>,
+        store: Arc<dyn ObjectStore>,
+        opts: ObjectStoreScanOptions,
+    ) -> exn::Result<Self, IoError> {
         if keys.is_empty() {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "ParquetTableSource requires at least one file",
             )));
         }
-        let mut files = metadata::load_remote_files(
+        let io = crate::IoGlobalContext::of(&host);
+        let mut files = metadata::load_remote_files_for_host(
+            &host,
+            &io,
             &store,
             keys.iter().map(String::as_str),
             &HashMap::new(),
@@ -404,6 +535,8 @@ impl ParquetTableSource {
         let schema = unify_file_schemas(&mut files)?;
         let partition_layout = footer_partition_layout(&files, &[], None);
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             paths,
             keys,
@@ -450,6 +583,8 @@ impl ParquetTableSource {
     /// `AsyncPrefetchCoalesced`).
     pub fn with_object_store_options(&self, opts: ObjectStoreScanOptions) -> Self {
         Self {
+            host: Arc::clone(&self.host),
+            io: Arc::clone(&self.io),
             name: self.name.clone(),
             paths: self.paths.clone(),
             keys: self.keys.clone(),
@@ -583,7 +718,9 @@ impl ParquetTableSource {
                     (lf.key.as_str(), lf.known_size)
                 })
                 .collect();
-            metadata::load_remote_files_with_known_sizes(
+            metadata::load_remote_files_with_known_sizes_for_host(
+                &self.host,
+                &self.io,
                 store,
                 entries,
                 &self.object_store_opts,
@@ -596,7 +733,13 @@ impl ParquetTableSource {
                 .iter()
                 .map(|&idx| lazy_files[idx].key.clone())
                 .collect();
-            metadata::load_local_files_parallel_with(&keys, Some(&self.physical_schema), interrupt)?
+            metadata::load_local_files_parallel_with_for_host(
+                &self.host,
+                &self.io,
+                &keys,
+                Some(&self.physical_schema),
+                interrupt,
+            )?
         };
         for (idx, cf) in uncached.into_iter().zip(loaded) {
             let _ = lazy_files[idx].loaded.set(cf);
@@ -620,7 +763,8 @@ impl ParquetTableSource {
         if let Some(cf) = lf.loaded.get() {
             return Ok(cf);
         }
-        let cf = metadata::load_single_parquet_file_with(
+        let cf = metadata::load_single_parquet_file_with_in(
+            &self.io,
             &lf.key,
             self.object_store.as_ref(),
             lf.known_size,

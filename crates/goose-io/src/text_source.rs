@@ -35,7 +35,7 @@ use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::is_text_data_extension;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
-use crate::opendal_store::open_store_for_location;
+use crate::opendal_store::open_store_for_location_for_host;
 use crate::table_source::TableSource;
 use crate::text_stream::TextCompression;
 use crate::text_stream::read_prefix;
@@ -79,8 +79,9 @@ pub(crate) use options::capture_input;
 use options::format_csv_error;
 pub use options::is_stdin_location;
 pub(crate) use options::open_text_file;
+pub(crate) use options::open_text_file_in;
 pub(crate) use options::read_byte_range;
-use options::read_sample_prefix;
+pub(crate) use options::read_sample_prefix_in;
 use options::wrap_csv_error;
 use table_source::jsonl_records;
 
@@ -92,8 +93,18 @@ pub(crate) const SCHEMA_SAMPLE_FILES: usize = 8;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
+pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
+    crate::caching::ambient_host()
+}
+
+pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
+    crate::IoGlobalContext::of(&ambient_host())
+}
+
 /// Streaming, parallel RFC 4180 CSV/TSV and NDJSON/JSONL [`TableSource`].
 pub struct TextTableSource {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) name: String,
     pub(crate) options: Arc<TextScanOptions>,
     pub(crate) format: TextFormat,
@@ -124,6 +135,24 @@ impl TextTableSource {
         options: TextScanOptions,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::open_locations_with_options_for_host(
+            ambient_host(),
+            name,
+            locations,
+            forced_format,
+            options,
+            credentials,
+        )
+    }
+
+    pub fn open_locations_with_options_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        locations: Vec<String>,
+        forced_format: Option<TextFormat>,
+        options: TextScanOptions,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         if locations.iter().any(|loc| is_stdin_location(loc)) {
             exn::bail!(IoError::invalid_sql(
                 "Stdin requires an enabled SQL session"
@@ -142,7 +171,8 @@ impl TextTableSource {
             ));
         }
         let dataset = expanded.iter().any(|file| file.scan_root.is_some());
-        let mut source = Self::open_expanded_with_options(
+        let mut source = Self::open_expanded_with_options_for_host(
+            host,
             name,
             expanded,
             forced_format,
@@ -158,6 +188,26 @@ impl TextTableSource {
     /// rather than sampling files for schema inference, succeeding cleanly even when the target
     /// directory is empty, `.jsonl` files are 0 bytes, or `.csv` files contain only a header row.
     pub fn open_locations_with_schema(
+        name: impl Into<String>,
+        locations: Vec<String>,
+        forced_format: Option<TextFormat>,
+        options: TextScanOptions,
+        declared_schema: Schema,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_locations_with_schema_for_host(
+            ambient_host(),
+            name,
+            locations,
+            forced_format,
+            options,
+            declared_schema,
+            credentials,
+        )
+    }
+
+    pub fn open_locations_with_schema_for_host(
+        host: Arc<goose_ir::GlobalContext>,
         name: impl Into<String>,
         locations: Vec<String>,
         forced_format: Option<TextFormat>,
@@ -217,10 +267,13 @@ impl TextTableSource {
                 .map(|f| f.data_type.clone())
                 .collect();
         }
+        let io = crate::IoGlobalContext::of(&host);
         let store = expanded
             .iter()
             .find(|f| is_remote_uri(&f.uri))
-            .map(|f| open_store_for_location(&f.uri, credentials.clone()))
+            .map(|f| {
+                open_store_for_location_for_host(Arc::clone(&host), &f.uri, credentials.clone())
+            })
             .transpose()?;
         let keys: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
         let files: Vec<TextFileEntry> = keys
@@ -239,6 +292,8 @@ impl TextTableSource {
                     || (!is_remote_uri(loc) && std::path::Path::new(loc).is_dir())
             });
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             options: Arc::new(options),
             format,
@@ -319,6 +374,16 @@ impl TextTableSource {
         name: impl Into<String>,
         bytes: Arc<[u8]>,
         format: Option<TextFormat>,
+        options: TextScanOptions,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_input_bytes_for_host(ambient_host(), name, bytes, format, options)
+    }
+
+    pub fn open_input_bytes_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        bytes: Arc<[u8]>,
+        format: Option<TextFormat>,
         mut options: TextScanOptions,
     ) -> exn::Result<Self, IoError> {
         let compression = TextCompression::detect(&bytes);
@@ -352,7 +417,10 @@ impl TextTableSource {
         )?;
         let schema = sample_schema(fields, false, &options)?;
         options.validate_column_types(&schema)?;
+        let io = crate::IoGlobalContext::of(&host);
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             options: Arc::new(options),
             format,
@@ -486,12 +554,15 @@ impl TextTableSource {
         let mut schemas = Vec::new();
         for index in sampled_indices(self.files.len()) {
             if let Some(fields) = sample::sample_file(
+                (&self.host, &self.io),
                 &self.files[index],
                 self.store.as_ref(),
                 self.format,
                 &mut options,
-                SCHEMA_INFER_SAMPLE_BYTES / SCHEMA_SAMPLE_FILES,
-                SCHEMA_SAMPLE_FILES,
+                (
+                    SCHEMA_INFER_SAMPLE_BYTES / SCHEMA_SAMPLE_FILES,
+                    SCHEMA_SAMPLE_FILES,
+                ),
             )? {
                 schemas.push(sampled_names(&fields));
             }
@@ -530,6 +601,8 @@ impl TextTableSource {
             })
             .collect();
         Self {
+            host: Arc::clone(&self.host),
+            io: Arc::clone(&self.io),
             name: self.name.clone(),
             options: Arc::clone(&self.options),
             format: self.format,
@@ -604,6 +677,26 @@ impl TextTableSource {
         name: impl Into<String>,
         expanded: Vec<ExpandedFile>,
         forced_format: Option<TextFormat>,
+        options: TextScanOptions,
+        credentials: StorageCredentials,
+        stripe_bytes: u64,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_expanded_with_options_for_host(
+            ambient_host(),
+            name,
+            expanded,
+            forced_format,
+            options,
+            credentials,
+            stripe_bytes,
+        )
+    }
+
+    pub fn open_expanded_with_options_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: impl Into<String>,
+        expanded: Vec<ExpandedFile>,
+        forced_format: Option<TextFormat>,
         mut options: TextScanOptions,
         credentials: StorageCredentials,
         stripe_bytes: u64,
@@ -634,10 +727,13 @@ impl TextTableSource {
             fmt
         };
 
+        let io = crate::IoGlobalContext::of(&host);
         let store = expanded
             .iter()
             .find(|f| is_remote_uri(&f.uri))
-            .map(|f| open_store_for_location(&f.uri, credentials.clone()))
+            .map(|f| {
+                open_store_for_location_for_host(Arc::clone(&host), &f.uri, credentials.clone())
+            })
             .transpose()?;
         let keys: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
         let mut files: Vec<TextFileEntry> = keys
@@ -646,7 +742,7 @@ impl TextTableSource {
             .collect();
 
         let (fields, file_schemas) =
-            sample_dataset(&mut files, store.as_ref(), format, &mut options)?;
+            sample_dataset(&host, &io, &mut files, store.as_ref(), format, &mut options)?;
         let physical_schema =
             sample_schema(fields, expanded.len() > SCHEMA_SAMPLE_FILES, &options)?;
 
@@ -661,6 +757,8 @@ impl TextTableSource {
         options.validate_column_types(&schema)?;
 
         Ok(Self {
+            host,
+            io,
             name: name.into(),
             options: Arc::new(options),
             format,

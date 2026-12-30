@@ -48,7 +48,22 @@ use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::parquet_reader::CachedParquetFile;
 use crate::pread::PreadFile;
 
+#[cfg(feature = "test-utils")]
 pub fn load_remote_files<'a>(
+    store: &Arc<dyn ObjectStore>,
+    keys: impl ExactSizeIterator<Item = &'a str> + Send,
+    listed_sizes: &std::collections::HashMap<String, u64>,
+    options: &crate::ObjectStoreScanOptions,
+    footer_only: bool,
+) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    let host = crate::parquet_reader::ambient_host();
+    let io = crate::IoGlobalContext::of(&host);
+    load_remote_files_for_host(&host, &io, store, keys, listed_sizes, options, footer_only)
+}
+
+pub fn load_remote_files_for_host<'a>(
+    host: &goose_ir::GlobalContext,
+    io: &Arc<crate::IoGlobalContext>,
     store: &Arc<dyn ObjectStore>,
     keys: impl ExactSizeIterator<Item = &'a str> + Send,
     listed_sizes: &std::collections::HashMap<String, u64>,
@@ -58,7 +73,9 @@ pub fn load_remote_files<'a>(
     let entries: Vec<(&'a str, Option<u64>)> = keys
         .map(|key| (key, listed_sizes.get(key).copied()))
         .collect();
-    load_remote_files_with_known_sizes(
+    load_remote_files_with_known_sizes_for_host(
+        host,
+        io,
         store,
         entries,
         options,
@@ -68,7 +85,13 @@ pub fn load_remote_files<'a>(
     )
 }
 
-pub(crate) fn load_remote_files_with_known_sizes(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards explicit host/io handles alongside store, entries, options, and schema"
+)]
+pub(crate) fn load_remote_files_with_known_sizes_for_host(
+    host: &goose_ir::GlobalContext,
+    io: &Arc<crate::IoGlobalContext>,
     store: &Arc<dyn ObjectStore>,
     entries: Vec<(&str, Option<u64>)>,
     options: &crate::ObjectStoreScanOptions,
@@ -79,10 +102,11 @@ pub(crate) fn load_remote_files_with_known_sizes(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let memory = goose_vector::ContainerMemory::current();
+    let memory = goose_vector::ContainerMemory::current_for_host(host);
     let capacity = options.effective_max_prefetch_bytes(memory.as_ref());
     let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
-    let io = crate::IoGlobalContext::current();
+    let io = Arc::clone(io);
+    let meta_cache = Arc::clone(io.decoded.metadata());
     let initial_read = if footer_only {
         PARQUET_TRAILER_BYTES
     } else {
@@ -139,7 +163,8 @@ pub(crate) fn load_remote_files_with_known_sizes(
         |(key, listed_len), raw| {
             interrupt()?;
             let file_version = raw.file_version;
-            let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, *listed_len, raw)?;
+            let (size, meta, footer, tail) =
+                decode_parquet_footer_metadata_with_cache(&meta_cache, key, *listed_len, raw)?;
             let mut file = build_cached_parquet_file_with(
                 ParquetFileInput {
                     path: PathBuf::from(key),
@@ -161,17 +186,36 @@ pub(crate) fn load_remote_files_with_known_sizes(
 const LOCAL_FOOTER_PREFETCH_BYTES: usize = 128 * 1024;
 const LOCAL_PARALLEL_OPEN_MIN_FILES: usize = 4;
 
-pub(crate) fn load_local_files_parallel(
+pub(crate) fn load_local_files_parallel_for_host(
+    host: &Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
     keys: &[String],
     table_schema: Option<&Schema>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-    load_local_files_parallel_with(keys, table_schema, &crate::parquet_reader::uninterrupted)
+    load_local_files_parallel_with_for_host(
+        host,
+        io,
+        keys,
+        table_schema,
+        &crate::parquet_reader::uninterrupted,
+    )
 }
 
 /// Maps `items` in order on at most `workers` threads, the caller's among them, giving each
 /// thread its own `scratch` and the caller's host context and deadline. The first
 /// error stops items that have not started.
 pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
+    items: &[T],
+    workers: usize,
+    scratch: impl Fn() -> S + Sync,
+    map: impl Fn(&T, &mut S) -> exn::Result<R, IoError> + Sync,
+) -> exn::Result<Vec<R>, IoError> {
+    let host = crate::parquet_reader::ambient_host();
+    try_map_for_host(&host, items, workers, scratch, map)
+}
+
+pub(crate) fn try_map_for_host<T: Sync, R: Send + Sync, S>(
+    host: &Arc<goose_ir::GlobalContext>,
     items: &[T],
     workers: usize,
     scratch: impl Fn() -> S + Sync,
@@ -205,12 +249,11 @@ pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
             }
         }
     };
-    let host = goose_ir::GlobalContext::current();
     let deadline = crate::object_store::io_deadline();
     std::thread::scope(|scope| {
         for _ in 1..workers {
             let work = &work;
-            let host = host.clone();
+            let host = Arc::clone(host);
             scope.spawn(move || {
                 let _host = host.enter();
                 let _deadline = deadline.replace();
@@ -229,7 +272,9 @@ pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
 }
 
 /// Opens local footers, polling `interrupt` before each file and while decoding it.
-pub(crate) fn load_local_files_parallel_with(
+pub(crate) fn load_local_files_parallel_with_for_host(
+    host: &Arc<goose_ir::GlobalContext>,
+    io: &Arc<crate::IoGlobalContext>,
     keys: &[String],
     table_schema: Option<&Schema>,
     interrupt: crate::parquet_reader::Interrupt<'_>,
@@ -239,9 +284,9 @@ pub(crate) fn load_local_files_parallel_with(
     } else {
         local_metadata_threads(keys.len())
     };
-    try_map(keys, workers, Vec::new, |key, scratch| {
+    try_map_for_host(host, keys, workers, Vec::new, |key, scratch| {
         interrupt()?;
-        load_local_parquet_file(key, table_schema, scratch, interrupt)
+        load_local_parquet_file_in(io, key, table_schema, scratch, interrupt)
     })
 }
 
@@ -297,20 +342,20 @@ impl<'a> ByteDomain<'a> {
 /// Reads local Parquet metadata into a reusable scratch buffer using a single tail `pread`
 /// when the footer fits within `LOCAL_FOOTER_PREFETCH_BYTES`, or one exact prefix read for
 /// larger footers, avoiding per-file chunk pool allocations and extra `ParquetMetaData` clones.
-pub(crate) fn read_local_parquet_metadata(
+pub(crate) fn read_local_parquet_metadata_in(
+    io: &crate::IoGlobalContext,
     pread: &PreadFile,
     path: &Path,
 ) -> exn::Result<Arc<ParquetMetaData>, IoError> {
     let mut scratch = Vec::new();
-    read_local_parquet_metadata_with_scratch(pread, path, &mut scratch)
-}
-
-fn read_local_parquet_metadata_with_scratch(
-    pread: &PreadFile,
-    path: &Path,
-    scratch: &mut Vec<u8>,
-) -> exn::Result<Arc<ParquetMetaData>, IoError> {
-    Ok(read_local_with_exactness(pread, path, scratch, &crate::parquet_reader::uninterrupted)?.0)
+    Ok(read_local_with_exactness_in(
+        io,
+        pread,
+        path,
+        &mut scratch,
+        &crate::parquet_reader::uninterrupted,
+    )?
+    .0)
 }
 
 #[cfg(feature = "test-utils")]
@@ -336,6 +381,22 @@ pub(crate) type ParsedFooter = (
 );
 
 pub(crate) fn read_local_with_exactness(
+    pread: &PreadFile,
+    path: &Path,
+    scratch: &mut Vec<u8>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
+) -> exn::Result<ParsedFooter, IoError> {
+    read_local_with_exactness_in(
+        &crate::parquet_reader::ambient_io(),
+        pread,
+        path,
+        scratch,
+        interrupt,
+    )
+}
+
+pub(crate) fn read_local_with_exactness_in(
+    io: &crate::IoGlobalContext,
     pread: &PreadFile,
     path: &Path,
     scratch: &mut Vec<u8>,
@@ -378,7 +439,7 @@ pub(crate) fn read_local_with_exactness(
         footer,
         ("local", pread.version().ok()),
     );
-    let cache = Cache::<Arc<ParquetMetaData>>::current();
+    let cache = io.decoded.metadata();
     let meta = if let Some(hit) = cache.get(key) {
         hit
     } else {
@@ -391,16 +452,17 @@ pub(crate) fn read_local_with_exactness(
     Ok((meta, flags.map(Arc::new)))
 }
 
-fn load_local_parquet_file(
+fn load_local_parquet_file_in(
+    io: &crate::IoGlobalContext,
     key: &str,
     table_schema: Option<&Schema>,
     scratch: &mut Vec<u8>,
     interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<CachedParquetFile, IoError> {
     let path = crate::local_path_from_location(key)?;
-    let pread = PreadFile::open(&path)?;
+    let pread = PreadFile::open_for_context(io, &path)?;
     let file_size = parquet::file::reader::Length::len(&pread);
-    let (meta, exactness) = read_local_with_exactness(&pread, &path, scratch, interrupt)?;
+    let (meta, exactness) = read_local_with_exactness_in(io, &pread, &path, scratch, interrupt)?;
     let mut file = build_cached_parquet_file(
         ParquetFileInput {
             path,
@@ -425,7 +487,8 @@ pub fn load_single_parquet_file(
     table_schema: Option<&Schema>,
     footer_only: bool,
 ) -> exn::Result<CachedParquetFile, IoError> {
-    load_single_parquet_file_with(
+    load_single_parquet_file_with_in(
+        &crate::parquet_reader::ambient_io(),
         key,
         store,
         known_size,
@@ -438,7 +501,8 @@ pub fn load_single_parquet_file(
 /// Loads one file's footer, polling `interrupt` while decoding it. With a store, a
 /// `known_size` recorded by planning addresses the tail directly, so the read needs no size
 /// probe.
-pub(crate) fn load_single_parquet_file_with(
+pub(crate) fn load_single_parquet_file_with_in(
+    io: &Arc<crate::IoGlobalContext>,
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     known_size: Option<u64>,
@@ -448,7 +512,7 @@ pub(crate) fn load_single_parquet_file_with(
 ) -> exn::Result<CachedParquetFile, IoError> {
     if let Some(st) = store {
         let (file_size, meta, raw_footer, tail) =
-            load_parquet_metadata_and_tail_with_len(st, key, footer_only, known_size)?;
+            load_parquet_metadata_and_tail_with_len_in(io, st, key, footer_only, known_size)?;
         return build_cached_parquet_file_with(
             ParquetFileInput {
                 path: PathBuf::from(key),
@@ -464,7 +528,7 @@ pub(crate) fn load_single_parquet_file_with(
     }
 
     let mut scratch = Vec::new();
-    load_local_parquet_file(key, table_schema, &mut scratch, interrupt)
+    load_local_parquet_file_in(io, key, table_schema, &mut scratch, interrupt)
 }
 
 /// Statistics exactness flags of the `FileMetaData` that ends `footer`, the bytes the
@@ -688,6 +752,18 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     footer_only: bool,
     listed_len: Option<u64>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let io = crate::parquet_reader::ambient_io();
+    load_parquet_metadata_and_tail_with_len_in(&io, store, key, footer_only, listed_len)
+}
+
+pub(crate) fn load_parquet_metadata_and_tail_with_len_in(
+    io: &Arc<crate::IoGlobalContext>,
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let io = Arc::clone(io);
     let store = Arc::clone(store);
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
@@ -695,11 +771,19 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     let memory = ReadBudget::current();
     crate::object_store::run_io(async move {
         crate::object_store::query_read(&budget, deadline, async move {
-            let io = crate::IoGlobalContext::current();
+            let meta_cache = io.decoded.metadata();
             io.read(
                 store.as_ref(),
                 PARQUET_FOOTER_PREFETCH_BYTES,
-                read_parquet_footer(&memory, &store, &key, footer_only, listed_len, None),
+                read_parquet_footer_with_cache(
+                    meta_cache,
+                    &memory,
+                    &store,
+                    &key,
+                    footer_only,
+                    listed_len,
+                    None,
+                ),
             )
             .await
         })
@@ -744,7 +828,8 @@ fn wrap_listed_len_footer_error(
     }
 }
 
-pub(crate) async fn read_parquet_footer(
+async fn read_parquet_footer_with_cache(
+    cache: &Cache<Arc<ParquetMetaData>>,
     memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -754,7 +839,7 @@ pub(crate) async fn read_parquet_footer(
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     let raw =
         fetch_parquet_footer_bytes(memory, store, key, footer_only, listed_len, budget).await?;
-    decode_parquet_footer_metadata(key, listed_len, raw)
+    decode_parquet_footer_metadata_with_cache(cache, key, listed_len, raw)
 }
 
 /// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
@@ -777,6 +862,16 @@ pub(crate) fn decode_parquet_footer_metadata(
     listed_len: Option<u64>,
     raw: RawParquetFooter,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let io = crate::parquet_reader::ambient_io();
+    decode_parquet_footer_metadata_with_cache(io.decoded.metadata(), key, listed_len, raw)
+}
+
+fn decode_parquet_footer_metadata_with_cache(
+    cache: &Cache<Arc<ParquetMetaData>>,
+    key: &str,
+    listed_len: Option<u64>,
+    raw: RawParquetFooter,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     let RawParquetFooter {
         reservation: _reservation,
         file_len,
@@ -785,7 +880,6 @@ pub(crate) fn decode_parquet_footer_metadata(
         raw_footer,
         tail,
     } = raw;
-    let cache = crate::decoded_cache::Cache::<Arc<ParquetMetaData>>::current();
     let version =
         crate::decoded_cache::Key::new(key, file_len, &raw_footer, ("remote", footer_start));
     if let Some(metadata) = cache.get(version) {

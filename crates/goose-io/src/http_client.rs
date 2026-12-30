@@ -37,6 +37,7 @@ use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 use crate::opendal_store::http_request_error;
 use crate::opendal_store::send_admitted;
+use crate::opendal_store::send_admitted_for_host;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -108,6 +109,7 @@ pub async fn http_request_with_timeout_in(
 ) -> exn::Result<HttpResponse, IoError> {
     request_with_policy_in(
         io,
+        None,
         OutboundRequest {
             method,
             url,
@@ -153,6 +155,7 @@ pub(crate) async fn catalog_request_in(
 ) -> exn::Result<HttpResponse, IoError> {
     request_with_policy_in(
         io,
+        None,
         OutboundRequest {
             method,
             url,
@@ -189,9 +192,11 @@ async fn request_with_policy(
     policy: crate::HttpUrlPolicy,
     mode: RequestMode,
 ) -> exn::Result<HttpResponse, IoError> {
-    let io = crate::IoGlobalContext::current();
+    let host = crate::caching::ambient_host();
+    let io = crate::IoGlobalContext::of(&host);
     request_with_policy_in(
         &io,
+        Some(&host),
         OutboundRequest {
             method,
             url,
@@ -207,6 +212,7 @@ async fn request_with_policy(
 
 async fn request_with_policy_in(
     io: &crate::IoGlobalContext,
+    host_ctx: Option<&goose_ir::GlobalContext>,
     outbound: OutboundRequest<'_>,
     mode: RequestMode,
 ) -> exn::Result<HttpResponse, IoError> {
@@ -268,19 +274,38 @@ async fn request_with_policy_in(
             ),
             RequestMode::Catalog { retry } => {
                 let request = crate::object_store::IoRequestContext::for_poll().await;
-                host = goose_vector::io_scheduler::HostIoScheduler::current();
-                let (resp, permit) = send_admitted(
-                    req,
-                    "HTTP request failed",
-                    retry,
-                    |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
-                    || async {
-                        let mut permit = host.catalog.acquire(request.tenant(), sent).await;
-                        permit.set_service(Some(sent));
-                        Ok(permit)
-                    },
-                )
-                .await?;
+                host = match host_ctx {
+                    Some(h) => goose_vector::io_scheduler::HostIoScheduler::current_for_host(h),
+                    None => goose_vector::io_scheduler::HostIoScheduler::current(),
+                };
+                let admit = || async {
+                    let mut permit = host.catalog.acquire(request.tenant(), sent).await;
+                    permit.set_service(Some(sent));
+                    Ok(permit)
+                };
+                let (resp, permit) = match host_ctx {
+                    Some(h) => {
+                        send_admitted_for_host(
+                            h,
+                            req,
+                            "HTTP request failed",
+                            retry,
+                            |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
+                            admit,
+                        )
+                        .await?
+                    }
+                    None => {
+                        send_admitted(
+                            req,
+                            "HTTP request failed",
+                            retry,
+                            |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
+                            admit,
+                        )
+                        .await?
+                    }
+                };
                 (resp, Some(permit))
             }
         };

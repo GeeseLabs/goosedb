@@ -116,7 +116,7 @@ pub struct CacheSettings {
 
 impl Default for CacheSettings {
     fn default() -> Self {
-        Self::for_host(&goose_ir::GlobalContext::current())
+        Self::for_host(&crate::caching::ambient_host())
     }
 }
 
@@ -207,7 +207,7 @@ impl CacheSettings {
 
     /// [`Self::detect_cache_dir`] with volume capacities from `probe`.
     pub fn detect_cache_dir_with(&mut self, probe: &dyn SpillVolumeProbe) -> bool {
-        self.detect_cache_dir_with_for_host(&goose_ir::GlobalContext::current(), probe)
+        self.detect_cache_dir_with_for_host(&crate::caching::ambient_host(), probe)
     }
 
     pub fn detect_cache_dir_with_for_host(
@@ -269,7 +269,7 @@ impl CacheSettings {
     }
 
     pub(crate) fn configs(&self) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
-        self.configs_for_host(&goose_ir::GlobalContext::current())
+        self.configs_for_host(&crate::caching::ambient_host())
     }
 
     pub(crate) fn configs_for_host(

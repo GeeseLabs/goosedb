@@ -256,7 +256,7 @@ pub(crate) fn epoch_ms_for(host: &goose_ir::GlobalContext) -> i64 {
 }
 
 pub(crate) fn current_epoch_ms() -> i64 {
-    epoch_ms_for(&goose_ir::GlobalContext::current())
+    epoch_ms_for(&crate::caching::ambient_host())
 }
 
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
@@ -617,12 +617,13 @@ impl StorageCredentials {
             .map(Self::grant_with_fingerprint))
     }
 
-    pub(crate) async fn lookup_location_now_async<'a>(
+    pub(crate) async fn lookup_location_for_host_async<'a>(
         &'a self,
+        host: &goose_ir::GlobalContext,
         location: &str,
     ) -> exn::Result<Option<(Cow<'a, ScopedGrant>, u64)>, IoError> {
         Ok(self
-            .lookup_enclosing_async(location)
+            .lookup_enclosing_async_for_host(host, location)
             .await?
             .map(Self::grant_with_fingerprint))
     }
@@ -687,11 +688,21 @@ impl StorageCredentials {
         Ok(Some(Self::validate_entry_expiry(entry, location, now_ms)?))
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) async fn lookup_enclosing_async<'a>(
         &'a self,
         location: &str,
     ) -> exn::Result<Option<Cow<'a, GrantEntry>>, IoError> {
         self.lookup_enclosing_at_async(location, current_epoch_ms())
+            .await
+    }
+
+    pub(crate) async fn lookup_enclosing_async_for_host<'a>(
+        &'a self,
+        host: &goose_ir::GlobalContext,
+        location: &str,
+    ) -> exn::Result<Option<Cow<'a, GrantEntry>>, IoError> {
+        self.lookup_enclosing_at_async(location, epoch_ms_for(host))
             .await
     }
 

@@ -75,7 +75,7 @@ impl Device {
     }
 
     fn for_kind(metadata: &Metadata, spill: bool) -> Self {
-        Self::for_kind_in(&IoGlobalContext::current(), metadata, spill)
+        Self::for_kind_in(&crate::caching::ambient_io(), metadata, spill)
     }
 
     fn for_kind_in(io: &IoGlobalContext, metadata: &Metadata, spill: bool) -> Self {
@@ -168,15 +168,33 @@ pub fn read_dir(
 ) -> io::Result<impl Iterator<Item = io::Result<std::fs::DirEntry>>> {
     let path = path.as_ref();
     let device = Device::for_file(&std::fs::metadata(path)?);
-    let mut iter = {
-        let _permit = device
-            .acquire(0)
-            .map_err(|e| io::Error::other((*e).clone()))?;
-        std::fs::read_dir(path)?
-    };
+    let iter = open_admitted_read_dir(path, &device)?;
+    Ok(read_dir_with_device(iter, device))
+}
+
+pub fn read_dir_in(
+    io: &IoGlobalContext,
+    path: &std::path::Path,
+) -> io::Result<impl Iterator<Item = io::Result<std::fs::DirEntry>> + use<>> {
+    let device = Device::for_file_in(io, &std::fs::metadata(path)?);
+    let iter = open_admitted_read_dir(path, &device)?;
+    Ok(read_dir_with_device(iter, device))
+}
+
+fn open_admitted_read_dir(path: &std::path::Path, device: &Device) -> io::Result<std::fs::ReadDir> {
+    let _permit = device
+        .acquire(0)
+        .map_err(|e| io::Error::other((*e).clone()))?;
+    std::fs::read_dir(path)
+}
+
+fn read_dir_with_device(
+    mut iter: std::fs::ReadDir,
+    device: Device,
+) -> impl Iterator<Item = io::Result<std::fs::DirEntry>> + use<> {
     let mut entries = std::collections::VecDeque::new();
     let mut done = false;
-    Ok(std::iter::from_fn(move || {
+    std::iter::from_fn(move || {
         if let Some(entry) = entries.pop_front() {
             return Some(entry);
         }
@@ -194,7 +212,7 @@ pub fn read_dir(
         entries.extend(iter.by_ref().take(GROUP));
         done = entries.len() < GROUP;
         entries.pop_front()
-    }))
+    })
 }
 
 /// Returns a unique hidden path next to `path` for staging an atomic replacement.

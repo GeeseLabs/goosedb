@@ -41,6 +41,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use self::auth::compile_auth;
+pub use self::auth::compile_auth_for_host;
 pub use self::codec::WorkspaceFormat;
 pub use self::codec::parse_str;
 pub use self::codec::to_string;
@@ -48,8 +49,11 @@ pub use self::composition::LoadedWorkspace;
 pub use self::composition::ProfileOverlay;
 pub use self::composition::ResourcePatch;
 pub use self::composition::discover_in_dir;
+pub use self::composition::discover_in_dir_for_host;
 pub use self::composition::load_from_path;
+pub use self::composition::load_from_path_for_host;
 pub use self::composition::load_with_sources;
+pub use self::composition::load_with_sources_for_host;
 pub use self::tooling::Change;
 pub use self::tooling::ChangeKind;
 pub use self::tooling::WorkspaceDiff;
@@ -59,6 +63,10 @@ pub use self::tooling::json_schema;
 pub use self::validate::LintWarning;
 pub use self::validate::TrustPosture;
 use crate::mounts::MountKind;
+
+pub(crate) fn ambient_host() -> std::sync::Arc<goose_ir::GlobalContext> {
+    crate::caching::ambient_host()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]

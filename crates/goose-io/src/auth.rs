@@ -399,7 +399,7 @@ impl JwtVerifier {
     }
 
     pub fn oidc(policy: JwtClaimsPolicy, uri: &str) -> exn::Result<Self, IoError> {
-        Self::build_oidc(None, &crate::IoGlobalContext::current(), policy, uri)
+        Self::build_oidc(None, policy, uri)
     }
 
     pub fn oidc_for_host(
@@ -407,13 +407,11 @@ impl JwtVerifier {
         policy: JwtClaimsPolicy,
         uri: &str,
     ) -> exn::Result<Self, IoError> {
-        let io = crate::IoGlobalContext::of(&host);
-        Self::build_oidc(Some(host), &io, policy, uri)
+        Self::build_oidc(Some(host), policy, uri)
     }
 
     fn build_oidc(
         host: Option<Arc<GlobalContext>>,
-        io: &crate::IoGlobalContext,
         policy: JwtClaimsPolicy,
         uri: &str,
     ) -> exn::Result<Self, IoError> {
@@ -431,7 +429,13 @@ impl JwtVerifier {
                 IoError::auth_required("JWKS requires an HTTPS URL or loopback HTTP").into(),
             );
         }
-        let client = io.http_client(crate::HttpUrlPolicy::default(), false);
+        let client = match &host {
+            Some(host) => std::sync::OnceLock::from(
+                crate::IoGlobalContext::of(host)
+                    .http_client(crate::HttpUrlPolicy::default(), false),
+            ),
+            None => std::sync::OnceLock::new(),
+        };
         Ok(Self {
             host,
             policy,
@@ -464,7 +468,7 @@ impl JwtVerifier {
         match &self.host {
             Some(host) => self.verify_caller_for_host(host, token).await,
             None => {
-                let host = GlobalContext::current();
+                let host = crate::caching::ambient_host();
                 self.verify_caller_for_host(&host, token).await
             }
         }
@@ -495,7 +499,7 @@ impl JwtVerifier {
                     Some(k) => Some(k.as_str()?),
                     None => None,
                 };
-                let key = jwks.key(kid, alg).await?;
+                let key = jwks.key(host, kid, alg).await?;
                 key.verify(alg, signed.as_bytes(), &sig)?;
             }
             _ => return None,
@@ -579,7 +583,7 @@ impl KeyCache {
 }
 struct Jwks {
     url: reqwest::Url,
-    client: reqwest::Client,
+    client: std::sync::OnceLock<reqwest::Client>,
     cache: parking_lot::RwLock<KeyCache>,
     refresh: Mutex<()>,
 }
@@ -598,7 +602,7 @@ impl Jwks {
         }
         None
     }
-    async fn key(&self, kid: Option<&str>, alg: &str) -> Option<Arc<Jwk>> {
+    async fn key(&self, host: &GlobalContext, kid: Option<&str>, alg: &str) -> Option<Arc<Jwk>> {
         if kid.is_some_and(|s| s.is_empty() || s.len() > 256) {
             return None;
         }
@@ -609,16 +613,18 @@ impl Jwks {
         if let Some(key) = self.cached(kid, alg) {
             return key;
         }
-        let keys = self.fetch().await;
+        let keys = self.fetch(host).await;
         let mut cache = self.cache.write();
         cache.attempted = Some(Instant::now());
         cache.keys = keys?;
         cache.loaded = cache.attempted;
         cache.lookup(kid, alg)
     }
-    async fn fetch(&self) -> Option<Vec<Arc<Jwk>>> {
-        let mut response = self
-            .client
+    async fn fetch(&self, host: &GlobalContext) -> Option<Vec<Arc<Jwk>>> {
+        let client = self.client.get_or_init(|| {
+            crate::IoGlobalContext::of(host).http_client(crate::HttpUrlPolicy::default(), false)
+        });
+        let mut response = client
             .get(self.url.clone())
             .timeout(Duration::from_secs(5))
             .send()
@@ -646,6 +652,7 @@ impl Jwks {
 
 #[cfg(feature = "test-utils")]
 pub(crate) struct CachedSigningKeysFixture {
+    host: Arc<GlobalContext>,
     jwks: Box<Jwks>,
     signing: Arc<Jwk>,
 }
@@ -658,12 +665,9 @@ impl CachedSigningKeysFixture {
             audience: "goose".into(),
             tenant_claim: "tenant".into(),
         };
-        let verifier = JwtVerifier::oidc_for_host(
-            GlobalContext::isolated().build(),
-            policy,
-            "http://127.0.0.1/keys",
-        )
-        .unwrap();
+        let host = GlobalContext::isolated().build();
+        let verifier =
+            JwtVerifier::oidc_for_host(Arc::clone(&host), policy, "http://127.0.0.1/keys").unwrap();
         let JwtKeys::Jwks(jwks) = verifier.keys else {
             unreachable!()
         };
@@ -674,7 +678,11 @@ impl CachedSigningKeysFixture {
             cache.keys = vec![signing.clone(), encryption];
             cache.loaded = Some(now);
         }
-        Self { jwks, signing }
+        Self {
+            host,
+            jwks,
+            signing,
+        }
     }
 
     pub(crate) async fn lock_refresh(&self) -> asyncband::mutex::MutexGuard<'_, ()> {
@@ -682,7 +690,7 @@ impl CachedSigningKeysFixture {
     }
 
     pub(crate) async fn key_matches_signing(&self, kid: Option<&str>) -> bool {
-        let key = self.jwks.key(kid, "RS256").await.unwrap();
+        let key = self.jwks.key(&self.host, kid, "RS256").await.unwrap();
         Arc::ptr_eq(&key, &self.signing)
     }
 }

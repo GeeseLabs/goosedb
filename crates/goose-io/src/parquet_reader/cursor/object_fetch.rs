@@ -23,7 +23,6 @@ use goose_vector::Vector;
 use parquet::column::reader::ColumnReader;
 
 use crate::IoError;
-use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::object_store::ByteRange;
@@ -81,11 +80,11 @@ impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
                 page.uncompressed_size,
             ),
         );
-        if let Some(hit) = Cache::<Vector>::current().get(key) {
+        if let Some(hit) = self.cursor.io.decoded.dictionaries().get(key) {
             return Ok(hit);
         }
         let values = decode()?;
-        crate::decoded_cache::insert_dictionary(key, &values);
+        crate::decoded_cache::insert_dictionary_in(&self.cursor.io, key, &values);
         Ok(values)
     }
 }
@@ -294,6 +293,7 @@ impl ParquetMorselCursor {
 }
 
 async fn run_permitted_object_io<T, F, Fut>(
+    io: Arc<crate::IoGlobalContext>,
     store: Arc<dyn crate::ObjectStore>,
     ticket: Option<Arc<PrefetchMorselTicket>>,
     bytes: u64,
@@ -314,7 +314,6 @@ where
                     .await
             }
             None => {
-                let io = crate::IoGlobalContext::current();
                 let store_for_read = Arc::clone(&store);
                 io.read(store.as_ref(), bytes, read(store_for_read, None))
                     .await
@@ -325,6 +324,7 @@ where
 }
 
 async fn fetch_object_ranges_async(
+    io: Arc<crate::IoGlobalContext>,
     store: Arc<dyn crate::ObjectStore>,
     ticket: Option<Arc<PrefetchMorselTicket>>,
     key: String,
@@ -335,8 +335,12 @@ async fn fetch_object_ranges_async(
         .iter()
         .fold(0u64, |sum, r| sum.saturating_add(r.len as u64));
     let ranges_for_validate = ranges.clone();
-    let buffers =
-        run_permitted_object_io(store, ticket, bytes, move |st, planned_bytes| async move {
+    let buffers = run_permitted_object_io(
+        io,
+        store,
+        ticket,
+        bytes,
+        move |st, planned_bytes| async move {
             match planned_bytes {
                 Some(planned) if st.supports_local_replay() => {
                     st.get_prefetch_ranges(&key, &ranges, options, planned)
@@ -344,39 +348,55 @@ async fn fetch_object_ranges_async(
                 }
                 _ => st.get_ranges_coalesced(&key, &ranges, options).await,
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     validate_range_batch(&ranges_for_validate, &buffers)?;
     Ok(buffers)
 }
 
-async fn fetch_object_chunk_async(
+struct ObjectChunkFetch {
+    io: Arc<crate::IoGlobalContext>,
     store: Arc<dyn crate::ObjectStore>,
     ticket: Option<Arc<PrefetchMorselTicket>>,
     file_len: u64,
     coalesce: CoalesceOptions,
     key: String,
-    start: u64,
-    len: usize,
-) -> exn::Result<ColumnChunkSlice, IoError> {
-    let range = ByteRange::new(start, len);
+    range: ByteRange,
+}
+
+async fn fetch_object_chunk_async(req: ObjectChunkFetch) -> exn::Result<ColumnChunkSlice, IoError> {
+    let ObjectChunkFetch {
+        io,
+        store,
+        ticket,
+        file_len,
+        coalesce,
+        key,
+        range,
+    } = req;
     let bytes = if ticket.is_some() && store.supports_local_replay() {
-        fetch_object_ranges_async(store, ticket, key, vec![range], coalesce)
+        fetch_object_ranges_async(io, store, ticket, key, vec![range], coalesce)
             .await?
             .pop()
             .ok_or_else(|| IoError::transport("Missing Parquet column chunk"))?
     } else {
-        let bytes = run_permitted_object_io(store, ticket, len as u64, move |st, _| async move {
-            st.get_range(&key, start, len).await
-        })
+        let bytes = run_permitted_object_io(
+            io,
+            store,
+            ticket,
+            range.len as u64,
+            move |st, _| async move { st.get_range(&key, range.start, range.len).await },
+        )
         .await?;
         validate_range_len(range, bytes.len())?;
         bytes
     };
-    Ok(ColumnChunkSlice::from_bytes(bytes, start, file_len))
+    Ok(ColumnChunkSlice::from_bytes(bytes, range.start, file_len))
 }
 
 pub(crate) fn spawn_object_ranges_fetch(
+    io: &Arc<crate::IoGlobalContext>,
     ctx: &ObjectStoreMorselContext,
     key: &str,
     ranges: Vec<ByteRange>,
@@ -390,15 +410,17 @@ pub(crate) fn spawn_object_ranges_fetch(
             "On-demand column chunk exceeds the object size",
         )));
     }
+    let io = Arc::clone(io);
     let store = Arc::clone(&ctx.store);
     let ticket = ctx.prefetch_ticket.clone();
     let key = key.to_owned();
     Ok(AsyncIoFutureSlot::spawn(async move {
-        fetch_object_ranges_async(store, ticket, key, ranges, options).await
+        fetch_object_ranges_async(io, store, ticket, key, ranges, options).await
     }))
 }
 
 pub(crate) fn spawn_object_chunk_fetch(
+    io: &Arc<crate::IoGlobalContext>,
     ctx: &ObjectStoreMorselContext,
     key: &str,
     start: u64,
@@ -411,17 +433,28 @@ pub(crate) fn spawn_object_chunk_fetch(
             ctx.file_len
         ))));
     }
+    let io = Arc::clone(io);
     let store = Arc::clone(&ctx.store);
     let ticket = ctx.prefetch_ticket.clone();
     let file_len = ctx.file_len;
     let coalesce = ctx.opts.coalesce;
     let key = key.to_owned();
     Ok(AsyncIoFutureSlot::spawn(async move {
-        fetch_object_chunk_async(store, ticket, file_len, coalesce, key, start, len).await
+        fetch_object_chunk_async(ObjectChunkFetch {
+            io,
+            store,
+            ticket,
+            file_len,
+            coalesce,
+            key,
+            range,
+        })
+        .await
     }))
 }
 
 pub(crate) fn spawn_payload_fetch(
+    io: &Arc<crate::IoGlobalContext>,
     ctx: &ObjectStoreMorselContext,
     key: &str,
     reqs: Vec<PayloadRequest>,
@@ -445,6 +478,7 @@ pub(crate) fn spawn_payload_fetch(
             "Parquet payload exceeds the object size"
         ));
     }
+    let io = Arc::clone(io);
     let store = Arc::clone(&ctx.store);
     let ticket = ctx.prefetch_ticket.clone();
     let file_len = ctx.file_len;
@@ -466,15 +500,15 @@ pub(crate) fn spawn_payload_fetch(
                 else {
                     unreachable!()
                 };
-                let chunk = fetch_object_chunk_async(
-                    Arc::clone(&store),
-                    ticket.clone(),
+                let chunk = fetch_object_chunk_async(ObjectChunkFetch {
+                    io: Arc::clone(&io),
+                    store: Arc::clone(&store),
+                    ticket: ticket.clone(),
                     file_len,
                     coalesce,
-                    key.clone(),
-                    start,
-                    len,
-                )
+                    key: key.clone(),
+                    range: ByteRange::new(start, len),
+                })
                 .await?;
                 out.push(FetchedPayloadCol::Whole(col_idx, chunk));
             }
@@ -482,7 +516,7 @@ pub(crate) fn spawn_payload_fetch(
         }
 
         // Range validation guarantees one result per range in request order.
-        let mut buffers = fetch_object_ranges_async(store, ticket, key, ranges, coalesce)
+        let mut buffers = fetch_object_ranges_async(io, store, ticket, key, ranges, coalesce)
             .await?
             .into_iter();
         for req in reqs {
