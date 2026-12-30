@@ -33,16 +33,16 @@ use goose_ir::next_column_id;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::split_conjunction;
 
-use super::InnerColumns;
-use super::Pulled;
-use super::Rewrite;
-use super::bind_outer_in;
-use super::conditional;
-use super::correlation_key;
-use super::has_outer;
-use super::restore;
-use super::split_correlation_predicates_in;
 use crate::rules::predicate_pushdown::factor_common_conjuncts;
+use crate::rules::subquery::InnerColumns;
+use crate::rules::subquery::Pulled;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::bind_outer_in;
+use crate::rules::subquery::conditional;
+use crate::rules::subquery::correlation_key;
+use crate::rules::subquery::has_outer;
+use crate::rules::subquery::restore;
+use crate::rules::subquery::split_correlation_predicates_in;
 use crate::support::bindings::wrap_filter;
 
 // `DependentJoin::required` routes these shapes to the binding domain before any predicate is
@@ -88,7 +88,7 @@ fn lateral_conditions(
 }
 
 impl Rewrite {
-    pub(super) fn lateral(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+    pub(crate) fn lateral(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         let LogicalPlan::Join {
             left,
             right,
@@ -272,7 +272,7 @@ impl Rewrite {
         })
     }
 
-    pub(super) fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
+    pub(crate) fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
         let present = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
         let mut fields = plan.schema().fields;
         let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
@@ -290,7 +290,7 @@ impl Rewrite {
 
     // None preserves the entire visible output. An empty list (EXISTS) needs
     // only the columns used inside the subtree and the lifted binding keys.
-    pub(super) fn pull(
+    pub(crate) fn pull(
         &mut self,
         mut node: LogicalPlan,
         outputs: Option<Vec<&Expr>>,
@@ -505,7 +505,7 @@ impl Rewrite {
         Ok(pulled)
     }
 
-    pub(super) fn rank_limit(
+    pub(crate) fn rank_limit(
         &mut self,
         plan: LogicalPlan,
         partition_by: Vec<Expr>,

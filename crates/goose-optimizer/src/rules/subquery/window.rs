@@ -36,8 +36,11 @@ use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::scalar_fn;
 use goose_ir::split_conjunction;
 
-use super::super::constant_folding::fold_expr;
-use super::Rewrite;
+use crate::rules::constant_folding::fold_expr;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::bind_outer;
+use crate::rules::subquery::correlation_key;
+use crate::rules::subquery::has_parent_reference;
 use crate::support::bindings::canonical;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::resolved_col_ref;
@@ -99,7 +102,7 @@ impl Rewrite {
         Some(value)
     }
 
-    pub(super) fn scalar_window(
+    pub(crate) fn scalar_window(
         &mut self,
         outer: &mut LogicalPlan,
         subquery: &LogicalPlan,
@@ -127,7 +130,7 @@ impl Rewrite {
                 }
             )
         };
-        let correlated = super::has_parent_reference(aggregate);
+        let correlated = has_parent_reference(aggregate);
         if !correlated && !total(&post, scalar_schema) {
             // The scalar still evaluates one row when the shared input is empty.
             // A window produces no rows then, so prove we cannot hide an error.
@@ -381,8 +384,8 @@ impl Rewrite {
         let mut filters = vec![];
         let mut shared = Vec::new();
         for p in &inner.predicates {
-            if let Some((outer_key, op, inner_key)) = super::correlation_key(p) {
-                let outer_key = normalize(&super::bind_outer(outer_key).ok()?)?;
+            if let Some((outer_key, op, inner_key)) = correlation_key(p) {
+                let outer_key = normalize(&bind_outer(outer_key).ok()?)?;
                 let key = remap(&inner_key)?;
                 let i = slot(&key, &os)?;
                 if !is_substitutable_eq_type(&os.field(i).data_type)

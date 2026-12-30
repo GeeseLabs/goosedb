@@ -13,15 +13,15 @@
 // limitations under the License.
 
 //! Lift predicates across query boundaries before ordinary join and scan optimization.
-mod cte;
-mod decorrelate;
+pub(crate) mod cte;
+pub(crate) mod decorrelate;
 pub(crate) mod dependent;
 pub(crate) mod domain;
 pub(crate) mod guard_tree;
-mod join_on;
+pub(crate) mod join_on;
 pub(crate) mod lift;
-mod quantified;
-mod window;
+pub(crate) mod quantified;
+pub(crate) mod window;
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -75,7 +75,7 @@ impl OptimizerRule for SubqueryDecorrelation {
         domain::reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
-            result = super::inline_cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
+            result = crate::rules::inline_cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
         }
         // Unsupported correlations must fail during planning, including when the outer input is
         // empty.
@@ -112,20 +112,20 @@ fn collect_table_rows(
 
 #[derive(Default)]
 pub(crate) struct Rewrite {
-    next: usize,
-    changed: bool,
-    reserved: HashSet<String>,
+    pub(crate) next: usize,
+    pub(crate) changed: bool,
+    pub(crate) reserved: HashSet<String>,
     pub(crate) lifted_ctes: Vec<CteDef>,
     pub(crate) cte_ids: HashSet<u64>,
     pub(crate) table_rows: HashMap<String, f64>,
-    safe_ctes: crate::algebra::Scope,
-    domain_source: Option<LogicalPlan>,
-    guarded_domain: bool,
-    shared_scalar_agg_sources: HashSet<LogicalPlan>,
+    pub(crate) safe_ctes: crate::algebra::Scope,
+    pub(crate) domain_source: Option<LogicalPlan>,
+    pub(crate) guarded_domain: bool,
+    pub(crate) shared_scalar_agg_sources: HashSet<LogicalPlan>,
 }
 
 impl Rewrite {
-    fn fresh(&mut self) -> String {
+    pub(crate) fn fresh(&mut self) -> String {
         loop {
             let name = format!("__subquery_{}", self.next);
             self.next += 1;
@@ -137,7 +137,7 @@ impl Rewrite {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Exists,
     In,
     Scalar,
@@ -145,16 +145,16 @@ enum Kind {
 
 pub(crate) struct Pulled {
     pub(crate) plan: LogicalPlan,
-    predicates: Vec<Expr>,
+    pub(crate) predicates: Vec<Expr>,
     // Empty-group values in plan output order, including hidden binding keys.
-    empty: Option<Vec<Expr>>,
+    pub(crate) empty: Option<Vec<Expr>>,
     // A scalar aggregate produces one row per domain, even if HAVING rejects it.
     // Keep an existence flag to distinguish a rejected actual group from an absent group.
-    valid: Option<Expr>,
+    pub(crate) valid: Option<Expr>,
 }
 
 impl Pulled {
-    fn plain(plan: LogicalPlan) -> Self {
+    pub(crate) fn plain(plan: LogicalPlan) -> Self {
         Self {
             plan,
             predicates: vec![],
@@ -164,14 +164,14 @@ impl Pulled {
     }
 }
 
-fn is_subquery(e: &Expr) -> bool {
+pub(crate) fn is_subquery(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::ScalarSubquery(_)
     )
 }
 
-fn has_parent_reference(plan: &LogicalPlan) -> bool {
+pub(crate) fn has_parent_reference(plan: &LogicalPlan) -> bool {
     let mut refs = HashSet::new();
     plan.outer_references(1, &mut refs);
     !refs.is_empty()
@@ -179,18 +179,18 @@ fn has_parent_reference(plan: &LogicalPlan) -> bool {
 
 // An outer reference in the right subtree may belong to an enclosing SELECT.
 // Only the left relation's own columns introduce a lateral join boundary here.
-fn refers_to_left(right: &LogicalPlan, left: &LogicalPlan) -> bool {
+pub(crate) fn refers_to_left(right: &LogicalPlan, left: &LogicalPlan) -> bool {
     let schema = left.schema_ref();
     let mut ids = HashSet::new();
     right.outer_reference_ids_in(1, &schema, &mut ids);
     ids.iter().any(|&id| schema.index_of_id(id).is_some())
 }
 
-fn has_outer(e: &Expr) -> bool {
+pub(crate) fn has_outer(e: &Expr) -> bool {
     e.any_expr(&mut |node| matches!(node, Expr::OuterColumn { .. }))
 }
 
-fn conditional(condition: Expr, yes: Expr, no: Expr) -> Expr {
+pub(crate) fn conditional(condition: Expr, yes: Expr, no: Expr) -> Expr {
     let data_type = yes.get_type();
     Expr::Case {
         operand: None,
@@ -200,7 +200,7 @@ fn conditional(condition: Expr, yes: Expr, no: Expr) -> Expr {
     }
 }
 
-fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError> {
+pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError> {
     let schema = input.schema_ref();
     let fields = exprs
         .iter()
@@ -219,7 +219,7 @@ fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError>
     })
 }
 
-fn restore(plan: LogicalPlan, schema: Schema) -> LogicalPlan {
+pub(crate) fn restore(plan: LogicalPlan, schema: Schema) -> LogicalPlan {
     if *plan.schema_ref() == schema {
         return plan;
     }
@@ -233,20 +233,20 @@ fn restore(plan: LogicalPlan, schema: Schema) -> LogicalPlan {
 
 // A missing ID can resolve by qualifier to one of several same-named fields.
 // Keep the original input layout through both projection and substitution.
-struct InnerColumns<'a> {
-    source: SchemaSlotIndex<'a>,
-    replacements: HashMap<usize, Expr>,
+pub(crate) struct InnerColumns<'a> {
+    pub(crate) source: SchemaSlotIndex<'a>,
+    pub(crate) replacements: HashMap<usize, Expr>,
 }
 
 impl<'a> InnerColumns<'a> {
-    fn new(schema: &'a Schema) -> Self {
+    pub(crate) fn new(schema: &'a Schema) -> Self {
         Self {
             source: SchemaSlotIndex::new(schema),
             replacements: HashMap::new(),
         }
     }
 
-    fn slot(&self, e: &Expr) -> Option<usize> {
+    pub(crate) fn slot(&self, e: &Expr) -> Option<usize> {
         match e {
             Expr::Column {
                 id,
@@ -258,7 +258,7 @@ impl<'a> InnerColumns<'a> {
         }
     }
 
-    fn required<'e>(
+    pub(crate) fn required<'e>(
         &self,
         exprs: impl IntoIterator<Item = &'e Expr>,
     ) -> Result<BTreeSet<usize>, IrError> {
@@ -278,21 +278,21 @@ impl<'a> InnerColumns<'a> {
         Ok(slots)
     }
 
-    fn column(&self, i: usize) -> Result<Expr, IrError> {
+    pub(crate) fn column(&self, i: usize) -> Result<Expr, IrError> {
         self.source
             .resolved_col_ref(i)
             .ok_or_else(|| IrError::invalid_plan("Ambiguous inner subquery column"))
     }
 
-    fn substitute(&self, expr: Expr) -> Result<Expr, IrError> {
+    pub(crate) fn substitute(&self, expr: Expr) -> Result<Expr, IrError> {
         self.rebind(expr, |i| self.replacements.get(&i).cloned())
     }
 
-    fn on_empty(&self, expr: Expr, defaults: &[Expr]) -> Result<Expr, IrError> {
+    pub(crate) fn on_empty(&self, expr: Expr, defaults: &[Expr]) -> Result<Expr, IrError> {
         self.rebind(expr, |i| defaults.get(i).cloned())
     }
 
-    fn project_defaults(
+    pub(crate) fn project_defaults(
         &self,
         empty: &mut Option<Vec<Expr>>,
         exprs: &[Expr],
@@ -306,7 +306,7 @@ impl<'a> InnerColumns<'a> {
         Ok(())
     }
 
-    fn rebind(
+    pub(crate) fn rebind(
         &self,
         expr: Expr,
         replacement: impl Fn(usize) -> Option<Expr>,
@@ -316,11 +316,11 @@ impl<'a> InnerColumns<'a> {
     }
 }
 
-fn bind_outer(expr: Expr) -> Result<Expr, IrError> {
+pub(crate) fn bind_outer(expr: Expr) -> Result<Expr, IrError> {
     bind_outer_in(expr, None)
 }
 
-fn bind_outer_in(expr: Expr, outer: Option<&Schema>) -> Result<Expr, IrError> {
+pub(crate) fn bind_outer_in(expr: Expr, outer: Option<&Schema>) -> Result<Expr, IrError> {
     Ok(transform_expr_up(expr, &mut |mut e| match &mut e {
         Expr::OuterColumn {
             id,
@@ -359,7 +359,7 @@ fn bind_outer_in(expr: Expr, outer: Option<&Schema>) -> Result<Expr, IrError> {
 }
 
 /// Orient an equality across a correlation boundary, retaining its NULL semantics.
-fn correlation_key(e: &Expr) -> Option<(Expr, BinaryOp, Expr)> {
+pub(crate) fn correlation_key(e: &Expr) -> Option<(Expr, BinaryOp, Expr)> {
     let Expr::BinaryExpr {
         left,
         op: op @ (BinaryOp::Eq | BinaryOp::IsNotDistinctFrom),
@@ -379,9 +379,9 @@ fn correlation_key(e: &Expr) -> Option<(Expr, BinaryOp, Expr)> {
     None
 }
 
-type CorrelationPredicates = (Vec<(Expr, Expr)>, Vec<Expr>);
+pub(crate) type CorrelationPredicates = (Vec<(Expr, Expr)>, Vec<Expr>);
 
-fn split_correlation_predicates_in(
+pub(crate) fn split_correlation_predicates_in(
     predicates: Vec<Expr>,
     schema: &Schema,
 ) -> Result<CorrelationPredicates, IrError> {

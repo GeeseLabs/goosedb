@@ -37,12 +37,14 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_up;
 
-use super::Pulled;
-use super::Rewrite;
-use super::conditional;
-use super::correlation_key;
-use super::has_outer;
-use super::restore;
+use crate::rules::subquery::Pulled;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::conditional;
+use crate::rules::subquery::correlation_key;
+use crate::rules::subquery::dependent::DependentJoin;
+use crate::rules::subquery::has_outer;
+use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::restore;
 use crate::support::bindings::wrap_filter;
 
 #[stacksafe::stacksafe]
@@ -344,7 +346,7 @@ fn requires_guarded_domain_inner(plan: &LogicalPlan, under_key_consumer: bool) -
                     } => agg.any_child(fallible),
                     Expr::Aggregate {
                         func: AggFunc::Sum, ..
-                    } if !super::has_parent_reference(input)
+                    } if !has_parent_reference(input)
                         || !sum_may_overflow_statically(agg, input, &schema) =>
                     {
                         agg.any_child(fallible)
@@ -475,18 +477,17 @@ impl Rewrite {
         *outer = LogicalPlan::CteRef { id, schema };
     }
 
-    pub(super) fn pull_for_outer(
+    pub(crate) fn pull_for_outer(
         &mut self,
         outer: &mut LogicalPlan,
         inner: LogicalPlan,
         guard: Option<&Expr>,
         outputs: Option<Vec<&Expr>>,
     ) -> Result<Pulled, IrError> {
-        if super::dependent::DependentJoin::required(&inner, false) {
+        if DependentJoin::required(&inner, false) {
             self.share_outer(outer);
             let source = wrap_filter(outer.clone(), guard.cloned().into_iter().collect());
-            return super::dependent::DependentJoin::new(source, &inner, self)?
-                .eliminate(inner, self);
+            return DependentJoin::new(source, &inner, self)?.eliminate(inner, self);
         }
         let fallible = requires_guarded_domain(&inner);
         if guard.is_none() && !fallible && !needs_domain(&inner, false) {
@@ -507,7 +508,7 @@ impl Rewrite {
     /// A guarded uncorrelated subquery is shared across selected outer rows.
     /// Route fallible operators through the one-row permission relation before
     /// they read their inputs. An empty permission relation supplies zero rows.
-    pub(super) fn guard_evaluation(
+    pub(crate) fn guard_evaluation(
         &mut self,
         inner: LogicalPlan,
         outer: &mut LogicalPlan,
@@ -547,7 +548,7 @@ impl Rewrite {
         inner.any_expr(&mut |e| !e.is_infallible()) || has_cardinality_check(inner)
     }
 
-    pub(super) fn guard_evaluation_with_permission(
+    pub(crate) fn guard_evaluation_with_permission(
         &mut self,
         inner: LogicalPlan,
         permission: LogicalPlan,
@@ -612,7 +613,7 @@ impl Rewrite {
         .data)
     }
 
-    pub(super) fn ensure_binding_keys(&mut self, pulled: &mut Pulled) -> Result<(), IrError> {
+    pub(crate) fn ensure_binding_keys(&mut self, pulled: &mut Pulled) -> Result<(), IrError> {
         if pulled
             .predicates
             .iter()
@@ -623,7 +624,7 @@ impl Rewrite {
         self.join_binding_domain(pulled).map(|_| ())
     }
 
-    pub(super) fn join_binding_domain(&mut self, pulled: &mut Pulled) -> Result<Expr, IrError> {
+    pub(crate) fn join_binding_domain(&mut self, pulled: &mut Pulled) -> Result<Expr, IrError> {
         let source = self.domain_source.clone().ok_or_else(|| {
             IrError::invalid_sql("Missing binding domain for non-equality correlation")
         })?;
