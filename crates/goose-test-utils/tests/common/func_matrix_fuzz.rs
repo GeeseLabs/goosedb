@@ -247,6 +247,8 @@ enum ValueDomain {
     HexText,
     Base64Text,
     SortDir,
+    QuantOp,
+    QuantKind,
     Separator,
     VarArray,
     VarObject,
@@ -718,6 +720,8 @@ fn gen_value(dt: &DT, domain: ValueDomain, allow_null: bool, rng: &mut Rng) -> V
                     "!not_base64!",
                 ][..],
                 D::SortDir => &["ASC", "DESC", "asc", "desc", "SIDEWAYS"][..],
+                D::QuantOp => &["=", "<>", "<", "<=", ">", ">="][..],
+                D::QuantKind => &["ANY", "SOME", "ALL"][..],
                 D::Separator => &[",", "-", "::", ""][..],
                 _ => &[
                     "",
@@ -1130,6 +1134,10 @@ fn build_scalar_signatures_for(func: SF, rng: &mut Rng) -> Vec<(Vec<DT>, Vec<Val
             &[DT::Variant, DT::Utf8],
             &[D::VarArray, D::Separator],
         )],
+        SF::QuantifiedArray => vec![dom_sig(
+            &[any_dt, DT::Variant, DT::Utf8, DT::Utf8],
+            &[D::General, D::VarArray, D::QuantOp, D::QuantKind],
+        )],
         SF::Random | SF::Uuid | SF::UuidV7 | SF::SamplePriority | SF::Unnest => vec![],
     }
 }
@@ -1152,7 +1160,15 @@ fn resolve_scalar_out_type(func: SF, arg_types: &[DT]) -> Option<(Vec<DT>, DT)> 
             .collect(),
     );
     let args = (0..arg_types.len())
-        .map(|i| col_untyped(&schema, i))
+        .map(|i| {
+            if func == SF::QuantifiedArray && i == 2 {
+                UntypedExpr::Literal(V::Utf8("=".into()))
+            } else if func == SF::QuantifiedArray && i == 3 {
+                UntypedExpr::Literal(V::Utf8("ANY".into()))
+            } else {
+                col_untyped(&schema, i)
+            }
+        })
         .collect();
     let expr = type_check(UntypedExpr::ScalarFunction { func, args }, &schema).ok()?;
     let out_type = expr.data_type(&schema).ok()?;
@@ -1838,9 +1854,17 @@ fn generate_case_from_seed(case_seed: u64, deterministic_scalars: &[SF]) -> Fuzz
     ];
 
     for (col_idx, (dt, &domain)) in arg_types.iter().zip(domains.iter()).enumerate() {
-        let allow_col_null = !is_dec_prod;
-        let force_constant = (!force_all_null_col0 || col_idx > 0)
-            && ((want_dict_fast && col_idx > 0) || rng.gen_bool(1, 5));
+        let is_quant_meta = matches!(
+            op,
+            FuzzOp::Scalar {
+                func: SF::QuantifiedArray,
+                ..
+            }
+        ) && col_idx >= 2;
+        let allow_col_null = !is_dec_prod && !is_quant_meta;
+        let force_constant = is_quant_meta
+            || ((!force_all_null_col0 || col_idx > 0)
+                && ((want_dict_fast && col_idx > 0) || rng.gen_bool(1, 5)));
         let vals: Vec<V> = if force_all_null_col0 && col_idx == 0 {
             active_mask
                 .iter()
@@ -1854,7 +1878,7 @@ fn generate_case_from_seed(case_seed: u64, deterministic_scalars: &[SF]) -> Fuzz
                 .collect()
         } else if force_constant {
             let allow_null = allow_col_null && !(want_dict_fast && col_idx > 0);
-            let c = if sel_kind == SelKind::Empty && rng.gen_bool(1, 2) {
+            let c = if !is_quant_meta && sel_kind == SelKind::Empty && rng.gen_bool(1, 2) {
                 gen_poison_value(dt, domain, &mut rng)
             } else {
                 gen_value(dt, domain, allow_null, &mut rng)

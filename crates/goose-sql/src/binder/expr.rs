@@ -815,6 +815,30 @@ impl SqlBinder<'_> {
                 negated,
             });
         }
+        if let InTarget::QuantifiedArray(op, array_expr) = target {
+            let op_str = match op {
+                BinaryOperator::Eq => "=",
+                BinaryOperator::NotEq => "<>",
+                BinaryOperator::Lt => "<",
+                BinaryOperator::LtEq => "<=",
+                BinaryOperator::Gt => ">",
+                BinaryOperator::GtEq => ">=",
+                _ => exn::bail!(SqlError::invalid_sql("Invalid quantified comparison")),
+            };
+            let lhs = self.lower_expr(inner, scope, aliases)?;
+            let arr = self.lower_expr(array_expr, scope, aliases)?;
+            return Ok(UntypedExpr::ScalarFunction {
+                func: ScalarFunc::QuantifiedArray,
+                args: vec![
+                    lhs,
+                    arr,
+                    UntypedExpr::Literal(ScalarValue::Utf8(op_str.to_owned())),
+                    UntypedExpr::Literal(ScalarValue::Utf8(
+                        if negated { "ALL" } else { "ANY" }.to_owned(),
+                    )),
+                ],
+            });
+        }
         let InTarget::List(items) = target else {
             exn::bail!(SqlError::invalid_sql(
                 "Only IN (list) is currently supported"

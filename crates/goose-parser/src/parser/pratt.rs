@@ -178,22 +178,24 @@ impl Grammar<'_> {
                 ) && self
                     .peek()
                     .is_some_and(|t| t.word("ANY") || t.word("SOME") || t.word("ALL"))
-                    && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(")
-                    && self.tokens.get(self.pos + 2).is_some_and(|t| {
-                        t.word("SELECT")
-                            || t.word("WITH")
-                            || t.word("VALUES")
-                            || t.word("FROM")
-                            || t.text == "("
-                    }) =>
+                    && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(") =>
             {
                 let all = self.peek().is_some_and(|t| t.word("ALL"));
+                let mut inner = *self;
+                inner.pos += 2;
+                let is_subquery = starts_with_query(inner);
                 self.pos += 1;
-                let query = query::query;
-                let (_, rhs, _) = self.accept(rule! {"(" ~ ^#query ~ ^")"})?;
+                let target = if is_subquery {
+                    let query = query::query;
+                    let (_, rhs, _) = self.accept(rule! {"(" ~ ^#query ~ ^")"})?;
+                    InTarget::Quantified(op, Box::new(rhs))
+                } else {
+                    let (_, rhs, _) = self.accept(rule! {"(" ~ ^#expr ~ ^")"})?;
+                    InTarget::QuantifiedArray(op, Box::new(rhs))
+                };
                 ExprKind::In {
                     expr: left,
-                    target: InTarget::Quantified(op, Box::new(rhs)),
+                    target,
                     negated: all,
                 }
             }
@@ -313,4 +315,47 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
         "||" => (Precedence::Product, BinaryOperator::StringConcat),
         _ => return None,
     })
+}
+
+fn starts_with_query(mut input: Grammar<'_>) -> bool {
+    while input.tokens.get(input.pos).is_some_and(|t| t.text == "(") {
+        let mut depth = 1usize;
+        let mut close = input.pos + 1;
+        while let Some(tok) = input.tokens.get(close) {
+            if tok.text == "(" {
+                depth += 1;
+            } else if tok.text == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            close += 1;
+        }
+        if depth != 0 {
+            return false;
+        }
+        let mut suffix = input;
+        suffix.pos = close + 1;
+        let valid_query_suffix = input.tokens.get(close + 1).is_some_and(|t| {
+            t.text == ")"
+                || t.word("HAVING")
+                || t.word("QUALIFY")
+                || t.word("EXTEND")
+                || t.word("SET")
+                || t.word("DROP")
+                || t.word("RENAME")
+                || t.word("PIVOT")
+                || t.word("UNPIVOT")
+                || query::starts_scope_clause(suffix)
+        });
+        if !valid_query_suffix {
+            return false;
+        }
+        input.pos += 1;
+    }
+    input
+        .tokens
+        .get(input.pos)
+        .is_some_and(|t| t.word("SELECT") || t.word("WITH") || t.word("VALUES") || t.word("FROM"))
 }

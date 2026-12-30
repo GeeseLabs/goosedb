@@ -705,3 +705,323 @@ pub(crate) fn eval_arrays_overlap(
         nulls: nulls.map(MutableBitmap::freeze),
     }))
 }
+
+fn parse_quantified_op(raw: &str) -> exn::Result<goose_ir::BinaryOp, FunctionError> {
+    use goose_ir::BinaryOp;
+    match raw {
+        "=" => Ok(BinaryOp::Eq),
+        "<>" | "!=" => Ok(BinaryOp::NotEq),
+        "<" => Ok(BinaryOp::Lt),
+        "<=" => Ok(BinaryOp::LtEq),
+        ">" => Ok(BinaryOp::Gt),
+        ">=" => Ok(BinaryOp::GtEq),
+        other => exn::bail!(FunctionError::invalid_sql(format!(
+            "Unsupported quantified array comparison operator '{other}'"
+        ))),
+    }
+}
+
+fn parse_quantifier_is_all(raw: &str) -> exn::Result<bool, FunctionError> {
+    if raw.eq_ignore_ascii_case("ANY") || raw.eq_ignore_ascii_case("SOME") {
+        Ok(false)
+    } else if raw.eq_ignore_ascii_case("ALL") {
+        Ok(true)
+    } else {
+        exn::bail!(FunctionError::invalid_sql(format!(
+            "Unsupported array quantifier '{raw}'"
+        )))
+    }
+}
+
+fn variant_elem_to_scalar(
+    elem: VariantRef<'_>,
+    lhs_dt: &DataType,
+) -> exn::Result<Option<ScalarValue>, FunctionError> {
+    if matches!(elem, VariantRef::JsonNull) {
+        return Ok(None);
+    }
+    if *lhs_dt == DataType::Variant {
+        let mut vb = VariantBuilder::new();
+        vb.add_value(elem).map_err(FunctionError::from_ir)?;
+        return Ok(Some(ScalarValue::Variant(
+            vb.finish().map_err(FunctionError::from_ir)?,
+        )));
+    }
+    let scalar = match elem {
+        VariantRef::JsonNull => unreachable!("handled above"),
+        VariantRef::Boolean(b) => ScalarValue::Boolean(b),
+        VariantRef::Int(n) => ScalarValue::Int64(n),
+        VariantRef::UInt(u) => ScalarValue::UInt64(u),
+        VariantRef::Float(f) => ScalarValue::Float64(f),
+        VariantRef::Decimal(v, s) => ScalarValue::Decimal128(v, 38, s),
+        VariantRef::Date32(d) => ScalarValue::Date32(d),
+        VariantRef::TimestampMicros(ts) => ScalarValue::TimestampMicros(ts),
+        VariantRef::String(s) => ScalarValue::Utf8(s.to_owned()),
+        VariantRef::Binary(b) => ScalarValue::Binary(b.to_vec()),
+        VariantRef::Array(_) | VariantRef::Object(_) => {
+            let mut vb = VariantBuilder::new();
+            vb.add_value(elem).map_err(FunctionError::from_ir)?;
+            ScalarValue::Variant(vb.finish().map_err(FunctionError::from_ir)?)
+        }
+    };
+    Ok(Some(scalar))
+}
+
+fn typed_probe_scalar(dt: &DataType) -> Option<ScalarValue> {
+    Some(match dt {
+        DataType::Null | DataType::Variant => return None,
+        DataType::Boolean => ScalarValue::Boolean(false),
+        DataType::Int8 => ScalarValue::Int8(0),
+        DataType::Int16 => ScalarValue::Int16(0),
+        DataType::Int32 => ScalarValue::Int32(0),
+        DataType::Int64 => ScalarValue::Int64(0),
+        DataType::UInt8 => ScalarValue::UInt8(0),
+        DataType::UInt16 => ScalarValue::UInt16(0),
+        DataType::UInt32 => ScalarValue::UInt32(0),
+        DataType::UInt64 => ScalarValue::UInt64(0),
+        DataType::Float32 => ScalarValue::Float32(0.0),
+        DataType::Float64 => ScalarValue::Float64(0.0),
+        DataType::Decimal(p, s) => ScalarValue::Decimal128(0, *p, *s),
+        DataType::Utf8 => ScalarValue::Utf8("1970-01-01".to_owned()),
+        DataType::Binary => ScalarValue::Binary(Vec::new()),
+        DataType::Date32 => ScalarValue::Date32(0),
+        DataType::TimestampMicros => ScalarValue::TimestampMicros(0),
+        _ => return None,
+    })
+}
+
+fn eval_quantified_const_elems(
+    lhs_val: &ScalarValue,
+    elems: &[Option<ScalarValue>],
+    op: goose_ir::BinaryOp,
+    is_all: bool,
+) -> exn::Result<Option<bool>, FunctionError> {
+    if elems.is_empty() {
+        return Ok(Some(is_all));
+    }
+    if lhs_val.is_null() {
+        return Ok(None);
+    }
+    let mut saw_null = false;
+    let mut decided: Option<bool> = None;
+    for elem in elems {
+        let Some(rhs_val) = elem else {
+            saw_null = true;
+            continue;
+        };
+        let matched = crate::kernels::cmp_words::compare_constants(lhs_val, op, rhs_val)
+            .map_err(|err| FunctionError::from_vector(err.into()))?;
+        if decided.is_none() {
+            if !is_all && matched {
+                decided = Some(true);
+            } else if is_all && !matched {
+                decided = Some(false);
+            }
+        }
+    }
+    if let Some(b) = decided {
+        Ok(Some(b))
+    } else if saw_null {
+        Ok(None)
+    } else {
+        Ok(Some(is_all))
+    }
+}
+
+fn eval_quantified_streaming_array(
+    lhs_val: &ScalarValue,
+    lhs_dt: &DataType,
+    lhs_probe: Option<&ScalarValue>,
+    arr: ArrayRef<'_>,
+    op: goose_ir::BinaryOp,
+    is_all: bool,
+) -> exn::Result<Option<bool>, FunctionError> {
+    if arr.is_empty() {
+        return Ok(Some(is_all));
+    }
+    let lhs_is_null = lhs_val.is_null();
+    let mut saw_null = false;
+    let mut decided: Option<bool> = None;
+    for elem in arr.iter() {
+        let Some(rhs_val) = variant_elem_to_scalar(elem, lhs_dt)? else {
+            saw_null = true;
+            continue;
+        };
+        if lhs_is_null {
+            if let Some(probe) = lhs_probe {
+                crate::kernels::cmp_words::compare_constants(probe, op, &rhs_val)
+                    .map_err(|err| FunctionError::from_vector(err.into()))?;
+            }
+            continue;
+        }
+        let matched = crate::kernels::cmp_words::compare_constants(lhs_val, op, &rhs_val)
+            .map_err(|err| FunctionError::from_vector(err.into()))?;
+        if decided.is_none() {
+            if !is_all && matched {
+                decided = Some(true);
+            } else if is_all && !matched {
+                decided = Some(false);
+            }
+        }
+    }
+    if lhs_is_null {
+        Ok(None)
+    } else if let Some(b) = decided {
+        Ok(Some(b))
+    } else if saw_null {
+        Ok(None)
+    } else {
+        Ok(Some(is_all))
+    }
+}
+
+/// Evaluates SQL `<lhs> <op> ANY|SOME|ALL(<array_expr>)` with exact SQL 3VL semantics.
+pub(crate) fn eval_quantified_array(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    let [lhs_vec, arr_vec, op_vec, quant_vec] = args else {
+        exn::bail!(FunctionError::invalid_sql(
+            "Quantified array comparison requires 4 arguments"
+        ));
+    };
+    if len == 0
+        || active.is_some_and(|s| s.active_count() == 0)
+        || arr_vec.data_type() == DataType::Null
+    {
+        return Ok(Vector::new_null(DataType::Boolean, len));
+    }
+    let const_meta = if op_vec.broadcast_value().is_some() && quant_vec.broadcast_value().is_some()
+    {
+        let Some(op_raw) = text_at(op_vec, 0)? else {
+            exn::bail!(FunctionError::invalid_sql(
+                "Quantified array comparison requires a non-null operator"
+            ));
+        };
+        let Some(quant_raw) = text_at(quant_vec, 0)? else {
+            exn::bail!(FunctionError::invalid_sql(
+                "Quantified array comparison requires a non-null quantifier"
+            ));
+        };
+        Some((
+            parse_quantified_op(op_raw)?,
+            parse_quantifier_is_all(quant_raw)?,
+        ))
+    } else {
+        None
+    };
+    let lhs_dt = lhs_vec.data_type();
+    let lhs_probe = typed_probe_scalar(&lhs_dt);
+
+    // Decode and type-validate a constant array once under `EvalScratchGuard` so both constant-LHS
+    // and streaming-LHS queries (such as `WHERE nspname = ANY(current_schemas(true))`) avoid
+    // per-row decoding while preserving element-order-independent type errors.
+    let mut const_scratch = EvalScratchGuard::default();
+    let const_elems = if let Some((op, _)) = const_meta
+        && arr_vec.broadcast_value().is_some()
+    {
+        if arr_vec.is_null(0) {
+            return Ok(Vector::new_null(DataType::Boolean, len));
+        }
+        let Some(arr) = strict_array_at(arr_vec, 0, "Quantified ANY/ALL")? else {
+            return Ok(Vector::new_null(DataType::Boolean, len));
+        };
+        let mut decoded_bytes = arr
+            .len()
+            .saturating_mul(std::mem::size_of::<Option<ScalarValue>>());
+        const_scratch
+            .try_reserve_total(decoded_bytes)
+            .map_err(FunctionError::from_vector)?;
+        let mut decoded = Vec::with_capacity(arr.len());
+        for elem in arr.iter() {
+            let val = variant_elem_to_scalar(elem, &lhs_dt)?;
+            if let Some(sv) = &val {
+                let extra = match sv {
+                    ScalarValue::Utf8(s) => s.len(),
+                    ScalarValue::Binary(b) => b.len(),
+                    ScalarValue::Variant(v) => v.as_bytes().len(),
+                    _ => 0,
+                };
+                if extra > 0 {
+                    decoded_bytes = decoded_bytes.saturating_add(extra);
+                    const_scratch
+                        .try_reserve_total(decoded_bytes)
+                        .map_err(FunctionError::from_vector)?;
+                }
+                if let Some(probe) = &lhs_probe {
+                    crate::kernels::cmp_words::compare_constants(probe, op, sv)
+                        .map_err(|err| FunctionError::from_vector(err.into()))?;
+                }
+            }
+            decoded.push(val);
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
+    if let Some((op, is_all)) = const_meta
+        && let Some(elems) = &const_elems
+        && lhs_vec.broadcast_value().is_some()
+    {
+        let lhs_val = lhs_vec.get_scalar(0);
+        let result = eval_quantified_const_elems(&lhs_val, elems, op, is_all)?;
+        let sv = result.map_or(ScalarValue::Null(DataType::Boolean), ScalarValue::Boolean);
+        return Ok(Vector::new_constant(sv, len));
+    }
+
+    let mut vals = MutableBitmap::with_capacity(len);
+    let mut nulls: Option<MutableBitmap> = None;
+    for row in 0..len {
+        if active.is_some_and(|s| !s.is_selected(row)) {
+            nulls
+                .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                .unset(row);
+            vals.push(false);
+            continue;
+        }
+        let (op, is_all) = if let Some(meta) = const_meta {
+            meta
+        } else {
+            let Some(op_raw) = text_at(op_vec, row)? else {
+                exn::bail!(FunctionError::invalid_sql(
+                    "Quantified array comparison requires a non-null operator"
+                ));
+            };
+            let Some(quant_raw) = text_at(quant_vec, row)? else {
+                exn::bail!(FunctionError::invalid_sql(
+                    "Quantified array comparison requires a non-null quantifier"
+                ));
+            };
+            (
+                parse_quantified_op(op_raw)?,
+                parse_quantifier_is_all(quant_raw)?,
+            )
+        };
+        let outcome = if let Some(elems) = &const_elems {
+            let lhs_val = lhs_vec.get_scalar(row);
+            eval_quantified_const_elems(&lhs_val, elems, op, is_all)?
+        } else if arr_vec.is_null(row) {
+            None
+        } else if let Some(arr) = strict_array_at(arr_vec, row, "Quantified ANY/ALL")? {
+            let lhs_val = lhs_vec.get_scalar(row);
+            eval_quantified_streaming_array(&lhs_val, &lhs_dt, lhs_probe.as_ref(), arr, op, is_all)?
+        } else {
+            None
+        };
+        match outcome {
+            Some(b) => vals.push(b),
+            None => {
+                nulls
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                    .unset(row);
+                vals.push(false);
+            }
+        }
+    }
+    Ok(Vector::Flat(FlatVector::Boolean {
+        values: vals.freeze(),
+        nulls: nulls.map(MutableBitmap::freeze),
+    }))
+}

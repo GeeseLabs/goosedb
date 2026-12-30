@@ -159,6 +159,7 @@ const fn is_sql_callable(func: ScalarFunc) -> bool {
             | ScalarFunc::IsNullValue
             | ScalarFunc::JsonExtractString
             | ScalarFunc::JsonExtractScalar
+            | ScalarFunc::QuantifiedArray
     )
 }
 
@@ -1248,6 +1249,13 @@ impl FuncRegistry {
                 (2, Some(2)),
                 true,
                 |args, active, _, len| variant::array::eval_array_position(args, active, len)
+            ),
+            scalar_entry!(
+                QuantifiedArray,
+                ScalarArguments::QuantifiedArray,
+                (4, Some(4)),
+                true,
+                |args, active, _, len| variant::array::eval_quantified_array(args, active, len)
             ),
             scalar_entry!(
                 ArrayConcat,

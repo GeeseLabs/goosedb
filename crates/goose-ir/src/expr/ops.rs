@@ -393,7 +393,8 @@ impl ScalarFunc {
             | Self::ArrayDistinct
             | Self::ArraySort
             | Self::ArrayToString
-            | Self::ArraysOverlap => crate::Volatility::Immutable,
+            | Self::ArraysOverlap
+            | Self::QuantifiedArray => crate::Volatility::Immutable,
         }
     }
 
@@ -548,6 +549,7 @@ scalar_functions! {
     ArraysOverlap => "ARRAYS_OVERLAP",
     Ascii => "ASCII",
     Chr => "CHR",
+    QuantifiedArray => "QUANTIFIED_ARRAY",
 }
 
 macro_rules! expr_bin_methods {
@@ -874,7 +876,8 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::IsInf
         | ScalarFunc::JsonValid
         | ScalarFunc::ArrayContains
-        | ScalarFunc::ArraysOverlap => DataType::Boolean,
+        | ScalarFunc::ArraysOverlap
+        | ScalarFunc::QuantifiedArray => DataType::Boolean,
         ScalarFunc::ExtractEpoch
         | ScalarFunc::Power
         | ScalarFunc::Sqrt

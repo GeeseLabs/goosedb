@@ -58,11 +58,8 @@ def _type(name):
 
 
 class _Preparer(IdentifierPreparer):
-    def schema_for_object(self, obj):
-        return None if obj.schema == "default" else obj.schema
-
     def quote_schema(self, schema, force=None):
-        # Mounted schemas are exposed as catalog.schema (nested namespaces stay one schema ident).
+        # Schemas are exposed as catalog.schema (nested namespaces stay one schema ident).
         return ".".join(self.quote_identifier(part) for part in schema.split(".", 1))
 
 
@@ -116,43 +113,114 @@ class GooseDBDialect(DefaultDialect):
     def do_rollback(self, dbapi_connection):
         pass
 
+    _BUILTIN_SCHEMA_VIEWS = {
+        "information_schema": ("columns", "schemata", "tables", "views"),
+        "pg_catalog": (
+            "pg_am",
+            "pg_attrdef",
+            "pg_attribute",
+            "pg_class",
+            "pg_constraint",
+            "pg_description",
+            "pg_index",
+            "pg_namespace",
+            "pg_tables",
+            "pg_type",
+            "pg_views",
+        ),
+        "system": (
+            "catalogs",
+            "columns",
+            "functions",
+            "schemas",
+            "settings",
+            "table_properties",
+            "tables",
+            "views",
+        ),
+    }
+
+    def _builtin_views(self, schema):
+        if not schema:
+            return None
+        views = self._BUILTIN_SCHEMA_VIEWS.get(schema.lower())
+        return list(views) if views is not None else None
+
     def _get_default_schema_name(self, connection):
-        return "default"
+        catalog, schema = connection.exec_driver_sql(
+            "SELECT current_database(), current_schema()"
+        ).one()
+        if not catalog:
+            if schema and "." in schema:
+                return schema
+            return f"memory.{schema or 'default'}"
+        return f"{catalog}.{schema or 'default'}"
+
+    def _resolve_schema(self, connection, schema, *, qualify_default=False):
+        if not schema:
+            return self._get_default_schema_name(connection) if qualify_default else None
+        if schema.lower() in self._BUILTIN_SCHEMA_VIEWS:
+            return schema.lower()
+        if "." in schema:
+            return schema
+        default_schema = self._get_default_schema_name(connection)
+        catalog = (
+            default_schema.split(".", 1)[0]
+            if default_schema and "." in default_schema
+            else "memory"
+        )
+        return f"{catalog}.{schema}"
 
     @reflection.cache
     def get_schema_names(self, connection, **kw):
-        names = {"default"}
-        for catalog, schema in connection.exec_driver_sql("SHOW SCHEMAS"):
-            if catalog != "memory":
-                names.add(f"{catalog}.{schema}")
-        return sorted(names)
+        schemas = {
+            f"{catalog}.{schema}"
+            for catalog, schema in connection.exec_driver_sql("SHOW SCHEMAS")
+        }
+        default_schema = self._get_default_schema_name(connection)
+        if default_schema:
+            schemas.add(default_schema)
+        return sorted(schemas)
 
     def _names(self, connection, kind, schema):
+        target = self._resolve_schema(connection, schema, qualify_default=True)
         sql = f"SHOW {kind}"
-        if schema and schema != "default":
-            sql += " FROM " + self.identifier_preparer.quote_schema(schema)
+        if target:
+            sql += " FROM " + self.identifier_preparer.quote_schema(target)
         return connection.exec_driver_sql(sql).scalars().all()
 
     @reflection.cache
     def get_view_names(self, connection, schema=None, **kw):
+        builtin = self._builtin_views(schema)
+        if builtin is not None:
+            return builtin
         return self._names(connection, "VIEWS", schema)
 
     @reflection.cache
     def get_table_names(self, connection, schema=None, **kw):
+        if self._builtin_views(schema) is not None:
+            return []
         # SHOW TABLES includes views.
         views = set(self.get_view_names(connection, schema=schema, **kw))
         return [n for n in self._names(connection, "TABLES", schema) if n not in views]
 
     @reflection.cache
     def has_table(self, connection, table_name, schema=None, **kw):
+        builtin = self._builtin_views(schema)
+        if builtin is not None:
+            return table_name.lower() in builtin
         return table_name in self._names(connection, "TABLES", schema)
 
     @reflection.cache
     def get_columns(self, connection, table_name, schema=None, **kw):
         prep = self.identifier_preparer
-        name = prep.quote_identifier(table_name)
-        if schema and schema != "default":
-            name = prep.quote_schema(schema) + "." + name
+        target = self._resolve_schema(connection, schema, qualify_default=False)
+        effective_name = (
+            table_name.lower() if target in self._BUILTIN_SCHEMA_VIEWS else table_name
+        )
+        name = prep.quote_identifier(effective_name)
+        if target:
+            name = prep.quote_schema(target) + "." + name
         try:
             rows = connection.exec_driver_sql("DESCRIBE " + name)
             return [dict(name=n, type=_type(t), nullable=nullable, default=None)

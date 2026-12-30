@@ -164,6 +164,7 @@ pub(crate) enum ScalarArguments {
     ArrayLookup,
     ArraySort,
     ArrayToString,
+    QuantifiedArray,
 }
 
 pub struct ScalarFuncEntry {

@@ -968,6 +968,7 @@ impl SourceCollector<'_> {
                 self.expr(expr);
                 match target {
                     InTarget::List(v) => self.exprs(v),
+                    InTarget::QuantifiedArray(_, arr) => self.expr(arr),
                     InTarget::Subquery(q) | InTarget::Quantified(_, q) => self.query(q),
                 }
             }

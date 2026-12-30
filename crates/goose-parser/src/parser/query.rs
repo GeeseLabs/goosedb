@@ -363,7 +363,7 @@ fn is_sql_named_window_ahead(i: Grammar<'_>) -> bool {
         && i.tokens.get(i.pos + 3).is_some_and(|t| t.text == "(")
 }
 
-fn starts_scope_clause(i: Grammar<'_>) -> bool {
+pub(super) fn starts_scope_clause(i: Grammar<'_>) -> bool {
     if i.at("WINDOW") {
         return !is_sql_named_window_ahead(i);
     }
@@ -447,6 +447,7 @@ fn expr_has_function(expr: &Expr) -> bool {
             expr_has_function(expr)
                 || match target {
                     crate::ast::InTarget::List(list) => list.iter().any(expr_has_function),
+                    crate::ast::InTarget::QuantifiedArray(_, arr) => expr_has_function(arr),
                     crate::ast::InTarget::Subquery(_) | crate::ast::InTarget::Quantified(..) => {
                         false
                     }
