@@ -81,6 +81,7 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
 }
 
 /// True division of two SQL integers, including mixed signed and unsigned widths.
+#[inline]
 pub fn integer_division(a: i128, b: i128) -> Result<f64, IrError> {
     if b == 0 {
         return Err(IrError::division_by_zero("Division by zero"));

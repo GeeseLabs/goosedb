@@ -282,11 +282,19 @@ pub fn compare_float_sum(terms: [(f64, u128); 3], n: u128) -> Ordering {
 /// Divide a signed sum or integer by a nonzero count, rounding once to nearest even.
 #[inline]
 pub fn integer_ratio(value: i128, count: u64) -> f64 {
-    let n = value.unsigned_abs();
-    let d = u128::from(count);
-    if count == 0 || (n <= 1 << 53 && d <= 1 << 53) {
+    // Both operands fit in i64 and convert exactly with a signed machine-word cast.
+    if value.unsigned_abs() <= 1 << 53 && count <= 1 << 53 {
+        return (value as i64) as f64 / (count as i64) as f64;
+    }
+    wide_integer_ratio(value, count)
+}
+
+fn wide_integer_ratio(value: i128, count: u64) -> f64 {
+    if count == 0 {
         return value as f64 / count as f64;
     }
+    let n = value.unsigned_abs();
+    let d = u128::from(count);
     if n == 0 {
         return 0.0;
     }
