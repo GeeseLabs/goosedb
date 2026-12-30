@@ -35,6 +35,7 @@ mod pull_shuffle;
 mod rows;
 mod scale_components;
 mod scan_filter_perf_regressions;
+mod scan_length_projection;
 mod shuffle_reservoir;
 mod tests_wire_codec;
 mod window_join_setops_edge_cases;

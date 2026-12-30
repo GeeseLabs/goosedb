@@ -633,6 +633,7 @@ mod scan_projection_tests {
     fn decode_physical_plan_rejects_oob_scan_projection() {
         let plan = PhysicalPlan::Scan {
             spec: TableScanSpec {
+                length_projections: Vec::new(),
                 table_name: "t".into(),
                 schema: Schema::new(vec![Field::new("a", DataType::Int64, false)]),
                 projection: Some(vec![3]),

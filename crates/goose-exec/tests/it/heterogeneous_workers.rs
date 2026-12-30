@@ -69,6 +69,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
     };
     let plan = PhysicalPlan::Scan {
         spec: goose_ir::TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "wide".into(),
             schema,
             projection: None,

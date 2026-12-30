@@ -671,6 +671,7 @@ fn physical_join_kind_hash<H: Hasher>(k: &JoinKind, state: &mut H) {
 fn physical_scan_eq(a: &TableScanSpec, b: &TableScanSpec) -> bool {
     a.table_name == b.table_name
         && a.projection == b.projection
+        && a.length_projections == b.length_projections
         && a.limit == b.limit
         && a.key_sets == b.key_sets
         && physical_schema_eq(&a.schema, &b.schema)
@@ -684,6 +685,7 @@ fn physical_scan_eq(a: &TableScanSpec, b: &TableScanSpec) -> bool {
 fn physical_scan_hash<H: Hasher>(s: &TableScanSpec, state: &mut H) {
     s.table_name.hash(state);
     s.projection.hash(state);
+    s.length_projections.hash(state);
     s.limit.hash(state);
     s.key_sets.hash(state);
     physical_schema_hash(&s.schema, state);

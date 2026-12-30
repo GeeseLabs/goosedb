@@ -102,6 +102,9 @@ pub fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema)
     let PhysicalPlan::Scan { spec } = input else {
         return false;
     };
+    if !spec.length_projections.is_empty() {
+        return false;
+    }
     if !same_width && !spec.filters.is_empty() {
         return false;
     }
@@ -349,6 +352,9 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
     };
     match plan {
         PhysicalPlan::Scan { spec } => {
+            if !spec.length_projections.is_empty() {
+                return;
+            }
             if state
                 .catalog
                 .get(&spec.table_name)

@@ -492,6 +492,15 @@ pub(super) fn validate_physical_plan(
                     }
                 }
             }
+            for lp in &spec.length_projections {
+                if lp.column >= spec.schema.len() {
+                    exn::bail!(DistributedError::data_corruption(format!(
+                        "Invalid TableScan length projection index {} for schema of width {}",
+                        lp.column,
+                        spec.schema.len()
+                    )));
+                }
+            }
             for filter in &spec.filters {
                 validate_expr(filter, next)?;
             }

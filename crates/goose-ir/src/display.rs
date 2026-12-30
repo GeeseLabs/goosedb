@@ -502,9 +502,26 @@ impl ExplainNode {
                 .join(", "),
             None => "*".to_owned(),
         };
+        let length_projection = spec
+            .length_projections
+            .iter()
+            .map(|lp| {
+                let name = spec
+                    .schema
+                    .fields
+                    .get(lp.column)
+                    .map_or("?", |f| f.name.as_str());
+                format!("{name}:{:?}", lp.kind)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         Self::new(operator)
             .attr("table", &spec.table_name)
             .attr("projection", format!("[{projection}]"))
+            .optional(
+                "lengths",
+                (!spec.length_projections.is_empty()).then(|| format!("[{length_projection}]")),
+            )
             .optional(
                 "filters",
                 (!spec.filters.is_empty()).then(|| format!("[{}]", labels.list(&spec.filters))),

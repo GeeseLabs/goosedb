@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicBool;
 
 use goose_ir::Expr;
 use goose_ir::JoinType;
+use goose_ir::LengthProjection;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_vector::BloomFilter;
@@ -72,6 +73,9 @@ fn fold_elided_join_projections(
     spec: &TableScanSpec,
     steps: &mut [StreamStep],
 ) -> exn::Result<Option<Vec<usize>>, ExecError> {
+    if !spec.length_projections.is_empty() {
+        return Ok(spec.projection.clone());
+    }
     let mut has_drop = false;
     let prefix = steps
         .iter()
@@ -340,6 +344,7 @@ impl MorselCursor for LeasedMorselCursor {
 struct LeasedFileCursor {
     source: Arc<dyn TableSource>,
     projection: Option<Vec<usize>>,
+    length_projections: Vec<LengthProjection>,
     filters: Vec<Expr>,
     runtime_filters: Vec<RuntimeFilter>,
     shared_count: usize,
@@ -399,6 +404,7 @@ impl MorselCursor for LeasedFileCursor {
                     &self.filters,
                     self.morsel_size,
                 )
+                .with_length_projections(&self.length_projections)
                 .with_runtime_filters(&self.runtime_filters)
                 .with_drivers(self.target_drivers),
                 self.shared_count,
@@ -571,10 +577,17 @@ pub fn build_scan_source(
     if !compiled_blooms.is_empty() && shared_count == 0 {
         rf_meta.applied_producer_join_ids.insert(0, 0);
     }
-    let scan_output_schema = match projection {
+    let mut scan_output_schema = match projection {
         Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
         None => Arc::new(spec.schema.clone()),
     };
+    if !spec.length_projections.is_empty() {
+        let mut schema = (*scan_output_schema).clone();
+        schema
+            .fields
+            .extend(spec.try_length_output_fields().map_err(ExecError::from)?);
+        scan_output_schema = Arc::new(schema);
+    }
     let infallible_filters = spec
         .filters
         .iter()
@@ -616,6 +629,7 @@ pub fn build_scan_source(
                 let cursor = LeasedFileCursor {
                     source: Arc::clone(ts),
                     projection: projection.map(|p| p.to_vec()),
+                    length_projections: spec.length_projections.clone(),
                     filters: spec.filters.clone(),
                     runtime_filters: runtime_filters.clone(),
                     shared_count,
@@ -646,6 +660,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(&runtime_filters)
+                                .with_length_projections(&spec.length_projections)
                                 .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
@@ -664,6 +679,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(shared_filters)
+                                .with_length_projections(&spec.length_projections)
                                 .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
@@ -675,6 +691,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(&runtime_filters)
+                                .with_length_projections(&spec.length_projections)
                                 .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
@@ -779,6 +796,7 @@ pub fn build_scan_source(
                                             morsel_size,
                                         )
                                         .with_runtime_filters(shared_filters)
+                                        .with_length_projections(&spec.length_projections)
                                         .with_drivers(target_drivers),
                                     )
                                     .map_err(ExecError::from_io)?;
@@ -825,6 +843,7 @@ pub fn build_scan_source(
                                         morsel_size,
                                     )
                                     .with_runtime_filters(shared_filters)
+                                    .with_length_projections(&spec.length_projections)
                                     .with_drivers(target_drivers),
                                 )
                                 .map_err(ExecError::from_io)?;
@@ -920,6 +939,7 @@ pub fn build_scan_source(
             .plan_worker_files(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
+                    .with_length_projections(&spec.length_projections)
                     .with_drivers(target_drivers),
                 shared_count,
                 &mut |files| {
@@ -943,6 +963,7 @@ pub fn build_scan_source(
             .plan_local_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
+                    .with_length_projections(&spec.length_projections)
                     .with_drivers(target_drivers),
             )
             .map_err(ExecError::from_io)?,
@@ -950,6 +971,7 @@ pub fn build_scan_source(
             .plan_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
+                    .with_length_projections(&spec.length_projections)
                     .with_drivers(target_drivers),
             )
             .map(|(morsels, stats)| (ScanMorsels::Fixed(morsels), stats))
@@ -985,6 +1007,7 @@ pub fn build_scan_source(
                             morsel_size,
                         )
                         .with_runtime_filters(shared_filters)
+                        .with_length_projections(&spec.length_projections)
                         .with_drivers(target_drivers),
                     )
                     .map_err(ExecError::from_io)?;

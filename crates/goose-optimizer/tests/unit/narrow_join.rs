@@ -411,6 +411,7 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
 
     let scan_fields = |name: &str, fields: Vec<Field>| {
         LogicalPlan::TableScan(goose_ir::TableScanSpec {
+            length_projections: Vec::new(),
             table_name: name.into(),
             schema: Schema::new(fields),
             projection: None,
@@ -463,6 +464,7 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
     let left_scan = scan_fields("fact", vec![f_lk.clone(), f_lzip.clone()]);
     let right_unfiltered = scan_fields("dim", vec![f_rk.clone(), f_rval.clone()]);
     let right_filtered = LogicalPlan::TableScan(goose_ir::TableScanSpec {
+        length_projections: Vec::new(),
         table_name: "dim".into(),
         schema: Schema::new(vec![f_rk.clone(), f_rval.clone()]),
         projection: None,

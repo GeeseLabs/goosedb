@@ -53,6 +53,7 @@ fn build_stacked_plan(
 ) -> PhysicalPlan {
     let cand_scan = PhysicalPlan::Scan {
         spec: TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "candidates".into(),
             schema: cand_schema.clone(),
             projection: None,
@@ -69,6 +70,7 @@ fn build_stacked_plan(
     let make_wit_right = |with_flag_filter: bool, key_name: &str, val_name: &str| {
         let mut base = PhysicalPlan::Scan {
             spec: TableScanSpec {
+                length_projections: Vec::new(),
                 table_name: "witness".into(),
                 schema: wit_schema.clone(),
                 projection: Some(if with_flag_filter {

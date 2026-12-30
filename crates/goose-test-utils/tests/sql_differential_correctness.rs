@@ -861,6 +861,7 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
         partial: false,
         input: Box::new(PhysicalPlan::Scan {
             spec: goose_ir::TableScanSpec {
+                length_projections: Vec::new(),
                 projection: Some(vec![]),
                 ..goose_ir::TableScanSpec::new("left", schema.clone())
             },

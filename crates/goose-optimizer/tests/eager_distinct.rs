@@ -482,6 +482,7 @@ fn semi_and_anti_right_omits_outer_distinct_only_when_safe() {
         let pk = bind("pk", DataType::Int64, false);
         let label = bind("label", DataType::Utf8, false);
         let fact = LogicalPlan::TableScan(TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "fact".into(),
             schema: Schema::new(vec![fk.clone(), tag.clone()]),
             projection: None,
@@ -490,6 +491,7 @@ fn semi_and_anti_right_omits_outer_distinct_only_when_safe() {
             key_sets: vec![],
         });
         let dim = LogicalPlan::TableScan(TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "dim".into(),
             schema: Schema::new(vec![pk.clone(), label.clone()]),
             projection: None,

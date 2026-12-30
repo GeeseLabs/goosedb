@@ -437,13 +437,7 @@ pub enum ScanMorsels {
 /// pairs: whether the worker owns each one, or `None` to decline the listing.
 pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
 
-/// A virtual scan output returning the length of one variable-width column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LengthProjection {
-    /// Column index in the table schema.
-    pub column: usize,
-    pub kind: goose_ir::LengthKind,
-}
+pub use goose_ir::LengthProjection;
 
 /// Parameters controlling scan split planning, pruning, and driver sizing.
 #[derive(Clone, Copy, Debug)]

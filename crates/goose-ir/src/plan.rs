@@ -56,12 +56,24 @@ pub enum LengthKind {
     Char,
 }
 
+/// A virtual scan output returning the length of one variable-width column.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct LengthProjection {
+    /// Column index in the table schema.
+    pub column: usize,
+    pub kind: LengthKind,
+}
+
 /// Pure IR table scan specification independent of any storage or I/O runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TableScanSpec {
     pub table_name: String,
     pub schema: Schema,
     pub projection: Option<Vec<usize>>,
+    /// Virtual length columns appended after the projected raw columns.
+    pub length_projections: Vec<LengthProjection>,
     pub filters: Vec<Expr>,
     /// At most one conjunctive membership per scan column slot.
     pub key_sets: Vec<ScanKeySet>,
@@ -75,6 +87,7 @@ impl TableScanSpec {
             table_name: table_name.into(),
             schema,
             projection: None,
+            length_projections: Vec::new(),
             filters: Vec::new(),
             key_sets: Vec::new(),
             limit: None,
@@ -96,7 +109,28 @@ impl TableScanSpec {
                 field.qualifier = Some(self.table_name.clone());
             }
         }
+        schema.fields.extend(self.try_length_output_fields()?);
         Ok(schema)
+    }
+
+    /// Output fields of the virtual length projections, appended after the raw projection.
+    pub fn try_length_output_fields(&self) -> Result<Vec<Field>, IrError> {
+        self.length_projections
+            .iter()
+            .enumerate()
+            .map(|(i, lp)| {
+                let src = self
+                    .schema
+                    .fields
+                    .get(lp.column)
+                    .ok_or_else(|| IrError::invalid_plan("Invalid length projection column"))?;
+                Ok(Field::new(
+                    format!("__goose_len_{i}"),
+                    DataType::Int32,
+                    src.nullable,
+                ))
+            })
+            .collect()
     }
 }
 

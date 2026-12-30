@@ -110,6 +110,7 @@ fn test_schema() -> Schema {
 fn scan_plan(table: &str, projection: Option<Vec<usize>>, filters: Vec<Expr>) -> PhysicalPlan {
     PhysicalPlan::Scan {
         spec: TableScanSpec {
+            length_projections: Vec::new(),
             table_name: table.to_owned(),
             schema: test_schema(),
             projection,
@@ -436,6 +437,7 @@ fn small_dimension_leaf_dispatches_one_fragment_while_large_fact_fans_out() {
     ]);
     let dim_scan = PhysicalPlan::Scan {
         spec: TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "dim".into(),
             schema: dim_schema.as_ref().clone(),
             projection: None,
@@ -446,6 +448,7 @@ fn small_dimension_leaf_dispatches_one_fragment_while_large_fact_fans_out() {
     };
     let fact_scan = PhysicalPlan::Scan {
         spec: TableScanSpec {
+            length_projections: Vec::new(),
             table_name: "fact".into(),
             schema: fact_schema.as_ref().clone(),
             projection: None,
