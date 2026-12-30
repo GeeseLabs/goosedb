@@ -74,12 +74,22 @@ fn show_statements_lower_to_system_queries_and_reject_removed_aliases() {
             "system.tables",
         ),
         (
+            "SHOW TABLES FROM warehouse.nested1.nested2",
+            &["table_name", "schema_name"][..],
+            "system.tables",
+        ),
+        (
             "SHOW VIEWS",
             &["view_name", "schema_name"][..],
             "system.views",
         ),
         (
             "SHOW VIEWS IN warehouse.analytics",
+            &["view_name", "schema_name"][..],
+            "system.views",
+        ),
+        (
+            "SHOW VIEWS IN warehouse.nested1.nested2",
             &["view_name", "schema_name"][..],
             "system.views",
         ),

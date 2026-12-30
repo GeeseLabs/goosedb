@@ -237,6 +237,17 @@ fn non_empty_ident(id: &Ident) -> exn::Result<String, SqlError> {
     Ok(declared_name(id))
 }
 
+fn show_schema(parts: &[Ident]) -> exn::Result<Option<String>, SqlError> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let names = parts
+        .iter()
+        .map(non_empty_ident)
+        .collect::<exn::Result<Vec<_>, _>>()?;
+    Ok(Some(names.join(".")))
+}
+
 fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -274,7 +285,7 @@ impl SqlBinder<'_> {
             }
             ShowStatement::Tables { catalog, schema } => {
                 let req_cat = catalog.as_ref().map(non_empty_ident).transpose()?;
-                let req_ns = schema.as_ref().map(non_empty_ident).transpose()?;
+                let req_ns = show_schema(&schema)?;
                 let (catalog, schema) = self.provider.resolve_show_scope(
                     req_cat.as_deref(),
                     req_ns.as_deref(),
@@ -288,7 +299,7 @@ impl SqlBinder<'_> {
             }
             ShowStatement::Views { catalog, schema } => {
                 let req_cat = catalog.as_ref().map(non_empty_ident).transpose()?;
-                let req_ns = schema.as_ref().map(non_empty_ident).transpose()?;
+                let req_ns = show_schema(&schema)?;
                 let (catalog, schema) = self.provider.resolve_show_scope(
                     req_cat.as_deref(),
                     req_ns.as_deref(),
