@@ -24,16 +24,16 @@ use goose_ir::LogicalPlan;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::RowEstimate;
 
-use super::Context;
-use super::EquiEdge;
-use super::JoinCostModel;
-use super::JoinTree;
-use super::PairPricing;
-use super::SubsetPricingInput;
-use super::partitioned;
-use super::price_join_pairs;
-use super::price_subset_mask_rows;
-use super::price_subsets_with_residuals;
+use crate::rules::join_reorder::Context;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::JoinCostModel;
+use crate::rules::join_reorder::JoinTree;
+use crate::rules::join_reorder::PairPricing;
+use crate::rules::join_reorder::SubsetPricingInput;
+use crate::rules::join_reorder::partitioned;
+use crate::rules::join_reorder::price_join_pairs;
+use crate::rules::join_reorder::price_subset_mask_rows;
+use crate::rules::join_reorder::price_subsets_with_residuals;
 
 /// Maximum active nodes handled by the bitmask IDP loop (`u64` bitmask).
 const MAX_IDP_LEAVES: usize = 64;
@@ -149,7 +149,7 @@ fn distributed_step_exchange(
     l_width: usize,
     r_rows: f64,
     r_width: usize,
-    pool: super::JoinReorder,
+    pool: crate::rules::join_reorder::JoinReorder,
 ) -> u64 {
     if pool.workers <= 1 {
         return 0;
@@ -173,7 +173,7 @@ pub(crate) fn idp_tree(
 ) -> Option<JoinTree> {
     let n = leaves.len();
     if n > MAX_IDP_LEAVES {
-        return super::greedy_tree(ests, edges, cx.trace);
+        return crate::rules::join_reorder::greedy_tree(ests, edges, cx.trace);
     }
 
     let pricing = price_join_pairs(leaves, ests, sources, edges, cx.stats, cte_plans, false);
@@ -303,7 +303,7 @@ pub(crate) fn idp_tree(
         }
 
         let Some((chosen_size, chosen_mask, chosen_cost, chosen_rows)) = best_block else {
-            return super::greedy_tree(ests, edges, cx.trace);
+            return crate::rules::join_reorder::greedy_tree(ests, edges, cx.trace);
         };
         if let Some(out) = cx.trace {
             writeln!(
@@ -411,7 +411,7 @@ pub(crate) fn idp_tree(
             if set.is_power_of_two() {
                 continue;
             }
-            for (l, r) in super::connected_splits(set, &neighbors) {
+            for (l, r) in crate::rules::join_reorder::connected_splits(set, &neighbors) {
                 if !best_cost[l].is_finite() || !best_cost[r].is_finite() {
                     continue;
                 }
@@ -443,7 +443,7 @@ pub(crate) fn idp_tree(
             )
         }
         if !best_cost[size - 1].is_finite() {
-            return super::greedy_tree(ests, edges, cx.trace);
+            return crate::rules::join_reorder::greedy_tree(ests, edges, cx.trace);
         }
         recover_dist(size - 1, &split_left)
     } else {

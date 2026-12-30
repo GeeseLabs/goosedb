@@ -491,7 +491,7 @@ fn wrap_target_with_semi(
 /// Try to derive a left-side `LeftSemi` union filter from `keep_above` over a chain of
 /// `LEFT JOIN`s rooted at `input`. Mutates `input` in place and returns `Some(new_ctes)`
 /// (possibly empty if all referenced right sides were already `CteRef`s) when applied.
-pub(super) fn try_derive_outer_disjunctive_semi(
+pub(crate) fn try_derive_outer_disjunctive_semi(
     input: &mut LogicalPlan,
     keep_above: &[Expr],
     definitions: &HashMap<u64, &LogicalPlan>,

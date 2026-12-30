@@ -40,7 +40,7 @@ use crate::support::bindings::total;
 use crate::support::disjunction;
 
 #[derive(Clone, Copy)]
-pub(super) enum SlotIndexRef<'a, 'b, 'c> {
+pub(crate) enum SlotIndexRef<'a, 'b, 'c> {
     Eager(&'b SchemaSlotIndex<'c>),
     Lazy(&'b OnceCell<SchemaSlotIndex<'a>>),
 }
@@ -64,7 +64,7 @@ pub(crate) fn canonicalize_expr_with_index(
     canonicalize_expr_with_ref(expr, schema, SlotIndexRef::Eager(index), col_bounds)
 }
 
-pub(super) fn canonicalize_expr_with_lazy_index<'a>(
+pub(crate) fn canonicalize_expr_with_lazy_index<'a>(
     expr: Expr,
     schema: &'a Schema,
     index_cell: &OnceCell<SchemaSlotIndex<'a>>,
@@ -491,7 +491,7 @@ fn columns_match_schema_canonically(expr: &Expr, schema: &Schema) -> bool {
     })
 }
 
-pub(super) fn canonicalize_conjunct_list_lazy<'a, 'b, 'c>(
+pub(crate) fn canonicalize_conjunct_list_lazy<'a, 'b, 'c>(
     terms: &mut Vec<Expr>,
     schema: &'a Schema,
     index_ref: SlotIndexRef<'a, 'b, 'c>,
@@ -577,7 +577,7 @@ fn canonicalize_conjunct_list(
             .any(|(a, b)| !same_physical_expr(a, b))
 }
 
-pub(super) fn compatible_cmp_types(a: &DataType, b: &DataType) -> bool {
+pub(crate) fn compatible_cmp_types(a: &DataType, b: &DataType) -> bool {
     a == b || (a.is_numeric() && b.is_numeric())
 }
 
@@ -842,7 +842,7 @@ fn cmp_expr_lazy<'a, 'b, 'c>(
     }
 }
 
-pub(super) fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Ordering {
+pub(crate) fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Ordering {
     cmp_expr_by(a, b, &|e| index.unique_slot(e))
 }
 

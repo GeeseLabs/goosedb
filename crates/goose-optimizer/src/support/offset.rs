@@ -29,12 +29,12 @@ use goose_ir::properties::NumericBound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_proven_numeric_bound;
 
-use super::bindings::slot;
 use crate::algebra::BoundsCache;
 use crate::algebra::column_bounds;
 use crate::algebra::expr_bounds;
 use crate::rules::predicate_pushdown::JoinColumns;
 use crate::rules::predicate_pushdown::JoinSide;
+use crate::support::bindings::slot;
 
 const MAX_ADDITIVE_TERMS: usize = 16;
 

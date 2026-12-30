@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod cte;
-mod factor;
-mod implied;
-mod outer_semi;
-mod push;
-mod safety;
+pub(crate) mod cte;
+pub(crate) mod factor;
+pub(crate) mod implied;
+pub(crate) mod outer_semi;
+pub(crate) mod push;
+pub(crate) mod safety;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -107,34 +107,34 @@ impl OptimizerRule for PredicatePushdown {
     }
 }
 
-pub(super) struct PushCtx<'a> {
-    pub(super) scope: &'a mut HashMap<u64, LogicalProperties>,
-    pub(super) structural_scope: &'a mut SafeCtes,
-    pub(super) analysis: &'a mut CteBlockAnalysis,
-    pub(super) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
-    pub(super) memo: &'a mut PlanMemo,
+pub(crate) struct PushCtx<'a> {
+    pub(crate) scope: &'a mut HashMap<u64, LogicalProperties>,
+    pub(crate) structural_scope: &'a mut SafeCtes,
+    pub(crate) analysis: &'a mut CteBlockAnalysis,
+    pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    pub(crate) memo: &'a mut PlanMemo,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PushArgs<'a> {
-    pub(super) allow_inverse: bool,
-    pub(super) need_props: bool,
-    pub(super) known_child_nodes: Option<usize>,
-    pub(super) hint: NodeMemoHint,
-    pub(super) scope_id: ScopeId,
-    pub(super) env: &'a CteEnv<'a>,
+pub(crate) struct PushArgs<'a> {
+    pub(crate) allow_inverse: bool,
+    pub(crate) need_props: bool,
+    pub(crate) known_child_nodes: Option<usize>,
+    pub(crate) hint: NodeMemoHint,
+    pub(crate) scope_id: ScopeId,
+    pub(crate) env: &'a CteEnv<'a>,
 }
 
-pub(super) struct FilterPushCtx<'a> {
-    pub(super) scope: &'a mut HashMap<u64, LogicalProperties>,
-    pub(super) definitions: &'a HashMap<u64, &'a LogicalPlan>,
-    pub(super) analysis: &'a mut CteBlockAnalysis,
-    pub(super) allow_inverse: bool,
-    pub(super) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+pub(crate) struct FilterPushCtx<'a> {
+    pub(crate) scope: &'a mut HashMap<u64, LogicalProperties>,
+    pub(crate) definitions: &'a HashMap<u64, &'a LogicalPlan>,
+    pub(crate) analysis: &'a mut CteBlockAnalysis,
+    pub(crate) allow_inverse: bool,
+    pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum NodeMemoHint {
+pub(crate) enum NodeMemoHint {
     #[default]
     None,
     /// Exact `PlanId` of this node (untouched since interning).
@@ -143,7 +143,7 @@ pub(super) enum NodeMemoHint {
     FilterInput(PlanId),
 }
 
-pub(super) fn push_child_filter_tracked(
+pub(crate) fn push_child_filter_tracked(
     child: &mut LogicalPlan,
     predicates: Vec<Expr>,
     analysis: &mut CteBlockAnalysis,
@@ -162,16 +162,16 @@ pub(super) fn push_child_filter_tracked(
     changed
 }
 
-struct PushInScopeOut {
-    plan: Transformed<LogicalPlan>,
-    safe: bool,
-    struct_safe: bool,
-    props: Option<LogicalProperties>,
-    out_id: Option<PlanId>,
+pub(crate) struct PushInScopeOut {
+    pub(crate) plan: Transformed<LogicalPlan>,
+    pub(crate) safe: bool,
+    pub(crate) struct_safe: bool,
+    pub(crate) props: Option<LogicalProperties>,
+    pub(crate) out_id: Option<PlanId>,
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn push_in_scope(
+pub(crate) fn push_in_scope(
     mut plan: LogicalPlan,
     definitions: &HashMap<u64, &LogicalPlan>,
     ctx: &mut PushCtx<'_>,
@@ -190,9 +190,9 @@ pub(super) fn push_in_scope(
         _ => None,
     };
     let subtree_tag = if allow_inverse {
-        crate::SUBTREE_PREDICATE_PUSHDOWN_INV
+        crate::SubtreePassTag::PredicatePushdownInv as u8
     } else {
-        crate::SUBTREE_PREDICATE_PUSHDOWN_NOINV
+        crate::SubtreePassTag::PredicatePushdownNoinv as u8
     };
     if known_child_nodes.is_none()
         && let Some(id) = orig_id
@@ -377,9 +377,13 @@ pub(super) fn push_in_scope(
                 && let Some(id) = orig_id
             {
                 ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-                ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                    .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+                ctx.memo.set_bool_fact(
+                    id,
+                    scope_id,
+                    crate::MemoFactTag::StructInfallible as u8,
+                    struct_safe,
+                );
                 ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
             }
             orig_id
@@ -556,9 +560,13 @@ pub(super) fn push_in_scope(
                 && let Some(id) = orig_id
             {
                 ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-                ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                    .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+                ctx.memo.set_bool_fact(
+                    id,
+                    scope_id,
+                    crate::MemoFactTag::StructInfallible as u8,
+                    struct_safe,
+                );
                 ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
             }
             orig_id
@@ -654,9 +662,13 @@ pub(super) fn push_in_scope(
             && let Some(id) = orig_id
         {
             ctx.memo
-                .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-            ctx.memo
-                .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+            ctx.memo.set_bool_fact(
+                id,
+                scope_id,
+                crate::MemoFactTag::StructInfallible as u8,
+                struct_safe,
+            );
             ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
         }
         orig_id
@@ -1063,9 +1075,9 @@ pub(crate) mod types {
 
     #[derive(Default)]
     pub struct PartitionKeys {
-        pub(super) columns: HashMap<usize, HashSet<ColumnId>>,
-        pub(super) shapes: HashSet<(std::mem::Discriminant<Expr>, usize)>,
-        pub(super) expressions: HashSet<ExprKey>,
+        pub(crate) columns: HashMap<usize, HashSet<ColumnId>>,
+        pub(crate) shapes: HashSet<(std::mem::Discriminant<Expr>, usize)>,
+        pub(crate) expressions: HashSet<ExprKey>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1078,16 +1090,16 @@ pub(crate) mod types {
     }
 
     pub struct JoinColumns<'a> {
-        pub(super) left_schema: Cow<'a, Schema>,
-        pub(super) right_schema: Cow<'a, Schema>,
-        pub(super) merged: OnceCell<Schema>,
-        pub(super) fast_ids: Option<FastMap<ColumnId, usize>>,
-        pub(super) output: Option<(&'a Schema, usize)>,
+        pub(crate) left_schema: Cow<'a, Schema>,
+        pub(crate) right_schema: Cow<'a, Schema>,
+        pub(crate) merged: OnceCell<Schema>,
+        pub(crate) fast_ids: Option<FastMap<ColumnId, usize>>,
+        pub(crate) output: Option<(&'a Schema, usize)>,
     }
 }
 pub(crate) use types::JoinColumns;
 pub(crate) use types::JoinSide;
-use types::PartitionKeys;
+pub(crate) use types::PartitionKeys;
 
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_counters {

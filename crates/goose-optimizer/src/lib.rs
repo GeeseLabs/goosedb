@@ -21,7 +21,6 @@ pub(crate) mod support;
 pub mod trace;
 pub mod verify;
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 
@@ -57,27 +56,35 @@ use crate::verify::RuleChecks;
 use crate::verify::verify_canonical;
 use crate::verify::verify_plan;
 
-pub(crate) const SUBTREE_CANONICALIZE: u8 = 1;
-pub(crate) const SUBTREE_REDUNDANT_ELIM: u8 = 2;
-pub(crate) const SUBTREE_CONSTANT_FOLDING: u8 = 3;
-pub(crate) const SUBTREE_JOIN_REDUCTIONS: u8 = 4;
-pub(crate) const SUBTREE_PREDICATE_PUSHDOWN_INV: u8 = 5;
-pub(crate) const SUBTREE_PREDICATE_PUSHDOWN_NOINV: u8 = 6;
-pub(crate) const SUBTREE_EQUIV_INV: u8 = 7;
-pub(crate) const SUBTREE_EXISTENTIAL_TRUE: u8 = 8;
-pub(crate) const SUBTREE_EXISTENTIAL_FALSE: u8 = 9;
-pub(crate) const SUBTREE_PRUNE_ALL: u8 = 11;
-pub(crate) const SUBTREE_FUSE_AGGREGATES: u8 = 14;
+/// Subtree fixpoint pass tags stored in [`PlanMemo`] (`as u8`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SubtreePassTag {
+    Canonicalize,
+    RedundantElim,
+    ConstantFolding,
+    JoinReductions,
+    PredicatePushdownInv,
+    PredicatePushdownNoinv,
+    EquivInv,
+    ExistentialTrue,
+    ExistentialFalse,
+    PruneAll,
+    FuseAggregates,
+}
 
-pub(crate) const FACT_INFALLIBLE: u8 = 1;
-pub(crate) const FACT_STRUCT_INFALLIBLE: u8 = 2;
-pub(crate) const FACT_EQUIV_SAFE_INV: u8 = 3;
+/// Memoized boolean subtree fact tags stored in [`PlanMemo`] (`as u8`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MemoFactTag {
+    Infallible,
+    StructInfallible,
+    EquivSafeInv,
+}
 
-const RULE_KEY_JOIN_REORDER: u16 = BuiltinRuleId::JoinReorder.cache_key();
-
-/// Closed identifier for built-in optimizer rules, unifying memo fixpoint keys,
+/// Closed identifier for built-in optimizer rules, unifying memo fixpoint keys (`as u16`),
 /// structural `PlanFeatures` pre-checks, and `why-not` trace diagnostics.
-#[doc(hidden)]
+#[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinRuleId {
     SubqueryDecorrelation,
@@ -104,33 +111,6 @@ pub enum BuiltinRuleId {
 }
 
 impl BuiltinRuleId {
-    /// Stable per-rule cache key for `PlanMemo` fixpoint tracking.
-    pub(crate) const fn cache_key(self) -> u16 {
-        match self {
-            Self::SubqueryDecorrelation => 1,
-            Self::InlineCte => 2,
-            Self::ConstantFolding => 3,
-            Self::MergeSameTableAggregates => 4,
-            Self::Canonicalize => 6,
-            Self::JoinReductions => 7,
-            Self::EquivalencePropagation => 8,
-            Self::PredicatePushdown => 9,
-            Self::WindowTopNPushdown => 11,
-            Self::ProjectionPruning => 12,
-            Self::ExistentialSelfJoin => 13,
-            Self::LimitPushdown => 14,
-            Self::RedundantElimination => 15,
-            Self::GroupedMembership => 16,
-            Self::IntersectInputs => 17,
-            Self::PreReorderCommonSubplans => 18,
-            Self::CommonSubplans => 19,
-            Self::PostLayoutPruning => 21,
-            Self::EagerDistinctPushdown => 22,
-            Self::JoinReorder => 23,
-            Self::ReorderWindows => 25,
-        }
-    }
-
     /// O(1) structural precondition check using bottom-up [`PlanFeatures`] cached on each `PlanId`.
     /// Returns `false` only when the rule is guaranteed to be a no-op on the entire plan.
     pub(crate) fn can_apply(self, features: PlanFeatures) -> bool {
@@ -180,7 +160,6 @@ impl BuiltinRuleId {
 pub trait OptimizerRule: Send + Sync {
     fn name(&self) -> &'static str;
 
-    #[doc(hidden)]
     fn builtin_id(&self) -> Option<BuiltinRuleId> {
         None
     }
@@ -346,7 +325,7 @@ const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
 
 fn verify_each_default() -> bool {
-    match GlobalContext::global()
+    match GlobalContext::current()
         .env_var("GOOSE_VERIFY_EACH_RULE")
         .as_deref()
         .map(str::trim)
@@ -464,7 +443,7 @@ impl Optimizer {
     }
 
     fn with_env_rules(self) -> Self {
-        match GlobalContext::global().env_var("GOOSE_OPT_DISABLE") {
+        match GlobalContext::current().env_var("GOOSE_OPT_DISABLE") {
             Some(names) => self.with_disabled_rules(names.split(',')),
             None => self,
         }
@@ -863,7 +842,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 continue;
             }
             if let Some(id) = rule_id
-                && (self.memo.is_rule_fixed(*current_id, id.cache_key())
+                && (self.memo.is_rule_fixed(*current_id, id as u16)
                     || !id.can_apply(self.memo.features_of(*current_id)))
             {
                 self.memo.record_rule_fixpoint_skip();
@@ -892,7 +871,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                     structural_changed = true;
                 }
             } else if let Some(id) = rule_id {
-                self.memo.mark_rule_fixed(*current_id, id.cache_key());
+                self.memo.mark_rule_fixed(*current_id, id as u16);
             }
             let halt = (self.observe)(RuleEvent {
                 stage,
@@ -1099,7 +1078,9 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                         }
                     }
                 } else if join_trace.is_none()
-                    && (self.memo.is_rule_fixed(current_id, RULE_KEY_JOIN_REORDER)
+                    && (self
+                        .memo
+                        .is_rule_fixed(current_id, BuiltinRuleId::JoinReorder as u16)
                         || !BuiltinRuleId::JoinReorder.can_apply(self.memo.features_of(current_id)))
                 {
                     self.memo.record_rule_fixpoint_skip();
@@ -1136,7 +1117,8 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                     if changed {
                         current_id = out_id.unwrap_or_else(|| self.memo.intern(&next));
                     } else {
-                        self.memo.mark_rule_fixed(current_id, RULE_KEY_JOIN_REORDER);
+                        self.memo
+                            .mark_rule_fixed(current_id, BuiltinRuleId::JoinReorder as u16);
                     }
                     let halt = (self.observe)(RuleEvent {
                         stage: OptimizerStage::JoinReorder,

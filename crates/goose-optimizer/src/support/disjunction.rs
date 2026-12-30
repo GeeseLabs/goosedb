@@ -28,11 +28,13 @@ use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
 
-use super::bindings::ExprKey;
-use super::bindings::column_id;
-use super::bindings::for_each_conjunct_ref;
-use super::bindings::slot;
-use super::bindings::total;
+use crate::support::bindings::ExprKey;
+use crate::support::bindings::column_id;
+use crate::support::bindings::for_each_conjunct_ref;
+use crate::support::bindings::same_in_schema;
+use crate::support::bindings::single_slot;
+use crate::support::bindings::slot;
+use crate::support::bindings::total;
 
 #[cfg(feature = "test-utils")]
 std::thread_local! {
@@ -83,7 +85,7 @@ pub(crate) fn column_side_predicates(
         }
         let mut per_key: BTreeMap<usize, Vec<Expr>> = BTreeMap::new();
         for c in conjuncts {
-            let Some(key) = super::bindings::single_slot(&c, |e| slot(e, schema)) else {
+            let Some(key) = single_slot(&c, |e| slot(e, schema)) else {
                 continue;
             };
             if arm_idx > 0 && !candidates.contains_key(&key) {
@@ -104,10 +106,7 @@ pub(crate) fn column_side_predicates(
                 let Some(proj) = per_key.remove(key).and_then(combine_conjunction) else {
                     return false;
                 };
-                if !arms
-                    .iter()
-                    .any(|p| super::bindings::same_in_schema(p, &proj, schema))
-                {
+                if !arms.iter().any(|p| same_in_schema(p, &proj, schema)) {
                     arms.push(proj);
                 }
                 true

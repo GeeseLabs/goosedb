@@ -33,21 +33,21 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 
-use super::bound;
-use super::bound_in_root_from_schema;
-use super::bound_in_root_indexed;
-use super::child_slot_in_root_indexed;
-use super::compact;
-use super::constrained_column;
-use super::constrained_column_in;
-use super::domain_to_predicates;
-use super::implied;
-use super::propagate::Region;
-use super::propagate::in_region;
-use super::resolved_slot;
-use super::resolved_slot_in;
+use crate::rules::equivalence::bound;
+use crate::rules::equivalence::bound_in_root_from_schema;
+use crate::rules::equivalence::bound_in_root_indexed;
+use crate::rules::equivalence::child_slot_in_root_indexed;
+use crate::rules::equivalence::compact;
+use crate::rules::equivalence::constrained_column;
+use crate::rules::equivalence::constrained_column_in;
+use crate::rules::equivalence::domain_to_predicates;
+use crate::rules::equivalence::implied;
+use crate::rules::equivalence::propagate::Region;
+use crate::rules::equivalence::propagate::in_region;
+use crate::rules::equivalence::resolved_slot;
+use crate::rules::equivalence::resolved_slot_in;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_KEY_INTERVALS;
+use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::all_conjuncts_ref;
 use crate::support::bindings::column_id;
@@ -55,7 +55,7 @@ use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
 use crate::support::bindings::substitute_columns;
 
-pub(super) fn predicate_may_have_col_edge(e: &Expr) -> bool {
+pub(crate) fn predicate_may_have_col_edge(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr {
             left,
@@ -78,11 +78,11 @@ pub(super) fn predicate_may_have_col_edge(e: &Expr) -> bool {
         _ => false,
     }
 }
-pub(super) fn literal(e: &Expr) -> bool {
+pub(crate) fn literal(e: &Expr) -> bool {
     matches!(e, Expr::Literal(_))
 }
 
-pub(super) fn literal_comparison<'a>(e: &'a Expr, dt: &DataType) -> Option<(BinaryOp, &'a Expr)> {
+pub(crate) fn literal_comparison<'a>(e: &'a Expr, dt: &DataType) -> Option<(BinaryOp, &'a Expr)> {
     let Expr::BinaryExpr {
         left, op, right, ..
     } = e
@@ -99,7 +99,7 @@ pub(super) fn literal_comparison<'a>(e: &'a Expr, dt: &DataType) -> Option<(Bina
     (value.get_type() == *dt).then_some((op, value))
 }
 
-pub(super) fn restrictions(
+pub(crate) fn restrictions(
     props: &LogicalProperties,
     prop_slot: usize,
     schema: &Schema,
@@ -129,7 +129,7 @@ pub(super) fn restrictions(
 }
 
 /// Restate a restriction on `source` for `dest`, given that both columns are equal.
-pub(super) fn transfer_indexed(
+pub(crate) fn transfer_indexed(
     p: &Expr,
     root_index: &SchemaSlotIndex<'_>,
     source: usize,
@@ -152,7 +152,7 @@ pub(super) fn transfer_indexed(
     .map(|r| r.data)
 }
 
-pub(super) fn transfer_directed_bound(
+pub(crate) fn transfer_directed_bound(
     p: &Expr,
     edge: BinaryOp,
     dt: &DataType,
@@ -232,19 +232,19 @@ pub(super) fn transfer_directed_bound(
     Some(goose_ir::binary(target, op, value.clone()))
 }
 
-pub(super) struct Facts {
-    pub(super) allow_ineq: bool,
-    pub(super) has_strict_edge: bool,
+pub(crate) struct Facts {
+    pub(crate) allow_ineq: bool,
+    pub(crate) has_strict_edge: bool,
     // Each edge describes the target relative to the source.
-    pub(super) neighbors: BTreeMap<usize, Vec<(usize, BinaryOp)>>,
-    pub(super) predicates: Vec<(usize, Expr)>,
-    pub(super) seen: HashSet<ExprKey>,
-    pub(super) domains: HashMap<usize, ProvenDomain>,
+    pub(crate) neighbors: BTreeMap<usize, Vec<(usize, BinaryOp)>>,
+    pub(crate) predicates: Vec<(usize, Expr)>,
+    pub(crate) seen: HashSet<ExprKey>,
+    pub(crate) domains: HashMap<usize, ProvenDomain>,
     // The slot of the region input that supplies each column, with that input's facts.
     boundaries: HashMap<usize, (Rc<LogicalProperties>, usize)>,
 }
 impl Facts {
-    pub(super) fn new(allow_ineq: bool) -> Self {
+    pub(crate) fn new(allow_ineq: bool) -> Self {
         Self {
             allow_ineq,
             has_strict_edge: false,
@@ -255,12 +255,12 @@ impl Facts {
             boundaries: HashMap::new(),
         }
     }
-    pub(super) fn has_equality(&self) -> bool {
+    pub(crate) fn has_equality(&self) -> bool {
         let mut edges = self.neighbors.values().flatten();
         edges.any(|(_, op)| *op == BinaryOp::Eq)
     }
     /// Whether the region input that supplies slot `i` already satisfies `pred`.
-    pub(super) fn enforced(&self, i: usize, pred: &Expr, domain: Option<&ProvenDomain>) -> bool {
+    pub(crate) fn enforced(&self, i: usize, pred: &Expr, domain: Option<&ProvenDomain>) -> bool {
         self.boundaries.get(&i).is_some_and(|(props, slot)| {
             domain.is_some_and(|d| props.slot_within(*slot, d))
                 || props
@@ -269,7 +269,7 @@ impl Facts {
                     .is_some_and(|schema| implied(props, pred, schema))
         })
     }
-    pub(super) fn edge(
+    pub(crate) fn edge(
         &mut self,
         root_index: &SchemaSlotIndex<'_>,
         l: &Expr,
@@ -323,7 +323,7 @@ impl Facts {
     }
     // A strict edge on a cycle iff an `Lt` edge connects two vertices in the same
     // strongly connected component of the `{Eq, Lt, LtEq}` subgraph (O(V + E) Tarjan SCC).
-    pub(super) fn strict_cycle(&self) -> bool {
+    pub(crate) fn strict_cycle(&self) -> bool {
         if !self.has_strict_edge || self.neighbors.is_empty() {
             return false;
         }
@@ -412,7 +412,7 @@ impl Facts {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn record(&mut self, root_index: &SchemaSlotIndex<'_>, p: &Expr) {
+    pub(crate) fn record(&mut self, root_index: &SchemaSlotIndex<'_>, p: &Expr) {
         if let Expr::BinaryExpr {
             left,
             op: BinaryOp::And,
@@ -437,7 +437,7 @@ impl Facts {
         }
     }
     #[stacksafe::stacksafe]
-    pub(super) fn collect(
+    pub(crate) fn collect(
         &mut self,
         p: &LogicalPlan,
         root_index: &SchemaSlotIndex<'_>,
@@ -560,7 +560,7 @@ impl Facts {
         }
     }
 }
-pub(super) fn key_constraints(
+pub(crate) fn key_constraints(
     plan: &LogicalPlan,
     props: &LogicalProperties,
     i: usize,
@@ -590,7 +590,7 @@ pub(super) fn key_constraints(
     direct
 }
 
-pub(super) fn bare_resolves(schema: &Schema, i: usize) -> bool {
+pub(crate) fn bare_resolves(schema: &Schema, i: usize) -> bool {
     schema
         .fields
         .get(i)
@@ -602,7 +602,7 @@ pub(super) fn bare_resolves(schema: &Schema, i: usize) -> bool {
 // When `bare_only` is true (fallible destination), exclude constraints newly enabled
 // by qualified duplicate-slot resolution so error preservation matches baseline behavior.
 #[stacksafe::stacksafe]
-pub(super) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
+pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
     let mut out = Vec::new();
     match plan {
         LogicalPlan::Filter { input, predicate } => {
@@ -727,6 +727,6 @@ pub(super) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
     }
     out
 }
-pub(super) fn rename_constraint(p: Expr, target: &Expr) -> Expr {
+pub(crate) fn rename_constraint(p: Expr, target: &Expr) -> Expr {
     substitute_columns(p, |c| column_id(c).map(|_| target.clone())).data
 }

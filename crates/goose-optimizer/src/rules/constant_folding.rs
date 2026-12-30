@@ -28,7 +28,7 @@ use goose_ir::transform_plan_exprs;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::SUBTREE_CONSTANT_FOLDING;
+use crate::SubtreePassTag;
 use crate::support::bindings::is_small_literal;
 use crate::support::bindings::memo_node_expr_schema;
 use crate::support::bindings::skip_trivial_expr_node;
@@ -58,7 +58,7 @@ impl OptimizerRule for ConstantFolding {
             plan,
             root_id,
             goose_ir::memo::ScopeId::EMPTY,
-            Some((SUBTREE_CONSTANT_FOLDING, false)),
+            Some((SubtreePassTag::ConstantFolding as u8, false)),
             goose_ir::memo::PlanFeatures::EMPTY,
             &mut |node, node_id, child_ids, memo, _scope, _env| {
                 if skip_trivial_expr_node(&node)

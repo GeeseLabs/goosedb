@@ -23,10 +23,13 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 
-use super::bindings::column_at;
-use super::bindings::map_columns;
-use super::bindings::slot;
-use super::bindings::total;
+use crate::support::bindings::column_at;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::peel_column_projects;
+use crate::support::bindings::schemas_disjoint_bound_ids;
+use crate::support::bindings::slot;
+use crate::support::bindings::split_join_condition_infallible;
+use crate::support::bindings::total;
 
 #[stacksafe::stacksafe]
 pub fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
@@ -162,7 +165,7 @@ pub fn projected_join(plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> 
     ) {
         return None;
     }
-    let (base, slots) = super::bindings::peel_column_projects(plan)?;
+    let (base, slots) = peel_column_projects(plan)?;
     matches!(
         base,
         LogicalPlan::Join {
@@ -225,8 +228,7 @@ fn strengthen<'a>(
         return false;
     }
     let (ls, rs) = (left.schema_ref(), right.schema_ref());
-    if schema.len() != ls.len() + rs.len() || !super::bindings::schemas_disjoint_bound_ids(&ls, &rs)
-    {
+    if schema.len() != ls.len() + rs.len() || !schemas_disjoint_bound_ids(&ls, &rs) {
         return false;
     }
     // Resolve against the entire evaluation schema before testing membership.
@@ -293,8 +295,7 @@ pub fn rewrite(mut p: LogicalPlan) -> Transformed<LogicalPlan> {
             schema,
         } => {
             let (ls, rs) = (left.schema_ref(), right.schema_ref());
-            let (on, filter) =
-                super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+            let (on, filter) = split_join_condition_infallible(condition.as_ref(), &ls, &rs);
             let offset = ls.len();
             drop((ls, rs));
             let l = strengthen(
@@ -359,7 +360,7 @@ pub fn inner_below_left(plan: &LogicalPlan) -> Option<LogicalPlan> {
     else {
         return None;
     };
-    let (on, _) = super::bindings::split_join_condition_infallible(
+    let (on, _) = split_join_condition_infallible(
         condition.as_ref(),
         &left.schema_ref(),
         &right.schema_ref(),

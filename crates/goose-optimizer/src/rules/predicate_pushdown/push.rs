@@ -34,47 +34,47 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 
-use super::FilterPushCtx;
-use super::JoinColumns;
-use super::JoinSide;
-use super::PartitionKeys;
-use super::implied::legacy_join_side;
-use super::implied::push_implied_in;
-use super::push_child_filter_tracked;
-use super::safety::MAX_PROJECTED_PREDICATE_BYTES;
-use super::safety::MappedConjunctOptions;
-use super::safety::aggr_exprs_safe_for_pushdown;
-use super::safety::branch_column;
-use super::safety::build_pushdown_map;
-use super::safety::conjuncts_need_new_key_proof;
-use super::safety::existing_filter_nodes;
-use super::safety::expr_is_total_for_filter;
-use super::safety::legacy_key_sets;
-use super::safety::partition_filter;
-use super::safety::predicate_bytes;
-use super::safety::project_siblings_infallible;
-use super::safety::rejected_constants;
-use super::safety::schema_has_unique_legacy_keys;
-use super::safety::schema_legacy_key_collisions;
-use super::safety::split_mapped_conjuncts;
-use super::safety::split_ordered;
-use super::safety::unnest_arg_is_safe_array;
-use super::safety::window_exprs_are_infallible;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_CROSS_INSIDE_STEPS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_PROJECT_PROPERTY_WALKS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_SCAN_FILTER_PROBES;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_SINGLE_RIGHT_DERIVATIONS;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_UNION_COPY_BYTES;
-#[cfg(feature = "test-utils")]
-use super::test_counters::TEST_UNNEST_COLUMNS;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::join_exprs_safe;
 use crate::algebra::join_exprs_safe_with_output;
+use crate::rules::predicate_pushdown::FilterPushCtx;
+use crate::rules::predicate_pushdown::JoinColumns;
+use crate::rules::predicate_pushdown::JoinSide;
+use crate::rules::predicate_pushdown::PartitionKeys;
+use crate::rules::predicate_pushdown::implied::legacy_join_side;
+use crate::rules::predicate_pushdown::implied::push_implied_in;
+use crate::rules::predicate_pushdown::push_child_filter_tracked;
+use crate::rules::predicate_pushdown::safety::MAX_PROJECTED_PREDICATE_BYTES;
+use crate::rules::predicate_pushdown::safety::MappedConjunctOptions;
+use crate::rules::predicate_pushdown::safety::aggr_exprs_safe_for_pushdown;
+use crate::rules::predicate_pushdown::safety::branch_column;
+use crate::rules::predicate_pushdown::safety::build_pushdown_map;
+use crate::rules::predicate_pushdown::safety::conjuncts_need_new_key_proof;
+use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
+use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
+use crate::rules::predicate_pushdown::safety::legacy_key_sets;
+use crate::rules::predicate_pushdown::safety::partition_filter;
+use crate::rules::predicate_pushdown::safety::predicate_bytes;
+use crate::rules::predicate_pushdown::safety::project_siblings_infallible;
+use crate::rules::predicate_pushdown::safety::rejected_constants;
+use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
+use crate::rules::predicate_pushdown::safety::schema_legacy_key_collisions;
+use crate::rules::predicate_pushdown::safety::split_mapped_conjuncts;
+use crate::rules::predicate_pushdown::safety::split_ordered;
+use crate::rules::predicate_pushdown::safety::unnest_arg_is_safe_array;
+use crate::rules::predicate_pushdown::safety::window_exprs_are_infallible;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_CROSS_INSIDE_STEPS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_PROJECT_PROPERTY_WALKS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_SCAN_FILTER_PROBES;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_SINGLE_RIGHT_DERIVATIONS;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_UNION_COPY_BYTES;
+#[cfg(feature = "test-utils")]
+use crate::rules::predicate_pushdown::test_counters::TEST_UNNEST_COLUMNS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 use crate::support::bindings::map_columns;
@@ -186,7 +186,7 @@ pub(crate) fn is_cross_side_in_join(
 // Each set-operation edge creates a new predicate, including edges between
 // binary UNION nodes. Reserve the whole fan-out before copying into the first arm.
 #[stacksafe::stacksafe]
-pub(super) fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), ()> {
+pub(crate) fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), ()> {
     match plan {
         LogicalPlan::Union { inputs, .. } => {
             *remaining = remaining.checked_sub(inputs.len()).ok_or(())?;
@@ -237,7 +237,7 @@ fn null_safe_left_to_right_map(
     (has_null_safe, map)
 }
 
-pub(super) fn push_filter_through(
+pub(crate) fn push_filter_through(
     mut input: LogicalPlan,
     predicate: Expr,
     ctx: &mut FilterPushCtx<'_>,
@@ -1092,7 +1092,7 @@ pub(super) fn push_filter_through(
             if !pushed_any {
                 if allow_inverse
                     && join_type == JoinType::Left
-                    && let Some(new_ctes) = super::outer_semi::try_derive_outer_disjunctive_semi(
+                    && let Some(new_ctes) = crate::rules::predicate_pushdown::outer_semi::try_derive_outer_disjunctive_semi(
                         &mut input,
                         &keep_above,
                         definitions,
@@ -1128,13 +1128,14 @@ pub(super) fn push_filter_through(
             if allow_inverse
                 && join_type == JoinType::Left
                 && !keep_above.is_empty()
-                && let Some(new_ctes) = super::outer_semi::try_derive_outer_disjunctive_semi(
-                    &mut input,
-                    &keep_above,
-                    definitions,
-                    analysis,
-                    scope,
-                )
+                && let Some(new_ctes) =
+                    crate::rules::predicate_pushdown::outer_semi::try_derive_outer_disjunctive_semi(
+                        &mut input,
+                        &keep_above,
+                        definitions,
+                        analysis,
+                        scope,
+                    )
             {
                 let filtered = wrap_filter(input, keep_above);
                 let data = if new_ctes.is_empty() {

@@ -27,11 +27,11 @@ use goose_ir::Transformed;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::split_conjunction;
 
-use super::safety::conjuncts_need_new_key_proof;
+use crate::rules::predicate_pushdown::safety::conjuncts_need_new_key_proof;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_FACTOR_EXPR_NODES;
+use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_EXPR_NODES;
 #[cfg(feature = "test-utils")]
-use super::test_counters::TEST_FACTOR_KEYS;
+use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_KEYS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 

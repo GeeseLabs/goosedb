@@ -32,9 +32,10 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::scalar_fn;
 use goose_ir::sum;
 
-use super::bindings::map_columns;
-use super::bindings::slot;
-use super::bindings::total;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::slot;
+use crate::support::bindings::split_join_condition_infallible;
+use crate::support::bindings::total;
 
 /// Group the fact input by its join keys. Outer joins still merge states after
 /// null extension. Inner joins can project them when each dimension group and
@@ -81,8 +82,7 @@ pub(crate) fn place(
     if joined.len() != ls.len() + rs.len() {
         return None;
     }
-    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
-    else {
+    let (on, None) = split_join_condition_infallible(condition.as_ref(), &ls, &rs) else {
         return None;
     };
     if on.is_empty() {

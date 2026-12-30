@@ -85,7 +85,7 @@ impl OptimizerRule for PostLayoutPruning {
         if !has_join {
             return Ok((plan, pruned, id));
         }
-        let narrowed = super::narrow_join::narrow_joins(plan)?;
+        let narrowed = crate::rules::narrow_join::narrow_joins(plan)?;
         if !narrowed.transformed {
             return Ok((narrowed.data, pruned, id));
         }
@@ -157,7 +157,7 @@ fn prune_node_with_memo(
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
     let features = root_id.map(|id| memo.features_of(id));
     let has_cte = features.map_or_else(
-        || super::inline_cte::contains_cte(&plan),
+        || crate::rules::inline_cte::contains_cte(&plan),
         |f| f.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)),
     );
     let mut uses = CteUses::default();
@@ -782,7 +782,7 @@ fn prune_with_id(
     });
     if can_memo_all
         && let Some(id) = orig_id
-        && memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL)
+        && memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SubtreePassTag::PruneAll as u8)
     {
         return Ok((plan, false, Some(id)));
     }
@@ -791,7 +791,7 @@ fn prune_with_id(
         && can_memo_all
         && let Some(id) = orig_id
     {
-        memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL);
+        memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SubtreePassTag::PruneAll as u8);
     }
     Ok((out, changed, out_id))
 }

@@ -37,7 +37,7 @@ use stacksafe::stacksafe;
 /// first strictly narrows the payload the join carries, such as several wide decimals
 /// collapsed into one measure. Join order must be settled, because the new projections
 /// separate neighbouring joins.
-pub(super) fn narrow_joins(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> {
+pub(crate) fn narrow_joins(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> {
     transform_plan_up(plan, &mut |mut node| {
         let transformed = narrow_project_node(&mut node) || narrow_filter_disjunction(&mut node);
         Ok(Transformed {

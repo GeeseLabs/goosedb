@@ -20,12 +20,12 @@ use std::collections::HashSet;
 
 use goose_ir::LogicalPlan;
 
-use super::EquiEdge;
-use super::ExchangeStrategy;
-use super::JoinCostModel;
-use super::JoinReorder;
-use super::JoinTree;
-use super::connected_splits;
+use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::ExchangeStrategy;
+use crate::rules::join_reorder::JoinCostModel;
+use crate::rules::join_reorder::JoinReorder;
+use crate::rules::join_reorder::JoinTree;
+use crate::rules::join_reorder::connected_splits;
 
 // At most 32 edges, each contributing at most two distinct column slots.
 pub type HashKeys = u64;
