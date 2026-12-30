@@ -968,7 +968,6 @@ pub extern "C" fn goose_last_error_json() -> *const c_char {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl GooseDatabase {
     pub fn from_database_for_test(db: Arc<Database>) -> Self {
         Self(db)
@@ -976,7 +975,6 @@ impl GooseDatabase {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl GooseSession {
     pub fn session_for_test(&self) -> &Session {
         &self.session
@@ -984,17 +982,14 @@ impl GooseSession {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub const V1_SESSION_OPTIONS_SIZE_FOR_TEST: usize = V1_SESSION_OPTIONS_SIZE;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub const V1_PROGRESS_SIZE_FOR_TEST: usize = V1_PROGRESS_SIZE;
 
 /// # Safety
-/// Matches [`options`].
+/// Caller must uphold the C options pointer and size layout contract of `options`.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub unsafe fn read_options_for_test<T: Copy>(
     pointer: *const T,
     min_size: usize,
@@ -1004,9 +999,8 @@ pub unsafe fn read_options_for_test<T: Copy>(
 }
 
 /// # Safety
-/// Matches [`write_output_struct`].
+/// Caller must uphold the C output struct layout contract of `write_output_struct`.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub unsafe fn write_output_struct_for_test<T: Copy>(
     out: *mut T,
     value: T,
