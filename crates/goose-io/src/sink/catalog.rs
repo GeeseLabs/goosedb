@@ -81,11 +81,18 @@ impl SinkConfig {
 
     fn versioned_owned_target(&self) -> Option<StorageLocation> {
         let cas = self.cas_generic_catalog.as_ref()?;
-        if cas.base.is_none()
-            || self.explicit_location
+        let base = cas.base.as_ref()?;
+        if self.explicit_location
             || self.write_mode != SinkWriteMode::Overwrite
             || self.is_custom()
             || self.is_single_file_target()
+        {
+            return None;
+        }
+        let is_cross_format_replace =
+            !cas.is_dml_write && !base.format.eq_ignore_ascii_case(self.format.as_str());
+        if !is_cross_format_replace
+            && !crate::iceberg::s3_cas_catalog::pointer_has_managed_location(&base.properties)
         {
             return None;
         }
@@ -180,10 +187,12 @@ impl GenericCatalogSink<'_> {
         config.check_target_write(next)?;
 
         let remote = is_remote_uri(next);
-        // Only catalog-owned version directories belong exclusively to this table and may be
-        // deleted after the pointer moves. User-chosen LOCATION paths (even inside the warehouse)
-        // stay untouched.
-        let owned = catalog_owned_location(cas, old.as_str()).is_some();
+        // Only directories that BOTH carry the persisted catalog-managed ownership property AND
+        // pass strict catalog-owned path checks belong exclusively to this table and may be
+        // deleted after the pointer moves. Registered or explicit LOCATION paths stay untouched.
+        let owned = crate::iceberg::s3_cas_catalog::pointer_has_managed_location(
+            &current.pointer.properties,
+        ) && catalog_owned_location(cas, old.as_str()).is_some();
         if !remote {
             catalog.check_no_local_symlinks(next)?;
         }
@@ -197,14 +206,15 @@ impl GenericCatalogSink<'_> {
             staged.target_path = crate::local_path_from_location(next)?;
             let mut local = (*config).clone();
             local.target_path = crate::absolute_local_path(self.target)?;
-            let old_path = crate::absolute_local_path(old.as_str())?;
             let next_path = crate::absolute_local_path(next)?;
             // Acquire locks in canonical resolved path order across `(target, old, next)` so
             // path aliases (such as symlinked system prefixes) cannot invert lock order and
-            // deadlock. Appends hold the current directory's lock (`old_path`), so none can slip
-            // between this check and the pointer change.
+            // deadlock. Unowned or remote `old` paths are never locked locally.
             let mut lock_order = BTreeMap::new();
-            lock_order.insert(crate::LocalPathPolicy::resolve_path(&old_path)?, false);
+            if owned && !old.is_remote() {
+                let old_path = crate::absolute_local_path(old.as_str())?;
+                lock_order.insert(crate::LocalPathPolicy::resolve_path(&old_path)?, false);
+            }
             lock_order.insert(crate::LocalPathPolicy::resolve_path(&next_path)?, false);
             lock_order.insert(
                 crate::LocalPathPolicy::resolve_path(&local.target_path)?,
@@ -243,7 +253,10 @@ impl GenericCatalogSink<'_> {
         };
         let written = super::publish_dataset(&staged, next, self.schema, files, rules)
             .and_then(|summary| self.remove_strays(next, run_id, &summary).map(|()| summary));
-        let publish_succeeded = written.is_ok();
+        let run_outputs = written
+            .as_ref()
+            .ok()
+            .map(|summary| (summary.target_path.clone(), output_keys(summary)));
         let outcome = match written {
             Ok(summary) => if cas.is_dml_write {
                 catalog.repoint_generic_table_outcome(&current, next, &config.write_origin)
@@ -255,6 +268,7 @@ impl GenericCatalogSink<'_> {
                     Some(self.schema),
                     &config.partition_by,
                     &config.table_properties,
+                    true,
                     true,
                     &config.write_origin,
                 )
@@ -276,17 +290,16 @@ impl GenericCatalogSink<'_> {
                 crate::caching::invalidate_process_cache_version_prefix(old.as_str());
             }
             CommitOutcome::NotCommitted(_) => {
-                let removed =
+                if let Some((target_path, outputs)) = &run_outputs {
+                    // Delete only the verified files published by this run; never re-list `next`
+                    // or touch any concurrent bystander/foreign objects.
+                    self.remove_published_files(next, target_path, outputs, false);
+                } else if remote {
+                    super::sweep_uncommitted_remote_run_objects(config, run_id, &BTreeSet::new());
+                } else if let Err(error) =
                     DatasetInventory::validate(next, config.format.as_str(), &config.credentials)
-                        .and_then(|files| {
-                            let files = if remote && !publish_succeeded {
-                                files.retain_files(|key| is_run_part_key(key, run_id))
-                            } else {
-                                files
-                            };
-                            files.delete(&config.credentials)
-                        });
-                if let Err(error) = removed {
+                        .and_then(|files| files.delete(&config.credentials))
+                {
                     log::warn!("Failed to remove an unpublished table version: {error}");
                 }
             }
@@ -382,9 +395,13 @@ impl GenericCatalogSink<'_> {
                 Err(error) if error.code == ErrorCode::CasConflict => {
                     CommitOutcome::NotCommitted(error)
                 }
-                Err(error) => CommitOutcome::Unknown(error),
+                Err(error) => CommitOutcome::Unknown(
+                    crate::iceberg::s3_cas_catalog::ensure_commit_unknown(error),
+                ),
             }
         } else {
+            let managed_location =
+                !config.explicit_location && catalog_owned_location(cas, target).is_some();
             catalog.publish_generic_sink_outcome(
                 cas,
                 config.format.as_str(),
@@ -393,6 +410,7 @@ impl GenericCatalogSink<'_> {
                 &config.partition_by,
                 &config.table_properties,
                 false,
+                managed_location,
                 &config.write_origin,
             )
         };
@@ -436,10 +454,25 @@ impl GenericCatalogSink<'_> {
     }
 
     fn remove_outputs(&self, summary: &SinkCommitSummary, single_file: bool) {
-        let files: Vec<String> = output_keys(summary).into_iter().collect();
-        if is_remote_uri(self.target) {
+        self.remove_published_files(
+            self.target,
+            &summary.target_path,
+            &output_keys(summary),
+            single_file,
+        );
+    }
+
+    fn remove_published_files(
+        &self,
+        location: &str,
+        target_path: &Path,
+        outputs: &BTreeSet<String>,
+        single_file: bool,
+    ) {
+        let files: Vec<String> = outputs.iter().cloned().collect();
+        if is_remote_uri(location) {
             if let Ok(store) =
-                OpenDalObjectStore::from_uri(self.target, self.config.credentials.clone())
+                OpenDalObjectStore::from_uri(location, self.config.credentials.clone())
             {
                 let _ = lock::delete_remote_objects(&store, &files, true);
             }
@@ -455,7 +488,7 @@ impl GenericCatalogSink<'_> {
             for dir in Path::new(file)
                 .ancestors()
                 .skip(1)
-                .take_while(|dir| dir.starts_with(&summary.target_path))
+                .take_while(|dir| dir.starts_with(target_path))
             {
                 // Fails on a directory that is not empty, which then stays.
                 if std::fs::remove_dir(dir).is_err() {

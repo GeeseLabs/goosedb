@@ -83,7 +83,7 @@ pub(super) fn is_catalog_error(err: &anyhow::Error) -> bool {
 
 /// Ensures an unresolved commit failure is surfaced as non-retryable [`ErrorCode::CommitUnknown`]
 /// while preserving the original error frame as its cause.
-pub(super) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoError> {
+pub(crate) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoError> {
     if error.code == ErrorCode::CommitUnknown {
         return error;
     }

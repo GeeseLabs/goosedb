@@ -37,6 +37,17 @@ use crate::PurgeOutcome;
 use crate::StorageLocation;
 use crate::location::DatasetInventory;
 
+/// Reserved catalog pointer property recording that the table directory was allocated and is
+/// exclusively managed by the catalog (never set on `REGISTER` or explicit `LOCATION` tables).
+pub const CAS_MANAGED_LOCATION_PROPERTY: &str = "goose.catalog.managed_location";
+
+/// Returns whether a generic catalog table pointer records catalog-managed directory ownership.
+pub(crate) fn pointer_has_managed_location(properties: &BTreeMap<String, String>) -> bool {
+    properties
+        .get(CAS_MANAGED_LOCATION_PROPERTY)
+        .is_some_and(|value| value == "true")
+}
+
 impl S3CasCatalogAdapter {
     pub fn create_generic_table_with_origin(
         &self,
@@ -409,6 +420,7 @@ impl S3CasCatalogAdapter {
             partition_by,
             table_properties,
             false,
+            false,
             origin,
         )
         .into_result()
@@ -418,7 +430,7 @@ impl S3CasCatalogAdapter {
     /// pointer was published. See [`Self::replace_generic_table_outcome`] for `unique_location`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Generic CAS sink publication mirrors catalog target, format, location, schema, partition layout, properties, and write origin."
+        reason = "Generic CAS sink publication mirrors catalog target, format, location, schema, partition layout, properties, ownership flags, and write origin."
     )]
     pub(crate) fn publish_generic_sink_outcome(
         &self,
@@ -429,6 +441,7 @@ impl S3CasCatalogAdapter {
         partition_by: &[String],
         table_properties: &BTreeMap<String, Option<String>>,
         unique_location: bool,
+        managed_location: bool,
         origin: &WriteOriginWire,
     ) -> CommitOutcome {
         if bound.is_dml_write {
@@ -444,6 +457,7 @@ impl S3CasCatalogAdapter {
             schema,
             partition_by,
             table_properties,
+            managed_location,
             origin,
         ) {
             Ok(pointer) => pointer,
@@ -467,7 +481,7 @@ impl S3CasCatalogAdapter {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Generic CAS sink publication mirrors catalog target, format, location, schema, partition layout, properties, and write origin."
+        reason = "Generic CAS sink publication mirrors catalog target, format, location, schema, partition layout, properties, ownership flags, and write origin."
     )]
     fn generic_sink_pointer(
         &self,
@@ -477,6 +491,7 @@ impl S3CasCatalogAdapter {
         schema: Option<&goose_ir::Schema>,
         partition_by: &[String],
         table_properties: &BTreeMap<String, Option<String>>,
+        managed_location: bool,
         origin: &WriteOriginWire,
     ) -> exn::Result<GenericTablePointer, IoError> {
         let label = build_ident(&bound.namespace, &bound.name)?.to_string();
@@ -499,6 +514,11 @@ impl S3CasCatalogAdapter {
             Some(encoded) => properties.insert(key.to_owned(), encoded),
             None => properties.remove(key),
         };
+        if managed_location {
+            properties.insert(CAS_MANAGED_LOCATION_PROPERTY.to_owned(), "true".to_owned());
+        } else {
+            properties.remove(CAS_MANAGED_LOCATION_PROPERTY);
+        }
         let pointer = match &bound.base {
             None => {
                 self.ensure_namespace_path(&bound.namespace)?;

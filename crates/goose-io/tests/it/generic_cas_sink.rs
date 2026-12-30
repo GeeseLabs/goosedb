@@ -262,24 +262,65 @@ fn explicit_and_user_locations_stay_in_place_and_are_never_deleted_on_replace() 
         );
     }
 
-    // Even a UUID-suffixed location marked `explicit_location` stays in place.
+    // Even a UUID-suffixed location created with `explicit_location = true` does NOT record
+    // catalog-managed ownership: subsequent implicit INSERT OVERWRITE and cross-format CREATE OR
+    // REPLACE must keep or leave the user's UUID-suffixed directory untouched.
     let explicit_uuid =
         S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
     wh.catalog
         .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
         .unwrap();
-    wh.run(&wh.create(&explicit_uuid), 3).unwrap();
-    let bound = wh
-        .catalog
-        .bind_generic_write(&ns(), "t", &explicit_uuid, "csv", true)
-        .unwrap();
-    let mut explicit_cfg = wh.config(&explicit_uuid, SinkWriteMode::Overwrite, bound);
-    explicit_cfg.explicit_location = true;
-    wh.run(&explicit_cfg, 30).unwrap();
+    let mut create_explicit = wh.create(&explicit_uuid);
+    create_explicit.explicit_location = true;
+    wh.run(&create_explicit, 3).unwrap();
+    assert!(
+        !wh.pointer()
+            .properties
+            .contains_key("goose.catalog.managed_location")
+    );
+    // ALTER TABLE cannot spoof or unset the reserved catalog ownership marker.
+    assert_eq!(
+        wh.catalog
+            .update_generic_table_properties_with_origin(
+                &ns(),
+                "t",
+                None,
+                BTreeMap::from([("goose.catalog.managed_location".into(), "true".into())]),
+                &[],
+                &WriteOriginWire::Adhoc,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+    // Implicit INSERT OVERWRITE (explicit_location = false) honors the absent pointer flag and
+    // stays in place without relocating to `-v-<run_id>`.
+    wh.run(&wh.overwrite(true), 30).unwrap();
     assert_eq!(
         StorageLocation::parse(&wh.pointer().location).unwrap(),
         StorageLocation::parse(&explicit_uuid).unwrap(),
     );
+    // Cross-format CREATE OR REPLACE to a new catalog-owned directory leaves the user's explicit
+    // UUID-suffixed directory intact.
+    let next_owned_after_explicit =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    let bound = wh
+        .catalog
+        .bind_generic_write(&ns(), "t", &next_owned_after_explicit, "parquet", true)
+        .unwrap();
+    let mut replace_explicit_cfg =
+        wh.config(&next_owned_after_explicit, SinkWriteMode::Overwrite, bound);
+    replace_explicit_cfg.format = SinkFormat::Parquet;
+    wh.run(&replace_explicit_cfg, 31).unwrap();
+    assert!(wh.pointer().location.contains("-v-"));
+    assert_eq!(
+        wh.pointer()
+            .properties
+            .get("goose.catalog.managed_location")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert!(local_path(&explicit_uuid).exists());
     // The prior user-chosen `fixed_export` directory inside the warehouse is untouched.
     assert_eq!(
         tree(&fixed_export).into_values().collect::<Vec<_>>(),
@@ -355,6 +396,13 @@ fn local_versioned_overwrite_rejects_symlinked_namespace_even_from_external_old(
     assert_eq!(error.code, ErrorCode::AccessDenied, "{error}");
     assert!(tree(&symlink_target).is_empty());
     assert!(external_old.join("part-00000.csv").exists());
+
+    // A symlink inside the warehouse pointing directly back to the warehouse root must also be
+    // rejected rather than returning early on canonical warehouse equality.
+    std::fs::remove_file(dir.path().join("ns")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("ns")).unwrap();
+    let error = wh.run(&cfg, 3).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccessDenied, "{error}");
 }
 
 #[test]
@@ -450,13 +498,42 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             cleanup_aborted_remote_sink(&config, &run);
             assert_eq!(data(), old);
 
-            // Rejected: the new version goes away.
+            // Rejected (412): rollback deletes only this run's verified files and preserves an
+            // unrelated dataset file that arrived in `next` during CAS.
+            let run = goose_io::new_run_id();
+            let staged = write_part(&config, &run, 2);
+            let uri = staged.staged_files[0].remote_uri.clone().unwrap();
+            let next_rej = uri.rsplit_once('/').unwrap().0.to_owned();
+            let rej_prefix = next_rej.strip_prefix(&format!("s3://{BUCKET}/")).unwrap();
+            let bystander_key = format!("{rej_prefix}/part-other-run-w0-d0-00000.csv");
+            let gate = state.pause_next("PUT", POINTER);
             *state.put_errors.lock() = vec![(POINTER, Some("412 Precondition Failed"))];
-            let error = wh.run(&config, 2).unwrap_err();
+            let error = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                runtime.block_on(gate.wait());
+                state.insert(&bystander_key, b"id\n99\n".to_vec());
+                gate.release.set();
+                writer.join().unwrap().unwrap_err()
+            });
             assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+            assert!(
+                data().contains(&bystander_key),
+                "rollback deleted unrelated file: {:?}",
+                data()
+            );
+            assert!(
+                !data().contains(
+                    &uri.strip_prefix(&format!("s3://{BUCKET}/"))
+                        .unwrap()
+                        .to_owned()
+                ),
+                "rollback left rejected run output behind: {:?}",
+                data()
+            );
+            state.objects.write().unwrap().remove(&bystander_key);
             assert_eq!(data(), old);
 
-            // Unknown: both versions stay, and the abort hook of the engine keeps the uploads.
+            // Unknown: both versions stay, and repeated abort sweeps stay idempotently protected.
             *state.put_errors.lock() = vec![(POINTER, Some("403 Forbidden"))];
             let run = goose_io::new_run_id();
             let staged = write_part(&config, &run, 3);
@@ -468,10 +545,15 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             cleanup_aborted_remote_sink(&config, &run);
             assert_eq!(data(), kept);
             cleanup_aborted_remote_sink(&config, &run);
+            assert_eq!(data(), kept);
+            // Clean up the synthetic uncertain object before the next subcase.
+            let uncertain_key = kept.iter().find(|k| !old.contains(k)).unwrap().clone();
+            state.objects.write().unwrap().remove(&uncertain_key);
             assert_eq!(data(), old);
 
             // Landed, then concurrently altered before settlement reads the pointer back:
-            // settlement must never classify the live location as NotCommitted and delete it.
+            // settlement must never classify the live location as NotCommitted and delete it,
+            // and repeated abort sweeps stay idempotently protected.
             let run = goose_io::new_run_id();
             let staged = write_part(&config, &run, 40);
             let uri = staged.staged_files[0].remote_uri.clone().unwrap();
@@ -499,8 +581,8 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
                 "live version deleted on concurrent ALTER settlement: {:?}",
                 data()
             );
-            // First abort sweep respects the uncertain-run retention marker and keeps the live
-            // file.
+            // Repeated abort sweeps respect the uncertain-run retention marker idempotently.
+            cleanup_aborted_remote_sink(&config, &run);
             cleanup_aborted_remote_sink(&config, &run);
             assert!(data().contains(&live_key));
 
@@ -815,8 +897,15 @@ async fn s3a_spellings_name_the_same_table() {
             .unwrap()
             .to_owned();
         let root = s3_root.replacen("s3://", "s3a://", 1);
-        let pointer =
-            GenericTablePointer::with_generated_uuid("csv", &root, BTreeMap::new()).unwrap();
+        let pointer = GenericTablePointer::with_generated_uuid(
+            "csv",
+            &root,
+            BTreeMap::from([(
+                "goose.catalog.managed_location".to_owned(),
+                "true".to_owned(),
+            )]),
+        )
+        .unwrap();
         state.insert(format!("{root_prefix}/part-00000.csv"), b"id\n1\n".to_vec());
         wh.catalog
             .create_generic_table_with_origin(&ns(), "t", &pointer, &WriteOriginWire::Adhoc)

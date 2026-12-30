@@ -417,12 +417,6 @@ impl DatasetInventory {
         self
     }
 
-    /// Keeps only files matching `predicate`.
-    pub(crate) fn retain_files(mut self, mut predicate: impl FnMut(&str) -> bool) -> Self {
-        self.files.retain(|file| predicate(file));
-        self
-    }
-
     /// Deletes the listed files, then the directories they leave empty. Anything that arrived
     /// since the inventory stays, together with its parents.
     pub(crate) fn delete(
