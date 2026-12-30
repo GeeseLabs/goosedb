@@ -60,7 +60,8 @@ impl ControlPlane {
     pub(crate) fn query_source_names(&self, sql: &str) -> Vec<String> {
         let state = self.catalog.read_state();
         if !self.principal.scopes.contains("query:read")
-            || (state.registrations.is_empty() && state.session.workspace_digest().is_none())
+            || (state.session.table_stamps().is_empty()
+                && state.session.workspace_digest().is_none())
         {
             return Vec::new();
         }
@@ -244,7 +245,7 @@ impl ControlPlane {
             return Ok(());
         }
         let canonical = session.canonical_registered_name(name).unwrap_or(name);
-        if let Some(record) = state.registrations.get(canonical) {
+        if let Some(record) = state.session.table_stamp(canonical) {
             if canonical != name {
                 self.check_resource(session, name, alias, &record.location, access)?;
             }

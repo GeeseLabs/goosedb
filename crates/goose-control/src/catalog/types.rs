@@ -17,12 +17,11 @@
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
+pub(crate) use goose_session::context::TableRegistrationKind as Registration;
 pub use goose_session::context::format_ir_data_type as format_data_type;
 use goose_vector::source::TableStorage;
 use serde::Deserialize;
 use serde::Serialize;
-
-use crate::catalog_refresh::FileStamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,31 +99,6 @@ pub fn schema_to_field_dtos(schema: &Schema) -> Vec<FieldDto> {
             }
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) enum Registration {
-    #[default]
-    Other,
-    Parquet {
-        roots: Vec<String>,
-        files: Option<Vec<FileStamp>>,
-        credentials: StorageCredentials,
-    },
-    Iceberg {
-        pinned: Option<i64>,
-        metadata: Option<FileStamp>,
-        credentials: StorageCredentials,
-    },
-    Goose {
-        credentials: StorageCredentials,
-    },
-    Text {
-        credentials: StorageCredentials,
-    },
-    Custom {
-        credentials: StorageCredentials,
-    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

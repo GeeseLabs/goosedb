@@ -233,7 +233,7 @@ pub fn refresh_tables<T: Send + 'static>(
     Ok(refreshed)
 }
 
-pub(crate) type FileStamp = (String, u64, u64);
+pub(crate) use goose_session::context::FileStamp;
 
 pub fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError> {
     let (len, version) =

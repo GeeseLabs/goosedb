@@ -471,15 +471,6 @@ impl ControlCatalog {
             .session
             .refresh_optimized_target(target)
             .map_err(ControlError::from_dataframe)?;
-        state.registrations.retain(|_, record| {
-            matches!(
-                record.registration,
-                Registration::Iceberg {
-                    pinned: Some(_),
-                    ..
-                }
-            ) || !goose_io::same_storage_location(&record.location, &target.location)
-        });
         Ok(())
     }
 

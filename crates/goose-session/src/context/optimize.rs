@@ -390,6 +390,16 @@ impl SessionContext {
         } else {
             self.storage_committed(&target.location);
         }
+        self.table_stamps.retain(|_, stamp| {
+            matches!(
+                stamp.kind,
+                crate::context::TableRegistrationKind::Iceberg {
+                    pinned: Some(_),
+                    ..
+                }
+            ) || !goose_io::same_storage_location(&stamp.location, &target.location)
+        });
+        self.catalog_changed();
         Ok(())
     }
 }

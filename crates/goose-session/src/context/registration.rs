@@ -22,6 +22,7 @@ use goose_io::IcebergTableSource;
 use goose_io::MemoryTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SinkTableTarget;
@@ -34,6 +35,45 @@ use crate::error::DataFrameError;
 
 // Bound both retained export paths and the work under the shared catalog lock.
 const MAX_STORAGE_REVISIONS: usize = 4096;
+
+/// A `(location, byte_len, version)` file freshness stamp used for catalog refresh and result
+/// caching.
+pub type FileStamp = (String, u64, u64);
+
+/// Storage-kind-specific metadata carried alongside a registered table in `SessionContext`.
+#[derive(Debug, Clone, Default)]
+pub enum TableRegistrationKind {
+    /// Memory, view, sample, or external registration without refresh-specific metadata.
+    #[default]
+    Other,
+    /// Registered Parquet file set or directory roots with optional file freshness stamps.
+    Parquet {
+        roots: Vec<String>,
+        files: Option<Vec<FileStamp>>,
+        credentials: StorageCredentials,
+    },
+    /// Registered Apache Iceberg table with optional pinned snapshot and metadata stamp.
+    Iceberg {
+        pinned: Option<i64>,
+        metadata: Option<FileStamp>,
+        credentials: StorageCredentials,
+    },
+    /// Registered native `.goose` table.
+    Goose { credentials: StorageCredentials },
+    /// Registered CSV, TSV, or JSONL text table.
+    Text { credentials: StorageCredentials },
+    /// Registered custom-format table.
+    Custom { credentials: StorageCredentials },
+}
+
+/// Authoritative registration metadata stored on `SessionSnapshot` alongside each registered table.
+#[derive(Clone)]
+pub struct RegisteredTableStamp {
+    pub location: String,
+    pub explicit_location: bool,
+    pub revision: String,
+    pub kind: TableRegistrationKind,
+}
 
 #[derive(Clone)]
 pub(crate) enum SinkOrigin {
@@ -494,8 +534,8 @@ impl SessionContext {
         }
     }
 
-    fn catalog_changed(&mut self) {
-        self.catalog_revision += 1;
+    pub(crate) fn catalog_changed(&mut self) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
         self.inherited_revision = None;
     }
 
@@ -508,6 +548,9 @@ impl SessionContext {
         );
         if let Some(owner) = other.sink_origins.get(name) {
             self.sink_origins.insert(name.into(), owner.clone());
+        }
+        if let Some(stamp) = other.table_stamps.get(name) {
+            self.table_stamps.insert(name.into(), stamp.clone());
         }
     }
 
@@ -646,7 +689,9 @@ impl SessionContext {
     }
 
     pub fn unregister_table(&mut self, name: &str) {
-        if self.catalog.remove(name).is_some() {
+        let removed_catalog = self.catalog.remove(name).is_some();
+        let removed_stamp = self.table_stamps.remove(name).is_some();
+        if removed_catalog || removed_stamp {
             self.catalog_changed();
         }
         self.file_snapshots.get_mut().remove(name);
@@ -682,6 +727,7 @@ impl SessionContext {
         self.file_snapshots.get_mut().remove(&name);
         self.pending_tables.get_mut().remove(&name);
         self.sink_origins.remove(&name);
+        self.table_stamps.remove(&name);
         match target {
             Some(t) => {
                 self.sink_targets.insert(name.clone(), t);

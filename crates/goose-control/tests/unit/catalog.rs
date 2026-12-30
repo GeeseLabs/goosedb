@@ -240,3 +240,78 @@ fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_owns_registration_stamps_and_catalog_revision_atomically() {
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig::default());
+    let rev0 = control.catalog.read_session().catalog_revision;
+    assert!(control.catalog.read_session().table_stamps().is_empty());
+
+    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "id",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let record = control
+        .catalog
+        .register_memory("items", schema.clone(), Vec::new());
+    let rev1 = control.catalog.read_session().catalog_revision;
+    assert!(rev1 > rev0);
+    {
+        let session = control.catalog.read_session();
+        let stamp = session
+            .table_stamp("items")
+            .expect("registered memory table carries a session stamp");
+        assert_eq!(stamp.location, record.location);
+        assert!(!stamp.revision.is_empty());
+    }
+
+    // Forking shares the stamp snapshot via CoW; mutating the fork never leaks to the parent.
+    let mut forked = control.catalog.read_session().fork();
+    assert_eq!(forked.catalog_revision, rev1);
+    assert!(forked.table_stamp("items").is_some());
+    forked.unregister_table("items");
+    assert!(forked.table_stamp("items").is_none());
+    assert!(forked.catalog_revision > rev1);
+    assert!(
+        control
+            .catalog
+            .read_session()
+            .table_stamp("items")
+            .is_some()
+    );
+    assert_eq!(control.catalog.read_session().catalog_revision, rev1);
+
+    // Direct SQL DDL clears both the catalog source and session stamp while advancing revision.
+    control.execute_sql("DROP TABLE items", None).unwrap();
+    let rev2 = control.catalog.read_session().catalog_revision;
+    assert!(rev2 > rev1);
+    assert!(
+        control
+            .catalog
+            .read_session()
+            .table_stamp("items")
+            .is_none()
+    );
+    assert!(control.catalog.get_table("items").is_none());
+
+    // Replacing a stamped table via low-level session registration clears the stale stamp.
+    control.catalog.register_memory("items", schema, Vec::new());
+    assert!(
+        control
+            .catalog
+            .read_session()
+            .table_stamp("items")
+            .is_some()
+    );
+    control.catalog.with_session_mut_for_test(|session| {
+        session.register_memory("items", goose_ir::Schema::empty(), Vec::new());
+    });
+    assert!(
+        control
+            .catalog
+            .read_session()
+            .table_stamp("items")
+            .is_none()
+    );
+}
