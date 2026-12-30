@@ -696,9 +696,30 @@ impl ProvenDomain {
         negate: bool,
         resolve: &impl Fn(&Expr) -> Option<usize>,
     ) -> Option<(usize, Self)> {
-        let column = |e: &Expr| {
+        let column = |mut e: &Expr| {
+            let mut casts = Vec::new();
+            while let Expr::Cast { expr, data_type } = e {
+                if !data_type.is_integer() {
+                    return None;
+                }
+                casts.push(data_type);
+                e = expr;
+            }
             let i = resolve(e)?;
-            Some((i, &schema.field(i).data_type))
+            let dt = &schema.field(i).data_type;
+            if !casts.is_empty() {
+                if !dt.is_integer() {
+                    return None;
+                }
+                let mut prev = dt;
+                for &target in casts.iter().rev() {
+                    if !prev.widens_to(target) {
+                        return None;
+                    }
+                    prev = target;
+                }
+            }
+            Some((i, dt))
         };
         match term {
             Expr::UnaryExpr {
@@ -739,10 +760,10 @@ impl ProvenDomain {
             Expr::BinaryExpr {
                 left, op, right, ..
             } if op.is_comparison() => {
-                let (col, op, lit) = if matches!(**left, Expr::Column { .. }) {
-                    (left, *op, right)
-                } else {
-                    (right, op.flip_comparison()?, left)
+                let (col, op, lit) = match (left.as_ref(), right.as_ref()) {
+                    (_, Expr::Literal(_)) => (left.as_ref(), *op, right.as_ref()),
+                    (Expr::Literal(_), _) => (right.as_ref(), op.flip_comparison()?, left.as_ref()),
+                    _ => return None,
                 };
                 let (i, dt) = column(col)?;
                 Some((i, Self::from_comparison(dt, op, lit, negate)?))
