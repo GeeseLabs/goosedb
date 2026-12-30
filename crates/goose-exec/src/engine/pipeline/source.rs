@@ -34,7 +34,6 @@ use goose_vector::RuntimeFilterKind;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 use goose_vector::Vector;
-use goose_vector::source::PrefetchLimit;
 use parking_lot::Mutex;
 
 use crate::ProfileOperatorKind as Kind;
@@ -301,7 +300,7 @@ struct LeasedFileCursor {
     morsel_size: usize,
     target_drivers: usize,
     total_files: usize,
-    prefetch_limit: usize,
+    prefetch_limit: Option<usize>,
     client: Arc<dyn StageWorkLease>,
     buffered: Mutex<VecDeque<IoMorsel>>,
     estimated: usize,
@@ -318,8 +317,10 @@ impl MorselCursor for LeasedFileCursor {
         max_window_bytes: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
-        // Claims can run on a different driver after the planner scope has ended.
-        let _prefetch = PrefetchLimit::enter(self.prefetch_limit.min(max_window_bytes));
+        let effective_limit = Some(
+            self.prefetch_limit
+                .map_or(max_window_bytes, |limit| limit.min(max_window_bytes)),
+        );
         loop {
             if cancelled() {
                 return Err(exn::Exn::new(IoError::new(
@@ -355,7 +356,8 @@ impl MorselCursor for LeasedFileCursor {
                     self.morsel_size,
                 )
                 .with_runtime_filters(&self.runtime_filters)
-                .with_drivers(self.target_drivers),
+                .with_drivers(self.target_drivers)
+                .with_prefetch_limit(effective_limit),
                 self.shared_count,
                 &mut |files| (files.len() == mask.len()).then(|| mask.clone()),
             )?;
@@ -384,11 +386,11 @@ pub fn build_scan_source(
     cutoff: Option<&Arc<TopNCutoff>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
-    let _prefetch = ctx
+    let prefetch_limit = ctx
         .memory_pool
         .as_ref()
         .filter(|p| p.is_bounded())
-        .map(|p| PrefetchLimit::enter(p.limit_bytes() / 8));
+        .map(|p| p.limit_bytes() / 8);
     for set in &spec.key_sets {
         if let Some(filter) = runtime_filter_from_scan_key_set(spec.schema.field(set.slot), set) {
             // Local join IDs start at one. Zero marks a completed exchange in scan feedback.
@@ -572,7 +574,7 @@ pub fn build_scan_source(
                     morsel_size,
                     target_drivers,
                     total_files: lease.total_units as usize,
-                    prefetch_limit: PrefetchLimit::current(),
+                    prefetch_limit,
                     client: Arc::clone(&client),
                     buffered: Mutex::new(VecDeque::new()),
                     estimated: lease.initial_units.len().max(1),
@@ -596,7 +598,8 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(&runtime_filters)
-                                .with_drivers(target_drivers),
+                                .with_drivers(target_drivers)
+                                .with_prefetch_limit(prefetch_limit),
                             )
                             .map_err(ExecError::from_io)?;
                         let mut grouped: Vec<Vec<IoMorsel>> =
@@ -614,7 +617,8 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(shared_filters)
-                                .with_drivers(target_drivers),
+                                .with_drivers(target_drivers)
+                                .with_prefetch_limit(prefetch_limit),
                             )
                             .map_err(ExecError::from_io)?;
                         let (pruned, pruned_stats) = ts
@@ -625,7 +629,8 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_runtime_filters(&runtime_filters)
-                                .with_drivers(target_drivers),
+                                .with_drivers(target_drivers)
+                                .with_prefetch_limit(prefetch_limit),
                             )
                             .map_err(ExecError::from_io)?;
                         // Keep lease-slot ownership 100% consistent across workers whether or not
@@ -729,7 +734,8 @@ pub fn build_scan_source(
                                             morsel_size,
                                         )
                                         .with_runtime_filters(shared_filters)
-                                        .with_drivers(target_drivers),
+                                        .with_drivers(target_drivers)
+                                        .with_prefetch_limit(prefetch_limit),
                                     )
                                     .map_err(ExecError::from_io)?;
                                 let fallback_matches = fallback.len() == total
@@ -775,7 +781,8 @@ pub fn build_scan_source(
                                         morsel_size,
                                     )
                                     .with_runtime_filters(shared_filters)
-                                    .with_drivers(target_drivers),
+                                    .with_drivers(target_drivers)
+                                    .with_prefetch_limit(prefetch_limit),
                                 )
                                 .map_err(ExecError::from_io)?;
                             if runtime_filters.len() > shared_count {
@@ -870,7 +877,8 @@ pub fn build_scan_source(
             .plan_worker_files(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
-                    .with_drivers(target_drivers),
+                    .with_drivers(target_drivers)
+                    .with_prefetch_limit(prefetch_limit),
                 shared_count,
                 &mut |files| {
                     owned_whole_files(files, ring, shard, shared_cache, ctx.memory_pool.clone())
@@ -893,14 +901,16 @@ pub fn build_scan_source(
             .plan_local_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
-                    .with_drivers(target_drivers),
+                    .with_drivers(target_drivers)
+                    .with_prefetch_limit(prefetch_limit),
             )
             .map_err(ExecError::from_io)?,
         None => ts
             .plan_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_runtime_filters(&runtime_filters)
-                    .with_drivers(target_drivers),
+                    .with_drivers(target_drivers)
+                    .with_prefetch_limit(prefetch_limit),
             )
             .map(|(morsels, stats)| (ScanMorsels::Fixed(morsels), stats))
             .map_err(ExecError::from_io)?,
@@ -935,7 +945,8 @@ pub fn build_scan_source(
                             morsel_size,
                         )
                         .with_runtime_filters(shared_filters)
-                        .with_drivers(target_drivers),
+                        .with_drivers(target_drivers)
+                        .with_prefetch_limit(prefetch_limit),
                     )
                     .map_err(ExecError::from_io)?;
                 &shared_inventory

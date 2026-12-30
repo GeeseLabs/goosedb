@@ -73,6 +73,7 @@ struct FileRowGroupPlan<'a> {
     scan_filters: &'a Arc<Vec<Expr>>,
     filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
     alignment: Option<&'a Arc<ParquetAlignment>>,
+    scan_opts: &'a ObjectStoreScanOptions,
     m_size: usize,
     whole_groups: bool,
     file_prefetch: bool,
@@ -84,13 +85,14 @@ impl ParquetTableSource {
     /// files, without the files pruned before planning.
     pub(crate) fn plan_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let projection = req.projection;
+        let filters = req.filters;
+        let runtime_filters = req.runtime_filters;
+        let morsel_size = req.morsel_size;
+        let drivers = req.drivers.unwrap_or(usize::MAX);
         let pre_pruned = if owned.is_some() {
             0
         } else {
@@ -120,15 +122,11 @@ impl ParquetTableSource {
                 .iter()
                 .any(|f| physical.index_of(&f.column_name).is_none())
         {
-            return self.plan_lazy_or_hive_morsels(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-                drivers,
-                owned,
-            );
+            return self.plan_lazy_or_hive_morsels(req, owned);
         }
+        let scan_opts = self
+            .object_store_opts
+            .with_prefetch_limit(req.prefetch_limit);
         let m_size = morsel_size.max(1);
         let proj_opt = projection.map(|p| p.to_vec());
         let mut pending = Vec::new();
@@ -226,6 +224,7 @@ impl ParquetTableSource {
                 scan_filters: &sf_arc,
                 filter_feedback: filter_feedback.as_ref(),
                 alignment: None,
+                scan_opts: &scan_opts,
                 m_size,
                 whole_groups,
                 file_prefetch: false,
@@ -281,6 +280,7 @@ impl ParquetTableSource {
                         scan_filters: &sf_arc,
                         filter_feedback: filter_feedback.as_ref(),
                         alignment: None,
+                        scan_opts: &scan_opts,
                         m_size,
                         whole_groups,
                         file_prefetch: enable_prefetch
@@ -301,20 +301,24 @@ impl ParquetTableSource {
         }
 
         Ok((
-            self.finish_morsels(pending, rg_plans, rg_sparse_pages),
+            self.finish_morsels(pending, rg_plans, rg_sparse_pages, &scan_opts),
             stats,
         ))
     }
 
     fn plan_lazy_or_hive_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let projection = req.projection;
+        let filters = req.filters;
+        let runtime_filters = req.runtime_filters;
+        let morsel_size = req.morsel_size;
+        let drivers = req.drivers.unwrap_or(usize::MAX);
+        let scan_opts = self
+            .object_store_opts
+            .with_prefetch_limit(req.prefetch_limit);
         let m_size = morsel_size.max(1);
         let num_files = self.files.len();
         let (listed_files, pre_pruned) = match owned {
@@ -398,7 +402,11 @@ impl ParquetTableSource {
         }
 
         if self.files.is_lazy() {
-            self.prefetch_lazy_files(&surviving_indices)?;
+            self.prefetch_lazy_files_with_opts(
+                &surviving_indices,
+                &scan_opts,
+                &crate::parquet_reader::uninterrupted,
+            )?;
         }
 
         let shared_bloom_state = BloomProbeState::for_columns(phys_len);
@@ -614,6 +622,7 @@ impl ParquetTableSource {
                     scan_filters: &scan_filters,
                     filter_feedback: feedback.as_ref(),
                     alignment: alignment.as_ref(),
+                    scan_opts: &scan_opts,
                     m_size,
                     whole_groups,
                     file_prefetch: enable_prefetch
@@ -636,7 +645,7 @@ impl ParquetTableSource {
         }
 
         Ok((
-            self.finish_morsels(pending, rg_plans, rg_sparse_pages),
+            self.finish_morsels(pending, rg_plans, rg_sparse_pages, &scan_opts),
             stats,
         ))
     }
@@ -682,8 +691,8 @@ impl ParquetTableSource {
                 && meta.num_row_groups() > 1
         });
         let memory = goose_vector::ContainerMemory::current();
-        let prefetch_budget = self
-            .object_store_opts
+        let prefetch_budget = plan
+            .scan_opts
             .effective_max_prefetch_bytes(memory.as_ref())
             .min(16 << 20);
         let mut probe_surviving_remaining =
@@ -882,7 +891,7 @@ impl ParquetTableSource {
                         object_store: make_os_morsel_ctx(
                             cf,
                             self.object_store.as_ref(),
-                            &self.object_store_opts,
+                            plan.scan_opts,
                         ),
                         plan: ParquetMorselPlan {
                             alignment: plan.alignment.cloned(),
@@ -912,6 +921,7 @@ impl ParquetTableSource {
             usize,
             HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
         >,
+        scan_opts: &ObjectStoreScanOptions,
     ) -> Vec<IoMorsel> {
         let hub = (!rg_plans.is_empty()).then(|| {
             let store = self
@@ -922,7 +932,7 @@ impl ParquetTableSource {
                 &self.host,
                 Arc::clone(&self.io),
                 Arc::clone(store),
-                self.object_store_opts.clone(),
+                scan_opts.clone(),
                 rg_plans,
                 rg_sparse_pages,
             )

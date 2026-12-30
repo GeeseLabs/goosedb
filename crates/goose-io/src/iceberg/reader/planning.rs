@@ -47,6 +47,7 @@ use crate::parquet_reader::page_index::PageScanPlan;
 use crate::parquet_reader::page_index::bloom_excludes_leaves;
 use crate::parquet_reader::prefetch::MorselPrefetchHub;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::parquet_reader::prefetch::RgPrefetchPlan;
 use crate::parquet_reader::rg_compressed_bytes;
 use crate::table_source::IoMorsel;
@@ -79,6 +80,7 @@ impl IcebergTableSource {
         entries: &[SurvivingDataEntry<'_>],
         filters: &[Expr],
         runtime_filters: &[RuntimeFilter],
+        scan_opts: &ObjectStoreScanOptions,
     ) -> exn::Result<HashMap<String, bytes::Bytes>, IoError> {
         let mut regions = HashMap::new();
         let Some(store) = self.store.as_ref() else {
@@ -94,9 +96,7 @@ impl IcebergTableSource {
             return Ok(regions);
         }
         let memory = goose_vector::ContainerMemory::current();
-        let mut budget = self
-            .object_store_opts
-            .effective_max_prefetch_bytes(memory.as_ref()) as u64;
+        let mut budget = scan_opts.effective_max_prefetch_bytes(memory.as_ref()) as u64;
         // `(resolved key, region start, bytes before the footer tail, footer tail)`.
         let mut requests = Vec::new();
         for entry in entries {
@@ -185,14 +185,17 @@ impl IcebergTableSource {
     /// when it is given.
     pub(crate) fn plan_scan(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
         owned: Option<&HashSet<String>>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let m_size = morsel_size.max(1);
+        let projection = req.projection;
+        let filters = req.filters;
+        let runtime_filters = req.runtime_filters;
+        let m_size = req.morsel_size.max(1);
+        let drivers = req.drivers.unwrap_or(usize::MAX);
+        let scan_opts = self
+            .object_store_opts
+            .with_prefetch_limit(req.prefetch_limit);
         let proj_opt = projection.map(|p| p.to_vec());
         let proj_indices: Vec<usize> = match projection {
             Some(p) => p.to_vec(),
@@ -222,6 +225,7 @@ impl IcebergTableSource {
             true,
             true,
             owned,
+            &scan_opts,
         )?;
         let (surviving_manifests, mut stats) =
             self.prune_data_manifests(&zone_filters, has_empty_rf, owned)?;
@@ -267,10 +271,15 @@ impl IcebergTableSource {
             zone_filters: &zone_filters,
             rf_arc: &rf_arc,
             drivers,
+            prefetch_limit: req.prefetch_limit,
         };
 
-        let mut index_regions =
-            self.prefetch_page_index_regions(&surviving_entries, filters, runtime_filters)?;
+        let mut index_regions = self.prefetch_page_index_regions(
+            &surviving_entries,
+            filters,
+            runtime_filters,
+            &scan_opts,
+        )?;
 
         let sparse = SparseRowGroups::new(&self.schema, runtime_filters);
         let bloom_state = BloomProbeState::for_columns(self.schema.len());
@@ -376,7 +385,7 @@ impl IcebergTableSource {
                             file_metadata: Arc::clone(&footer.metadata),
                             file_len: footer.file_len,
                             store: Arc::clone(store),
-                            opts: self.object_store_opts.clone(),
+                            opts: scan_opts.clone(),
                             prefetch_ticket: None,
                         })
                     }),
@@ -605,7 +614,7 @@ impl IcebergTableSource {
                                             file_metadata: Arc::clone(&footer.metadata),
                                             file_len: footer.file_len,
                                             store: Arc::clone(store),
-                                            opts: self.object_store_opts.clone(),
+                                            opts: scan_opts.clone(),
                                             prefetch_ticket: None,
                                         })
                                     }),
@@ -647,8 +656,7 @@ impl IcebergTableSource {
 
         if enable_prefetch && !rg_plans.is_empty() {
             let store = Arc::clone(self.store.as_ref().expect("store checked"));
-            let hub =
-                MorselPrefetchHub::new_deferred(store, self.object_store_opts.clone(), rg_plans);
+            let hub = MorselPrefetchHub::new_deferred(store, scan_opts.clone(), rg_plans);
             for (morsel, slot_id_opt) in raw_morsels.iter_mut().zip(morsel_slot_ids) {
                 if let (PendingIcebergMorsel::Parquet(pm, _), Some(slot_id)) = (morsel, slot_id_opt)
                     && let Some(os_ctx) = pm.object_store.as_mut()
@@ -659,7 +667,7 @@ impl IcebergTableSource {
         }
 
         let mut goose_morsels = goose_planner
-            .finish(self.store.as_ref(), &self.object_store_opts)?
+            .finish(self.store.as_ref(), &scan_opts)?
             .into_iter();
         let morsels = raw_morsels
             .into_iter()

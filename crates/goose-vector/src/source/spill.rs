@@ -150,28 +150,3 @@ pub trait WorkerStorageProvider: SinkRuntime {
 
     fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError>;
 }
-
-thread_local! {
-    static PREFETCH_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-}
-
-/// Scoped cap inherited by prefetch hubs built during synchronous scan planning.
-pub struct PrefetchLimit(usize, std::marker::PhantomData<std::rc::Rc<()>>);
-
-impl PrefetchLimit {
-    pub fn enter(bytes: usize) -> Self {
-        Self(
-            PREFETCH_LIMIT.replace(bytes.min(Self::current())),
-            std::marker::PhantomData,
-        )
-    }
-    pub fn current() -> usize {
-        PREFETCH_LIMIT.get()
-    }
-}
-
-impl Drop for PrefetchLimit {
-    fn drop(&mut self) {
-        PREFETCH_LIMIT.set(self.0);
-    }
-}

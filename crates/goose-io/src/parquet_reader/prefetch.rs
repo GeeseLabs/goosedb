@@ -149,9 +149,18 @@ impl ObjectStoreScanOptions {
         opts
     }
 
-    /// Effective per-scan prefetch byte budget bounded by any active query
-    /// [`goose_vector::source::PrefetchLimit`] or tighter [`goose_vector::ContainerMemory`]
-    /// query limit.
+    /// Returns a copy of these scan options clamped by an explicit query/operator prefetch byte
+    /// ceiling when present.
+    pub fn with_prefetch_limit(&self, prefetch_limit: Option<usize>) -> Self {
+        let mut opts = self.clone();
+        if let Some(limit) = prefetch_limit {
+            opts.max_prefetch_bytes = opts.max_prefetch_bytes.min(limit.max(1));
+        }
+        opts
+    }
+
+    /// Effective per-scan prefetch byte budget bounded by any tighter
+    /// [`goose_vector::ContainerMemory`] query limit.
     pub(crate) fn effective_max_prefetch_bytes(
         &self,
         memory: Option<&goose_vector::ContainerMemory>,
@@ -159,10 +168,7 @@ impl ObjectStoreScanOptions {
         let query_cap = memory
             .filter(|b| b.effective_limit() < b.limit())
             .map_or(usize::MAX, |b| (b.effective_limit() / 8).max(1));
-        self.max_prefetch_bytes
-            .min(goose_vector::source::PrefetchLimit::current())
-            .min(query_cap)
-            .max(1)
+        self.max_prefetch_bytes.min(query_cap).max(1)
     }
     pub fn default_for_host(host: &goose_ir::GlobalContext) -> Self {
         let container_limit =

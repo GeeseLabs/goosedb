@@ -343,6 +343,7 @@ pub(crate) struct GooseScanRequest<'a> {
     pub(crate) zone_filters: &'a [Expr],
     pub(crate) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
     pub(crate) drivers: usize,
+    pub(crate) prefetch_limit: Option<usize>,
 }
 
 /// Per-file inputs for planning one `.goose` data file in a table scan.
@@ -361,6 +362,7 @@ pub(crate) struct GooseDiffScanRequest<'a> {
     pub(crate) filters: &'a [Expr],
     pub(crate) runtime_filters: &'a [RuntimeFilter],
     pub(crate) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
+    pub(crate) prefetch_limit: Option<usize>,
 }
 
 /// Per-file inputs for planning one `.goose` data file in an incremental diff scan.
@@ -518,6 +520,7 @@ impl IcebergTableSource {
                     filters: request.filters,
                     runtime_filters: request.runtime_filters,
                     drivers: request.drivers,
+                    prefetch_limit: request.prefetch_limit,
                 },
                 crate::goose_db::scan::StripePlanContext {
                     filter_feedback: planner.filter_feedback.as_ref(),
@@ -635,6 +638,7 @@ impl IcebergTableSource {
                 filters: &file_filters,
                 runtime_filters: &file_runtime_filters,
                 drivers: if positional { 1 } else { request.drivers },
+                prefetch_limit: request.prefetch_limit,
             },
             crate::goose_db::scan::StripePlanContext {
                 filter_feedback: None,
@@ -685,6 +689,7 @@ impl IcebergTableSource {
             filters,
             runtime_filters,
             rf_arc,
+            prefetch_limit,
         } = *scan;
         let GooseDiffFileInput {
             resolved_key,
@@ -766,6 +771,7 @@ impl IcebergTableSource {
                 filters: &[],
                 runtime_filters: &[],
                 drivers: 1,
+                prefetch_limit,
             },
             crate::goose_db::scan::StripePlanContext {
                 filter_feedback: None,

@@ -509,7 +509,14 @@ impl IcebergTableSource {
                 return Ok(files.clone());
             }
         }
-        self.prefetch_staged_manifests_and_footers(&[], false, false, false, None)?;
+        self.prefetch_staged_manifests_and_footers(
+            &[],
+            false,
+            false,
+            false,
+            None,
+            &self.object_store_opts,
+        )?;
         let mut out = Vec::new();
         for &idx in &self.data_manifest_indices {
             let parsed = self.load_manifest_cached(idx)?;
@@ -1137,14 +1144,7 @@ impl TableSource for IcebergTableSource {
         &self,
         req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_scan(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.morsel_size,
-            req.drivers.unwrap_or(usize::MAX),
-            None,
-        )
+        self.plan_scan(req, None)
     }
 
     fn read_morsel(
@@ -1253,7 +1253,17 @@ impl TableSource for IcebergTableSource {
         if has_empty_rf {
             return Ok(None);
         }
-        self.prefetch_staged_manifests_and_footers(&zone_filters, false, false, false, None)?;
+        let scan_opts = self
+            .object_store_opts
+            .with_prefetch_limit(req.prefetch_limit);
+        self.prefetch_staged_manifests_and_footers(
+            &zone_filters,
+            false,
+            false,
+            false,
+            None,
+            &scan_opts,
+        )?;
         let (manifests, mut listed) = self.prune_data_manifests(&zone_filters, false, None)?;
         let surviving = self
             .collect_surviving_data_entries(&manifests, &zone_filters, None, &mut listed)?
@@ -1278,14 +1288,7 @@ impl TableSource for IcebergTableSource {
             .filter(|&(_, &own)| own)
             .map(|(&(name, _), _)| name.to_owned())
             .collect();
-        let (morsels, mut stats) = self.plan_scan(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.morsel_size,
-            req.drivers.unwrap_or(usize::MAX),
-            Some(&owned),
-        )?;
+        let (morsels, mut stats) = self.plan_scan(req, Some(&owned))?;
         // Each worker counted its owned files. Charge shared exclusions once, even
         // if the first listed file was itself rejected by its owner's local filter.
         if owners[0] {
