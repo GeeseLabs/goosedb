@@ -98,16 +98,18 @@ async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Res
 }
 
 /// Resolve the legacy env/profile expression without enabling metadata or network access.
-pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredentials, IoError> {
-    let host = goose_ir::GlobalContext::current();
-    let env = environment_identity(&host)?;
+pub fn resolve_aws_credentials(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
+    profile: Option<&str>,
+) -> exn::Result<AwsCredentials, IoError> {
+    let env = environment_identity(host)?;
     if env
         .as_ref()
         .is_some_and(|identity| identity.region.is_some())
     {
         return Ok(env.unwrap());
     }
-    let ctx = host::profile_context(&host);
+    let ctx = host::profile_context(host);
     let mut loader = SharedConfig::new();
     if let Some(name) = profile {
         loader = loader.with_profile(name);
@@ -131,8 +133,7 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
     profile_identity(&selected)
 }
 
-fn resolve_aws_region() -> Option<String> {
-    let host = goose_ir::GlobalContext::current();
+fn resolve_aws_region(host: &goose_ir::GlobalContext) -> Option<String> {
     host.non_empty_env("AWS_REGION")
         .or_else(|| host.non_empty_env("AWS_DEFAULT_REGION"))
 }
@@ -141,12 +142,14 @@ fn resolve_aws_region() -> Option<String> {
 ///
 /// Missing or empty profile files return `None` so dynamic workload chains (for example
 /// EC2 IMDSv2 or ECS container roles) can proceed without static shared credentials.
-pub(crate) fn resolve_aws_region_for_profile(profile: Option<&str>) -> Option<String> {
-    if let Some(region) = resolve_aws_region() {
+pub(crate) fn resolve_aws_region_for_profile(
+    host: &std::sync::Arc<goose_ir::GlobalContext>,
+    profile: Option<&str>,
+) -> Option<String> {
+    if let Some(region) = resolve_aws_region(host) {
         return Some(region);
     }
-    let host = goose_ir::GlobalContext::current();
-    let ctx = host::profile_context(&host);
+    let ctx = host::profile_context(host);
     let mut loader = SharedConfig::new();
     if let Some(name) = profile {
         loader = loader.with_profile(name);
@@ -177,7 +180,7 @@ fn environment_identity(
             access_key_id,
             secret_access_key,
             session_token: token,
-            region: resolve_aws_region(),
+            region: resolve_aws_region(host),
         })),
         (None, None) if token.is_none() => Ok(None),
         _ => exn::bail!(IoError::auth_required(

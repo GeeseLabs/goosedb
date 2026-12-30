@@ -67,6 +67,16 @@ pub async fn http_request(
     http_request_with_timeout(method, url, body, extra_headers, None).await
 }
 
+pub async fn http_request_in(
+    io: &crate::IoGlobalContext,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+) -> exn::Result<HttpResponse, IoError> {
+    http_request_with_timeout_in(io, method, url, body, extra_headers, None).await
+}
+
 /// Variant of [`http_request`] allowing callers (such as long-running coordinator compaction)
 /// to override the default per-request timeout.
 pub async fn http_request_with_timeout(
@@ -83,6 +93,29 @@ pub async fn http_request_with_timeout(
         extra_headers,
         timeout,
         crate::HttpUrlPolicy::default(),
+        RequestMode::Single,
+    )
+    .await
+}
+
+pub async fn http_request_with_timeout_in(
+    io: &crate::IoGlobalContext,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    timeout: Option<std::time::Duration>,
+) -> exn::Result<HttpResponse, IoError> {
+    request_with_policy_in(
+        io,
+        OutboundRequest {
+            method,
+            url,
+            body,
+            extra_headers,
+            timeout,
+            policy: crate::HttpUrlPolicy::default(),
+        },
         RequestMode::Single,
     )
     .await
@@ -110,9 +143,41 @@ pub(crate) async fn catalog_request(
     .await
 }
 
+pub(crate) async fn catalog_request_in(
+    io: &crate::IoGlobalContext,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+    policy: crate::HttpUrlPolicy,
+) -> exn::Result<HttpResponse, IoError> {
+    request_with_policy_in(
+        io,
+        OutboundRequest {
+            method,
+            url,
+            body,
+            extra_headers: headers,
+            timeout: None,
+            policy,
+        },
+        RequestMode::Catalog { retry: false },
+    )
+    .await
+}
+
 enum RequestMode {
     Single,
     Catalog { retry: bool },
+}
+
+struct OutboundRequest<'a> {
+    method: &'a str,
+    url: &'a str,
+    body: Option<&'a [u8]>,
+    extra_headers: &'a [(&'a str, &'a str)],
+    timeout: Option<Duration>,
+    policy: crate::HttpUrlPolicy,
 }
 
 async fn request_with_policy(
@@ -124,12 +189,41 @@ async fn request_with_policy(
     policy: crate::HttpUrlPolicy,
     mode: RequestMode,
 ) -> exn::Result<HttpResponse, IoError> {
+    let io = crate::IoGlobalContext::current();
+    request_with_policy_in(
+        &io,
+        OutboundRequest {
+            method,
+            url,
+            body,
+            extra_headers,
+            timeout,
+            policy,
+        },
+        mode,
+    )
+    .await
+}
+
+async fn request_with_policy_in(
+    io: &crate::IoGlobalContext,
+    outbound: OutboundRequest<'_>,
+    mode: RequestMode,
+) -> exn::Result<HttpResponse, IoError> {
+    let OutboundRequest {
+        method,
+        url,
+        body,
+        extra_headers,
+        timeout,
+        policy,
+    } = outbound;
     before_deadline(io_deadline(), async {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| IoError::invalid_sql("Invalid HTTP method"))?;
         let parsed = validate_http_url(url)?;
         policy.validate_http_url(parsed.as_str())?;
-        let client = crate::IoGlobalContext::current().http_client(policy, false);
+        let client = io.http_client(policy, false);
         let mut req = client
             .request(method, parsed)
             .timeout(timeout.unwrap_or(HTTP_TIMEOUT));

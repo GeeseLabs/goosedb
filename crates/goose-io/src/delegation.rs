@@ -30,9 +30,8 @@ use crate::mounts::AuthMode;
 use crate::mounts::MountKind;
 use crate::mounts::MountSpec;
 
-fn epoch() -> u64 {
-    goose_ir::GlobalContext::current()
-        .now_system_time()
+fn epoch(host: &goose_ir::GlobalContext) -> u64 {
+    host.now_system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
@@ -63,11 +62,11 @@ enum Grant {
 pub(crate) struct GrantCache(Mutex<BTreeMap<[u8; 32], (u64, Grant)>>);
 
 impl GrantCache {
-    fn get(&self, key: &[u8; 32]) -> Option<(u64, Grant)> {
+    fn get(&self, host: &goose_ir::GlobalContext, key: &[u8; 32]) -> Option<(u64, Grant)> {
         self.0
             .lock()
             .get(key)
-            .filter(|(expiry, _)| *expiry > epoch().saturating_add(30))
+            .filter(|(expiry, _)| *expiry > epoch(host).saturating_add(30))
             .cloned()
     }
 
@@ -78,9 +77,9 @@ impl GrantCache {
         });
     }
 
-    fn insert(&self, key: [u8; 32], expiry: u64, grant: Grant) {
+    fn insert(&self, host: &goose_ir::GlobalContext, key: [u8; 32], expiry: u64, grant: Grant) {
         let mut entries = self.0.lock();
-        let refresh = epoch().saturating_add(30);
+        let refresh = epoch(host).saturating_add(30);
         entries.retain(|_, (end, _)| *end > refresh);
         if expiry > refresh {
             if entries.len() >= 256 {
@@ -110,6 +109,7 @@ fn key(identity: &CallerIdentity, mount: &MountSpec, target: &str) -> [u8; 32] {
 }
 
 async fn post_form(
+    io: &IoGlobalContext,
     url: &str,
     fields: &[(&str, &str)],
     policy: HttpUrlPolicy,
@@ -118,14 +118,13 @@ async fn post_form(
     let mut form = reqwest::Url::parse("https://localhost").expect("constant URL");
     form.query_pairs_mut().extend_pairs(fields.iter().copied());
     let body = form.query().unwrap_or_default();
-    let response = crate::http_client::catalog_request(
+    let response = crate::http_client::catalog_request_in(
+        io,
         "POST",
         url,
         Some(body.as_bytes()),
         &[("Content-Type", "application/x-www-form-urlencoded")],
-        None,
         policy,
-        false,
     )
     .await
     .map_err(|_| IoError::transport("Credential exchange transport failed"))?;
@@ -135,8 +134,11 @@ async fn post_form(
     Ok(response.body)
 }
 
-fn live_identity(caller: &CallerIdentity) -> exn::Result<(), IoError> {
-    if caller.expires <= epoch() {
+fn live_identity(
+    host: &goose_ir::GlobalContext,
+    caller: &CallerIdentity,
+) -> exn::Result<(), IoError> {
+    if caller.expires <= epoch(host) {
         exn::bail!(IoError::auth_required(
             "Delegated caller identity has expired"
         ));
@@ -175,7 +177,8 @@ impl MountSpec {
         &self,
         identity: &CallerIdentity,
     ) -> exn::Result<String, IoError> {
-        live_identity(identity)?;
+        let host = &identity.host;
+        live_identity(host, identity)?;
         if self.delegated_auth != Some(AuthMode::Passthrough) {
             exn::bail!(IoError::invalid_sql(
                 "An Iceberg REST catalog requires auth.passthrough"
@@ -188,9 +191,9 @@ impl MountSpec {
         else {
             return Ok(identity.jwt.to_string());
         };
-        let host = IoGlobalContext::current();
+        let io = IoGlobalContext::of(host);
         let key = key(identity, self, url);
-        if let Some((_, Grant::Bearer(token))) = host.delegation_cache.get(&key) {
+        if let Some((_, Grant::Bearer(token))) = io.delegation_cache.get(host, &key) {
             return Ok(token);
         }
         let mut fields = vec![
@@ -210,7 +213,7 @@ impl MountSpec {
                 fields.push((name, v));
             }
         }
-        let body = post_form(url, &fields, self.http_policy).await?;
+        let body = post_form(&io, url, &fields, self.http_policy).await?;
         let token: TokenResponse = serde_json::from_slice(&body)
             .map_err(|_| IoError::auth_required("Invalid token exchange response"))?;
         if !token.token_type.eq_ignore_ascii_case("bearer")
@@ -220,11 +223,12 @@ impl MountSpec {
         {
             exn::bail!(IoError::auth_required("Invalid exchanged bearer token"));
         }
-        live_identity(identity)?;
+        live_identity(host, identity)?;
         if let Some(ttl) = token.expires_in {
-            host.delegation_cache.insert(
+            io.delegation_cache.insert(
+                host,
                 key,
-                identity.expires.min(epoch().saturating_add(ttl)),
+                identity.expires.min(epoch(host).saturating_add(ttl)),
                 Grant::Bearer(token.access_token.clone()),
             );
         }
@@ -239,7 +243,8 @@ impl MountSpec {
         let caller = caller.ok_or_else(|| {
             IoError::auth_required("Delegated authentication requires a caller identity")
         })?;
-        live_identity(caller)?;
+        let host = &caller.host;
+        live_identity(host, caller)?;
         if !self.assumes_caller_role() {
             exn::bail!(IoError::auth_required("OIDC STS requires an S3 mount"));
         }
@@ -268,7 +273,7 @@ impl MountSpec {
         }
         let grant = StorageCredentials::from_properties(prefix, config)?
             .with_endpoint_policy(self.http_policy);
-        grant.lookup_location_now(location)?;
+        grant.lookup_location_for_host(host, location)?;
         Ok(grant)
     }
 
@@ -308,7 +313,7 @@ impl MountSpec {
     /// Makes the next request assume the role again after a service rejected its grant.
     pub(crate) fn forget_sts_grant(&self, caller: &CallerIdentity, access_key_id: &str) {
         let key = key(caller, self, &self.sts_endpoint());
-        IoGlobalContext::current()
+        IoGlobalContext::of(&caller.host)
             .delegation_cache
             .evict(&key, access_key_id);
     }
@@ -317,6 +322,7 @@ impl MountSpec {
         &self,
         caller: &CallerIdentity,
     ) -> exn::Result<(u64, crate::aws_credentials::AwsCredentials), IoError> {
+        let host = &caller.host;
         let opts = &self.delegation;
         let role = opts
             .get("role_arn")
@@ -326,9 +332,9 @@ impl MountSpec {
             exn::bail!(IoError::invalid_sql("Invalid STS region"));
         }
         let endpoint = self.sts_endpoint();
-        let host = IoGlobalContext::current();
+        let io = IoGlobalContext::of(host);
         let key = key(caller, self, &endpoint);
-        if let Some((expiry, Grant::Aws(grant))) = host.delegation_cache.get(&key) {
+        if let Some((expiry, Grant::Aws(grant))) = io.delegation_cache.get(host, &key) {
             return Ok((expiry, grant));
         }
         let mut session: String = opts
@@ -357,7 +363,7 @@ impl MountSpec {
         if let Some(p) = opts.get("session_policy") {
             fields.push(("Policy", p));
         }
-        let body = post_form(&endpoint, &fields, self.http_policy).await?;
+        let body = post_form(&io, &endpoint, &fields, self.http_policy).await?;
         let response: StsResponse = quick_xml::de::from_reader(body.as_slice())
             .map_err(|_| IoError::auth_required("Invalid STS credential response"))?;
         let c = response.result.credentials;
@@ -368,7 +374,7 @@ impl MountSpec {
             .and_then(|v| u64::try_from(v.as_second()).ok())
             .unwrap_or_default()
             .min(caller.expires);
-        if end <= epoch()
+        if end <= epoch(host)
             || [&c.access_key_id, &c.secret_access_key, &c.session_token]
                 .iter()
                 .any(|v| v.is_empty() || v.chars().any(char::is_control))
@@ -381,8 +387,8 @@ impl MountSpec {
             session_token: Some(c.session_token),
             region: region.map(str::to_owned),
         };
-        host.delegation_cache
-            .insert(key, end, Grant::Aws(grant.clone()));
+        io.delegation_cache
+            .insert(host, key, end, Grant::Aws(grant.clone()));
         Ok((end, grant))
     }
 }

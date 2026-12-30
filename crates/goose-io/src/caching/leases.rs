@@ -38,7 +38,7 @@ use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
 use crate::IoError;
-use crate::io_runtime;
+use crate::IoGlobalContext;
 use crate::object_store::ObjectReadMetadata;
 use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
@@ -152,6 +152,7 @@ pub(crate) fn invalidation_location(key: &str) -> String {
 }
 
 pub struct LazyTier {
+    io: Arc<IoGlobalContext>,
     pub(crate) read_admission_fallbacks: AtomicU64,
     pub(crate) path: PathBuf,
     pub config: CacheConfig,
@@ -162,8 +163,11 @@ pub struct LazyTier {
     pub(crate) closed: AtomicBool,
 }
 
-async fn open_cache(path: PathBuf, config: CacheConfig) -> exn::Result<Cache, IoError> {
-    let handle = io_runtime().handle().clone();
+async fn open_cache(
+    handle: tokio::runtime::Handle,
+    path: PathBuf,
+    config: CacheConfig,
+) -> exn::Result<Cache, IoError> {
     let result = match Cache::open_with_handle(&path, config.clone(), handle.clone()).await {
         Err(error) if error.kind() == CacheErrorKind::CorruptData => {
             log::warn!("Discarding corrupt cache at '{}'", path.display());
@@ -186,8 +190,9 @@ async fn open_cache(path: PathBuf, config: CacheConfig) -> exn::Result<Cache, Io
 }
 
 impl LazyTier {
-    pub fn new(path: PathBuf, config: CacheConfig) -> Self {
+    pub fn new(io: Arc<IoGlobalContext>, path: PathBuf, config: CacheConfig) -> Self {
         Self {
+            io,
             read_admission_fallbacks: AtomicU64::new(0),
             path,
             config,
@@ -229,7 +234,7 @@ impl LazyTier {
             std::fs::metadata(parent).map_err(|e| crate::local_access_error(parent, e))?;
         let device = self
             .device
-            .get_or_init(|| crate::local_io::Device::for_file(&metadata))
+            .get_or_init(|| crate::local_io::Device::for_file_in(&self.io, &metadata))
             .clone();
         let budget = goose_vector::ContainerMemory::current();
         let mut bytes = self.config.runtime().managed_memory_limit_bytes;
@@ -250,12 +255,13 @@ impl LazyTier {
         // A cancelled read may drop its waiter while cache recovery is doing blocking I/O.
         // The task owns the lock through publication so a retry cannot race that recovery.
         let tier = Arc::clone(self);
+        let handle = self.io.runtime().handle().clone();
         let request = crate::object_store::IoRequestContext::for_poll().await;
         request
             .spawn_io(async move {
                 let _opening = opening;
                 let _permit = device.acquire_async(0).await?;
-                let cache = open_cache(tier.path.clone(), tier.config.clone()).await?;
+                let cache = open_cache(handle, tier.path.clone(), tier.config.clone()).await?;
                 tier.opened.get_or_init(|| (cache, charge));
                 Ok::<_, exn::Exn<IoError>>(())
             })
@@ -294,6 +300,7 @@ struct CircuitBreakerState {
 }
 
 pub(crate) struct CacheCircuitBreaker {
+    host: Arc<goose_ir::GlobalContext>,
     threshold: u32,
     cooldown: Duration,
     state: Mutex<CircuitBreakerState>,
@@ -320,8 +327,13 @@ impl Drop for CircuitBreakerPermit<'_> {
 }
 
 impl CacheCircuitBreaker {
-    pub(crate) fn new(threshold: u32, cooldown: Duration) -> Self {
+    pub(crate) fn new(
+        host: Arc<goose_ir::GlobalContext>,
+        threshold: u32,
+        cooldown: Duration,
+    ) -> Self {
         Self {
+            host,
             threshold: threshold.max(1),
             cooldown,
             state: Mutex::new(CircuitBreakerState {
@@ -341,7 +353,7 @@ impl CacheCircuitBreaker {
         if open_until_ns == 0 {
             return false;
         }
-        goose_ir::GlobalContext::current().monotonic_ns() < open_until_ns
+        self.host.monotonic_ns() < open_until_ns
     }
 
     /// Attempts to enter the local cache tier.
@@ -359,7 +371,7 @@ impl CacheCircuitBreaker {
                 epoch: 0,
             });
         }
-        if goose_ir::GlobalContext::current().monotonic_ns() < state.open_until_ns {
+        if self.host.monotonic_ns() < state.open_until_ns {
             return None;
         }
         if self
@@ -381,7 +393,7 @@ impl CacheCircuitBreaker {
 
     pub(crate) fn record_failure(&self, op: &str, detail: &str) {
         self.disk_errors.fetch_add(1, Ordering::Relaxed);
-        let now_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let now_ns = self.host.monotonic_ns();
         let cooldown_ns = u64::try_from(self.cooldown.as_nanos()).unwrap_or(u64::MAX);
         let mut state = self.state.lock();
         let was_half_open_probe = state.active_probe_epoch.take().is_some();

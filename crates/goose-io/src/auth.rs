@@ -250,9 +250,9 @@ impl JwtClaimsPolicy {
         Ok(())
     }
 
-    fn principal(&self, payload: &str) -> Option<(Principal, u64)> {
+    fn principal_for_host(&self, host: &GlobalContext, payload: &str) -> Option<(Principal, u64)> {
         let claims: Value = serde_json::from_slice(&B64.decode(payload).ok()?).ok()?;
-        let now = GlobalContext::current()
+        let now = host
             .now_system_time()
             .duration_since(UNIX_EPOCH)
             .ok()?
@@ -317,6 +317,7 @@ impl JwtClaimsPolicy {
 /// A bearer identity constructed only after signature and claims verification.
 #[derive(Clone)]
 pub struct CallerIdentity {
+    pub(crate) host: Arc<GlobalContext>,
     pub(crate) jwt: std::sync::Arc<str>,
     pub(crate) subject: String,
     pub(crate) expires: u64,
@@ -326,7 +327,11 @@ impl CallerIdentity {
     /// Returns true once the verified JWT `exp` claim has been reached, prompting the
     /// session to re-run full token verification against the current server generation.
     pub fn is_expired(&self) -> bool {
-        let now_secs = GlobalContext::current()
+        self.is_expired_for_host(&self.host)
+    }
+
+    pub fn is_expired_for_host(&self, host: &GlobalContext) -> bool {
+        let now_secs = host
             .now_system_time()
             .duration_since(UNIX_EPOCH)
             .map_or(u64::MAX, |d| d.as_secs());
@@ -358,11 +363,28 @@ enum JwtKeys {
     Jwks(Box<Jwks>),
 }
 pub struct JwtVerifier {
+    host: Option<Arc<GlobalContext>>,
     policy: JwtClaimsPolicy,
     keys: JwtKeys,
 }
 impl JwtVerifier {
     pub fn hmac(policy: JwtClaimsPolicy, secret: &[u8]) -> exn::Result<Self, IoError> {
+        Self::build_hmac(None, policy, secret)
+    }
+
+    pub fn hmac_for_host(
+        host: Arc<GlobalContext>,
+        policy: JwtClaimsPolicy,
+        secret: &[u8],
+    ) -> exn::Result<Self, IoError> {
+        Self::build_hmac(Some(host), policy, secret)
+    }
+
+    fn build_hmac(
+        host: Option<Arc<GlobalContext>>,
+        policy: JwtClaimsPolicy,
+        secret: &[u8],
+    ) -> exn::Result<Self, IoError> {
         policy.validate()?;
         if secret.len() < 32 {
             return Err(
@@ -370,12 +392,31 @@ impl JwtVerifier {
             );
         }
         Ok(Self {
+            host,
             policy,
             keys: JwtKeys::Hmac(Box::new(hmac::Key::new(hmac::HMAC_SHA256, secret))),
         })
     }
 
     pub fn oidc(policy: JwtClaimsPolicy, uri: &str) -> exn::Result<Self, IoError> {
+        Self::build_oidc(None, &crate::IoGlobalContext::current(), policy, uri)
+    }
+
+    pub fn oidc_for_host(
+        host: Arc<GlobalContext>,
+        policy: JwtClaimsPolicy,
+        uri: &str,
+    ) -> exn::Result<Self, IoError> {
+        let io = crate::IoGlobalContext::of(&host);
+        Self::build_oidc(Some(host), &io, policy, uri)
+    }
+
+    fn build_oidc(
+        host: Option<Arc<GlobalContext>>,
+        io: &crate::IoGlobalContext,
+        policy: JwtClaimsPolicy,
+        uri: &str,
+    ) -> exn::Result<Self, IoError> {
         policy.validate()?;
         let url = crate::http_client::validate_http_url(uri).map_err(|_| denied())?;
         let loopback = url
@@ -390,9 +431,9 @@ impl JwtVerifier {
                 IoError::auth_required("JWKS requires an HTTPS URL or loopback HTTP").into(),
             );
         }
-        let client =
-            crate::IoGlobalContext::current().http_client(crate::HttpUrlPolicy::default(), false);
+        let client = io.http_client(crate::HttpUrlPolicy::default(), false);
         Ok(Self {
+            host,
             policy,
             keys: JwtKeys::Jwks(Box::new(Jwks {
                 url,
@@ -409,7 +450,31 @@ impl JwtVerifier {
             .map(|(principal, _)| principal)
     }
 
+    pub async fn verify_for_host(
+        &self,
+        host: &Arc<GlobalContext>,
+        token: &str,
+    ) -> Option<Principal> {
+        self.verify_caller_for_host(host, token)
+            .await
+            .map(|(principal, _)| principal)
+    }
+
     pub async fn verify_caller(&self, token: &str) -> Option<(Principal, CallerIdentity)> {
+        match &self.host {
+            Some(host) => self.verify_caller_for_host(host, token).await,
+            None => {
+                let host = GlobalContext::current();
+                self.verify_caller_for_host(&host, token).await
+            }
+        }
+    }
+
+    pub async fn verify_caller_for_host(
+        &self,
+        host: &Arc<GlobalContext>,
+        token: &str,
+    ) -> Option<(Principal, CallerIdentity)> {
         if token.len() > 32 * 1024 {
             return None;
         }
@@ -435,8 +500,9 @@ impl JwtVerifier {
             }
             _ => return None,
         }
-        let (principal, expires) = self.policy.principal(payload)?;
+        let (principal, expires) = self.policy.principal_for_host(host, payload)?;
         let caller = CallerIdentity {
+            host: Arc::clone(host),
             jwt: token.into(),
             subject: principal.subject.clone(),
             expires,
@@ -592,7 +658,12 @@ impl CachedSigningKeysFixture {
             audience: "goose".into(),
             tenant_claim: "tenant".into(),
         };
-        let verifier = JwtVerifier::oidc(policy, "http://127.0.0.1/keys").unwrap();
+        let verifier = JwtVerifier::oidc_for_host(
+            GlobalContext::isolated().build(),
+            policy,
+            "http://127.0.0.1/keys",
+        )
+        .unwrap();
         let JwtKeys::Jwks(jwks) = verifier.keys else {
             unreachable!()
         };

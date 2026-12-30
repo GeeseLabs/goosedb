@@ -328,7 +328,11 @@ async fn overloaded_metadata_blocks_count_one_origin_batch() {
 async fn cancelled_first_waiter_still_publishes_the_cold_tier() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let (config, _) = test_cache_settings().configs().unwrap();
-    let tier = Arc::new(LazyTier::new(dir.join("cold.cache"), config));
+    let tier = Arc::new(LazyTier::new(
+        goose_io::IoGlobalContext::current(),
+        dir.join("cold.cache"),
+        config,
+    ));
     // Poll through spawning the open, then drop the only waiter. Publication
     // must finish even if every caller goes away before the first disk read.
     {
@@ -1950,8 +1954,11 @@ fn open_shaped(
     parallelism: usize,
     inner: Arc<LocalFileStore>,
 ) -> CachingObjectStore {
+    let host = goose_ir::GlobalContext::isolated()
+        .parallelism(parallelism)
+        .build();
     let configs = settings.configs_for(parallelism).unwrap();
-    CachingObjectStore::open_configured(dir, settings, configs, inner).unwrap()
+    CachingObjectStore::open_configured(host, dir, settings, configs, inner).unwrap()
 }
 
 /// Reads every block of `key` through the scan tier and a footer through the metadata

@@ -168,11 +168,8 @@ pub(crate) use test_internal::FdPool;
 pub(crate) use test_internal::FileIdentity;
 
 impl FdPool {
-    fn current() -> Arc<parking_lot::Mutex<Self>> {
-        crate::IoGlobalContext::current()
-            .services
-            .descriptors
-            .clone()
+    pub(crate) fn of(io: &crate::IoGlobalContext) -> Arc<parking_lot::Mutex<Self>> {
+        io.services.descriptors.clone()
     }
 
     pub(crate) fn for_limit(limit: Option<usize>) -> Self {
@@ -592,25 +589,53 @@ impl PreadFile {
     }
 
     pub fn open(path: &Path) -> exn::Result<Self, IoError> {
-        Self::open_with_pool(path, FdPool::current())
+        Self::open_for_kind(path, false)
+    }
+
+    pub fn open_for_context(
+        io: &crate::IoGlobalContext,
+        path: &Path,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_in_context(io, path, FdPool::of(io), false)
     }
 
     /// Opens a spill file, whose reads may use the device's reserved spill slots.
     pub(crate) fn open_spill(path: &Path) -> exn::Result<Self, IoError> {
-        Self::open_in(path, FdPool::current(), true)
+        Self::open_for_kind(path, true)
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn open_with_pool(
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
     ) -> exn::Result<Self, IoError> {
-        Self::open_in(path, pool, false)
+        Self::open_with_device(path, pool, crate::local_io::Device::for_file)
     }
 
-    fn open_in(
+    fn open_for_kind(path: &Path, spill: bool) -> exn::Result<Self, IoError> {
+        let io = crate::IoGlobalContext::current();
+        Self::open_in_context(&io, path, FdPool::of(&io), spill)
+    }
+
+    fn open_in_context(
+        io: &crate::IoGlobalContext,
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
         spill: bool,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_with_device(path, pool, |metadata| {
+            if spill {
+                crate::local_io::Device::for_spill_file_in(io, metadata)
+            } else {
+                crate::local_io::Device::for_file_in(io, metadata)
+            }
+        })
+    }
+
+    fn open_with_device(
+        path: &Path,
+        pool: Arc<parking_lot::Mutex<FdPool>>,
+        device_for: impl FnOnce(&std::fs::Metadata) -> crate::local_io::Device,
     ) -> exn::Result<Self, IoError> {
         let file = open_with_pool_retry(&pool, || File::open(path)).map_err(|e| {
             crate::execution_log::resource_error("data_file", "open", &e);
@@ -638,11 +663,7 @@ impl PreadFile {
         Ok(Self {
             tenant_device: None,
             inner: Arc::new(PreadFileInner {
-                device: if spill {
-                    crate::local_io::Device::for_spill_file(&metadata)
-                } else {
-                    crate::local_io::Device::for_file(&metadata)
-                },
+                device: device_for(&metadata),
                 backing,
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]
@@ -659,12 +680,38 @@ impl PreadFile {
         let metadata = file
             .metadata()
             .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
+        Self::from_file_with_device(
+            file,
+            &metadata,
+            crate::local_io::Device::for_file(&metadata),
+        )
+    }
+
+    pub fn from_file_for_context(
+        io: &crate::IoGlobalContext,
+        file: Arc<File>,
+    ) -> exn::Result<Self, IoError> {
+        let metadata = file
+            .metadata()
+            .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
+        Self::from_file_with_device(
+            file,
+            &metadata,
+            crate::local_io::Device::for_file_in(io, &metadata),
+        )
+    }
+
+    fn from_file_with_device(
+        file: Arc<File>,
+        metadata: &std::fs::Metadata,
+        device: crate::local_io::Device,
+    ) -> exn::Result<Self, IoError> {
         #[cfg(target_os = "linux")]
         let file_id = { (metadata.dev(), metadata.ino()) };
         Ok(Self {
             tenant_device: None,
             inner: Arc::new(PreadFileInner {
-                device: crate::local_io::Device::for_file(&metadata),
+                device,
                 backing: FdBacking::Pinned(file),
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]

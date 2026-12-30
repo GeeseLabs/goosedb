@@ -94,6 +94,13 @@ impl SecretType {
     }
 }
 
+#[derive(Clone)]
+struct SecretWorkload {
+    host: Arc<goose_ir::GlobalContext>,
+    chain: Chain,
+    resolver: Arc<OnceLock<Arc<Resolver>>>,
+}
+
 /// Secret definitions have no serialization and expose only redacted diagnostics.
 #[derive(Clone)]
 pub struct SecretSpec {
@@ -103,7 +110,7 @@ pub struct SecretSpec {
     internal: bool,
     options: BTreeMap<String, String>,
     http_policy: HttpUrlPolicy,
-    workload: Option<(Chain, Arc<OnceLock<Arc<Resolver>>>)>,
+    workload: Option<SecretWorkload>,
 }
 
 impl fmt::Debug for SecretSpec {
@@ -218,6 +225,7 @@ impl SecretSpec {
     }
 
     pub fn aws_workload(
+        host: Arc<goose_ir::GlobalContext>,
         name: &str,
         kind: &str,
         values: &BTreeMap<String, serde_json::Value>,
@@ -368,7 +376,11 @@ impl SecretSpec {
         };
         opts.insert("type".into(), kind.into());
         let mut spec = Self::new(name, opts)?;
-        spec.workload = Some((chain, Arc::new(OnceLock::new())));
+        spec.workload = Some(SecretWorkload {
+            host,
+            chain,
+            resolver: Arc::new(OnceLock::new()),
+        });
         Ok(spec)
     }
 
@@ -382,8 +394,30 @@ impl SecretSpec {
         endpoint: Option<String>,
         scope: Option<String>,
     ) -> exn::Result<Self, IoError> {
+        Self::aws_chain_for_host(
+            goose_ir::GlobalContext::current(),
+            name,
+            internal,
+            profile,
+            region,
+            endpoint,
+            scope,
+        )
+    }
+
+    pub(crate) fn aws_chain_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        name: &str,
+        internal: bool,
+        profile: Option<String>,
+        region: Option<String>,
+        endpoint: Option<String>,
+        scope: Option<String>,
+    ) -> exn::Result<Self, IoError> {
         let resolved_region = region
-            .or_else(|| crate::aws_credentials::resolve_aws_region_for_profile(profile.as_deref()))
+            .or_else(|| {
+                crate::aws_credentials::resolve_aws_region_for_profile(&host, profile.as_deref())
+            })
             .map(|r| r.trim().to_owned())
             .unwrap_or_else(|| "us-east-1".to_owned());
         if !crate::aws_credentials::sigv4::is_scope_name(&resolved_region) {
@@ -416,13 +450,17 @@ impl SecretSpec {
             opts.insert("scope".to_owned(), scope);
         }
         let mut spec = Self::new(name, opts)?;
-        spec.workload = Some((chain, Arc::new(OnceLock::new())));
+        spec.workload = Some(SecretWorkload {
+            host,
+            chain,
+            resolver: Arc::new(OnceLock::new()),
+        });
         Ok(spec)
     }
 
     #[cfg(feature = "test-utils")]
     pub(crate) fn aws_workload_chain(&self) -> Option<&Chain> {
-        self.workload.as_ref().map(|(chain, _)| chain)
+        self.workload.as_ref().map(|w| &w.chain)
     }
 
     /// Rejects local or ambient authentication when the definition comes from confined SQL.
@@ -580,16 +618,19 @@ impl SecretSpec {
 
     /// The provider chain of a workload secret. Its users share one cached credential.
     fn workload_resolver(&self) -> exn::Result<Option<Arc<Resolver>>, IoError> {
-        let Some((chain, cell)) = &self.workload else {
+        let Some(workload) = &self.workload else {
             return Ok(None);
         };
-        if cell.get().is_none() {
-            let host = goose_ir::GlobalContext::current();
-            let contexts = Contexts::new(&host, &chain.sources)
+        if workload.resolver.get().is_none() {
+            let contexts = Contexts::new(&workload.host, &workload.chain.sources)
                 .map_err(|_| IoError::auth_required("Cannot initialize AWS workload"))?;
-            let _ = cell.set(Arc::new(Resolver::new(chain.clone(), contexts, host)));
+            let _ = workload.resolver.set(Arc::new(Resolver::new(
+                workload.chain.clone(),
+                contexts,
+                Arc::clone(&workload.host),
+            )));
         }
-        Ok(cell.get().cloned())
+        Ok(workload.resolver.get().cloned())
     }
 
     /// Whether these are object storage credentials whose scope includes `location`.

@@ -248,12 +248,15 @@ pub(crate) fn grant_fingerprint(grant: &ScopedGrant) -> u64 {
     u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
-pub(crate) fn current_epoch_ms() -> i64 {
-    goose_ir::GlobalContext::current()
-        .now_system_time()
+pub(crate) fn epoch_ms_for(host: &goose_ir::GlobalContext) -> i64 {
+    host.now_system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+pub(crate) fn current_epoch_ms() -> i64 {
+    epoch_ms_for(&goose_ir::GlobalContext::current())
 }
 
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
@@ -604,6 +607,16 @@ impl StorageCredentials {
             .map(Self::grant_with_fingerprint))
     }
 
+    pub fn lookup_location_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        location: &str,
+    ) -> exn::Result<Option<(Cow<'_, ScopedGrant>, u64)>, IoError> {
+        Ok(self
+            .lookup_enclosing_for_host(host, location)?
+            .map(Self::grant_with_fingerprint))
+    }
+
     pub(crate) async fn lookup_location_now_async<'a>(
         &'a self,
         location: &str,
@@ -651,10 +664,25 @@ impl StorageCredentials {
         &self,
         location: &str,
     ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
+        self.lookup_enclosing_at(location, current_epoch_ms())
+    }
+
+    pub(crate) fn lookup_enclosing_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        location: &str,
+    ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
+        self.lookup_enclosing_at(location, epoch_ms_for(host))
+    }
+
+    fn lookup_enclosing_at(
+        &self,
+        location: &str,
+        now_ms: i64,
+    ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
         let Some(entry) = self.find_enclosing_entry(location)? else {
             return Ok(None);
         };
-        let now_ms = current_epoch_ms();
         let entry = self.active_entry(entry)?;
         Ok(Some(Self::validate_entry_expiry(entry, location, now_ms)?))
     }
@@ -663,10 +691,18 @@ impl StorageCredentials {
         &'a self,
         location: &str,
     ) -> exn::Result<Option<Cow<'a, GrantEntry>>, IoError> {
+        self.lookup_enclosing_at_async(location, current_epoch_ms())
+            .await
+    }
+
+    async fn lookup_enclosing_at_async<'a>(
+        &'a self,
+        location: &str,
+        now_ms: i64,
+    ) -> exn::Result<Option<Cow<'a, GrantEntry>>, IoError> {
         let Some(entry) = self.find_enclosing_entry(location)? else {
             return Ok(None);
         };
-        let now_ms = current_epoch_ms();
         let entry = self.active_entry_async(entry).await?;
         Ok(Some(Self::validate_entry_expiry(entry, location, now_ms)?))
     }
@@ -674,6 +710,14 @@ impl StorageCredentials {
     /// Choose the most specific enclosing grant and check its expiry at use time.
     pub fn for_location(&self, location: &str, now_ms: i64) -> Option<&ScopedGrant> {
         self.resolve_location(location, now_ms).map(|(g, _)| g)
+    }
+
+    pub fn for_location_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        location: &str,
+    ) -> Option<&ScopedGrant> {
+        self.for_location(location, epoch_ms_for(host))
     }
 
     /// Look up the active grant for `location` using the current wall clock.

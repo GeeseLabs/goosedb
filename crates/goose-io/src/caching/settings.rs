@@ -116,7 +116,7 @@ pub struct CacheSettings {
 
 impl Default for CacheSettings {
     fn default() -> Self {
-        Self::for_container(goose_ir::GlobalContext::current().memory_capacity_bytes())
+        Self::for_host(&goose_ir::GlobalContext::current())
     }
 }
 
@@ -125,7 +125,19 @@ impl CacheSettings {
     /// also gives clients without a volume probe a finite budget just below 4 GiB.
     pub const AUTO_DISK_BYTES: u64 = u32::MAX as u64;
 
+    pub fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        Self::for_container_with_parallelism(
+            host.memory_capacity_bytes(),
+            Some(host.available_parallelism()),
+        )
+    }
+
+    #[cfg(feature = "test-utils")]
     pub(crate) fn for_container(limit: Option<usize>) -> Self {
+        Self::for_container_with_parallelism(limit, None)
+    }
+
+    fn for_container_with_parallelism(limit: Option<usize>, parallelism: Option<usize>) -> Self {
         // Below 256 MiB allow the two tiers enough room for their worker stacks.
         // Keep the unknown-host (`None`) default conservative (`32 MiB` L1 out of `256 MiB`)
         // so callers overriding only `cache_memory_bytes` (e.g. `96 MiB`) via struct-update
@@ -148,8 +160,14 @@ impl CacheSettings {
         };
         // In a tiny container even one worker per cache I/O queue may not fit.
         // Keep ordinary scans available without installing the optional object cache.
-        if memory < 32 << 20 && settings.configs().is_err() {
-            settings.set_memory_budget(0);
+        if memory < 32 << 20 {
+            let fits = match parallelism {
+                Some(p) => settings.configs_for(p).is_ok(),
+                None => settings.configs().is_ok(),
+            };
+            if !fits {
+                settings.set_memory_budget(0);
+            }
         }
         settings
     }
@@ -183,12 +201,24 @@ impl CacheSettings {
         self.detect_cache_dir_with(&OsVolumeProbe)
     }
 
+    pub fn detect_cache_dir_for_host(&mut self, host: &goose_ir::GlobalContext) -> bool {
+        self.detect_cache_dir_with_for_host(host, &OsVolumeProbe)
+    }
+
     /// [`Self::detect_cache_dir`] with volume capacities from `probe`.
     pub fn detect_cache_dir_with(&mut self, probe: &dyn SpillVolumeProbe) -> bool {
+        self.detect_cache_dir_with_for_host(&goose_ir::GlobalContext::current(), probe)
+    }
+
+    pub fn detect_cache_dir_with_for_host(
+        &mut self,
+        host: &goose_ir::GlobalContext,
+        probe: &dyn SpillVolumeProbe,
+    ) -> bool {
         if self.cache_dir.is_some() || self.disabled() {
             return false;
         }
-        self.cache_dir = instance_storage::detect(probe);
+        self.cache_dir = instance_storage::detect(host, probe);
         self.cache_dir_detected = self.cache_dir.is_some();
         self.cache_dir_detected
     }
@@ -230,8 +260,23 @@ impl CacheSettings {
         self.configs().map(drop)
     }
 
+    pub fn validate_for_host(&self, host: &goose_ir::GlobalContext) -> exn::Result<(), IoError> {
+        if self.cache_disk_bytes == 0 || (self.cache_memory_bytes == 0 && self.cache_l1_bytes == 0)
+        {
+            return Ok(());
+        }
+        self.configs_for_host(host).map(drop)
+    }
+
     pub(crate) fn configs(&self) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
-        self.configs_for(goose_ir::GlobalContext::current().available_parallelism())
+        self.configs_for_host(&goose_ir::GlobalContext::current())
+    }
+
+    pub(crate) fn configs_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+    ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+        self.configs_for(host.available_parallelism())
     }
 
     pub(crate) fn configs_for(
