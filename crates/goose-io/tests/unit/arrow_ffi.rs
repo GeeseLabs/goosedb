@@ -912,3 +912,23 @@ fn arrow_rejects_invalid_counts_and_cleared_descriptors() {
     // SAFETY: Both slots are initialized and contain no child or data pointers.
     assert!(unsafe { import_arrow_batch(&schema, &ArrowArray::empty()) }.is_err());
 }
+
+#[test]
+fn arrow_borrowed_null_parameter_child_with_zero_buffers_imports_cleanly() {
+    let mut null_col = array_node(1, 1, vec![], vec![]);
+    null_col.raw.buffers = ptr::null_mut();
+    null_col.raw.children = ptr::null_mut();
+    assert!(null_col.raw.is_released());
+    assert!(null_col.raw.buffers.is_null());
+    assert!(null_col.raw.children.is_null());
+
+    let schema = field_node("+s", "", vec![leaf("i", "n"), leaf("n", "z")], None);
+    let row = array_node(1, 0, vec![ptr::null()], vec![int32_column(&[42]), null_col]);
+    // SAFETY: `schema` and `row` own their borrowed Arrow C descriptors and buffers for this call.
+    let params = unsafe { import_arrow_parameter_row(&schema.raw, &row.raw) }.unwrap();
+    assert_eq!(params.num_rows, 1);
+    assert_eq!(
+        params.get_row(0),
+        [ScalarValue::Int32(42), ScalarValue::Null(DataType::Null)]
+    );
+}

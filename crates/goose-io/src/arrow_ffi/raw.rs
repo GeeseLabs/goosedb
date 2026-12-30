@@ -164,10 +164,22 @@ impl<'a> ArrowArrayView<'a> {
     /// # Safety
     /// The tree and buffers must satisfy import_arrow_batch's storage contract for 'a.
     pub(super) unsafe fn new(raw: &'a ArrowArray) -> exn::Result<Self, IoError> {
-        // Caller-owned borrowed arrays may omit release, but a cleared slot has no storage.
-        if raw.is_released()
-            && (!raw.private_data.is_null() || (raw.buffers.is_null() && raw.children.is_null()))
-        {
+        // Caller-owned borrowed struct arrays may omit release, but a cleared root slot has no
+        // buffer table or children.
+        if raw.is_released() && raw.buffers.is_null() && raw.children.is_null() {
+            exn::bail!(IoError::data_corruption("Released ArrowArray"));
+        }
+        // SAFETY: The root descriptor satisfies the caller's storage contract.
+        unsafe { Self::new_node(raw) }
+    }
+
+    /// # Safety
+    /// The child descriptor and its buffers must satisfy the parent's storage contract for 'a.
+    unsafe fn new_node(raw: &'a ArrowArray) -> exn::Result<Self, IoError> {
+        // Borrowed child arrays (including Arrow `Null` arrays with zero buffers and zero
+        // children) may omit release, while a released descriptor still holding private_data is
+        // corrupt.
+        if raw.is_released() && !raw.private_data.is_null() {
             exn::bail!(IoError::data_corruption("Released ArrowArray"));
         }
         let len = usize::try_from(raw.length)
@@ -241,7 +253,7 @@ impl<'a> ArrowArrayView<'a> {
             exn::bail!(IoError::data_corruption("Released Arrow array child"));
         }
         // SAFETY: The child belongs to the same live array tree.
-        unsafe { Self::new(child) }
+        unsafe { Self::new_node(child) }
     }
 
     pub(super) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
