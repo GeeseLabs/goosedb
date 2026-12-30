@@ -32,6 +32,7 @@ pub(crate) use pull::RootOutput;
 pub(crate) use steps::GlobalSinkResult;
 
 pub(crate) use crate::planner::PhysicalPlan;
+mod recursive_union;
 #[path = "."]
 pub(crate) mod affinity {
     pub(crate) use goose_exec::test_utils::engine::affinity::*;

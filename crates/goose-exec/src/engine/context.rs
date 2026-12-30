@@ -32,6 +32,7 @@ use goose_vector::Vector;
 use parking_lot::Mutex;
 
 use crate::config::ExecutionConfig;
+use crate::engine::recursive_union::OutputFilter;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::OperatorMetrics;
@@ -115,7 +116,13 @@ impl Drop for RemoteSinkAbortCleanup<'_> {
     }
 }
 
-type CteResultCell = Arc<std::sync::OnceLock<Result<ReplayableBatches, ExecError>>>;
+type CteResultCell = Arc<CteResult>;
+
+#[derive(Default)]
+pub(crate) struct CteResult {
+    pub(crate) rows: std::sync::OnceLock<Result<ReplayableBatches, ExecError>>,
+    pub(crate) output_filter: Option<Box<OutputFilter>>,
+}
 
 #[derive(Default)]
 pub(crate) struct CteResults {
@@ -157,12 +164,19 @@ impl CteResults {
     pub(super) fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
         let mut results = self.results.lock();
         results.retain(|cte, _| !stale.contains(cte));
-        results.insert(id, Arc::new(std::sync::OnceLock::from(Ok(rows))));
+        results.insert(
+            id,
+            Arc::new(CteResult {
+                rows: std::sync::OnceLock::from(Ok(rows)),
+                output_filter: None,
+            }),
+        );
     }
 
     pub(super) fn materialized_rows(&self, id: u64) -> Option<u64> {
         let cell = self.results.lock().get(&id).cloned()?;
-        cell.get()
+        cell.rows
+            .get()
             .and_then(|res| res.as_ref().ok())
             .map(|batches| batches.num_rows() as u64)
     }
@@ -184,7 +198,13 @@ impl CteResults {
                     defs.insert(cte.id, cloned);
                     // Pre-create a shared cell so child scopes (e.g. RecursiveUnion base/step)
                     // populate and reuse the exact same OnceLock upon first demand.
-                    results.insert(cte.id, Arc::default());
+                    results.insert(
+                        cte.id,
+                        Arc::new(CteResult {
+                            output_filter: OutputFilter::for_cte(cte, ctes, body).map(Box::new),
+                            ..Default::default()
+                        }),
+                    );
                 }
                 plan = body;
             }
