@@ -42,7 +42,7 @@ pub use self::temporal::civil;
 pub use self::temporal::days_from_civil;
 use crate::TestUtilError;
 
-type Reference = exn::Result<Option<ScalarValue>, TestUtilError>;
+pub(crate) type Reference = exn::Result<Option<ScalarValue>, TestUtilError>;
 
 /// Evaluates `func` without the function registry, or returns `None` for unmodeled inputs.
 pub(crate) fn reference_scalar(
@@ -72,7 +72,7 @@ pub(crate) fn reference_scalar(
 
 /// Casts with the reference rules for integer, float-to-integer and text-to-number
 /// conversions, and with [`ScalarValue::cast_to`] for every other pair.
-pub(super) fn cast(
+pub(crate) fn cast(
     value: &ScalarValue,
     target: &DataType,
 ) -> exn::Result<ScalarValue, TestUtilError> {

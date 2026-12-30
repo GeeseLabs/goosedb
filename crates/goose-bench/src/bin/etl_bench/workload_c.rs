@@ -26,26 +26,26 @@ use goose_ir::lit;
 use goose_session::SessionContext;
 use serde::Serialize;
 
-use super::extract_count_and_sum;
-use super::rows_from_sql_output;
-use super::run_query_median;
+use crate::extract_count_and_sum;
+use crate::rows_from_sql_output;
+use crate::run_query_median;
 
 #[derive(Debug, Serialize)]
-pub(super) struct WorkloadCReport {
-    pub(super) write_ms: f64,
-    pub(super) rows_written: u64,
-    pub(super) files_written: u64,
-    pub(super) bytes_written: u64,
-    pub(super) partition_dirs_found: Vec<String>,
-    pub(super) total_files: usize,
-    pub(super) pruned_files: usize,
-    pub(super) total_row_groups: usize,
-    pub(super) pruned_row_groups: usize,
-    pub(super) requery_ms: f64,
-    pub(super) exact_match: bool,
+pub(crate) struct WorkloadCReport {
+    pub(crate) write_ms: f64,
+    pub(crate) rows_written: u64,
+    pub(crate) files_written: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) partition_dirs_found: Vec<String>,
+    pub(crate) total_files: usize,
+    pub(crate) pruned_files: usize,
+    pub(crate) total_row_groups: usize,
+    pub(crate) pruned_row_groups: usize,
+    pub(crate) requery_ms: f64,
+    pub(crate) exact_match: bool,
 }
 
-pub(super) fn run_workload_c(
+pub(crate) fn run_workload_c(
     ctx: &mut SessionContext,
     base_out: &Path,
     query_runs: usize,

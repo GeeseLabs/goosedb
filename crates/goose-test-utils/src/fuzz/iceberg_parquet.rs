@@ -44,11 +44,11 @@ pub use queries::ParquetFuzzReport;
 pub use queries::parquet_layout_differential;
 pub use queries::verify_parquet_file_seed;
 
-use super::Smoke;
-use super::goose_file::seed_batch;
 use crate::ResultPolicy;
 use crate::comparison::compare_rows;
 use crate::fixtures::TestDir;
+use crate::fuzz::Smoke;
+use crate::fuzz::goose_file::seed_batch;
 
 const ROWS: usize = 256;
 const PAGE_ROWS: usize = 32;

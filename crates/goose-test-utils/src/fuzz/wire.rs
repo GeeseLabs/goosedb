@@ -62,7 +62,7 @@ use goose_vector::QueryDeadline;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;
 
-use super::goose_file::seed_batch;
+use crate::fuzz::goose_file::seed_batch;
 
 const MESSAGE: u8 = 0;
 const CHUNK: u8 = 1;

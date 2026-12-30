@@ -23,22 +23,22 @@ use goose_vector::MorselBatchCursor;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 
-use super::GooseMorsel;
-use super::GooseTableSource;
-use super::cursor::open_goose_morsel_cursor;
-use super::prefetch::check_coalesce_whole_col;
 use crate::IoError;
+use crate::goose_db::scan::GooseMorsel;
+use crate::goose_db::scan::GooseTableSource;
+use crate::goose_db::scan::cursor::open_goose_morsel_cursor;
+use crate::goose_db::scan::prefetch::check_coalesce_whole_col;
 use crate::local_scan::LocalUringDriver;
 use crate::pread::PreadFile;
 use crate::uring::ColumnRangeReq;
 
 /// A scan driver's `io_uring` reads of a local `.goose` file.
-pub(super) struct GooseLocalPrefetcher {
+pub(crate) struct GooseLocalPrefetcher {
     driver: LocalUringDriver,
 }
 
-pub(super) fn create_goose_local_prefetchers(
-    files: &[super::GooseOpenedFile],
+pub(crate) fn create_goose_local_prefetchers(
+    files: &[crate::goose_db::scan::GooseOpenedFile],
     num_drivers: usize,
 ) -> Vec<Box<dyn LocalScanPrefetcher>> {
     LocalUringDriver::acquire_for_files(
@@ -130,7 +130,7 @@ fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<Colum
     }
 
     let fb = gm.filter_feedback.as_deref();
-    let stage_sel = |s: &super::GooseFilterStage| {
+    let stage_sel = |s: &crate::goose_db::scan::GooseFilterStage| {
         fb.and_then(|f| f.observed_pass_rate(s.orig_col))
             .unwrap_or(s.est_selectivity)
     };

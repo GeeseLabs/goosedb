@@ -115,7 +115,7 @@ mod pmu {
     const DISABLE: c_ulong = 0x2401;
 
     fn event(config: u64, group: c_int) -> Option<File> {
-        let number = match super::ARCH {
+        let number = match crate::ARCH {
             "x86_64" => 298,
             "aarch64" => 241,
             _ => return None,
@@ -180,7 +180,7 @@ mod pmu {
             control(&self.instructions, DISABLE)
         }
 
-        pub fn counts(&self) -> Option<super::PmuSample> {
+        pub fn counts(&self) -> Option<crate::PmuSample> {
             let count = read(&self.instructions)?;
             (count > 0).then_some((count, self.misses.as_ref().and_then(read)))
         }
@@ -201,7 +201,7 @@ mod pmu {
         pub fn stop(&self) -> bool {
             false
         }
-        pub fn counts(&self) -> Option<super::PmuSample> {
+        pub fn counts(&self) -> Option<crate::PmuSample> {
             None
         }
     }

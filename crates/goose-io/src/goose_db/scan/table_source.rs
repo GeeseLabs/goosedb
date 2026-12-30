@@ -28,13 +28,13 @@ use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
 use goose_vector::source::TableStorage;
 
-use super::GooseMorsel;
-use super::GooseMorselLease;
-use super::GooseTableSource;
-use super::SharedStripeMeta;
-use super::planning::page_start_row;
 use crate::IoError;
 use crate::goose_db::root::LocationReader;
+use crate::goose_db::scan::GooseMorsel;
+use crate::goose_db::scan::GooseMorselLease;
+use crate::goose_db::scan::GooseTableSource;
+use crate::goose_db::scan::SharedStripeMeta;
+use crate::goose_db::scan::planning::page_start_row;
 use crate::goose_db::stripe::DistinctCount;
 use crate::stage_scan::IoStageScanPayload;
 use crate::stage_scan::encode_io_stage_scan;
@@ -425,14 +425,20 @@ impl TableSource for GooseTableSource {
         batch_size: usize,
         max_window_bytes: usize,
     ) -> Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
-        super::cursor::open_goose_morsel_cursor(morsel, None, None, batch_size, max_window_bytes)
+        crate::goose_db::scan::cursor::open_goose_morsel_cursor(
+            morsel,
+            None,
+            None,
+            batch_size,
+            max_window_bytes,
+        )
     }
 
     fn create_local_prefetchers(
         &self,
         num_drivers: usize,
     ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
-        super::local_uring::create_goose_local_prefetchers(&self.files, num_drivers)
+        crate::goose_db::scan::local_uring::create_goose_local_prefetchers(&self.files, num_drivers)
     }
 
     fn read_morsel(&self, morsel: &IoMorsel, batch_size: usize) -> Result<Vec<RowVector>, IoError> {
@@ -454,7 +460,7 @@ impl TableSource for GooseTableSource {
                 "Goose morsel belongs to another file"
             ));
         }
-        let cursor = super::cursor::open_goose_morsel_cursor(
+        let cursor = crate::goose_db::scan::cursor::open_goose_morsel_cursor(
             morsel,
             None,
             None,

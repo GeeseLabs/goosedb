@@ -40,12 +40,12 @@ use goose_session::SessionContext;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 
-use super::ScenarioError;
-use super::ensure;
-use super::fold;
 use crate::ResultPolicy;
 use crate::comparison::RowOrder;
 use crate::comparison::compare_rows;
+use crate::dst::ScenarioError;
+use crate::dst::ensure;
+use crate::dst::fold;
 use crate::fixtures::QueryRows;
 use crate::fixtures::SessionQuery;
 use crate::fixtures::batches_to_rows;
@@ -105,7 +105,7 @@ impl Scenario {
         }
     }
 
-    pub(super) fn execute(self, runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
+    pub(crate) fn execute(self, runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
         match self {
             Self::Morsels => morsels(runtime),
             Self::Sql => sql(runtime),
@@ -746,7 +746,7 @@ mod fired_log {
 
     const CAPACITY: usize = 64;
 
-    pub(super) struct Fired {
+    pub(crate) struct Fired {
         next: AtomicUsize,
         slots: [OnceLock<(u64, u64)>; CAPACITY],
     }
@@ -761,14 +761,14 @@ mod fired_log {
     }
 
     impl Fired {
-        pub(super) fn push(&self, at: u64, tag: u64) {
+        pub(crate) fn push(&self, at: u64, tag: u64) {
             let slot = self.next.fetch_add(1, Ordering::Relaxed);
             if let Some(slot) = self.slots.get(slot) {
                 let _ = slot.set((at, tag));
             }
         }
 
-        pub(super) fn take(&self) -> Vec<(u64, u64)> {
+        pub(crate) fn take(&self) -> Vec<(u64, u64)> {
             self.slots
                 .iter()
                 .filter_map(|slot| slot.get().copied())

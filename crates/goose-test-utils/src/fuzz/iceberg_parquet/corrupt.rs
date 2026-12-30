@@ -35,8 +35,8 @@ use goose_ir::runtime::SplitMix64;
 use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
 
-use super::generator::GeneratedParquetFile;
 use crate::fuzz::Mutator;
+use crate::fuzz::iceberg_parquet::generator::GeneratedParquetFile;
 
 const MAX_CORRUPT_MORSELS: usize = 16;
 const BOUNDARY_INJECTIONS: [&[u8]; 6] = [
@@ -61,11 +61,7 @@ pub fn exercise_corruptions(generated: &GeneratedParquetFile, rng: &mut SplitMix
         if let Err(payload) =
             catch_unwind(AssertUnwindSafe(|| probe_corrupt_parquet(bytes.clone())))
         {
-            let msg = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("non-string panic payload");
+            let msg = crate::error::panic_message(payload.as_ref());
             resume_unwind(Box::new(format!(
                 "corrupt Parquet {label} panicked ({}, len={}): {msg}",
                 generated.summary,

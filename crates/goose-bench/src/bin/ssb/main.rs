@@ -148,13 +148,13 @@ fn scalar_to_json(v: &ScalarValue) -> serde_json::Value {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IoBenchMode {
+pub(crate) enum IoBenchMode {
     Naive,
     Optimized,
     Both,
 }
 
-struct Args {
+pub(crate) struct Args {
     sf: usize,
     threads: usize,
     data_dir: PathBuf,

@@ -16,12 +16,12 @@ use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 
-use super::Reference;
-use super::integer;
-use super::null;
-use super::temporal::civil;
-use super::temporal::split_micros;
 use crate::TestUtilError;
+use crate::oracle::scalar_ref::Reference;
+use crate::oracle::scalar_ref::integer;
+use crate::oracle::scalar_ref::null;
+use crate::oracle::scalar_ref::temporal::civil;
+use crate::oracle::scalar_ref::temporal::split_micros;
 
 /// Largest string, in bytes, that a scalar function may produce.
 const MAX_STRING_BYTES: u128 = 16 * 1024 * 1024;
@@ -49,7 +49,7 @@ fn texts(values: &[ScalarValue]) -> Option<Vec<Option<&str>>> {
         .collect()
 }
 
-pub(super) fn concat(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn concat(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     if func == ScalarFunc::Concat {
         // CONCAT accepts any type, formats each value as text and skips NULLs.
         let mut out = String::new();
@@ -148,7 +148,7 @@ fn date_text(days: i64) -> Option<String> {
         .then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
-pub(super) fn basic_text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn basic_text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     use ScalarFunc::*;
     if values.iter().any(ScalarValue::is_null) {
         return null(target);
@@ -177,7 +177,7 @@ pub(super) fn basic_text(func: ScalarFunc, values: &[ScalarValue], target: &Data
     Ok(Some(result))
 }
 
-pub(super) fn text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     use ScalarFunc::*;
     use ScalarValue::Int64;
     use ScalarValue::Utf8;

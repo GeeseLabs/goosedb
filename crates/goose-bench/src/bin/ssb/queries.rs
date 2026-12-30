@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) struct SsbQuery {
-    pub(super) id: &'static str,
-    pub(super) sql: &'static str,
+pub(crate) struct SsbQuery {
+    pub(crate) id: &'static str,
+    pub(crate) sql: &'static str,
 }
 
-pub(super) const SSB_QUERIES: &[SsbQuery] = &[
+pub(crate) const SSB_QUERIES: &[SsbQuery] = &[
     SsbQuery {
         id: "Q1.1",
         sql: "

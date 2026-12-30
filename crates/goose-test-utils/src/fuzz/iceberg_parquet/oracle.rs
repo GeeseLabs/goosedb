@@ -21,9 +21,6 @@
 use std::sync::Arc;
 
 use goose_io::test_utils::parquet_reader::arrow_array::Array;
-use goose_io::test_utils::parquet_reader::arrow_array::ListArray;
-use goose_io::test_utils::parquet_reader::arrow_array::MapArray;
-use goose_io::test_utils::parquet_reader::arrow_array::StructArray;
 use goose_io::test_utils::parquet_reader::arrow_array::cast::AsArray;
 use goose_io::test_utils::parquet_reader::arrow_array::types::Date32Type;
 use goose_io::test_utils::parquet_reader::arrow_array::types::Decimal32Type;
@@ -285,10 +282,7 @@ fn encode_reference_variant(
             .add_binary(arr.as_fixed_size_binary().value(row))
             .expect("variant fixed binary"),
         ArrowDataType::Struct(fields) => {
-            let sa = arr
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("StructArray");
+            let sa = arr.as_struct();
             let pq_children = pq_type.get_fields();
             vb.begin_object();
             for (idx, (field, col)) in fields.iter().zip(sa.columns()).enumerate() {
@@ -299,7 +293,7 @@ fn encode_reference_variant(
             vb.end_object().expect("end struct object");
         }
         ArrowDataType::List(_) => {
-            let la = arr.as_any().downcast_ref::<ListArray>().expect("ListArray");
+            let la = arr.as_list::<i32>();
             let elem_pq = pq_type
                 .get_fields()
                 .first()
@@ -315,7 +309,7 @@ fn encode_reference_variant(
             vb.end_array().expect("end list array");
         }
         ArrowDataType::Map(_, _) => {
-            let ma = arr.as_any().downcast_ref::<MapArray>().expect("MapArray");
+            let ma = arr.as_map();
             let kv_fields = pq_type
                 .get_fields()
                 .first()

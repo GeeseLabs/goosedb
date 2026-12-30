@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Stripe-level pruning, Bloom filter batching, and remote prefetch planning for
-//! [`super::GooseTableSource`].
+//! [`crate::goose_db::scan::GooseTableSource`].
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -29,20 +29,20 @@ use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use roaring::RoaringTreemap;
 
-use super::GooseFilterStage;
-use super::GooseMorsel;
-use super::GooseMorselLease;
-use super::GooseMorselSourceCtx;
-use super::GooseTableSource;
-use super::SharedStripeMeta;
-use super::SortedStripeBounds;
-use super::extract_ordered_i128_bounds;
-use super::prefetch::check_coalesce_whole_col;
-use super::prefetch::estimate_col_selectivity;
-use super::with_goose_delete_positions;
 use crate::IoError;
 use crate::goose_db::paged::PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
+use crate::goose_db::scan::GooseFilterStage;
+use crate::goose_db::scan::GooseMorsel;
+use crate::goose_db::scan::GooseMorselLease;
+use crate::goose_db::scan::GooseMorselSourceCtx;
+use crate::goose_db::scan::GooseTableSource;
+use crate::goose_db::scan::SharedStripeMeta;
+use crate::goose_db::scan::SortedStripeBounds;
+use crate::goose_db::scan::extract_ordered_i128_bounds;
+use crate::goose_db::scan::prefetch::check_coalesce_whole_col;
+use crate::goose_db::scan::prefetch::estimate_col_selectivity;
+use crate::goose_db::scan::with_goose_delete_positions;
 use crate::goose_db::skip_index::bloom_can_prune;
 use crate::goose_db::skip_index::bloom_excludes;
 use crate::goose_db::stripe::BlockSpan;
@@ -85,7 +85,7 @@ fn bloom_read_batches_in_flight() -> usize {
 }
 
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
-pub(super) fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
+pub(crate) fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
     page.saturating_mul(page_rows).min(gm.num_rows)
 }
 
@@ -244,7 +244,7 @@ impl GooseTableSource {
     /// Rows per page and the page range of a split whose unread pages drivers can divide:
     /// its needed columns share one page layout, no prefetch ticket holds its bytes, and
     /// stripe metadata does not answer it.
-    pub(super) fn tail_pages(&self, gm: &GooseMorsel) -> Option<(usize, usize, usize)> {
+    pub(crate) fn tail_pages(&self, gm: &GooseMorsel) -> Option<(usize, usize, usize)> {
         if !self.keys.iter().any(|k| k == &gm.location)
             || gm.prefetch().is_some()
             || gm.is_instant_count_star()
@@ -288,7 +288,7 @@ impl GooseTableSource {
 
     /// Plans this table's splits, of only the stripes that `owned` marks by position when it
     /// is given, and serves their remote prefetch plans from one hub.
-    pub(super) fn plan_owned_stripes(
+    pub(crate) fn plan_owned_stripes(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -670,7 +670,7 @@ impl GooseTableSource {
                 let is_projected = projected_local_set[*local_col];
                 if !is_projected
                     && let Ok(st) = sv.column(orig_col).and_then(|c| c.stats(col_type))
-                    && super::tautology::stripe_always_true_by_predicates(
+                    && crate::goose_db::scan::tautology::stripe_always_true_by_predicates(
                         &st,
                         s.num_rows as u64,
                         col_type,

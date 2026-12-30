@@ -21,8 +21,8 @@ mod dataset;
 pub mod fast_paths;
 mod input;
 mod signature;
+/// Internal tolerance and signature helpers exposed for benchmark unit tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils;
 mod workloads;
 
@@ -74,7 +74,7 @@ pub const DEFAULT_ROW_GROUP_SIZE: usize = 32_768;
 pub const DEFAULT_WARMUP: usize = 1;
 pub const DEFAULT_ITERATIONS: usize = 5;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 10.0;
-pub(super) const MANIFEST_VERSION: u32 = 1;
+pub(crate) const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BenchSuiteKind {
@@ -208,7 +208,7 @@ impl BenchReport {
         self.workloads.retain(|w| matches_filter(&w.name, filter));
     }
 
-    pub(super) fn results_agree(&self, base: &WorkloadResult, current: &WorkloadResult) -> bool {
+    pub(crate) fn results_agree(&self, base: &WorkloadResult, current: &WorkloadResult) -> bool {
         let comparison =
             tolerance_for(&report_tolerances(self), &current.name).map(|t| t.comparison);
         reports_agree(base, current, comparison)

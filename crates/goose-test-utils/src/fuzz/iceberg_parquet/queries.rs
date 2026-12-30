@@ -46,15 +46,6 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::runtime_filter::RuntimeFilter;
 
-use super::corrupt::exercise_corruptions;
-use super::generator::ColKind;
-use super::generator::GeneratedColSpec;
-use super::generator::GeneratedParquetFile;
-use super::generator::derive_file_seed;
-use super::generator::generate_parquet_file;
-use super::generator::pre_mix_seed;
-use super::oracle::ReferenceTable;
-use super::oracle::decode_reference_parquet;
 use crate::ResultPolicy;
 use crate::comparison::compare_rows;
 use crate::comparison::compare_schemas;
@@ -62,6 +53,15 @@ use crate::fixtures::TestDir;
 use crate::fixtures::batches_to_rows;
 use crate::fixtures::collect_rows;
 use crate::fixtures::compare_with_oracle;
+use crate::fuzz::iceberg_parquet::corrupt::exercise_corruptions;
+use crate::fuzz::iceberg_parquet::generator::ColKind;
+use crate::fuzz::iceberg_parquet::generator::GeneratedColSpec;
+use crate::fuzz::iceberg_parquet::generator::GeneratedParquetFile;
+use crate::fuzz::iceberg_parquet::generator::derive_file_seed;
+use crate::fuzz::iceberg_parquet::generator::generate_parquet_file;
+use crate::fuzz::iceberg_parquet::generator::pre_mix_seed;
+use crate::fuzz::iceberg_parquet::oracle::ReferenceTable;
+use crate::fuzz::iceberg_parquet::oracle::decode_reference_parquet;
 
 /// Summary counts returned by [`parquet_layout_differential`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,11 +121,7 @@ fn run_shard(seed: u64, start: usize, cases: usize, stride: usize) -> ParquetFuz
             Ok(one) => report.merge(one),
             Err(payload) => {
                 let replay_seed = pre_mix_seed(seed, idx) ^ FUZZ_SMOKE_TARGET_XOR;
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic payload");
+                let msg = crate::error::panic_message(payload.as_ref());
                 panic!(
                     "replay=GOOSE_FUZZ_SMOKE_SEED={replay_seed} GOOSE_FUZZ_SMOKE_CASES=1 cargo test --locked -p goose-test-utils --test fuzz_smoke parquet_layout_pushdown_and_pruning_differential -- --exact --nocapture\n\
                      case={idx} file_seed={file_seed:#018x}\n{msg}"

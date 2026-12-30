@@ -29,11 +29,11 @@ use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::FloatTolerance;
-use super::WorkloadDef;
-use super::WorkloadResult;
-use super::workloads::bounded_columns;
 use crate::BenchError;
+use crate::suite::FloatTolerance;
+use crate::suite::WorkloadDef;
+use crate::suite::WorkloadResult;
+use crate::suite::workloads::bounded_columns;
 
 const MAX_RESULT_FLOATS: usize = 65_536;
 const MAX_REPORT_FLOATS: usize = 4_096;
@@ -71,20 +71,20 @@ fn float_cells_agree(a: &[FloatCell], b: &[FloatCell], comparison: Comparison) -
         })
 }
 
-pub(super) struct ResultSignature {
-    pub(super) rows_out: usize,
+pub(crate) struct ResultSignature {
+    pub(crate) rows_out: usize,
     /// Every cell, floats by their canonical bits.
-    pub(super) checksum: u64,
+    pub(crate) checksum: u64,
     /// Every cell except the finite values of bounded columns, which `float_cells` holds.
-    pub(super) exact_checksum: u64,
+    pub(crate) exact_checksum: u64,
     /// `None` when no column is bounded, or when the cells cannot be paired exactly.
-    pub(super) float_cells: Option<Vec<FloatCell>>,
-    pub(super) report_floats: bool,
+    pub(crate) float_cells: Option<Vec<FloatCell>>,
+    pub(crate) report_floats: bool,
 }
 
 impl ResultSignature {
     /// Exact agreement, except that bounded cells may differ within `comparison`.
-    pub(super) fn agrees(&self, other: &Self, comparison: Option<Comparison>) -> bool {
+    pub(crate) fn agrees(&self, other: &Self, comparison: Option<Comparison>) -> bool {
         self.rows_out == other.rows_out
             && self.exact_checksum == other.exact_checksum
             && match (comparison, &self.float_cells, &other.float_cells) {
@@ -96,7 +96,7 @@ impl ResultSignature {
 
 /// Exact agreement, except that the cells of a workload's bounded columns may differ within
 /// its declared comparison.
-pub(super) fn reports_agree(
+pub(crate) fn reports_agree(
     base: &WorkloadResult,
     current: &WorkloadResult,
     comparison: Option<Comparison>,
@@ -267,7 +267,7 @@ impl OrderedResultSignature {
     }
 }
 
-pub(super) fn consume_benchmark_result(
+pub(crate) fn consume_benchmark_result(
     mut stream: QueryStream,
     plan: &LogicalPlan,
     started: Instant,
@@ -311,7 +311,7 @@ pub(super) fn consume_benchmark_result(
 /// paired by the rows' remaining exact cells; when two rows differ only in bounded columns the
 /// pairing would depend on an approximate order, so the signature keeps no cells and the
 /// result must match exactly.
-pub(super) fn compute_result_signature(
+pub(crate) fn compute_result_signature(
     plan: &LogicalPlan,
     schema: &Schema,
     batches: &[RowVector],

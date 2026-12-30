@@ -25,13 +25,6 @@ use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::FetchStep;
-use super::GooseCursorPhase;
-use super::GooseMorselCursor;
-use super::PayloadSlotData;
-use super::PendingAsyncRanges;
-use super::aggregate;
-use super::take_retained_slots;
 use crate::IoError;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::PageCodec;
@@ -43,9 +36,16 @@ use crate::goose_db::paged::decode_page_selected;
 use crate::goose_db::paged::decode_plain_bytes_owned;
 use crate::goose_db::paged::decode_sub_block_raw;
 use crate::goose_db::paged::decode_sub_blocks;
+use crate::goose_db::scan::cursor::FetchStep;
+use crate::goose_db::scan::cursor::GooseCursorPhase;
+use crate::goose_db::scan::cursor::GooseMorselCursor;
+use crate::goose_db::scan::cursor::PayloadSlotData;
+use crate::goose_db::scan::cursor::PendingAsyncRanges;
+use crate::goose_db::scan::cursor::aggregate;
+use crate::goose_db::scan::cursor::take_retained_slots;
 use crate::goose_db::stripe::READ_BATCH_ROWS;
 
-pub(super) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<(), IoError> {
+pub(crate) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<(), IoError> {
     if !nullable && vec.may_have_nulls() && (0..vec.len()).any(|r| vec.is_null(r)) {
         exn::bail!(IoError::data_corruption(
             "Invalid null in a nonnullable Goose column"
@@ -55,7 +55,7 @@ pub(super) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<()
 }
 
 impl GooseMorselCursor {
-    pub(super) fn decode_payload_page_for_col(
+    pub(crate) fn decode_payload_page_for_col(
         &mut self,
         col_idx: usize,
         slot: usize,
@@ -191,7 +191,7 @@ impl GooseMorselCursor {
         Ok(vec)
     }
 
-    pub(super) fn step_load_payload_data(
+    pub(crate) fn step_load_payload_data(
         &mut self,
         payload_cols: Vec<usize>,
         mut range_targets: Vec<(usize, usize, Option<usize>)>,
@@ -314,7 +314,7 @@ impl GooseMorselCursor {
         }
     }
 
-    pub(super) fn step_emit_pages(
+    pub(crate) fn step_emit_pages(
         &mut self,
         payload_cols: Vec<usize>,
         mut slot_cursor: usize,

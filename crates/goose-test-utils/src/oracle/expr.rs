@@ -23,9 +23,9 @@ use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_session::SessionContext;
 
-use super::eval_oracle;
-use super::scalar_ref;
 use crate::TestUtilError;
+use crate::oracle::eval_oracle;
+use crate::oracle::scalar_ref;
 
 fn bind_oracle_outer(
     plan: &LogicalPlan,
@@ -297,7 +297,7 @@ fn scalar_binary(
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn eval_expr(
+pub(crate) fn eval_expr(
     ctx: Option<&SessionContext>,
     expr: &Expr,
     schema: &Schema,

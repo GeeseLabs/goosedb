@@ -37,37 +37,37 @@ use goose_session::SqlOutput;
 use goose_vector::RowVector;
 use serde::Serialize;
 
-use super::dir_parquet_bytes_and_count;
-use super::peak_rss_mib;
-use super::rows_from_sql_output;
-use super::run_query_median;
+use crate::dir_parquet_bytes_and_count;
+use crate::peak_rss_mib;
+use crate::rows_from_sql_output;
+use crate::run_query_median;
 
 #[derive(Debug, Serialize)]
-pub(super) struct DownstreamQueryResult {
-    pub(super) id: String,
-    pub(super) median_ms: f64,
-    pub(super) speedup_vs_naive: f64,
-    pub(super) exact_match: bool,
-    pub(super) output_rows: usize,
+pub(crate) struct DownstreamQueryResult {
+    pub(crate) id: String,
+    pub(crate) median_ms: f64,
+    pub(crate) speedup_vs_naive: f64,
+    pub(crate) exact_match: bool,
+    pub(crate) output_rows: usize,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ModeBenchResult {
-    pub(super) mode: String,
-    pub(super) write_ms: f64,
-    pub(super) rows_written: u64,
-    pub(super) files_written: u64,
-    pub(super) bytes_written: u64,
-    pub(super) size_mb: f64,
-    pub(super) ratio_vs_naive: f64,
-    pub(super) size_reduction_pct: f64,
-    pub(super) write_throughput_mb_s: f64,
-    pub(super) rows_per_sec: f64,
-    pub(super) peak_rss_mib: f64,
-    pub(super) downstream_queries: Vec<DownstreamQueryResult>,
-    pub(super) s3_dq1_ms: f64,
-    pub(super) s3_dq1_bytes: u64,
-    pub(super) sample_encode_report: Option<ParquetEncodeReport>,
+pub(crate) struct ModeBenchResult {
+    pub(crate) mode: String,
+    pub(crate) write_ms: f64,
+    pub(crate) rows_written: u64,
+    pub(crate) files_written: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) size_mb: f64,
+    pub(crate) ratio_vs_naive: f64,
+    pub(crate) size_reduction_pct: f64,
+    pub(crate) write_throughput_mb_s: f64,
+    pub(crate) rows_per_sec: f64,
+    pub(crate) peak_rss_mib: f64,
+    pub(crate) downstream_queries: Vec<DownstreamQueryResult>,
+    pub(crate) s3_dq1_ms: f64,
+    pub(crate) s3_dq1_bytes: u64,
+    pub(crate) sample_encode_report: Option<ParquetEncodeReport>,
 }
 
 const WORKLOAD_A_SELECT: &str = "\
@@ -262,7 +262,7 @@ fn run_s3_dq1_check(
     Ok((elapsed_ms, bytes_read, rows))
 }
 
-pub(super) fn run_workload_a(
+pub(crate) fn run_workload_a(
     ctx: &SessionContext,
     cfg: &ExecutionConfig,
     base_out: &Path,

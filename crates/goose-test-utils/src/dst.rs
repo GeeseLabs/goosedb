@@ -27,7 +27,6 @@
 pub mod runner;
 mod scenarios;
 
-use std::any::Any;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -174,14 +173,6 @@ pub(crate) fn fold(digest: u64, word: u64) -> u64 {
     goose_ir::runtime::SplitMix64::mix(digest ^ word)
 }
 
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-string panic payload".to_owned())
-}
-
 /// Runs a custom `body` on the calling thread under a fresh simulation runtime.
 /// `body` returns the result digest or why it stopped. The failure report of a
 /// custom body has no replay command, because `goose-dst` cannot rerun it.
@@ -273,7 +264,7 @@ fn simulate(
             Err(payload) => runtime.failure().unwrap_or_else(|| {
                 runtime.fail(
                     FailureKind::Invariant,
-                    format!("panic: {}", panic_message(payload.as_ref())),
+                    format!("panic: {}", crate::error::panic_message(payload.as_ref())),
                     Vec::new(),
                 )
             }),

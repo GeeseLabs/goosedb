@@ -43,13 +43,6 @@ use goose_vector::ScanByteBudget;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::GooseFilterStage;
-use super::GooseMorsel;
-use super::GooseMorselLease;
-use super::SharedColMeta;
-use super::coalesce::CoalescedReadPlan;
-use super::prefetch::MetaSlotSpec;
-use super::tautology::page_always_true_in_index;
 use crate::IoError;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::PageCodec;
@@ -60,6 +53,13 @@ use crate::goose_db::paged::PagePredicates;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_sub_blocks;
 use crate::goose_db::paged::eval_page_predicates;
+use crate::goose_db::scan::GooseFilterStage;
+use crate::goose_db::scan::GooseMorsel;
+use crate::goose_db::scan::GooseMorselLease;
+use crate::goose_db::scan::SharedColMeta;
+use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+use crate::goose_db::scan::prefetch::MetaSlotSpec;
+use crate::goose_db::scan::tautology::page_always_true_in_index;
 use crate::goose_db::stripe::ColumnChunkMeta;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
@@ -132,12 +132,12 @@ impl MorselBatchCursor for ZeroColGooseCursor {
     }
 }
 
-pub(super) struct PendingAsyncRanges {
-    pub(super) plan: CoalescedReadPlan,
-    pub(super) slot: AsyncIoFutureSlot<Result<Vec<Bytes>, IoError>>,
+pub(crate) struct PendingAsyncRanges {
+    pub(crate) plan: CoalescedReadPlan,
+    pub(crate) slot: AsyncIoFutureSlot<Result<Vec<Bytes>, IoError>>,
 }
 
-pub(super) enum FetchStep {
+pub(crate) enum FetchStep {
     Ready(Vec<Bytes>),
     Pending {
         signal: Arc<dyn goose_vector::IoWakeSignal>,
@@ -149,15 +149,15 @@ pub(super) enum FetchStep {
 /// global `decoded_cache` (small low-cardinality dictionaries such as `l_returnflag` or
 /// `l_discount` decode in sub-microsecond time locally, whereas hashing + mutex contention across
 /// scan threads dominates).
-pub(super) const MIN_CACHED_DICT_BYTES: usize = 4096;
+pub(crate) const MIN_CACHED_DICT_BYTES: usize = 4096;
 
-pub(super) struct V2ColMeta {
-    pub(super) shared: Arc<SharedColMeta>,
-    pub(super) decomp: PageDecompressor,
-    pub(super) prefetched_data: Option<Bytes>,
+pub(crate) struct V2ColMeta {
+    pub(crate) shared: Arc<SharedColMeta>,
+    pub(crate) decomp: PageDecompressor,
+    pub(crate) prefetched_data: Option<Bytes>,
 }
 
-pub(super) enum PayloadSlotData {
+pub(crate) enum PayloadSlotData {
     FullPage(Bytes),
     SubBlocks(Vec<(usize, Bytes)>),
     /// A checksum-verified, decompressed page kept from the filter stage that read it.
@@ -165,7 +165,7 @@ pub(super) enum PayloadSlotData {
 }
 
 /// Matches pages kept by a filter stage to the pages that survived every stage, in page order.
-pub(super) fn take_retained_slots(
+pub(crate) fn take_retained_slots(
     retained: Vec<(usize, PayloadSlotData)>,
     active_pages: &[ActiveV2Page],
 ) -> Option<Vec<PayloadSlotData>> {
@@ -180,34 +180,34 @@ pub(super) fn take_retained_slots(
         .collect()
 }
 
-pub(super) type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Vector>>);
-pub(super) type PlannedMetaFetch = (Vec<(u64, usize)>, Vec<MetaSlotSpec>);
+pub(crate) type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Vector>>);
+pub(crate) type PlannedMetaFetch = (Vec<(u64, usize)>, Vec<MetaSlotSpec>);
 
-pub(super) enum PrefetchedColData {
+pub(crate) enum PrefetchedColData {
     Shared(Bytes),
     Local(Bytes),
 }
 
-pub(super) struct DecodedColMetaBytes {
-    pub(super) idx: Bytes,
-    pub(super) dict: Option<Bytes>,
-    pub(super) fsst: Option<Bytes>,
-    pub(super) zdict: Option<Bytes>,
-    pub(super) page_dict_masks: Option<Bytes>,
-    pub(super) prefetched: Option<PrefetchedColData>,
+pub(crate) struct DecodedColMetaBytes {
+    pub(crate) idx: Bytes,
+    pub(crate) dict: Option<Bytes>,
+    pub(crate) fsst: Option<Bytes>,
+    pub(crate) zdict: Option<Bytes>,
+    pub(crate) page_dict_masks: Option<Bytes>,
+    pub(crate) prefetched: Option<PrefetchedColData>,
 }
 
-pub(super) struct ColScanState {
-    pub(super) chunk: ColumnChunkMeta,
-    pub(super) output_needed: bool,
-    pub(super) evaluated: bool,
-    pub(super) meta: Option<V2ColMeta>,
-    pub(super) payload_raw: Option<Vec<PayloadSlotData>>,
+pub(crate) struct ColScanState {
+    pub(crate) chunk: ColumnChunkMeta,
+    pub(crate) output_needed: bool,
+    pub(crate) evaluated: bool,
+    pub(crate) meta: Option<V2ColMeta>,
+    pub(crate) payload_raw: Option<Vec<PayloadSlotData>>,
     /// Surviving pages of a filter column whose values the payload phase still decodes.
-    pub(super) retained_pages: Option<Vec<(usize, PayloadSlotData)>>,
+    pub(crate) retained_pages: Option<Vec<(usize, PayloadSlotData)>>,
 }
 
-pub(super) enum GooseCursorPhase {
+pub(crate) enum GooseCursorPhase {
     WaitPrefetch,
     LoadInitialMetas {
         initial_cols: Vec<usize>,
@@ -389,7 +389,7 @@ fn reorder_goose_stages(
     });
 }
 
-struct GooseMorselCursor {
+pub(crate) struct GooseMorselCursor {
     morsel: GooseMorsel,
     cols: Vec<ColScanState>,
     stages: Vec<GooseFilterStage>,
@@ -418,7 +418,7 @@ impl GooseMorselCursor {
         };
     }
 
-    pub(super) fn get_prefetched_slice(&self, local_col: usize) -> Option<&ColumnChunkSlice> {
+    pub(crate) fn get_prefetched_slice(&self, local_col: usize) -> Option<&ColumnChunkSlice> {
         let orig_col = *self.morsel.needed_cols.get(local_col)?;
         if let Some(s) = self
             .local_prefetched
@@ -475,7 +475,7 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn concat_projected_batches(
+    pub(crate) fn concat_projected_batches(
         &self,
         batches: &[RowVector],
     ) -> Result<RowVector, IoError> {

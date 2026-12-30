@@ -25,15 +25,6 @@ use goose_function::predicate::EarlyPredicate;
 #[cfg(feature = "test-utils")]
 use goose_ir::Schema;
 
-use super::GooseFilterStage;
-#[cfg(feature = "test-utils")]
-use super::GooseTableSource;
-#[cfg(feature = "test-utils")]
-use super::SharedColMeta;
-#[cfg(feature = "test-utils")]
-use super::SharedStripeMeta;
-use super::extract_ordered_i128_bounds;
-use super::scalar_to_ordered_i128;
 use crate::IoError;
 use crate::goose_db::catalog;
 #[cfg(feature = "test-utils")]
@@ -45,6 +36,15 @@ use crate::goose_db::paged::PagedColumnMeta;
 use crate::goose_db::paged::SharedDict;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::scan::GooseFilterStage;
+#[cfg(feature = "test-utils")]
+use crate::goose_db::scan::GooseTableSource;
+#[cfg(feature = "test-utils")]
+use crate::goose_db::scan::SharedColMeta;
+#[cfg(feature = "test-utils")]
+use crate::goose_db::scan::SharedStripeMeta;
+use crate::goose_db::scan::extract_ordered_i128_bounds;
+use crate::goose_db::scan::scalar_to_ordered_i128;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
@@ -85,7 +85,7 @@ pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
 }
 
 /// Typed metadata fetch slot replacing raw discriminant tags.
-pub(super) enum MetaSlotKind {
+pub(crate) enum MetaSlotKind {
     PageIndex(BlockSpan),
     Dict(BlockSpan),
     Fsst(BlockSpan),
@@ -94,16 +94,16 @@ pub(super) enum MetaSlotKind {
     PageDictMask(BlockSpan),
 }
 
-pub(super) struct MetaSlotSpec {
-    pub(super) col: usize,
-    pub(super) kind: MetaSlotKind,
+pub(crate) struct MetaSlotSpec {
+    pub(crate) col: usize,
+    pub(crate) kind: MetaSlotKind,
 }
 
 /// Data-area span of `chunk`'s page-level dictionary bitmap when a filter stage on `local_col`
 /// could skip pages with it: the chunk has a dictionary and more than one page, and the stage's
 /// predicates reject NULL. Scans load the bitmap in the same read as the column's dictionary and
 /// page index, so unfiltered scans, `COUNT(*)` and NULL-selecting predicates never read it.
-pub(super) fn wanted_page_dict_mask(
+pub(crate) fn wanted_page_dict_mask(
     chunk: &ColumnChunkMeta,
     local_col: usize,
     stages: &[GooseFilterStage],
@@ -121,7 +121,7 @@ pub(super) fn wanted_page_dict_mask(
 
 /// Keeps a fetched page-level dictionary bitmap only when it matches its checksum: the bitmap is
 /// advisory, so a corrupt one reads as absent instead of failing the scan.
-pub(super) fn verified_page_dict_mask(span: &BlockSpan, bytes: Bytes) -> Option<Bytes> {
+pub(crate) fn verified_page_dict_mask(span: &BlockSpan, bytes: Bytes) -> Option<Bytes> {
     span.verify(&bytes).is_ok().then_some(bytes)
 }
 
@@ -171,7 +171,7 @@ pub fn slice_coalesced_paged_col(
 /// - `>= 1.0`: prefetch all predicate + projected columns together in ONE coalesced GET per stripe.
 /// - `< 1.0` (ultra-selective point lookup on high-cardinality key): prefetch predicate column(s)
 ///   only and withhold payload columns until rows actually match.
-pub(super) fn estimate_col_selectivity(
+pub(crate) fn estimate_col_selectivity(
     sv: catalog::StripeView<'_>,
     orig_col: usize,
     col_type: &goose_ir::DataType,

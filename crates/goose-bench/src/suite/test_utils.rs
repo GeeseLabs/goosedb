@@ -17,18 +17,18 @@ use goose_ir::Schema;
 use goose_test_utils::comparison::Comparison;
 use goose_vector::RowVector;
 
-use super::FloatTolerance;
-use super::WorkloadDef;
-pub use super::blindspot::blindspot_workloads;
-use super::signature::ResultSignature;
-use super::signature::compute_result_signature;
 use crate::BenchError;
+use crate::suite::FloatTolerance;
+use crate::suite::WorkloadDef;
+pub use crate::suite::blindspot::blindspot_workloads;
+use crate::suite::signature::ResultSignature;
+use crate::suite::signature::compute_result_signature;
 
 pub fn validate_tolerances(
     workloads: &[WorkloadDef<'_>],
     tolerances: &[FloatTolerance<'_>],
 ) -> exn::Result<(), BenchError> {
-    super::workloads::validate_tolerances(workloads, tolerances)
+    crate::suite::workloads::validate_tolerances(workloads, tolerances)
 }
 
 pub fn bounded_columns(
@@ -36,7 +36,7 @@ pub fn bounded_columns(
     schema: &Schema,
     tolerance: Option<&FloatTolerance<'_>>,
 ) -> exn::Result<Vec<bool>, BenchError> {
-    super::workloads::bounded_columns(workload, schema, tolerance)
+    crate::suite::workloads::bounded_columns(workload, schema, tolerance)
 }
 
 pub struct Signature(ResultSignature);
