@@ -660,38 +660,46 @@ impl SelectivityVector {
     /// Uses compact `u16` storage when `len <= 65_536` (zero bitmap allocation) and falls back
     /// to a bitpacked mask for larger batches.
     pub fn from_sorted_u32_indices(len: usize, indices: &[u32]) -> Self {
+        let Ok(selected) =
+            Self::try_from_sorted_u32_indices::<std::convert::Infallible>(len, indices, |_| Ok(()));
+        selected
+    }
+
+    /// Like [`Self::from_sorted_u32_indices`], admitting the backing buffer before
+    /// allocation. All and empty selections need no buffer.
+    pub fn try_from_sorted_u32_indices<E>(
+        len: usize,
+        indices: &[u32],
+        reserve: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<Self, E> {
         debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
         debug_assert!(indices.last().is_none_or(|&last| (last as usize) < len));
         let active_count = indices.len();
         if active_count == len {
-            return Self::all(len);
+            return Ok(Self::all(len));
         }
         if active_count == 0 {
-            return Self::empty(len);
+            return Ok(Self::empty(len));
         }
         if len <= MAX_U16_SELECTION_LEN {
-            let mut buf = MutableBuffer::<u16>::with_capacity(active_count);
-            for &row in indices {
-                buf.push(row as u16);
-            }
-            return Self {
-                len,
+            reserve(MutableBuffer::<u16>::allocation_bytes_for_capacity(
                 active_count,
-                partial: Some(Arc::new(PartialSelection::Indices {
-                    indices: buf.freeze(),
-                    bitmap: OnceLock::new(),
-                })),
-            };
+            ))?;
+            let buf = AlignedBuffer::from_fn(active_count, |i| indices[i] as u16);
+            return Ok(Self::from_u16_indices(len, buf));
         }
+        reserve(MutableBuffer::<u64>::allocation_bytes_for_capacity(
+            len.div_ceil(64),
+        ))?;
         let mut keep = MutableBitmap::new_all_unset(len);
         for &row in indices {
             keep.set(row as usize);
         }
-        Self {
+        Ok(Self {
             len,
             active_count,
             partial: Some(Arc::new(PartialSelection::Bitmap(keep.freeze()))),
-        }
+        })
     }
 
     #[inline]

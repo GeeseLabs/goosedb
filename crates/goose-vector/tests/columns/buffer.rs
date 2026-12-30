@@ -232,6 +232,29 @@ fn shared_slice_reports_full_slab() {
 }
 
 #[test]
+fn allocation_estimate_matches_frozen_backing_at_slab_boundaries() {
+    fn check<T: Copy + Default + Send + Sync + 'static>(cap: usize) {
+        let buffer = MutableBuffer::<T>::zeroed(cap).freeze();
+        let mut actual = 0;
+        buffer.visit_allocation(&mut |_, bytes| actual += bytes);
+        assert_eq!(
+            MutableBuffer::<T>::allocation_bytes_for_capacity(cap),
+            actual
+        );
+    }
+    for cap in [0, 1, 63, 64, 65, 511, 512, 513, 16383, 16384, 16385] {
+        check::<u8>(cap);
+        check::<u64>(cap);
+        check::<i128>(cap);
+        check::<()>(cap);
+    }
+    assert_eq!(
+        MutableBuffer::<i128>::allocation_bytes_for_capacity(usize::MAX),
+        usize::MAX
+    );
+}
+
+#[test]
 fn tls_slab_reuses_same_class_and_reports_physical_bytes() {
     // Run on a fresh thread so the TLS slab pool starts completely empty.
     std::thread::spawn(|| {
