@@ -1265,11 +1265,14 @@ mod topn_budget_tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        for fallback in [
-            col("b"),
-            Expr::Literal(ScalarValue::Variant(
-                goose_ir::variant::parse_json("[]").unwrap(),
-            )),
+        for (fallback, expected_else_len) in [
+            (col("b"), 1_i64),
+            (
+                Expr::Literal(ScalarValue::Variant(
+                    goose_ir::variant::parse_json("[]").unwrap(),
+                )),
+                0_i64,
+            ),
         ] {
             let case = Expr::Case {
                 operand: None,
@@ -1277,14 +1280,58 @@ mod topn_budget_tests {
                 else_expr: Some(Box::new(fallback)),
                 data_type: DataType::Variant,
             };
-            let err = eval_in_pool(
-                &scalar_fn(ScalarFunc::ArrayLength, vec![case]),
+            let expr = scalar_fn(ScalarFunc::ArrayLength, vec![case]);
+            // Direct CASE scatter deduplicates broadcast Variant constants in the output arena,
+            // so 8192 rows of two 128 KiB constants fit within 1 MiB while still failing when
+            // the pool cannot hold the deduplicated arena + final aligned copy (256 KiB).
+            let out = eval_in_pool(
+                &expr,
                 vec![("keep", keep.clone()), ("a", array("a")), ("b", array("b"))],
-                8 << 20,
+                1 << 20,
+            )
+            .unwrap();
+            assert_eq!(out.get_scalar(0), ScalarValue::Int64(1));
+            assert_eq!(out.get_scalar(1), ScalarValue::Int64(expected_else_len));
+            let err = eval_in_pool(
+                &expr,
+                vec![("keep", keep.clone()), ("a", array("a")), ("b", array("b"))],
+                256 << 10,
             )
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
         }
+
+        // Distinct per-row Variant payloads (4096 * ~3 KiB > 8 MiB) still fail admission at 8 MiB.
+        let distinct_variants = Vector::from_scalars(
+            &DataType::Variant,
+            &(0..8192)
+                .map(|i| {
+                    ScalarValue::Variant(
+                        goose_ir::variant::parse_json(&format!(
+                            r#"["{i:06}-{}"]"#,
+                            "x".repeat(3072)
+                        ))
+                        .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let distinct_case = Expr::Case {
+            operand: None,
+            when_then: vec![(col("keep"), col("a"))],
+            else_expr: Some(Box::new(Expr::Literal(ScalarValue::Variant(
+                goose_ir::variant::parse_json("[]").unwrap(),
+            )))),
+            data_type: DataType::Variant,
+        };
+        let err = eval_in_pool(
+            &scalar_fn(ScalarFunc::ArrayLength, vec![distinct_case]),
+            vec![("keep", keep), ("a", distinct_variants)],
+            8 << 20,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
 
         let case = Expr::Case {
             operand: None,
@@ -1756,12 +1803,51 @@ mod topn_budget_tests {
         assert!(
             goose_exec::test_utils::operators::window::concat_workspace_bytes(&parts) > 1 << 20
         );
-        let err = eval_in_pool(
+        // Direct CASE byte-view scatter clones only referenced `StringBuffer` handles (1 buffer,
+        // ignoring the 65,535 unreferenced slabs on `s`), while referencing 32,768 distinct slabs
+        // exceeds 1 MiB and fails admission.
+        let out = eval_in_pool(
             &case,
             vec![
                 ("keep", keep),
                 ("s", strings),
                 ("t", Vector::new_constant(ScalarValue::Utf8("v".into()), 2)),
+            ],
+            1 << 20,
+        )
+        .unwrap();
+        let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = &out else {
+            panic!("expected FlatVector::Utf8 from CASE");
+        };
+        assert_eq!(buffers.len(), 1);
+
+        let many_referenced = Vector::Flat(FlatVector::Utf8 {
+            views: goose_vector::AlignedBuffer::from_fn(32_768, |i| {
+                goose_vector::StringView::new_out_of_line(&[0u8; 16], i as u32, 0)
+            }),
+            buffers: match &fragmented {
+                Vector::Flat(FlatVector::Utf8 { buffers, .. }) => Arc::clone(buffers),
+                _ => unreachable!(),
+            },
+            nulls: None,
+            is_ascii: true,
+        });
+        let many_keep = Vector::from_scalars(
+            &DataType::Boolean,
+            &(0..32_768)
+                .map(|i| ScalarValue::Boolean(i != 32_767))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let err = eval_in_pool(
+            &case,
+            vec![
+                ("keep", many_keep),
+                ("s", many_referenced),
+                (
+                    "t",
+                    Vector::new_constant(ScalarValue::Utf8("v".into()), 32_768),
+                ),
             ],
             1 << 20,
         )

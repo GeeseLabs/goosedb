@@ -13,13 +13,16 @@
 // limitations under the License.
 
 use std::borrow::Borrow;
+use std::hash::BuildHasher;
 use std::hash::Hash;
 
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::VariantRef;
 use goose_ir::VariantValue;
+use goose_ir::hash::TableHashState;
 use goose_ir::hash::TableSet;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
@@ -30,6 +33,9 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::expr_compile::eval;
+use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::next_capacity;
+use crate::primitives::open_addr::probe_slot;
 
 #[derive(Debug, Clone)]
 pub enum Lookup<T> {
@@ -75,11 +81,89 @@ impl<T: Ord + Hash> Lookup<T> {
 }
 
 #[derive(Debug, Clone)]
+pub enum VariantLookup {
+    Tiny(Vec<VariantValue>),
+    Hash {
+        slots: Vec<u32>,
+        hashes: Vec<u64>,
+        keys: Vec<VariantValue>,
+        hasher: TableHashState,
+    },
+}
+
+impl VariantLookup {
+    pub fn approx_memory_bytes(&self) -> usize {
+        match self {
+            Self::Tiny(keys) => {
+                keys.capacity() * size_of::<VariantValue>()
+                    + keys.iter().map(|v| v.as_bytes().len()).sum::<usize>()
+            }
+            Self::Hash {
+                slots,
+                hashes,
+                keys,
+                ..
+            } => {
+                slots.capacity() * size_of::<u32>()
+                    + hashes.capacity() * size_of::<u64>()
+                    + keys.capacity() * size_of::<VariantValue>()
+                    + keys.iter().map(|v| v.as_bytes().len()).sum::<usize>()
+            }
+        }
+    }
+
+    pub fn new(mut keys: Vec<VariantValue>) -> Self {
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() <= 4 {
+            return Self::Tiny(keys);
+        }
+        let hasher = TableHashState::default();
+        let cap = next_capacity::<u32>(0, keys.len().saturating_mul(2).max(8))
+            .expect("Variant IN lookup table capacity overflow");
+        let mut slots = vec![EMPTY_SLOT; cap];
+        let mut hashes = Vec::with_capacity(keys.len());
+        for (idx, key) in keys.iter().enumerate() {
+            let h = hasher.hash_one(key.as_ref());
+            hashes.push(h);
+            let pos = probe_slot(&slots, h, |slot| slot == EMPTY_SLOT);
+            slots[pos] = u32::try_from(idx).expect("Variant IN key index fits in u32");
+        }
+        Self::Hash {
+            slots,
+            hashes,
+            keys,
+            hasher,
+        }
+    }
+
+    #[inline]
+    pub fn contains_ref(&self, value: VariantRef<'_>) -> bool {
+        match self {
+            Self::Tiny(keys) => keys.iter().any(|k| k.as_ref() == value),
+            Self::Hash {
+                slots,
+                hashes,
+                keys,
+                hasher,
+            } => {
+                let h = hasher.hash_one(value);
+                let pos = probe_slot(slots, h, |slot| {
+                    slot == EMPTY_SLOT
+                        || (hashes[slot as usize] == h && keys[slot as usize].as_ref() == value)
+                });
+                slots[pos] != EMPTY_SLOT
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Storage {
     Number(Lookup<i128>),
     DenseBitset { base: i64, words: Vec<u64> },
     Bytes(Lookup<Vec<u8>>),
-    Variant(Lookup<VariantValue>),
+    Variant(VariantLookup),
 }
 
 impl Storage {
@@ -120,7 +204,9 @@ impl Storage {
         match value {
             ScalarValue::Utf8(s) => self.bytes(s.as_bytes()),
             ScalarValue::Binary(s) => self.bytes(s),
-            ScalarValue::Variant(v) => matches!(self, Self::Variant(keys) if keys.contains(v)),
+            ScalarValue::Variant(v) => {
+                matches!(self, Self::Variant(keys) if keys.contains_ref(v.as_ref()))
+            }
             _ => number_key(value).is_some_and(|v| self.number(v)),
         }
     }
@@ -131,11 +217,7 @@ impl Storage {
             FlatVector::Binary { views, buffers, .. } => self.bytes(views[r].0.as_bytes(buffers)),
             FlatVector::Variant { slices, arena, .. } => {
                 let value = slices[r].as_variant(arena.as_slice());
-                match self {
-                    Self::Variant(Lookup::Tiny(keys)) => keys.iter().any(|k| k.as_ref() == value),
-                    Self::Variant(Lookup::Hash(keys)) => keys.contains(&value.to_owned()),
-                    _ => false,
-                }
+                matches!(self, Self::Variant(keys) if keys.contains_ref(value))
             }
             FlatVector::Boolean { values, .. } => self.number(i128::from(values.is_set(r))),
             FlatVector::Decimal128 { values, .. } => self.number(values[r]),
@@ -213,7 +295,7 @@ impl CompiledInSet {
             Storage::Number(v) => v.approx_memory_bytes(|_| 0),
             Storage::DenseBitset { words, .. } => words.capacity() * size_of::<u64>(),
             Storage::Bytes(v) => v.approx_memory_bytes(Vec::capacity),
-            Storage::Variant(v) => v.approx_memory_bytes(|x| x.as_bytes().len()),
+            Storage::Variant(v) => v.approx_memory_bytes(),
         }
     }
 
@@ -249,7 +331,7 @@ impl CompiledInSet {
         }
         let keys = match input_type {
             DataType::Utf8 | DataType::Binary => Storage::Bytes(Lookup::new(bytes)),
-            DataType::Variant => Storage::Variant(Lookup::new(variants)),
+            DataType::Variant => Storage::Variant(VariantLookup::new(variants)),
             _ => Storage::numbers(
                 numbers,
                 input_type.is_integer()
@@ -268,7 +350,7 @@ impl CompiledInSet {
         match self.keys {
             Storage::Number(Lookup::Hash(_))
             | Storage::Bytes(Lookup::Hash(_))
-            | Storage::Variant(Lookup::Hash(_)) => 6,
+            | Storage::Variant(VariantLookup::Hash { .. }) => 6,
             _ => 3,
         }
     }
