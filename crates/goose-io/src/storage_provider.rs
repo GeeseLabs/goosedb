@@ -422,21 +422,16 @@ impl WorkerStorageProvider for IoStorageProvider {
         credentials: Vec<WireGrantEntry>,
         replay_off_owner: bool,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        let decode = || {
-            crate::stage_scan::decode_stage_source_with_registry(
-                name,
-                schema,
-                payload,
-                credentials,
-                self.format_registry.as_deref(),
-                &self.credentials,
-            )
-        };
-        if replay_off_owner {
-            crate::caching::REPLAY_SOURCE.sync_scope((), decode)
-        } else {
-            decode()
-        }
+        let mut policy = self.credentials.location_policy().clone();
+        policy.replay_off_owner = replay_off_owner;
+        crate::stage_scan::decode_stage_source_with_registry(
+            name,
+            schema,
+            payload,
+            credentials,
+            self.format_registry.as_deref(),
+            &self.credentials.clone().with_location_policy(policy),
+        )
     }
 
     fn sink_runtime_with_credentials(

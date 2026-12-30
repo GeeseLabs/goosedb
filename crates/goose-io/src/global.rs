@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -37,14 +36,24 @@ use tokio::runtime::Runtime;
 
 use crate::HttpUrlPolicy;
 use crate::caching::CachingObjectStore;
+use crate::object_store::IoRequestContext;
 use crate::storage_provider::IoStorageProvider;
 
-thread_local! {
-    static IS_IO_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };
-}
-
 pub fn is_io_runtime_thread() -> bool {
-    IS_IO_RUNTIME_THREAD.get()
+    Handle::try_current().is_ok_and(|handle| {
+        let io = IoGlobalContext::current();
+        if let Some(runtime) = &io.custom_runtime {
+            // A custom executor may also host the synchronous caller via spawn_blocking.
+            // Only reject its I/O tasks, which cannot wait for their own executor.
+            let task = tokio::task::try_id();
+            return runtime.handle().id() == handle.id()
+                && io.requests.lock().values().any(|(owner, _)| *owner == task);
+        }
+        io.services
+            .io_runtime
+            .get()
+            .is_some_and(|runtime| runtime.handle().id() == handle.id())
+    })
 }
 
 /// One I/O worker per pair of cores on large hosts. Reserve enough room
@@ -207,6 +216,7 @@ pub(crate) enum S3CasProbeOutcome {
 /// Caches, admission and publication state for one database instance.
 pub struct IoGlobalContext {
     pub(crate) services: Arc<IoGlobalServices>,
+    pub(crate) requests: crate::object_store::RequestBindings,
     custom_runtime: Option<Arc<IoRuntime>>,
     pub(crate) decoded: crate::decoded_cache::DecodedCaches,
     pub(crate) pins: crate::iceberg::compact::Pins,
@@ -254,6 +264,7 @@ impl IoGlobalContext {
     ) -> Self {
         Self {
             services: host.runtime_service(),
+            requests: Default::default(),
             custom_runtime: None,
             decoded: crate::decoded_cache::DecodedCaches::for_host(host),
             pins: Default::default(),
@@ -311,15 +322,24 @@ impl IoGlobalContext {
         &self.format_registry
     }
 
-    pub(crate) async fn admit_read(
+    async fn admit_read(
         &self,
+        request: &IoRequestContext,
         store: &dyn crate::ObjectStore,
         bytes: u64,
     ) -> exn::Result<Option<crate::io_scheduler::ObjectIoPermit>, crate::IoError> {
-        if store.schedules_reads() || crate::io_scheduler::owns_read_credit(&self.weighted_io) {
+        if store.schedules_reads() || request.owns_read_credit(&self.weighted_io) {
             return Ok(None);
         }
-        self.admit_object(bytes).await.map(Some)
+        crate::io_scheduler::acquire_transfer(
+            &self.weighted_io,
+            &self.io_semaphore,
+            &goose_ir::TenantTag::current(),
+            bytes,
+            request,
+        )
+        .await
+        .map(Some)
     }
     pub(crate) async fn read<T>(
         &self,
@@ -327,8 +347,9 @@ impl IoGlobalContext {
         bytes: u64,
         read: impl std::future::Future<Output = exn::Result<T, crate::IoError>>,
     ) -> exn::Result<T, crate::IoError> {
-        let mut permit = self.admit_read(store, bytes).await?;
-        crate::io_scheduler::scope_read(permit.as_mut(), &self.weighted_io, read).await
+        let request = IoRequestContext::for_poll().await;
+        let mut permit = self.admit_read(&request, store, bytes).await?;
+        crate::io_scheduler::scope_read(request, permit.as_mut(), &self.weighted_io, read).await
     }
     pub(crate) async fn read_transferred<T>(
         &self,
@@ -337,28 +358,16 @@ impl IoGlobalContext {
         read: impl std::future::Future<Output = exn::Result<T, crate::IoError>>,
         transferred: impl FnOnce(&T) -> u64,
     ) -> exn::Result<T, crate::IoError> {
-        let mut lease = self.admit_read(store, bytes).await?;
+        let request = IoRequestContext::for_poll().await;
+        let mut lease = self.admit_read(&request, store, bytes).await?;
         let value =
-            crate::io_scheduler::scope_read(lease.as_mut(), &self.weighted_io, read).await?;
+            crate::io_scheduler::scope_read(request, lease.as_mut(), &self.weighted_io, read)
+                .await?;
         if let Some(lease) = &mut lease {
             lease.transferred(transferred(&value));
         }
         Ok(value)
     }
-    pub(crate) async fn admit_object(
-        &self,
-        bytes: u64,
-    ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, crate::IoError> {
-        crate::io_scheduler::acquire_transfer(
-            &self.weighted_io,
-            &self.io_semaphore,
-            &goose_ir::TenantTag::current(),
-            bytes,
-            crate::object_store::io_deadline(),
-        )
-        .await
-    }
-
     /// Limits simultaneous admitted object transfers across scans and shuffles sharing this host.
     pub fn with_io_concurrency(mut self, capacity: usize) -> Self {
         let capacity = capacity.max(1);
@@ -470,8 +479,6 @@ impl IoGlobalContext {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(self.services.workers)
                     .thread_name("goose-io")
-                    .on_thread_start(|| IS_IO_RUNTIME_THREAD.set(true))
-                    .on_thread_stop(|| IS_IO_RUNTIME_THREAD.set(false))
                     .enable_all()
                     .build()
                     .expect("Failed to initialize Goose async I/O runtime");

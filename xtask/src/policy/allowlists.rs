@@ -393,7 +393,7 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-io/src/object_store/meta_pipeline.rs", 0, 0, 2),
     ("crates/goose-io/src/object_store/sim.rs", 7, 0, 0),
     ("crates/goose-io/src/object_store/wire_reads.rs", 1, 0, 0),
-    ("crates/goose-io/src/opendal_store.rs", 7, 0, 1),
+    ("crates/goose-io/src/opendal_store.rs", 7, 0, 0),
     ("crates/goose-io/src/opendal_store/s3_ops.rs", 2, 0, 0),
     ("crates/goose-io/src/opendal_store/transport.rs", 8, 0, 0),
     (
@@ -522,15 +522,8 @@ pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
 /// `cargo x policy`.
 pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[];
 
-/// Reviewed `tokio::task_local!` static declarations in production sources. Must shrink to
-/// empty as request/query state moves to explicit context arguments.
-pub const TASK_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/goose-io/src/caching/leases.rs", 1),
-    ("crates/goose-io/src/io_scheduler.rs", 1),
-    ("crates/goose-io/src/object_store.rs", 3),
-    ("crates/goose-io/src/opendal_store/transport.rs", 1),
-    ("crates/goose-io/src/shuffle_store.rs", 3),
-];
+/// All I/O requests carry their own context.
+pub const TASK_LOCAL_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Reviewed `thread_local!` static declarations in production sources. Only pure performance
 /// caches (scratch buffers, slab pools, counters) should remain; state-carrying TLS entries
@@ -551,10 +544,8 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/primitives/span.rs", 1),
     ("crates/goose-format/src/paged/wire_codec.rs", 1),
     ("crates/goose-function/src/string/like.rs", 1),
-    ("crates/goose-io/src/global.rs", 1),
     ("crates/goose-io/src/iceberg/reader/deletes.rs", 1),
     ("crates/goose-io/src/pread.rs", 1),
-    ("crates/goose-io/src/sink/lock.rs", 1),
     ("crates/goose-io/src/spill/codec.rs", 3),
     ("crates/goose-io/src/uring/linux.rs", 1),
     ("crates/goose-ir/src/properties.rs", 2),

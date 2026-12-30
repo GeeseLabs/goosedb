@@ -63,11 +63,16 @@ struct InFlight(Option<opendal::Writer>);
 // its own bounded cleanup window even after that deadline has expired.
 pub(crate) async fn abort_upload(mut writer: opendal::Writer) {
     let deadline = goose_vector::QueryDeadline::after_ms(Some(15_000));
-    let abort = crate::shuffle_store::ABORT_DEADLINE.scope(deadline, writer.abort());
-    let _ = crate::object_store::before_deadline(deadline, async {
-        Ok(crate::object_store::scope_io(deadline, abort).await)
-    })
-    .await;
+    let cleanup = crate::object_store::IoRequestContext {
+        deadline,
+        abort: true,
+        ..Default::default()
+    };
+    let _ = cleanup
+        .run(crate::object_store::before_deadline(deadline, async {
+            Ok(writer.abort().await)
+        }))
+        .await;
 }
 
 impl Drop for InFlight {

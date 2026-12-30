@@ -272,7 +272,8 @@ fn queued_publishers_reacquire_the_current_inode() {
             });
         }
         gate.wait();
-        drop(first);
+        // Ownership follows the guard, even when publication finishes on another thread.
+        scope.spawn(move || drop(first));
     });
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir(root).unwrap();

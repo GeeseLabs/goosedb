@@ -47,7 +47,6 @@ pub(crate) use leases::LeaseKey;
 use leases::LeaseProbe;
 use leases::MAX_LEASE_PATH_BYTES;
 use leases::MAX_VERSION_LEASES;
-pub(crate) use leases::REPLAY_SOURCE;
 pub(crate) use leases::RefillMode;
 use leases::VersionLease;
 use leases::VersionLeases;
@@ -958,7 +957,11 @@ impl CachingObjectStore {
                 }
                 Err(error)
                     if error.code == ErrorCode::Cancelled
-                        && crate::object_store::io_deadline().remaining_ms() != Some(0) =>
+                        && crate::object_store::IoRequestContext::for_poll()
+                            .await
+                            .deadline
+                            .remaining_ms()
+                            != Some(0) =>
                 {
                     return read_origin(opts).await;
                 }
@@ -1194,15 +1197,10 @@ pub fn process_stats() -> Option<CacheStats> {
     ObjectStoreMetrics::snapshot_for(cache.as_ref()).1
 }
 pub fn process_cache() -> Option<Arc<CachingObjectStore>> {
-    let cache = crate::IoGlobalContext::current()
+    crate::IoGlobalContext::current()
         .object_cache
         .read()
-        .clone()?;
-    Some(if REPLAY_SOURCE.try_with(|_| ()).is_ok() {
-        cache.view(cache.inner.clone(), false)
-    } else {
-        cache
-    })
+        .clone()
 }
 pub(crate) fn invalidate_process_cache_version(key: &str) {
     if let Some(cache) = process_cache() {
@@ -1219,8 +1217,15 @@ pub(crate) fn invalidate_process_cache_version_prefix(key: &str) {
 /// Wraps `inner` with the process-wide `cache2` [`CachingObjectStore`] when installed,
 /// sharing its L1/L2 tiers across local and remote storage backends.
 pub fn wrap_with_process_cache(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    wrap_stage_cache(inner, false)
+}
+
+pub fn wrap_stage_cache(
+    inner: Arc<dyn ObjectStore>,
+    replay_off_owner: bool,
+) -> Arc<dyn ObjectStore> {
     match process_cache() {
-        Some(cache) => cache.with_inner(inner),
+        Some(cache) => cache.view(inner, cache.allow_scan_fill && !replay_off_owner),
         None => inner,
     }
 }

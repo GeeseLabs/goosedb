@@ -226,7 +226,7 @@ impl GenericCatalogSink<'_> {
             let mut guards = Vec::with_capacity(lock_order.len());
             for (canonical_path, is_dataset_target) in lock_order {
                 if is_dataset_target {
-                    guards.push(lock::lock_dataset_target(&local)?);
+                    guards.push(lock::lock_dataset_target(&local, &outcomes)?);
                 } else {
                     guards.push(lock_sink_target(&canonical_path)?);
                 }
@@ -409,7 +409,7 @@ impl GenericCatalogSink<'_> {
             None
         } else {
             local.target_path = crate::absolute_local_path(target)?;
-            Some(lock::lock_dataset_target(&local)?)
+            Some(lock::lock_dataset_target(&local, &outcomes)?)
         };
         let mut declared = None;
         if cas.is_dml_write {

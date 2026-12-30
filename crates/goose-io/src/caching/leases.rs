@@ -250,15 +250,17 @@ impl LazyTier {
         // A cancelled read may drop its waiter while cache recovery is doing blocking I/O.
         // The task owns the lock through publication so a retry cannot race that recovery.
         let tier = Arc::clone(self);
-        crate::object_store::spawn_io(async move {
-            let _opening = opening;
-            let _permit = device.acquire_async(0).await?;
-            let cache = open_cache(tier.path.clone(), tier.config.clone()).await?;
-            tier.opened.get_or_init(|| (cache, charge));
-            Ok::<_, exn::Exn<IoError>>(())
-        })
-        .await
-        .map_err(|error| IoError::transport(error.to_string()))??;
+        let request = crate::object_store::IoRequestContext::for_poll().await;
+        request
+            .spawn_io(async move {
+                let _opening = opening;
+                let _permit = device.acquire_async(0).await?;
+                let cache = open_cache(tier.path.clone(), tier.config.clone()).await?;
+                tier.opened.get_or_init(|| (cache, charge));
+                Ok::<_, exn::Exn<IoError>>(())
+            })
+            .await
+            .map_err(|error| IoError::transport(error.to_string()))??;
         Ok(&self.opened.get().expect("completed cache open").0)
     }
 
@@ -279,12 +281,6 @@ impl LazyTier {
         }
         Ok(())
     }
-}
-
-// Scope only the synchronous construction of the scan. Its bound cache view
-// travels with the source into demand, lookahead and late column reads.
-tokio::task_local! {
-    pub static REPLAY_SOURCE: ();
 }
 
 pub(super) const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;

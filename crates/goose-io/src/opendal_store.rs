@@ -41,11 +41,11 @@ use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 
 use crate::IoError;
-use crate::caching::wrap_with_process_cache;
 use crate::credentials::ScopedGrant;
 use crate::credentials::StorageCredentials;
 use crate::object_store::BoxFuture;
 use crate::object_store::ByteRange;
+use crate::object_store::IoRequestContext;
 use crate::object_store::ObjectReadMetadata;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
@@ -288,7 +288,8 @@ pub(crate) async fn send_admitted<
     transient_status: impl Fn(StatusCode) -> bool,
     admit: impl Fn() -> F,
 ) -> exn::Result<(reqwest::Response, G), IoError> {
-    before_deadline(io_deadline(), async {
+    let deadline = IoRequestContext::for_poll().await.deadline;
+    before_deadline(deadline, async {
         let mut request = Some(request);
         let retries = if retry { 2 } else { 0 };
         for attempt in 0..=retries {
@@ -304,7 +305,7 @@ pub(crate) async fn send_admitted<
                 Ok(response) if request.is_some() && transient_status(response.status()) => {
                     let hint = transport::retry_after(response.headers());
                     if hint
-                        .zip(io_deadline().remaining_ms())
+                        .zip(deadline.remaining_ms())
                         .is_some_and(|(d, ms)| d >= Duration::from_millis(ms))
                     {
                         exn::bail!(IoError::new(
@@ -313,7 +314,7 @@ pub(crate) async fn send_admitted<
                         ));
                     }
                     if hint.is_some_and(|d| {
-                        io_deadline().remaining_ms().is_none() && d > DEFAULT_OP_TIMEOUT
+                        deadline.remaining_ms().is_none() && d > DEFAULT_OP_TIMEOUT
                             || tokio::time::Instant::now().checked_add(d).is_none()
                     }) {
                         return Ok((response, permit));
@@ -509,46 +510,12 @@ impl Default for OpenDalObjectStore {
     }
 }
 
-/// OpenDAL background task executor backed by GooseDB's async I/O Tokio runtime, propagating
-/// `GlobalContext`, `TenantTag`, `QueryDeadline`, scan budget, and shuffle task-locals into
-/// concurrent OpenDAL tasks (e.g. `writer_with().concurrent(N)`).
-struct GooseOpendalExecutor;
+/// Bind the executor to the operation, keeping the cached operator request-independent.
+struct GooseOpendalExecutor(Arc<IoRequestContext>);
 
 impl Execute for GooseOpendalExecutor {
     fn execute(&self, f: opendal::raw::BoxedStaticFuture<()>) {
-        let observer = crate::shuffle_store::SHUFFLE_OBSERVER
-            .try_with(Clone::clone)
-            .ok();
-        let upload_cancel = crate::shuffle_store::UPLOAD_CANCEL
-            .try_with(Clone::clone)
-            .ok();
-        let abort_deadline = crate::shuffle_store::ABORT_DEADLINE.try_with(|d| *d).ok();
-        let wrapped = crate::object_store::scope_io(io_deadline(), async move {
-            let f = async move {
-                if let Some(deadline) = abort_deadline {
-                    crate::shuffle_store::ABORT_DEADLINE
-                        .scope(deadline, f)
-                        .await;
-                } else {
-                    f.await;
-                }
-            };
-            let f = async move {
-                if let Some(cancel) = upload_cancel {
-                    crate::shuffle_store::UPLOAD_CANCEL.scope(cancel, f).await;
-                } else {
-                    f.await;
-                }
-            };
-            if let Some(observer) = observer {
-                crate::shuffle_store::SHUFFLE_OBSERVER
-                    .scope(observer, f)
-                    .await;
-            } else {
-                f.await;
-            }
-        });
-        drop(crate::io_runtime().spawn(wrapped));
+        drop(self.0.clone().spawn_io(f));
     }
 }
 
@@ -634,7 +601,7 @@ impl OpenDalObjectStore {
             &self.slots,
             &goose_ir::TenantTag::current(),
             bytes,
-            io_deadline(),
+            IoRequestContext::for_poll().await.as_ref(),
         )
         .await
     }
@@ -658,7 +625,7 @@ impl OpenDalObjectStore {
     ) -> (Operator, Operator) {
         let context = OperationContext::default()
             .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())))
-            .with_executor(Executor::with(GooseOpendalExecutor));
+            .with_executor(Executor::with(GooseOpendalExecutor(Arc::default())));
         let base = op.with_context(context);
         if local {
             let local_op = base
@@ -838,7 +805,13 @@ impl OpenDalObjectStore {
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing(key)?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), false)
+        self.resolve_target_with_cred(
+            key,
+            parsed,
+            resolved_cred.as_deref(),
+            false,
+            Arc::new(IoRequestContext::capture()),
+        )
     }
 
     async fn resolve_target_async(
@@ -861,7 +834,13 @@ impl OpenDalObjectStore {
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), for_write)
+        self.resolve_target_with_cred(
+            key,
+            parsed,
+            resolved_cred.as_deref(),
+            for_write,
+            IoRequestContext::for_poll().await,
+        )
     }
 
     fn resolve_target_with_cred(
@@ -870,6 +849,7 @@ impl OpenDalObjectStore {
         parsed: ParsedLocation,
         resolved_cred: Option<&(ScopedGrant, Option<i64>)>,
         for_write: bool,
+        request: Arc<IoRequestContext>,
     ) -> exn::Result<ResolvedTarget, IoError> {
         if let ParsedScheme::HttpDirect { url } = parsed.scheme {
             return Ok(ResolvedTarget::HttpDirect(url));
@@ -895,7 +875,7 @@ impl OpenDalObjectStore {
         };
         if let Some((read_op, write_op)) = cached {
             let op = if for_write { write_op } else { read_op };
-            return Ok(self.scoped_target(op, parsed, expiry, anonymous_s3));
+            return Ok(self.scoped_target(op, parsed, expiry, anonymous_s3, request));
         }
         let pair = self.build_operators(&parsed.scheme, grant, key)?;
         let mut guard = self.operators.lock();
@@ -905,7 +885,7 @@ impl OpenDalObjectStore {
         let (read_op, write_op) = guard.entry(cache_key).or_insert(pair).clone();
         drop(guard);
         let op = if for_write { write_op } else { read_op };
-        Ok(self.scoped_target(op, parsed, expiry, anonymous_s3))
+        Ok(self.scoped_target(op, parsed, expiry, anonymous_s3, request))
     }
 
     fn scoped_target(
@@ -914,6 +894,7 @@ impl OpenDalObjectStore {
         parsed: ParsedLocation,
         expiry: Option<i64>,
         anonymous_s3: bool,
+        request: Arc<IoRequestContext>,
     ) -> ResolvedTarget {
         if matches!(parsed.scheme, ParsedScheme::Fs { .. }) {
             return ResolvedTarget::OpenDal(op, parsed, None, false);
@@ -925,6 +906,7 @@ impl OpenDalObjectStore {
             .aws_workload()
             .filter(|_| matches!(parsed.scheme, ParsedScheme::S3 { .. }));
         let op = self.scheduled_operator(
+            request,
             op,
             &parsed.base_uri,
             probe_allowed.clone(),
@@ -936,6 +918,7 @@ impl OpenDalObjectStore {
 
     pub(crate) fn scheduled_operator(
         &self,
+        request: Arc<IoRequestContext>,
         op: Operator,
         scope: &str,
         probe_allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -953,6 +936,7 @@ impl OpenDalObjectStore {
             None => wire,
         };
         let transport = transport::ScheduledTransport::new(
+            &request,
             wire,
             self,
             scope,
@@ -969,7 +953,10 @@ impl OpenDalObjectStore {
             }
             None => transport,
         };
-        let context = op.context().with_http_transport(transport);
+        let context = op
+            .context()
+            .with_http_transport(transport)
+            .with_executor(Executor::with(GooseOpendalExecutor(request)));
         op.with_context(context)
     }
 
@@ -990,7 +977,8 @@ impl OpenDalObjectStore {
         url: &str,
         bytes: u64,
     ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
-        let budget = crate::object_store::query_scan();
+        let request = IoRequestContext::for_poll().await;
+        let budget = &request.budget;
         let limits = if budget.read_limits().is_some() {
             budget.read_limiters(&read_limit_scope(url)?)
         } else {
@@ -1001,7 +989,7 @@ impl OpenDalObjectStore {
             &self.slots,
             &goose_ir::TenantTag::current(),
             bytes,
-            crate::io_scheduler::inherited_read(&self.queue).as_deref(),
+            request.inherited_read(&self.queue).as_deref(),
             &limits,
         )
         .await;
@@ -1178,7 +1166,7 @@ impl OpenDalObjectStore {
         self.metrics
             .bytes_requested
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.metrics.record_timed_get(bytes.len(), t0);
+        self.metrics.record_read(bytes.len(), t0).await;
         Ok(Some((ObjectReadMetadata { length, version }, bytes)))
     }
 
@@ -1210,7 +1198,7 @@ impl OpenDalObjectStore {
                 .bytes_requested
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
-        self.metrics.record_timed_get(bytes.len(), t0);
+        self.metrics.record_read(bytes.len(), t0).await;
         Ok(bytes)
     }
 
@@ -1417,7 +1405,7 @@ impl ObjectStore for OpenDalObjectStore {
                     })?;
                     let bytes = buf.to_bytes();
                     validate_range_len(ByteRange::new(start, len), bytes.len())?;
-                    self.metrics.record_timed_get(bytes.len(), t0);
+                    self.metrics.record_read(bytes.len(), t0).await;
                     Ok(bytes)
                 }
             }
@@ -1459,10 +1447,11 @@ pub fn open_store_for_location(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
-    Ok(wrap_with_process_cache(store_backend(
-        location,
-        credentials,
-    )?))
+    let replay = credentials.location_policy().replay_off_owner;
+    Ok(crate::caching::wrap_stage_cache(
+        store_backend(location, credentials)?,
+        replay,
+    ))
 }
 
 fn store_backend(

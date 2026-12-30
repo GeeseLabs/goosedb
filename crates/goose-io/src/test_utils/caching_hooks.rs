@@ -196,7 +196,6 @@ pub mod caching {
     pub use crate::caching::leases::LazyTier;
     pub use crate::caching::leases::Leader;
     pub use crate::caching::leases::LeaseKey;
-    pub use crate::caching::leases::REPLAY_SOURCE;
     pub use crate::caching::leases::RefillMode;
     pub use crate::caching::leases::VersionLease;
     pub use crate::caching::refill::MAX_REFILL_BATCHES;

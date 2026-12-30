@@ -380,6 +380,35 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
 }
 
 #[tokio::test]
+async fn sibling_reads_keep_separate_budgets_across_yields_and_stripes() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"abcdef").unwrap();
+    let key = file.path().to_str().unwrap();
+    let store = LocalFileStore::default();
+    let read = async |len| {
+        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let ranges = [ByteRange::new(0, len)];
+        query_read(&budget, Default::default(), async {
+            tokio::task::yield_now().await;
+            store
+                .get_ranges_coalesced(
+                    key,
+                    &ranges,
+                    CoalesceOptions {
+                        stripe_size_bytes: 1,
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+        .await
+        .unwrap();
+        budget.s3_bytes_read()
+    };
+    assert_eq!(tokio::join!(read(2), read(5)), (2, 5));
+}
+
+#[tokio::test]
 async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
     use asyncband::semaphore::Semaphore;
     let flag = Arc::<AtomicBool>::default();
