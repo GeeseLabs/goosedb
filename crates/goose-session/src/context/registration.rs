@@ -165,12 +165,20 @@ impl SessionContext {
             };
             src.writable_options()
                 .map_err(DataFrameError::from_io)?
-                .map(|options| SinkTableTarget {
-                    path,
-                    format: SinkFormat::Iceberg,
-                    partition_by: src.partition_columns(),
-                    options,
-                })
+                .map(
+                    |mut options| -> exn::Result<SinkTableTarget, DataFrameError> {
+                        options
+                            .normalize_iceberg_write_options()
+                            .map_err(DataFrameError::from)?;
+                        Ok(SinkTableTarget {
+                            path,
+                            format: SinkFormat::Iceberg,
+                            partition_by: src.partition_columns(),
+                            options,
+                        })
+                    },
+                )
+                .transpose()?
         };
         let ownership = if is_pinned_meta {
             TableStorageOwnership::PinnedOrExternal {
@@ -880,12 +888,22 @@ fn append_target(
     location: &str,
     format: SinkFormat,
 ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
-    Ok(source.append_options()?.map(|options| SinkTableTarget {
-        path: location.to_owned(),
-        format,
-        partition_by: source.partition_columns(),
-        options,
-    }))
+    source
+        .append_options()?
+        .map(
+            |mut options| -> exn::Result<SinkTableTarget, goose_io::IoError> {
+                options
+                    .normalize_iceberg_write_options()
+                    .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
+                Ok(SinkTableTarget {
+                    path: location.to_owned(),
+                    format,
+                    partition_by: source.partition_columns(),
+                    options,
+                })
+            },
+        )
+        .transpose()
 }
 
 fn same_sink_target(a: &SinkTableTarget, b: &SinkTableTarget) -> bool {
@@ -896,7 +914,6 @@ fn same_sink_target(a: &SinkTableTarget, b: &SinkTableTarget) -> bool {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl SessionContext {
     pub fn refresh_shared_catalog_for_test(&mut self, shared: &Self) {
         self.refresh_shared_catalog(shared);

@@ -613,13 +613,13 @@ impl SessionContext {
             None
         };
         let empty_table_write_config = if base_snapshot_id.is_none() && kind == DmlKind::Merge {
-            Some((
-                live_src
-                    .writable_options()
-                    .map_err(DataFrameError::from_io)?
-                    .unwrap_or_default(),
-                live_src.partition_columns(),
-            ))
+            let mut opts = live_src
+                .writable_options()
+                .map_err(DataFrameError::from_io)?
+                .unwrap_or_default();
+            opts.normalize_iceberg_write_options()
+                .map_err(DataFrameError::from)?;
+            Some((opts, live_src.partition_columns()))
         } else {
             None
         };
@@ -888,13 +888,14 @@ impl SessionContext {
             }
             opts.expected_version = goose_ir::CommitPrecondition::RequireEmpty;
             opts.iceberg_catalog = target.catalog_write.clone().map(Box::new);
+            let writer_opts = opts.with_legacy_iceberg_format_option();
             IcebergTableWriter::commit_parquet_files_location_with_options(
                 &target.location,
                 meta.schema(),
                 &partition_by,
                 &files,
                 goose_io::SinkWriteMode::Append,
-                &opts,
+                &writer_opts,
                 &target.credentials,
             )
             .map_err(DataFrameError::from_io)?;

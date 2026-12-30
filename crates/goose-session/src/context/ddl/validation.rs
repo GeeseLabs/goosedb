@@ -41,12 +41,7 @@ impl SessionContext {
         spec: &SinkSpec,
         schema: &Schema,
     ) -> exn::Result<bool, DataFrameError> {
-        if spec.format != SinkFormat::Iceberg
-            || spec
-                .options
-                .format_options
-                .contains_key("write.format.default")
-        {
+        if spec.format != SinkFormat::Iceberg || spec.options.iceberg_data_format.is_some() {
             return Ok(false);
         }
         let only_goose_valid = !goose_io::is_remote_uri(&spec.target_path)
@@ -85,9 +80,10 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io),
             SinkFormat::Iceberg
                 if options
-                    .format_options
-                    .get("write.format.default")
-                    .map_or(fallback_iceberg_goose, |v| v.eq_ignore_ascii_case("goose")) =>
+                    .iceberg_data_format
+                    .map_or(fallback_iceberg_goose, |fmt| {
+                        fmt == goose_ir::IcebergDataFormat::Goose
+                    }) =>
             {
                 goose_io::GooseWriteOptions::from_sink_options(options)
                     .validate_for_schema(schema)
@@ -387,7 +383,6 @@ impl SessionContext {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl SessionContext {
     pub fn validate_sink_write_for_test(
         &self,

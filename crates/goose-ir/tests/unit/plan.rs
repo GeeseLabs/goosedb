@@ -133,4 +133,64 @@ mod sink_options_tests {
         assert_eq!(WriteOriginWire::Override.label(), "override");
         assert!(!WriteOriginWire::Override.is_adhoc());
     }
+
+    #[test]
+    fn typed_csv_and_iceberg_format_options_round_trip_and_reserve_format_options_for_custom() {
+        use goose_ir::CsvSinkOptions;
+        use goose_ir::IcebergDataFormat;
+        use goose_ir::SinkFormat;
+
+        let csv_opts = CsvSinkOptions {
+            delimiter: b'|',
+            header: false,
+            quote: b'\'',
+        };
+        let options = SinkOptions::new()
+            .with_csv_options(csv_opts)
+            .with_iceberg_data_format(IcebergDataFormat::Goose);
+        assert!(options.format_options.is_empty());
+        let decoded = round_trip(&options);
+        assert_eq!(decoded.csv, csv_opts);
+        assert_eq!(decoded.iceberg_data_format, Some(IcebergDataFormat::Goose));
+        assert_eq!(decoded, options);
+
+        let csv_only = SinkOptions::new().with_csv_options(csv_opts);
+        csv_only.validate_format_options(&SinkFormat::Csv).unwrap();
+        assert!(
+            csv_only
+                .validate_format_options(&SinkFormat::Parquet)
+                .is_err()
+        );
+
+        let ice_only = SinkOptions::new().with_iceberg_data_format(IcebergDataFormat::Goose);
+        ice_only
+            .validate_format_options(&SinkFormat::Iceberg)
+            .unwrap();
+        assert!(
+            ice_only
+                .validate_format_options(&SinkFormat::Parquet)
+                .is_err()
+        );
+
+        let mut string_bag = SinkOptions::new();
+        string_bag
+            .format_options
+            .insert("tag".into(), "value".into());
+        for builtin in [
+            SinkFormat::Parquet,
+            SinkFormat::Iceberg,
+            SinkFormat::Csv,
+            SinkFormat::Jsonl,
+            SinkFormat::Goose,
+            SinkFormat::Memory,
+        ] {
+            assert!(
+                string_bag.validate_format_options(&builtin).is_err(),
+                "{builtin:?} must reject raw format_options"
+            );
+        }
+        string_bag
+            .validate_format_options(&SinkFormat::from_str_or_custom("bcol").unwrap())
+            .unwrap();
+    }
 }

@@ -298,6 +298,53 @@ pub(crate) mod expected_version {
     }
 }
 
+pub(crate) mod csv_sink_options_serde {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(remote = "goose_ir::CsvSinkOptions")]
+    struct CsvSinkOptionsDef {
+        delimiter: u8,
+        header: bool,
+        quote: u8,
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &goose_ir::CsvSinkOptions,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        CsvSinkOptionsDef::serialize(value, serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<goose_ir::CsvSinkOptions, D::Error> {
+        let csv = CsvSinkOptionsDef::deserialize(deserializer)?;
+        csv.validate().map_err(serde::de::Error::custom)?;
+        Ok(csv)
+    }
+}
+
+pub(crate) mod iceberg_data_format_serde {
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &Option<goose_ir::IcebergDataFormat>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(format) => serializer.serialize_some(format.as_str()),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<goose_ir::IcebergDataFormat>, D::Error> {
+        <Option<String> as serde::Deserialize>::deserialize(deserializer)?
+            .map(|raw| {
+                goose_ir::IcebergDataFormat::from_str_name(&raw).map_err(serde::de::Error::custom)
+            })
+            .transpose()
+    }
+}
+
 /// JSON wire encoder for `DriverSinkOutcome`s (for distributed workers without `serde_json`).
 pub fn encode_driver_outcomes_json(
     outcomes: &[DriverSinkOutcome],

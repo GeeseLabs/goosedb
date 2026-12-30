@@ -199,15 +199,24 @@ fn iceberg_partition_layout_round_trips_in_worker_plans() {
         base: Some(("commit-1".into(), "out/metadata/v1.metadata.json".into())),
     }));
     spec.options = spec.options.with_column_compression("t", "zstd");
-    for format in ["parquet", "goose"] {
-        spec.options.format_options = [("write.format.default".into(), format.into())].into();
+    for format in [
+        goose_ir::IcebergDataFormat::Parquet,
+        goose_ir::IcebergDataFormat::Goose,
+    ] {
+        spec.options.iceberg_data_format = Some(format);
+        assert!(spec.options.format_options.is_empty());
         let mut writer = BufWriter::new();
         encode_sink_spec(&mut writer, &spec);
         let mut reader = BufReader::new(&writer.buf);
         assert_eq!(decode_sink_spec(&mut reader).unwrap(), spec);
         assert_eq!(reader.remaining(), 0);
     }
-    for (key, value) in [("unknown", "goose"), ("write.format.default", "invalid")] {
+    spec.options.iceberg_data_format = None;
+    for (key, value) in [
+        ("unknown", "goose"),
+        ("write.format.default", "goose"),
+        ("write.format.default", "invalid"),
+    ] {
         spec.options.format_options = [(key.into(), value.into())].into();
         let mut writer = BufWriter::new();
         encode_sink_spec(&mut writer, &spec);
@@ -218,6 +227,48 @@ fn iceberg_partition_layout_round_trips_in_worker_plans() {
             goose_ir::ErrorCode::DataCorruption
         );
     }
+
+    let mut csv_spec = goose_ir::SinkSpec::new(
+        "out.csv",
+        goose_ir::SinkFormat::Csv,
+        goose_ir::SinkWriteMode::Overwrite,
+    );
+    csv_spec.options.csv = goose_ir::CsvSinkOptions {
+        delimiter: b'|',
+        header: false,
+        quote: b'\'',
+    };
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &csv_spec);
+    let mut reader = BufReader::new(&writer.buf);
+    assert_eq!(decode_sink_spec(&mut reader).unwrap(), csv_spec);
+    assert_eq!(reader.remaining(), 0);
+
+    let mut bad_csv = csv_spec.clone();
+    bad_csv.options.csv.quote = b'|';
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &bad_csv);
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&writer.buf))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+
+    let mut misplaced_ice = goose_ir::SinkSpec::new(
+        "out.parquet",
+        goose_ir::SinkFormat::Parquet,
+        goose_ir::SinkWriteMode::Overwrite,
+    );
+    misplaced_ice.options.iceberg_data_format = Some(goose_ir::IcebergDataFormat::Goose);
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &misplaced_ice);
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&writer.buf))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::DataCorruption
+    );
 }
 
 #[test]

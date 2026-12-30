@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -437,7 +438,9 @@ pub struct SinkSortField {
     pub nulls_first: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct CsvSinkOptions {
     pub delimiter: u8,
     pub header: bool,
@@ -451,6 +454,133 @@ impl Default for CsvSinkOptions {
             header: true,
             quote: b'"',
         }
+    }
+}
+
+impl CsvSinkOptions {
+    pub const fn is_default(&self) -> bool {
+        self.delimiter == b',' && self.header && self.quote == b'"'
+    }
+
+    pub const fn first_non_default_option_name(&self) -> Option<&'static str> {
+        if self.delimiter != b',' {
+            Some("delimiter")
+        } else if !self.header {
+            Some("header")
+        } else if self.quote != b'"' {
+            Some("quote")
+        } else {
+            None
+        }
+    }
+
+    pub fn parse_delimiter(raw: &str) -> Result<u8, IrError> {
+        let normalized = match raw {
+            r"\t" => "\t",
+            r"\\" => "\\",
+            other => other,
+        };
+        let [byte] = normalized.as_bytes() else {
+            return Err(IrError::invalid_sql(
+                "Option 'delimiter' requires a single-byte string",
+            ));
+        };
+        if matches!(*byte, b'\n' | b'\r') {
+            return Err(IrError::invalid_sql(
+                "Option 'delimiter' cannot be a newline",
+            ));
+        }
+        Ok(*byte)
+    }
+
+    pub fn parse_quote(raw: &str) -> Result<u8, IrError> {
+        let normalized = match raw {
+            r"\\" => "\\",
+            other => other,
+        };
+        let [byte] = normalized.as_bytes() else {
+            return Err(IrError::invalid_sql(
+                "Option 'quote' requires a single-byte string",
+            ));
+        };
+        if matches!(*byte, b'\n' | b'\r') {
+            return Err(IrError::invalid_sql("Option 'quote' cannot be a newline"));
+        }
+        Ok(*byte)
+    }
+
+    pub fn parse_header(raw: &str) -> Result<bool, IrError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(IrError::invalid_sql(
+                "Option 'header' expects true or false",
+            )),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), IrError> {
+        if matches!(self.delimiter, b'\n' | b'\r') {
+            return Err(IrError::invalid_sql(
+                "Option 'delimiter' cannot be a newline",
+            ));
+        }
+        if matches!(self.quote, b'\n' | b'\r') {
+            return Err(IrError::invalid_sql("Option 'quote' cannot be a newline"));
+        }
+        if self.delimiter == self.quote {
+            return Err(IrError::invalid_sql(
+                "CSV 'delimiter' and 'quote' cannot be the same byte",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Data file format requested for Apache Iceberg writes (`write.format.default`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum IcebergDataFormat {
+    #[default]
+    Parquet,
+    Goose,
+}
+
+impl IcebergDataFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+            Self::Goose => "goose",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Result<Self, IrError> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("parquet") {
+            Ok(Self::Parquet)
+        } else if trimmed.eq_ignore_ascii_case("goose") {
+            Ok(Self::Goose)
+        } else {
+            Err(IrError::invalid_sql(format!(
+                "Unsupported Iceberg write.format.default '{trimmed}'; expected 'parquet' or 'goose'"
+            )))
+        }
+    }
+}
+
+impl std::fmt::Display for IcebergDataFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -487,6 +617,10 @@ pub struct SinkOptions {
     pub goose_table: Option<Box<str>>,
     /// Iceberg format version when `SinkFormat::Iceberg` (None defaults to v3; supports 2 or 3).
     pub format_version: Option<u8>,
+    /// Typed CSV writer settings (`delimiter`, `header`, `quote`) for `SinkFormat::Csv`.
+    pub csv: CsvSinkOptions,
+    /// Explicitly requested Iceberg data file format (`write.format.default`).
+    pub iceberg_data_format: Option<IcebergDataFormat>,
     /// Optimistic concurrency precondition checked at commit.
     pub expected_version: CommitPrecondition,
     /// Custom key/value entries attached to a table commit (for example Iceberg
@@ -552,6 +686,46 @@ impl SinkOptions {
     pub fn with_format_version(mut self, version: u8) -> Self {
         self.format_version = Some(version);
         self
+    }
+
+    pub fn with_csv_options(mut self, csv: CsvSinkOptions) -> Self {
+        self.csv = csv;
+        self
+    }
+
+    pub fn with_iceberg_data_format(mut self, format: IcebergDataFormat) -> Self {
+        self.iceberg_data_format = Some(format);
+        self
+    }
+
+    /// Moves any legacy `format_options["write.format.default"]` entry emitted by storage readers
+    /// into [`Self::iceberg_data_format`] so `format_options` stays reserved for custom formats.
+    pub fn normalize_iceberg_write_options(&mut self) -> Result<(), IrError> {
+        if let Some(raw) = self.format_options.remove(Self::WRITE_FORMAT_DEFAULT) {
+            let parsed = IcebergDataFormat::from_str_name(&raw)?;
+            if self.iceberg_data_format.is_none() {
+                self.iceberg_data_format = Some(parsed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces a view carrying `write.format.default` in `format_options` when
+    /// [`Self::iceberg_data_format`] is set, for Iceberg table writer entry points that read the
+    /// table property key.
+    pub fn with_legacy_iceberg_format_option(&self) -> Cow<'_, Self> {
+        let Some(format) = self.iceberg_data_format else {
+            return Cow::Borrowed(self);
+        };
+        if self.format_options.contains_key(Self::WRITE_FORMAT_DEFAULT) {
+            return Cow::Borrowed(self);
+        }
+        let mut cloned = self.clone();
+        cloned.format_options.insert(
+            Self::WRITE_FORMAT_DEFAULT.to_owned(),
+            format.as_str().to_owned(),
+        );
+        Cow::Owned(cloned)
     }
 
     /// Requires the table's current version to satisfy `precondition` atomically at commit.

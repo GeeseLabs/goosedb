@@ -21,6 +21,7 @@ use goose_types::Schema;
 
 use crate::plan::CommitPrecondition;
 use crate::plan::CsvSinkOptions;
+use crate::plan::IcebergDataFormat;
 use crate::plan::SinkFormat;
 use crate::plan::SinkOptions;
 use crate::plan::SinkWriteMode;
@@ -34,6 +35,8 @@ impl SinkOptions {
     pub const MAX_COMMIT_PROPERTY_KEY_BYTES: usize = 1024;
     pub const MAX_COMMIT_PROPERTY_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_COMMIT_PROPERTY_TOTAL_BYTES: usize = 256 * 1024;
+    /// Iceberg table property key naming the default data file format (`write.format.default`).
+    pub const WRITE_FORMAT_DEFAULT: &'static str = "write.format.default";
     /// Table property key recording a managed writer component (`goose.managed_by`).
     pub const MANAGED_BY_PROPERTY: &'static str = "goose.managed_by";
     /// Commit metadata key recording a caller-supplied commit idempotency token.
@@ -181,14 +184,7 @@ impl SinkOptions {
     }
 
     pub fn validate_iceberg_data_format(raw: &str) -> Result<String, IrError> {
-        let folded = raw.trim().to_ascii_lowercase();
-        if folded != "parquet" && folded != "goose" {
-            return Err(IrError::invalid_sql(format!(
-                "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
-                raw.trim()
-            )));
-        }
-        Ok(folded)
+        IcebergDataFormat::from_str_name(raw).map(|fmt| fmt.as_str().to_owned())
     }
 
     pub fn parse_csv_write_options(
@@ -197,50 +193,9 @@ impl SinkOptions {
         let mut csv = CsvSinkOptions::default();
         for (key, value) in options {
             match key.as_str() {
-                "delimiter" => {
-                    let normalized = match value.as_str() {
-                        r"\t" => "\t",
-                        r"\\" => "\\",
-                        other => other,
-                    };
-                    let [byte] = normalized.as_bytes() else {
-                        return Err(IrError::invalid_sql(
-                            "Option 'delimiter' requires a single-byte string",
-                        ));
-                    };
-                    if matches!(*byte, b'\n' | b'\r') {
-                        return Err(IrError::invalid_sql(
-                            "Option 'delimiter' cannot be a newline",
-                        ));
-                    }
-                    csv.delimiter = *byte;
-                }
-                "quote" => {
-                    let normalized = match value.as_str() {
-                        r"\\" => "\\",
-                        other => other,
-                    };
-                    let [byte] = normalized.as_bytes() else {
-                        return Err(IrError::invalid_sql(
-                            "Option 'quote' requires a single-byte string",
-                        ));
-                    };
-                    if matches!(*byte, b'\n' | b'\r') {
-                        return Err(IrError::invalid_sql("Option 'quote' cannot be a newline"));
-                    }
-                    csv.quote = *byte;
-                }
-                "header" => {
-                    csv.header = match value.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" => true,
-                        "false" | "0" => false,
-                        _ => {
-                            return Err(IrError::invalid_sql(
-                                "Option 'header' expects true or false",
-                            ));
-                        }
-                    };
-                }
+                "delimiter" => csv.delimiter = CsvSinkOptions::parse_delimiter(value)?,
+                "quote" => csv.quote = CsvSinkOptions::parse_quote(value)?,
+                "header" => csv.header = CsvSinkOptions::parse_header(value)?,
                 other => {
                     return Err(IrError::invalid_sql(format!(
                         "Unsupported CSV format option '{other}'"
@@ -248,11 +203,7 @@ impl SinkOptions {
                 }
             }
         }
-        if csv.delimiter == csv.quote {
-            return Err(IrError::invalid_sql(
-                "CSV 'delimiter' and 'quote' cannot be the same byte",
-            ));
-        }
+        csv.validate()?;
         Ok(csv)
     }
 
@@ -296,31 +247,26 @@ impl SinkOptions {
         } else if self.idempotency_key.is_some() {
             self.validate_commit_properties()?;
         }
+        self.csv.validate()?;
+        if let Some(opt_name) = self.csv.first_non_default_option_name()
+            && *format != SinkFormat::Csv
+        {
+            return Err(IrError::invalid_sql(format!(
+                "Option '{opt_name}' requires FORMAT CSV"
+            )));
+        }
+        if self.iceberg_data_format.is_some() && *format != SinkFormat::Iceberg {
+            return Err(IrError::invalid_sql(
+                "Option 'write.format.default' requires FORMAT ICEBERG",
+            ));
+        }
         if self.format_options.is_empty() {
             return Ok(());
         }
-        if *format == SinkFormat::Csv {
-            Self::parse_csv_write_options(&self.format_options)?;
-            return Ok(());
-        }
-        if *format == SinkFormat::Iceberg {
-            for (key, value) in &self.format_options {
-                if matches!(key.as_str(), "delimiter" | "header" | "quote") {
-                    return Err(IrError::invalid_sql(format!(
-                        "Option '{key}' requires FORMAT CSV"
-                    )));
-                }
-                if key != "write.format.default" {
-                    return Err(IrError::invalid_sql(format!(
-                        "Unsupported Iceberg format option '{key}'"
-                    )));
-                }
-                Self::validate_iceberg_data_format(value)?;
-            }
-            return Ok(());
-        }
         if format.custom_driver().is_none() {
-            if self.format_options.contains_key("write.format.default") {
+            if self.format_options.contains_key(Self::WRITE_FORMAT_DEFAULT)
+                && *format != SinkFormat::Iceberg
+            {
                 return Err(IrError::invalid_sql(
                     "Option 'write.format.default' requires FORMAT ICEBERG",
                 ));
@@ -329,6 +275,7 @@ impl SinkOptions {
                 .format_options
                 .keys()
                 .find(|k| matches!(k.as_str(), "delimiter" | "header" | "quote"))
+                && *format != SinkFormat::Csv
             {
                 return Err(IrError::invalid_sql(format!(
                     "Option '{key}' requires FORMAT CSV"

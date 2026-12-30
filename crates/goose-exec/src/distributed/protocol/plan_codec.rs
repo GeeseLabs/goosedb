@@ -355,6 +355,7 @@ pub(crate) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
     let has_iceberg_extra = !opts.iceberg_partitions.is_empty()
         || opts.iceberg_base_spec.is_some()
         || !opts.iceberg_temporal_columns.is_empty()
+        || opts.iceberg_data_format.is_some()
         || opts.expected_version.is_checked()
         || !opts.commit_properties.is_empty()
         || !opts.sort_order.is_empty();

@@ -230,14 +230,34 @@ fn scalar_options_validate_numbers_modes_and_names() {
     );
     assert_eq!(ice.options.format_version, Some(3));
     assert_eq!(
-        ice.options
-            .format_options
-            .get("write.format.default")
-            .map(String::as_str),
-        Some("goose")
+        ice.options.iceberg_data_format,
+        Some(goose_ir::IcebergDataFormat::Goose)
     );
+    assert!(ice.options.format_options.is_empty());
+
+    let csv = bind_sink(
+        "COPY plain_tbl TO '/tmp/out.csv' WITH (FORMAT csv, delimiter = '|', header = false, quote = '''')",
+        &catalog,
+    );
+    assert_eq!(
+        csv.options.csv,
+        goose_ir::CsvSinkOptions {
+            delimiter: b'|',
+            header: false,
+            quote: b'\'',
+        }
+    );
+    assert!(csv.options.format_options.is_empty());
 
     for (sql, expected_prefix) in [
+        (
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (header = true)",
+            "Option 'header' requires FORMAT CSV",
+        ),
+        (
+            "COPY plain_tbl TO '/tmp/out.csv' WITH (FORMAT csv, delimiter = '|', quote = '|')",
+            "CSV 'delimiter' and 'quote' cannot be the same byte",
+        ),
         (
             "COPY plain_tbl TO '/tmp/out.parquet' WITH (row_group_rows 0)",
             "Option 'row_group_rows' must be > 0",
