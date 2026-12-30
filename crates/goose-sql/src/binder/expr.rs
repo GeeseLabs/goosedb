@@ -48,8 +48,44 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::UnaryOperator;
 use crate::syntax::ast::Value;
 
-// An entry without an expression marks a duplicate explicit alias.
-pub(super) type SelectAliases = Vec<(String, Expr)>;
+/// SELECT-list aliases visible to later clauses, recording whether local aliases shadow outer
+/// correlated columns (`HAVING`/`QUALIFY`) or act only as a fallback after outer scopes (`WHERE`).
+#[derive(Clone, Default)]
+pub(super) struct SelectAliases {
+    entries: Vec<(String, Expr)>,
+    shadow_outer: bool,
+}
+
+impl SelectAliases {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn push(&mut self, entry: (String, Expr)) {
+        self.entries.push(entry);
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, (String, Expr)> {
+        self.entries.iter()
+    }
+
+    pub(super) fn shadow_outer(&self) -> bool {
+        self.shadow_outer
+    }
+
+    pub(super) fn set_shadow_outer(&mut self, shadow_outer: bool) {
+        self.shadow_outer = shadow_outer;
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SelectAliases {
+    type Item = &'a mut (String, Expr);
+    type IntoIter = std::slice::IterMut<'a, (String, Expr)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter_mut()
+    }
+}
 
 /// Binder-local table holding `GROUPING(...)` and `OVER (...)` expressions for the
 /// current `SELECT` frame. During binding they are represented by synthetic

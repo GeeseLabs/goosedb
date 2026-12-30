@@ -510,6 +510,8 @@ fn coerce_branch_col(field: &Field, ty: &DataType, site: &OutputSite) -> Expr {
     } else if let Some(value) = site
         .literal
         .as_ref()
+        // A grouping set or outer join can nullify the original projection.
+        .filter(|_| !field.nullable)
         .and_then(|v| goose_function::common_type::coerce_literal(v, ty))
     {
         Expr::Literal(value)

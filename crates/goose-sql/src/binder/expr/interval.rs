@@ -302,13 +302,30 @@ impl SqlBinder<'_> {
                     | ScalarValue::Float32(_)
                     | ScalarValue::Float64(_)),
                 ) => part(&value.to_string(), &unit)?,
-                _ => Component::new(
-                    &unit,
-                    UntypedExpr::Cast {
-                        expr: Box::new(expr),
+                _ => {
+                    let mut component = Component::new(&unit, expr)?;
+                    let (base, factor) = component.scale();
+                    // Keep integer and calendar units intact. Fractional durations
+                    // round only once, at the final checked cast to microseconds.
+                    if base == TemporalUnit::Microsecond && factor != 1 {
+                        let schema = self.schema_with_specials(&scope.schema());
+                        let typed = goose_function::type_check(component.count.clone(), &schema)
+                            .map_err(SqlError::from_function)?;
+                        if matches!(
+                            typed.get_type(),
+                            DataType::Float32 | DataType::Float64 | DataType::Decimal(..)
+                        ) {
+                            component.unit = base;
+                            component.count =
+                                binary(component.count, BinaryOp::Mul, number(factor));
+                        }
+                    }
+                    component.count = UntypedExpr::Cast {
+                        expr: Box::new(component.count),
                         data_type: DataType::Int64,
-                    },
-                )?,
+                    };
+                    component
+                }
             };
             return Ok(Width::new(width));
         }

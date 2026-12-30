@@ -746,6 +746,14 @@ impl<'a, 's> JsonParser<'a, 's> {
                 }
                 return Ok(());
             }
+            if let Ok(value) = raw.parse::<i128>()
+                && goose_types::decimal::check_unbounded(value, 0).is_ok()
+            {
+                if EMIT {
+                    builder.add_decimal128(value, 0);
+                }
+                return Ok(());
+            }
         }
         let f = raw
             .parse::<f64>()

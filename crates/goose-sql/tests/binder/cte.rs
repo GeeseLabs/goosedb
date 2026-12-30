@@ -174,6 +174,17 @@ fn recursive_definitions_union_a_base_with_a_self_reading_step() {
 }
 
 #[test]
+fn recursive_decimal_columns_converge_independently() {
+    let plan = bind(
+        "WITH RECURSIVE r(x, y) AS (SELECT 1.0, CAST(1 AS DECIMAL(2,0)) UNION ALL \
+         SELECT x + 0.1, CAST(2 AS DECIMAL(2,0)) FROM r WHERE x < 2) SELECT * FROM r",
+    );
+    assert_eq!(plan.schema().field(0).data_type, DataType::Decimal(38, 1));
+    assert_eq!(plan.schema().field(1).data_type, DataType::Decimal(2, 0));
+    plan.verify(goose_ir::verify::Phase::Bound).unwrap();
+}
+
+#[test]
 fn invalid_recursive_definitions_are_rejected() {
     let form = "may only reference itself in the recursive term";
     let nullable = "on the nullable side of an outer join";
