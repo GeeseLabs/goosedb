@@ -309,7 +309,7 @@ fn aggregate_spill_coordinator(
 pub(crate) fn execute_standard_grouping(
     agg_exec: Arc<HashAggExec>,
     source: PipelineSource,
-    steps: Vec<StreamStep>,
+    mut steps: Vec<StreamStep>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
@@ -357,18 +357,17 @@ pub(crate) fn execute_standard_grouping(
                 crate::primitives::pipeline::FusedAggPlan::try_compile(
                     &agg_exec,
                     &tail_schema,
-                    &steps[tail_start..],
+                    &mut steps,
+                    tail_start,
                     ctx.config.num_drivers,
                     host,
                 )
             })
     };
     if let Some(plan) = fused_plan {
-        let mut prefix_steps = steps;
-        let tail_steps = prefix_steps.split_off(tail_start);
         let pipe_res = run_decomposed_pipeline(
             source,
-            prefix_steps,
+            steps,
             false,
             PipelineSinkKind::FusedPrimitives(Arc::clone(&plan), spill_coord.clone()),
             ctx,
@@ -383,11 +382,7 @@ pub(crate) fn execute_standard_grouping(
             nonowner_global,
             ctx,
         )?;
-        let mut profile = pipe_res.profile;
-        for step in &tail_steps {
-            profile = crate::engine::steps::step_profile_node(step, profile);
-        }
-        return Ok((profile, out_batches, agg_exec));
+        return Ok((plan.tail_profile(pipe_res.profile), out_batches, agg_exec));
     }
 
     let pipe_res = run_decomposed_pipeline(

@@ -34,6 +34,7 @@ pub use lower::LaneLowerer;
 pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
 
+#[cfg(feature = "test-utils")]
 use crate::error::ExecError;
 use crate::primitives::span::Wide128;
 
@@ -53,6 +54,7 @@ pub enum KernelErrorKind {
     DecimalOverflow = 5,
 }
 
+#[cfg(feature = "test-utils")]
 impl KernelErrorKind {
     pub fn into_exec_error(self) -> ExecError {
         match self {
@@ -351,12 +353,47 @@ pub struct LaneProgram {
     pub insts: Vec<LaneInst>,
     pub reg_types: Vec<LaneType>,
     pub used_cols: Vec<bool>,
+    intermediate_filters: Vec<Box<[Reg]>>,
 }
 
 impl LaneProgram {
     #[inline]
     pub fn num_regs(&self) -> usize {
         self.reg_types.len()
+    }
+
+    pub(crate) fn filter_counts(&self) -> FilterCounts<'_> {
+        FilterCounts {
+            predicates: &self.intermediate_filters,
+            rows: vec![0; self.intermediate_filters.len()],
+        }
+    }
+}
+
+/// Per-batch output counts for filters preceding the final filter in a fused chain.
+/// No scratch allocation for programs with at most one filter.
+pub(crate) struct FilterCounts<'a> {
+    predicates: &'a [Box<[Reg]>],
+    rows: Vec<u64>,
+}
+
+impl FilterCounts<'_> {
+    /// Read the predicate registers only after the consumer accepts the tile.
+    pub(crate) fn record(&mut self, regs: &TileRegisterFile, mut active: u64) {
+        for (predicates, count) in self.predicates.iter().zip(&mut self.rows) {
+            for &src in predicates {
+                active &= regs.true_mask(src);
+                if active == 0 {
+                    // The kernel can exit early. Later registers may belong to a prior tile.
+                    return;
+                }
+            }
+            *count += u64::from(active.count_ones());
+        }
+    }
+
+    pub(crate) fn into_outputs(self, final_rows: u64) -> impl Iterator<Item = u64> + use<> {
+        self.rows.into_iter().chain(std::iter::once(final_rows))
     }
 }
 
@@ -369,6 +406,12 @@ pub struct TileRegisterFile {
 }
 
 impl TileRegisterFile {
+    #[inline]
+    fn true_mask(&self, src: Reg) -> u64 {
+        let idx = src.0 as usize;
+        self.valid[idx] & self.lo[idx][0]
+    }
+
     pub fn for_program(program: &LaneProgram) -> Self {
         let n = program.num_regs().max(1);
         Self {

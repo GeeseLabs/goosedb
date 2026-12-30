@@ -66,16 +66,6 @@ impl FilterOp {
         self.lane_filter = OnceLock::from(LaneFilterEval::try_compile(&self.predicate, schema_arc));
     }
 
-    pub fn clone_with_metrics(&self, metrics: Arc<OperatorMetrics>) -> Self {
-        Self {
-            predicate: self.predicate.clone(),
-            compaction_threshold: self.compaction_threshold,
-            metrics,
-            compiled: self.compiled.clone(),
-            lane_filter: self.lane_filter.clone(),
-        }
-    }
-
     /// Only comparisons of already materialized values can move across the output
     /// buffer. Calls, casts and arithmetic keep their evaluation and error ordering.
     pub fn can_filter_final_groups(&self, schema: &Schema) -> bool {

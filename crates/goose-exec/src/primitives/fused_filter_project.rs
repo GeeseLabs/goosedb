@@ -44,6 +44,7 @@ use crate::operators::filter::FilterOp;
 use crate::operators::project::ProjectOp;
 use crate::primitives::compact::compact_tile_mask;
 use crate::primitives::compact::decode_mask_lanes;
+use crate::primitives::lane_ir::FilterCounts;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::TILE_LANES;
@@ -286,27 +287,26 @@ impl FusedFilterProjectOp {
 
     fn record_fused_metrics(
         &self,
-        in_rows: u64,
+        mut in_rows: u64,
+        counts: FilterCounts<'_>,
         kept_rows: u64,
         out_bytes: Option<u64>,
         wall_ns: u64,
     ) {
-        if kept_rows == 0 {
-            let f0 = &self.filters[0].0.metrics;
-            f0.add_rows_in(in_rows);
-            f0.add_batches_in(1);
-            f0.add_wall_ns(wall_ns);
-            return;
-        }
-        for (idx, (filter_op, _)) in self.filters.iter().enumerate() {
+        for ((filter_op, _), rows) in self.filters.iter().zip(counts.into_outputs(kept_rows)) {
             let m = &filter_op.metrics;
-            m.add_rows_in(if idx == 0 { in_rows } else { kept_rows });
+            m.add_rows_in(in_rows);
             m.add_batches_in(1);
-            m.add_rows_out(kept_rows);
+            if rows == 0 {
+                m.add_wall_ns(wall_ns);
+                return;
+            }
+            m.add_rows_out(rows);
             m.add_batches_out(1);
             if let Some(bytes) = out_bytes {
                 m.add_output_bytes(bytes);
             }
+            in_rows = rows;
         }
         let pm = &self.project.metrics;
         pm.add_rows_in(kept_rows);
@@ -325,9 +325,10 @@ impl FusedFilterProjectOp {
         let t0_ns = global.monotonic_ns();
         let num_rows = batch.num_rows;
         let in_rows = batch.active_rows();
+        let mut counts = self.program.filter_counts();
         if num_rows == 0 || in_rows == 0 {
             let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
-            self.record_fused_metrics(0, 0, None, wall_ns);
+            self.record_fused_metrics(0, counts, 0, None, wall_ns);
             return Ok(None);
         }
 
@@ -410,6 +411,7 @@ impl FusedFilterProjectOp {
                     if out.error_mask != 0 {
                         return true;
                     }
+                    counts.record(regs, tile_mask_for_len(tile_len));
                     let mask = out.active_mask;
                     if mask != 0 {
                         let full_64 = mask == u64::MAX && tile_len == TILE_LANES;
@@ -485,6 +487,7 @@ impl FusedFilterProjectOp {
                         if out.error_mask != 0 {
                             return true;
                         }
+                        counts.record(regs, init_mask);
                         let mask = out.active_mask;
                         if mask != 0 {
                             let full_64 = mask == u64::MAX && tile_len == TILE_LANES;
@@ -556,7 +559,7 @@ impl FusedFilterProjectOp {
 
         if kept_rows == 0 {
             let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
-            self.record_fused_metrics(in_rows as u64, 0, None, wall_ns);
+            self.record_fused_metrics(in_rows as u64, counts, 0, None, wall_ns);
             return Ok(None);
         }
 
@@ -591,7 +594,7 @@ impl FusedFilterProjectOp {
                 .with_selection(sel);
             let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
             let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
-            self.record_fused_metrics(in_rows as u64, kept_rows as u64, out_bytes, wall_ns);
+            self.record_fused_metrics(in_rows as u64, counts, kept_rows as u64, out_bytes, wall_ns);
             return Ok(Some(out));
         }
 
@@ -660,7 +663,7 @@ impl FusedFilterProjectOp {
             .map_err(ExecError::from_vector)?;
         let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
         let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
-        self.record_fused_metrics(in_rows as u64, kept_rows as u64, out_bytes, wall_ns);
+        self.record_fused_metrics(in_rows as u64, counts, kept_rows as u64, out_bytes, wall_ns);
         Ok(Some(out))
     }
 }

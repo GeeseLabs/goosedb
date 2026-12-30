@@ -12,6 +12,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Canonical `read_<format>` & `iceberg_*` integration functions**: Standardized built-in file table functions on the seven canonical `read_<format>` readers (`read_parquet`, `read_csv`, `read_tsv`, `read_jsonl`, `read_avro`, `read_goose`, and `read_iceberg`, supporting `snapshot_id`, `branch`, and `tag` on `read_iceberg`) plus six explicit Iceberg integration table functions (`iceberg_snapshots`, `iceberg_files`, `iceberg_manifests`, `iceberg_partitions`, `iceberg_history`, and `iceberg_diff`).
 - **Pure analytical SQL `v1.0` surface & clean-room reference**: Standardized public query interfaces, CLI help, and documentation on pure analytical SQL (`SELECT ... FROM ...`), added dedicated reference pages for `system.*` views & settings, `goose.toml` & environment variables, and Go & TypeScript SDKs, and streamlined reference navigation.
 
+### Query execution
+
+- Consecutive filters in a fused pipeline now report the input and output row counts for each filter.
+- Fused aggregation preserves batch error order and counts each consumed row once when switching to disk spill.
+
 ### CLI & Configuration
 
 - **12-subcommand CLI & unified `goose copy`**: Converged file conversion into `goose copy <src> <dst>` (`--from-format`, `--to-format`, `--where`, `--limit`, `--compression`, `--overwrite`, `--append`, `--show-sql`, `-C`/`--connect`), unified execution profiling onto `goose --perf` and `--perf-out <path>` (`.json`, `.gprof.jsonl`, `.html`, `.svg`) plus REPL `.perf export [--no-sql] <file>`, and streamlined `goose workspace` to `init`, `check` (`--online`, `--show`, `--schema`), `diff`, and `reload` and `goose job` to `ls`/`list` (`--format table|json`), `show`/`status`, `wait`, `cancel`, and `result`.

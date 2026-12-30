@@ -62,9 +62,8 @@ pub struct LaneLowerer {
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
     expr_cache: HashMap<(Expr, DataType), LoweredVal>,
-    /// Incremented whenever `EmitMask` narrows the active lane set so fallible subexpressions
-    /// are never hoisted across a filter boundary.
-    filter_epoch: u32,
+    last_filter: Option<usize>,
+    intermediate_filters: Vec<Box<[Reg]>>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
 }
@@ -87,7 +86,8 @@ impl LaneLowerer {
             const64_cache: HashMap::new(),
             const128_cache: HashMap::new(),
             expr_cache: HashMap::new(),
-            filter_epoch: 0,
+            last_filter: None,
+            intermediate_filters: Vec::new(),
             mask_depth: 0,
         }
     }
@@ -164,6 +164,23 @@ impl LaneLowerer {
     /// Splits top-level `AND` conjunctions sequentially so earlier predicates narrow
     /// `active_mask` before later (potentially fallible) predicates execute.
     pub fn lower_filter(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
+        // One physical filter can emit several masks. Only an intermediate filter
+        // needs separate outputs, since the tile already returns the final mask.
+        if let Some(start) = self.last_filter.replace(self.insts.len()) {
+            self.intermediate_filters.push(
+                self.insts[start..]
+                    .iter()
+                    .filter_map(|inst| match inst {
+                        LaneInst::EmitMask { src } => Some(*src),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        self.lower_conjuncts(predicate, schema)
+    }
+
+    fn lower_conjuncts(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
         if let Expr::BinaryExpr {
             left,
             op: BinaryOp::And,
@@ -171,15 +188,14 @@ impl LaneLowerer {
             ..
         } = predicate
         {
-            self.lower_filter(left, schema)?;
-            return self.lower_filter(right, schema);
+            self.lower_conjuncts(left, schema)?;
+            return self.lower_conjuncts(right, schema);
         }
         let val = self.lower_expr(predicate, schema)?;
         if val.lane_ty != LaneType::Bool {
             return None;
         }
         self.emit(LaneInst::EmitMask { src: val.reg });
-        self.filter_epoch += 1;
         self.expr_cache.clear();
         Some(())
     }
@@ -1230,6 +1246,7 @@ impl LaneLowerer {
             insts: self.insts,
             reg_types: self.reg_types,
             used_cols: self.used_cols,
+            intermediate_filters: self.intermediate_filters,
         }
     }
 }

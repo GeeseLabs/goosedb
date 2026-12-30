@@ -17,23 +17,33 @@
 //!   release on `Drop` (including nested views and early `None` exits).
 //! - `LaneFilterEval` `out_indices` reuse + `LaneProjectEval` multi-batch parity with canonical
 //!   expression evaluation under dense/sparse selections, NULLs, and error fallback.
+//! - Fused aggregate replay when the memory pool denies hash table growth.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionContext;
+use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::distributed::cluster::Coordinator;
+use goose_exec::execute_physical_plan;
+use goose_exec::test_utils::fault::FailAfterNBytes;
+use goose_exec::test_utils::flow::FlowSink;
 use goose_exec::test_utils::primitives::span::HostBatchView;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
+use goose_ir::count_star;
 use goose_ir::lit;
+use goose_test_kit::fixtures::batches_to_rows;
+use goose_test_kit::fixtures::row_batch;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -298,4 +308,95 @@ fn multi_batch_chained_filter_and_project_matches_canonical_evaluator() {
     let cfg_1 = ExecutionConfig::default().with_num_drivers(1);
     let (single_batches, _) = coord.execute_plan(&phys, &cfg_1, &catalog).unwrap();
     assert_eq!(prim_rows, collect_rows(&out_schema, &single_batches));
+}
+
+#[test]
+fn fused_group_growth_replays_only_unconsumed_rows() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let filter = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", schema.clone()),
+        }),
+        predicate: goose_ir::binary(col("x"), BinaryOp::GtEq, lit(0_i64)),
+    };
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Project {
+            input: Box::new(filter),
+            exprs: vec![col("x")],
+            schema: schema.clone(),
+        }),
+        group_exprs: vec![col("x")],
+        aggr_exprs: vec![count_star()],
+        mode: HashAggMode::Single,
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]),
+    };
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(1024)
+        .with_morsel_size(1024);
+    let host = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .env("GOOSE_FLOW_SAMPLE_MS", "10")
+        .env("GOOSE_FLOW_SAMPLE_OUT", "discard")
+        .build();
+    host.set_extension(Arc::new(FlowSink {
+        open: |_| Ok(Box::new(std::io::sink())),
+    }));
+    let _guard = host.enter();
+    // Exercise in-memory completion, spill, and denied growth before a tile is applied.
+    for (kib, selective) in [(96, false), (64, false), (48, false), (48, true)] {
+        let values: Vec<_> = (0..1024)
+            .map(|i| {
+                if selective && i % 8 == 0 {
+                    -1
+                } else {
+                    i * 100_003
+                }
+            })
+            .map(ScalarValue::Int64)
+            .collect();
+        let expected: Vec<_> = values
+            .iter()
+            .filter(|x| **x != ScalarValue::Int64(-1))
+            .map(|x| vec![x.clone(), ScalarValue::Int64(1)])
+            .collect();
+        let input = values.len() as u64;
+        let kept = expected.len() as u64;
+        let batch = row_batch(&schema, &[values]);
+        let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
+        let tables = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = FailAfterNBytes::new(kib * 1024);
+        let ctx = ExecutionContext::local(&cfg, &tables)
+            .with_memory_pool(budget.pool())
+            .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
+        let (out, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+        let mut rows = batches_to_rows(&out);
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+        drop((out, ctx));
+        budget.assert_clean();
+        assert_eq!(profile.spilled_bytes > 0, kib <= 64);
+        let root = profile.root.unwrap();
+        let project = &root.children[0].metrics;
+        let filter = &root.children[0].children[0].metrics;
+        assert_eq!(root.metrics.rows_in, kept);
+        assert_eq!((project.rows_in, project.rows_out), (kept, kept));
+        assert_eq!((filter.rows_in, filter.rows_out), (input, kept));
+        assert_eq!(filter.batches_in, project.batches_in);
+        assert_eq!(project.batches_in, root.metrics.batches_in);
+        assert_eq!(
+            (filter.bytes_in, filter.output_bytes),
+            (input * 8, kept * 8)
+        );
+        assert_eq!(project.bytes_in, project.output_bytes);
+        assert_eq!(root.metrics.bytes_in, project.output_bytes);
+        assert!((kept * 8..=input * 8).contains(&root.metrics.bytes_in));
+    }
 }
