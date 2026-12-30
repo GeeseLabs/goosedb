@@ -53,21 +53,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_join::JoinProbeScratch;
-use crate::planner::PhysicalPlan;
 use crate::planner::filter_lineage;
-
-fn union_branch_is_streaming(plan: &PhysicalPlan) -> bool {
-    match plan {
-        PhysicalPlan::Scan { .. }
-        | PhysicalPlan::Values { .. }
-        | PhysicalPlan::EmptyRelation { .. } => true,
-        PhysicalPlan::Filter { input, .. }
-        | PhysicalPlan::Project { input, .. }
-        | PhysicalPlan::Limit { input, .. } => union_branch_is_streaming(input),
-        PhysicalPlan::Union { inputs, .. } => inputs.iter().all(union_branch_is_streaming),
-        _ => false,
-    }
-}
 
 pub fn run_decomposed_pipeline(
     source: PipelineSource,
@@ -222,6 +208,10 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             (PipelineSource::Grace { .. }, _) => source = seal_pipeline_output(source, ctx)?,
             (PipelineSource::Union(..), _)
                 if ctx.spill_runtime.is_some()
+                    && ctx
+                        .memory_pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.is_constrained())
                     && !matches!(
                         sink_kind.target(),
                         PipelineSinkKind::Pull(_)
@@ -345,14 +335,8 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     }
                     apply_steps_and_feed(batch, &steps, scratches, sink, ctx)
                 };
-            let tight_memory_budget = bounded
-                && ctx.memory_pool.as_ref().is_some_and(|pool| {
-                    let threshold =
-                        super::union::union_parallel_extra_budget_cap().min(64 << 20) * 4;
-                    (pool.limit_bytes() as u64) < threshold
-                });
             let parallel_sink_ok = !has_limit
-                && !tight_memory_budget
+                && !super::union::tight_branch_budget(ctx)
                 && !matches!(
                     sink_kind.target(),
                     PipelineSinkKind::Pull(_)
@@ -417,29 +401,12 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     };
                     let routed = filter_lineage::union_filters(input, &schema, &filters);
                     children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
-                    if bounded && sink_kind.can_flush_memory() {
-                        let flush_between_branches = match sink_kind.target() {
-                            PipelineSinkKind::HashAggStreamingPartial(..) => true,
-                            PipelineSinkKind::HashAgg(_, Some(_))
-                            | PipelineSinkKind::FusedPrimitives(_, Some(_)) => {
-                                inputs.get(idx + 1).is_some_and(|next| {
-                                    if union_branch_is_streaming(next) {
-                                        ctx.memory_pool.as_ref().is_some_and(|pool| {
-                                            pool.reserved_bytes() > pool.limit_bytes() / 2
-                                        })
-                                    } else {
-                                        tight_memory_budget
-                                            || !super::union::join_fits_with_aggregate(
-                                                next, drivers, ctx,
-                                            )
-                                    }
-                                })
-                            }
-                            _ => false,
-                        };
-                        if flush_between_branches {
-                            flush()?;
-                        }
+                    if bounded
+                        && sink_kind.can_flush_memory()
+                        && let Some(next) = inputs.get(idx + 1)
+                        && super::union::should_flush_before(next, drivers, ctx)
+                    {
+                        flush()?;
                     }
                 }
                 children

@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
@@ -42,6 +41,7 @@ use super::check_cancelled;
 /// memory capacity is available.
 use super::subquery::execute_subquery_partition;
 use crate::error::ExecError;
+use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
 use crate::operators::hash_join::spill::Emit;
@@ -109,34 +109,44 @@ pub fn execute_single_partition(
     )
 }
 
-/// Samples raw key hashes from buffered build batches to detect extreme single-key skew
-/// (`Chao1` / `max_key_freq`) before deciding whether to repartition or jump directly
-/// to chunked streaming fallback.
-pub(super) fn sample_build_skew(
-    batches: &[RowVector],
-    build_schema: &Arc<Schema>,
-    partition_keys: &[Expr],
-) -> SkewReport {
+/// Sample only charged input. If the build consumed it or scratch is unavailable,
+/// the repartition writer will still detect skew while hashing the replay.
+pub(super) fn sample_build_skew(batches: &[RowVector], params: &GraceJoinParams<'_>) -> SkewReport {
+    // Enough observations for both skew tests. Allow for hashes, the reservoir,
+    // and four frequency-table slots per distinct hash including spare capacity.
+    const ROWS: usize = 256;
+    const SCRATCH: usize = ROWS * (2 * size_of::<u64>() + 4 * size_of::<(u64, u32)>());
     let mut detector = SkewDetector::new();
-    if batches.is_empty() || partition_keys.is_empty() {
+    let keys = grace_partition_keys(params.join_type, &params.build_keys);
+    let pool = params.memory_pool.as_ref();
+    let mut scratch = MemoryReservation::new(pool.cloned(), "GraceJoinSkew");
+    let descriptors = keys
+        .len()
+        .saturating_add(params.build_schema.len())
+        .saturating_mul(size_of::<Vector>());
+    if batches.is_empty()
+        || keys.is_empty()
+        || scratch
+            .try_grow(SCRATCH.saturating_add(descriptors))
+            .is_err()
+    {
         return detector.report();
     }
-    let programs = KeyPrograms::new(partition_keys, build_schema);
-    let mut hash_buf = Vec::new();
+    let programs = KeyPrograms::new(keys, &params.build_schema).with_pool(pool);
+    let mut hashes = vec![0; ROWS];
     for batch in batches {
-        let n = batch.num_rows;
+        let n = batch.num_rows.min(ROWS - detector.total_rows());
         if n == 0 {
-            continue;
+            break;
         }
-        let Ok(key_vecs) = programs.eval(partition_keys, batch) else {
+        let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
+        let Ok(columns) = programs.eval(keys, &batch.slice(0, n)) else {
             break;
         };
-        hash_buf.clear();
-        hash_buf.resize(n, 0u64);
-        for (ki, kv) in key_vecs.iter().enumerate() {
-            goose_function::hash_key_column(kv, &mut hash_buf, ki, key_vecs.len());
+        for (i, column) in columns.iter().enumerate() {
+            goose_function::hash_key_column(column, &mut hashes[..n], i, columns.len());
         }
-        detector.observe_slice(&hash_buf);
+        detector.observe_slice(&hashes[..n]);
     }
     detector.report()
 }
@@ -236,8 +246,8 @@ pub fn execute_single_partition_with_facts(
                 match load_res.try_grow(bytes) {
                     Ok(()) => part_build.push(batch),
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
-                        part_build.push(batch);
-                        overflow_next_idx = Some(idx + 1);
+                        // Replay the refused frame without retaining it uncharged.
+                        overflow_next_idx = Some(idx);
                         break;
                     }
                     Err(err) => return Err(err),
@@ -294,19 +304,7 @@ pub fn execute_single_partition_with_facts(
                     return Ok(Some((Some(build_reader), Some(probe_reader))));
                 }
                 let observed = crate::memory_pool::estimate_batches_bytes(&part_build);
-                // Inspect key-hash skew (Chao1 / max_key_freq) before rewriting to disk.
-                let skew_report = if !part_build.is_empty() {
-                    sample_build_skew(&part_build, &params.build_schema, &params.build_keys)
-                } else {
-                    // Build consumed `part_build` before failing; sample first frames directly.
-                    let mut sample_batches = Vec::new();
-                    for idx in 0..build_reader.num_batches().min(4) {
-                        if let Ok(b) = build_reader.read_batch(idx) {
-                            sample_batches.push(b);
-                        }
-                    }
-                    sample_build_skew(&sample_batches, &params.build_schema, &params.build_keys)
-                };
+                let skew_report = sample_build_skew(&part_build, params);
                 match skew_report.decide(depth, observed, params.memory_pool.as_deref(), None) {
                     SkewDecision::ChunkedFallback(_) => {
                         part_build.clear();

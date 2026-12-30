@@ -176,7 +176,7 @@ fn can_use_streaming_ordered_agg(
             HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
         )
         && req.input.ordered_for_group_by(&req.group_exprs)
-        && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_bounded())
+        && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_constrained())
             || (!req.schema.has_variable_width_fields()
                 && req.aggr_exprs.iter().all(|e| {
                     matches!(e, Expr::Aggregate { func, distinct: false, .. }
@@ -616,7 +616,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
                 && ctx
                     .memory_pool
                     .as_ref()
-                    .is_none_or(|p| !p.is_bounded() || ctx.spill_runtime.is_some())
+                    .is_none_or(|p| !p.is_constrained() || ctx.spill_runtime.is_some())
         }) && let Some(order) = fd.rank_order(&agg_exec.output_schema, order, &slots)
         {
             out_batches = rank_before_recovery(

@@ -48,7 +48,6 @@ use crate::operators::hash_join::spill::Emit;
 use crate::operators::hash_join::spill::GraceJoinParams;
 use crate::operators::hash_join::spill::JoinPartition;
 use crate::operators::hash_join::spill::ensure_subquery_spill_supported;
-use crate::operators::hash_join::spill::grace_partition_keys;
 use crate::operators::hash_join::spill::partition_scratch;
 use crate::operators::hash_join::spill::unpooled_chunk_bytes;
 use crate::operators::subquery_join::BuildDomainFacts;
@@ -464,8 +463,8 @@ pub(super) fn execute_subquery_partition(
                 match load_res.try_grow(bytes) {
                     Ok(()) => part_build.push(batch),
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
-                        part_build.push(batch);
-                        overflow_next_idx = Some(idx + 1);
+                        // Replay the refused frame without retaining it uncharged.
+                        overflow_next_idx = Some(idx);
                         break;
                     }
                     Err(err) => return Err(err),
@@ -499,19 +498,8 @@ pub(super) fn execute_subquery_partition(
                 if parallel {
                     return Ok(Some((Some(build_reader), Some(probe_reader))));
                 }
-                let part_keys = grace_partition_keys(params.join_type, &params.build_keys);
                 let observed = crate::memory_pool::estimate_batches_bytes(&part_build);
-                let skew_report = if !part_build.is_empty() {
-                    sample_build_skew(&part_build, &params.build_schema, part_keys)
-                } else {
-                    let mut sample_batches = Vec::new();
-                    for idx in 0..build_reader.num_batches().min(4) {
-                        if let Ok(b) = build_reader.read_batch(idx) {
-                            sample_batches.push(b);
-                        }
-                    }
-                    sample_build_skew(&sample_batches, &params.build_schema, part_keys)
-                };
+                let skew_report = sample_build_skew(&part_build, params);
                 match skew_report.decide(depth, observed, params.memory_pool.as_deref(), None) {
                     SkewDecision::ChunkedFallback(_) => {
                         part_build.clear();
