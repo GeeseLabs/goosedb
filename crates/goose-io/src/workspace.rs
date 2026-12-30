@@ -21,9 +21,19 @@
 //! `goose-io`'s `IoError`, `GlobalContext`, `TrustPosture`, `LocationPolicy`,
 //! and optional `schemars` schema surfaces.
 
+pub mod auth;
 mod auth_spec;
+pub mod aws_credentials;
 mod codec;
 mod composition;
+pub mod credentials;
+pub(crate) mod delegation;
+pub mod execution_log;
+pub mod governance;
+pub mod grant;
+pub mod mounts;
+pub mod policy;
+pub mod secrets;
 mod shared_bridge;
 mod tooling;
 mod validate;

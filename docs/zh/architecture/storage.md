@@ -42,6 +42,13 @@ GooseDB 把全部文件、对象存储、Catalog、缓存、凭据与 I/O 准入
 
 ## 代码入口与延伸阅读
 
-- `crates/goose-io/src/`：`workspace/`、`secrets.rs`、`mounts.rs`、`parquet_reader.rs`、`iceberg/`、`goose_db.rs`、`format_spi.rs`、`caching.rs`、`io_scheduler.rs`
+`crates/goose-io/src/` 按职责划分为六大子系统（另含顶层 `lib.rs` 与 `global.rs`）：
+
+- `crates/goose-io/src/workspace/`（`workspace.rs`、`auth.rs`、`secrets.rs`、`credentials.rs`、`aws_credentials.rs`、`delegation.rs`、`mounts.rs`、`policy.rs`、`grant.rs`、`governance.rs`）：Goosefile、信任姿态、懒加载挂载与凭据管理。
+- `crates/goose-io/src/store/`（`object_store.rs`、`opendal_store.rs`、`http_client.rs`、`local_io.rs`、`pread.rs`、`uring.rs`、`location.rs`、`io_scheduler.rs`）：对象存储传输、本地直读/`io_uring` 与 `HostIoScheduler`。
+- `crates/goose-io/src/cache/`（`caching.rs`、`cached_reader.rs`、`decoded_cache.rs`）：两级 `cache2` 对象缓存与已解码元数据/字典缓存。
+- `crates/goose-io/src/format/`（`table_source.rs`、`format_spi.rs`、`dataset_layout.rs`、`glob_hive.rs`、`parquet_reader.rs`、`parquet_writer.rs`、`avro_source.rs`、`text_source.rs`、`arrow_ffi.rs`、`arrow_ipc.rs`）：多格式读写器、Arrow 互操作与自定义 `FormatDriver` SPI。
+- `crates/goose-io/src/lakehouse/`（`goose_db.rs`、`iceberg/`、`sink.rs`）：原生 `.goose` 存储集成、Iceberg v1–v3 读写/目录/压缩与原子 Sink 提交。
+- `crates/goose-io/src/exchange_spill/`（`spill.rs`、`shuffle_store.rs`、`storage_provider.rs`）：本地盘与分层对象存储落盘、分布式 Shuffle 存储与 `IoStorageProvider`。
 - 工程博客：[为什么预取反而让我们的查询变慢了](../blog/2026/prefetch.md)
 - **上一章：** [← 8. 内存与外部落盘](./memory.md) · **下一章：** [10. `.goose` 线协议 (EN) →](/architecture/goose-format-spec) · [11. 分布式执行 →](./distributed.md)

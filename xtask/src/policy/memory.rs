@@ -456,8 +456,8 @@ pub fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
 }
 
 pub fn is_spill_isolation_path(path: &str) -> bool {
-    path == "crates/goose-io/src/spill.rs"
-        || path.starts_with("crates/goose-io/src/spill/")
+    path == "crates/goose-io/src/exchange_spill/spill.rs"
+        || path.starts_with("crates/goose-io/src/exchange_spill/spill/")
         || path == "crates/goose-exec/src/memory_pool/spill_arbiter.rs"
 }
 
