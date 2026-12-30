@@ -138,3 +138,41 @@ fn deadlines_keep_nanosecond_precision_and_saturate_in_one_unit() {
     clock.advance_to(u64::MAX);
     assert_eq!(late.remaining_ms(), Some(0));
 }
+
+#[test]
+fn explicit_host_deadlines_ignore_ambient_clock_while_ambient_enter_follows_simulations() {
+    let explicit_clock = Arc::new(goose_ir::runtime::SimClock::new(10_000_000));
+    let explicit_host = GlobalContext::isolated()
+        .monotonic_clock(explicit_clock.clone())
+        .build();
+    let ambient_clock = Arc::new(goose_ir::runtime::SimClock::new(900_000_000));
+    let ambient_host = GlobalContext::isolated()
+        .monotonic_clock(ambient_clock)
+        .build();
+    let _ambient = ambient_host.enter();
+
+    let bound = QueryDeadline::after_ms_for_host(&explicit_host, Some(25));
+    {
+        let _guard = bound.enter_for_host(Arc::clone(&explicit_host));
+        assert_eq!(QueryDeadline::current().remaining_ms(), Some(25));
+        explicit_clock.advance_by(25_000_000);
+        assert_eq!(QueryDeadline::current().remaining_ms(), Some(0));
+    }
+
+    // Plain `enter()` and `replace()` leave the host unbound so sequential `SimRuntime` scopes
+    // are not shadowed by an earlier simulation's clock.
+    let sim1 = SimRuntime::from_seed(1);
+    let ctx1 = GlobalContext::isolated().simulation(sim1.clone()).build();
+    let _e1 = ctx1.enter();
+    sim1.advance_to(5_000_000);
+    let _d1 = QueryDeadline::after_ms(Some(10)).enter();
+
+    let sim2 = SimRuntime::from_seed(2);
+    let ctx2 = GlobalContext::isolated().simulation(sim2.clone()).build();
+    let _e2 = ctx2.enter();
+    sim2.advance_to(250_000);
+    let _d2 = QueryDeadline::after_ms(Some(1)).enter();
+    assert_eq!(QueryDeadline::current().remaining_ns(), Some(1_000_000));
+    let _d3 = QueryDeadline::after_ms(Some(2)).replace();
+    assert_eq!(QueryDeadline::current().remaining_ns(), Some(2_000_000));
+}

@@ -14,7 +14,7 @@
 
 //! Exclusive timing on a fragment service path. A parallel scope transfers
 //! observation to a single logical driver until its caller resumes.
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -140,8 +140,9 @@ impl Sample {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Clock {
+    host: Arc<crate::GlobalContext>,
     state: State,
     now_ns: fn() -> u64,
     started: u64,
@@ -149,16 +150,13 @@ struct Clock {
     cpu: Option<u64>,
     sample: Sample,
 }
-thread_local! {static CLOCK: Cell<Option<Clock>> = const { Cell::new(None) };}
+thread_local! {static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };}
 
-fn clock_cpu() -> Option<u64> {
-    crate::GlobalContext::current().thread_cpu_time_ns()
-}
 impl Clock {
     fn tick(&mut self, next: State) {
         let now = (self.now_ns)();
         let elapsed = now.saturating_sub(self.since);
-        let cpu = clock_cpu();
+        let cpu = self.host.thread_cpu_time_ns();
         match self.state {
             State::Running => {
                 let cpu_ns = self
@@ -179,21 +177,28 @@ impl Clock {
 pub struct Attempt(Option<Clock>, PhantomData<Rc<()>>);
 impl Attempt {
     pub fn begin(now_ns: fn() -> u64) -> Self {
+        Self::begin_for_host(crate::GlobalContext::current(), now_ns)
+    }
+
+    pub fn begin_for_host(host: Arc<crate::GlobalContext>, now_ns: fn() -> u64) -> Self {
         let now = now_ns();
+        let cpu = host.thread_cpu_time_ns();
         Self(
             CLOCK.replace(Some(Clock {
+                host,
                 state: State::Running,
                 now_ns,
                 started: now,
                 since: now,
-                cpu: clock_cpu(),
+                cpu,
                 sample: Sample::default(),
             })),
             PhantomData,
         )
     }
+
     pub fn finish(self) -> Sample {
-        let mut clock = CLOCK.get().expect("active attempt clock");
+        let mut clock = CLOCK.take().expect("active attempt clock");
         clock.tick(State::Running);
         clock.sample.worker_wall_ns = clock.since.saturating_sub(clock.started);
         clock.sample
@@ -201,7 +206,7 @@ impl Attempt {
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        CLOCK.set(self.0);
+        CLOCK.set(self.0.take());
     }
 }
 
@@ -210,7 +215,7 @@ impl Drop for Attempt {
 pub struct Interval(Option<State>, PhantomData<Rc<()>>);
 #[inline]
 pub fn wait(reason: Wait) -> Interval {
-    let prior = CLOCK.get().map(|mut c| {
+    let prior = CLOCK.take().map(|mut c| {
         let prior = c.state;
         c.tick(State::Waiting(reason));
         CLOCK.set(Some(c));
@@ -222,20 +227,21 @@ pub fn wait(reason: Wait) -> Interval {
 /// (e.g. `Wait::Spill` around a `pread` call).
 #[inline]
 pub fn wait_if_running(reason: Wait) -> Interval {
-    let prior = CLOCK.get().and_then(|mut c| {
-        if !matches!(c.state, State::Running) {
-            return None;
-        }
-        c.tick(State::Waiting(reason));
-        CLOCK.set(Some(c));
-        Some(State::Running)
+    let is_running = CLOCK.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|c| matches!(c.state, State::Running))
     });
-    Interval(prior, PhantomData)
+    if !is_running {
+        return Interval(None, PhantomData);
+    }
+    wait(reason)
 }
 impl Drop for Interval {
     #[inline]
     fn drop(&mut self) {
-        if let (Some(prior), Some(mut c)) = (self.0, CLOCK.get()) {
+        if let Some(prior) = self.0
+            && let Some(mut c) = CLOCK.take()
+        {
             c.tick(prior);
             CLOCK.set(Some(c));
         }
@@ -334,6 +340,7 @@ pub struct Fork {
 }
 
 pub struct Branch<'a> {
+    host: Option<&'a Arc<crate::GlobalContext>>,
     now: Option<fn() -> u64>,
     measured: Option<&'a Mutex<ScopeMeasurement>>,
 }
@@ -343,7 +350,9 @@ impl Fork {
             c.tick(c.state);
             c
         });
-        let measured = outer.map(|_| Arc::new(Mutex::new(ScopeMeasurement::default())));
+        let measured = outer
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(ScopeMeasurement::default())));
         Self {
             outer,
             drivers,
@@ -353,12 +362,13 @@ impl Fork {
     }
     pub fn branch(&self) -> Branch<'_> {
         Branch {
-            now: self.outer.map(|c| c.now_ns),
+            host: self.outer.as_ref().map(|c| &c.host),
+            now: self.outer.as_ref().map(|c| c.now_ns),
             measured: self.measured.as_deref(),
         }
     }
     pub fn handle(&self) -> Option<ScopeHandle> {
-        let now = self.outer.map(|c| c.now_ns)?;
+        let now = self.outer.as_ref().map(|c| c.now_ns)?;
         let measured = self.measured.as_ref().map(Arc::clone)?;
         Some(ScopeHandle { now, measured })
     }
@@ -386,10 +396,10 @@ impl Branch<'_> {
         if driver != 0 {
             return work();
         }
-        let (Some(now), Some(measured)) = (self.now, self.measured) else {
+        let (Some(host), Some(now), Some(measured)) = (self.host, self.now, self.measured) else {
             return work();
         };
-        let scope = Attempt::begin(now);
+        let scope = Attempt::begin_for_host(Arc::clone(host), now);
         let result = work();
         let durations = scope.finish();
         let mut total = measured.lock().unwrap_or_else(|p| p.into_inner());
@@ -410,7 +420,7 @@ impl Branch<'_> {
 }
 impl Drop for Fork {
     fn drop(&mut self) {
-        if let (Some(mut c), Some(measured)) = (self.outer, self.measured.as_ref()) {
+        if let (Some(mut c), Some(measured)) = (self.outer.take(), self.measured.as_ref()) {
             let drop_now = (c.now_ns)();
             let sums = measured.lock().unwrap_or_else(|p| p.into_inner());
             let mut sub = sums.sample(self.drivers);
@@ -440,7 +450,7 @@ impl Drop for Fork {
             drop(sums);
             c.sample.merge(sub);
             c.since = drop_now;
-            c.cpu = clock_cpu();
+            c.cpu = c.host.thread_cpu_time_ns();
             CLOCK.set(Some(c));
         }
     }
