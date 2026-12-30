@@ -15,9 +15,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::BenchReport;
-use super::MANIFEST_VERSION;
 use crate::BenchError;
+use crate::suite::BenchReport;
+use crate::suite::MANIFEST_VERSION;
 use crate::write_json_pretty;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

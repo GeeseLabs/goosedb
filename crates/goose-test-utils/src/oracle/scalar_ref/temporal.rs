@@ -16,9 +16,9 @@ use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 
-use super::Reference;
-use super::null;
 use crate::TestUtilError;
+use crate::oracle::scalar_ref::Reference;
+use crate::oracle::scalar_ref::null;
 
 const MICROS_PER_DAY: i128 = 86_400_000_000;
 /// Every 400-year Gregorian cycle has exactly 97 leap years.
@@ -144,7 +144,7 @@ fn date_overflow() -> exn::Exn<TestUtilError> {
     TestUtilError::overflow("Date or timestamp overflow").into()
 }
 
-pub(super) fn temporal_micros(value: &ScalarValue) -> Option<i128> {
+pub(crate) fn temporal_micros(value: &ScalarValue) -> Option<i128> {
     match value {
         ScalarValue::Date32(days) => Some(i128::from(*days) * MICROS_PER_DAY),
         ScalarValue::TimestampMicros(micros) => Some(i128::from(*micros)),
@@ -152,7 +152,7 @@ pub(super) fn temporal_micros(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-pub(super) fn split_micros(micros: i128) -> (i64, i128) {
+pub(crate) fn split_micros(micros: i128) -> (i64, i128) {
     // Timestamps and dates both span far fewer than 2^63 days.
     (
         micros.div_euclid(MICROS_PER_DAY) as i64,
@@ -198,7 +198,7 @@ fn unknown_unit(unit: &str) -> TestUtilError {
     TestUtilError::invalid_sql(format!("Unsupported temporal unit '{unit}'"))
 }
 
-pub(super) fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     use ScalarFunc::*;
     use ScalarValue::Date32;
     use ScalarValue::Int64;

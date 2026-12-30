@@ -29,7 +29,6 @@ use goose_vector::ScanAggStateKind;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::GooseMorselCursor;
 use crate::IoError;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
@@ -37,6 +36,7 @@ use crate::goose_db::paged::PageEntry;
 use crate::goose_db::paged::PageMinMax;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::scan::GoosePushedAggPlan;
+use crate::goose_db::scan::cursor::GooseMorselCursor;
 
 pub const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
 
@@ -92,7 +92,7 @@ impl Accumulator {
     }
 }
 
-pub(super) fn build_empty_pushed_agg_batch(
+pub(crate) fn build_empty_pushed_agg_batch(
     plan: &GoosePushedAggPlan,
 ) -> Result<RowVector, IoError> {
     let mut cols: Vec<Vector> = Vec::with_capacity(plan.partial_schema.len());
@@ -221,7 +221,7 @@ fn partial(op: &ScanAggOp, entry: &PageEntry) -> Option<(u64, Option<i128>)> {
     Some((n, Some(value)))
 }
 
-pub(super) fn needs_payload(plan: &GoosePushedAggPlan, col: usize, entry: &PageEntry) -> bool {
+pub(crate) fn needs_payload(plan: &GoosePushedAggPlan, col: usize, entry: &PageEntry) -> bool {
     plan.aggs.iter().any(|spec| match spec.op {
         ScanAggOp::CountStar => false,
         ScanAggOp::CountCol { output_slot }
@@ -281,7 +281,7 @@ struct PageAggInput<'a> {
 }
 
 impl GooseMorselCursor {
-    pub(super) fn compute_pushed_agg_batch(
+    pub(crate) fn compute_pushed_agg_batch(
         &mut self,
         payload_cols: &[usize],
     ) -> Result<RowVector, IoError> {

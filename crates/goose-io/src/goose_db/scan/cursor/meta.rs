@@ -24,14 +24,6 @@ use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::DecodedColMetaBytes;
-use super::FetchStep;
-use super::GooseMorselCursor;
-use super::MIN_CACHED_DICT_BYTES;
-use super::PendingAsyncRanges;
-use super::PlannedMetaFetch;
-use super::PrefetchedColData;
-use super::V2ColMeta;
 use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
@@ -47,6 +39,14 @@ use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::coalesce::CoalescePolicy;
 use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+use crate::goose_db::scan::cursor::DecodedColMetaBytes;
+use crate::goose_db::scan::cursor::FetchStep;
+use crate::goose_db::scan::cursor::GooseMorselCursor;
+use crate::goose_db::scan::cursor::MIN_CACHED_DICT_BYTES;
+use crate::goose_db::scan::cursor::PendingAsyncRanges;
+use crate::goose_db::scan::cursor::PlannedMetaFetch;
+use crate::goose_db::scan::cursor::PrefetchedColData;
+use crate::goose_db::scan::cursor::V2ColMeta;
 use crate::goose_db::scan::prefetch::MetaSlotKind;
 use crate::goose_db::scan::prefetch::MetaSlotSpec;
 use crate::goose_db::scan::prefetch::check_coalesce_whole_col;
@@ -61,7 +61,7 @@ use crate::object_store::CoalesceOptions;
 use crate::uring::ColumnRangeReq;
 
 impl GooseMorselCursor {
-    pub(super) fn register_page_layout(&mut self, index: &PageIndex) -> Result<(), IoError> {
+    pub(crate) fn register_page_layout(&mut self, index: &PageIndex) -> Result<(), IoError> {
         if self.page_row_starts.is_empty() {
             let mut row_cursor = 0usize;
             self.page_row_starts.reserve(index.pages.len());
@@ -91,7 +91,7 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn fetch_ranges(
+    pub(crate) fn fetch_ranges(
         &self,
         spans: &[(u64, usize)],
         split_morsel: bool,
@@ -206,7 +206,7 @@ impl GooseMorselCursor {
         }
     }
 
-    pub(super) fn plan_missing_col_metas(
+    pub(crate) fn plan_missing_col_metas(
         &mut self,
         target_cols: &[usize],
         allow_whole_coalesce: bool,
@@ -421,7 +421,7 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn apply_fetched_col_metas(
+    pub(crate) fn apply_fetched_col_metas(
         &mut self,
         target_cols: &[usize],
         slots: Vec<MetaSlotSpec>,
@@ -497,7 +497,7 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn init_surviving_pages(&mut self) -> Result<(), IoError> {
+    pub(crate) fn init_surviving_pages(&mut self) -> Result<(), IoError> {
         let page_count = self.page_row_starts.len();
         if page_count == 0 {
             self.active_pages.clear();
@@ -597,7 +597,7 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn apply_deletes_to_active_pages(&mut self) {
+    pub(crate) fn apply_deletes_to_active_pages(&mut self) {
         let Some(del_set) = self.morsel.delete_positions.clone() else {
             return;
         };

@@ -319,7 +319,7 @@ fn single_pred_always_true_page(
 
 /// Sound page-level certificate returning `true` when every row in `index.pages[page_idx]` is
 /// guaranteed to satisfy all `preds` from `PGI1` zone-map bounds alone (zero page data I/O).
-pub(in crate::goose_db) fn page_always_true_in_index(
+pub(crate) fn page_always_true_in_index(
     index: &PageIndex,
     page_idx: usize,
     data_type: &DataType,

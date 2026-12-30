@@ -19,10 +19,10 @@
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 
-use super::BenchConfig;
-use super::BenchReport;
-use super::run_benchmark;
 use crate::BenchError;
+use crate::suite::BenchConfig;
+use crate::suite::BenchReport;
+use crate::suite::run_benchmark;
 
 /// One workload that selected a fast path in the baseline run.
 #[derive(Debug, Clone)]

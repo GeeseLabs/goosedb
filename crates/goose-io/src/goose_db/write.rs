@@ -31,11 +31,11 @@ use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::ColumnSummaries;
-use super::catalog;
-use super::catalog::summarize_columns;
-use super::io_error;
 use crate::IoError;
+use crate::goose_db::ColumnSummaries;
+use crate::goose_db::catalog;
+use crate::goose_db::catalog::summarize_columns;
+use crate::goose_db::io_error;
 use crate::sink::SinkWriteMode;
 use crate::sink::new_run_id;
 
@@ -64,7 +64,7 @@ pub(crate) mod write_options_serde {
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(
-        value: &Option<super::GooseWriteOptions>,
+        value: &Option<crate::goose_db::GooseWriteOptions>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match value {
@@ -98,9 +98,9 @@ pub(crate) mod write_options_serde {
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<super::GooseWriteOptions>, D::Error> {
+    ) -> Result<Option<crate::goose_db::GooseWriteOptions>, D::Error> {
         <Option<WireWriteOptions> as serde::Deserialize>::deserialize(deserializer).map(|opt| {
-            opt.map(|wire| super::GooseWriteOptions {
+            opt.map(|wire| crate::goose_db::GooseWriteOptions {
                 profile: wire.profile,
                 column_options: wire
                     .column_options
@@ -108,7 +108,7 @@ pub(crate) mod write_options_serde {
                     .map(|(k, v)| {
                         (
                             k,
-                            super::GooseColumnWriteOptions {
+                            crate::goose_db::GooseColumnWriteOptions {
                                 encoding: v.encoding,
                                 compression: v.compression,
                             },

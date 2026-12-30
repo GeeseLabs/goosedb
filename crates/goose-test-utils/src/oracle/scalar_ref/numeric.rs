@@ -16,14 +16,14 @@ use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 
-use super::Reference;
-use super::integer;
-use super::integer_range;
-use super::integer_value;
-use super::null;
 use crate::TestUtilError;
+use crate::oracle::scalar_ref::Reference;
+use crate::oracle::scalar_ref::integer;
+use crate::oracle::scalar_ref::integer_range;
+use crate::oracle::scalar_ref::integer_value;
+use crate::oracle::scalar_ref::null;
 
-pub(super) fn numeric_unary(
+pub(crate) fn numeric_unary(
     func: ScalarFunc,
     values: &[ScalarValue],
     target: &DataType,
@@ -110,7 +110,7 @@ fn float_sign(x: f64) -> i32 {
     }
 }
 
-pub(super) fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     use ScalarFunc::*;
     if values.iter().any(ScalarValue::is_null) {
         return null(target);
@@ -139,7 +139,7 @@ pub(super) fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &Data
     Ok(Some(ScalarValue::Float64(result)))
 }
 
-pub(super) fn scalar_round(
+pub(crate) fn scalar_round(
     values: &[ScalarValue],
     target: &DataType,
 ) -> exn::Result<ScalarValue, TestUtilError> {

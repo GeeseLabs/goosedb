@@ -259,7 +259,7 @@ pub fn corpus() -> Vec<Vec<u8>> {
 }
 
 /// Nullable columns of the types the native file and wire chunk encoders specialize.
-pub(super) fn seed_batch(rows: usize) -> (Schema, RowVector) {
+pub(crate) fn seed_batch(rows: usize) -> (Schema, RowVector) {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("small", DataType::Int8, true),

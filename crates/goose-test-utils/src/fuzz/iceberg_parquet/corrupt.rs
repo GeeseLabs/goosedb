@@ -35,8 +35,8 @@ use goose_ir::runtime::SplitMix64;
 use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
 
-use super::generator::GeneratedParquetFile;
 use crate::fuzz::Mutator;
+use crate::fuzz::iceberg_parquet::generator::GeneratedParquetFile;
 
 const MAX_CORRUPT_MORSELS: usize = 16;
 const BOUNDARY_INJECTIONS: [&[u8]; 6] = [

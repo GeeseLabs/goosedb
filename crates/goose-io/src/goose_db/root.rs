@@ -28,12 +28,12 @@ use goose_format::file::GooseFileView;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::file::MIN_FILE_BYTES;
 
-use super::io_error;
 use crate::IoError;
 use crate::PreadFile;
 use crate::credentials::StorageCredentials;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
+use crate::goose_db::io_error;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
 use crate::object_store::ByteRange;
@@ -45,7 +45,7 @@ use crate::object_store::admitted_try_read_suffix;
 use crate::object_store::run_io;
 
 /// Default tail read window for 1-GET remote and local `.goose` opens (64 KiB).
-pub(super) const REMOTE_TAIL_BYTES: u64 = DEFAULT_TAIL_READ_BYTES;
+pub(crate) const REMOTE_TAIL_BYTES: u64 = DEFAULT_TAIL_READ_BYTES;
 
 fn with_location(error: exn::Exn<IoError>, key: &str) -> exn::Exn<IoError> {
     let mut detail = (*error).clone();
@@ -55,7 +55,7 @@ fn with_location(error: exn::Exn<IoError>, key: &str) -> exn::Exn<IoError> {
 
 /// Opens a local `.goose` v3 file using a single tail read (plus a 12-byte header check when the
 /// file is larger than [`REMOTE_TAIL_BYTES`]).
-pub(super) fn read_local_file_view(
+pub(crate) fn read_local_file_view(
     file: &PreadFile,
     len: u64,
 ) -> Result<Arc<GooseFileView>, IoError> {
@@ -83,7 +83,7 @@ pub(super) fn read_local_file_view(
 
 /// Opens a remote `.goose` v3 file with one suffix GET returning both object length and tail.
 /// Stores without suffix reads fall back to `file_len` + one tail range GET.
-pub(super) fn read_remote_file_view(
+pub(crate) fn read_remote_file_view(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> Result<Arc<GooseFileView>, IoError> {
@@ -100,7 +100,7 @@ pub(super) fn read_remote_file_view(
 }
 
 /// Opens a remote `.goose` v3 file of known length with one tail range GET and no HEAD request.
-pub(super) fn read_remote_file_view_with_len(
+pub(crate) fn read_remote_file_view_with_len(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     len: u64,
@@ -118,7 +118,7 @@ pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
 }
 
 /// Opens a remote `.goose` v3 file from a prefetched tail; see [`remote_tail_range`].
-pub(super) fn remote_file_view_from_tail(
+pub(crate) fn remote_file_view_from_tail(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     len: u64,
@@ -171,13 +171,13 @@ fn decode_remote_tail(
 }
 
 #[derive(Clone)]
-pub(super) enum LocationReader {
+pub(crate) enum LocationReader {
     Local(Arc<PreadFile>),
     Remote(Arc<dyn ObjectStore>),
 }
 
 impl LocationReader {
-    pub(super) fn open(
+    pub(crate) fn open(
         location: &str,
         credentials: StorageCredentials,
     ) -> Result<(Self, Option<u64>), IoError> {
@@ -194,7 +194,7 @@ impl LocationReader {
         }
     }
 
-    pub(super) fn open_local(path: &Path) -> Result<(Self, Option<u64>), IoError> {
+    pub(crate) fn open_local(path: &Path) -> Result<(Self, Option<u64>), IoError> {
         let meta = std::fs::metadata(path).map_err(io_error)?;
         if !meta.is_file() {
             exn::bail!(IoError::invalid_sql("Goose file must be a regular file"));
@@ -204,14 +204,14 @@ impl LocationReader {
         Ok((Self::Local(Arc::new(pread)), Some(len)))
     }
 
-    pub(super) fn as_local(&self) -> Option<&Arc<PreadFile>> {
+    pub(crate) fn as_local(&self) -> Option<&Arc<PreadFile>> {
         match self {
             Self::Local(file) => Some(file),
             Self::Remote(_) => None,
         }
     }
 
-    pub(super) fn read_file_view(
+    pub(crate) fn read_file_view(
         &self,
         key: &str,
         len: Option<u64>,
@@ -233,7 +233,7 @@ impl LocationReader {
     /// offset and footer checksum it observed. A cache hit still reads the trailer to verify
     /// that the file ends in the planned footer. A file that no longer ends in it
     /// fails with a CAS conflict, so every reader of one plan sees the same stripes.
-    pub(super) fn read_pinned_file_view(
+    pub(crate) fn read_pinned_file_view(
         &self,
         key: &str,
         len: u64,
@@ -298,7 +298,7 @@ impl LocationReader {
 
     /// Reads multiple byte ranges, coalescing ranges separated by <= `max_gap_bytes` into single
     /// I/O calls.
-    pub(super) fn read_ranges_coalesced_with_gap(
+    pub(crate) fn read_ranges_coalesced_with_gap(
         &self,
         key: &str,
         ranges: &[(u64, usize)],

@@ -15,9 +15,9 @@
 use goose_ir::Schema;
 use goose_test_utils::comparison::Comparison;
 
-use super::BenchReport;
-use super::BenchSuiteKind;
 use crate::BenchError;
+use crate::suite::BenchReport;
+use crate::suite::BenchSuiteKind;
 
 pub struct WorkloadDef<'a> {
     pub name: &'a str,
@@ -236,7 +236,7 @@ const fn sum_columns(workload: &'static str, columns: &'static [usize]) -> Float
 
 /// The tolerances of the suite a report ran: a built-in table, or those an external query
 /// suite manifest declares.
-pub(super) fn report_tolerances(report: &BenchReport) -> Vec<FloatTolerance<'_>> {
+pub(crate) fn report_tolerances(report: &BenchReport) -> Vec<FloatTolerance<'_>> {
     if let Some(suite) = &report.query_suite {
         suite.tolerances()
     } else if report.suite_kind.as_deref() == Some(BenchSuiteKind::Blindspot.as_str()) {
@@ -246,7 +246,7 @@ pub(super) fn report_tolerances(report: &BenchReport) -> Vec<FloatTolerance<'_>>
     }
 }
 
-pub(super) fn tolerance_for<'a>(
+pub(crate) fn tolerance_for<'a>(
     tolerances: &'a [FloatTolerance<'a>],
     workload: &str,
 ) -> Option<&'a FloatTolerance<'a>> {
@@ -254,7 +254,7 @@ pub(super) fn tolerance_for<'a>(
 }
 
 /// Rejects a tolerance that names an unknown or repeated workload, no column, or no bound.
-pub(super) fn validate_tolerances(
+pub(crate) fn validate_tolerances(
     workloads: &[WorkloadDef<'_>],
     tolerances: &[FloatTolerance<'_>],
 ) -> exn::Result<(), BenchError> {
@@ -284,7 +284,7 @@ pub(super) fn validate_tolerances(
 }
 
 /// Marks the result columns a tolerance bounds, after checking that each holds floats.
-pub(super) fn bounded_columns(
+pub(crate) fn bounded_columns(
     workload: &str,
     schema: &Schema,
     tolerance: Option<&FloatTolerance<'_>>,

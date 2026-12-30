@@ -22,11 +22,11 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilderExt;
 
-use super::compare_order_keys;
-use super::expr::eval_expr;
 use crate::TestUtilError;
+use crate::oracle::compare_order_keys;
+use crate::oracle::expr::eval_expr;
 
-pub(super) fn eval_oracle_agg(
+pub(crate) fn eval_oracle_agg(
     ctx: &SessionContext,
     expr: &Expr,
     schema: &Schema,

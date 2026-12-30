@@ -17,10 +17,10 @@ use std::cmp::Ordering;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
-use super::Reference;
-use super::integer;
-use super::null;
-use super::temporal::temporal_micros;
+use crate::oracle::scalar_ref::Reference;
+use crate::oracle::scalar_ref::integer;
+use crate::oracle::scalar_ref::null;
+use crate::oracle::scalar_ref::temporal::temporal_micros;
 
 /// SQL ordering of two values: NaN equals NaN and sorts above every number, and `-0.0` equals
 /// `0.0`. Integers and decimals compare exactly with each other and with floats, except that
@@ -107,7 +107,7 @@ fn float_order(x: f64, y: f64) -> Ordering {
     }
 }
 
-pub(super) fn null_if(values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn null_if(values: &[ScalarValue], target: &DataType) -> Reference {
     let [a, b] = values else {
         return Ok(None);
     };
@@ -136,7 +136,7 @@ pub(super) fn null_if(values: &[ScalarValue], target: &DataType) -> Reference {
 
 /// GREATEST and LEAST skip NULLs. Among equal extremes, GREATEST keeps the last argument and
 /// LEAST the first, which is observable for `-0.0` and `0.0`.
-pub(super) fn extreme(greatest: bool, values: &[ScalarValue], target: &DataType) -> Reference {
+pub(crate) fn extreme(greatest: bool, values: &[ScalarValue], target: &DataType) -> Reference {
     let mut best: Option<&ScalarValue> = None;
     for value in values.iter().filter(|v| !v.is_null()) {
         best = Some(match best {

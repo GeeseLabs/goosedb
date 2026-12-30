@@ -33,9 +33,9 @@ use goose_ir::ScalarValue;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use serde::Serialize;
 
-use super::Args;
-use super::IoBenchMode;
-use super::queries::SSB_QUERIES;
+use crate::Args;
+use crate::IoBenchMode;
+use crate::queries::SSB_QUERIES;
 
 #[derive(Serialize)]
 struct ObjectStoreModeStats {
@@ -154,7 +154,7 @@ fn run_single_mode(
     ))
 }
 
-pub(super) fn run_object_store_sim_benchmark(
+pub(crate) fn run_object_store_sim_benchmark(
     args: &Args,
     paths: &SsbPaths,
     cfg: &ExecutionConfig,

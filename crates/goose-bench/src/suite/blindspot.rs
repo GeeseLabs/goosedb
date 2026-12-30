@@ -34,10 +34,10 @@ use goose_test_utils::fixtures::SplitMixRng;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::WorkloadDef;
-use super::dataset::load_matching_manifest;
-use super::dataset::save_manifest;
 use crate::BenchError;
+use crate::suite::WorkloadDef;
+use crate::suite::dataset::load_matching_manifest;
+use crate::suite::dataset::save_manifest;
 
 const BLINDSPOT_MANIFEST_VERSION: u32 = 1;
 /// Base UTC timestamp: `2025-01-01 00:00:00` in microseconds since Unix epoch.

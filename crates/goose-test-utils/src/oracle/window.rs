@@ -21,10 +21,10 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
-use super::aggregate::eval_oracle_agg;
-use super::compare_order_keys;
-use super::expr::eval_expr;
 use crate::TestUtilError;
+use crate::oracle::aggregate::eval_oracle_agg;
+use crate::oracle::compare_order_keys;
+use crate::oracle::expr::eval_expr;
 
 // Every finite binary64 has at most 309 integer and 1074 fractional decimal
 // digits. Fixed precision therefore gives its exact expansion, including subnormals.
@@ -164,7 +164,7 @@ fn range_cmp(
     )
 }
 
-pub(super) fn oracle_windows(
+pub(crate) fn oracle_windows(
     ctx: &SessionContext,
     rows: Vec<Vec<ScalarValue>>,
     schema: &Schema,

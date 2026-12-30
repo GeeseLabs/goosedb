@@ -19,8 +19,8 @@ use std::ops::RangeInclusive;
 
 use goose_ir::GlobalContext;
 
-use super::FailureReport;
-use super::Scenario;
+use crate::dst::FailureReport;
+use crate::dst::Scenario;
 
 /// An environment setting that `goose-dst` cannot run.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub fn run(options: &Options) -> Result<Vec<String>, (Vec<String>, Box<FailureRe
     let mut lines = Vec::new();
     for seed in options.seeds.clone() {
         for &scenario in &options.scenarios {
-            match super::run(seed, scenario) {
+            match crate::dst::run(seed, scenario) {
                 Ok(report) => lines.push(report.to_string()),
                 Err(failure) => return Err((lines, failure)),
             }

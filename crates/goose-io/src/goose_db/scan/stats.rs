@@ -16,10 +16,10 @@ use goose_ir::ScalarValue;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 
-use super::CachedNdv;
-use super::GooseTableSource;
-use super::SortedStripeBounds;
-use super::scalar_to_ordered_i128;
+use crate::goose_db::scan::CachedNdv;
+use crate::goose_db::scan::GooseTableSource;
+use crate::goose_db::scan::SortedStripeBounds;
+use crate::goose_db::scan::scalar_to_ordered_i128;
 use crate::goose_db::schema::TableHll;
 use crate::goose_db::stripe::DistinctCount;
 
@@ -223,7 +223,7 @@ impl GooseTableSource {
             .as_ref()
     }
 
-    pub(super) fn cached_ndv(&self, index: usize) -> Option<CachedNdv> {
+    pub(crate) fn cached_ndv(&self, index: usize) -> Option<CachedNdv> {
         *self
             .ndv_cache
             .get(index)?

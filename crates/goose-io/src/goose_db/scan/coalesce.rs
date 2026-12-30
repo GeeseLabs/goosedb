@@ -44,7 +44,7 @@ impl CoalescePolicy {
         }
     }
 
-    pub(in crate::goose_db) fn local_nvme(split_morsel: bool) -> Self {
+    pub(crate) fn local_nvme(split_morsel: bool) -> Self {
         let gap = if split_morsel { 16 << 10 } else { 64 << 10 };
         Self {
             max_gap_bytes: gap,
@@ -207,7 +207,7 @@ impl CoalescedReadPlan {
     }
 
     #[inline]
-    pub(in crate::goose_db) fn total_physical_bytes(&self) -> u64 {
+    pub(crate) fn total_physical_bytes(&self) -> u64 {
         self.total_physical
     }
 

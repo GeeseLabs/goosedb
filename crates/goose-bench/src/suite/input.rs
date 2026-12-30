@@ -23,32 +23,32 @@ use goose_test_utils::Comparison;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::FloatTolerance;
 use crate::BenchError;
+use crate::suite::FloatTolerance;
 
 /// An immutable input revision, its nominal size, and the SQL evaluated against it.
 /// Local paths are relative to the manifest. Iceberg tables must pin a snapshot for execution.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySuite {
-    pub(super) dataset: String,
-    pub(super) input_rows: usize,
-    pub(super) input_bytes: u64,
+    pub(crate) dataset: String,
+    pub(crate) input_rows: usize,
+    pub(crate) input_bytes: u64,
     memory_limit_bytes: usize,
     tables: BTreeMap<String, Table>,
-    pub(super) queries: BTreeMap<String, String>,
+    pub(crate) queries: BTreeMap<String, String>,
     /// Bounds on float result columns whose values depend on parallel reduction order, by
     /// query name. Every other column must reproduce exactly.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) float_tolerances: BTreeMap<String, ManifestTolerance>,
+    pub(crate) float_tolerances: BTreeMap<String, ManifestTolerance>,
 }
 
 /// One query's bounded float columns: exactly one of `ulp` or `relative`, and the reason the
 /// result depends on evaluation order.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ManifestTolerance {
-    pub(super) columns: Vec<usize>,
+pub(crate) struct ManifestTolerance {
+    pub(crate) columns: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ulp: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ pub(super) struct ManifestTolerance {
 const MANIFEST_TOLERANCE: &str = "declared by the query suite manifest";
 
 impl ManifestTolerance {
-    pub(super) fn comparison(&self) -> Comparison {
+    pub(crate) fn comparison(&self) -> Comparison {
         match (self.ulp, self.relative) {
             (Some(max), None) => Comparison::Ulp {
                 max,
@@ -115,7 +115,7 @@ enum Table {
 }
 
 impl QuerySuite {
-    pub(super) fn tolerances(&self) -> Vec<FloatTolerance<'_>> {
+    pub(crate) fn tolerances(&self) -> Vec<FloatTolerance<'_>> {
         self.float_tolerances
             .iter()
             .map(|(name, tolerance)| FloatTolerance {
@@ -126,7 +126,7 @@ impl QuerySuite {
             .collect()
     }
 
-    pub(super) fn load(path: &Path) -> exn::Result<(Self, PathBuf), BenchError> {
+    pub(crate) fn load(path: &Path) -> exn::Result<(Self, PathBuf), BenchError> {
         let data = std::fs::read(path)
             .map_err(|e| BenchError::internal(format!("Read {}: {e}", path.display())))?;
         let suite: Self = serde_json::from_slice(&data).map_err(|e| {
@@ -209,7 +209,7 @@ impl QuerySuite {
         Ok((suite, root.to_owned()))
     }
 
-    pub(super) fn context(
+    pub(crate) fn context(
         &self,
         root: &Path,
         scratch: &Path,

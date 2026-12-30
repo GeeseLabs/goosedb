@@ -34,8 +34,8 @@ use goose_vector::Vector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::MANIFEST_VERSION;
 use crate::BenchError;
+use crate::suite::MANIFEST_VERSION;
 use crate::write_json_pretty;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ pub struct DatasetManifest {
 
 /// Returns the cached dataset's `total_bytes` if `manifest_path` and every file in
 /// `required_files` exist and match `(version, seed, rows, row_group_size)`.
-pub(super) fn load_matching_manifest(
+pub(crate) fn load_matching_manifest(
     manifest_path: &Path,
     required_files: &[&Path],
     version: u32,
@@ -66,7 +66,7 @@ pub(super) fn load_matching_manifest(
         .then_some(m.total_bytes)
 }
 
-pub(super) fn save_manifest(
+pub(crate) fn save_manifest(
     manifest_path: &Path,
     files: &[&Path],
     version: u32,
@@ -407,7 +407,7 @@ pub fn generate_or_load_dataset(
     })
 }
 
-pub(super) fn build_context(
+pub(crate) fn build_context(
     dataset: &BenchDataset,
     threads: usize,
     spill_dir: Option<&Path>,

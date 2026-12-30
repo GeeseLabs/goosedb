@@ -697,7 +697,7 @@ where
     Ok(())
 }
 
-pub(super) fn ensure_ssb_dataset(
+pub(crate) fn ensure_ssb_dataset(
     data_dir: &Path,
     sf: usize,
     row_group_size: usize,

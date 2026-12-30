@@ -22,27 +22,27 @@ use goose_dataframe::SessionContext;
 use goose_io::IcebergTableSource;
 use serde::Serialize;
 
-use super::extract_count_and_sum;
-use super::rows_from_sql_output;
+use crate::extract_count_and_sum;
+use crate::rows_from_sql_output;
 
 #[derive(Debug, Serialize)]
-pub(super) struct WorkloadBReport {
-    pub(super) ctas_ms: f64,
-    pub(super) insert_append_ms: f64,
-    pub(super) iceberg_format_version: u8,
-    pub(super) snap1_id: i64,
-    pub(super) snap2_id: i64,
-    pub(super) next_row_id: i64,
-    pub(super) rows_1993: i64,
-    pub(super) revenue_1993: i64,
-    pub(super) rows_combined: i64,
-    pub(super) revenue_combined: i64,
-    pub(super) time_travel_snap1_exact: bool,
-    pub(super) v2_compat_format_version: u8,
-    pub(super) v2_compat_exact: bool,
+pub(crate) struct WorkloadBReport {
+    pub(crate) ctas_ms: f64,
+    pub(crate) insert_append_ms: f64,
+    pub(crate) iceberg_format_version: u8,
+    pub(crate) snap1_id: i64,
+    pub(crate) snap2_id: i64,
+    pub(crate) next_row_id: i64,
+    pub(crate) rows_1993: i64,
+    pub(crate) revenue_1993: i64,
+    pub(crate) rows_combined: i64,
+    pub(crate) revenue_combined: i64,
+    pub(crate) time_travel_snap1_exact: bool,
+    pub(crate) v2_compat_format_version: u8,
+    pub(crate) v2_compat_exact: bool,
 }
 
-pub(super) fn run_workload_b(
+pub(crate) fn run_workload_b(
     ctx: &mut SessionContext,
     base_out: &Path,
 ) -> exn::Result<WorkloadBReport, BenchError> {
