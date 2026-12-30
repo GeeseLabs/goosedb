@@ -868,6 +868,30 @@ fn partition_summaries_report_nan_outside_bounds() {
     assert_eq!(station.lower_bound, Some(3i64.to_le_bytes().to_vec()));
     assert_eq!(station.upper_bound, Some(7i64.to_le_bytes().to_vec()));
 
+    let mut floats = schema.clone();
+    floats.fields[1].field_type = "float".into();
+    for zeros in [[0.0, -0.0], [-0.0, 0.0]] {
+        let entries = zeros.map(|v| {
+            data_entry(&[
+                ("reading", Some(ScalarValue::Float64(v))),
+                ("station", Some(ScalarValue::Float32(v as f32))),
+            ])
+        });
+        let bounds = compute_partition_summaries(&floats, Some(&spec), &entries)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bounds[0].lower_bound,
+            Some((-0.0f64).to_le_bytes().to_vec())
+        );
+        assert_eq!(bounds[0].upper_bound, Some(0.0f64.to_le_bytes().to_vec()));
+        assert_eq!(
+            bounds[1].lower_bound,
+            Some((-0.0f32).to_le_bytes().to_vec())
+        );
+        assert_eq!(bounds[1].upper_bound, Some(0.0f32.to_le_bytes().to_vec()));
+    }
+
     let only_nan = [data_entry(&[(
         "reading",
         Some(ScalarValue::Float32(f32::NAN)),
@@ -1209,7 +1233,7 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
         initial_default: None,
         write_default: None,
     };
-    let prior = IcebergSchema {
+    let mut prior = IcebergSchema {
         identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
@@ -1218,6 +1242,8 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
             field(2, "payload", nested),
         ],
     };
+    prior.fields[0].initial_default = Some(1.into());
+    prior.fields[0].write_default = Some(2.into());
     let metadata = new_empty_metadata(
         2,
         path_to_file_uri(&table_dir).unwrap(),
@@ -1322,6 +1348,8 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
 
     let (_, _, committed) = load_existing_metadata_version(&table_dir).unwrap().unwrap();
     let current = committed.current_schema().unwrap();
+    assert_eq!(current.fields[0].initial_default, Some(1.into()));
+    assert_eq!(current.fields[0].write_default, Some(2.into()));
     let fields: Vec<_> = current
         .fields
         .iter()

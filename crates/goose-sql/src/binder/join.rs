@@ -400,20 +400,41 @@ impl SqlBinder<'_> {
                         .map_err(|err| err.into_sql_error().with_span(span))?;
                     let l_expr = col_with_id(lc.id, None, &lc.ir_name, lc.data_type.clone());
                     let r_expr = col_with_id(rc.id, None, &rc.ir_name, rc.data_type.clone());
-                    let common =
-                        DataType::super_type(&lc.data_type, &rc.data_type).ok_or_else(|| {
-                            SqlError::type_mismatch(format!(
-                                "Incompatible USING column '{}' types: {} and {}",
-                                col_name.value, lc.data_type, rc.data_type
-                            ))
-                        })?;
-                    // The merged column needs a common display type. Match on the same
-                    // operands as ON before applying any potentially lossy projection.
-                    using.push((
-                        lc.orig_name,
-                        goose_function::check::coerce_to(l_expr.clone(), &common),
-                        goose_function::check::coerce_to(r_expr.clone(), &common),
-                    ));
+                    if !matches!(join_type, JoinType::LeftAnti | JoinType::LeftSemi) {
+                        let ir_span = crate::error::IntoIrSpan::into_ir_span(span);
+                        let is_float_exact_numeric_pair = |a: &DataType, b: &DataType| {
+                            (matches!(a, DataType::Float32 | DataType::Float64)
+                                && (b.is_integer() || matches!(b, DataType::Decimal(..))))
+                                || (matches!(b, DataType::Float32 | DataType::Float64)
+                                    && (a.is_integer() || matches!(a, DataType::Decimal(..))))
+                        };
+                        // The merged column needs a common display type. Match on the same
+                        // exact operands as ON before applying any potentially lossy projection
+                        // (including exact integer/decimal vs float USING joins).
+                        let common = if is_float_exact_numeric_pair(&lc.data_type, &rc.data_type) {
+                            DataType::Float64
+                        } else {
+                            goose_function::common_type::common_type(
+                                &[
+                                    goose_function::common_type::TypeInput::typed(
+                                        lc.data_type.clone(),
+                                        None,
+                                    ),
+                                    goose_function::common_type::TypeInput::typed(
+                                        rc.data_type.clone(),
+                                        ir_span,
+                                    ),
+                                ],
+                                &format!("USING column '{}'", col_name.value),
+                            )
+                            .map_err(SqlError::from_function)?
+                        };
+                        using.push((
+                            lc.orig_name,
+                            goose_function::check::coerce_to(l_expr.clone(), &common),
+                            goose_function::check::coerce_to(r_expr.clone(), &common),
+                        ));
+                    }
                     on.push(
                         goose_function::check::comparison_operands(l_expr, r_expr, BinaryOp::Eq)
                             .map_err(SqlError::from_function)?,

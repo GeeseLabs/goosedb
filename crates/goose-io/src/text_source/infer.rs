@@ -251,7 +251,16 @@ pub(super) fn infer_schema_from_sample(
             let mut document = super::document::DocumentRecords::new(sample, json_document);
             let mut bytes = Vec::new();
             let objects: Box<dyn Iterator<Item = exn::Result<JsonObject, IoError>>> =
-                if json_document {
+                if json_document || options.skip_leading_records > 0 {
+                    for _ in 0..options.skip_leading_records {
+                        if !document.next(
+                            &mut bytes,
+                            crate::text_stream::MAX_TEXT_RECORD_BYTES,
+                            truncated,
+                        )? {
+                            break;
+                        }
+                    }
                     Box::new(std::iter::from_fn(|| {
                         loop {
                             match document.next(
@@ -562,8 +571,12 @@ pub fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
         DataType::Int32 | DataType::UInt32 => 9,
         DataType::Int64 | DataType::UInt64 => 18,
         DataType::Float32 | DataType::Float64 => {
+            // All magnitudes with at most 38 (or 308) decimal digits are finite.
+            // Wider spellings need the same rounded conversion as projected fields.
+            let limit = if *dt == DataType::Float32 { 38 } else { 308 };
             let mut dot = false;
-            return !digits.is_empty()
+            return digits.len() <= limit
+                && !digits.is_empty()
                 && digits != b"."
                 && digits.iter().all(|&b| {
                     b.is_ascii_digit() || (b == b'.' && !std::mem::replace(&mut dot, true))
@@ -651,11 +664,7 @@ pub fn json_word(
     let text = || serde_json::from_str::<JsonText<'_>>(raw).ok().map(|t| t.0);
     let word = match dt {
         DataType::Binary => text().and_then(|s| hex_word(&s, binary)),
-        DataType::Decimal(..) if !raw.starts_with('"') => {
-            serde_json::from_str::<serde_json::Number>(raw)
-                .ok()
-                .and_then(|n| temporal_or_decimal(&n.to_string(), dt))
-        }
+        DataType::Decimal(..) if !raw.starts_with('"') => temporal_or_decimal(raw, dt),
         DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(..) => {
             text().and_then(|s| temporal_or_decimal(s.trim(), dt))
         }

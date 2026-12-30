@@ -15,18 +15,15 @@
 //! High-level object listing, conditional writes, deletion, and S3 multipart cleanup
 //! for [`super::OpenDalObjectStore`].
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures_core::Stream as _;
 use goose_ir::ErrorCode;
 use opendal::Operator;
-use parking_lot::Mutex;
 use reqsign_core::SignRequest;
 
 use super::DEFAULT_OP_TIMEOUT;
@@ -50,35 +47,23 @@ use super::uri::redact_uri;
 use super::uri::remote_uri_from_key;
 use crate::IoError;
 use crate::credentials::ScopedGrant;
+use crate::global::S3CasProbeKey;
+use crate::global::S3CasProbeOutcome;
 use crate::object_store::ObjectStore;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 
-/// Bounded in-process cache size for S3 conditional-write probe outcomes.
+/// Bounded runtime cache size for S3 conditional-write probe outcomes.
 const MAX_S3_CAS_PROBE_CACHE_ENTRIES: usize = 1024;
 const PROBE_INVALID_ETAG: &str = "\"goose-invalid-etag-probe\"";
 const PROBE_INVALID_ETAG_ALT: &str = "\"goose-invalid-etag-probe-alt\"";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct S3CasProbeKey {
-    endpoint: String,
-    bucket: String,
-    catalog_root: String,
-}
-
-#[derive(Debug, Clone)]
-enum S3CasProbeOutcome {
-    Supported,
-    Unsupported(String),
-}
-
-fn s3_cas_probe_cache() -> &'static Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>> {
-    static CACHE: OnceLock<Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_s3_cas_probe_outcome(key: S3CasProbeKey, outcome: S3CasProbeOutcome) {
-    let mut cache = s3_cas_probe_cache().lock();
+fn cache_s3_cas_probe_outcome(
+    io: &crate::global::IoGlobalServices,
+    key: S3CasProbeKey,
+    outcome: S3CasProbeOutcome,
+) {
+    let mut cache = io.s3_probes.lock();
     if cache.len() >= MAX_S3_CAS_PROBE_CACHE_ENTRIES && !cache.contains_key(&key) {
         cache.clear();
     }
@@ -841,7 +826,8 @@ impl OpenDalObjectStore {
             bucket,
             catalog_root: normalized_root.clone(),
         };
-        if let Some(cached) = s3_cas_probe_cache().lock().get(&cache_key).cloned() {
+        let io = crate::IoGlobalContext::current().services.clone();
+        if let Some(cached) = io.s3_probes.lock().get(&cache_key).cloned() {
             return match cached {
                 S3CasProbeOutcome::Supported => Ok(()),
                 S3CasProbeOutcome::Unsupported(msg) => Err(IoError::invalid_sql(msg).into()),
@@ -865,7 +851,7 @@ impl OpenDalObjectStore {
                  refusing writable zero-catalog S3 CAS",
                 redact_uri(&normalized_root)
             );
-            cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
+            cache_s3_cas_probe_outcome(&io, cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
             exn::bail!(IoError::invalid_sql(msg));
         }
 
@@ -925,7 +911,11 @@ impl OpenDalObjectStore {
                      S3 CAS to prevent silent lost updates",
                     redact_uri(&normalized_root)
                 );
-                cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
+                cache_s3_cas_probe_outcome(
+                    &io,
+                    cache_key,
+                    S3CasProbeOutcome::Unsupported(msg.clone()),
+                );
                 exn::bail!(IoError::invalid_sql(msg));
             }
             Err(err) => return Err(err),
@@ -942,6 +932,7 @@ impl OpenDalObjectStore {
                         redact_uri(&normalized_root)
                     );
                     cache_s3_cas_probe_outcome(
+                        &io,
                         cache_key,
                         S3CasProbeOutcome::Unsupported(msg.clone()),
                     );
@@ -951,7 +942,7 @@ impl OpenDalObjectStore {
             }
         }
 
-        cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Supported);
+        cache_s3_cas_probe_outcome(&io, cache_key, S3CasProbeOutcome::Supported);
         Ok(())
     }
 

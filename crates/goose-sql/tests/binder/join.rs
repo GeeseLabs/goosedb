@@ -373,7 +373,7 @@ fn invalid_join_constraints_report_stable_errors() {
         (
             "SELECT * FROM t JOIN (SELECT TRUE AS a) s USING (a)",
             ErrorCode::TypeMismatch,
-            "Incompatible USING column 'a' types",
+            "Incompatible types in USING column 'a'",
         ),
         (
             "SELECT * FROM t JOIN u ON MAX(t.a) = u.k",

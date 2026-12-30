@@ -98,7 +98,10 @@ impl<'a> Component<'a> {
                 ..
             } => {
                 // Moving the membership changes which rows reach the other predicates.
-                if !condition.as_ref().is_none_or(Expr::is_infallible) {
+                if !condition
+                    .as_ref()
+                    .is_none_or(|e| e.is_infallible() && e.is_deterministic())
+                {
                     return None;
                 }
                 self.collect(left)?;

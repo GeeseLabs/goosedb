@@ -25,7 +25,6 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -58,11 +57,23 @@ const MAX_POOLED_ALIGNED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIRECT_SEEN_ENTRIES: usize = 1024;
 const CANCEL_USER_DATA: u64 = u64::MAX;
 
-/// Set once `io_uring` is known to be permanently unusable in this process, so later
-/// checkouts return `None` without issuing another failing `io_uring_setup`.
-static URING_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-static RING_POOL: OnceLock<Mutex<Vec<LocalUring>>> = OnceLock::new();
-static DIRECT_SEEN: OnceLock<Mutex<DirectSeenTracker>> = OnceLock::new();
+pub(crate) struct LinuxUringPool {
+    idle: Mutex<Vec<LocalUring>>,
+    limit: usize,
+    direct_seen: Mutex<DirectSeenTracker>,
+    unavailable: AtomicBool,
+}
+
+impl LinuxUringPool {
+    pub(crate) fn new(cores: usize) -> Self {
+        Self {
+            idle: Mutex::default(),
+            limit: cores.clamp(4, 256),
+            direct_seen: Mutex::default(),
+            unavailable: AtomicBool::new(false),
+        }
+    }
+}
 
 #[derive(Default)]
 struct DirectSeenTracker {
@@ -93,10 +104,6 @@ impl DirectSeenTracker {
     }
 }
 
-fn direct_seen() -> &'static Mutex<DirectSeenTracker> {
-    DIRECT_SEEN.get_or_init(|| Mutex::new(DirectSeenTracker::default()))
-}
-
 fn direct_cache_warm_budget_bytes() -> u64 {
     goose_ir::GlobalContext::current()
         .memory_capacity_bytes()
@@ -106,19 +113,21 @@ fn direct_cache_warm_budget_bytes() -> u64 {
 /// Resolves the final automatic I/O strategy for a probed file.
 ///
 /// First-time cold scans use `O_DIRECT` so single-shot cold-cache scans avoid
-/// page-cache churn and double copies. If a later scan in the same process sees
+/// page-cache churn and double copies. If a later scan on the same host sees
 /// the same file still cold and the file fits within one quarter of host RAM,
 /// promote it to buffered `io_uring` so repeated interactive queries populate
 /// the OS page cache instead of re-reading from disk on every run.
 fn resolve_auto_strategy(fid: (u64, u64), file_len: u64, probed: FileIoStrategy) -> FileIoStrategy {
+    let io = crate::IoGlobalContext::current();
+    let tracker = &io.services.rings.direct_seen;
     match probed {
         FileIoStrategy::BypassToPread => {
-            direct_seen().lock().remove(fid);
+            tracker.lock().remove(fid);
             FileIoStrategy::BypassToPread
         }
         FileIoStrategy::DirectUring => {
             let budget = direct_cache_warm_budget_bytes();
-            let mut seen = direct_seen().lock();
+            let mut seen = tracker.lock();
             if seen.contains(fid) {
                 if file_len <= budget {
                     FileIoStrategy::BufferedUring
@@ -135,19 +144,13 @@ fn resolve_auto_strategy(fid: (u64, u64), file_len: u64, probed: FileIoStrategy)
 }
 
 /// Whether an earlier `io_uring_setup` or opcode probe proved `io_uring` unusable for the
-/// rest of the process. Local scans then read through `PreadFile`.
+/// rest of this runtime. Local scans then read through `PreadFile`.
 pub fn uring_unavailable() -> bool {
-    URING_UNAVAILABLE.load(Ordering::Relaxed)
-}
-
-fn ring_pool() -> &'static Mutex<Vec<LocalUring>> {
-    RING_POOL.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn max_pooled_rings() -> usize {
-    goose_ir::GlobalContext::current()
-        .available_parallelism()
-        .clamp(4, 256)
+    crate::IoGlobalContext::current()
+        .services
+        .rings
+        .unavailable
+        .load(Ordering::Relaxed)
 }
 
 fn align_down_u64(v: u64, align: u64) -> u64 {
@@ -562,13 +565,11 @@ const _: () = {
 
 impl LocalUring {
     fn try_new(
+        pool: &LinuxUringPool,
         mode: LocalIoMode,
         shared_strategy_cache: Option<ScanStrategyCache>,
     ) -> Option<Self> {
-        if mode == LocalIoMode::Pread {
-            return None;
-        }
-        if uring_unavailable() {
+        if pool.unavailable.load(Ordering::Relaxed) {
             return None;
         }
         match IoUring::new(RING_ENTRIES) {
@@ -578,7 +579,7 @@ impl LocalUring {
                     && probe.is_supported(opcode::Read::CODE)
                     && probe.is_supported(opcode::AsyncCancel::CODE);
                 if !supported {
-                    URING_UNAVAILABLE.store(true, Ordering::Relaxed);
+                    pool.unavailable.store(true, Ordering::Relaxed);
                     log::debug!(
                         "io_uring lacks Read/AsyncCancel opcode support; falling back to PreadFile"
                     );
@@ -603,14 +604,14 @@ impl LocalUring {
                 })
             }
             Err(err) => {
-                // Only permanent capability/policy denials disable io_uring process-wide.
+                // Only permanent capability/policy denials disable io_uring for this runtime.
                 // Transient `ENOMEM` (e.g. `RLIMIT_MEMLOCK` pressure under high concurrency)
                 // falls back to `PreadFile` for this acquisition without poisoning later ones.
                 if err
                     .raw_os_error()
                     .is_some_and(is_permanent_uring_unavailable_errno)
                 {
-                    URING_UNAVAILABLE.store(true, Ordering::Relaxed);
+                    pool.unavailable.store(true, Ordering::Relaxed);
                 }
                 log::debug!("io_uring unavailable ({err}); falling back to PreadFile");
                 None
@@ -1445,8 +1446,9 @@ impl Drop for LocalUring {
     }
 }
 
-/// Checkout guard returning a [`LocalUring`] to the bounded process pool on drop.
+/// Checkout guard returning a [`LocalUring`] to the originating pool on drop.
 pub struct PooledUring {
+    pool: Arc<LinuxUringPool>,
     inner: Option<LocalUring>,
 }
 
@@ -1469,11 +1471,18 @@ impl PooledUring {
         if mode == LocalIoMode::Pread {
             return None;
         }
-        if let Some(mut ring) = ring_pool().lock().pop() {
+        let pool = crate::IoGlobalContext::current().services.rings.clone();
+        let idle = pool.idle.lock().pop();
+        let ring = if let Some(mut ring) = idle {
             ring.reset_for_checkout(mode, shared_strategy_cache);
-            return Some(Self { inner: Some(ring) });
-        }
-        LocalUring::try_new(mode, shared_strategy_cache).map(|ring| Self { inner: Some(ring) })
+            ring
+        } else {
+            LocalUring::try_new(&pool, mode, shared_strategy_cache)?
+        };
+        Some(Self {
+            pool,
+            inner: Some(ring),
+        })
     }
 
     pub fn should_use_uring(&mut self, file: &PreadFile, first_offset: u64) -> bool {
@@ -1533,8 +1542,8 @@ impl Drop for PooledUring {
             if !ring.poisoned && ring.in_flight == 0 {
                 ring.strategy_cache.clear();
                 ring.shared_strategy_cache = None;
-                let mut pool = ring_pool().lock();
-                if pool.len() < max_pooled_rings() {
+                let mut pool = self.pool.idle.lock();
+                if pool.len() < self.pool.limit {
                     pool.push(ring);
                 }
             }

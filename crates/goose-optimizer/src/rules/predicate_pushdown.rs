@@ -44,6 +44,7 @@ use crate::OptimizerRule;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::SafeCtes;
 use crate::algebra::derive_node_props;
+use crate::algebra::expr_is_structurally_infallible;
 use crate::algebra::join_exprs_safe;
 use crate::algebra::node_is_infallible;
 use crate::algebra::node_is_infallible_with_schemas;
@@ -833,7 +834,7 @@ fn push_node(
                 || !if allow_inverse {
                     expr_is_infallible(p, Some(&ls.merge(&rs)))
                 } else {
-                    p.is_infallible()
+                    expr_is_structurally_infallible(p)
                 }
             {
                 drop((ls, rs));

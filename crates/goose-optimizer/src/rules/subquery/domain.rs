@@ -445,6 +445,36 @@ impl Rewrite {
         *outer = LogicalPlan::CteRef { id, schema };
     }
 
+    /// Share an optimizer-synthesized 3VL permission-guard CTE with explicit
+    /// [`goose_ir::PERMISSION_CTE_ID_BIT`] provenance so execution short-circuiting never relies
+    /// on user-forgeable column names or structural heuristics.
+    pub(crate) fn share_permission_outer(&mut self, outer: &mut LogicalPlan) {
+        if let LogicalPlan::CteRef { id, .. } = outer
+            && goose_ir::is_permission_cte_id(*id)
+            && self
+                .lifted_ctes
+                .iter()
+                .any(|cte| cte.id == *id && cte.materialized)
+        {
+            return;
+        }
+        let mut raw = self.cte_ids.len() as u64;
+        let id = loop {
+            let candidate = goose_ir::tag_permission_cte_id(raw);
+            if self.cte_ids.insert(candidate) {
+                break candidate;
+            }
+            raw += 1;
+        };
+        let schema = outer.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id,
+            plan: outer.take(),
+        });
+        *outer = LogicalPlan::CteRef { id, schema };
+    }
+
     pub(super) fn pull_for_outer(
         &mut self,
         outer: &mut LogicalPlan,

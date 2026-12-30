@@ -43,6 +43,7 @@ pub use infallibility::TEST_SAFETY_FALLBACK_NODES;
 pub(crate) use infallibility::derive_node_props;
 pub(crate) use infallibility::derive_node_props_with_output_schema;
 pub(crate) use infallibility::expr_is_infallible_folded;
+pub(crate) use infallibility::expr_is_structurally_infallible;
 pub(crate) use infallibility::expr_with_subqueries_infallible;
 pub(crate) use infallibility::is_guaranteed_single_row;
 pub(crate) use infallibility::join_exprs_safe;

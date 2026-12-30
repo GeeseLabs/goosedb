@@ -46,6 +46,7 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::reject_nanosecond_fields;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::compute_parquet_footer_stats_from_metadata;
 
@@ -96,6 +97,7 @@ pub(super) fn rewrite_files(
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
+    reject_nanosecond_fields(&ctx.active_schema.fields)?;
     let execution = ctx.execution;
     let limit = execution
         .parallel

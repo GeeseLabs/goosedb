@@ -37,8 +37,6 @@ use super::super::JoinKeys;
 use super::super::JoinProbeScratch;
 use super::super::ProbeSpec;
 use super::super::assemble::projected_batch;
-#[cfg(feature = "test-utils")]
-use super::LEVEL2_IN_MEMORY_JOINS;
 use super::check_cancelled;
 /// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
 /// memory capacity is available.
@@ -348,7 +346,9 @@ pub fn execute_single_partition_with_facts(
             drop(build_reader);
             #[cfg(feature = "test-utils")]
             if depth >= 1 {
-                LEVEL2_IN_MEMORY_JOINS.fetch_add(1, Ordering::Relaxed);
+                crate::ExecGlobalContext::current()
+                    .level2_in_memory_joins
+                    .fetch_add(1, Ordering::Relaxed);
             }
             params.probe_partition(&table, probe_reader, out_batches)?;
             Ok(None)

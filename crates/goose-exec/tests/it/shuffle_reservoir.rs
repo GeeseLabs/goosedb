@@ -52,6 +52,9 @@ use goose_exec::distributed::shuffle_reservoir::export_shuffle_trace_jsonl;
 use goose_exec::distributed::transport::send_rpc;
 use goose_exec::engine::ExchangeBatchStream;
 use goose_exec::error::ExecError;
+use goose_exec::pool::MorselThreadPool;
+use goose_io::IoGlobalContext;
+use goose_io::object_store::io_runtime;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -82,6 +85,35 @@ use goose_vector::encode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use crate::common::make_batch;
+
+#[test]
+fn instances_share_runtime_pools_and_keep_separate_accounting() {
+    let root = || {
+        GlobalContext::isolated()
+            .independent_runtime()
+            .parallelism(2)
+            .build()
+    };
+    let host = root();
+    let _entered = host.enter();
+    let io = IoGlobalContext::current();
+    let exec = ExecGlobalContext::current();
+    let runtime = io_runtime();
+    let pool = MorselThreadPool::global();
+    for (child, shared) in [(host.fork_instance(), true), (root(), false)] {
+        let _child = child.enter();
+        assert_eq!(Arc::ptr_eq(&pool, &MorselThreadPool::global()), shared);
+        assert_eq!(Arc::ptr_eq(&runtime, &io_runtime()), shared);
+        assert!(!Arc::ptr_eq(&io, &IoGlobalContext::current()));
+        assert!(!Arc::ptr_eq(&exec, &ExecGlobalContext::current()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        ExecGlobalContext::current().spawn_background_reconcile(move || {
+            tx.send(GlobalContext::current()).unwrap();
+        });
+        let observed = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(Arc::ptr_eq(&child, &observed));
+    }
+}
 
 fn i64_batch(col0: &[i64], col1: &[i64]) -> RowVector {
     let schema = Schema::new(vec![

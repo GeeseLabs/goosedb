@@ -52,7 +52,7 @@ pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
-    let seq = crate::IoGlobalContext::next_run_sequence();
+    let seq = goose_ir::GlobalContext::next_opaque_id();
     let nanos = goose_ir::GlobalContext::current()
         .now_system_time()
         .duration_since(UNIX_EPOCH)
@@ -108,7 +108,12 @@ pub(crate) fn validate_staging_dir_location(
                 .map(|(_, inventory)| inventory.clone())
         });
         if let Some(current) = current
-            && let Some(baseline) = BASELINES.lock().get(dir).cloned()
+            && let Some(baseline) = crate::IoGlobalContext::current()
+                .services
+                .baselines
+                .lock()
+                .get(dir)
+                .cloned()
             && baseline? != current
         {
             exn::bail!(IoError::cas_conflict(format!(
@@ -358,7 +363,12 @@ pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
         && let Ok(target) = crate::absolute_local_path(&location)
     {
         let version = directory_inventory(&target).map_err(|e| (*e).clone());
-        BASELINES.lock().entry(stage.clone()).or_insert(version);
+        crate::IoGlobalContext::current()
+            .services
+            .baselines
+            .lock()
+            .entry(stage.clone())
+            .or_insert(version);
     }
     stage
 }
@@ -367,8 +377,7 @@ pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
 // allocation is infallible, so defer a failed snapshot to overwrite commit.
 type Inventory = BTreeMap<PathBuf, (u64, u64)>;
 type DirectoryVersion = Result<Arc<Inventory>, IoError>;
-static BASELINES: parking_lot::Mutex<BTreeMap<PathBuf, DirectoryVersion>> =
-    parking_lot::Mutex::new(BTreeMap::new());
+pub(crate) type Baselines = parking_lot::Mutex<BTreeMap<PathBuf, DirectoryVersion>>;
 
 fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
     let mut files = Inventory::new();
@@ -411,7 +420,11 @@ fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
 
 /// Best-effort cleanup of a temporary staging directory.
 pub fn cleanup_staging_dir(staging_dir: &Path) {
-    BASELINES.lock().remove(staging_dir);
+    crate::IoGlobalContext::current()
+        .services
+        .baselines
+        .lock()
+        .remove(staging_dir);
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(staging_dir);
     }

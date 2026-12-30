@@ -392,3 +392,85 @@ fn deep_pipeline_pivot_unpivot_lateral_unnest_and_correlation_composition() {
         );
     }
 }
+
+#[test]
+fn using_natural_join_and_unpivot_use_exact_common_type() {
+    // Int64 + Float64 in USING / NATURAL JOIN preserves exact ON comparison while projecting
+    // a merged Float64 display column; SEMI / ANTI joins keep the left BIGINT column unchanged.
+    let using_float = bind_plan(
+        "SELECT k FROM (VALUES (9007199254740993::BIGINT)) l(k)
+         JOIN (VALUES (9007199254740993.0::DOUBLE)) r(k) USING (k)",
+    );
+    assert_eq!(
+        using_float.schema().field(0).data_type,
+        goose_ir::DataType::Float64
+    );
+
+    let semi_float = bind_plan(
+        "SELECT k FROM (VALUES (9007199254740993::BIGINT)) l(k)
+         SEMI JOIN (VALUES (9007199254740993.0::DOUBLE)) r(k) USING (k)",
+    );
+    assert_eq!(
+        semi_float.schema().field(0).data_type,
+        goose_ir::DataType::Int64
+    );
+
+    // Incompatible USING types still fail with canonical common_type error.
+    let using_str_err = bind_err(
+        "SELECT k FROM (VALUES (1::BIGINT)) l(k)
+         JOIN (VALUES ('x'::VARCHAR)) r(k) USING (k)",
+    );
+    assert!(
+        using_str_err.contains("Incompatible types in USING column 'k'"),
+        "expected common_type rejection for USING(Int64, Utf8), got: {using_str_err}"
+    );
+
+    // Int64 + Decimal(10, 2) widens losslessly to Decimal(21, 2) in USING.
+    let using_dec = bind_plan(
+        "SELECT k FROM (VALUES (9007199254740993::BIGINT)) l(k)
+         JOIN (VALUES (1.25::DECIMAL(10, 2))) r(k) USING (k)",
+    );
+    assert_eq!(
+        using_dec.schema().field(0).data_type,
+        goose_ir::DataType::Decimal(21, 2)
+    );
+
+    // UNPIVOT also uses common_type: rejects lossy Int64+Float64 and incompatible Int64+Utf8,
+    // while widening Int64+Decimal(10, 2) losslessly to Decimal(21, 2).
+    let unpivot_float_err = bind_err(
+        "SELECT * FROM (SELECT 9007199254740993::BIGINT AS a, 1.5::DOUBLE AS b) s
+         UNPIVOT (val FOR col IN (a, b))",
+    );
+    assert!(
+        unpivot_float_err.contains("Incompatible types in UNPIVOT"),
+        "expected common_type rejection for UNPIVOT(Int64, Float64), got: {unpivot_float_err}"
+    );
+
+    let unpivot_str_err = bind_err(
+        "SELECT * FROM (SELECT 1::BIGINT AS a, 'x'::VARCHAR AS b) s
+         UNPIVOT (val FOR col IN (a, b))",
+    );
+    assert!(
+        unpivot_str_err.contains("Incompatible types in UNPIVOT"),
+        "expected common_type rejection for UNPIVOT(Int64, Utf8), got: {unpivot_str_err}"
+    );
+
+    let unpivot_dec = bind_plan(
+        "SELECT * FROM (SELECT 9007199254740993::BIGINT AS a, 1.25::DECIMAL(10, 2) AS b) s
+         UNPIVOT (val FOR col IN (a, b))",
+    );
+    assert_eq!(
+        unpivot_dec.schema().field(1).data_type,
+        goose_ir::DataType::Decimal(21, 2)
+    );
+
+    // Explicit cast literal (`1::BIGINT`) preserves BIGINT in UNPIVOT instead of narrowing to INT.
+    let unpivot_explicit_bigint = bind_plan(
+        "SELECT * FROM (SELECT 1::INT AS a) s
+         UNPIVOT (val FOR col IN (a, 1::BIGINT AS b))",
+    );
+    assert_eq!(
+        unpivot_explicit_bigint.schema().field(1).data_type,
+        goose_ir::DataType::Int64
+    );
+}
