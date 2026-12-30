@@ -292,13 +292,13 @@ impl SessionContext {
         {
             return self.sink_origin(name).unwrap_or(SinkOrigin::Explicit);
         }
-        let Some((mount, _, _)) = self.runtime_mount_for_table(name) else {
+        let Some(mounted) = self.runtime_mount_for_table(name) else {
             return SinkOrigin::Explicit;
         };
-        if mount.kind != goose_io::mounts::MountKind::Directory {
+        if mounted.mount.kind != goose_io::mounts::MountKind::Directory {
             return SinkOrigin::Explicit;
         }
-        SinkOrigin::Mounted(mount.alias.clone())
+        SinkOrigin::Mounted(mounted.mount.alias.clone())
     }
 
     pub(crate) fn refresh_iceberg_table(
@@ -403,9 +403,10 @@ impl SessionContext {
         if self.registered_source(name).is_some() {
             return Ok(None);
         }
-        let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
+        let Some(mounted) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
+        let mount = mounted.mount;
         mount
             .check_caller(self.caller.as_ref())
             .map_err(DataFrameError::from_io)?;
@@ -420,7 +421,7 @@ impl SessionContext {
             if purge { "and purged " } else { "" }
         );
         if let Some(location) = self
-            .catalog_mutation(name, mount, namespace, table, Some(purge))
+            .catalog_mutation(name, &mounted, Some(purge))
             .map_err(DataFrameError::from_io)?
         {
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
@@ -437,11 +438,17 @@ impl SessionContext {
                 credentials,
             )
             .map_err(DataFrameError::from_io)?;
-            let id = crate::context::runtime::directory_table_id(namespace, table);
-            let Some(entry) = catalog
-                .load_table_entry(&id.namespace, &id.name)
-                .map_err(DataFrameError::from_io)?
-            else {
+            let mut found = None;
+            for id in mounted.read_table_ids() {
+                if let Some(entry) = catalog
+                    .load_table_entry(&id.namespace, &id.name)
+                    .map_err(DataFrameError::from_io)?
+                {
+                    found = Some((id, entry));
+                    break;
+                }
+            }
+            let Some((id, entry)) = found else {
                 return Ok(None);
             };
             let table_loc = match entry {
@@ -498,7 +505,12 @@ impl SessionContext {
             return Ok(None);
         }
         let resolved = self
-            .inspect_mount_table(&mount.alias, namespace, table, name)
+            .inspect_mount_table_parts(
+                &mount.alias,
+                mounted.namespace.as_deref(),
+                &mounted.table,
+                name,
+            )
             .map_err(DataFrameError::from_io)?;
         let Some(resolved) = resolved else {
             return Ok(None);

@@ -330,7 +330,7 @@ impl SessionContext {
                 .is_some_and(|old| goose_io::same_storage_location(old, location))
         };
         let current: Option<Arc<dyn TableSource>> = match self.runtime.name_parts(name) {
-            Some((mount, _, _)) if mount.kind == goose_io::mounts::MountKind::IcebergRest => {
+            Some(mounted) if mounted.mount.kind == goose_io::mounts::MountKind::IcebergRest => {
                 match self.mounted_iceberg_metadata_location(name)? {
                     Some((location, _)) if matches(&location) => Some(cached.clone()),
                     Some((location, credentials)) => Some(Arc::new(
@@ -339,18 +339,21 @@ impl SessionContext {
                     None => None,
                 }
             }
-            Some((mount, namespace, table))
-                if mount.kind == goose_io::mounts::MountKind::Iceberg =>
-            {
+            Some(mounted) if mounted.mount.kind == goose_io::mounts::MountKind::Iceberg => {
+                let mount = mounted.mount;
                 let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     self.mount_credentials(mount, &mount.source)?,
                 )?;
-                let id = crate::context::runtime::directory_table_id(namespace, table);
-                catalog
-                    .load_table(&id.namespace, &id.name)?
-                    .filter(|loaded| matches(&loaded.pointer.metadata_location))
-                    .map(|_| cached.clone())
+                let mut matched = None;
+                for id in mounted.read_table_ids() {
+                    if let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? {
+                        matched =
+                            matches(&loaded.pointer.metadata_location).then(|| cached.clone());
+                        break;
+                    }
+                }
+                matched
             }
             _ => Some(self.adhoc_reader(name, cached.clone())?),
         };

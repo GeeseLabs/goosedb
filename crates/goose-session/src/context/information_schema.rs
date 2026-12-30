@@ -60,11 +60,11 @@ impl BuiltinMetadataSchema {
 /// prevents any user mount aliased with those names from shadowing built-in metadata views while
 /// still allowing 3-part `<mount>.<namespace>.<table>` references against such a mount.
 pub fn builtin_metadata_schema(name: &str) -> Option<BuiltinMetadataSchema> {
-    if name.contains(['/', '\\', ':']) {
+    let rel = goose_ir::RelationRef::parse(name)?;
+    let [schema, table] = rel.parts() else {
         return None;
-    }
-    let (schema, table) = name.split_once('.')?;
-    if table.is_empty() || table.contains('.') {
+    };
+    if table.is_empty() {
         return None;
     }
     if schema.eq_ignore_ascii_case("information_schema") {

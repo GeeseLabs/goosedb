@@ -303,7 +303,7 @@ impl SessionContext {
         let mut partition_by = Vec::new();
         let catalog_destination = self
             .runtime_mount_for_table(name)
-            .is_some_and(|(mount, _, _)| mount.is_iceberg_catalog());
+            .is_some_and(|mounted| mounted.mount.is_iceberg_catalog());
         let (location, format) = if temporary {
             (format!("memory://{name}"), SinkFormat::Memory)
         } else if (requested_location.is_none() || catalog_destination)

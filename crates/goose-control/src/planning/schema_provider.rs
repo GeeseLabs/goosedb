@@ -365,20 +365,34 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         default_to_session: bool,
     ) -> exn::Result<(Option<String>, Option<String>), goose_sql::SqlError> {
         let runtime = self.session.runtime_context();
-        let target = catalog.or_else(|| runtime.database());
-        if let Some(mount) = target.and_then(|alias| runtime.mounts().resolve(alias)) {
-            self.control
-                .check_resource(
-                    self.session,
-                    &mount.alias,
-                    Some(&mount.alias),
-                    &mount.source,
-                    TableAccess::Show,
-                )
-                .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        if let Some(alias) = catalog {
+            if let Some(mount) = runtime.mounts().resolve(alias) {
+                self.control
+                    .check_resource(
+                        self.session,
+                        &mount.alias,
+                        Some(&mount.alias),
+                        &mount.source,
+                        TableAccess::Show,
+                    )
+                    .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+            }
+            return self.session.resolve_show_scope_for_control(
+                Some(alias),
+                schema,
+                default_to_session,
+            );
+        }
+        if !default_to_session {
+            return Ok((None, None));
+        }
+        if let Some(alias) = runtime.database()
+            && !self.control.may_show_catalog_in(&runtime, alias)
+        {
+            return Ok((Some("memory".to_owned()), None));
         }
         self.session
-            .resolve_show_scope_for_control(catalog, schema, default_to_session)
+            .resolve_show_scope_for_control(None, schema, true)
     }
 
     fn relation_identity(
