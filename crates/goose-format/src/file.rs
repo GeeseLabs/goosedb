@@ -271,7 +271,6 @@ impl FileTrailer {
 /// Recomputes checksums on a mutated image. Keep the outer repair even when the footer
 /// cannot describe the pages, so malformed archives still reach the reader.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn reseal_trailer_checksums(image: &[u8]) -> Option<Vec<u8>> {
     if (image.len() as u64) < MIN_FILE_BYTES {
         return None;
@@ -474,7 +473,6 @@ impl GooseFileView {
     /// Opens and validates a `.goose` file from an in-memory byte slice, checking both the
     /// front header and the tail trailer + footer.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn open_bytes(bytes: &[u8]) -> Result<Self, IoError> {
         FileHeader::decode(bytes)?;
         let len = bytes.len() as u64;
@@ -564,7 +562,6 @@ impl GooseFileView {
     /// Reconstructs a validated [`GooseFileView`] from an uncompressed `rkyv` footer payload
     /// bounded by `data_end`.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, IoError> {
         if bytes.is_empty() || bytes.len() > MAX_FOOTER_BYTES {
             exn::bail!(IoError::data_corruption(
@@ -735,14 +732,12 @@ impl GooseFileView {
     }
 
     /// Raw validated uncompressed `rkyv` footer buffer backing this view.
-    #[doc(hidden)]
     pub fn raw_footer_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Validated zero-copy reference to the archived footer payload.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn archived_footer(&self) -> &ArchivedGooseFileFooter {
         self.archived()
     }

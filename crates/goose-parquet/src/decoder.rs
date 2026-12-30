@@ -68,7 +68,6 @@ mod internal_types {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     pub const MAX_NATIVE_PAGE_BYTES: usize = super::MAX_NATIVE_PAGE_BYTES;
     pub use super::MorselWindow;

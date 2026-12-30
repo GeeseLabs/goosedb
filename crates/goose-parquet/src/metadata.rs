@@ -421,7 +421,6 @@ pub fn row_group_rows(meta: &RowGroupMetaData) -> exn::Result<usize, IoError> {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use goose_ir::DataType;
     use goose_ir::ScalarValue;

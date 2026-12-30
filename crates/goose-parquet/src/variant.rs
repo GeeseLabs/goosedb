@@ -21,7 +21,6 @@ mod legacy;
 mod nested_projection;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use arrow_array::Array;
     use goose_vector::IoError;

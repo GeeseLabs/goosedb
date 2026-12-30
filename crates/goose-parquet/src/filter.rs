@@ -17,7 +17,6 @@ mod predicate;
 mod shifted;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     pub use super::predicate::ColumnPredicate;
     pub use super::predicate::column_predicate;

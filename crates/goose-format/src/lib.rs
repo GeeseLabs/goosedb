@@ -45,7 +45,6 @@ fn io_error(e: io::Error) -> IoError {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use bytes::Bytes;
     use exn::Result;
@@ -61,6 +60,7 @@ pub mod test_utils {
     pub use crate::encoding::ColumnCodec;
     pub use crate::encoding::DEFAULT_ZSTD_LEVEL;
     pub use crate::encoding::EncodingChoice;
+    pub use crate::file::footer_record::ArchivedGooseFileFooter;
     pub use crate::file::footer_record::GooseFileFooter;
     pub use crate::file::reseal_trailer_checksums;
     pub use crate::paged::test_utils::FL_BLOCK;
