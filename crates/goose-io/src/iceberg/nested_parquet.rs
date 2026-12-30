@@ -94,6 +94,30 @@ fn parse_bool_member(ty: &Value, key: &str, default: bool) -> bool {
     ty.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
+pub(crate) const VARIANT_EXTENSION: &str = "parquet.variant";
+
+pub(crate) fn variant_field(name: &str, nullable: bool) -> ArrowField {
+    let children = ["metadata", "value"]
+        .map(|name| Arc::new(ArrowField::new(name, ArrowDataType::Binary, false)));
+    let mut field = ArrowField::new(name, ArrowDataType::Struct(children.into()), nullable);
+    field
+        .metadata_mut()
+        .insert(ARROW_EXTENSION_NAME_KEY, VARIANT_EXTENSION);
+    field
+}
+
+fn is_variant(field: &ArrowField) -> bool {
+    field
+        .metadata()
+        .get(ARROW_EXTENSION_NAME_KEY)
+        .is_some_and(|s| s == VARIANT_EXTENSION)
+}
+
+// Only typed containers and scalar columns interpret a JSON null as SQL NULL.
+fn slot<'a>(field: &ArrowField, value: VariantRef<'a>) -> Option<VariantRef<'a>> {
+    (!value.is_json_null() || is_variant(field)).then_some(value)
+}
+
 fn with_field_id(mut field: ArrowField, id: i32) -> ArrowField {
     field
         .metadata_mut()
@@ -130,10 +154,7 @@ fn iceberg_type_to_arrow_field(
             "time" => ArrowDataType::Time64(TimeUnit::Microsecond),
             "timestamp" => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
             "timestamptz" => ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            "variant" => {
-                ext = Some("arrow.json");
-                ArrowDataType::Utf8
-            }
+            "variant" => return Ok(with_field_id(variant_field(name, nullable), id)),
             d if d.starts_with("decimal(") && d.ends_with(')') => {
                 let DataType::Decimal(p, s) = iceberg_type_to_ir(ty)? else {
                     unreachable!("decimal parses to DataType::Decimal");
@@ -398,7 +419,7 @@ pub(crate) fn variant_vector_to_arrow_array(
             values.push(None);
         } else {
             let v = slice.as_variant(arena);
-            values.push((!v.is_json_null()).then_some(v));
+            values.push(slot(field, v));
         }
     }
     encode_variant_values(field, &values)
@@ -430,6 +451,42 @@ fn encode_variant_values(
     }
     let len = values.len();
     match field.data_type() {
+        ArrowDataType::Struct(children) if is_variant(field) => {
+            let mut buffers = [Vec::new(), Vec::new()];
+            let mut offsets = [vec![0i32], vec![0i32]];
+            let mut validity = Vec::with_capacity(len);
+            for value in values {
+                validity.push(value.is_some());
+                let [metadata, data] = &mut buffers;
+                if let Some(v) = value {
+                    goose_parquet::variant::encode_variant(*v, metadata, data)?;
+                }
+                for (ends, bytes) in offsets.iter_mut().zip(&buffers) {
+                    ends.push(i32::try_from(bytes.len()).map_err(|_| {
+                        IoError::overflow("Parquet VARIANT exceeds Arrow offset limit")
+                    })?);
+                }
+            }
+            let columns = buffers
+                .into_iter()
+                .zip(offsets)
+                .map(|(bytes, ends)| {
+                    Arc::new(BinaryArray::new(
+                        OffsetBuffer::new(ends.into()),
+                        bytes.into(),
+                        None,
+                    )) as ArrayRef
+                })
+                .collect();
+            let any_null = validity.contains(&false);
+            let array = StructArray::try_new(
+                children.clone(),
+                columns,
+                build_null_buffer(&validity, any_null),
+            )
+            .map_err(|e| IoError::internal(e.to_string()))?;
+            Ok(Arc::new(array))
+        }
         ArrowDataType::Struct(children) => {
             let mut validity = Vec::with_capacity(len);
             let mut any_null = false;
@@ -456,7 +513,7 @@ fn encode_variant_values(
                     match obj.get(child.name()) {
                         Some(cv) => {
                             matched += 1;
-                            child_vals[cidx].push((!cv.is_json_null()).then_some(cv));
+                            child_vals[cidx].push(slot(child, cv));
                         }
                         None => child_vals[cidx].push(None),
                     }
@@ -521,7 +578,7 @@ fn encode_variant_values(
                 };
                 validity.push(true);
                 for elem in arr.iter() {
-                    flat_elems.push((!elem.is_json_null()).then_some(elem));
+                    flat_elems.push(slot(elem_field, elem));
                 }
                 let next_off = i32::try_from(flat_elems.len()).map_err(|_| {
                     IoError::overflow(format!(
@@ -568,7 +625,7 @@ fn encode_variant_values(
                     VariantRef::Object(obj) => {
                         for (k, val) in obj.iter() {
                             flat_keys.push(MapKeyInput::Text(k));
-                            flat_vals.push((!val.is_json_null()).then_some(val));
+                            flat_vals.push(slot(val_field, val));
                         }
                     }
                     VariantRef::Array(arr) => {
@@ -583,7 +640,7 @@ fn encode_variant_values(
                                         )));
                                     }
                                     flat_keys.push(MapKeyInput::Variant(k));
-                                    flat_vals.push((!val.is_json_null()).then_some(val));
+                                    flat_vals.push(slot(val_field, val));
                                 }
                                 VariantRef::Object(obj)
                                     if obj.len() == 2
@@ -598,7 +655,7 @@ fn encode_variant_values(
                                         )));
                                     }
                                     flat_keys.push(MapKeyInput::Variant(k));
-                                    flat_vals.push((!val.is_json_null()).then_some(val));
+                                    flat_vals.push(slot(val_field, val));
                                 }
                                 other => exn::bail!(IoError::invalid_sql(format!(
                                     "Expected [key, value] or {{\"key\": ..., \"value\": ...}} entry for Iceberg map column '{name}', got {}",
@@ -687,6 +744,7 @@ fn append_placeholder_variant(
     vb: &mut goose_ir::VariantBuilder,
 ) -> exn::Result<(), IoError> {
     match field.data_type() {
+        ArrowDataType::Struct(_) if is_variant(field) => vb.add_json_null(),
         ArrowDataType::Struct(children) => {
             vb.begin_object();
             for child in children {
@@ -730,12 +788,8 @@ fn encode_map_keys(
     offsets: &[i32],
     map_name: &str,
 ) -> exn::Result<ArrayRef, IoError> {
-    let is_json_variant = key_field
-        .metadata()
-        .get(ARROW_EXTENSION_NAME_KEY)
-        .is_some_and(|ext| ext == "arrow.json");
     let array: ArrayRef = match key_field.data_type() {
-        ArrowDataType::Utf8 if !is_json_variant => {
+        ArrowDataType::Utf8 => {
             let mut data = Vec::new();
             let mut str_offsets = Vec::with_capacity(keys.len() + 1);
             str_offsets.push(0i32);
@@ -1159,10 +1213,6 @@ fn encode_primitive_array(
         any_null |= !valid;
     }
     let null_buf = build_null_buffer(&validity, any_null);
-    let is_json_variant = field
-        .metadata()
-        .get(ARROW_EXTENSION_NAME_KEY)
-        .is_some_and(|ext| ext == "arrow.json");
     let is_uuid = field
         .metadata()
         .get(ARROW_EXTENSION_NAME_KEY)
@@ -1309,30 +1359,6 @@ fn encode_primitive_array(
             Ok(Arc::new(
                 TimestampNanosecondArray::new(ScalarBuffer::from(vals), null_buf)
                     .with_timezone_opt(tz.clone()),
-            ))
-        }
-        ArrowDataType::Utf8 if is_json_variant => {
-            let mut data = Vec::new();
-            let mut offsets = Vec::with_capacity(len + 1);
-            let mut scratch = String::new();
-            offsets.push(0i32);
-            for item in values {
-                if let Some(v) = item {
-                    scratch.clear();
-                    goose_ir::variant::write_variant_json(*v, &mut scratch);
-                    data.extend_from_slice(scratch.as_bytes());
-                }
-                offsets.push(i32::try_from(data.len()).map_err(|_| {
-                    IoError::overflow("Nested Variant JSON exceeds Arrow i32 offset limit")
-                })?);
-            }
-            Ok(Arc::new(
-                StringArray::try_new(
-                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
-                    Buffer::from_vec(data),
-                    null_buf,
-                )
-                .map_err(|e| IoError::internal(e.to_string()))?,
             ))
         }
         ArrowDataType::Utf8 => {

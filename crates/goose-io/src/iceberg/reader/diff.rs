@@ -462,6 +462,7 @@ impl IcebergDiffTableSource {
                 plan: None,
             };
             let physical = Arc::new(PhysicalColumns {
+                delete_projections: Default::default(),
                 projected: Default::default(),
                 template,
                 metadata: Arc::clone(&footer.metadata),

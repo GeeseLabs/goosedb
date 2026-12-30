@@ -495,7 +495,11 @@ pub(crate) fn to_arrow_schema_with_field_ids(
                     "Cannot write Null data type to Parquet"
                 ));
             }
-            let mut field = arrow_field(f, "arrow.json");
+            let mut field = if field_ids.is_some() && f.data_type == DataType::Variant {
+                crate::iceberg::nested_parquet::variant_field(&f.name, f.nullable)
+            } else {
+                arrow_field(f, "arrow.json")
+            };
             if let Some(ids) = field_ids {
                 field
                     .metadata_mut()

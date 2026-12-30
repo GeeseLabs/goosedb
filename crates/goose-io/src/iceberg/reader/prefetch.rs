@@ -234,13 +234,19 @@ impl IcebergTableSource {
             let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
             let io = crate::IoGlobalContext::current();
 
-            let fetch_ctx = (Arc::clone(store), budget, io, capacity);
+            let fetch_ctx = (
+                Arc::clone(store),
+                budget,
+                io,
+                capacity,
+                goose_vector::eval_memory::ReadBudget::current(),
+            );
             run_staged_interleaved_pipeline(
                 fetch_ctx,
                 initial_high,
                 initial_low,
                 width,
-                |(store, budget, io, capacity), job| {
+                |(store, budget, io, capacity, memory), job| {
                     let capacity = *capacity;
                     Box::pin(async move {
                         match job {
@@ -269,6 +275,7 @@ impl IcebergTableSource {
                                         store.as_ref(),
                                         estimated_bytes,
                                         fetch_parquet_footer_bytes(
+                                            memory,
                                             store,
                                             resolved_key,
                                             false,

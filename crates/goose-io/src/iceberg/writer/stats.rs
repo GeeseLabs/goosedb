@@ -26,7 +26,9 @@ use goose_ir::plan::IcebergTemporalType;
 use goose_vector::RowVector;
 use parquet::basic::ConvertedType;
 use parquet::basic::LogicalType;
+use parquet::basic::Repetition;
 use parquet::basic::TimeUnit;
+use parquet::basic::Type as PhysicalType;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::ColumnDescriptor;
@@ -145,15 +147,18 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
                 split_offsets.push(off);
             }
         }
-        for (leaf_idx, (leaf, file_idx)) in leaves.iter().enumerate() {
-            let col_meta = rg.column(*file_idx);
-            col_sizes[leaf_idx] += col_meta.compressed_size();
+        for (leaf_idx, (leaf, positions)) in leaves.iter().enumerate() {
+            let file_idx = positions.start;
+            let col_meta = rg.column(file_idx);
+            for pos in positions.clone() {
+                col_sizes[leaf_idx] += rg.column(pos).compressed_size();
+            }
             val_counts[leaf_idx] += col_meta.num_values();
             let column = extract_rg_col_stats_with_order(
                 rg,
-                *file_idx,
+                file_idx,
                 &leaf.ir_type,
-                Some(meta.file_metadata().column_order(*file_idx)),
+                Some(meta.file_metadata().column_order(file_idx)),
             );
             // A missing bound in just one group leaves its time values unverified.
             if !leaf.repeated {
@@ -464,7 +469,7 @@ fn staged_leaf_columns(
     meta: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     ice_schema: &IcebergSchema,
-) -> exn::Result<Vec<(ExpectedIcebergLeaf, usize)>, IoError> {
+) -> exn::Result<Vec<(ExpectedIcebergLeaf, std::ops::Range<usize>)>, IoError> {
     if schema.len() < ice_schema.fields.len() {
         exn::bail!(IoError::data_corruption(format!(
             "Iceberg staged schema width ({}) is narrower than commit schema ({})",
@@ -474,10 +479,13 @@ fn staged_leaf_columns(
     }
     let nested = has_nested_fields(&ice_schema.fields);
     let expected_leaves = collect_expected_leaves(ice_schema)?;
-    let pq_cols = meta.file_metadata().schema_descr().columns();
+    let desc = meta.file_metadata().schema_descr();
+    let pq_cols = desc.columns();
+    let parents = goose_parquet::variant::leaf_parents(desc.root_schema());
     let has_ids = pq_cols
         .iter()
-        .any(|c| c.self_type().get_basic_info().has_id());
+        .any(|c| c.self_type().get_basic_info().has_id())
+        || parents.iter().any(|p| p.get_basic_info().has_id());
     if nested && !has_ids {
         exn::bail!(IoError::data_corruption(
             "Staged Parquet file with nested Iceberg columns must carry Parquet field IDs"
@@ -486,7 +494,37 @@ fn staged_leaf_columns(
     let mut leaf_positions = vec![None; expected_leaves.len()];
     let mut seen_ids = HashSet::new();
     for (pos, col) in pq_cols.iter().enumerate() {
-        let info = col.self_type().get_basic_info();
+        let parent = parents[pos];
+        let variant = matches!(
+            parent.get_basic_info().logical_type_ref(),
+            Some(LogicalType::Variant(_))
+        );
+        let info = if variant {
+            let children = parent.get_fields();
+            if children.len() != 2
+                || children
+                    .iter()
+                    .zip(["metadata", "value"])
+                    .any(|(child, name)| {
+                        child.name() != name
+                            || !child.is_primitive()
+                            || child.get_physical_type() != PhysicalType::BYTE_ARRAY
+                            || child.get_basic_info().repetition() != Repetition::REQUIRED
+                            || child.get_basic_info().logical_type_ref().is_some()
+                            || child.get_basic_info().has_id()
+                    })
+            {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid staged Parquet VARIANT group"
+                ));
+            }
+            if col.name() == "value" {
+                continue;
+            }
+            parent.get_basic_info()
+        } else {
+            col.self_type().get_basic_info()
+        };
         let index = if has_ids {
             if !info.has_id() || !seen_ids.insert(info.id()) {
                 return Err(exn::Exn::new(IoError::data_corruption(
@@ -515,6 +553,15 @@ fn staged_leaf_columns(
             IoError::internal(format!("Unexpected staged Iceberg column '{}'", col.name()))
         })?;
         let leaf = &expected_leaves[index];
+        if variant {
+            if leaf.ir_type != DataType::Variant {
+                exn::bail!(IoError::data_corruption(
+                    "Unexpected staged Parquet VARIANT"
+                ));
+            }
+            leaf_positions[index] = Some(pos..pos + 2);
+            continue;
+        }
         validate_temporal_annotation(col, leaf.field.temporal_type())?;
         let matches_storage = match leaf.field.stored_type() {
             Some(stored) => stored.is_staged_as(col),
@@ -535,7 +582,7 @@ fn staged_leaf_columns(
                 col.name()
             ))));
         }
-        leaf_positions[index] = Some(pos);
+        leaf_positions[index] = Some(pos..pos + 1);
     }
     expected_leaves
         .into_iter()

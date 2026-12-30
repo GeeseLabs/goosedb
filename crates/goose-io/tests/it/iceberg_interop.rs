@@ -3454,6 +3454,15 @@ fn stored_entry(
         bound(4, rows.iter().map(|r| r.3.map(nanos)).collect());
         bound(5, rows.iter().map(|r| r.4.map(nanos)).collect());
     }
+    let mut entry = parquet_entry(&path, rows.len(), equality_ids);
+    entry.data_file.value_counts = (1..=5).map(|id| (id, rows.len() as i64)).collect();
+    entry.data_file.null_value_counts = null_value_counts;
+    entry.data_file.lower_bounds = lower_bounds;
+    entry.data_file.upper_bounds = upper_bounds;
+    entry
+}
+
+fn parquet_entry(path: &Path, rows: usize, equality_ids: &[i32]) -> ManifestEntry {
     ManifestEntry {
         status: 1,
         snapshot_id: Some(1),
@@ -3462,17 +3471,17 @@ fn stored_entry(
         first_row_id: None,
         data_file: DataFileEntry {
             content: if equality_ids.is_empty() { 0 } else { 2 },
-            file_path: path_to_file_uri(&path).unwrap(),
+            file_path: path_to_file_uri(path).unwrap(),
             file_format: "PARQUET".into(),
             partition: HashMap::new(),
-            record_count: rows.len() as i64,
-            file_size_in_bytes: std::fs::metadata(&path).unwrap().len() as i64,
+            record_count: rows as i64,
+            file_size_in_bytes: std::fs::metadata(path).unwrap().len() as i64,
             column_sizes: HashMap::new(),
-            value_counts: (1..=5).map(|id| (id, rows.len() as i64)).collect(),
-            null_value_counts,
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
             nan_value_counts: HashMap::new(),
-            lower_bounds,
-            upper_bounds,
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
             split_offsets: Vec::new(),
             equality_ids: equality_ids.to_vec(),
             referenced_data_file: None,
@@ -3484,12 +3493,16 @@ fn stored_entry(
 
 /// Publishes `entries` as the single snapshot of an unpartitioned table.
 fn publish_stored_table(dir: &Path, version: i32, entries: &[ManifestEntry]) {
+    publish_table(dir, version, entries, stored_fields(version));
+}
+
+fn publish_table(dir: &Path, version: i32, entries: &[ManifestEntry], fields: Vec<IcebergField>) {
     let location = path_to_file_uri(dir).unwrap();
     let schema = IcebergSchema {
         schema_type: "struct".into(),
         schema_id: 0,
         identifier_field_ids: Vec::new(),
-        fields: stored_fields(version),
+        fields,
     };
     let spec = PartitionSpec {
         spec_id: 0,
@@ -4401,4 +4414,257 @@ fn nested_iceberg_table_preserves_typed_parquet_schema_order_ids_and_constraints
     assert_eq!(rows[2][1], ScalarValue::Null(DataType::Variant));
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn iceberg_variant_groups_roundtrip_at_every_depth() {
+    use goose_ir::VariantBuilder;
+    use parquet::basic::LogicalType;
+    use parquet::basic::Repetition;
+    use parquet::basic::Type;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fields = serde_json::from_value(serde_json::json!([
+        {"id":1,"name":"v","required":false,"type":"variant"},
+        {"id":2,"name":"s","required":false,"type":{"type":"struct","fields":[
+            {"id":3,"name":"x","required":true,"type":"variant"}]}},
+        {"id":4,"name":"l","required":false,"type":{"type":"list","element-id":5,"element":"variant","element-required":true}},
+        {"id":6,"name":"m","required":false,"type":{"type":"map","key-id":7,"key":"string","value-id":8,"value":"variant","value-required":true}}
+    ])).unwrap();
+    publish_table(dir.path(), 3, &[], fields);
+    let schema = Arc::new(Schema::from_fields(
+        ["v", "s", "l", "m"].map(|n| Field::new(n, DataType::Variant, true)),
+    ));
+    let mut value = VariantBuilder::new();
+    value.begin_array();
+    value.add_decimal128(123456789012345678901, 7);
+    value.add_binary(&[0, 255]).unwrap();
+    value.add_timestamp_micros(-9999);
+    value.add_i64((1 << 53) + 1);
+    value.add_json_null();
+    value.end_array().unwrap();
+    let value = value.finish().unwrap();
+    let mut object = VariantBuilder::new();
+    object.begin_object();
+    object.add_string("x").unwrap();
+    object.add_value(value.as_ref()).unwrap();
+    object.end_object().unwrap();
+    let object = object.finish().unwrap();
+    let columns = [
+        (value.clone(), "null"),
+        (object.clone(), r#"{"x":null}"#),
+        (value, "[null]"),
+        (object, r#"{"x":null}"#),
+    ]
+    .map(|(v, json)| {
+        Vector::from_scalars(
+            &DataType::Variant,
+            &[
+                ScalarValue::Variant(v),
+                ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap()),
+                ScalarValue::Null(DataType::Variant),
+            ],
+        )
+        .unwrap()
+    });
+    let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
+    let mut cfg = SinkConfig::new(dir.path());
+    cfg.format = SinkFormat::Iceberg;
+    cfg.write_mode = SinkWriteMode::Append;
+    let stage = staging_dir_for(dir.path(), "variant");
+    let mut writer = DriverSinkWriter::new(cfg.clone(), (*schema).clone(), &stage, 0, 0).unwrap();
+    writer.write_batch(&batch).unwrap();
+    commit_sink(&cfg, &schema, vec![writer.finish().unwrap()]).unwrap();
+    let source = IcebergTableSource::open("v", dir.path(), None).unwrap();
+    let file = &source.data_files()[0];
+    let path = resolve_iceberg_path_with_location(dir.path(), None, &file.file_path);
+    let reader = SerializedFileReader::new(PreadFile::open(&path).unwrap()).unwrap();
+    let desc = reader.metadata().file_metadata().schema_descr();
+    let roots = desc.root_schema().get_fields();
+    for (id, group) in [
+        (1, &roots[0]),
+        (3, &roots[1].get_fields()[0]),
+        (5, &roots[2].get_fields()[0].get_fields()[0]),
+        (8, &roots[3].get_fields()[0].get_fields()[1]),
+    ] {
+        assert_eq!(group.get_basic_info().id(), id);
+        assert_eq!(
+            group.get_basic_info().logical_type_ref(),
+            Some(&LogicalType::variant(Some(1)))
+        );
+        assert_eq!(group.get_fields().len(), 2);
+        for (child, name) in group.get_fields().iter().zip(["metadata", "value"]) {
+            assert_eq!(child.name(), name);
+            assert_eq!(child.get_physical_type(), Type::BYTE_ARRAY);
+            assert_eq!(child.get_basic_info().repetition(), Repetition::REQUIRED);
+            assert!(!child.get_basic_info().has_id());
+        }
+    }
+    assert_eq!(
+        scan_all_rows(&source, None, &[]),
+        (0..3).map(|row| batch.get_row(row)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn iceberg_variant_reads_legacy_json_and_sql_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.parquet");
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Variant, true)]));
+    let mut fields: Vec<IcebergField> = serde_json::from_value(serde_json::json!([
+        {"id":1,"name":"v","required":false,"type":"string"}
+    ]))
+    .unwrap();
+    let values = [
+        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"n":9007199254740993}"#).unwrap()),
+        ScalarValue::Variant(goose_ir::VariantValue::json_null()),
+        ScalarValue::Null(DataType::Variant),
+    ];
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Variant, &values).unwrap()],
+    )
+    .unwrap();
+    let mut writer =
+        goose_io::StreamingParquetWriter::new_with_field_ids(&path, &schema, Some(&[1]), 64)
+            .unwrap();
+    writer.set_iceberg_types(&fields).unwrap();
+    writer.write_batch(&batch).unwrap();
+    writer.finish().unwrap();
+    let reader = SerializedFileReader::new(PreadFile::open(&path).unwrap()).unwrap();
+    let desc = reader.metadata().file_metadata().schema_descr();
+    assert_eq!(
+        desc.column(0).logical_type_ref(),
+        Some(&parquet::basic::LogicalType::Json)
+    );
+    fields[0].field_type = serde_json::json!("variant");
+    publish_table(
+        dir.path(),
+        3,
+        &[parquet_entry(&path, values.len(), &[])],
+        fields,
+    );
+    let source = IcebergTableSource::open("legacy", dir.path(), None).unwrap();
+    assert_eq!(scan_all_rows(&source, None, &[]), values.map(|v| vec![v]));
+}
+
+#[test]
+fn iceberg_nested_equality_delete_uses_evolved_field_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let fields = |name: &str, ty: &str| -> Vec<IcebergField> {
+        serde_json::from_value(serde_json::json!([
+            {"id":1,"name":"s","required":false,"type":{"type":"struct","fields":[
+                {"id":2,"name":name,"required":false,"type":ty}]}},
+            {"id":3,"name":"label","required":true,"type":"int"}
+        ]))
+        .unwrap()
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Variant, true),
+        Field::new("label", DataType::Int32, false),
+    ]));
+    let mut entries = Vec::new();
+    for (file, name, ty, keys, ids) in [
+        ("old", "before", "int", &[1, 2][..], &[][..]),
+        ("new", "id", "long", &[2, 3][..], &[][..]),
+        ("delete", "key", "long", &[2][..], &[2][..]),
+    ] {
+        let path = dir.path().join(format!("{file}.parquet"));
+        let mut writer =
+            goose_io::StreamingParquetWriter::new_with_field_ids(&path, &schema, Some(&[1, 3]), 64)
+                .unwrap();
+        writer.set_iceberg_types(&fields(name, ty)).unwrap();
+        let objects = keys
+            .iter()
+            .map(|key| {
+                ScalarValue::Variant(
+                    goose_ir::variant::parse_json(&format!(r#"{{"{name}":{key}}}"#)).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let labels = keys
+            .iter()
+            .copied()
+            .map(ScalarValue::Int32)
+            .collect::<Vec<_>>();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Variant, &objects).unwrap(),
+                Vector::from_scalars(&DataType::Int32, &labels).unwrap(),
+            ],
+        )
+        .unwrap();
+        writer.write_batch(&batch).unwrap();
+        writer.finish().unwrap();
+        entries.push(parquet_entry(&path, keys.len(), ids));
+    }
+    publish_table(dir.path(), 3, &entries, fields("id", "long"));
+    let source = IcebergTableSource::open("nested", dir.path(), None).unwrap();
+    let mut rows = scan_all_rows(&source, Some(&[1]), &[]);
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int32(1)], vec![ScalarValue::Int32(3)]]
+    );
+
+    // Reusing the name after dropping the key must not expose its old values.
+    let mut metadata = IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let mut current = metadata.current_schema().unwrap().clone();
+    current.schema_id += 1;
+    current.fields[0].field_type["fields"][0]["id"] = serde_json::json!(4);
+    metadata.current_schema_id = current.schema_id;
+    metadata.schemas.push(current);
+    let path = dir.path().join("metadata/v2.metadata.json");
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let source = IcebergTableSource::open("dropped", &path, None).unwrap();
+    let mut visible = scan_all_rows(&source, None, &[]);
+    visible.sort_by(|a, b| a[1].cmp(&b[1]));
+    let empty = ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"id":null}"#).unwrap());
+    assert_eq!(
+        visible,
+        rows.into_iter()
+            .map(|row| vec![empty.clone(), row[0].clone()])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn puffin_bitmap_reservation_rolls_back_on_rejection() {
+    use goose_io::iceberg::decode_deletion_vector_v1;
+    use goose_io::iceberg::encode_deletion_vector_v1;
+
+    let blob = encode_deletion_vector_v1(&(0..8192).step_by(2).collect::<Vec<_>>()).unwrap();
+    struct FullPool;
+    impl goose_vector::eval_memory::EvalMemoryTracker for FullPool {
+        fn try_reserve(&self, bytes: usize) -> exn::Result<(), goose_vector::VectorError> {
+            assert!(bytes >= 8192);
+            Err(goose_vector::VectorError::new(
+                goose_ir::ErrorCode::MemoryLimitExceeded,
+                "query pool full",
+            )
+            .into())
+        }
+        fn release(&self, _: usize) {
+            panic!("failed reservation released")
+        }
+    }
+    {
+        let _scope = goose_vector::eval_memory::EvalMemoryScope::enter(Arc::new(FullPool));
+        let err = decode_deletion_vector_v1(&blob).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    }
+    let host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(128 << 10))
+        .build();
+    let _scope = host.enter();
+    let memory = goose_vector::ContainerMemory::current().unwrap();
+    let held = memory.data_limit() - blob.len() + 1;
+    memory.try_reserve(held, "other readers").unwrap();
+    let err = decode_deletion_vector_v1(&blob).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(memory.data_active(), held);
+    memory.release(held);
+    assert_eq!(decode_deletion_vector_v1(&blob).unwrap().len(), 4096);
+    assert_eq!(memory.data_active(), 0);
 }

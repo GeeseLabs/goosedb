@@ -48,6 +48,7 @@ use crate::table_source::ParquetMorsel;
 
 type VariantPaths = Vec<(usize, Arc<[Vec<String>]>)>;
 pub(super) struct PhysicalColumns {
+    pub(super) delete_projections: HashMap<usize, crate::parquet_variant::ArrowScanCache>,
     pub(super) projected: std::sync::OnceLock<(
         VariantPaths,
         Option<Arc<crate::parquet_variant::ArrowScanCache>>,
@@ -62,6 +63,7 @@ impl PhysicalColumns {
     fn read(
         &self,
         morsel: &IcebergAdaptedMorsel,
+        cache: &crate::parquet_variant::ArrowScanCache,
         columns: &[(usize, &DataType)],
         rows: Option<&[u32]>,
         max_bytes: usize,
@@ -79,7 +81,6 @@ impl PhysicalColumns {
             })
             .collect();
         scan.projection = Some(Arc::from(projection));
-        let cache = morsel.projected.as_deref().unwrap_or(&self.cache);
         let mut batches = Vec::new();
         if let Some(rows) = rows {
             let projection = scan.projection.as_deref().expect("assigned above");
@@ -781,8 +782,18 @@ fn load_table_columns(
     let mut physical = Vec::with_capacity(missing.len());
     let mut roots = HashMap::with_capacity(missing.len());
     let mut slots = Vec::with_capacity(missing.len());
-    for &ci in &missing {
+    for ci in missing {
         let target = &morsel.full_schema.field(ci).data_type;
+        if let Some(cache) = morsel.physical.delete_projections.get(&ci)
+            && let FileColumnSource::Nested { root, .. } = &morsel.column_sources[ci]
+        {
+            let mut key =
+                morsel
+                    .physical
+                    .read(morsel, cache, &[(*root, target)], rows, max_bytes)?;
+            loaded.insert(ci, key.remove(0));
+            continue;
+        }
         let column = match &morsel.column_sources[ci] {
             FileColumnSource::Direct { file_col_idx } => {
                 Some((desc.get_column_root_idx(*file_col_idx), target))
@@ -811,10 +822,16 @@ fn load_table_columns(
         } else {
             None
         };
-        slots.push(slot);
+        slots.push((ci, slot));
     }
-    let vectors = morsel.physical.read(morsel, &physical, rows, max_bytes)?;
-    for (ci, slot) in missing.into_iter().zip(slots) {
+    let cache = morsel
+        .projected
+        .as_deref()
+        .unwrap_or(&morsel.physical.cache);
+    let vectors = morsel
+        .physical
+        .read(morsel, cache, &physical, rows, max_bytes)?;
+    for (ci, slot) in slots {
         let stored = slot.map(|index| &vectors[index]);
         let value = match &morsel.column_sources[ci] {
             FileColumnSource::Direct { .. } | FileColumnSource::Nested { .. } => {

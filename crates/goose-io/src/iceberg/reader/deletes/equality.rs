@@ -512,6 +512,7 @@ impl EqualityDeleteSet {
 pub struct BoundEqualityDelete {
     pub(in crate::iceberg::reader) table_col_indices: Vec<usize>,
     sets: Vec<Arc<EqualityDeleteSet>>,
+    pub(super) nested: Vec<(usize, Vec<String>, DataType)>,
 }
 
 impl BoundEqualityDelete {
@@ -519,6 +520,7 @@ impl BoundEqualityDelete {
         Self {
             table_col_indices,
             sets: collapse_same_id_delete_sets(sets),
+            nested: Vec::new(),
         }
     }
 
@@ -528,6 +530,19 @@ impl BoundEqualityDelete {
         rows: usize,
         selection: &mut Option<SelectivityVector>,
     ) -> exn::Result<bool, IoError> {
+        let mut projected = Cow::Borrowed(columns);
+        for (index, path, target) in &self.nested {
+            let active = selection.as_ref();
+            projected.to_mut()[*index] = goose_function::variant::eval_variant_field_path(
+                &columns[*index],
+                path,
+                false,
+                active,
+            )
+            .and_then(|values| goose_function::eval_cast(&values, active, target))
+            .map_err(|e| IoError::new(e.code, e.message.clone()))?;
+        }
+        let columns = projected.as_ref();
         let mut keep = MutableBitmap::with_capacity(rows);
         let mut scratch = KeyBuffer::default();
         let mut changed = false;
@@ -624,19 +639,23 @@ pub(super) fn collapse_file_equality_deletes(
     if sets.len() <= 1 {
         return sets;
     }
-    let mut groups: Vec<(Vec<i32>, Vec<Arc<EqualityDeleteSet>>)> = Vec::new();
-    let mut group_idx: HashMap<Vec<i32>, usize> = HashMap::new();
+    group_by_ids(sets)
+        .into_iter()
+        .flat_map(collapse_same_id_delete_sets)
+        .collect()
+}
+
+pub(super) fn group_by_ids(
+    sets: impl IntoIterator<Item = Arc<EqualityDeleteSet>>,
+) -> Vec<Vec<Arc<EqualityDeleteSet>>> {
+    let mut groups = Vec::new();
+    let mut indices = HashMap::new();
     for set in sets {
-        let idx = *group_idx
-            .entry(set.equality_ids.clone())
-            .or_insert_with(|| {
-                groups.push((set.equality_ids.clone(), Vec::new()));
-                groups.len() - 1
-            });
-        groups[idx].1.push(set);
+        let index = *indices.entry(set.equality_ids.clone()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(set);
     }
     groups
-        .into_iter()
-        .flat_map(|(_, group)| collapse_same_id_delete_sets(group))
-        .collect()
 }

@@ -47,6 +47,7 @@ use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::TrackedFile;
 use crate::iceberg::reader::evolution::find_parquet_col;
@@ -64,6 +65,29 @@ use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::parquet_reader::decode_rg_column_slice;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 
+fn struct_field(
+    field: &IcebergField,
+    id: i32,
+    path: &mut Vec<String>,
+) -> exn::Result<Option<IcebergField>, IoError> {
+    if field.id == id {
+        return Ok(Some(field.clone()));
+    }
+    if field.field_type["type"] == "struct" {
+        let children: Vec<IcebergField> =
+            serde_json::from_value(field.field_type["fields"].clone())
+                .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg struct: {e}")))?;
+        for child in children {
+            path.push(child.name.clone());
+            if let Some(found) = struct_field(&child, id, path)? {
+                return Ok(Some(found));
+            }
+            path.pop();
+        }
+    }
+    Ok(None)
+}
+
 pub fn bind_equality_deletes(
     source: &IcebergTableSource,
     raw_eq_deletes: Option<&Arc<Vec<Arc<EqualityDeleteSet>>>>,
@@ -74,37 +98,40 @@ pub fn bind_equality_deletes(
     let mut scan_schema = source.schema.clone();
     let mut scan_fields = source.ice_fields.clone();
     let mut scan_indices = source.id_to_col_idx.clone();
-    let mut grouped_sets: Vec<(Vec<usize>, Vec<Arc<EqualityDeleteSet>>)> = Vec::new();
-    let mut groups = HashMap::new();
-    for eq_set in eq_list.iter() {
-        let mut col_indices = Vec::with_capacity(eq_set.equality_ids.len());
-        for &eq_id in &eq_set.equality_ids {
-            let idx = if let Some(&ci) = scan_indices.get(&eq_id) {
-                ci
-            } else {
-                let (historical, dt) = source.resolve_iceberg_field_by_id(eq_id)?;
-                let new_idx = scan_schema.len();
-                scan_indices.insert(eq_id, new_idx);
+    let mut bound_list = Vec::new();
+    for sets in super::equality::group_by_ids(eq_list.iter().cloned()) {
+        let mut columns = Vec::new();
+        let mut nested = Vec::new();
+        for &id in &sets[0].equality_ids {
+            if let Some(&idx) = source.id_to_col_idx.get(&id) {
+                columns.push(idx);
+                continue;
+            }
+            let (mut root, leaf, path) = source.resolve_iceberg_field_by_id(id)?;
+            if !path.is_empty() {
+                // A dropped member may share a physical root with a visible struct.
+                // Project its historical ID separately so it cannot leak into the output.
+                crate::iceberg::reader::variant_evolution::project_struct(
+                    &mut root.field_type,
+                    &[&path],
+                );
+                nested.push((columns.len(), path, iceberg_type_to_ir(&leaf.field_type)?));
+            }
+            let idx = *scan_indices.entry(id).or_insert(scan_schema.len());
+            if idx == scan_schema.len() {
                 scan_schema.fields.push(goose_ir::Field::new(
-                    format!("_iceberg_dropped_{eq_id}"),
-                    dt,
+                    format!("_iceberg_dropped_{id}"),
+                    iceberg_type_to_ir(&root.field_type)?,
                     true,
                 ));
-                scan_fields.push(historical);
-                new_idx
-            };
-            col_indices.push(idx);
+                scan_fields.push(root);
+            }
+            columns.push(idx);
         }
-        let index = *groups.entry(col_indices.clone()).or_insert_with(|| {
-            grouped_sets.push((col_indices, Vec::new()));
-            grouped_sets.len() - 1
-        });
-        grouped_sets[index].1.push(Arc::clone(eq_set));
+        let mut bound = BoundEqualityDelete::new(columns, sets);
+        bound.nested = nested;
+        bound_list.push(bound);
     }
-    let bound_list = grouped_sets
-        .into_iter()
-        .map(|(col_indices, sets)| BoundEqualityDelete::new(col_indices, sets))
-        .collect();
     Ok((scan_schema, scan_fields, bound_list))
 }
 
@@ -158,7 +185,7 @@ impl IcebergTableSource {
         let data_index = SurvivingDataIndex::new(surviving_data);
 
         // 1. Resolve Puffin DVs and positional delete Parquet files lazily.
-        let mut pos_map: HashMap<String, RoaringTreemap> = HashMap::new();
+        let mut pos_map = HashMap::new();
         let mut vector_files: HashSet<String> = HashSet::new();
         let is_vector = |entry: &TrackedFile| {
             entry.file.file_format.eq_ignore_ascii_case("PUFFIN")
@@ -209,7 +236,7 @@ impl IcebergTableSource {
                     "More than one deletion vector applies to a data file",
                 )));
             }
-            pos_map.insert(target_key, (*positions).clone());
+            pos_map.insert(target_key, positions);
         }
 
         let mut applicable_pos_files: Vec<(&TrackedFile, Option<String>, String)> = Vec::new();
@@ -256,7 +283,7 @@ impl IcebergTableSource {
                             "Positional delete lies outside its data file",
                         )));
                     }
-                    *pos_map.entry(target_key.clone()).or_default() |= bitmap;
+                    *Arc::make_mut(pos_map.entry(target_key.clone()).or_default()) |= bitmap;
                 }
             }
         }
@@ -309,10 +336,7 @@ impl IcebergTableSource {
             })
             .collect();
 
-        Ok(ResolvedDeletes {
-            pos: pos_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
-            eq,
-        })
+        Ok(ResolvedDeletes { pos: pos_map, eq })
     }
 
     fn delete_io_concurrency(&self) -> usize {
@@ -346,22 +370,24 @@ impl IcebergTableSource {
         if uncached.len() <= 1 {
             return Ok(());
         }
+        let memory = goose_vector::eval_memory::ReadBudget::current();
         let decoded = run_interleaved_fetch_decode(
-            Arc::clone(store),
+            (Arc::clone(store), memory.clone()),
             uncached,
             width,
-            |store, (dv_key, offset, size)| {
-                Box::pin(fetch_puffin_dv_blob_async(store, dv_key, *offset, *size))
+            |(store, budget), (dv_key, offset, size)| {
+                Box::pin(fetch_puffin_dv_blob_async(
+                    budget, store, dv_key, *offset, *size,
+                ))
             },
-            |key, blob| {
-                let bm = decode_puffin_dv_blob(&blob)?;
-                let mut charge = IoMemoryCharge::new(ContainerMemory::current());
-                charge.grow_to(estimate_roaring_bytes(&bm), "Iceberg deletion vector")?;
-                Ok((key.clone(), Arc::new(bm)))
+            |key, (blob, _input)| {
+                let (bm, charge) = decode_puffin_dv_blob(&blob, &memory)?;
+                Ok((key.clone(), Arc::new(bm), charge))
             },
         )?;
         let mut guard = self.delete_cache.write();
-        for (key, bm) in decoded {
+        for (key, bm, charge) in decoded {
+            drop(charge);
             let (_, inserted) = guard.insert_dv(key, bm);
             if inserted {
                 self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
@@ -573,7 +599,8 @@ impl IcebergTableSource {
         let mut col_bindings: Vec<(usize, DataType, DataType)> =
             Vec::with_capacity(equality_ids.len());
         for &eq_id in equality_ids {
-            let (ice_field, target_dt) = self.resolve_iceberg_field_by_id(eq_id)?;
+            let (_, ice_field, _) = self.resolve_iceberg_field_by_id(eq_id)?;
+            let target_dt = iceberg_type_to_ir(&ice_field.field_type)?;
             let file_col_idx = match_parquet_column(meta, &ice_field, self.name_mapping.as_deref())
                 .ok_or_else(|| {
                     IoError::internal(format!(
@@ -688,28 +715,31 @@ impl IcebergTableSource {
         Ok(cached)
     }
 
-    pub(super) fn resolve_iceberg_field_by_id(
+    // Bind by ID before using names. The evolved struct decoder produces the
+    // selected schema's names even if a data file predates a rename or reorder.
+    fn resolve_iceberg_field_by_id(
         &self,
         field_id: i32,
-    ) -> exn::Result<(IcebergField, DataType), IoError> {
-        if let Some(&col_idx) = self.id_to_col_idx.get(&field_id) {
-            return Ok((
-                self.ice_fields[col_idx].clone(),
-                self.schema.field(col_idx).data_type.clone(),
-            ));
+    ) -> exn::Result<(IcebergField, IcebergField, Vec<String>), IoError> {
+        if let Some(&idx) = self.id_to_col_idx.get(&field_id) {
+            let field = &self.ice_fields[idx];
+            return Ok((field.clone(), field.clone(), Vec::new()));
         }
-        let mut historical = self
-            .all_schemas
-            .iter()
-            .rev()
-            .find_map(|s| s.fields.iter().find(|f| f.id == field_id))
-            .cloned()
-            .ok_or_else(|| {
-                IoError::internal(format!("Unknown Iceberg equality field ID {field_id}"))
-            })?;
-        historical.required = false;
-        let dt = crate::iceberg::metadata::iceberg_type_to_ir(&historical.field_type)?;
-        Ok((historical, dt))
+        let mut path = Vec::new();
+        for fields in std::iter::once(&self.ice_fields)
+            .chain(self.all_schemas.iter().rev().map(|s| &s.fields))
+        {
+            for root in fields {
+                if let Some(leaf) = struct_field(root, field_id, &mut path)? {
+                    let mut root = root.clone();
+                    root.required = false;
+                    return Ok((root, leaf, path));
+                }
+            }
+        }
+        exn::bail!(IoError::internal(format!(
+            "Unknown Iceberg equality field ID {field_id}"
+        )))
     }
 
     fn load_eq_delete_parquet_cached(
