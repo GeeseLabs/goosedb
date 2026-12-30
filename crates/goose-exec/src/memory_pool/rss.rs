@@ -128,7 +128,14 @@ impl MemoryPool {
         {
             return Ok(());
         }
-        let ctx = goose_ir::GlobalContext::current();
+        let ambient;
+        let ctx = match self.host() {
+            Some(host) => host.as_ref(),
+            None => {
+                ambient = goose_ir::GlobalContext::current();
+                ambient.as_ref()
+            }
+        };
         let Some(capacity) = ctx.memory_capacity_bytes().filter(|&c| c > 0) else {
             return Ok(());
         };

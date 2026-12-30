@@ -175,6 +175,7 @@ enum LimiterRef<'a> {
 struct Waiting<'a> {
     limiter: &'a WeightedIoLimiter,
     tenant: &'a TenantTag,
+    host: Arc<GlobalContext>,
     notification: Arc<Signal>,
     queued_micros: i64,
     accepted: bool,
@@ -182,7 +183,8 @@ struct Waiting<'a> {
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let elapsed = GlobalContext::current()
+        let elapsed = self
+            .host
             .now_unix_micros()
             .saturating_sub(self.queued_micros)
             .max(0) as u64;
@@ -265,11 +267,14 @@ impl WeightedIoLimiter {
                         signal: notification.clone(),
                         bytes,
                     });
+                let host = GlobalContext::current();
+                let queued_micros = host.now_unix_micros();
                 Some(Waiting {
                     limiter: self,
                     tenant,
+                    host,
                     notification,
-                    queued_micros: GlobalContext::current().now_unix_micros(),
+                    queued_micros,
                     accepted: false,
                     bytes,
                 })
@@ -682,8 +687,12 @@ impl HostIoScheduler {
         self.network_capacity
     }
 
+    pub fn current_for_host(host: &GlobalContext) -> Arc<Self> {
+        host.extension_or_init(Self::for_host)
+    }
+
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().extension_or_init(Self::for_host)
+        Self::current_for_host(&GlobalContext::current())
     }
 }
 impl DeviceQueues {

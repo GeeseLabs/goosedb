@@ -111,14 +111,19 @@ impl MemoryReservation {
             return 0;
         };
         let max_q = pool.reservation_max_quantum();
-        if max_q == 0
-            || (goose_ir::runtime::simulation_installed()
-                && goose_ir::GlobalContext::current().simulation().is_some())
-        {
-            0
-        } else {
-            (logical_bytes / 4).min(max_q)
+        if max_q == 0 {
+            return 0;
         }
+        if goose_ir::runtime::simulation_installed() {
+            let simulated = match pool.host() {
+                Some(host) => host.simulation().is_some(),
+                None => goose_ir::GlobalContext::current().simulation().is_some(),
+            };
+            if simulated {
+                return 0;
+            }
+        }
+        (logical_bytes / 4).min(max_q)
     }
 
     #[inline]

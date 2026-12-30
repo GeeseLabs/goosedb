@@ -114,6 +114,29 @@ impl SpillWorkspace {
             } else {
                 max_slots
             };
+        Self::with_effective_slots(total_bytes, effective_slots, data_pool_active)
+    }
+
+    pub(crate) fn with_data_pool_counter_for_host(
+        total_bytes: usize,
+        max_slots: usize,
+        data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
+        host: &goose_ir::GlobalContext,
+    ) -> Arc<Self> {
+        let effective_slots =
+            if data_pool_active.is_some() && max_slots == core::DEFAULT_SPILL_SLOTS {
+                core::adaptive_spill_slots_for_host(host)
+            } else {
+                max_slots
+            };
+        Self::with_effective_slots(total_bytes, effective_slots, data_pool_active)
+    }
+
+    fn with_effective_slots(
+        total_bytes: usize,
+        effective_slots: usize,
+        data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(WorkspaceInner {
                 core: core::SpillWorkspaceCore::new(total_bytes, effective_slots),
