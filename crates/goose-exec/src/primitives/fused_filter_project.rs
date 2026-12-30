@@ -62,7 +62,7 @@ use crate::primitives::lane_ir::operators::supports_lane_materialization;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::pipeline::pipeline_source_schema;
-use crate::primitives::pipeline::primitives_enabled;
+use crate::primitives::pipeline::primitives_enabled_for_host;
 use crate::primitives::span::HostBatchView;
 
 #[derive(Clone, Debug)]
@@ -93,6 +93,7 @@ pub struct FusedFilterProjectOp {
     filters: Vec<(FilterOp, String)>,
     project: ProjectOp,
     project_name: String,
+    host: Arc<goose_ir::GlobalContext>,
 }
 
 type UnfusedParts = (Vec<(FilterOp, String)>, ProjectOp, String);
@@ -106,8 +107,9 @@ impl FusedFilterProjectOp {
         filters: Vec<(FilterOp, String)>,
         project: ProjectOp,
         project_name: String,
+        host: Arc<goose_ir::GlobalContext>,
     ) -> Result<Box<Self>, Box<UnfusedParts>> {
-        if !primitives_enabled()
+        if !primitives_enabled_for_host(&host)
             || filters.is_empty()
             || project.exprs.len() != project.output_schema.fields.len()
         {
@@ -239,6 +241,7 @@ impl FusedFilterProjectOp {
             filters,
             project,
             project_name,
+            host,
         }))
     }
 
@@ -318,7 +321,7 @@ impl FusedFilterProjectOp {
             return self.replay_original(batch);
         }
 
-        let global = goose_ir::GlobalContext::current();
+        let global = &self.host;
         let t0_ns = global.monotonic_ns();
         let num_rows = batch.num_rows;
         let in_rows = batch.active_rows();
@@ -685,7 +688,8 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
 /// Must be called late (in [`crate::engine::pipeline::stage`] after `variant_projection`) so
 /// earlier passes inspect original `Filter`/`Project` steps.
 pub(crate) fn fuse_filter_project_steps(source: &PipelineSource<'_>, steps: &mut Vec<StreamStep>) {
-    if !primitives_enabled() || steps.len() < 2 {
+    let host = goose_ir::GlobalContext::current();
+    if !primitives_enabled_for_host(&host) || steps.len() < 2 {
         return;
     }
     let Some(base_schema) = pipeline_source_schema(source) else {
@@ -720,6 +724,7 @@ pub(crate) fn fuse_filter_project_steps(source: &PipelineSource<'_>, steps: &mut
                     pending_filters,
                     op,
                     name,
+                    Arc::clone(&host),
                 ) {
                     Ok(fused) => {
                         out.push(StreamStep::FusedFilterProject(fused));

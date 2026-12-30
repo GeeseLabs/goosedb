@@ -69,10 +69,12 @@ use crate::spill_arbiter::SpillWork;
 /// Returns whether the fused primitives fast path is enabled (default `true`; disable via
 /// `GOOSE_EXEC_PRIMITIVES=0` for diagnostic A/B comparisons).
 pub(crate) fn primitives_enabled() -> bool {
+    primitives_enabled_for_host(&goose_ir::GlobalContext::current())
+}
+
+pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
     !matches!(
-        goose_ir::GlobalContext::current()
-            .env_var("GOOSE_EXEC_PRIMITIVES")
-            .as_deref(),
+        host.env_var("GOOSE_EXEC_PRIMITIVES").as_deref(),
         Some("0" | "false" | "FALSE" | "off" | "OFF")
     )
 }
@@ -103,6 +105,7 @@ pub struct FusedAggPlan {
     pub allow_segmented: bool,
     pub radix_fallback_enabled: bool,
     pub est_acc_bytes_per_group: usize,
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
     pub(crate) tail_steps: Vec<FusedTailStep>,
 }
 
@@ -116,10 +119,11 @@ impl FusedAggPlan {
         tail_steps: &[StreamStep],
         num_drivers: usize,
     ) -> Option<Arc<Self>> {
+        let host = goose_ir::GlobalContext::current();
         // Keep `FusedAggPlan` restricted to `HashAggMode::Single`: `HashAggExec(Partial)`
         // preserves its L2-bounded `Partitioned` promotion and high-cardinality protection while
         // avoiding dead-lane `Project`/`PackKey`/`HashMix` work on low-selectivity inputs.
-        if !primitives_enabled()
+        if !primitives_enabled_for_host(&host)
             || agg_exec.mode != HashAggMode::Single
             || agg_exec.positional_groups
             || agg_exec.output_schema.len() != agg_exec.key_types.len() + agg_exec.agg_specs.len()
@@ -249,6 +253,7 @@ impl FusedAggPlan {
             allow_segmented,
             radix_fallback_enabled,
             est_acc_bytes_per_group,
+            host,
             tail_steps: saved_steps,
         }))
     }
@@ -508,7 +513,7 @@ impl FusedAggDriver {
         } else {
             0
         };
-        let global = goose_ir::GlobalContext::current();
+        let global = &self.plan.host;
         let t0_ns = global.monotonic_ns();
         if flow_active {
             self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);

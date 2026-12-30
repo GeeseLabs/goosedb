@@ -50,13 +50,14 @@ struct ProcessCharges {
 }
 
 impl ProcessCharges {
-    fn new(initial_limit: usize) -> Self {
+    fn new(initial_limit: usize, host: &GlobalContext) -> Self {
         let data_active = Arc::new(CachePadded(AtomicUsize::new(0)));
         let spill_limit = compute_spill_limit(initial_limit);
-        let spill_workspace = SpillWorkspace::with_data_pool_counter(
+        let spill_workspace = SpillWorkspace::with_data_pool_counter_for_host(
             spill_limit,
             DEFAULT_SPILL_SLOTS,
             Some(Arc::clone(&data_active)),
+            host,
         );
         Self {
             data_active,
@@ -152,7 +153,7 @@ impl ContainerMemory {
             let budget = ctx.default_memory_limit_bytes().map(|limit| Self {
                 worker: None,
                 limit,
-                charged: Arc::new(ProcessCharges::new(limit)),
+                charged: Arc::new(ProcessCharges::new(limit, ctx)),
             });
             ContextBudget(budget)
         })

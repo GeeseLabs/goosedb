@@ -574,7 +574,7 @@ pub(crate) fn finalize_fused_primitives(
         );
     }
 
-    let t0_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    let t0_ns = plan.host.monotonic_ns();
     let mut drivers = Vec::with_capacity(outcomes.len());
     let mut reservations = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
@@ -672,11 +672,9 @@ pub(crate) fn finalize_fused_primitives(
         }
     }
 
-    plan.agg_exec.metrics.add_wall_ns(
-        goose_ir::GlobalContext::current()
-            .monotonic_ns()
-            .saturating_sub(t0_ns),
-    );
+    plan.agg_exec
+        .metrics
+        .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));
 
     let mut buffer = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),

@@ -27,8 +27,12 @@ pub const MAX_ADAPTIVE_SPILL_SLOTS: usize = 32;
 /// Prevents 16–32 driver forced spills from queueing behind a fixed 8-slot semaphore while
 /// keeping transient scratch concurrency bounded on very large hosts.
 pub fn adaptive_spill_slots() -> usize {
-    goose_ir::GlobalContext::current()
-        .available_parallelism()
+    adaptive_spill_slots_for_host(&goose_ir::GlobalContext::current())
+}
+
+/// Computes host-adaptive concurrent spill scratch slots from `host` without ambient TLS lookup.
+pub fn adaptive_spill_slots_for_host(host: &goose_ir::GlobalContext) -> usize {
+    host.available_parallelism()
         .clamp(DEFAULT_SPILL_SLOTS, MAX_ADAPTIVE_SPILL_SLOTS)
 }
 

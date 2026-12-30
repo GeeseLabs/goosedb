@@ -74,10 +74,14 @@ pub(crate) struct BatchRng {
 }
 
 impl BatchRng {
-    pub(crate) fn new(domain: EntropyDomain) -> Self {
+    pub(crate) fn for_host(host: &GlobalContext, domain: EntropyDomain) -> Self {
         Self {
-            state: GlobalContext::current().entropy_u64(domain),
+            state: host.entropy_u64(domain),
         }
+    }
+
+    pub(crate) fn new(domain: EntropyDomain) -> Self {
+        Self::for_host(&GlobalContext::current(), domain)
     }
 
     #[inline]
@@ -651,8 +655,9 @@ pub(crate) fn eval_uuid_v7(
     if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let mut ms = GlobalContext::current().now_unix_millis().max(0) as u64;
-    let mut rng = BatchRng::new(EntropyDomain::Ids);
+    let host = GlobalContext::current();
+    let mut ms = host.now_unix_millis().max(0) as u64;
+    let mut rng = BatchRng::for_host(&host, EntropyDomain::Ids);
     // Start a 12-bit monotonic sequence in the lower half so rows within one batch
     // stay strictly time-ordered without overflowing into the next millisecond too early.
     let mut seq = (rng.next_u64() & 0x07ff) as u16;
