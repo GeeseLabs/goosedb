@@ -52,7 +52,7 @@ impl LocalUringDriver {
     ///
     /// Returns no driver when `num_drivers` is zero, `files` is empty, `GOOSE_LOCAL_IO=pread`,
     /// or `io_uring` is unavailable. In automatic mode the scan probes up to
-    /// [`LOCAL_URING_PROBED_FILES`] files of at least [`DIRECT_MIN_FILE_BYTES`] once, and every
+    /// `LOCAL_URING_PROBED_FILES` files of at least `DIRECT_MIN_FILE_BYTES` once, and every
     /// driver shares that decision; when none is cold the scan stays on `PreadFile`. Fewer
     /// drivers than requested are returned when the pool runs out of rings.
     pub fn acquire_for_files<'a>(
