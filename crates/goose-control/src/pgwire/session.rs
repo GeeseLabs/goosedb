@@ -113,10 +113,25 @@ pub(super) async fn serve(
     }
 }
 
+#[derive(Clone)]
+struct SessionStateSnapshot {
+    settings: Settings,
+    session_use: Option<SessionNamespace>,
+}
+
+impl SessionStateSnapshot {
+    fn capture(client: &Client, session_use: &Option<SessionNamespace>) -> Self {
+        Self {
+            settings: client.settings.clone(),
+            session_use: session_use.clone(),
+        }
+    }
+}
+
 struct Savepoint {
     name: String,
-    settings: Settings,
-    persistent: Option<Settings>,
+    state: SessionStateSnapshot,
+    persistent: Option<SessionStateSnapshot>,
 }
 
 enum TransactionState {
@@ -124,8 +139,9 @@ enum TransactionState {
     InBlock {
         failed: bool,
         read_only: bool,
-        /// Session settings without the active SET LOCAL overrides.
-        persistent: Option<Settings>,
+        before: Box<SessionStateSnapshot>,
+        /// Session state without the active SET LOCAL overrides.
+        persistent: Option<SessionStateSnapshot>,
         savepoints: Vec<Savepoint>,
     },
 }
@@ -375,15 +391,29 @@ impl<'a> Session<'a> {
         )
     }
 
-    fn end_transaction(&mut self) {
+    fn end_transaction(&mut self, command: &Command) -> &'static str {
+        self.portals.clear();
         if let TransactionState::InBlock {
-            persistent: Some(settings),
+            failed,
+            before,
+            persistent,
             ..
         } = std::mem::replace(&mut self.transaction, TransactionState::Idle)
         {
-            self.restore_settings(settings);
+            if failed || matches!(command, Command::Rollback) {
+                self.restore_state(*before);
+                return Command::Rollback.tag();
+            }
+            if let Some(state) = persistent {
+                self.restore_state(state);
+            }
         }
-        self.portals.clear();
+        command.tag()
+    }
+
+    fn restore_state(&mut self, state: SessionStateSnapshot) {
+        self.session_use = state.session_use;
+        self.restore_settings(state.settings);
     }
 
     fn savepoint(&self, name: &str) -> Result<usize, PgError> {
@@ -412,33 +442,49 @@ impl<'a> Session<'a> {
         value: Option<&str>,
         local: bool,
     ) -> Result<(), PgError> {
-        if local {
-            match &mut self.transaction {
-                TransactionState::Idle => {
-                    self.client
-                        .settings
-                        .clone()
-                        .set_with_sandbox(name, value, &self.sandbox)?;
-                    return Ok(());
-                }
-                TransactionState::InBlock { persistent, .. } => {
-                    persistent.get_or_insert_with(|| self.client.settings.clone());
-                }
+        let workspace = name
+            .eq_ignore_ascii_case("search_path")
+            .then(|| self.shared.control.baseline());
+        let user = self.effective_user();
+        let apply = |settings: &mut Settings, selected: &mut Option<SessionNamespace>| {
+            let report = settings.set_with_sandbox(name, value, &self.sandbox)?;
+            // A new path may recover a removed mount. Memory only has the default schema.
+            if let Some(workspace) = &workspace
+                && let Some(catalog) = selected.as_ref().and_then(|s| s.catalog.as_deref())
+                && workspace.runtime.mounts().resolve(catalog).is_none()
+                && (workspace.runtime.database().is_some()
+                    || settings.explicit("search_path").is_none_or(|path| {
+                        primary_schema_from_search_path(path, &user).eq_ignore_ascii_case("default")
+                    }))
+            {
+                *selected = None;
             }
-        } else if let TransactionState::InBlock {
-            persistent: Some(settings),
-            ..
-        } = &mut self.transaction
-        {
-            settings.set_with_sandbox(name, value, &self.sandbox)?;
+            Ok::<_, PgError>(report)
+        };
+        match &mut self.transaction {
+            TransactionState::Idle if local => {
+                self.client
+                    .settings
+                    .clone()
+                    .set_with_sandbox(name, value, &self.sandbox)?;
+                return Ok(());
+            }
+            TransactionState::InBlock { persistent, .. } if local => {
+                persistent.get_or_insert_with(|| {
+                    SessionStateSnapshot::capture(&self.client, &self.session_use)
+                });
+            }
+            TransactionState::InBlock {
+                persistent: Some(state),
+                ..
+            } => {
+                apply(&mut state.settings, &mut state.session_use)?;
+            }
+            _ => {}
         }
-        if let Some(name) = self
-            .client
-            .settings
-            .set_with_sandbox(name, value, &self.sandbox)?
-        {
-            let value = self.client.settings.get(name).to_owned();
-            self.wire.parameter_status(name, &value);
+        if let Some(name) = apply(&mut self.client.settings, &mut self.session_use)? {
+            self.wire
+                .parameter_status(name, self.client.settings.get(name));
         }
         Ok(())
     }
@@ -451,6 +497,10 @@ impl<'a> Session<'a> {
                     self.transaction = TransactionState::InBlock {
                         failed: false,
                         read_only: *read_only,
+                        before: Box::new(SessionStateSnapshot::capture(
+                            &self.client,
+                            &self.session_use,
+                        )),
                         persistent: None,
                         savepoints: Vec::new(),
                     };
@@ -464,16 +514,7 @@ impl<'a> Session<'a> {
                     *tx_read_only |= *read_only;
                 }
             },
-            Command::Commit => {
-                if matches!(
-                    self.transaction,
-                    TransactionState::InBlock { failed: true, .. }
-                ) {
-                    tag = Command::Rollback.tag();
-                }
-                self.end_transaction();
-            }
-            Command::Rollback => self.end_transaction(),
+            Command::Commit | Command::Rollback => tag = self.end_transaction(command),
             Command::Savepoint(name) => {
                 let TransactionState::InBlock {
                     persistent,
@@ -492,7 +533,7 @@ impl<'a> Session<'a> {
                 }
                 savepoints.push(Savepoint {
                     name: name.clone(),
-                    settings: self.client.settings.clone(),
+                    state: SessionStateSnapshot::capture(&self.client, &self.session_use),
                     persistent: persistent.clone(),
                 });
             }
@@ -514,13 +555,13 @@ impl<'a> Session<'a> {
                         savepoints.truncate(index + 1);
                         *persistent = savepoints[index].persistent.clone();
                         *failed = false;
-                        savepoints[index].settings.clone()
+                        savepoints[index].state.clone()
                     }
                     TransactionState::Idle => {
                         unreachable!("savepoint exists only inside a transaction block")
                     }
                 };
-                self.restore_settings(restored);
+                self.restore_state(restored);
             }
             Command::SetTransaction { read_only } => {
                 if *read_only == Some(false) && self.sandbox.read_only {
@@ -590,7 +631,7 @@ impl<'a> Session<'a> {
             ..
         } = &mut self.transaction
         {
-            *persistent = next.clone();
+            persistent.settings = next.clone();
         }
         self.restore_settings(next);
         Ok(())
@@ -851,7 +892,21 @@ impl<'a> Session<'a> {
         if !requires_auth && !self.client.user.is_empty() {
             request.session_user = Some(self.client.user.clone());
         }
-        if self.session_use.is_some() || self.client.settings.explicit("search_path").is_some() {
+        // A new USE must be able to replace a missing catalog, including during Describe.
+        if stripped
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("USE"))
+            && matches!(
+                goose_sql::parse_context_sql(stripped),
+                Ok(Some(goose_sql::ContextStatement::Use { .. }))
+            )
+        {
+            request.session_namespace_out = Some(Arc::new(parking_lot::Mutex::new(
+                SessionNamespace::default(),
+            )));
+        } else if self.session_use.is_some()
+            || self.client.settings.explicit("search_path").is_some()
+        {
             let (catalog, _) = self.default_catalog_and_schema();
             let schema = self.active_schema();
             let namespace =
@@ -865,15 +920,16 @@ impl<'a> Session<'a> {
     }
 
     fn absorb_use(&mut self, selected: SessionNamespace) {
-        self.session_use = Some(selected);
-        self.client.settings.clear_explicit("search_path");
         if let TransactionState::InBlock {
             persistent: Some(persistent),
             ..
         } = &mut self.transaction
         {
-            persistent.clear_explicit("search_path");
+            persistent.session_use = Some(selected.clone());
+            persistent.settings.clear_explicit("search_path");
         }
+        self.session_use = Some(selected);
+        self.client.settings.clear_explicit("search_path");
     }
 
     fn absorb_sandbox(&mut self, updated: goose_dataframe::context::SessionSandbox) {
@@ -889,7 +945,7 @@ impl<'a> Session<'a> {
             ..
         } = &mut self.transaction
         {
-            persistent.clamp_to_sandbox(&self.sandbox);
+            persistent.settings.clamp_to_sandbox(&self.sandbox);
         }
     }
 
@@ -903,20 +959,9 @@ impl<'a> Session<'a> {
         let plane = self.plane().await?;
         let mut refusal = self.write_refusal(&plane);
         let sandbox_out = Arc::new(parking_lot::Mutex::new(self.sandbox));
-        let stripped = goose_sql::strip_leading_sql_comments(sql);
-        let has_use = stripped.len() <= 2048
-            && stripped
-                .get(..3)
-                .is_some_and(|p| p.eq_ignore_ascii_case("USE"))
-            && matches!(
-                goose_sql::parse_context_sql(stripped),
-                Ok(Some(goose_sql::ContextStatement::Use { .. }))
-            );
-        let namespace_out =
-            has_use.then(|| Arc::new(parking_lot::Mutex::new(SessionNamespace::default())));
         let mut request = self.request(refusal.as_ref(), sql, params);
         request.sandbox_out = Some(sandbox_out.clone());
-        request.session_namespace_out = namespace_out.clone();
+        let namespace_out = request.session_namespace_out.clone();
         enum SubmitCancelState {
             Pending,
             Bound(String),

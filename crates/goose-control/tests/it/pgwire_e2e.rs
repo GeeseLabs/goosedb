@@ -23,6 +23,7 @@ use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
+use goose_control::JobState;
 use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::PgWireServer;
@@ -1448,6 +1449,31 @@ async fn active_jobs(control: &ControlPlane, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_cancels_with_full_pipeline_and_unread_socket_data() {
+    let control = open_plane();
+    register_paced_source(&control);
+    let server = Server::start(control.clone()).await;
+    for extra in [0, 8192] {
+        let mut client = server.client().await;
+        client.send(&frame('Q', &cstr("SELECT n FROM paced"))).await;
+        active_jobs(&control, 1).await;
+        // Include the tag, length and NUL in the 64 KiB boundary.
+        let next = format!("SELECT 1{}", " ".repeat((64 << 10) + extra - 14));
+        client.send(&frame('Q', &cstr(&next))).await;
+        client.stream.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), active_jobs(&control, 0))
+            .await
+            .expect("full pipeline masked TCP EOF");
+        assert_eq!(
+            control.jobs.store.list(None, 1)[0].state,
+            JobState::Cancelled
+        );
+    }
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_queries_stop_on_cancel_timeout_disconnect_and_limits() {
     let mut limited = principal("limited", &["query:read"]);
     limited.quota.max_scan_bytes = Some(1);
@@ -1720,9 +1746,8 @@ async fn pgwire_disconnect_during_submit_cancels_submitted_job_without_orphan() 
     server.task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn duplicate_schema_and_table_return_non_retryable_sqlstates() {
-    let dir = TestDir::new("pgwire-duplicates");
+async fn lake_server(name: &str) -> (TestDir, Server) {
+    let dir = TestDir::new(name);
     let uri = goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
     let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
         "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{uri}\"\nread_only = false\n"
@@ -1734,7 +1759,95 @@ async fn duplicate_schema_and_table_return_non_retryable_sqlstates() {
     };
     let control = plane(config, Default::default());
     control.reload_workspace(None, Some(&ws)).unwrap();
-    let server = Server::start(control).await;
+    (dir, Server::start(control).await)
+}
+
+#[tokio::test]
+async fn transaction_boundaries_restore_settings_and_use_together() {
+    let (_dir, server) = lake_server("pgwire-transaction").await;
+    let mut client = server.client().await;
+    let probe = "SELECT current_database(), current_schema()";
+    let engine = "SELECT current_database(), current_schema(), 1";
+    for end in ["ROLLBACK", "COMMIT"] {
+        let sql = "BEGIN; SET search_path = staging; SHOW search_path";
+        assert_eq!(rows(&client.query(sql).await), [["staging"]]);
+        if end == "COMMIT" {
+            assert_eq!(status(&client.query("SELECT nope").await), 'E');
+        }
+        assert_eq!(client.query(end).await[0].text(), "ROLLBACK");
+        assert_eq!(rows(&client.query("SHOW search_path").await), [["default"]]);
+        assert_eq!(rows(&client.query(probe).await), [["ada", "default"]]);
+    }
+    for end in ["ROLLBACK", "ROLLBACK TO s; COMMIT"] {
+        let sql = "SET search_path = analytics; BEGIN; SAVEPOINT s; USE lake.staging";
+        assert_eq!(rows(&client.query(sql).await), [["lake", "staging"]]);
+        assert_eq!(
+            rows(&client.query(engine).await),
+            [["lake", "staging", "1"]]
+        );
+        assert_eq!(status(&client.query(end).await), 'I');
+        assert_eq!(
+            rows(&client.query("SHOW search_path").await),
+            [["analytics"]]
+        );
+        assert_eq!(rows(&client.query(probe).await), [["ada", "default"]]);
+        client.query("RESET search_path").await;
+        assert_eq!(rows(&client.query("SHOW search_path").await), [["default"]]);
+        assert_eq!(
+            rows(&client.query(engine).await),
+            [["memory", "default", "1"]]
+        );
+    }
+    let sql = "BEGIN; USE lake.staging; SET search_path = analytics;
+               SET LOCAL search_path = staging; COMMIT";
+    assert_eq!(status(&client.query(sql).await), 'I');
+    assert_eq!(
+        rows(&client.query(engine).await),
+        [["lake", "analytics", "1"]]
+    );
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn removed_mount_blocks_queries_until_explicit_reselection() {
+    let (_dir, server) = lake_server("pgwire-removed-mount").await;
+    let mut client = server.client().await;
+    let mut other = server.client().await;
+    for session in [&mut client, &mut other] {
+        assert_eq!(
+            rows(&session.query("USE lake.staging").await),
+            [["lake", "staging"]]
+        );
+    }
+    server.control.reload_workspace(None, None).unwrap();
+    for sql in [
+        "SELECT * FROM orders",
+        "INSERT INTO orders VALUES (1)",
+        "UPDATE orders SET id = 2",
+        "SELECT current_database(), 1",
+    ] {
+        let replies = client.query(sql).await;
+        let message = replies[0].field('M').unwrap();
+        assert!(
+            message.contains("Catalog 'lake' does not exist"),
+            "{sql}: {message}"
+        );
+    }
+    let sql = "USE memory; SELECT current_database(), 1";
+    assert_eq!(
+        rows(&client.query(sql).await),
+        [["memory", "default"], ["memory", "1"]]
+    );
+    let sql = "SET search_path = 'default'; SELECT current_database(), 1";
+    assert_eq!(rows(&other.query(sql).await), [["memory", "1"]]);
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_schema_and_table_return_non_retryable_sqlstates() {
+    let (_dir, server) = lake_server("pgwire-duplicates").await;
     let mut client = server.client().await;
 
     for (sql, code) in [

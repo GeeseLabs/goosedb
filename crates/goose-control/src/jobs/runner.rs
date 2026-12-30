@@ -429,10 +429,12 @@ impl JobManager {
                         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
                         .map(str::to_owned)
                 };
-                let _ = session.execute_context_statement(goose_sql::ContextStatement::Use {
-                    database: db,
-                    namespace: ns,
-                });
+                session
+                    .execute_context_statement(goose_sql::ContextStatement::Use {
+                        database: db,
+                        namespace: ns,
+                    })
+                    .map_err(ControlError::from_dataframe)?;
             }
             let effective_user = req
                 .session_user
