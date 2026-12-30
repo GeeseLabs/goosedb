@@ -98,15 +98,91 @@ read_only = true
         })
 }
 
-pub(crate) fn location(
+/// Where a command may find a Goosefile when `--workspace` names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// Nowhere, as `--no-workspace` asks.
+    Nothing,
+    /// `GOOSE_WORKSPACE`, then the configuration file.
+    Configured,
+    /// The same places, then the working directory, whose Goosefile is untrusted.
+    Discovered,
+}
+
+impl Fallback {
+    pub fn new(no_workspace: bool, discover: bool) -> Self {
+        match (no_workspace, discover) {
+            (true, _) => Self::Nothing,
+            (false, false) => Self::Configured,
+            (false, true) => Self::Discovered,
+        }
+    }
+}
+
+/// Shared Goosefile selection for `copy`, `inspect`, and `diff`.
+pub(crate) struct WorkspaceSelection<'a> {
+    pub files: &'a crate::cli::ConfigFiles,
+    pub workspace: Option<&'a str>,
+    pub no_workspace: bool,
+    pub profile: Option<&'a str>,
+}
+
+impl WorkspaceSelection<'_> {
+    /// Opens local database options for the selected Goosefile. `discover` allows an untrusted
+    /// Goosefile in the working directory.
+    pub async fn local_options(
+        &self,
+        discover: bool,
+    ) -> exn::Result<goose_dataframe::DatabaseOptions, CliError> {
+        let (loc, explicit) = crate::config::client::resolve_workspace_only(
+            self.files,
+            self.workspace.map(str::to_owned),
+            Fallback::new(self.no_workspace, discover),
+        )?;
+        let posture = crate::sql::local_workspace_posture(loc.is_some(), explicit)?;
+        let mut options =
+            goose_dataframe::DatabaseOptions::default().with_trust_posture(posture.clone());
+        let spec = load_with_profile(loc.as_deref(), self.profile, posture).await?;
+        if loc.is_some() {
+            options.workspace = Some(spec);
+        }
+        Ok(options)
+    }
+
+    /// Connects a remote client whose jobs carry the selected Goosefile. Remote commands never
+    /// auto-discover a Goosefile in the working directory.
+    pub async fn connect(
+        &self,
+        target: &crate::config::CoordinatorTarget,
+    ) -> exn::Result<crate::client::Remote, CliError> {
+        let settings = crate::config::layers::Settings::load(self.files, false)?.file;
+        let loc = location(
+            self.workspace.map(str::to_owned),
+            settings.client.workspace,
+            Fallback::new(self.no_workspace, false),
+        )?;
+        let spec = load_with_profile(
+            loc.as_deref(),
+            self.profile,
+            WorkspacePosture::RemoteUntrusted,
+        )
+        .await?;
+        crate::client::Remote::from_target(target)?
+            .with_stage_execution_mode(settings.execution.stage_execution_mode)
+            .with_workspace(spec)
+    }
+}
+
+pub fn location(
     flag: Option<String>,
     configured: Option<String>,
-    discover: bool,
+    fallback: Fallback,
 ) -> exn::Result<Option<String>, CliError> {
-    let explicit = flag
-        .or_else(|| crate::config::non_empty_env("GOOSE_WORKSPACE"))
-        .or(configured);
-    if explicit.is_some() || !discover {
+    if flag.is_some() || fallback == Fallback::Nothing {
+        return Ok(flag);
+    }
+    let explicit = crate::config::non_empty_env("GOOSE_WORKSPACE").or(configured);
+    if explicit.is_some() || fallback == Fallback::Configured {
         return Ok(explicit);
     }
     Ok(workspace::discover_in_dir(".")

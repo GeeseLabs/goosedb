@@ -414,8 +414,11 @@ fn execute(
             let explicit_arg = opts
                 .explicit_file()
                 .map(|p| p.to_string_lossy().into_owned());
-            let (Some(loc), is_explicit) =
-                crate::config::client::resolve_workspace_only(files, explicit_arg, false)?
+            let (Some(loc), is_explicit) = crate::config::client::resolve_workspace_only(
+                files,
+                explicit_arg,
+                crate::workspace::Fallback::Discovered,
+            )?
             else {
                 exn::bail!(CliError::invalid_arg("No Goosefile found"));
             };

@@ -178,8 +178,11 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
         }
         _ => resolved.warehouse.clone(),
     };
-    let workspace_path =
-        workspace::location(args.workspace.clone(), server_file.server.workspace, false)?;
+    let workspace_path = workspace::location(
+        args.workspace.clone(),
+        server_file.server.workspace,
+        workspace::Fallback::Configured,
+    )?;
     let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
     let (spec, memory) = serve_workspace(
         binding.snapshot(),

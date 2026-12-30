@@ -264,3 +264,46 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
     .unwrap();
     assert!(!handled_missing && !applied);
 }
+
+#[test]
+fn location_honors_fallback_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let discovered = dir.path().join("Goosefile.toml");
+    std::fs::write(&discovered, "[defaults]\n").unwrap();
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_WORKSPACE", "/env/Goosefile.toml")
+        .build();
+    let _guard = host.enter();
+
+    assert_eq!(
+        location(
+            Some("/flag.toml".into()),
+            Some("/cfg.toml".into()),
+            Fallback::Nothing,
+        )
+        .unwrap()
+        .as_deref(),
+        Some("/flag.toml")
+    );
+    assert_eq!(
+        location(None, Some("/cfg.toml".into()), Fallback::Nothing).unwrap(),
+        None
+    );
+    assert_eq!(
+        location(None, Some("/cfg.toml".into()), Fallback::Configured)
+            .unwrap()
+            .as_deref(),
+        Some("/env/Goosefile.toml")
+    );
+
+    let no_env = goose_ir::GlobalContext::isolated().build();
+    let _guard = no_env.enter();
+    assert_eq!(
+        location(None, Some("/cfg.toml".into()), Fallback::Configured)
+            .unwrap()
+            .as_deref(),
+        Some("/cfg.toml")
+    );
+    assert_eq!(location(None, None, Fallback::Configured).unwrap(), None);
+    assert_eq!(location(None, None, Fallback::Nothing).unwrap(), None);
+}

@@ -455,7 +455,7 @@ pub(super) fn attach_reloader(
                 let path = workspace::location(
                     args.workspace.clone(),
                     reloaded.file.server.workspace,
-                    false,
+                    workspace::Fallback::Configured,
                 )?;
                 runtime.block_on(workspace::ServerWorkspace::open(path.as_deref()))?
             } else {

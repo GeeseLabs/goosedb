@@ -315,10 +315,12 @@ pub mod worker {
     pub use crate::worker::worker_location_policy;
 }
 pub mod workspace {
+    pub use crate::workspace::Fallback;
     pub use crate::workspace::SessionSettings;
     pub use crate::workspace::edit;
     pub use crate::workspace::load;
     pub use crate::workspace::load_with_profile;
+    pub use crate::workspace::location;
     pub use crate::workspace::parse_text;
     pub use crate::workspace::remote_script_credentials;
 }

@@ -175,7 +175,7 @@ pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
     } else {
         let explicit =
             opts.workspace.is_some() || config::non_empty_env("GOOSE_WORKSPACE").is_some();
-        let path = workspace::location(opts.workspace, None, true)?;
+        let path = workspace::location(opts.workspace, None, workspace::Fallback::Discovered)?;
         let posture = crate::sql::local_workspace_posture(path.is_some(), explicit)?;
         let spec =
             workspace::load_with_profile(path.as_deref(), opts.profile.as_deref(), posture.clone())

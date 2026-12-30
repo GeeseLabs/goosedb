@@ -758,6 +758,13 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
             .try_exists()
             .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?;
 
+    let selection = crate::workspace::WorkspaceSelection {
+        files: &args.remote.files,
+        workspace: args.workspace.as_deref(),
+        no_workspace: args.no_workspace,
+        profile: args.profile.as_deref(),
+    };
+
     if !args.show_sql {
         let is_local_target = args.target == "-" || local_exists;
         let remote_target =
@@ -773,21 +780,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
             };
 
         if let Some(coord_target) = remote_target {
-            let settings = crate::config::layers::Settings::load(&args.remote.files, false)?;
-            let ws_loc = crate::workspace::location(
-                args.workspace,
-                settings.file.client.workspace.clone(),
-                false,
-            )?;
-            let spec = crate::workspace::load_with_profile(
-                ws_loc.as_deref(),
-                args.profile.as_deref(),
-                goose_io::workspace::TrustPosture::RemoteUntrusted,
-            )
-            .await?;
-            let client = crate::client::Remote::from_target(&coord_target)?
-                .with_stage_execution_mode(settings.file.execution.stage_execution_mode)
-                .with_workspace(spec)?;
+            let client = selection.connect(&coord_target).await?;
 
             let mut _staged_stdin = None;
             let mut _packed_upload = None;
@@ -975,27 +968,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                 format_show_sql(&source, args.sample, max_scan_rows)
             ));
         }
-        let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
-            &args.remote.files,
-            args.workspace,
-            args.no_workspace,
-        )?;
-        let posture =
-            crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
-        let spec = if workspace_loc.is_some() {
-            Some(
-                crate::workspace::load_with_profile(
-                    workspace_loc.as_deref(),
-                    args.profile.as_deref(),
-                    posture.clone(),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        let mut opts = DatabaseOptions::default().with_trust_posture(posture);
-        opts.workspace = spec;
+        let opts = selection.local_options(true).await?;
         let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
         let mut runner = QueryRunner::Local(db);
         let display_target = if is_remote {
