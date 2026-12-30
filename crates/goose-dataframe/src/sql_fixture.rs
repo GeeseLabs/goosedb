@@ -50,7 +50,16 @@ impl SqlFixture for SessionContext {
     }
 
     fn fixture_table(&self, name: &str) -> exn::Result<FixtureQuery<'_>, DataFrameError> {
-        self.fixture_query(&format!("SELECT * FROM \"{}\"", name.replace('"', "\"\"")))
+        let target = if let Some(rel) = goose_ir::RelationRef::parse(name) {
+            rel.parts()
+                .iter()
+                .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(".")
+        } else {
+            format!("\"{}\"", name.replace('"', "\"\""))
+        };
+        self.fixture_query(&format!("SELECT * FROM {target}"))
     }
 
     fn fixture_output(&self, sql: &str) -> exn::Result<SqlOutput, DataFrameError> {
