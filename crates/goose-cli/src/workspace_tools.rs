@@ -255,6 +255,7 @@ fn reload_remote(
     format: ReloadFormat,
     agent: bool,
     files: &crate::cli::ConfigFiles,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
     let remote_args = crate::cli::ConnectionArgs {
         files: crate::cli::ConfigFiles {
@@ -265,7 +266,7 @@ fn reload_remote(
         token: token.map(str::to_owned),
         token_file: token_file.map(Path::to_path_buf),
     };
-    let target = crate::config::client::resolve_admin_coordinator_target(&remote_args)?
+    let target = crate::config::client::resolve_admin_coordinator_target(&remote_args, console)?
         .ok_or_else(|| {
             CliError::invalid_arg(
                 "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
@@ -362,7 +363,10 @@ fn explain_workspace_error(message: &str) -> String {
     )
 }
 
-fn execute(args: &Tools) -> exn::Result<String, CliError> {
+fn execute(
+    args: &Tools,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<String, CliError> {
     match args {
         Tools::Reload {
             connect,
@@ -378,6 +382,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             *format,
             *agent,
             files,
+            console,
         ),
         Tools::Init { file } => {
             crate::workspace::init(file)?;
@@ -498,8 +503,12 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
     }
 }
 
-pub(crate) fn run(args: &Tools, json_errors: bool) -> i32 {
-    let (output, status) = match execute(args) {
+pub(crate) fn run(
+    args: &Tools,
+    json_errors: bool,
+    console: crate::execution_log::ConsoleLog,
+) -> i32 {
+    let (output, status) = match execute(args, console) {
         Ok(text) => (text, 0),
         Err(e) => {
             if let Tools::Check { inspect: opts, .. } = args

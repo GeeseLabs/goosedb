@@ -58,7 +58,7 @@ pub(crate) use self::sql_args::resolve_agent_mode;
 use crate::config::ByteSize;
 use crate::error::CliError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevelArg {
     Error,
@@ -66,6 +66,18 @@ pub enum LogLevelArg {
     Info,
     Debug,
     Trace,
+}
+
+impl From<log::Level> for LogLevelArg {
+    fn from(level: log::Level) -> Self {
+        match level {
+            log::Level::Error => Self::Error,
+            log::Level::Warn => Self::Warn,
+            log::Level::Info => Self::Info,
+            log::Level::Debug => Self::Debug,
+            log::Level::Trace => Self::Trace,
+        }
+    }
 }
 
 impl LogLevelArg {

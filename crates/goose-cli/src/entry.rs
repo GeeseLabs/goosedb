@@ -167,13 +167,16 @@ pub fn main() {
     let is_diff = matches!(cli.command, Command::Diff(_));
     let default_error_exit = if is_diff { 2 } else { 1 };
 
-    if let Err(err) = execution_log::install(cli.log_level, cli.log_format, is_daemon) {
-        emit_cli_error(&err, json_errors);
-        std::process::exit(default_error_exit);
-    }
+    let console = match execution_log::install(cli.log_level, cli.log_format, is_daemon) {
+        Ok(console) => console,
+        Err(err) => {
+            emit_cli_error(&err, json_errors);
+            std::process::exit(default_error_exit);
+        }
+    };
 
     if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(args, json_errors));
+        std::process::exit(workspace_tools::run(args, json_errors, console));
     }
     if let Command::Completions(args) = cli.command {
         match completions::run(args) {
@@ -210,12 +213,12 @@ pub fn main() {
             }),
             Command::Mcp(args) => crate::mcp::run(args).await.map(|()| 0),
             Command::Job(args) => job::run(args).await.map(|()| 0),
-            Command::Flock(cmd) => flock::handle_command(cmd).await.map(|()| 0),
+            Command::Flock(cmd) => flock::handle_command(cmd, console).await.map(|()| 0),
             Command::Sql(args) => sql::run(*args).await.map(|()| 0),
             Command::Copy(args) => copy::run(*args).await.map(|()| 0),
-            Command::Ui(args) => ui::run(*args).await.map(|()| 0),
-            Command::Serve(args) => serve::run(*args).await.map(|()| 0),
-            Command::Worker(args) => worker::run(*args).await.map(|()| 0),
+            Command::Ui(args) => ui::run(*args, console).await.map(|()| 0),
+            Command::Serve(args) => serve::run(*args, console).await.map(|()| 0),
+            Command::Worker(args) => worker::run(*args, console).await.map(|()| 0),
         };
         let error_code = default_error_exit;
         match res {

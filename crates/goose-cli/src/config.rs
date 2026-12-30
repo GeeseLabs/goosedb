@@ -548,8 +548,15 @@ impl ServerConfigFile {
         Ok(layers::Settings::from_paths(vec![(layers::Layer::Explicit, path.to_owned())])?.file)
     }
 
-    pub fn auth_credential(&self) -> exn::Result<Option<String>, CliError> {
-        resolve_explicit_credential(self.auth.token.as_deref(), self.auth.token_file.as_deref())
+    pub(crate) fn auth_credential_with_console(
+        &self,
+        console: crate::execution_log::ConsoleLog,
+    ) -> exn::Result<Option<String>, CliError> {
+        resolve_explicit_credential_with_console(
+            self.auth.token.as_deref(),
+            self.auth.token_file.as_deref(),
+            console,
+        )
     }
 }
 
@@ -673,18 +680,33 @@ pub(crate) fn resolve_bearer_credential(
     token_file: Option<&Path>,
     fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
 ) -> exn::Result<Option<String>, CliError> {
-    if let Some(token) = resolve_explicit_credential(token, token_file)? {
+    resolve_bearer_credential_with_console(
+        token,
+        token_file,
+        fallback,
+        crate::execution_log::ConsoleLog::default(),
+    )
+}
+
+pub(crate) fn resolve_bearer_credential_with_console(
+    token: Option<&str>,
+    token_file: Option<&Path>,
+    fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<Option<String>, CliError> {
+    if let Some(token) = resolve_explicit_credential_with_console(token, token_file, console)? {
         return Ok(Some(token));
     }
-    if let Some(token) = env_credential()? {
+    if let Some(token) = env_credential_with_console(console)? {
         return Ok(Some(token));
     }
     fallback()
 }
 
-pub(crate) fn resolve_explicit_credential(
+fn resolve_explicit_credential_with_console(
     token: Option<&str>,
     token_file: Option<&Path>,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<String>, CliError> {
     if token.is_some() && token_file.is_some() {
         return Err(
@@ -695,12 +717,14 @@ pub(crate) fn resolve_explicit_credential(
         return Ok(Some(t.to_string()));
     }
     if let Some(path) = token_file {
-        return read_token(path).map(Some);
+        return read_token_with_console(path, console).map(Some);
     }
     Ok(None)
 }
 
-pub(crate) fn env_credential() -> exn::Result<Option<String>, CliError> {
+fn env_credential_with_console(
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<Option<String>, CliError> {
     let credential = |key: &str| {
         goose_ir::GlobalContext::current()
             .env_var_os(key)
@@ -717,14 +741,23 @@ pub(crate) fn env_credential() -> exn::Result<Option<String>, CliError> {
         return Ok(Some(t));
     }
     if let Some(file) = credential("GOOSE_TOKEN_FILE")? {
-        return read_token(Path::new(&file)).map(Some);
+        return read_token_with_console(Path::new(&file), console).map(Some);
     }
     Ok(None)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn cluster_credentials(
     explicit: Option<&Path>,
     file: &AuthSection,
+) -> exn::Result<Vec<String>, CliError> {
+    cluster_credentials_with_console(explicit, file, crate::execution_log::ConsoleLog::default())
+}
+
+pub(crate) fn cluster_credentials_with_console(
+    explicit: Option<&Path>,
+    file: &AuthSection,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Vec<String>, CliError> {
     let env_path = non_empty_env("GOOSE_CLUSTER_TOKEN_FILE").map(PathBuf::from);
     let paths = if let Some(path) = explicit.or(env_path.as_deref()) {
@@ -744,7 +777,7 @@ pub fn cluster_credentials(
     };
     let mut tokens = Vec::new();
     for path in paths {
-        let text = read_credential_file(path)?;
+        let text = read_credential_file(path, console)?;
         let start = tokens.len();
         for line in text.lines() {
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -763,24 +796,39 @@ pub fn cluster_credentials(
 }
 
 pub(crate) fn read_token(path: &Path) -> exn::Result<String, CliError> {
-    let value = read_credential_file(path)?;
+    read_token_with_console(path, crate::execution_log::ConsoleLog::default())
+}
+
+pub(crate) fn read_token_with_console(
+    path: &Path,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<String, CliError> {
+    let value = read_credential_file(path, console)?;
     if !goose_io::auth::valid_bearer(&value) {
         return Err(CliError::auth_required("Invalid credential file").into());
     }
     Ok(value)
 }
 
-fn read_credential_file(path: &Path) -> exn::Result<String, CliError> {
+fn read_credential_file(
+    path: &Path,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<String, CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0) {
-            eprintln!(
-                "Warning: credential file {} can be read by other users; use chmod 600.",
-                path.display()
+            console.notice(
+                log::Level::Warn,
+                format_args!(
+                    "Warning: credential file {} can be read by other users; use chmod 600.",
+                    path.display()
+                ),
             );
         }
     }
+    #[cfg(not(unix))]
+    let _ = console;
     const MAX: usize = 32 * 1024;
     let bytes = goose_ir::GlobalContext::current()
         .read_host_file_limited(path, MAX + 3)

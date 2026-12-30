@@ -25,6 +25,7 @@ use crate::config;
 use crate::config::ByteSize;
 use crate::config::DurationSecs;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 
 pub(crate) struct ShutdownSignal {
     #[cfg(unix)]
@@ -428,6 +429,7 @@ pub(crate) fn set_private_result_permissions(path: &Path) -> std::io::Result<()>
 pub(crate) async fn open_cache(
     c: &goose_io::caching::CacheSettings,
     scope: &str,
+    console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
     use goose_io::LocalFileStore;
     use goose_io::caching::CachingObjectStore;
@@ -448,23 +450,24 @@ pub(crate) async fn open_cache(
             // from starting on a full, read-only, or degraded volume; queries transparently fall
             // back to the backing store.
             Err(error) => {
-                log::warn!(
-                    "Object cache at {} disabled during startup (bypassing to origin): {}",
-                    dir.display(),
-                    error.message
-                );
-                eprintln!(
-                    "warning: object cache at {} skipped: {}",
-                    dir.display(),
-                    error.message
+                console.notice(
+                    log::Level::Warn,
+                    format_args!(
+                        "warning: object cache at {} skipped: {}",
+                        dir.display(),
+                        error.message
+                    ),
                 );
                 return Ok(());
             }
         };
         if c.cache_dir_detected {
-            eprintln!(
-                "Object cache: using instance storage {} (--cache-disk 0 disables it)",
-                dir.display()
+            console.notice(
+                log::Level::Info,
+                format_args!(
+                    "Object cache: using instance storage {} (--cache-disk 0 disables it)",
+                    dir.display()
+                ),
             );
         }
         install_process_cache(std::sync::Arc::new(store)).map_err(CliError::from_io)?;
@@ -472,12 +475,12 @@ pub(crate) async fn open_cache(
     Ok(())
 }
 
-pub(crate) async fn close_cache() -> exn::Result<(), CliError> {
+pub(crate) async fn close_cache(console: ConsoleLog) -> exn::Result<(), CliError> {
     if goose_io::caching::process_cache().is_some() {
         goose_io::caching::close_process_cache()
             .await
             .map_err(CliError::from_io)?;
-        eprintln!("Object cache closed warm.");
+        console.notice(log::Level::Info, format_args!("Object cache closed warm."));
     }
     Ok(())
 }

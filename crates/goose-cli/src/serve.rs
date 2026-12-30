@@ -34,7 +34,9 @@ use self::auth::server_auth;
 use self::config::StartupServeSnapshot;
 #[cfg(feature = "test-utils")]
 pub use self::config::parse_shuffle_compression_env;
+#[cfg(feature = "test-utils")]
 pub use self::config::resolve_serve_config;
+use self::config::resolve_serve_config_with_console;
 pub(crate) use self::reload::ReloadWatchSpec;
 use self::reload::attach_reloader;
 pub(crate) use self::reload::reload_workspace_blocking;
@@ -45,6 +47,7 @@ use self::reload::watch_extra_paths;
 use crate::cli::ServeArgs;
 use crate::config as cli_config;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
 use crate::platform::default_threads;
@@ -110,20 +113,29 @@ pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, contr
     }
 }
 
-pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(), CliError> {
     let server_file = cli_config::layers::Settings::load(&args.files, true)?.file;
     if server_file.auth.token.is_some() {
-        crate::output::stderr_line(format_args!(
-            "Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."
-        ))?;
+        console.notice(
+            log::Level::Warn,
+            format_args!(
+                "Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."
+            ),
+        );
     }
-    let mut resolved = resolve_serve_config(&args, &server_file)?;
+    let mut resolved = resolve_serve_config_with_console(&args, &server_file, console)?;
 
     let ServerAuth {
         authenticator,
         dev_secret,
         insecure,
-    } = server_auth(&args, &server_file.auth, resolved.bearer.is_some(), None)?;
+    } = server_auth(
+        &args,
+        &server_file.auth,
+        resolved.bearer.is_some(),
+        None,
+        console,
+    )?;
     if authenticator.is_none() && resolved.bearer.is_none() && !insecure {
         let addr = tokio::net::lookup_host(&resolved.http_addr)
             .await
@@ -135,7 +147,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         resolved.http_addr = addr.to_string();
     }
-    open_cache(&resolved.cache, "coordinator").await?;
+    open_cache(&resolved.cache, "coordinator", console).await?;
 
     let warehouse_dir = prepare_local_warehouse(resolved.warehouse.as_deref(), true)?;
     // A positional local warehouse is configured on the coordinator. Workers need its
@@ -165,6 +177,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         binding.snapshot(),
         &args,
         server_file.execution.memory_limit,
+        console,
     )
     .await?;
     #[cfg(unix)]
@@ -250,6 +263,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         warehouse_location.clone(),
         dev_secret.clone(),
         startup_snapshot,
+        console,
     );
 
     let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
@@ -259,6 +273,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let pg_server = PgWireServer::bind_beside(&http_server, &control)
         .await
         .map_err(CliError::from_control)?;
+
+    // A parent can request shutdown as soon as it observes the listening address (whether via
+    // JSON startup logs or the plain readiness banner).
+    let shutdown_signal = ShutdownSignal::install();
 
     let bound_http = http_server.local_addr();
     let listen_addr = bound_http.to_string();
@@ -294,9 +312,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         resolved.memory_limit_bytes,
     );
     if insecure {
-        const WARNING: &str = "WARN: --insecure-no-auth allows unauthenticated access to Goose";
-        eprintln!("{WARNING}");
-        log::warn!("{WARNING}");
+        console.notice(
+            log::Level::Warn,
+            format_args!("WARN: --insecure-no-auth allows unauthenticated access to Goose"),
+        );
     }
     let default_adv_host = advertised_host
         .unwrap_or_else(|| goose_control::detect_advertise_host(Some(bound_http.ip())));
@@ -312,7 +331,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .map_err(CliError::from_control)?;
 
     if let Some(secret) = dev_secret {
-        eprintln!("Goose temporary client token: {secret}");
+        console.answer(&format!("Goose temporary client token: {secret}"));
     }
     let workspace_hint = if workspace_path.is_none()
         && warehouse_location.is_none()
@@ -336,8 +355,6 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         None => "open (no [auth.catalogs] policy)".to_owned(),
     };
-    // A parent can request shutdown as soon as it observes the listening address.
-    let shutdown_signal = ShutdownSignal::install();
     let pg_summary = match &pg_server {
         Some(server) => {
             let addr = server.local_addr();
@@ -346,13 +363,15 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         None => String::new(),
     };
-    crate::output::stderr_line(format_args!(
-        "Goose {} ({}) listening:\n\
+    if console.shows_text(log::Level::Info) {
+        crate::output::stderr_line(format_args!(
+            "Goose {} ({}) listening:\n\
          \x20 Console & HTTP API : http://{bound_http}/\n{pg_summary}  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory\n  Catalog access     : {access_summary}{workspace_hint}",
-        goose_control::BUILD_VERSION,
-        control.mode,
-        crate::output::memory_limit(resolved.memory_limit_bytes),
-    ))?;
+            goose_control::BUILD_VERSION,
+            control.mode,
+            crate::output::memory_limit(resolved.memory_limit_bytes),
+        ))?;
+    }
 
     let mut browser_child = if open_browser {
         crate::ui::try_open_browser(&format!("http://{bound_http}/"))
@@ -389,8 +408,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         _ = wait_for_coordinator_idle(resolved.idle_exit, control.clone()) => {
             let idle = resolved.idle_exit.map(goose_ir::DurationSpec::from_duration).unwrap_or_else(|| goose_ir::DurationSpec::from_secs(0));
-            log::info!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
-            eprintln!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
+            console.notice(
+                log::Level::Info,
+                format_args!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode),
+            );
             drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
@@ -398,7 +419,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         () = jobs.lease_lost() => {
             // A newer coordinator owns the state root. Draining would only attempt
             // writes that now fail, so stop serving and exit with an error.
-            eprintln!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode);
+            console.notice(
+                log::Level::Error,
+                format_args!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode),
+            );
             drain_deadline = begin_drain(&control, resolved.drain_timeout);
             jobs.cancel_all();
             shutdown.request_shutdown();
@@ -408,8 +432,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             ))))
         }
         _ = shutdown_signal.wait() => {
-            log::info!("Shutting down Goose {}...", control.mode);
-            eprintln!("Shutting down Goose {}...", control.mode);
+            console.notice(log::Level::Info, format_args!("Shutting down Goose {}...", control.mode));
             drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
@@ -430,7 +453,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
     }
     self::reload::reconcile_shutdown_blocking().await?;
-    close_cache().await?;
+    close_cache(console).await?;
     if let Some(mut child) = browser_child.take() {
         let _ = child.try_wait();
     }

@@ -34,6 +34,7 @@ use goose_io::workspace::WorkspaceFormat;
 use goose_io::workspace::WorkspaceSpec;
 
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 
 const MAX_SCRIPT_BYTES: usize = 8 << 20;
 
@@ -188,17 +189,26 @@ pub(crate) fn parse_remote(
     )
 }
 
-pub(crate) async fn load_server(
+pub(crate) async fn load_server_with_console(
     location: Option<&str>,
     selected: Option<&str>,
     remote: Option<&str>,
+    console: ConsoleLog,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     match remote {
         Some(text) => parse_remote(text, selected),
         None if location.is_some_and(goose_io::is_remote_uri) => exn::bail!(CliError::invalid_arg(
             "Changing the workspace source requires a restart"
         )),
-        None => load_with_profile(location, selected, WorkspacePosture::TrustedHost).await,
+        None => {
+            load_with_profile_with_console(
+                location,
+                selected,
+                WorkspacePosture::TrustedHost,
+                console,
+            )
+            .await
+        }
     }
 }
 
@@ -214,6 +224,15 @@ pub async fn load_with_profile(
     location: Option<&str>,
     selected_profile: Option<&str>,
     posture: WorkspacePosture,
+) -> exn::Result<WorkspaceSpec, CliError> {
+    load_with_profile_with_console(location, selected_profile, posture, ConsoleLog::default()).await
+}
+
+pub(crate) async fn load_with_profile_with_console(
+    location: Option<&str>,
+    selected_profile: Option<&str>,
+    posture: WorkspacePosture,
+    console: ConsoleLog,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     let explicit_profile = selected_profile.map(str::trim).filter(|s| !s.is_empty());
     let Some(location) = location else {
@@ -237,7 +256,7 @@ pub async fn load_with_profile(
         )
     } else {
         let path = goose_io::local_path_from_location(location).map_err(from_workspace_io)?;
-        parse_local_file(&path, selected.as_deref(), posture)
+        parse_local_file_with_console(&path, selected.as_deref(), posture, console)
     }
 }
 
@@ -245,6 +264,15 @@ pub(crate) fn parse_local_file(
     path: &Path,
     profile: Option<&str>,
     posture: WorkspacePosture,
+) -> exn::Result<WorkspaceSpec, CliError> {
+    parse_local_file_with_console(path, profile, posture, ConsoleLog::default())
+}
+
+pub(crate) fn parse_local_file_with_console(
+    path: &Path,
+    profile: Option<&str>,
+    posture: WorkspacePosture,
+    console: ConsoleLog,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
         let format = WorkspaceFormat::from_path(path).map_err(from_workspace_io)?;
@@ -260,7 +288,14 @@ pub(crate) fn parse_local_file(
     let loaded = workspace::load_from_path(path, profile, posture).map_err(from_workspace_io)?;
     if untrusted {
         for warning in &loaded.warnings {
-            crate::output::stderr_line(format_args!("warning: {}", warning.message))?;
+            if console.is_json() {
+                console.notice(
+                    log::Level::Warn,
+                    format_args!("warning: {}", warning.message),
+                );
+            } else if console.shows_text(log::Level::Warn) {
+                crate::output::stderr_line(format_args!("warning: {}", warning.message))?;
+            }
         }
     }
     let spec = loaded.spec;
@@ -275,7 +310,14 @@ pub(crate) fn parse_local_file(
             .as_deref()
             .or_else(|| spec.catalogs.keys().next().map(String::as_str))
             .unwrap_or("no catalog");
-        crate::output::stderr_line(format_args!("workspace: {} ({name})", path.display()))?;
+        if console.is_json() {
+            console.notice(
+                log::Level::Info,
+                format_args!("workspace: {} ({name})", path.display()),
+            );
+        } else if console.shows_text(log::Level::Info) {
+            crate::output::stderr_line(format_args!("workspace: {} ({name})", path.display()))?;
+        }
     }
     Ok(spec)
 }

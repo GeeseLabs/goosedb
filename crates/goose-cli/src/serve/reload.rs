@@ -31,12 +31,13 @@ use goose_io::workspace::WorkspaceSpec;
 use super::auth::cluster_tokens;
 use super::auth::server_auth;
 use super::config::StartupServeSnapshot;
-use super::config::resolve_serve_config;
+use super::config::resolve_serve_config_with_console;
 use crate::cli::ConfigFiles;
 use crate::cli::ServeArgs;
 use crate::config;
 use crate::config::ByteSize;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::platform::BackgroundReconciler;
 use crate::platform::resolve_size;
 use crate::workspace;
@@ -365,20 +366,25 @@ pub(super) async fn serve_workspace(
     snapshot: Option<(&Arc<dyn goose_control::WorkspaceSource>, &str)>,
     args: &ServeArgs,
     file_memory_limit: Option<ByteSize>,
+    console: ConsoleLog,
 ) -> exn::Result<(WorkspaceSpec, Option<usize>), CliError> {
     let profile = args.profile.as_deref();
     let posture = WorkspacePosture::TrustedHost;
     let local = snapshot.and_then(|(src, text)| src.local_path().map(|path| (path, text)));
     let Some((path, source)) = local else {
         let remote = snapshot.map(|(_, text)| text);
-        return Ok((workspace::load_server(None, profile, remote).await?, None));
+        return Ok((
+            workspace::load_server_with_console(None, profile, remote, console).await?,
+            None,
+        ));
     };
     let selected = workspace::profile(profile);
     let _context = goose_ir::GlobalContext::builder_from_host()
         .host_file(path, source)
         .build()
         .enter();
-    let loaded = workspace::parse_local_file(path, selected.as_deref(), posture);
+    let loaded =
+        workspace::parse_local_file_with_console(path, selected.as_deref(), posture, console);
     let error = match loaded {
         Ok(spec) => return Ok((spec, None)),
         Err(error) => error,
@@ -402,22 +408,24 @@ struct ServeReloadConfig {
 fn load_serve_reload_config(
     args: &ServeArgs,
     dev_secret: Option<&str>,
+    console: ConsoleLog,
 ) -> exn::Result<ServeReloadConfig, CliError> {
     let file = config::layers::Settings::load(&args.files, true)?.file;
-    let resolved = resolve_serve_config(args, &file)?;
-    let bearer = config::resolve_bearer_credential(
+    let resolved = resolve_serve_config_with_console(args, &file, console)?;
+    let bearer = config::resolve_bearer_credential_with_console(
         args.token.as_deref(),
         args.token_file.as_deref(),
-        || file.auth_credential(),
+        || file.auth_credential_with_console(console),
+        console,
     )?;
-    let server = server_auth(args, &file.auth, bearer.is_some(), dev_secret)?;
+    let server = server_auth(args, &file.auth, bearer.is_some(), dev_secret, console)?;
     let auth = AuthState {
         auth: bearer
             .map(BearerToken::new)
             .transpose()
             .map_err(CliError::from_control)?,
         authenticator: server.authenticator,
-        cluster_auth: cluster_tokens(args, &file.auth)?,
+        cluster_auth: cluster_tokens(args, &file.auth, console)?,
     };
     let access = config::load_access_policy(&file.auth)?;
     Ok(ServeReloadConfig {
@@ -434,6 +442,7 @@ pub(super) fn attach_reloader(
     warehouse: Option<String>,
     dev_secret: Option<String>,
     startup_snapshot: StartupServeSnapshot,
+    console: ConsoleLog,
 ) -> ControlPlane {
     // Capture the facade before installing callbacks to avoid reference cycles.
     let target = control.clone();
@@ -441,7 +450,7 @@ pub(super) fn attach_reloader(
 
     control.with_server_reloader(Arc::new(move |snapshot| {
         let load = || -> exn::Result<_, CliError> {
-            let reloaded = load_serve_reload_config(&args, dev_secret.as_deref())?;
+            let reloaded = load_serve_reload_config(&args, dev_secret.as_deref(), console)?;
             let binding = if snapshot.is_none() {
                 let path = workspace::location(
                     args.workspace.clone(),
@@ -456,6 +465,7 @@ pub(super) fn attach_reloader(
                 snapshot.or_else(|| binding.snapshot()),
                 &args,
                 reloaded.file.execution.memory_limit,
+                console,
             ))?;
             let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved);
             let restart_required_fields = startup_snapshot.diff(&next_snapshot);
