@@ -820,7 +820,7 @@ impl CompiledFilter {
                     let (seq, sample) = adaptive.begin_eval();
                     let mut order = Vec::with_capacity(conjuncts.len());
                     adaptive.snapshot_order(&mut order);
-                    let clock = sample.then(goose_ir::GlobalContext::current);
+                    let clock = sample.then(crate::pool::active_driver_host);
                     for &arm in &order {
                         let conjunct = conjuncts[arm];
                         let before = rows.active_count() as u64;
@@ -864,7 +864,7 @@ impl CompiledFilter {
                 } else {
                     (0, false)
                 };
-                let clock = sample.then(goose_ir::GlobalContext::current);
+                let clock = sample.then(crate::pool::active_driver_host);
                 let total_arms = disjuncts.len();
                 for pos in 0..total_arms {
                     if remaining.is_empty_selection() {

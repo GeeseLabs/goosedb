@@ -367,7 +367,7 @@ pub(crate) fn eval_div64(
     }
 }
 
-pub(super) fn eval_integer_ratio(
+pub(crate) fn eval_integer_ratio(
     ctx: &mut TileStepCtx<'_>,
     types: &[LaneType],
     dst: Reg,
