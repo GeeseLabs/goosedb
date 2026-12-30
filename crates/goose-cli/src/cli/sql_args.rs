@@ -242,8 +242,7 @@ fn is_falsy_env(value: &str) -> bool {
 }
 
 /// Returns the first active coding-agent environment variable name, if any.
-fn detect_agent_env() -> Option<&'static str> {
-    let ctx = goose_ir::GlobalContext::current();
+fn detect_agent_env(ctx: &goose_ir::GlobalContext) -> Option<&'static str> {
     AGENT_ENV_VARS.iter().copied().find(|&key| {
         ctx.non_empty_env(key)
             .is_some_and(|value| !is_falsy_env(&value))
@@ -252,6 +251,7 @@ fn detect_agent_env() -> Option<&'static str> {
 
 /// Resolves whether agent mode is enabled and describes the winning configuration source.
 pub(crate) fn resolve_agent_mode(
+    ctx: &goose_ir::GlobalContext,
     agent: bool,
     no_agent: bool,
     interactive: bool,
@@ -263,13 +263,14 @@ pub(crate) fn resolve_agent_mode(
         return Ok((true, "command line".to_owned()));
     }
     if let Some(enabled) = crate::config::parse_bool_env(
+        ctx,
         "GOOSE_AGENT_MODE",
         true,
         "GOOSE_AGENT_MODE expects true, false, 1 or 0",
     )? {
         return Ok((enabled, "environment".to_owned()));
     }
-    if !interactive && let Some(var) = detect_agent_env() {
+    if !interactive && let Some(var) = detect_agent_env(ctx) {
         return Ok((true, format!("environment ({var})")));
     }
     Ok((false, "default".to_owned()))
@@ -297,13 +298,17 @@ pub(crate) fn decide_json_errors(
 
 /// Resolves the configured output format without defaults: `--format`, then `GOOSE_FORMAT`,
 /// then `[client].format` in goose.toml. Unreadable configuration counts as unset.
-fn configured_output_format(opts: &SqlOptions) -> Option<OutputFormat> {
+fn configured_output_format(
+    ctx: &goose_ir::GlobalContext,
+    opts: &SqlOptions,
+) -> Option<OutputFormat> {
     opts.format
         .or_else(|| {
-            crate::config::non_empty_env("GOOSE_FORMAT").and_then(|f| OutputFormat::parse(&f).ok())
+            crate::config::non_empty_env_in(ctx, "GOOSE_FORMAT")
+                .and_then(|f| OutputFormat::parse(&f).ok())
         })
         .or_else(|| {
-            crate::config::layers::Settings::load(&opts.remote.files, false)
+            crate::config::layers::Settings::load_in(ctx, &opts.remote.files, false)
                 .ok()?
                 .file
                 .client
@@ -312,10 +317,15 @@ fn configured_output_format(opts: &SqlOptions) -> Option<OutputFormat> {
 }
 
 /// Best-effort check for whether top-level error reporting should emit structured JSON.
-pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
+pub(crate) fn json_error_mode(
+    ctx: &goose_ir::GlobalContext,
+    command: &Command,
+    log_json: bool,
+) -> bool {
     use std::io::IsTerminal;
 
     let explicit_env_agent = crate::config::parse_bool_env(
+        ctx,
         "GOOSE_AGENT_MODE",
         true,
         "GOOSE_AGENT_MODE expects true, false, 1 or 0",
@@ -330,11 +340,11 @@ pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
             let interactive =
                 !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let (agent_mode, source) =
-                resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
+                resolve_agent_mode(ctx, args.options.agent, args.options.no_agent, interactive)
                     .unwrap_or((args.options.agent, "command line".to_owned()));
             decide_json_errors(
                 agent_mode_is_explicit(agent_mode, &source),
-                configured_output_format(&args.options),
+                configured_output_format(ctx, &args.options),
                 log_json,
             )
         }

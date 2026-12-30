@@ -81,26 +81,29 @@ fn sanitize_worker_host(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-pub fn resolve_worker_id(explicit_id: Option<&str>) -> String {
-    resolve_worker_id_with(explicit_id, os_hostname().as_deref())
+pub fn resolve_worker_id(ctx: &goose_ir::GlobalContext, explicit_id: Option<&str>) -> String {
+    resolve_worker_id_with(ctx, explicit_id, os_hostname(ctx).as_deref())
 }
 
-pub fn resolve_worker_id_with(explicit_id: Option<&str>, os_host: Option<&str>) -> String {
+pub fn resolve_worker_id_with(
+    ctx: &goose_ir::GlobalContext,
+    explicit_id: Option<&str>,
+    os_host: Option<&str>,
+) -> String {
     if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
         return id.to_owned();
     }
-    let host = config::non_empty_env("HOSTNAME")
+    let host = config::non_empty_env_in(ctx, "HOSTNAME")
         .as_deref()
         .and_then(sanitize_worker_host)
         .or_else(|| os_host.and_then(sanitize_worker_host))
         .unwrap_or_else(|| "worker".to_owned());
-    let suffix = goose_ir::GlobalContext::current()
-        .entropy_u64(goose_ir::runtime::EntropyDomain::Ids) as u32;
+    let suffix = ctx.entropy_u64(goose_ir::runtime::EntropyDomain::Ids) as u32;
     format!("{host}-{}-{suffix:08x}", std::process::id())
 }
 
 #[cfg(unix)]
-fn os_hostname() -> Option<String> {
+fn os_hostname(_ctx: &goose_ir::GlobalContext) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is a writable stack buffer of length `buf.len()`, and we explicitly
     // bound the slice at the first NUL byte or `buf.len()`.
@@ -125,22 +128,24 @@ fn os_hostname() -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn os_hostname() -> Option<String> {
-    config::non_empty_env("COMPUTERNAME").map(|s| s.trim().to_owned())
+fn os_hostname(ctx: &goose_ir::GlobalContext) -> Option<String> {
+    config::non_empty_env_in(ctx, "COMPUTERNAME").map(|s| s.trim().to_owned())
 }
 
 pub fn resolve_worker_config(
+    ctx: &goose_ir::GlobalContext,
     args: &WorkerArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedWorkerConfig, CliError> {
     let scratch_dir = resolve_scratch_dir(
+        ctx,
         args.scratch_dir.as_deref(),
         file.execution.scratch_dir.as_deref(),
     );
     let remote_spill_uri = args
         .remote_spill_uri
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_REMOTE_SPILL_URI"))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_REMOTE_SPILL_URI"))
         .or_else(|| file.server.remote_spill_uri.clone());
     if let Some(uri) = remote_spill_uri.as_deref()
         && !goose_io::is_remote_uri(uri)
@@ -149,12 +154,14 @@ pub fn resolve_worker_config(
             "--remote-spill-uri must be a remote object-store URI (for example s3://bucket/_goose_spill); use --scratch-dir for local node spill"
         ));
     }
-    let cache = resolve_node_cache_settings(&args.cache, &file.execution, scratch_dir.as_deref())?;
-    let threads = resolve_threads(args.threads, file.execution.threads)?;
+    let cache =
+        resolve_node_cache_settings(ctx, &args.cache, &file.execution, scratch_dir.as_deref())?;
+    let threads = resolve_threads(ctx, args.threads, file.execution.threads)?;
     // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
     // transport concurrency by default while WorkerNode's shared root pool enforces 80% of
     // usable host/cgroup capacity via worker_memory_budget().
     let memory_limit_bytes = resolve_size(
+        ctx,
         args.memory_limit,
         "GOOSE_MEMORY_LIMIT",
         file.execution.memory_limit,
@@ -164,7 +171,7 @@ pub fn resolve_worker_config(
     // Bound worker shuffle retention by both the host/container memory envelope (15% of
     // physical or cgroup capacity) and the per-worker `--memory-limit` so neither a single
     // node nor multiple workers sharing one larger host can oversubscribe memory.
-    let host_inbox_limit = goose_ir::GlobalContext::current()
+    let host_inbox_limit = ctx
         .memory_capacity_bytes()
         .map(|b| derive_memory_envelope(b).1);
     let shuffle_inbox_limit_bytes = match (host_inbox_limit, memory_limit_bytes) {
@@ -173,17 +180,18 @@ pub fn resolve_worker_config(
         (None, Some(limit)) => Some(limit),
         (None, None) => None,
     };
-    let shuffle_force_spill = config::parse_bool_env("GOOSE_SHUFFLE_FORCE_SPILL", true, "")
+    let shuffle_force_spill = config::parse_bool_env(ctx, "GOOSE_SHUFFLE_FORCE_SPILL", true, "")
         .ok()
         .flatten()
         .unwrap_or(false);
-    let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
-    let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
+    let idle_exit = resolve_idle_exit(ctx, args.idle_exit, file.server.idle_exit)?;
+    let drain_timeout = resolve_drain_timeout(ctx, args.drain_timeout, file.server.drain_timeout)?;
     let allow_local_paths = config::resolve_allow_local_paths(
+        ctx,
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
     )?;
-    let grants = config::resolve_grants(&args.grants, &file.server.grants)?;
+    let grants = config::resolve_grants(ctx, &args.grants, &file.server.grants)?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,

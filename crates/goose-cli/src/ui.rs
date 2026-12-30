@@ -78,17 +78,20 @@ impl ResolvedUiConfig {
 }
 
 pub fn resolve_ui_config(
+    ctx: &goose_ir::GlobalContext,
     args: &UiArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedUiConfig, CliError> {
-    let threads = resolve_threads(args.threads, file.execution.threads)?;
+    let threads = resolve_threads(ctx, args.threads, file.execution.threads)?;
     let memory_limit_bytes =
-        resolve_memory_limit_bytes(args.memory_limit, file.execution.memory_limit, 1)?;
+        resolve_memory_limit_bytes(ctx, args.memory_limit, file.execution.memory_limit, 1)?;
     let scratch_dir = resolve_scratch_dir(
+        ctx,
         args.scratch_dir.as_deref(),
         file.execution.scratch_dir.as_deref(),
     );
     let read_only = config::resolve_bool_env(
+        ctx,
         args.read_only,
         "GOOSE_READ_ONLY",
         file.server.read_only.unwrap_or(false),
@@ -231,27 +234,28 @@ async fn bind_loopback_http(
     }
 }
 
-fn has_desktop_session() -> bool {
+fn has_desktop_session(ctx: &goose_ir::GlobalContext) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let global = goose_ir::GlobalContext::current();
-        global.env_var("DISPLAY").is_some_and(|v| !v.is_empty())
-            || global
+        ctx.env_var("DISPLAY").is_some_and(|v| !v.is_empty())
+            || ctx
                 .env_var("WAYLAND_DISPLAY")
                 .is_some_and(|v| !v.is_empty())
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
+        let _ = ctx;
         true
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = ctx;
         false
     }
 }
 
-pub(crate) fn try_open_browser(url: &str) -> Option<Child> {
-    if !has_desktop_session() {
+pub(crate) fn try_open_browser(ctx: &goose_ir::GlobalContext, url: &str) -> Option<Child> {
+    if !has_desktop_session(ctx) {
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -288,24 +292,26 @@ pub(crate) fn try_open_browser(url: &str) -> Option<Child> {
 }
 
 pub(crate) async fn run(
+    ctx: &Arc<goose_ir::GlobalContext>,
     args: UiArgs,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    let file = config::layers::Settings::load(&args.files, false)?.file;
-    let resolved = resolve_ui_config(&args, &file)?;
+    let file = config::layers::Settings::load_in(ctx, &args.files, false)?.file;
+    let resolved = resolve_ui_config(ctx, &args, &file)?;
     let mount = resolve_ui_mount(args.path.clone(), args.catalog.clone())?;
     let workspace_arg = args
         .workspace
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_WORKSPACE"))
         .or_else(|| file.server.workspace.clone());
     let profile_arg = args
         .profile
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
-    let binding = crate::workspace::ServerWorkspace::open(workspace_arg.as_deref()).await?;
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_PROFILE"));
+    let binding = crate::workspace::ServerWorkspace::open(ctx, workspace_arg.as_deref()).await?;
     let mut workspace_spec = if workspace_arg.is_some() {
         crate::workspace::load_server_with_console(
+            ctx,
             workspace_arg.as_deref(),
             profile_arg.as_deref(),
             binding.text(),
@@ -359,7 +365,7 @@ pub(crate) async fn run(
         .map_err(CliError::from_control)?;
 
     let watch_enabled = args.watch;
-    let watch_extra_paths = serve::reload::watch_extra_paths(&args.files);
+    let watch_extra_paths = serve::reload::watch_extra_paths(ctx, &args.files);
 
     let startup_cfg = resolved.clone();
     let ui_args_shared = Arc::new(args);
@@ -371,6 +377,7 @@ pub(crate) async fn run(
         focused_file: mount.focused_file.clone(),
     };
     let reload_rt = tokio::runtime::Handle::current();
+    let reload_ctx = Arc::clone(ctx);
     let control = serve::reload::attach_simple_reloader(
         control,
         serve::reload::SimpleReloaderConfig {
@@ -378,15 +385,17 @@ pub(crate) async fn run(
             warehouse: mount.warehouse_location.clone(),
         },
         move |remote| {
-            let file = config::layers::Settings::load(&reload_args.files, false)?.file;
-            let next_cfg = resolve_ui_config(&reload_args, &file)?;
+            let file =
+                config::layers::Settings::load_in(&reload_ctx, &reload_args.files, false)?.file;
+            let next_cfg = resolve_ui_config(&reload_ctx, &reload_args, &file)?;
             let ws_arg = reload_args
                 .workspace
                 .clone()
-                .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
+                .or_else(|| config::non_empty_env_in(&reload_ctx, "GOOSE_WORKSPACE"))
                 .or_else(|| file.server.workspace.clone());
             let mut spec = if ws_arg.is_some() {
                 reload_rt.block_on(crate::workspace::load_server_with_console(
+                    &reload_ctx,
                     ws_arg.as_deref(),
                     reload_profile.as_deref(),
                     remote,
@@ -438,6 +447,7 @@ pub(crate) async fn run(
         ))?;
     } else if console.is_json() {
         console.notice(
+            ctx,
             log::Level::Info,
             format_args!(
                 "GooseDB {} local console listening: url={url} mounted={} threads={threads}",
@@ -448,7 +458,7 @@ pub(crate) async fn run(
     }
 
     let mut browser_child = if !ui_args_shared.no_open {
-        try_open_browser(&url)
+        try_open_browser(ctx, &url)
     } else {
         None
     };
@@ -456,6 +466,7 @@ pub(crate) async fn run(
     let (shutdown, guard) = async_shutdown::new();
     let watch = guard.watch();
     let h_reload = serve::spawn_reloader_task(
+        ctx,
         control.clone(),
         #[cfg(unix)]
         hup,
@@ -475,16 +486,17 @@ pub(crate) async fn run(
         }
         _ = shutdown_signal.wait() => {
             console.notice(
+                ctx,
                 log::Level::Info,
                 format_args!("Shutting down GooseDB local console..."),
             );
-            crate::serve::drain_coordinator(&control, UI_DRAIN_TIMEOUT).await;
+            crate::serve::drain_coordinator(ctx, &control, UI_DRAIN_TIMEOUT).await;
             shutdown.request_shutdown();
             server_fut.await
         }
     };
     let _ = h_reload.await;
-    reconcile_shutdown();
+    reconcile_shutdown(ctx);
     if let Some(mut child) = browser_child.take() {
         let _ = child.try_wait();
     }

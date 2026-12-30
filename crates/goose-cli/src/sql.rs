@@ -65,11 +65,30 @@ use crate::repl;
 use crate::stdin_sniff;
 use crate::workspace;
 
-pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
-    run_sql_with_upload(args, None, None).await
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    args: SqlArgs,
+) -> exn::Result<(), CliError> {
+    run_sql_with_upload_in(ctx, args, None, None).await
 }
 
+// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
 pub(crate) async fn run_sql_with_upload(
+    args: SqlArgs,
+    format: Option<CopyFormat>,
+    copy_append_target: Option<&str>,
+) -> exn::Result<(), CliError> {
+    run_sql_with_upload_in(
+        goose_ir::GlobalContext::global(),
+        args,
+        format,
+        copy_append_target,
+    )
+    .await
+}
+
+pub(crate) async fn run_sql_with_upload_in(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
     format: Option<CopyFormat>,
     copy_append_target: Option<&str>,
@@ -135,8 +154,8 @@ pub(crate) async fn run_sql_with_upload(
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = io::stdout().is_terminal();
     let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
-    let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
-    let target = settings.target()?;
+    let settings = config::client::ClientSettings::resolve(ctx, &args.options, interactive, false)?;
+    let target = settings.target(ctx)?;
     if job_options.idempotency_key.is_some() {
         if target.is_none() && !args.detach {
             exn::bail!(CliError::invalid_arg(
@@ -179,8 +198,12 @@ pub(crate) async fn run_sql_with_upload(
         }
     }
     let remote_inputs = args.detach || target.is_some();
-    let mut parsed_inputs =
-        parse_inputs(&args.inputs, remote_inputs, copy_append_target.is_some())?;
+    let mut parsed_inputs = parse_inputs(
+        ctx,
+        &args.inputs,
+        remote_inputs,
+        copy_append_target.is_some(),
+    )?;
     let mut coordinator_id = args.coordinator_id.clone();
     if args.detach {
         let sql = match script {
@@ -200,13 +223,14 @@ pub(crate) async fn run_sql_with_upload(
         };
         let (remote, submit_sql) = if let Some(target) = target {
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
             (
-                client::Remote::from_target(&target)?
+                client::Remote::from_target(ctx, &target)?
                     .with_stage_execution_mode(settings.stage_execution_mode)
                     .with_job_options(job_options.clone())
                     .with_workspace(spec)?,
@@ -216,6 +240,7 @@ pub(crate) async fn run_sql_with_upload(
             let posture =
                 local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 posture.clone(),
@@ -228,7 +253,7 @@ pub(crate) async fn run_sql_with_upload(
                     .with_trust_posture(posture.clone()),
             )
             .map_err(CliError::from_dataframe)?;
-            let local = LocalSql::new_with_posture(&db, posture)?;
+            let local = LocalSql::new_with_posture(ctx, &db, posture)?;
             let (remote, submit_sql) =
                 local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                     CliError::invalid_arg(
@@ -280,7 +305,8 @@ pub(crate) async fn run_sql_with_upload(
             state_id: state_id.clone(),
             submitted_at_ms: 0,
         };
-        if let Err(e) = crate::job_ref::record(&crate::job_ref::recent_jobs_path(), recent.clone())
+        if let Err(e) =
+            crate::job_ref::record(ctx, &crate::job_ref::recent_jobs_path(ctx), recent.clone())
         {
             crate::output::stderr_line(format_args!(
                 "warning: cannot record the job in local history: {e}"
@@ -313,8 +339,10 @@ pub(crate) async fn run_sql_with_upload(
         mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
     if let Some(dir) = &args.options.common.scratch_dir {
-        mode.render.drafts =
-            Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
+        mode.render.drafts = Some(
+            crate::drilldown::prepare(ctx, dir)
+                .map_err(|e| CliError::invalid_arg(e.to_string()))?,
+        );
     }
     mode.timer = settings.timing;
     mode.ai_cmd = settings.ai_cmd.clone();
@@ -382,12 +410,13 @@ pub(crate) async fn run_sql_with_upload(
                 ));
             }
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
-            let mut remote = client::Remote::from_target(&target)?
+            let mut remote = client::Remote::from_target(ctx, &target)?
                 .with_stage_execution_mode(settings.stage_execution_mode)
                 .with_job_options(job_options.clone())
                 .with_workspace(spec)?;
@@ -405,7 +434,7 @@ pub(crate) async fn run_sql_with_upload(
                         describe_remote_column_types(&mut remote, quoted_target).await?;
                     let source_is_dir = std::path::Path::new(&source_path).is_dir();
                     if !column_types.is_empty() || source_is_dir {
-                        let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(move || {
+                        let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(ctx, move || {
                             stage_typed_csv_as_parquet(&source_path, fmt, column_types)
                         })
                         .await
@@ -479,12 +508,13 @@ pub(crate) async fn run_sql_with_upload(
             return crate::output::stdout_line(format_args!("{placement}"));
         }
         let spec = workspace::load_with_profile(
+            ctx,
             settings.workspace.as_deref(),
             args.options.profile.as_deref(),
             WorkspacePosture::RemoteUntrusted,
         )
         .await?;
-        let remote = client::Remote::from_target(&target)?
+        let remote = client::Remote::from_target(ctx, &target)?
             .with_stage_execution_mode(settings.stage_execution_mode)
             .with_job_options(job_options)
             .with_workspace(spec)?;
@@ -506,12 +536,13 @@ pub(crate) async fn run_sql_with_upload(
     let posture =
         local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
     let mut spec = workspace::load_with_profile(
+        ctx,
         settings.workspace.as_deref(),
         args.options.profile.as_deref(),
         posture.clone(),
     )
     .await?;
-    let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
+    let job_cache = crate::job_ref::ResultCache::new(ctx, &settings.cache);
     let files = &args.options.remote.files;
     let mut staged = Vec::new();
     for input in parsed_inputs.local_sources_mut() {
@@ -531,7 +562,7 @@ pub(crate) async fn run_sql_with_upload(
         if crate::job_ref::JobSpec::is_reference_syntax(input)
             && !std::path::Path::new(input).is_file()
         {
-            let path = crate::job::local_result_file(input, files, &job_cache).await?;
+            let path = crate::job::local_result_file(ctx, input, files, &job_cache).await?;
             *input = path.to_string_lossy().into_owned();
         }
     }
@@ -539,7 +570,7 @@ pub(crate) async fn run_sql_with_upload(
         && let Some(fmt @ (CopyFormat::Csv | CopyFormat::Tsv)) = format
         && let Some(input) = parsed_inputs.remove_local("__goose_upload")
     {
-        let path = goose_ir::GlobalContext::current()
+        let path = ctx
             .absolute_path(std::path::Path::new(&input))
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let source = RelationSource::file(&path.to_string_lossy(), Some(fmt.reader_fn()));
@@ -550,10 +581,10 @@ pub(crate) async fn run_sql_with_upload(
             _ => format!("INSERT INTO {quoted_target} BY NAME {select}"),
         });
     }
-    crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
-    crate::job::bind_job_tables(&mut spec, files, &job_cache).await?;
+    crate::drilldown::add_inputs(ctx, &mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
+    crate::job::bind_job_tables(ctx, &mut spec, files, &job_cache).await?;
     if let Some(sql) = script.take() {
-        script = Some(crate::job::bind_job_functions(sql, files, &job_cache).await?);
+        script = Some(crate::job::bind_job_functions(ctx, sql, files, &job_cache).await?);
     }
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
@@ -681,6 +712,7 @@ pub(crate) async fn run_sql_with_upload(
     }
 
     run_local_sql(LocalSqlConfig {
+        ctx: std::sync::Arc::clone(ctx),
         posture,
         warehouse,
         spec,
@@ -739,12 +771,15 @@ fn is_explain_placement_only(script: &str) -> bool {
     !rest.trim().is_empty()
 }
 
-pub(crate) fn spawn_blocking_in_context<F, T>(f: F) -> tokio::task::JoinHandle<T>
+pub(crate) fn spawn_blocking_in_context<F, T>(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    f: F,
+) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let global = goose_ir::GlobalContext::current();
+    let global = std::sync::Arc::clone(ctx);
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         f()
@@ -767,7 +802,8 @@ pub(crate) async fn run_remote_sql(
         }
         return Ok(());
     }
-    spawn_blocking_in_context(move || {
+    let ctx = std::sync::Arc::clone(&remote.ctx);
+    spawn_blocking_in_context(&ctx, move || {
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
     .await
@@ -775,6 +811,7 @@ pub(crate) async fn run_remote_sql(
 }
 
 struct LocalSqlConfig {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
     posture: WorkspacePosture,
     warehouse: Option<String>,
     spec: WorkspaceSpec,
@@ -809,8 +846,9 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         exn::bail!(CliError::invalid_arg("cache_dir must be a directory"));
     }
     cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
-    spawn_blocking_in_context(move || {
-        let global = goose_ir::GlobalContext::current();
+    let ctx = std::sync::Arc::clone(&cfg.ctx);
+    spawn_blocking_in_context(&ctx, move || {
+        let global = cfg.ctx;
         let mut db_opts = DatabaseOptions::new()
             .with_workspace_spec(cfg.spec)
             .with_trust_posture(cfg.posture.clone())
@@ -821,6 +859,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         let db = Database::open(cfg.warehouse.as_deref().unwrap_or(":memory:"), db_opts)
             .map_err(CliError::from_dataframe)?;
         let local = LocalSql::new_with_posture_timeout_and_origin(
+            &global,
             &db,
             cfg.posture,
             cfg.timeout,

@@ -34,7 +34,10 @@ use crate::job_ref::RecentJob;
 use crate::job_ref::ResultCache;
 use crate::repl::ReplSettings;
 
-pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    args: JobArgs,
+) -> exn::Result<(), CliError> {
     let JobArgs {
         mut remote,
         coordinator_id,
@@ -58,7 +61,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
     };
     let job = match reference {
         Some(reference) => {
-            let job = crate::job_ref::lookup(reference)?;
+            let job = crate::job_ref::lookup(ctx, reference)?;
             select_job_target(&mut remote, reference, &job)?;
             Some(job)
         }
@@ -75,13 +78,13 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         no_agent,
         ..Default::default()
     };
-    let client = ClientSettings::resolve(&opts, false, false)?;
-    let target = client.target()?.ok_or_else(|| {
+    let client = ClientSettings::resolve(ctx, &opts, false, false)?;
+    let target = client.target(ctx)?.ok_or_else(|| {
         CliError::invalid_arg(
             "Job commands require a coordinator. Select --connect (-C) or configure [client].connect.",
         )
     })?;
-    let remote = Remote::from_target(&target)?;
+    let remote = Remote::from_target(ctx, &target)?;
     let reference = JobRef {
         id: id.clone(),
         coordinator: coordinator.clone(),
@@ -99,6 +102,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         JobCommand::Ls { format } => {
             let mut record = remote.call(Method::GET, "/api/v1/jobs", None).await?;
             let json = job_wants_json(
+                ctx,
                 format,
                 agent,
                 no_agent,
@@ -126,6 +130,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
                 )
                 .await?;
             let json = job_wants_json(
+                ctx,
                 format,
                 agent,
                 no_agent,
@@ -196,6 +201,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
 /// `GOOSE_FORMAT`, then explicit `--agent` / `GOOSE_AGENT_MODE`, then `[client].format`, then a
 /// table on a terminal and JSON when piped or under auto-detected coding-agent environments.
 fn job_wants_json(
+    ctx: &goose_ir::GlobalContext,
     explicit: Option<TableJsonFormat>,
     agent: bool,
     no_agent: bool,
@@ -205,15 +211,16 @@ fn job_wants_json(
     if let Some(format) = explicit {
         return Ok(format == TableJsonFormat::Json);
     }
-    if let Some(raw) = crate::config::non_empty_env("GOOSE_FORMAT") {
+    if let Some(raw) = crate::config::non_empty_env_in(ctx, "GOOSE_FORMAT") {
         let format = OutputFormat::parse(&raw)?;
         return Ok(matches!(format, OutputFormat::Json | OutputFormat::Jsonl));
     }
-    let (agent_enabled, source) = crate::cli::resolve_agent_mode(agent, no_agent, stdout_is_tty)?;
+    let (agent_enabled, source) =
+        crate::cli::resolve_agent_mode(ctx, agent, no_agent, stdout_is_tty)?;
     if crate::cli::agent_mode_is_explicit(agent_enabled, &source) {
         return Ok(true);
     }
-    if let Some(format) = crate::config::layers::Settings::load(files, false)?
+    if let Some(format) = crate::config::layers::Settings::load_in(ctx, files, false)?
         .file
         .client
         .format
@@ -492,7 +499,8 @@ async fn save_job_result(
             .prefix("goose-job-save-")
             .tempdir()
             .map_err(crate::repl::output_error)?;
-        crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
+        crate::drilldown::save_in(&remote.ctx, tmp_dir.path(), &output)
+            .map_err(crate::repl::output_error)?;
         let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
         if ext.as_deref() == Some("goose") {
             std::fs::copy(&staged, dest).map_err(CliError::from_output)?;
@@ -617,11 +625,12 @@ pub(crate) async fn fetch_into_cache(
 /// Resolves a reference to a cached local `.goose` file for local SQL.
 /// A miss downloads the result when the reference names its connection.
 pub(crate) async fn local_result_file(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     raw: &str,
     files: &crate::cli::ConfigFiles,
     cache: &ResultCache,
 ) -> exn::Result<PathBuf, CliError> {
-    let job = crate::job_ref::lookup(raw)?;
+    let job = crate::job_ref::lookup(ctx, raw)?;
     if let Some(path) = cache.get(&job) {
         return Ok(path);
     }
@@ -643,15 +652,16 @@ pub(crate) async fn local_result_file(
         connect: Some(compute),
         ..Default::default()
     };
-    let target = crate::config::client::resolve_coordinator_target(&remote_args)?
+    let target = crate::config::client::resolve_coordinator_target_in(ctx, &remote_args)?
         .ok_or_else(|| CliError::invalid_arg("The job connection has no coordinator endpoint"))?;
-    let remote = Remote::from_target(&target)?;
+    let remote = Remote::from_target(ctx, &target)?;
     let coordinator = job.affinity().map(str::to_owned);
     Ok(fetch_into_cache(&remote, &job, coordinator, cache).await?.0)
 }
 
 /// Replaces `job('<ref>')` table functions with reads of cached local result files.
 pub(crate) async fn bind_job_functions(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     script: String,
     files: &crate::cli::ConfigFiles,
     cache: &ResultCache,
@@ -663,7 +673,7 @@ pub(crate) async fn bind_job_functions(
     let mut out = String::with_capacity(script.len());
     let mut last = 0;
     for (range, raw) in calls {
-        let path = local_result_file(&raw, files, cache).await?;
+        let path = local_result_file(ctx, &raw, files, cache).await?;
         let path = path
             .to_str()
             .ok_or_else(|| CliError::invalid_arg("The job cache path is not valid UTF-8"))?;
@@ -677,6 +687,7 @@ pub(crate) async fn bind_job_functions(
 
 /// Replaces `job:<ref>` table URIs in a local workspace with cached result files.
 pub(crate) async fn bind_job_tables(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     spec: &mut goose_io::workspace::WorkspaceSpec,
     files: &crate::cli::ConfigFiles,
     cache: &ResultCache,
@@ -691,7 +702,7 @@ pub(crate) async fn bind_job_tables(
         let mut bound = false;
         for uri in uris {
             if let Some(raw) = uri.strip_prefix(crate::job_ref::TABLE_URI_PREFIX) {
-                let path = local_result_file(raw, files, cache).await?;
+                let path = local_result_file(ctx, raw, files, cache).await?;
                 *uri = path
                     .to_str()
                     .ok_or_else(|| CliError::invalid_arg("The job cache path is not valid UTF-8"))?

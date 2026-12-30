@@ -38,8 +38,8 @@ fn resolve(
         panic!("expected serve");
     };
     [
-        api::platform::resolve_cache_settings(&args.cache, file, scratch).unwrap(),
-        api::platform::resolve_node_cache_settings(&args.cache, file, scratch).unwrap(),
+        api::platform::resolve_cache_settings(&context, &args.cache, file, scratch).unwrap(),
+        api::platform::resolve_node_cache_settings(&context, &args.cache, file, scratch).unwrap(),
     ]
 }
 

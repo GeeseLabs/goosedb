@@ -70,7 +70,8 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
     let Command::Serve(args) = cli.command else {
         panic!("expected Serve command");
     };
-    let err = match resolve_serve_config(&args, &ServerConfigFile::default()) {
+    let host = goose_ir::GlobalContext::isolated().build();
+    let err = match resolve_serve_config(&host, &args, &ServerConfigFile::default()) {
         Ok(_) => panic!("expected --shuffle-mode object-store without --shuffle-uri to fail"),
         Err(err) => err,
     };
@@ -94,7 +95,8 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
     let Command::Serve(auto_args) = auto_cli.command else {
         panic!("expected Serve command");
     };
-    let auto_resolved = resolve_serve_config(&auto_args, &ServerConfigFile::default()).unwrap();
+    let auto_resolved =
+        resolve_serve_config(&host, &auto_args, &ServerConfigFile::default()).unwrap();
     assert!(auto_resolved.bearer.is_none());
 
     // 3. `--shuffle-mode object-store --shuffle-uri s3://...` succeeds cleanly.
@@ -113,5 +115,5 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
     let Command::Serve(ok_args) = ok_cli.command else {
         panic!("expected Serve command");
     };
-    assert!(resolve_serve_config(&ok_args, &ServerConfigFile::default()).is_ok());
+    assert!(resolve_serve_config(&host, &ok_args, &ServerConfigFile::default()).is_ok());
 }

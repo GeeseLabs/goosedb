@@ -57,8 +57,9 @@ fn render_text(app: &mut WorkbenchApp, width: u16, height: u16) -> String {
 }
 
 fn sample_app() -> (WorkbenchApp, Arc<LocalSql>) {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
@@ -449,8 +450,9 @@ fn terminal_theme_auto_detection_parses_osc11_and_colorfgbg() {
     assert_eq!(parse_colorfgbg("15;default;0"), Some(ThemeKind::StudioDark));
     assert_eq!(parse_colorfgbg("invalid"), None);
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut light_app = WorkbenchApp::with_theme(
@@ -2239,8 +2241,9 @@ fn tui_startup_explore_dir_focuses_local_files_and_ignores_empty_dirs() {
     std::fs::create_dir_all(&empty_dir).unwrap();
     std::fs::write(dir.join("orders.csv"), "id,region\n1,US\n2,EU\n").unwrap();
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
@@ -2671,8 +2674,9 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
         .unwrap();
     }
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
@@ -3046,8 +3050,9 @@ fn tui_perf_export_handles_one_shot_arming_immediate_post_query_export_and_error
 
 #[test]
 fn inline_tui_honors_configured_max_rows_without_20_row_cap() {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let cancel = AtomicBool::new(false);
     let sql = "SELECT i AS n FROM range(35) t(i)";
     let out = Arc::new(local.execute(sql, false, &cancel).unwrap());

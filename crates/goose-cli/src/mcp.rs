@@ -144,6 +144,7 @@ enum Backend {
 }
 
 struct Server {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
     backend: Backend,
     source: &'static str,
     profile: Option<String>,
@@ -153,36 +154,46 @@ struct Server {
     bytes: usize,
 }
 
-pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    opts: Options,
+) -> exn::Result<(), CliError> {
     let read_only = opts.read_only || !opts.allow_writes;
     let mut scan =
-        crate::platform::resolve_size(opts.max_scan_bytes, "GOOSE_DEFAULT_MAX_SCAN", None)?
+        crate::platform::resolve_size(ctx, opts.max_scan_bytes, "GOOSE_DEFAULT_MAX_SCAN", None)?
             .map(ByteSize::as_u64);
     if scan == Some(0) {
         exn::bail!(CliError::invalid_arg("Scan limit must be positive"));
     }
     let (backend, source, profile) = if let Some(target_spec) = opts.connect {
         let token = config::resolve_bearer_credential(
+            ctx,
             opts.token.as_deref(),
             opts.token_file.as_deref(),
             || Ok(None),
         )?;
-        let resolved = config::client::resolve_remote_target(&target_spec, token, &opts.files)?
-            .ok_or_else(|| {
-                CliError::invalid_arg(format!(
-                    "Unknown connection '{target_spec}' (expected http(s)://URL, flock://<name>, or [connection.<name>])"
-                ))
-            })?;
-        let remote = Remote::from_target(&resolved)?;
+        let resolved =
+            config::client::resolve_remote_target(ctx, &target_spec, token, &opts.files)?
+                .ok_or_else(|| {
+                    CliError::invalid_arg(format!(
+                        "Unknown connection '{target_spec}' (expected http(s)://URL, flock://<name>, or [connection.<name>])"
+                    ))
+                })?;
+        let remote = Remote::from_target(ctx, &resolved)?;
         (Backend::Remote(Box::new(remote)), "remote", None)
     } else {
         let explicit =
-            opts.workspace.is_some() || config::non_empty_env("GOOSE_WORKSPACE").is_some();
-        let path = workspace::location(opts.workspace, None, workspace::Fallback::Discovered)?;
+            opts.workspace.is_some() || config::non_empty_env_in(ctx, "GOOSE_WORKSPACE").is_some();
+        let path =
+            workspace::location_in(ctx, opts.workspace, None, workspace::Fallback::Discovered)?;
         let posture = crate::sql::local_workspace_posture(path.is_some(), explicit)?;
-        let spec =
-            workspace::load_with_profile(path.as_deref(), opts.profile.as_deref(), posture.clone())
-                .await?;
+        let spec = workspace::load_with_profile(
+            ctx,
+            path.as_deref(),
+            opts.profile.as_deref(),
+            posture.clone(),
+        )
+        .await?;
         scan = scan.into_iter().chain(spec.limits.max_scan_bytes).min();
         let db = Database::open(
             ":memory:",
@@ -200,10 +211,11 @@ pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
         } else {
             "memory"
         };
-        let profile = path.and_then(|_| workspace::profile(opts.profile.as_deref()));
+        let profile = path.and_then(|_| workspace::profile(ctx, opts.profile.as_deref()));
         (Backend::Local(Box::new(session)), source, profile)
     };
     let server = Server {
+        ctx: std::sync::Arc::clone(ctx),
         backend,
         source,
         profile,
@@ -834,8 +846,7 @@ impl Server {
                 stripped.to_owned(),
             ));
         }
-        let clock = goose_ir::GlobalContext::current();
-        let start = clock.monotonic_ns();
+        let start = self.ctx.monotonic_ns();
         let (schema, batches, total, scanned, plan) = match &self.backend {
             Backend::Local(session) => {
                 let _budget = ScanByteBudget::new(self.scan).enter();
@@ -889,7 +900,7 @@ impl Server {
         let (rows, clipped) = crate::output::bound_agent_rows(rows.take(self.rows), self.bytes);
         Ok(
             json!({"columns":columns,"rows":rows,"row_count":rows.len(),"truncated":clipped || total > rows.len(),
-            "elapsed_ms":clock.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
+            "elapsed_ms":self.ctx.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
         )
     }
 

@@ -34,7 +34,9 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
     let Command::Serve(serve_args) = cli.command else {
         panic!("expected Serve command");
     };
+    let host = goose_ir::GlobalContext::isolated().build();
     let resolved = goose_cli::test_utils::serve::resolve_serve_config(
+        &host,
         &serve_args,
         &ServerConfigFile::default(),
     )
@@ -54,6 +56,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
     };
     assert!(
         goose_cli::test_utils::serve::resolve_serve_config(
+            &host,
             &bad_spill_args,
             &ServerConfigFile::default()
         )
@@ -66,6 +69,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
     };
     assert!(
         goose_cli::test_utils::serve::resolve_serve_config(
+            &host,
             &bad_conc_args,
             &ServerConfigFile::default()
         )
@@ -84,6 +88,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
         panic!("expected Worker");
     };
     let worker_cfg = goose_cli::test_utils::worker::resolve_worker_config(
+        &host,
         &worker_args,
         &ServerConfigFile::default(),
     )
@@ -100,6 +105,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
     };
     assert!(
         goose_cli::test_utils::worker::resolve_worker_config(
+            &host,
             &bad_worker_args,
             &ServerConfigFile::default()
         )

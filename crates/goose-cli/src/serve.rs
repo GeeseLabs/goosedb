@@ -60,18 +60,21 @@ const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
 /// A client that waited for a job sends the request for its result within this time.
 const RESULT_PICKUP: Duration = Duration::from_secs(1);
 
-fn begin_drain(control: &ControlPlane, timeout: Duration) -> u64 {
+fn begin_drain(clock: &goose_ir::GlobalContext, control: &ControlPlane, timeout: Duration) -> u64 {
     control.begin_drain();
-    goose_ir::GlobalContext::current()
+    clock
         .monotonic_ns()
         .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Refuse new jobs, then wait for running ones and for their clients to fetch the results.
 /// Auto-compaction shares this deadline.
-pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) -> u64 {
-    let deadline_ns = begin_drain(control, drain_timeout);
-    let clock = goose_ir::GlobalContext::current();
+pub(crate) async fn drain_coordinator(
+    clock: &goose_ir::GlobalContext,
+    control: &ControlPlane,
+    drain_timeout: Duration,
+) -> u64 {
+    let deadline_ns = begin_drain(clock, control, drain_timeout);
     // An async submission can finish its HTTP request long before its result is ready.
     let mut saw_work = false;
     let mut completed_at = None;
@@ -96,11 +99,14 @@ pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Dur
     }
 }
 
-pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, control: ControlPlane) {
+pub(crate) async fn wait_for_coordinator_idle(
+    clock: &goose_ir::GlobalContext,
+    idle_exit: Option<Duration>,
+    control: ControlPlane,
+) {
     let Some(exit_after) = idle_exit else {
         return std::future::pending().await;
     };
-    let clock = goose_ir::GlobalContext::current();
     let mut idle_since_ns: Option<u64> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -121,23 +127,29 @@ pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, contr
     }
 }
 
-pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(), CliError> {
-    let server_file = cli_config::layers::Settings::load(&args.files, true)?.file;
+pub(crate) async fn run(
+    ctx: &Arc<goose_ir::GlobalContext>,
+    args: ServeArgs,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
+    let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
     if server_file.auth.token.is_some() {
         console.notice(
+            ctx,
             log::Level::Warn,
             format_args!(
                 "Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."
             ),
         );
     }
-    let mut resolved = resolve_serve_config_with_console(&args, &server_file, console)?;
+    let mut resolved = resolve_serve_config_with_console(ctx, &args, &server_file, console)?;
 
     let ServerAuth {
         authenticator,
         dev_secret,
         insecure,
     } = server_auth(
+        ctx,
         &args,
         &server_file.auth,
         resolved.bearer.is_some(),
@@ -155,7 +167,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
         }
         resolved.http_addr = addr.to_string();
     }
-    open_cache(&resolved.cache, "coordinator", console).await?;
+    open_cache(ctx, &resolved.cache, "coordinator", console).await?;
 
     let warehouse_dir = prepare_local_warehouse(resolved.warehouse.as_deref(), true)?;
     // A positional local warehouse is configured on the coordinator. Workers need its
@@ -178,13 +190,15 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
         }
         _ => resolved.warehouse.clone(),
     };
-    let workspace_path = workspace::location(
+    let workspace_path = workspace::location_in(
+        ctx,
         args.workspace.clone(),
         server_file.server.workspace,
         workspace::Fallback::Configured,
     )?;
-    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
+    let binding = crate::workspace::ServerWorkspace::open(ctx, workspace_path.as_deref()).await?;
     let (spec, memory) = serve_workspace(
+        ctx,
         binding.snapshot(),
         &args,
         server_file.execution.memory_limit,
@@ -195,10 +209,12 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
     let hup = reload::register_hangup()?;
 
     let threshold_bytes = resolved.pool.scale_out_threshold_bytes;
-    let advertised_host = cli_config::non_empty_env("GOOSE_ADVERTISE_HOST")
+    let advertised_host = cli_config::non_empty_env_in(ctx, "GOOSE_ADVERTISE_HOST")
         .map(|host| host.trim().to_owned())
         .filter(|host| !host.is_empty());
-    let threads = resolved.common_threads.unwrap_or_else(default_threads);
+    let threads = resolved
+        .common_threads
+        .unwrap_or_else(|| default_threads(ctx));
     let config = ControlPlaneConfig {
         mode: "serve".into(),
         coordinator_advertise_host: advertised_host.clone(),
@@ -228,7 +244,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
 
     let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved);
     let watch_enabled = args.watch;
-    let extra_paths = watch_extra_paths(&args.files);
+    let extra_paths = watch_extra_paths(ctx, &args.files);
 
     let mut jobs = goose_control::JobOptions {
         authenticator,
@@ -269,6 +285,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
 
     let open_browser = args.open;
     let control = attach_reloader(
+        ctx,
         control,
         Arc::new(args),
         warehouse_location.clone(),
@@ -324,6 +341,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
     );
     if insecure {
         console.notice(
+            ctx,
             log::Level::Warn,
             format_args!("WARN: --insecure-no-auth allows unauthenticated access to Goose"),
         );
@@ -342,12 +360,11 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
         .map_err(CliError::from_control)?;
 
     if let Some(secret) = dev_secret {
-        console.answer(&format!("Goose temporary client token: {secret}"));
+        console.answer(ctx, &format!("Goose temporary client token: {secret}"));
     }
     let workspace_hint = if workspace_path.is_none()
         && warehouse_location.is_none()
-        && goose_ir::GlobalContext::current()
-            .host_file_is_regular(std::path::Path::new("Goosefile"))
+        && ctx.host_file_is_regular(std::path::Path::new("Goosefile"))
     {
         "\n  Workspace Hint     : ./Goosefile detected (pass -w Goosefile to load it)"
     } else {
@@ -385,7 +402,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
     }
 
     let mut browser_child = if open_browser {
-        crate::ui::try_open_browser(&format!("http://{bound_http}/"))
+        crate::ui::try_open_browser(ctx, &format!("http://{bound_http}/"))
     } else {
         None
     };
@@ -398,6 +415,7 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
 
     let mut h_http = tokio::spawn(serve_listeners(http_server, pg_server, watch_http));
     let reload = spawn_reloader_task(
+        ctx,
         control.clone(),
         #[cfg(unix)]
         hup,
@@ -412,18 +430,19 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
     let drain_deadline;
     let http_result = tokio::select! {
         result = &mut h_http => {
-            drain_deadline = begin_drain(&control, resolved.drain_timeout);
+            drain_deadline = begin_drain(ctx, &control, resolved.drain_timeout);
             jobs.cancel_all();
             shutdown.request_shutdown();
             result
         }
-        _ = wait_for_coordinator_idle(resolved.idle_exit, control.clone()) => {
+        _ = wait_for_coordinator_idle(ctx, resolved.idle_exit, control.clone()) => {
             let idle = resolved.idle_exit.map(goose_ir::DurationSpec::from_duration).unwrap_or_else(|| goose_ir::DurationSpec::from_secs(0));
             console.notice(
+                ctx,
                 log::Level::Info,
                 format_args!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode),
             );
-            drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
+            drain_deadline = drain_coordinator(ctx, &control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
         }
@@ -431,10 +450,11 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
             // A newer coordinator owns the state root. Draining would only attempt
             // writes that now fail, so stop serving and exit with an error.
             console.notice(
+                ctx,
                 log::Level::Error,
                 format_args!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode),
             );
-            drain_deadline = begin_drain(&control, resolved.drain_timeout);
+            drain_deadline = begin_drain(ctx, &control, resolved.drain_timeout);
             jobs.cancel_all();
             shutdown.request_shutdown();
             let _ = h_http.await;
@@ -443,17 +463,15 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
             ))))
         }
         _ = shutdown_signal.wait() => {
-            console.notice(log::Level::Info, format_args!("Shutting down Goose {}...", control.mode));
-            drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
+            console.notice(ctx, log::Level::Info, format_args!("Shutting down Goose {}...", control.mode));
+            drain_deadline = drain_coordinator(ctx, &control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
         }
     };
     let _ = reload.await;
     if let Some(mut handle) = h_compact {
-        let remaining = Duration::from_nanos(
-            drain_deadline.saturating_sub(goose_ir::GlobalContext::current().monotonic_ns()),
-        );
+        let remaining = Duration::from_nanos(drain_deadline.saturating_sub(ctx.monotonic_ns()));
         tokio::select! {
             biased;
             _ = &mut handle => {}
@@ -463,8 +481,8 @@ pub(crate) async fn run(args: ServeArgs, console: ConsoleLog) -> exn::Result<(),
             }
         }
     }
-    self::reload::reconcile_shutdown_blocking().await?;
-    close_cache(console).await?;
+    self::reload::reconcile_shutdown_blocking(ctx).await?;
+    close_cache(ctx, console).await?;
     if let Some(mut child) = browser_child.take() {
         let _ = child.try_wait();
     }

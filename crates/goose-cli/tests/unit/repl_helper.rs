@@ -531,8 +531,9 @@ fn scope_pipeline_completion_tracks_columns_and_highlights_keywords() {
 
     // TUI editor auto-triggers completion after ScopeQL pipeline clauses (`GROUP BY `, `AGGREGATE
     // `).
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;

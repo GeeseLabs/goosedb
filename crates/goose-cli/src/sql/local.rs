@@ -56,6 +56,7 @@ pub(crate) fn is_read_only_sql_verb(word: &str) -> bool {
 }
 
 pub struct LocalSql {
+    pub(crate) ctx: Arc<goose_ir::GlobalContext>,
     posture: WorkspacePosture,
     write_origin: Option<crate::cli::WriteOriginArg>,
     pub session: Session,
@@ -65,18 +66,23 @@ pub struct LocalSql {
 }
 
 impl LocalSql {
-    pub fn new(db: &Arc<Database>) -> exn::Result<Arc<Self>, CliError> {
-        Self::new_with_posture(db, WorkspacePosture::TrustedHost)
+    pub fn new(
+        ctx: &Arc<goose_ir::GlobalContext>,
+        db: &Arc<Database>,
+    ) -> exn::Result<Arc<Self>, CliError> {
+        Self::new_with_posture(ctx, db, WorkspacePosture::TrustedHost)
     }
 
     pub(crate) fn new_with_posture(
+        ctx: &Arc<goose_ir::GlobalContext>,
         db: &Arc<Database>,
         posture: WorkspacePosture,
     ) -> exn::Result<Arc<Self>, CliError> {
-        Self::new_with_posture_timeout_and_origin(db, posture, None, None)
+        Self::new_with_posture_timeout_and_origin(ctx, db, posture, None, None)
     }
 
     pub(crate) fn new_with_posture_timeout_and_origin(
+        ctx: &Arc<goose_ir::GlobalContext>,
         db: &Arc<Database>,
         posture: WorkspacePosture,
         timeout: Option<Duration>,
@@ -89,6 +95,7 @@ impl LocalSql {
             session.set_write_origin(origin.to_wire());
         }
         Ok(Arc::new(Self {
+            ctx: Arc::clone(ctx),
             posture,
             write_origin,
             layers: Mutex::new(workspace::SessionSettings {
@@ -118,6 +125,7 @@ impl LocalSql {
             .map_err(CliError::from_dataframe)?;
         let spec = self.session.workspace();
         let remote = client::Remote::from_workspace_route(
+            &self.ctx,
             &route.endpoint,
             route.auth.as_deref(),
             &spec,
@@ -230,7 +238,8 @@ impl LocalSql {
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = interrupted.clone();
         let explain = mode.explain;
-        let mut query = spawn_blocking_in_context(move || local.execute(&sql, explain, &signal));
+        let mut query =
+            spawn_blocking_in_context(&self.ctx, move || local.execute(&sql, explain, &signal));
         let mut progress = repl::ProgressLine::new(mode.editor.color);
         tokio::runtime::Handle::current().block_on(async {
             let mut tick = tokio::time::interval_at(
@@ -270,12 +279,16 @@ impl LocalSql {
     pub fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
         let mut saved = self.layers.lock();
         let mut layers = saved.clone();
+        let current_spec = self.session.workspace();
         let handled = workspace::edit(
+            &self.ctx,
             text,
-            &self.session.workspace(),
-            &self.baseline,
-            &mut layers,
-            self.posture.clone(),
+            workspace::WorkspaceEditState {
+                current: &current_spec,
+                baseline: &self.baseline,
+                layers: &mut layers,
+                posture: self.posture.clone(),
+            },
             out,
             |spec| {
                 self.session

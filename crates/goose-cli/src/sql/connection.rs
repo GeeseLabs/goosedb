@@ -111,14 +111,25 @@ impl Connection {
             .collect()
     }
 
-    pub(crate) fn catalog(&self) -> repl::CatalogSnapshot {
+    pub(crate) fn ctx(&self) -> &Arc<goose_ir::GlobalContext> {
         match self {
-            Self::Local { sql, .. } => sql.catalog_snapshot(),
-            Self::Remote(cache) => cache.snapshot(),
+            Self::Local { sql, .. } => &sql.ctx,
+            Self::Remote(cache) => &cache.remote.ctx,
         }
     }
 
-    pub(crate) fn open(args: &str, mut cancel: ConnectCancel<'_>) -> exn::Result<Self, CliError> {
+    pub(crate) fn catalog(&self) -> repl::CatalogSnapshot {
+        match self {
+            Self::Local { sql, .. } => sql.catalog_snapshot(),
+            Self::Remote(cache) => cache.snapshot(&cache.remote.ctx),
+        }
+    }
+
+    pub(crate) fn open(
+        ctx: &Arc<goose_ir::GlobalContext>,
+        args: &str,
+        mut cancel: ConnectCancel<'_>,
+    ) -> exn::Result<Self, CliError> {
         let words = connection_words(args)?;
         let (target, flags) = words
             .split_first()
@@ -127,7 +138,7 @@ impl Connection {
             [] => None,
             [flag, value] if flag == "--token" => Some(value.clone()),
             [flag, value] if flag == "--token-file" => {
-                Some(config::read_token(&repl::expand_path(value))?)
+                Some(config::read_token(ctx, &repl::expand_path(value))?)
             }
             _ => exn::bail!(CliError::invalid_arg(
                 "Expected .connect <target> [--token <token> | --token-file <path>]"
@@ -137,11 +148,12 @@ impl Connection {
             exn::bail!(CliError::interrupted());
         }
         if let Some(resolved) = crate::config::client::resolve_remote_target(
+            ctx,
             target,
             token.clone(),
             &crate::cli::ConfigFiles::default(),
         )? {
-            let remote = client::Remote::from_target(&resolved)?;
+            let remote = client::Remote::from_target(ctx, &resolved)?;
             tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
                     biased;
@@ -178,7 +190,7 @@ impl Connection {
             prepare_local_warehouse(Some(target), true)?;
         }
         let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
-        Ok(Self::local(LocalSql::new(&db)?, Some(target)))
+        Ok(Self::local(LocalSql::new(ctx, &db)?, Some(target)))
     }
 
     pub(crate) fn execute(
@@ -192,7 +204,8 @@ impl Connection {
         if let Some((word, args)) = trimmed_cmd.split_once(char::is_whitespace)
             && matches!(word.to_ascii_lowercase().as_str(), ".connect" | "\\c")
         {
-            *self = Self::open(args, ConnectCancel::Interrupt(interrupt))?;
+            let ctx = Arc::clone(self.ctx());
+            *self = Self::open(&ctx, args, ConnectCancel::Interrupt(interrupt))?;
             return Ok(None);
         }
         if matches!(
@@ -288,9 +301,10 @@ pub(crate) fn connection_catalog_names(connection: &Connection) -> Vec<String> {
 
 #[cfg(feature = "test-utils")]
 pub fn open_connection_cancellable(
+    ctx: &Arc<goose_ir::GlobalContext>,
     args: &str,
     flag: &AtomicBool,
     notify: &ManualResetEvent,
 ) -> exn::Result<(), CliError> {
-    Connection::open(args, ConnectCancel::Flag { flag, notify }).map(|_| ())
+    Connection::open(ctx, args, ConnectCancel::Flag { flag, notify }).map(|_| ())
 }

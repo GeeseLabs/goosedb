@@ -227,7 +227,8 @@ token = "secret-2"
 "#,
     )
     .unwrap();
-    let parsed = ServerConfigFile::load_from_path(&path).unwrap();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let parsed = ServerConfigFile::load_from_path(&host, &path).unwrap();
     assert_eq!(parsed.auth.tokens.len(), 2);
     assert_eq!(parsed.auth.tokens[0].tenant, "default");
     assert_eq!(parsed.auth.tokens[1].tenant, "analytics");

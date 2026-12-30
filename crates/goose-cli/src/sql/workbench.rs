@@ -450,7 +450,8 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         self.done_rx = Some(done_rx);
         self.progress_rx = Some(prog_rx);
 
-        drop(spawn_blocking_in_context(move || {
+        let spawn_ctx = Arc::clone(conn.ctx());
+        drop(spawn_blocking_in_context(&spawn_ctx, move || {
             let event = match request {
                 crate::tui::app::BackendRequest::Execute {
                     sql,
@@ -474,7 +475,9 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     },
                 ),
                 crate::tui::app::BackendRequest::Connect { args } => {
+                    let ctx = Arc::clone(conn.ctx());
                     match Connection::open(
+                        &ctx,
                         &args,
                         ConnectCancel::Flag {
                             flag: &cancel,

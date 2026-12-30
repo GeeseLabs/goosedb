@@ -75,12 +75,13 @@ pub struct ResolvedServeConfig {
 }
 
 fn parse_cors_origins(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<Vec<String>, CliError> {
     let origins = if !args.cors_allow_origin.is_empty() {
         args.cors_allow_origin.clone()
-    } else if let Some(value) = config::non_empty_env("GOOSE_CORS_ALLOW_ORIGIN") {
+    } else if let Some(value) = config::non_empty_env_in(ctx, "GOOSE_CORS_ALLOW_ORIGIN") {
         value.split(',').map(str::to_owned).collect()
     } else {
         file.server.cors_allow_origins.clone()
@@ -106,6 +107,7 @@ fn parse_cors_origins(
 }
 
 fn resolve_pool_config(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<goose_control::PoolConfig, CliError> {
@@ -114,6 +116,7 @@ fn resolve_pool_config(
         ..Default::default()
     };
     if let Some(sz) = resolve_size(
+        ctx,
         args.scale_out_threshold,
         "GOOSE_SCALE_OUT_THRESHOLD",
         file.server.scale_out_threshold,
@@ -121,6 +124,7 @@ fn resolve_pool_config(
         pool.scale_out_threshold_bytes = sz.as_u64();
     }
     pool.max_local_scan_bytes = resolve_size(
+        ctx,
         args.max_local_scan,
         "GOOSE_MAX_LOCAL_SCAN",
         file.server.max_local_scan,
@@ -132,40 +136,47 @@ fn resolve_pool_config(
 
 #[cfg(feature = "test-utils")]
 pub fn resolve_serve_config(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedServeConfig, CliError> {
-    resolve_serve_config_with_console(args, file, ConsoleLog::default())
+    resolve_serve_config_with_console(ctx, args, file, ConsoleLog::default())
 }
 
 pub(crate) fn resolve_serve_config_with_console(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     file: &ServerConfigFile,
     console: ConsoleLog,
 ) -> exn::Result<ResolvedServeConfig, CliError> {
     let allow_local_paths = config::resolve_allow_local_paths(
+        ctx,
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
     )?;
-    let grants = config::resolve_grants(&args.grants, &file.server.grants)?;
+    let grants = config::resolve_grants(ctx, &args.grants, &file.server.grants)?;
     let read_only = config::resolve_bool_env(
+        ctx,
         args.read_only,
         "GOOSE_READ_ONLY",
         file.server.read_only.unwrap_or(false),
     )?;
-    let cors_allow_origins = parse_cors_origins(args, file)?;
+    let cors_allow_origins = parse_cors_origins(ctx, args, file)?;
     let warehouse = resolve_string(
+        ctx,
         args.effective_catalog(),
         "GOOSE_CATALOG",
         file.server.catalog.as_deref(),
     );
     let http_addr = resolve_string(
+        ctx,
         args.http.as_deref(),
         "GOOSE_HTTP_ADDR",
         file.server.http.as_deref(),
     )
     .unwrap_or_else(|| "127.0.0.1:8080".into());
     let pg_port = resolve_usize(
+        ctx,
         args.pg_port.map(usize::from),
         "GOOSE_PG_PORT",
         file.server.pg_port.map(usize::from),
@@ -176,16 +187,19 @@ pub(crate) fn resolve_serve_config_with_console(
     })
     .transpose()?;
     let scratch_dir = resolve_scratch_dir(
+        ctx,
         args.common.scratch_dir.as_deref(),
         file.execution.scratch_dir.as_deref(),
     );
 
     let state_uri = resolve_string(
+        ctx,
         args.state_uri.as_deref(),
         "GOOSE_STATE_URI",
         file.server.state_uri.as_deref(),
     );
     let tier = resolve_string(
+        ctx,
         args.job_store_tier.as_deref(),
         "GOOSE_JOB_STORE_TIER",
         file.server.job_store_tier.as_deref(),
@@ -200,7 +214,7 @@ pub(crate) fn resolve_serve_config_with_console(
     let auto_compact = args.auto_compact || file.server.auto_compact.unwrap_or(false);
     let shuffle_mode = if let Some(value) = args.shuffle_mode {
         value
-    } else if let Some(raw) = config::non_empty_env("GOOSE_SHUFFLE_MODE") {
+    } else if let Some(raw) = config::non_empty_env_in(ctx, "GOOSE_SHUFFLE_MODE") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => ShuffleModeArg::Auto,
             "direct_tcp" | "direct-tcp" => ShuffleModeArg::DirectTcp,
@@ -216,7 +230,7 @@ pub(crate) fn resolve_serve_config_with_console(
     };
     let shuffle_compression = if let Some(value) = args.shuffle_compression {
         value
-    } else if let Some(raw) = config::non_empty_env("GOOSE_SHUFFLE_COMPRESSION") {
+    } else if let Some(raw) = config::non_empty_env_in(ctx, "GOOSE_SHUFFLE_COMPRESSION") {
         parse_shuffle_compression_env(&raw)?
     } else {
         file.server
@@ -226,7 +240,7 @@ pub(crate) fn resolve_serve_config_with_console(
     let shuffle_uri = args
         .shuffle_uri
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_SHUFFLE_URI"))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_SHUFFLE_URI"))
         .or_else(|| file.server.shuffle_uri.clone())
         .filter(|uri| !uri.trim().is_empty());
     if let Some(uri) = shuffle_uri.as_deref()
@@ -244,7 +258,7 @@ pub(crate) fn resolve_serve_config_with_console(
     let remote_spill_uri = args
         .remote_spill_uri
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_REMOTE_SPILL_URI"))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_REMOTE_SPILL_URI"))
         .or_else(|| file.server.remote_spill_uri.clone());
     if let Some(uri) = remote_spill_uri.as_deref()
         && !goose_io::is_remote_uri(uri)
@@ -254,6 +268,7 @@ pub(crate) fn resolve_serve_config_with_console(
         ));
     }
     let slow_query_ms = resolve_usize(
+        ctx,
         args.slow_query_ms
             .map(|ms| usize::try_from(ms).unwrap_or(usize::MAX)),
         "GOOSE_SLOW_QUERY_MS",
@@ -263,6 +278,7 @@ pub(crate) fn resolve_serve_config_with_console(
     )?
     .map(|ms| ms as u64);
     let max_concurrent_jobs = resolve_usize(
+        ctx,
         args.max_concurrent_jobs,
         "GOOSE_MAX_CONCURRENT_JOBS",
         file.server.max_concurrent_jobs,
@@ -273,25 +289,29 @@ pub(crate) fn resolve_serve_config_with_console(
         ));
     }
     let max_queued_jobs = resolve_usize(
+        ctx,
         args.max_queued_jobs,
         "GOOSE_MAX_QUEUED_JOBS",
         file.server.max_queued_jobs,
     )?;
 
-    let default_timeout_ms = resolve_default_timeout(args.default_timeout, file.execution.timeout)?
-        .map(|duration| {
-            duration
-                .checked_millis()
-                .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
-        })
-        .transpose()?;
+    let default_timeout_ms =
+        resolve_default_timeout(ctx, args.default_timeout, file.execution.timeout)?
+            .map(|duration| {
+                duration
+                    .checked_millis()
+                    .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
+            })
+            .transpose()?;
     let default_max_scan_bytes = resolve_size(
+        ctx,
         args.default_max_scan,
         "GOOSE_DEFAULT_MAX_SCAN",
         file.execution.max_scan,
     )?
     .map(ByteSize::as_u64);
     let max_input_rows = resolve_usize(
+        ctx,
         args.max_input_rows,
         "GOOSE_MAX_INPUT_ROWS",
         file.server.max_input_rows,
@@ -302,6 +322,7 @@ pub(crate) fn resolve_serve_config_with_console(
         ));
     }
     let max_input_bytes = resolve_size(
+        ctx,
         args.max_input_bytes,
         "GOOSE_MAX_INPUT_BYTES",
         file.server.max_input,
@@ -313,23 +334,30 @@ pub(crate) fn resolve_serve_config_with_console(
         ));
     }
 
-    let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
-    let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
+    let drain_timeout = resolve_drain_timeout(ctx, args.drain_timeout, file.server.drain_timeout)?;
+    let idle_exit = resolve_idle_exit(ctx, args.idle_exit, file.server.idle_exit)?;
     let bearer = config::resolve_bearer_credential_with_console(
+        ctx,
         args.token.as_deref(),
         args.token_file.as_deref(),
-        || file.auth_credential_with_console(console),
+        || file.auth_credential_with_console(ctx, console),
         console,
     )?;
 
-    let common_threads = resolve_optional_threads(args.common.threads, file.execution.threads)?;
-    let pool = resolve_pool_config(args, file)?;
+    let common_threads =
+        resolve_optional_threads(ctx, args.common.threads, file.execution.threads)?;
+    let pool = resolve_pool_config(ctx, args, file)?;
     // Coordinator local execution uses its own memory envelope rather than dividing by
     // remote workers' slot concurrency.
-    let memory_limit_bytes =
-        resolve_memory_limit_bytes(args.common.memory_limit, file.execution.memory_limit, 1)?;
+    let memory_limit_bytes = resolve_memory_limit_bytes(
+        ctx,
+        args.common.memory_limit,
+        file.execution.memory_limit,
+        1,
+    )?;
     let result_cache = goose_control::ResultCacheConfig::for_server(
         resolve_size(
+            ctx,
             args.result_cache_bytes,
             "GOOSE_RESULT_CACHE_BYTES",
             file.server.result_cache_bytes,
@@ -338,7 +366,8 @@ pub(crate) fn resolve_serve_config_with_console(
         .transpose()?,
         memory_limit_bytes,
     );
-    let cache = resolve_node_cache_settings(&args.cache, &file.execution, scratch_dir.as_deref())?;
+    let cache =
+        resolve_node_cache_settings(ctx, &args.cache, &file.execution, scratch_dir.as_deref())?;
 
     Ok(ResolvedServeConfig {
         allow_local_paths,
@@ -365,7 +394,7 @@ pub(crate) fn resolve_serve_config_with_console(
         max_input_bytes,
         drain_timeout,
         idle_exit,
-        cluster_tokens: cluster_tokens(args, &file.auth, console)?,
+        cluster_tokens: cluster_tokens(ctx, args, &file.auth, console)?,
         access_policy: config::load_access_policy(&file.auth)?,
         bearer,
         common_threads,

@@ -75,7 +75,8 @@ async fn only_successful_job_reads_can_cross_coordinators() {
                 .unwrap();
         }
     });
-    let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let remote = Remote::from_endpoint_and_token(&ctx, &format!("http://{address}"), None).unwrap();
     let reference = JobRef {
         id: "job_7".into(),
         coordinator: Some("one".into()),
@@ -187,7 +188,8 @@ dataset = "telemetry"
 "#,
     )
     .unwrap();
-    let mut remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None)
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let mut remote = Remote::from_endpoint_and_token(&ctx, &format!("http://{address}"), None)
         .unwrap()
         .with_workspace(base)
         .unwrap();
@@ -289,6 +291,7 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
     let parquet = dir.path().join("orders.parquet");
     std::fs::write(&parquet, b"PAR1").unwrap();
 
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     let base = WorkspaceSpec::default();
     let mut layers = api::workspace::SessionSettings::default();
     let mut out = Vec::new();
@@ -302,11 +305,14 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
         "DROP VIEW IF EXISTS missing_view",
     ] {
         let handled = api::workspace::edit(
+            &host,
             sql,
-            &base,
-            &base,
-            &mut layers,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            api::workspace::WorkspaceEditState {
+                current: &base,
+                baseline: &base,
+                layers: &mut layers,
+                posture: goose_io::workspace::TrustPosture::TrustedHost,
+            },
             &mut out,
             |_| panic!("should not rewrite workspace for '{sql}'"),
         )
@@ -317,11 +323,14 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
     // Simple unqualified workspace CREATE VIEW / DROP VIEW still edits workspace.
     let mut updated = None;
     let handled = api::workspace::edit(
+        &host,
         "CREATE VIEW v_local AS SELECT 1 AS n",
-        &base,
-        &base,
-        &mut layers,
-        goose_io::workspace::TrustPosture::TrustedHost,
+        api::workspace::WorkspaceEditState {
+            current: &base,
+            baseline: &base,
+            layers: &mut layers,
+            posture: goose_io::workspace::TrustPosture::TrustedHost,
+        },
         &mut out,
         |spec| {
             updated = Some(spec);
@@ -336,11 +345,14 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
     // ATTACH on a single regular file must fail with an actionable hint.
     let attach_sql = format!("ATTACH '{}' AS orders", parquet.display());
     let err = api::workspace::edit(
+        &host,
         &attach_sql,
-        &base,
-        &base,
-        &mut layers,
-        goose_io::workspace::TrustPosture::TrustedHost,
+        api::workspace::WorkspaceEditState {
+            current: &base,
+            baseline: &base,
+            layers: &mut layers,
+            posture: goose_io::workspace::TrustPosture::TrustedHost,
+        },
         &mut out,
         |_| panic!("must not accept single file in ATTACH"),
     )

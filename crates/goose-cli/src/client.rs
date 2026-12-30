@@ -74,8 +74,8 @@ impl RemoteCatalogCache {
         }
     }
 
-    pub fn snapshot(&self) -> repl::CatalogSnapshot {
-        let now_ms = goose_ir::GlobalContext::current().now_unix_millis();
+    pub fn snapshot(&self, ctx: &goose_ir::GlobalContext) -> repl::CatalogSnapshot {
+        let now_ms = ctx.now_unix_millis();
         match &*self.state.borrow() {
             CatalogCacheState::Ready(snapshot) => return snapshot.clone(),
             CatalogCacheState::BackoffUntilMs(until) if now_ms < *until => {
@@ -133,6 +133,7 @@ pub(crate) enum RemoteStructuredOutcome {
 
 #[derive(Clone)]
 pub struct Remote {
+    pub(crate) ctx: std::sync::Arc<goose_ir::GlobalContext>,
     pub(super) http: Client,
     pub(super) base: String,
     pub(super) token: Option<String>,
@@ -171,18 +172,22 @@ pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
 }
 
 impl Remote {
-    pub(crate) fn from_target(target: &CoordinatorTarget) -> exn::Result<Self, CliError> {
-        Self::from_endpoint_and_token(&target.endpoint, target.token.clone())
+    pub(crate) fn from_target(
+        ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+        target: &CoordinatorTarget,
+    ) -> exn::Result<Self, CliError> {
+        Self::from_endpoint_and_token(ctx, &target.endpoint, target.token.clone())
     }
 
     pub(crate) async fn from_workspace_route(
+        ctx: &std::sync::Arc<goose_ir::GlobalContext>,
         endpoint: &str,
         auth_name: Option<&str>,
         spec: &WorkspaceSpec,
         posture: &WorkspacePosture,
     ) -> exn::Result<Self, CliError> {
         let Some(name) = auth_name.filter(|name| *name != "none") else {
-            return Self::from_endpoint_and_token(endpoint, None);
+            return Self::from_endpoint_and_token(ctx, endpoint, None);
         };
         let auth_spec = spec
             .auth
@@ -200,7 +205,7 @@ impl Remote {
             goose_io::iceberg::rest_client::RestCatalogAuth::None => None,
             goose_io::iceberg::rest_client::RestCatalogAuth::Bearer(token) => Some(token),
             goose_io::iceberg::rest_client::RestCatalogAuth::BearerFile(path) => {
-                Some(crate::config::read_token(&path)?)
+                Some(crate::config::read_token(ctx, &path)?)
             }
             goose_io::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
                 Some(http::fetch_oauth2_token(&creds).await?)
@@ -211,10 +216,11 @@ impl Remote {
                 )))
             }
         };
-        Self::from_endpoint_and_token(endpoint, token)
+        Self::from_endpoint_and_token(ctx, endpoint, token)
     }
 
     pub fn from_endpoint_and_token(
+        ctx: &std::sync::Arc<goose_ir::GlobalContext>,
         endpoint: &str,
         token: Option<String>,
     ) -> exn::Result<Self, CliError> {
@@ -227,6 +233,7 @@ impl Remote {
         })
         .map_err(|e| CliError::transport(e.to_string()))?;
         Ok(Self {
+            ctx: std::sync::Arc::clone(ctx),
             http,
             base: url.as_str().trim_end_matches('/').into(),
             token,
@@ -571,11 +578,14 @@ impl Remote {
         let mut layers = self.layers.clone();
         let mut proposed = None;
         if crate::workspace::edit(
+            &self.ctx,
             sql,
-            current,
-            &self.baseline,
-            &mut layers,
-            WorkspacePosture::RemoteUntrusted,
+            crate::workspace::WorkspaceEditState {
+                current,
+                baseline: &self.baseline,
+                layers: &mut layers,
+                posture: WorkspacePosture::RemoteUntrusted,
+            },
             &mut out,
             |spec| {
                 proposed = Some(spec);

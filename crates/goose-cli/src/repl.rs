@@ -70,7 +70,7 @@ impl Default for EditorSettings {
             hints: true,
             edit_mode: Default::default(),
             completion: Default::default(),
-            history_file: history_path(),
+            history_file: history_path(goose_ir::GlobalContext::global()),
             history_size: DEFAULT_HISTORY_SIZE,
             color: color_enabled(),
         }

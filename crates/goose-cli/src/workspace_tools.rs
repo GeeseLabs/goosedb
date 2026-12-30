@@ -132,6 +132,7 @@ pub enum ReloadFormat {
 }
 
 fn online(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     spec: &mut WorkspaceSpec,
     files: &crate::cli::ConfigFiles,
     path: Option<&Path>,
@@ -163,20 +164,25 @@ fn online(
             .build()
             .map_err(|e| CliError::internal(e.to_string()))?;
         if job_tables {
-            let config = crate::config::layers::Settings::load(files, false)?.file;
-            let scratch =
-                crate::platform::resolve_scratch_dir(None, config.execution.scratch_dir.as_deref());
+            let config = crate::config::layers::Settings::load_in(ctx, files, false)?.file;
+            let scratch = crate::platform::resolve_scratch_dir(
+                ctx,
+                None,
+                config.execution.scratch_dir.as_deref(),
+            );
             let cache = crate::platform::resolve_cache_settings(
+                ctx,
                 &Default::default(),
                 &config.execution,
                 scratch.as_deref(),
             )?;
-            let cache = crate::job_ref::ResultCache::new(&cache);
-            runtime.block_on(crate::job::bind_job_tables(spec, files, &cache))?;
+            let cache = crate::job_ref::ResultCache::new(ctx, &cache);
+            runtime.block_on(crate::job::bind_job_tables(ctx, spec, files, &cache))?;
         }
         for (endpoint, auth) in &remote_targets {
             runtime.block_on(async {
                 crate::client::Remote::from_workspace_route(
+                    ctx,
                     endpoint,
                     auth.as_deref(),
                     spec,
@@ -203,7 +209,7 @@ fn online(
             let quoted = format!("\"{}\"", name.replace('"', "\"\""));
             let probe_sql = format!("SHOW TABLES FROM {quoted}");
             rt.block_on(async {
-                crate::client::Remote::from_workspace_route(endpoint, auth, spec, &posture)
+                crate::client::Remote::from_workspace_route(ctx, endpoint, auth, spec, &posture)
                     .await?
                     .check_sql(&probe_sql)
                     .await
@@ -220,6 +226,7 @@ fn online(
             let probe_sql = format!("EXPLAIN {body}");
             rt.block_on(async {
                 crate::client::Remote::from_workspace_route(
+                    ctx,
                     &view.endpoint,
                     view.auth.as_deref(),
                     spec,
@@ -249,30 +256,20 @@ fn online(
 }
 
 fn reload_remote(
-    connect: Option<&str>,
-    token: Option<&str>,
-    token_file: Option<&Path>,
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    remote_args: crate::cli::ConnectionArgs,
     format: ReloadFormat,
     agent: bool,
-    files: &crate::cli::ConfigFiles,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
-    let remote_args = crate::cli::ConnectionArgs {
-        files: crate::cli::ConfigFiles {
-            config: files.config.clone(),
-            no_config: files.no_config,
-        },
-        connect: connect.map(str::to_owned),
-        token: token.map(str::to_owned),
-        token_file: token_file.map(Path::to_path_buf),
-    };
-    let target = crate::config::client::resolve_admin_coordinator_target(&remote_args, console)?
-        .ok_or_else(|| {
-            CliError::invalid_arg(
-                "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
-            )
-        })?;
-    let remote = crate::client::Remote::from_target(&target)?;
+    let target =
+        crate::config::client::resolve_admin_coordinator_target(ctx, &remote_args, console)?
+            .ok_or_else(|| {
+                CliError::invalid_arg(
+                    "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
+                )
+            })?;
+    let remote = crate::client::Remote::from_target(ctx, &target)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -364,6 +361,7 @@ fn explain_workspace_error(message: &str) -> String {
 }
 
 fn execute(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
@@ -376,20 +374,26 @@ fn execute(
             agent,
             files,
         } => reload_remote(
-            connect.as_deref(),
-            token.as_deref(),
-            token_file.as_deref(),
+            ctx,
+            crate::cli::ConnectionArgs {
+                files: crate::cli::ConfigFiles {
+                    config: files.config.clone(),
+                    no_config: files.no_config,
+                },
+                connect: connect.clone(),
+                token: token.clone(),
+                token_file: token_file.clone(),
+            },
             *format,
             *agent,
-            files,
             console,
         ),
         Tools::Init { file } => {
-            crate::workspace::init(file)?;
+            crate::workspace::init(ctx, file)?;
             Ok(format!("Created {}", file.display()))
         }
         Tools::Diff { old, new, profile } => {
-            let resolved_profile = crate::workspace::profile(profile.as_deref());
+            let resolved_profile = crate::workspace::profile(ctx, profile.as_deref());
             let read = |path: &PathBuf| {
                 workspace::load_from_path(
                     path,
@@ -415,6 +419,7 @@ fn execute(
                 .explicit_file()
                 .map(|p| p.to_string_lossy().into_owned());
             let (Some(loc), is_explicit) = crate::config::client::resolve_workspace_only(
+                ctx,
                 files,
                 explicit_arg,
                 crate::workspace::Fallback::Discovered,
@@ -433,7 +438,7 @@ fn execute(
                 Posture::Trusted => TrustPosture::TrustedHost,
                 Posture::Remote => TrustPosture::RemoteUntrusted,
             };
-            let resolved_profile = crate::workspace::profile(opts.profile.as_deref());
+            let resolved_profile = crate::workspace::profile(ctx, opts.profile.as_deref());
             let profile = resolved_profile.as_deref();
             let show_spec = *show || matches!(opts.format, CheckFormat::Toml);
 
@@ -442,7 +447,7 @@ fn execute(
                     workspace::load_with_sources(&path, profile, posture.clone())
                         .map_err(crate::workspace::from_workspace_io)?;
                 if *probe {
-                    online(&mut loaded.spec, files, explicit_path, posture)?;
+                    online(ctx, &mut loaded.spec, files, explicit_path, posture)?;
                 }
                 let mut spec = loaded.spec.redacted();
                 tidy_resolved_uris(&mut spec);
@@ -477,7 +482,7 @@ fn execute(
                     .any(|catalog| !catalog.is_read_only())
                 || spec.tables.values().any(|table| !table.read_only);
             if *probe {
-                online(&mut spec, files, explicit_path, posture)?;
+                online(ctx, &mut spec, files, explicit_path, posture)?;
             }
             let note = (!is_explicit && requires_trust).then(|| {
                 format!(
@@ -506,11 +511,12 @@ fn execute(
 }
 
 pub(crate) fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
     json_errors: bool,
     console: crate::execution_log::ConsoleLog,
 ) -> i32 {
-    let (output, status) = match execute(args, console) {
+    let (output, status) = match execute(ctx, args, console) {
         Ok(text) => (text, 0),
         Err(e) => {
             if let Tools::Check { inspect: opts, .. } = args

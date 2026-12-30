@@ -37,13 +37,15 @@ fn automatic_query_limits_share_memory_across_server_slots() {
     let host = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(512 << 20))
         .build();
-    let _host = host.enter();
     let resolve = api::platform::resolve_memory_limit_bytes;
     let expected_80 = (512usize << 20) / 100 * 80 + (512usize << 20) % 100 * 80 / 100;
-    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_80));
-    assert_eq!(resolve(None, None, 4).unwrap(), Some(expected_80 / 4));
+    assert_eq!(resolve(&host, None, None, 1).unwrap(), Some(expected_80));
     assert_eq!(
-        resolve(Some("96MiB".parse().unwrap()), None, 4).unwrap(),
+        resolve(&host, None, None, 4).unwrap(),
+        Some(expected_80 / 4)
+    );
+    assert_eq!(
+        resolve(&host, Some("96MiB".parse().unwrap()), None, 4).unwrap(),
         Some(96 << 20)
     );
 }
@@ -57,31 +59,37 @@ fn bare_metal_meminfo_fallback_resolves_80pct_and_clamps_with_cgroup() {
         .cgroup_memory_limit_bytes(None)
         .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
         .build();
-    let _bare = bare_host.enter();
     let ram_128g = 128usize << 30;
     let expected_bare = ram_128g / 100 * 80 + ram_128g % 100 * 80 / 100;
-    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_bare));
-    assert_eq!(resolve(None, None, 4).unwrap(), Some(expected_bare / 4));
-    drop(_bare);
+    assert_eq!(
+        resolve(&bare_host, None, None, 1).unwrap(),
+        Some(expected_bare)
+    );
+    assert_eq!(
+        resolve(&bare_host, None, None, 4).unwrap(),
+        Some(expected_bare / 4)
+    );
 
     // When both cgroup limit and host MemTotal exist, take min(cgroup, MemTotal) * 80%.
     let oversubscribed_cg = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(256usize << 30))
         .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
         .build();
-    let _cg_hi = oversubscribed_cg.enter();
-    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_bare));
-    drop(_cg_hi);
+    assert_eq!(
+        resolve(&oversubscribed_cg, None, None, 1).unwrap(),
+        Some(expected_bare)
+    );
 
     let tighter_cg = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(16usize << 30))
         .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
         .build();
-    let _cg_lo = tighter_cg.enter();
     let ram_16g = 16usize << 30;
     let expected_16g = ram_16g / 100 * 80 + ram_16g % 100 * 80 / 100;
-    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_16g));
-    drop(_cg_lo);
+    assert_eq!(
+        resolve(&tighter_cg, None, None, 1).unwrap(),
+        Some(expected_16g)
+    );
 
     // Worker keeps per-stage memory_limit_bytes explicit-only (None) so slot_capacity
     // stays at full concurrency while WorkerNode's shared root pool enforces 80% capacity
@@ -100,16 +108,16 @@ fn bare_metal_meminfo_fallback_resolves_80pct_and_clamps_with_cgroup() {
         .cgroup_memory_limit_bytes(None)
         .host_file("/proc/meminfo", b"MemTotal:       67108864 kB\n".to_vec())
         .build();
-    let _bare_worker_ctx = bare_worker_host.enter();
     let ram_64g = 64usize << 30;
     let (expected_64g_query, expected_64g_inbox) = api::platform::derive_memory_envelope(ram_64g);
-    let resolved_worker = api::worker::resolve_worker_config(&worker_args, &empty_file).unwrap();
+    let resolved_worker =
+        api::worker::resolve_worker_config(&bare_worker_host, &worker_args, &empty_file).unwrap();
     assert_eq!(resolved_worker.memory_limit_bytes, None);
     assert_eq!(
         resolved_worker.shuffle_inbox_limit_bytes,
         Some(expected_64g_inbox)
     );
-    let resolved_ui = api::ui::resolve_ui_config(&ui_args, &empty_file).unwrap();
+    let resolved_ui = api::ui::resolve_ui_config(&bare_worker_host, &ui_args, &empty_file).unwrap();
     assert_eq!(resolved_ui.memory_limit_bytes, Some(expected_64g_query));
 }
 
@@ -652,10 +660,12 @@ fn server_toml_denies_unknown_fields_and_respects_cli_env_toml_precedence() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
+    let fs_host = goose_ir::GlobalContext::builder_from_host().build();
+
     // Unknown key must fail startup immediately.
     let bad_toml = dir.join("bad.toml");
     std::fs::write(&bad_toml, "[server]\nunknown_key = 123\n").unwrap();
-    let err = ServerConfigFile::load_from_path(&bad_toml).unwrap_err();
+    let err = ServerConfigFile::load_from_path(&fs_host, &bad_toml).unwrap_err();
     assert!(
         err.message.contains("unknown field"),
         "expected deny_unknown_fields error, got: {}",
@@ -686,7 +696,7 @@ cache_memory = 134217728
     )
     .unwrap();
 
-    let file = ServerConfigFile::load_from_path(&good_toml).unwrap();
+    let file = ServerConfigFile::load_from_path(&fs_host, &good_toml).unwrap();
     assert_eq!(file.execution.memory_limit, Some(ByteSize(384 << 20)));
     assert_eq!(file.execution.cache_memory, Some(ByteSize(128 << 20)));
     assert_eq!(file.server.scale_out_threshold, Some(ByteSize(32 << 20)));
@@ -701,7 +711,6 @@ cache_memory = 134217728
         .env("GOOSE_IDLE_EXIT_SECS", "45")
         .env("GOOSE_MAX_LOCAL_SCAN", "64MiB")
         .build();
-    let _context = host.enter();
     let serve_cli = Cli::try_parse_from([
         "goose",
         "serve",
@@ -714,7 +723,7 @@ cache_memory = 134217728
     let Command::Serve(serve_args) = serve_cli.command else {
         panic!("expected serve");
     };
-    let resolved_serve = api::serve::resolve_serve_config(&serve_args, &file).unwrap();
+    let resolved_serve = api::serve::resolve_serve_config(&host, &serve_args, &file).unwrap();
     // CLI beats Env & TOML
     assert_eq!(resolved_serve.http_addr, "127.0.0.1:9999");
     assert_eq!(resolved_serve.pool.scale_out_threshold_bytes, 128 << 20);
@@ -729,7 +738,8 @@ cache_memory = 134217728
     assert_eq!(resolved_serve.bearer.as_deref(), Some("toml-secret"));
     assert_eq!(resolved_serve.common_threads, Some(4));
     let cache =
-        api::platform::resolve_cache_settings(&serve_args.cache, &file.execution, None).unwrap();
+        api::platform::resolve_cache_settings(&host, &serve_args.cache, &file.execution, None)
+            .unwrap();
     assert_eq!(cache.cache_memory_bytes, 128 << 20);
     assert_eq!(cache.cache_l1_bytes, 16 << 20);
 
@@ -738,7 +748,7 @@ cache_memory = 134217728
     let Command::Worker(worker_args) = worker_cli.command else {
         panic!("expected worker");
     };
-    let resolved_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_worker = api::worker::resolve_worker_config(&host, &worker_args, &file).unwrap();
     assert_eq!(
         resolved_worker.idle_exit,
         Some(std::time::Duration::from_secs(45))
@@ -748,13 +758,12 @@ cache_memory = 134217728
     assert_eq!(resolved_worker.threads, 4);
 
     // Multiple workers sharing a large cgroup cap shuffle retention at per-worker memory_limit.
-    drop(_context);
     let host_large_cgroup = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(96usize << 30))
         .env("GOOSE_MEMORY_LIMIT", "12GiB")
         .build();
-    let _large_cgroup_ctx = host_large_cgroup.enter();
-    let resolved_shared_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_shared_worker =
+        api::worker::resolve_worker_config(&host_large_cgroup, &worker_args, &file).unwrap();
     assert_eq!(
         resolved_shared_worker.memory_limit_bytes,
         Some(12usize << 30)
@@ -763,21 +772,19 @@ cache_memory = 134217728
         resolved_shared_worker.shuffle_inbox_limit_bytes,
         Some(12usize << 30)
     );
-    drop(_large_cgroup_ctx);
 
     // Outside a cgroup, worker shuffle retention scales with the configured stage memory limit.
     let host_no_cgroup = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(None)
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
         .build();
-    let _no_cgroup_ctx = host_no_cgroup.enter();
-    let resolved_bare_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_bare_worker =
+        api::worker::resolve_worker_config(&host_no_cgroup, &worker_args, &file).unwrap();
     assert_eq!(resolved_bare_worker.memory_limit_bytes, Some(512 << 20));
     assert_eq!(
         resolved_bare_worker.shuffle_inbox_limit_bytes,
         Some(512 << 20)
     );
-    drop(_no_cgroup_ctx);
 
     // `goose ui` aligns with Settings::load + GOOSE_* env precedence and `goose worker` accepts
     // --no-config.
@@ -791,8 +798,7 @@ cache_memory = 134217728
         .env("GOOSE_READ_ONLY", "true")
         .env("GOOSE_SCRATCH_DIR", "/tmp/ui-scratch")
         .build();
-    let _ui_ctx = host_ui.enter();
-    let resolved_ui = api::ui::resolve_ui_config(&ui_args, &file).unwrap();
+    let resolved_ui = api::ui::resolve_ui_config(&host_ui, &ui_args, &file).unwrap();
     assert_eq!(resolved_ui.threads, 3);
     assert_eq!(resolved_ui.memory_limit_bytes, Some(256 << 20));
     assert_eq!(
@@ -800,7 +806,6 @@ cache_memory = 134217728
         Some(std::path::Path::new("/tmp/ui-scratch"))
     );
     assert!(resolved_ui.read_only);
-    drop(_ui_ctx);
 
     let worker_no_cfg =
         api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit", "5m"]).unwrap();
@@ -831,7 +836,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
 "#,
     )
     .unwrap();
-    let dur_file = ServerConfigFile::load_from_path(&dur_toml).unwrap();
+    let dur_file = ServerConfigFile::load_from_path(&fs_host, &dur_toml).unwrap();
     assert_eq!(
         dur_file.execution.timeout.and_then(|d| d.checked_millis()),
         Some(300_000)
@@ -889,14 +894,12 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
     // Sub-second values must be rejected in TOML and env vars rather than truncating to 0s.
     let subsec_toml = dir.join("subsec.toml");
     std::fs::write(&subsec_toml, "[server]\nidle_exit = \"500ms\"\n").unwrap();
-    assert!(ServerConfigFile::load_from_path(&subsec_toml).is_err());
+    assert!(ServerConfigFile::load_from_path(&fs_host, &subsec_toml).is_err());
 
     let host_subsec = goose_ir::GlobalContext::isolated()
         .env("GOOSE_IDLE_EXIT_SECS", "500ms")
         .build();
-    let _subsec_ctx = host_subsec.enter();
-    assert!(api::serve::resolve_serve_config(&serve_args, &file).is_err());
-    drop(_subsec_ctx);
+    assert!(api::serve::resolve_serve_config(&host_subsec, &serve_args, &file).is_err());
 
     // Removed legacy sections (`[repl]`, `[output]`, `[cache]`, `[pool]`, `[access]`) and
     // removed autoscaler keys are rejected.
@@ -915,7 +918,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
         let bad_cfg = dir.join("bad_cfg.toml");
         std::fs::write(&bad_cfg, snippet).unwrap();
         assert!(
-            ServerConfigFile::load_from_path(&bad_cfg).is_err(),
+            ServerConfigFile::load_from_path(&fs_host, &bad_cfg).is_err(),
             "removed section/key should fail: {snippet}"
         );
     }
@@ -931,13 +934,12 @@ fn result_cache_budget_follows_flag_environment_file_and_memory_limit() {
             host = host.env("GOOSE_RESULT_CACHE_BYTES", value);
         }
         let host = host.build();
-        let _context = host.enter();
         let argv = [&["goose", "serve", "--no-config"], flag].concat();
         let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else {
             panic!("expected serve");
         };
         let file = toml::from_str::<ServerConfigFile>(toml).unwrap();
-        let cache = api::serve::resolve_serve_config(&args, &file)
+        let cache = api::serve::resolve_serve_config(&host, &args, &file)
             .unwrap()
             .result_cache;
         (cache.is_active(), cache.max_bytes, cache.max_entry_bytes)
@@ -980,14 +982,11 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
 
     // Baseline without higher-priority credentials still fails cleanly on the missing token file.
     let host_empty = goose_ir::GlobalContext::isolated().build();
-    let _g = host_empty.enter();
     let Command::Serve(serve_bare) = Cli::try_parse_from(["goose", "serve"]).unwrap().command
     else {
         panic!("expected serve");
     };
-    assert!(api::serve::resolve_serve_config(&serve_bare, &file).is_err());
-
-    drop(_g);
+    assert!(api::serve::resolve_serve_config(&host_empty, &serve_bare, &file).is_err());
 
     // Explicit --token beats stale config token_file for the server.
     let Command::Serve(serve_cli) =
@@ -997,7 +996,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     else {
         panic!("expected serve");
     };
-    let resolved = api::serve::resolve_serve_config(&serve_cli, &file).unwrap();
+    let resolved = api::serve::resolve_serve_config(&host_empty, &serve_cli, &file).unwrap();
     assert_eq!(resolved.bearer.as_deref(), Some("cli-secret"));
 
     assert!(Cli::try_parse_from(["goose", "worker", "--token", "cli-secret"]).is_err());
@@ -1006,11 +1005,10 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     let host_env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_TOKEN", "env-secret")
         .build();
-    let _g_env = host_env.enter();
-    let resolved_env = api::serve::resolve_serve_config(&serve_bare, &file).unwrap();
+    let resolved_env = api::serve::resolve_serve_config(&host_env, &serve_bare, &file).unwrap();
     assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
     assert!(
-        api::config::cluster_credentials(None, &file.auth)
+        api::config::cluster_credentials(&host_env, None, &file.auth)
             .unwrap()
             .is_empty()
     );
@@ -1150,12 +1148,10 @@ fn nr_open_ceiling_reads_through_the_host_boundary() {
         let host = goose_ir::GlobalContext::isolated()
             .host_file(api::entry::NR_OPEN_PATH, text)
             .build();
-        let _host = host.enter();
-        assert_eq!(api::entry::nr_open_ceiling(), expected, "{text:?}");
+        assert_eq!(api::entry::nr_open_ceiling(&host), expected, "{text:?}");
     }
     let missing = goose_ir::GlobalContext::isolated().build();
-    let _missing = missing.enter();
-    assert_eq!(api::entry::nr_open_ceiling(), None);
+    assert_eq!(api::entry::nr_open_ceiling(&missing), None);
 }
 
 #[test]
@@ -1174,8 +1170,7 @@ fn serve_read_only_resolves_from_flag_env_and_server_config() {
     let host = goose_ir::GlobalContext::isolated()
         .env("GOOSE_READ_ONLY", "true")
         .build();
-    let _guard = host.enter();
-    assert!(api::config::resolve_bool_env(false, "GOOSE_READ_ONLY", false).unwrap());
+    assert!(api::config::resolve_bool_env(&host, false, "GOOSE_READ_ONLY", false).unwrap());
 }
 
 #[test]
@@ -1183,7 +1178,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     use goose_control::JobStoreTier::Memory;
     use goose_control::JobStoreTier::ObjectStore;
     use goose_control::JobStoreTier::Scratch;
-    let resolve = |flags: &[&str], config: &str| {
+    let resolve = |ctx: &goose_ir::GlobalContext, flags: &[&str], config: &str| {
         let Command::Serve(args) =
             Cli::try_parse_from(["goose", "serve"].into_iter().chain(flags.iter().copied()))
                 .unwrap()
@@ -1191,36 +1186,38 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
         else {
             unreachable!()
         };
-        api::serve::resolve_serve_config(&args, &toml::from_str(config).unwrap())
+        api::serve::resolve_serve_config(ctx, &args, &toml::from_str(config).unwrap())
     };
     let host = goose_ir::GlobalContext::isolated().build();
-    let _guard = host.enter();
     for flags in [
         ["--state-uri", "/tmp/state"],
         ["--job-store-tier", "scratch"],
         ["--job-store-tier", "object-store"],
     ] {
-        assert!(resolve(&flags, "").is_err());
+        assert!(resolve(&host, &flags, "").is_err());
     }
     assert!(Cli::try_parse_from(["goose", "serve", "--job-store-tier", "disk"]).is_err());
-    assert_eq!(resolve(&[], "").unwrap().job_store_tier, Memory);
+    assert_eq!(resolve(&host, &[], "").unwrap().job_store_tier, Memory);
     assert_eq!(
-        resolve(&["--scratch-dir", "tmp"], "")
+        resolve(&host, &["--scratch-dir", "tmp"], "")
             .unwrap()
             .job_store_tier,
         Scratch
     );
     let file = "[server]\nstate_uri='s3://bucket/file'\njob_store_tier='auto'\n[execution]\nscratch_dir='tmp'";
-    assert_eq!(resolve(&[], file).unwrap().job_store_tier, ObjectStore);
+    assert_eq!(
+        resolve(&host, &[], file).unwrap().job_store_tier,
+        ObjectStore
+    );
     let env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_STATE_URI", "s3://bucket/env")
         .env("GOOSE_JOB_STORE_TIER", "scratch")
         .build();
-    let _env = env.enter();
-    let resolved = resolve(&[], file).unwrap();
+    let resolved = resolve(&env, &[], file).unwrap();
     assert_eq!(resolved.job_store_tier, Scratch);
     assert_eq!(resolved.state_uri.as_deref(), Some("s3://bucket/env"));
     let cli = resolve(
+        &env,
         &[
             "--job-store-tier",
             "memory",
@@ -1239,17 +1236,16 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
     let pid = std::process::id();
 
     let host = goose_ir::GlobalContext::isolated().build();
-    let _guard = host.enter();
 
     // Explicit --id is returned verbatim.
     assert_eq!(
-        api::worker::resolve_worker_id(Some("custom-worker-1")),
+        api::worker::resolve_worker_id(&host, Some("custom-worker-1")),
         "custom-worker-1"
     );
 
     // When HOSTNAME env is absent (e.g. under systemd), fall back to the OS hostname plus
     // pid and random hex suffix so homogeneous nodes with matching PIDs cannot collide.
-    let from_os = api::worker::resolve_worker_id_with(None, Some("ip-10-0-1-42\n"));
+    let from_os = api::worker::resolve_worker_id_with(&host, None, Some("ip-10-0-1-42\n"));
     let prefix = format!("ip-10-0-1-42-{pid}-");
     assert!(
         from_os.starts_with(&prefix),
@@ -1258,7 +1254,7 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
     assert_eq!(from_os.len(), prefix.len() + 8);
 
     // Real OS hostname resolution (without HOSTNAME env) never falls back to bare `worker-<pid>`.
-    let live_os = api::worker::resolve_worker_id(None);
+    let live_os = api::worker::resolve_worker_id(&host, None);
     assert_ne!(live_os, format!("worker-{pid}"));
     #[cfg(unix)]
     assert!(
@@ -1268,25 +1264,22 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
 
     // Even if both HOSTNAME and OS hostname are unavailable, include a random suffix and
     // produce distinct IDs across calls.
-    let fallback_a = api::worker::resolve_worker_id_with(None, Some("   "));
-    let fallback_b = api::worker::resolve_worker_id_with(None, None);
+    let fallback_a = api::worker::resolve_worker_id_with(&host, None, Some("   "));
+    let fallback_b = api::worker::resolve_worker_id_with(&host, None, None);
     let fallback_prefix = format!("worker-{pid}-");
     assert!(fallback_a.starts_with(&fallback_prefix), "{fallback_a}");
     assert!(fallback_b.starts_with(&fallback_prefix), "{fallback_b}");
     assert_ne!(fallback_a, fallback_b);
 
     // Explicit HOSTNAME env takes precedence over OS hostname while keeping the unique suffix.
-    drop(_guard);
     let with_env = goose_ir::GlobalContext::isolated()
         .env("HOSTNAME", "ec2-node-7")
         .build();
-    let _env_guard = with_env.enter();
-    let from_env = api::worker::resolve_worker_id_with(None, Some("ignored-os-host"));
+    let from_env = api::worker::resolve_worker_id_with(&with_env, None, Some("ignored-os-host"));
     assert!(
         from_env.starts_with(&format!("ec2-node-7-{pid}-")),
         "unexpected env worker id: {from_env}"
     );
-    drop(_env_guard);
 
     // Hostnames with spaces, apostrophes, slashes, or Unicode are sanitized to the coordinator's
     // [A-Za-z0-9._-] character set, falling back to os_host then "worker" when empty.
@@ -1297,22 +1290,22 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
     let isolated = goose_ir::GlobalContext::isolated().build();
-    let _iso_guard = isolated.enter();
-    let mac = api::worker::resolve_worker_id_with(None, Some("Alice's MacBook Pro.local"));
+    let mac =
+        api::worker::resolve_worker_id_with(&isolated, None, Some("Alice's MacBook Pro.local"));
     assert!(is_valid_worker_id(&mac), "invalid worker id: {mac}");
     assert!(
         mac.starts_with(&format!("Alice-s-MacBook-Pro.local-{pid}-")),
         "{mac}"
     );
 
-    let slashed = api::worker::resolve_worker_id_with(None, Some("..prod/node 01--"));
+    let slashed = api::worker::resolve_worker_id_with(&isolated, None, Some("..prod/node 01--"));
     assert!(is_valid_worker_id(&slashed), "invalid worker id: {slashed}");
     assert!(
         slashed.starts_with(&format!("prod-node-01-{pid}-")),
         "{slashed}"
     );
 
-    let unicode_only = api::worker::resolve_worker_id_with(None, Some("主机名/!!!"));
+    let unicode_only = api::worker::resolve_worker_id_with(&isolated, None, Some("主机名/!!!"));
     assert!(
         is_valid_worker_id(&unicode_only),
         "invalid worker id: {unicode_only}"
@@ -1321,14 +1314,13 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
         unicode_only.starts_with(&format!("worker-{pid}-")),
         "{unicode_only}"
     );
-    drop(_iso_guard);
 
     // Invalid-only HOSTNAME env falls back to sanitized os_host instead of failing registration.
     let bad_env = goose_ir::GlobalContext::isolated()
         .env("HOSTNAME", "主机名///")
         .build();
-    let _bad_env_guard = bad_env.enter();
-    let recovered = api::worker::resolve_worker_id_with(None, Some("ec2-fallback.internal"));
+    let recovered =
+        api::worker::resolve_worker_id_with(&bad_env, None, Some("ec2-fallback.internal"));
     assert!(
         is_valid_worker_id(&recovered),
         "invalid worker id: {recovered}"
@@ -1342,31 +1334,28 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
 #[test]
 fn resolve_threads_rejects_zero_across_cli_env_and_toml() {
     let clean = goose_ir::GlobalContext::isolated().build();
-    {
-        let _guard = clean.enter();
-        for (cli, toml) in [(Some(0), None), (Some(0), Some(4)), (None, Some(0))] {
-            let err = api::platform::resolve_optional_threads(cli, toml).unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
-            assert_eq!(err.message, "thread count must be at least 1");
-            let err2 = api::platform::resolve_threads(cli, toml).unwrap_err();
-            assert_eq!(err2.code, goose_ir::ErrorCode::InvalidRequest);
-            assert_eq!(err2.message, "thread count must be at least 1");
-        }
-        assert_eq!(
-            api::platform::resolve_optional_threads(Some(1), None).unwrap(),
-            Some(1)
-        );
+    for (cli, toml) in [(Some(0), None), (Some(0), Some(4)), (None, Some(0))] {
+        let err = api::platform::resolve_optional_threads(&clean, cli, toml).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
+        assert_eq!(err.message, "thread count must be at least 1");
+        let err2 = api::platform::resolve_threads(&clean, cli, toml).unwrap_err();
+        assert_eq!(err2.code, goose_ir::ErrorCode::InvalidRequest);
+        assert_eq!(err2.message, "thread count must be at least 1");
     }
+    assert_eq!(
+        api::platform::resolve_optional_threads(&clean, Some(1), None).unwrap(),
+        Some(1)
+    );
 
     let zero_env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_THREADS", "0")
         .build();
-    {
-        let _guard = zero_env.enter();
-        let err = api::platform::resolve_threads(None, Some(4)).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
-        assert_eq!(err.message, "thread count must be at least 1");
-        // Explicit valid `--threads 2` on the command line overrides `GOOSE_THREADS=0`.
-        assert_eq!(api::platform::resolve_threads(Some(2), None).unwrap(), 2);
-    }
+    let err = api::platform::resolve_threads(&zero_env, None, Some(4)).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
+    assert_eq!(err.message, "thread count must be at least 1");
+    // Explicit valid `--threads 2` on the command line overrides `GOOSE_THREADS=0`.
+    assert_eq!(
+        api::platform::resolve_threads(&zero_env, Some(2), None).unwrap(),
+        2
+    );
 }

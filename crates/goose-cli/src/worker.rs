@@ -85,6 +85,7 @@ impl WorkerTransport {
 }
 
 struct WorkerRunContext {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
     wid: String,
     worker: WorkerNode,
     transport: WorkerTransport,
@@ -95,23 +96,27 @@ struct WorkerRunContext {
     console: ConsoleLog,
 }
 
-pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    mut args: WorkerArgs,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
     if let Some(command) = args.command.take() {
         return match command {
             WorkerCommand::List(list_args) => {
-                run_worker_list(&args.files, list_args, console).await
+                run_worker_list(ctx, &args.files, list_args, console).await
             }
             WorkerCommand::Drain(drain_args) => {
-                run_worker_drain(&args.files, drain_args, console).await
+                run_worker_drain(ctx, &args.files, drain_args, console).await
             }
             WorkerCommand::Undrain(undrain_args) => {
-                run_worker_undrain(&args.files, undrain_args, console).await
+                run_worker_undrain(ctx, &args.files, undrain_args, console).await
             }
         };
     }
     crate::platform::ignore_hangup();
-    let server_file = cli_config::layers::Settings::load(&args.files, true)?.file;
-    let resolved = resolve_worker_config(&args, &server_file)?;
+    let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
+    let resolved = resolve_worker_config(ctx, &args, &server_file)?;
 
     if let Some(scratch) = &resolved.scratch_dir {
         goose_io::DiskSpillRuntime::reclaim_orphans(&scratch.join("spill"))
@@ -121,7 +126,7 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
     let explicit_url = args
         .join
         .clone()
-        .or_else(|| cli_config::non_empty_env("GOOSE_COORDINATOR_URL"));
+        .or_else(|| cli_config::non_empty_env_in(ctx, "GOOSE_COORDINATOR_URL"));
 
     let mut exec_cfg = ExecutionConfig::default()
         .with_num_drivers(resolved.threads)
@@ -131,11 +136,12 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
     }
     exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
 
-    let wid = resolve_worker_id(args.id.as_deref());
+    let wid = resolve_worker_id(ctx, args.id.as_deref());
     let scope = goose_io::caching::worker_cache_scope(&wid);
-    open_cache(&resolved.cache, &scope, console).await?;
+    open_cache(ctx, &resolved.cache, &scope, console).await?;
 
     let cluster_tokens = cli_config::cluster_credentials_with_console(
+        ctx,
         args.cluster_token_file.as_deref(),
         &server_file.auth,
         console,
@@ -152,7 +158,7 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
 
     let transport_mode = match args.transport {
         Some(mode) => mode,
-        None => match cli_config::non_empty_env("GOOSE_WORKER_TRANSPORT")
+        None => match cli_config::non_empty_env_in(ctx, "GOOSE_WORKER_TRANSPORT")
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
@@ -172,7 +178,7 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
 
     let worker_spill = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
     let observer = if goose_io::execution_log::enabled() {
-        Some(crate::execution_log::observe(wid.clone()))
+        Some(crate::execution_log::observe(ctx, wid.clone()))
     } else {
         None
     };
@@ -205,7 +211,7 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
             (worker, WorkerTransport::Tunnel { channel })
         }
         WorkerTransportArg::Direct => {
-            let external = coord_token.is_some() || cli_config::insecure_no_auth(false)?;
+            let external = coord_token.is_some() || cli_config::insecure_no_auth(ctx, false)?;
             let bind = args.direct_bind.as_deref().unwrap_or(if external {
                 "0.0.0.0:0"
             } else {
@@ -234,10 +240,10 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
                 .map_err(|e| CliError::internal(format!("Invalid bound worker address: {e}")))?;
             let rpc_addr = if let Some(addr) = args.advertise {
                 addr
-            } else if let Some(host) = cli_config::non_empty_env("GOOSE_ADVERTISE_HOST") {
+            } else if let Some(host) = cli_config::non_empty_env_in(ctx, "GOOSE_ADVERTISE_HOST") {
                 goose_control::format_host_port(&host, bound.port())
             } else if bound.ip().is_unspecified() {
-                let host = match cli_config::non_empty_env("POD_IP") {
+                let host = match cli_config::non_empty_env_in(ctx, "POD_IP") {
                     Some(host) => host,
                     None => route_host(&coord_url, bound).await.unwrap_or_else(|| {
                         if bound.is_ipv6() { "::1" } else { "127.0.0.1" }.into()
@@ -277,6 +283,7 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
     };
 
     run_worker_loop(WorkerRunContext {
+        ctx: std::sync::Arc::clone(ctx),
         wid,
         worker,
         transport,
@@ -289,8 +296,9 @@ pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Resul
     .await
 }
 
-async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
+async fn run_worker_loop(run_ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     let WorkerRunContext {
+        ctx,
         wid,
         mut worker,
         mut transport,
@@ -299,7 +307,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         mut coord_url,
         coord_token,
         console,
-    } = ctx;
+    } = run_ctx;
 
     let cpu_cores = worker.cpu_cores();
     let pool_limit = worker_pool_limit(&worker);
@@ -370,8 +378,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let clock = goose_ir::GlobalContext::current();
-    let mut last_active_ns = clock.monotonic_ns();
+    let mut last_active_ns = ctx.monotonic_ns();
     let mut spill_reconcile_ticks: u64 = 0;
     let reconciler = BackgroundReconciler::new();
     let reconciler_label = match &transport {
@@ -403,17 +410,19 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
                 interval.tick().await;
                 spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
                 reconciler.maybe_spawn(
+                    &ctx,
                     spill_reconcile_ticks.is_multiple_of(10),
                     Some(&reconciler_label),
                 );
                 let active = worker.active_tasks();
-                let now_ns = clock.monotonic_ns();
+                let now_ns = ctx.monotonic_ns();
                 if active > 0 {
                     last_active_ns = now_ns;
                 } else if let Some(ttl) = resolved.idle_exit
                     && Duration::from_nanos(now_ns.saturating_sub(last_active_ns)) >= ttl
                 {
                     console.notice(
+                        &ctx,
                         log::Level::Info,
                         format_args!(
                             "Worker '{wid}' idle for {}s; exiting cleanly.",
@@ -429,8 +438,9 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
                         last_observed_state,
                         ..
                     } => {
-                        let reservoir =
-                            goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
+                        let reservoir = ctx
+                            .service_or_init(goose_exec::ExecGlobalContext::for_host)
+                            .shuffle_reservoir_snapshot();
                         let heartbeat = json!({
                             "worker_id": wid,
                             "generation": generation.to_string(),
@@ -589,11 +599,14 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     }
     let generation = transport.generation();
     drain_worker(
+        &ctx,
         &worker,
-        &wid,
-        generation,
-        &coord_url,
-        coord_token.as_deref(),
+        DrainTarget {
+            id: &wid,
+            generation,
+            coordinator: &coord_url,
+            token: coord_token.as_deref(),
+        },
         resolved.drain_timeout,
         console,
     )
@@ -602,15 +615,15 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     if let WorkerTransport::Tunnel { channel } = transport {
         channel.close().await;
     }
-    let shutdown_host = goose_ir::GlobalContext::current();
+    let shutdown_host = std::sync::Arc::clone(&ctx);
     tokio::task::spawn_blocking(move || {
         let _host = shutdown_host.enter();
         worker.stop();
-        reconcile_shutdown();
+        reconcile_shutdown(&shutdown_host);
     })
     .await
     .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
-    close_cache(console).await?;
+    close_cache(&ctx, console).await?;
     goose_io::execution_log::event("worker_stopped", || {
         let mut ev = json!({"worker_id": wid});
         if is_tunnel {
@@ -618,7 +631,11 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         }
         ev
     });
-    console.notice(log::Level::Info, format_args!("Worker '{wid}' stopped."));
+    console.notice(
+        &ctx,
+        log::Level::Info,
+        format_args!("Worker '{wid}' stopped."),
+    );
     Ok(())
 }
 
@@ -710,17 +727,29 @@ fn observe_worker_state(
     }
 }
 
-async fn drain_worker(
-    worker: &WorkerNode,
-    id: &str,
+struct DrainTarget<'a> {
+    id: &'a str,
     generation: u64,
-    coordinator: &str,
-    token: Option<&str>,
+    coordinator: &'a str,
+    token: Option<&'a str>,
+}
+
+async fn drain_worker(
+    ctx: &goose_ir::GlobalContext,
+    worker: &WorkerNode,
+    target: DrainTarget<'_>,
     timeout: Duration,
     console: ConsoleLog,
 ) {
+    let DrainTarget {
+        id,
+        generation,
+        coordinator,
+        token,
+    } = target;
     let initial_active = worker.active_tasks();
     console.notice(
+        ctx,
         log::Level::Info,
         format_args!(
             "Draining worker '{id}' (active_tasks={initial_active}, timeout={}s)...",
@@ -773,6 +802,7 @@ async fn drain_worker(
         worker.begin_drain();
         let remaining = worker.active_tasks();
         console.notice(
+            ctx,
             log::Level::Warn,
             format_args!("Worker '{id}' drain timed out with {remaining} active stages"),
         );

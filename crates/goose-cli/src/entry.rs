@@ -41,9 +41,8 @@ pub fn parse_nr_open<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// Reads the kernel descriptor ceiling through the host boundary, or `None` when the file
 /// is unreadable or malformed.
 #[cfg(target_os = "linux")]
-pub fn nr_open_ceiling() -> Option<libc::rlim_t> {
-    goose_ir::GlobalContext::current()
-        .read_host_to_string(NR_OPEN_PATH)
+pub fn nr_open_ceiling(ctx: &goose_ir::GlobalContext) -> Option<libc::rlim_t> {
+    ctx.read_host_to_string(NR_OPEN_PATH)
         .ok()
         .and_then(|text| parse_nr_open(&text))
 }
@@ -67,7 +66,7 @@ pub fn clamp_nofile_target<T: Ord + Copy>(
 }
 
 #[cfg(unix)]
-fn raise_file_limit() {
+fn raise_file_limit(ctx: &goose_ir::GlobalContext) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -105,9 +104,12 @@ fn raise_file_limit() {
         desired.min(maximum as libc::rlim_t)
     };
     #[cfg(target_os = "linux")]
-    let ceiling = nr_open_ceiling();
+    let ceiling = nr_open_ceiling(ctx);
     #[cfg(not(target_os = "linux"))]
-    let ceiling = None;
+    let ceiling = {
+        let _ = ctx;
+        None
+    };
     if let Some((soft, hard)) = clamp_nofile_target(previous, limit.rlim_max, desired, ceiling) {
         let requested = libc::rlimit {
             rlim_cur: soft,
@@ -131,11 +133,11 @@ fn raise_file_limit() {
     );
 }
 
-fn emit_cli_error(e: &crate::error::CliError, json_errors: bool) {
+fn emit_cli_error(ctx: &goose_ir::GlobalContext, e: &crate::error::CliError, json_errors: bool) {
     if json_errors {
         eprintln!("{}", crate::diagnostic::format_agent_error(e));
     } else {
-        let show_trace = goose_ir::GlobalContext::current()
+        let show_trace = ctx
             .env_var("GOOSE_ERROR_TRACE")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if show_trace {
@@ -148,6 +150,7 @@ fn emit_cli_error(e: &crate::error::CliError, json_errors: bool) {
 
 pub fn main() {
     goose_dataframe::register_allocator_purge_hook();
+    let ctx = std::sync::Arc::clone(goose_ir::GlobalContext::global());
     let cli = match cli::parse_cli_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => e.exit(),
@@ -159,42 +162,39 @@ pub fn main() {
     ) || matches!(&cli.command, Command::Worker(w) if w.command.is_none());
 
     let log_json = cli.log_format.or_else(|| {
-        goose_ir::GlobalContext::current()
-            .non_empty_env("GOOSE_LOG_FORMAT")
+        ctx.non_empty_env("GOOSE_LOG_FORMAT")
             .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
     }) == Some(cli::LogFormatArg::Json);
-    let json_errors = cli::json_error_mode(&cli.command, log_json);
+    let json_errors = cli::json_error_mode(&ctx, &cli.command, log_json);
     let is_diff = matches!(cli.command, Command::Diff(_));
     let default_error_exit = if is_diff { 2 } else { 1 };
 
-    let console = match execution_log::install(cli.log_level, cli.log_format, is_daemon) {
+    let console = match execution_log::install(&ctx, cli.log_level, cli.log_format, is_daemon) {
         Ok(console) => console,
         Err(err) => {
-            emit_cli_error(&err, json_errors);
+            emit_cli_error(&ctx, &err, json_errors);
             std::process::exit(default_error_exit);
         }
     };
 
     if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(args, json_errors, console));
+        std::process::exit(workspace_tools::run(&ctx, args, json_errors, console));
     }
     if let Command::Completions(args) = cli.command {
         match completions::run(args) {
             Ok(()) => return,
             Err(e) if e.is_broken_pipe() => return,
             Err(e) => {
-                emit_cli_error(&e, json_errors);
+                emit_cli_error(&ctx, &e, json_errors);
                 std::process::exit(1);
             }
         }
     }
     #[cfg(unix)]
     if is_daemon || matches!(cli.command, Command::Ui(_)) {
-        raise_file_limit();
+        raise_file_limit(&ctx);
     }
-    let control_threads = goose_ir::GlobalContext::current()
-        .available_parallelism()
-        .clamp(1, 8);
+    let control_threads = ctx.available_parallelism().clamp(1, 8);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(control_threads)
         .enable_all()
@@ -206,19 +206,19 @@ pub fn main() {
             Command::Workspace(_) | Command::Completions(_) => {
                 unreachable!("handled before runtime startup")
             }
-            Command::Inspect(args) => inspect::run(args).await.map(|()| 0),
-            Command::Diff(args) => diff::run(args).await.map(|outcome| match outcome {
+            Command::Inspect(args) => inspect::run(&ctx, args).await.map(|()| 0),
+            Command::Diff(args) => diff::run(&ctx, args).await.map(|outcome| match outcome {
                 diff::DiffOutcome::Identical => 0,
                 diff::DiffOutcome::Different => 1,
             }),
-            Command::Mcp(args) => crate::mcp::run(args).await.map(|()| 0),
-            Command::Job(args) => job::run(args).await.map(|()| 0),
-            Command::Flock(cmd) => flock::handle_command(cmd, console).await.map(|()| 0),
-            Command::Sql(args) => sql::run(*args).await.map(|()| 0),
+            Command::Mcp(args) => crate::mcp::run(&ctx, args).await.map(|()| 0),
+            Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
+            Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console).await.map(|()| 0),
+            Command::Sql(args) => sql::run(&ctx, *args).await.map(|()| 0),
             Command::Copy(args) => copy::run(*args).await.map(|()| 0),
-            Command::Ui(args) => ui::run(*args, console).await.map(|()| 0),
-            Command::Serve(args) => serve::run(*args, console).await.map(|()| 0),
-            Command::Worker(args) => worker::run(*args, console).await.map(|()| 0),
+            Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
+            Command::Serve(args) => serve::run(&ctx, *args, console).await.map(|()| 0),
+            Command::Worker(args) => worker::run(&ctx, *args, console).await.map(|()| 0),
         };
         let error_code = default_error_exit;
         match res {
@@ -227,7 +227,7 @@ pub fn main() {
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => error_code,
             Err(e) => {
-                emit_cli_error(&e, json_errors);
+                emit_cli_error(&ctx, &e, json_errors);
                 error_code
             }
         }

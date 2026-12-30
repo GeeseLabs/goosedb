@@ -75,7 +75,8 @@ fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
         }
     });
 
-    let remote = Remote::from_endpoint_and_token(&format!("http://{addr}"), None).unwrap();
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let remote = Remote::from_endpoint_and_token(&ctx, &format!("http://{addr}"), None).unwrap();
     let cache = RemoteCatalogCache::with_timeout(
         remote,
         runtime.handle(),
@@ -85,41 +86,31 @@ fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
     let t0 = goose_ir::GlobalContext::isolated()
         .unix_micros(1_000_000)
         .build();
-    {
-        let _ctx = t0.enter();
-        assert!(cache.snapshot().tables.is_empty());
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
+    assert!(cache.snapshot(&t0).tables.is_empty());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
     // Within the 5s backoff window, repeated Tab completion does not hit the server.
     let t1 = goose_ir::GlobalContext::isolated()
         .unix_micros(3_000_000)
         .build();
-    {
-        let _ctx = t1.enter();
-        assert!(cache.snapshot().tables.is_empty());
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
+    assert!(cache.snapshot(&t1).tables.is_empty());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
     respond_ok.store(true, Ordering::SeqCst);
     // Past the 5s backoff window, the next snapshot refreshes automatically.
     let t2 = goose_ir::GlobalContext::isolated()
         .unix_micros(6_500_000)
         .build();
-    {
-        let _ctx = t2.enter();
-        let snap = cache.snapshot();
-        assert_eq!(snap.tables, ["c1.orders"]);
-        assert_eq!(snap.columns_by_table["c1.orders"], ["id"]);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        // Subsequent calls hit the warm cache without issuing a request.
-        assert_eq!(cache.snapshot().tables, ["c1.orders"]);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
+    let snap = cache.snapshot(&t2);
+    assert_eq!(snap.tables, ["c1.orders"]);
+    assert_eq!(snap.columns_by_table["c1.orders"], ["id"]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    // Subsequent calls hit the warm cache without issuing a request.
+    assert_eq!(cache.snapshot(&t2).tables, ["c1.orders"]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
     cache.reset();
-    let _ctx = t2.enter();
-    assert_eq!(cache.snapshot().tables, ["c1.orders"]);
+    assert_eq!(cache.snapshot(&t2).tables, ["c1.orders"]);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
 }
 
@@ -219,7 +210,8 @@ async fn state_id_affinity_survives_coordinator_restart_and_rejects_mismatch() {
         }
     });
 
-    let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let remote = Remote::from_endpoint_and_token(&ctx, &format!("http://{address}"), None).unwrap();
 
     // submit promotes state_id as the durable affinity scope on JobRef.
     let reference = remote.submit("SELECT 1").await.unwrap();
@@ -280,7 +272,9 @@ async fn state_id_affinity_survives_coordinator_restart_and_rejects_mismatch() {
 #[tokio::test]
 async fn only_transient_job_status_failures_are_retried() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctx = goose_ir::GlobalContext::isolated().build();
     let remote = Remote::from_endpoint_and_token(
+        &ctx,
         &format!("http://{}", listener.local_addr().unwrap()),
         None,
     )

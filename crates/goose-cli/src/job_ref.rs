@@ -157,30 +157,30 @@ fn is_scope(id: &str) -> bool {
 }
 
 /// Root of per-user client state: `$XDG_CACHE_HOME/goose` or `~/.cache/goose`.
-pub(crate) fn client_state_root() -> PathBuf {
-    if let Some(cache) = crate::config::non_empty_env("XDG_CACHE_HOME") {
+pub(crate) fn client_state_root(ctx: &goose_ir::GlobalContext) -> PathBuf {
+    if let Some(cache) = crate::config::non_empty_env_in(ctx, "XDG_CACHE_HOME") {
         return PathBuf::from(cache).join("goose");
     }
-    if let Some(home) = crate::config::non_empty_env("HOME") {
+    if let Some(home) = crate::config::non_empty_env_in(ctx, "HOME") {
         return PathBuf::from(home).join(".cache").join("goose");
     }
     std::env::temp_dir().join("goose")
 }
 
 /// `$GOOSE_FLOCK_DIR/../recent_jobs.jsonl`, defaulting beside the Flock registry.
-pub(crate) fn recent_jobs_path() -> PathBuf {
-    if let Some(dir) = crate::config::non_empty_env("GOOSE_FLOCK_DIR") {
+pub(crate) fn recent_jobs_path(ctx: &goose_ir::GlobalContext) -> PathBuf {
+    if let Some(dir) = crate::config::non_empty_env_in(ctx, "GOOSE_FLOCK_DIR") {
         let dir = PathBuf::from(dir);
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             return parent.join(RECENT_FILE);
         }
         return dir.join(RECENT_FILE);
     }
-    client_state_root().join(RECENT_FILE)
+    client_state_root(ctx).join(RECENT_FILE)
 }
 
-fn now_ms() -> u64 {
-    u64::try_from(goose_ir::GlobalContext::current().now_unix_millis()).unwrap_or(0)
+fn now_ms(ctx: &goose_ir::GlobalContext) -> u64 {
+    u64::try_from(ctx.now_unix_millis()).unwrap_or(0)
 }
 
 /// Normalizes and strips userinfo, query parameters, and fragments from an HTTP(S) coordinator URL
@@ -204,10 +204,10 @@ pub fn sanitize_endpoint(raw: &str) -> Option<String> {
 
 /// Appends a detached submission to the local history. History is advisory:
 /// callers report a failure as a warning rather than failing the submission.
-pub fn record(path: &Path, mut job: RecentJob) -> io::Result<()> {
+pub fn record(ctx: &goose_ir::GlobalContext, path: &Path, mut job: RecentJob) -> io::Result<()> {
     job.endpoint = job.endpoint.as_deref().and_then(sanitize_endpoint);
     if job.submitted_at_ms == 0 {
-        job.submitted_at_ms = now_ms();
+        job.submitted_at_ms = now_ms(ctx);
     }
     if let Some(parent) = path.parent() {
         crate::platform::create_private_dir(parent, false)?;
@@ -285,11 +285,12 @@ pub fn resolve(spec: &JobSpec, history: &[RecentJob]) -> exn::Result<RecentJob, 
 }
 
 /// Parses and resolves a reference against the history file.
-pub(crate) fn lookup(raw: &str) -> exn::Result<RecentJob, CliError> {
+pub(crate) fn lookup(ctx: &goose_ir::GlobalContext, raw: &str) -> exn::Result<RecentJob, CliError> {
     let spec = JobSpec::parse(raw)?;
+    let path = recent_jobs_path(ctx);
     let history = match spec {
-        JobSpec::Id(_) | JobSpec::Qualified { .. } => load(&recent_jobs_path()).unwrap_or_default(),
-        JobSpec::Tag(_) => load(&recent_jobs_path()).map_err(CliError::from_output)?,
+        JobSpec::Id(_) | JobSpec::Qualified { .. } => load(&path).unwrap_or_default(),
+        JobSpec::Tag(_) => load(&path).map_err(CliError::from_output)?,
     };
     resolve(&spec, &history)
 }
@@ -297,25 +298,50 @@ pub(crate) fn lookup(raw: &str) -> exn::Result<RecentJob, CliError> {
 pub use goose_control::job_function_calls;
 
 /// Client-side cache of retained remote results as `.goose` files.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResultCache {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
     root: PathBuf,
     budget: u64,
 }
 
+impl std::fmt::Debug for ResultCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResultCache")
+            .field("root", &self.root)
+            .field("budget", &self.budget)
+            .finish()
+    }
+}
+
 impl ResultCache {
     /// Uses `<cache_dir>/jobs`, or `jobs` under the client state root without a cache directory.
-    pub fn new(settings: &goose_io::CacheSettings) -> Self {
-        let base = settings.cache_dir.clone().unwrap_or_else(client_state_root);
+    pub fn new(
+        ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+        settings: &goose_io::CacheSettings,
+    ) -> Self {
+        let base = settings
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| client_state_root(ctx));
         Self {
+            ctx: std::sync::Arc::clone(ctx),
             root: base.join("jobs"),
             budget: settings.cache_disk_bytes,
         }
     }
 
     #[cfg(feature = "test-utils")]
-    pub fn with_root(root: PathBuf, budget: u64) -> Self {
-        Self { root, budget }
+    pub fn with_root(
+        ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+        root: PathBuf,
+        budget: u64,
+    ) -> Self {
+        Self {
+            ctx: std::sync::Arc::clone(ctx),
+            root,
+            budget,
+        }
     }
 
     pub fn budget(&self) -> u64 {
@@ -347,8 +373,9 @@ impl ResultCache {
                 .max_by_key(|p| modified(p)),
         }?;
         if let Ok(f) = fs::File::options().append(true).open(&found) {
-            let _ =
-                f.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(now_ms()));
+            let _ = f.set_modified(
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(now_ms(&self.ctx)),
+            );
         }
         Some(found)
     }

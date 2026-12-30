@@ -38,8 +38,9 @@ fn ctrl(ch: char) -> KeyEvent {
 }
 
 fn new_app() -> (WorkbenchApp, Arc<LocalSql>) {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
     let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
@@ -56,8 +57,9 @@ fn new_app() -> (WorkbenchApp, Arc<LocalSql>) {
 
 #[test]
 fn read_only_sql_verbs_preserve_catalog_cache_while_ddl_invalidates() {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let cancel = AtomicBool::new(false);
 
     local
