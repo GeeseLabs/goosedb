@@ -18,9 +18,12 @@ mod skew_join;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
+#[cfg(feature = "test-utils")]
 pub use agg_skew::AggSkewSplitPlan;
 pub use agg_skew::try_plan_agg_skew_split;
+#[cfg(feature = "test-utils")]
 pub use skew_join::SkewSplitCandidate;
+#[cfg(feature = "test-utils")]
 pub use skew_join::find_skew_split_candidate;
 pub use skew_join::try_plan_bucket_coalescing;
 pub use skew_join::try_plan_skew_split;
