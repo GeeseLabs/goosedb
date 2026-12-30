@@ -19,12 +19,12 @@ use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use parking_lot::Mutex;
 
-use super::Coordinator;
-use super::FragmentSources;
-use super::StageExchanges;
-use super::TcpExecEnv;
-use super::stage_dag::PipelineEdge;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::Coordinator;
+use crate::distributed::cluster::FragmentSources;
+use crate::distributed::cluster::StageExchanges;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::stage_dag::PipelineEdge;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
 use crate::planner::PhysicalPlan as P;
@@ -84,7 +84,7 @@ impl Layouts {
         self.sources.lock().insert(id, (Some(schema), layout));
     }
 
-    pub(super) fn check(
+    pub(crate) fn check(
         &self,
         plan: &mut P,
         pipeline: &mut Option<PipelineEdge>,
@@ -104,7 +104,7 @@ impl Layouts {
                 let live = if follows { pipeline.take() } else { None };
                 Coordinator::run_and_record_exchange(
                     input,
-                    super::coordinator::ExchangeRunSpec::plain(id, partition, track_null_key),
+                    crate::distributed::cluster::coordinator::ExchangeRunSpec::plain(id, partition, track_null_key),
                     live,
                     &[],
                     env,
@@ -513,7 +513,7 @@ pub fn verify_plan_layouts(
     let mut cloned = plan.clone();
     let state = StageExchanges::with_workers(catalog, None, workers);
     let layouts = Layouts::strict(None, 0);
-    super::stage_dag::StageDag::resolve(
+    crate::distributed::cluster::stage_dag::StageDag::resolve(
         &mut cloned,
         workers,
         &state,

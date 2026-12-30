@@ -19,9 +19,9 @@ use std::sync::Arc;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
 
-use super::key_range::KeyRange;
+use crate::distributed::protocol::key_range::KeyRange;
 
-pub(super) struct RedactedGrants<'a>(pub(super) &'a [goose_vector::WireGrantEntry]);
+pub(crate) struct RedactedGrants<'a>(pub(crate) &'a [goose_vector::WireGrantEntry]);
 
 impl std::fmt::Debug for RedactedGrants<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,7 +146,7 @@ pub struct OutgoingExchange {
 }
 
 impl OutgoingExchange {
-    pub(in crate::distributed) fn profile_receiver(&self, bucket: usize) -> Option<u32> {
+    pub(crate) fn profile_receiver(&self, bucket: usize) -> Option<u32> {
         if matches!(self.partitioning, Partitioning::Broadcast) {
             None
         } else {
@@ -233,7 +233,7 @@ impl std::fmt::Debug for EncodedStageScan {
 
 /// Leaves a payload out of the `rkyv` control message of a stage frame, whose sender appends
 /// it and whose decoder restores it.
-pub(super) struct AfterControlMessage;
+pub(crate) struct AfterControlMessage;
 
 impl rkyv::with::ArchiveWith<Arc<[u8]>> for AfterControlMessage {
     type Archived = ();

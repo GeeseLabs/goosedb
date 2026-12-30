@@ -40,8 +40,8 @@ use self::committed::segment_open_concurrency;
 pub use self::state::CompletedExchange;
 pub use self::state::ExchangeKind;
 pub use self::state::StageExchanges;
-use super::open_worker_shuffle_store;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::open_worker_shuffle_store;
 use crate::distributed::job_registry::WorkerJobRegistry;
 use crate::distributed::packed;
 use crate::distributed::partition_store::ExchangeDirectory;
@@ -65,22 +65,22 @@ pub enum LocalExchange {
 
 pub type StageInboxes = Arc<Mutex<HashMap<(usize, u64), LocalExchange>>>;
 
-pub(super) struct StageStreamParams<'a> {
-    pub(super) tenant: goose_ir::TenantTag,
-    pub(super) worker_id: u32,
-    pub(super) local_addr: String,
-    pub(super) pool: Arc<MemoryPool>,
-    pub(super) storage: Option<&'a Arc<dyn WorkerStorageProvider>>,
-    pub(super) inbox: &'a Arc<WorkerJobRegistry>,
-    pub(super) job_id: u64,
-    pub(super) partition_store: Arc<ShufflePartitionStore>,
-    pub(super) auth: Option<crate::distributed::transport::RpcAuthToken>,
-    pub(super) needs_exchange: bool,
-    pub(super) cancelled: &'a Arc<AtomicBool>,
-    pub(super) incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
-    pub(super) incoming_object_store_exchanges: &'a [u64],
-    pub(super) incoming_exchanges: &'a [IncomingExchangeSpec],
-    pub(super) stage_ttff_ns: Option<Arc<AtomicU64>>,
+pub(crate) struct StageStreamParams<'a> {
+    pub(crate) tenant: goose_ir::TenantTag,
+    pub(crate) worker_id: u32,
+    pub(crate) local_addr: String,
+    pub(crate) pool: Arc<MemoryPool>,
+    pub(crate) storage: Option<&'a Arc<dyn WorkerStorageProvider>>,
+    pub(crate) inbox: &'a Arc<WorkerJobRegistry>,
+    pub(crate) job_id: u64,
+    pub(crate) partition_store: Arc<ShufflePartitionStore>,
+    pub(crate) auth: Option<crate::distributed::transport::RpcAuthToken>,
+    pub(crate) needs_exchange: bool,
+    pub(crate) cancelled: &'a Arc<AtomicBool>,
+    pub(crate) incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
+    pub(crate) incoming_object_store_exchanges: &'a [u64],
+    pub(crate) incoming_exchanges: &'a [IncomingExchangeSpec],
+    pub(crate) stage_ttff_ns: Option<Arc<AtomicU64>>,
 }
 
 struct ProfiledShuffleFetcher {
@@ -150,7 +150,7 @@ impl crate::distributed::pull_stream::ShuffleChunkFetcher for ProfiledShuffleFet
     }
 }
 
-pub(super) fn build_stage_exchange_stream_override(
+pub(crate) fn build_stage_exchange_stream_override(
     params: StageStreamParams<'_>,
 ) -> Result<ExchangeStreamOverride, DistributedError> {
     let StageStreamParams {
@@ -366,7 +366,7 @@ pub(super) fn build_stage_exchange_stream_override(
     }))
 }
 
-pub(super) fn virtual_bucket_assignments(
+pub(crate) fn virtual_bucket_assignments(
     incoming_exchanges: &[IncomingExchangeSpec],
 ) -> HashMap<u64, (usize, Vec<u16>)> {
     incoming_exchanges

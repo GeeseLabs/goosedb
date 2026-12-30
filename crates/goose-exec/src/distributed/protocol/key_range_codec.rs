@@ -32,10 +32,10 @@ use std::sync::Arc;
 
 use goose_ir::ScalarValue;
 
-use super::buf::BufReader;
-use super::buf::BufWriter;
-use super::key_range::KeyRange;
 use crate::distributed::DistributedError;
+use crate::distributed::protocol::buf::BufReader;
+use crate::distributed::protocol::buf::BufWriter;
+use crate::distributed::protocol::key_range::KeyRange;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 

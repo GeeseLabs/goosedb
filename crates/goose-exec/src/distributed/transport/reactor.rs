@@ -28,7 +28,7 @@ use fastant::Instant;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -36,7 +36,7 @@ pub struct QueuedConn {
     pub stream: TcpStream,
     pub last_activity: Instant,
     pub served_any: bool,
-    pub timeouts: super::TimeoutCache,
+    pub timeouts: crate::distributed::transport::TimeoutCache,
 }
 
 pub struct ReadyQueue {
@@ -56,7 +56,7 @@ impl ReadyQueue {
         }
     }
 
-    pub(super) fn push_fresh(&self, conn: QueuedConn) -> bool {
+    pub(crate) fn push_fresh(&self, conn: QueuedConn) -> bool {
         let mut q = self.state.lock();
         if self.closed.load(Ordering::Acquire) {
             return false;
@@ -70,7 +70,7 @@ impl ReadyQueue {
         true
     }
 
-    pub(super) fn push_idle(&self, conn: QueuedConn) -> bool {
+    pub(crate) fn push_idle(&self, conn: QueuedConn) -> bool {
         let mut q = self.state.lock();
         if self.closed.load(Ordering::Acquire) || q.0.len() + q.1.len() >= self.max_len {
             return false;
@@ -80,7 +80,7 @@ impl ReadyQueue {
         true
     }
 
-    pub(super) fn pop(&self, shutdown: &AtomicBool) -> Option<QueuedConn> {
+    pub(crate) fn pop(&self, shutdown: &AtomicBool) -> Option<QueuedConn> {
         let mut q = self.state.lock();
         loop {
             if let Some(conn) = q.0.pop_front().or_else(|| q.1.pop_front()) {
@@ -122,10 +122,10 @@ pub mod unix {
     use fastant::Instant;
     use parking_lot::Mutex;
 
-    use super::KEEP_ALIVE_IDLE_TIMEOUT;
-    use super::QueuedConn;
-    use super::ReadyQueue;
-    use super::SHUTDOWN_POLL_INTERVAL;
+    use crate::distributed::transport::reactor::KEEP_ALIVE_IDLE_TIMEOUT;
+    use crate::distributed::transport::reactor::QueuedConn;
+    use crate::distributed::transport::reactor::ReadyQueue;
+    use crate::distributed::transport::reactor::SHUTDOWN_POLL_INTERVAL;
 
     #[cfg(any(
         target_os = "macos",
@@ -270,7 +270,7 @@ pub mod unix {
         }
     }
 
-    pub(in crate::distributed::transport) fn run_reactor(
+    pub(crate) fn run_reactor(
         listener: TcpListener,
         shutdown: &AtomicBool,
         idle_rx: &mut IdleReceiver,
@@ -461,24 +461,22 @@ mod fallback {
     use fastant::Instant;
     use parking_lot::Mutex;
 
-    use super::KEEP_ALIVE_IDLE_TIMEOUT;
-    use super::QueuedConn;
-    use super::ReadyQueue;
+    use crate::distributed::transport::reactor::KEEP_ALIVE_IDLE_TIMEOUT;
+    use crate::distributed::transport::reactor::QueuedConn;
+    use crate::distributed::transport::reactor::ReadyQueue;
 
-    pub(in crate::distributed::transport) struct IdleReturn {
+    pub(crate) struct IdleReturn {
         inbox: Mutex<Vec<QueuedConn>>,
         closed: AtomicBool,
         max_len: usize,
     }
 
-    pub(in crate::distributed::transport) struct IdleReceiver {
+    pub(crate) struct IdleReceiver {
         shared: Arc<IdleReturn>,
     }
 
     impl IdleReturn {
-        pub(in crate::distributed::transport) fn channel(
-            max_len: usize,
-        ) -> io::Result<(Arc<Self>, IdleReceiver)> {
+        pub(crate) fn channel(max_len: usize) -> io::Result<(Arc<Self>, IdleReceiver)> {
             let shared = Arc::new(Self {
                 inbox: Mutex::new(Vec::new()),
                 closed: AtomicBool::new(false),
@@ -490,7 +488,7 @@ mod fallback {
             Ok((shared, receiver))
         }
 
-        pub(in crate::distributed::transport) fn return_idle(&self, conn: QueuedConn) -> bool {
+        pub(crate) fn return_idle(&self, conn: QueuedConn) -> bool {
             let mut inbox = self.inbox.lock();
             if self.closed.load(Ordering::Acquire) || inbox.len() >= self.max_len {
                 return false;
@@ -499,14 +497,14 @@ mod fallback {
             true
         }
 
-        pub(in crate::distributed::transport) fn close(&self) {
+        pub(crate) fn close(&self) {
             let mut inbox = self.inbox.lock();
             self.closed.store(true, Ordering::Release);
             inbox.clear();
         }
     }
 
-    pub(in crate::distributed::transport) fn run_reactor(
+    pub(crate) fn run_reactor(
         listener: TcpListener,
         shutdown: &AtomicBool,
         idle_rx: &mut IdleReceiver,
@@ -597,10 +595,10 @@ mod fallback {
 }
 
 #[cfg(not(unix))]
-pub(super) use fallback::IdleReturn;
+pub(crate) use fallback::IdleReturn;
 #[cfg(not(unix))]
-pub(super) use fallback::run_reactor;
+pub(crate) use fallback::run_reactor;
 #[cfg(unix)]
-pub(super) use unix::IdleReturn;
+pub(crate) use unix::IdleReturn;
 #[cfg(unix)]
-pub(super) use unix::run_reactor;
+pub(crate) use unix::run_reactor;

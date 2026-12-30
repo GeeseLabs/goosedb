@@ -54,7 +54,7 @@ pub struct WorkerTunnelDispatcher {
 }
 
 impl WorkerTunnelDispatcher {
-    pub(super) fn new(
+    pub(crate) fn new(
         state: Arc<WorkerState>,
         shutdown: Arc<AtomicBool>,
         send_tx: TunnelSender,
@@ -79,8 +79,9 @@ impl WorkerTunnelDispatcher {
                         rx,
                     ))
                 });
-                let (reply, _charge) =
-                    super::dispatch::stage_reply(msg, &st_stage, &sh_stage, channel);
+                let (reply, _charge) = crate::distributed::cluster::worker::dispatch::stage_reply(
+                    msg, &st_stage, &sh_stage, channel,
+                );
                 streams_stage.lock().remove(&call_id);
                 let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                 let _ = (tx_stage)(frame);

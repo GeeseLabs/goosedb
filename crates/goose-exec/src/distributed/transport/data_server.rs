@@ -33,12 +33,6 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
-use super::FRAME_TIMEOUT;
-use super::MAX_FRAME_BYTES;
-use super::framing::InterruptScope;
-use super::framing::PollHeader;
-use super::framing::TimeoutCache;
-use super::framing::host_cpus;
 use crate::distributed::DistributedError;
 use crate::distributed::job_registry::WorkerJobRegistry;
 use crate::distributed::partition_store::FetchChunkRequest;
@@ -47,6 +41,12 @@ use crate::distributed::partition_store::FetchStatus;
 use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions::StageSessions;
+use crate::distributed::transport::FRAME_TIMEOUT;
+use crate::distributed::transport::MAX_FRAME_BYTES;
+use crate::distributed::transport::framing::InterruptScope;
+use crate::distributed::transport::framing::PollHeader;
+use crate::distributed::transport::framing::TimeoutCache;
+use crate::distributed::transport::framing::host_cpus;
 
 const DATA_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DATA_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
@@ -75,7 +75,7 @@ pub(crate) struct DataFetchServer {
 
 impl DataFetchServer {
     /// Creates a new isolated data-plane server serving `store`.
-    pub(in crate::distributed) fn new(
+    pub(crate) fn new(
         store: Arc<ShufflePartitionStore>,
         inbox: Arc<WorkerJobRegistry>,
     ) -> Arc<Self> {
@@ -98,7 +98,7 @@ impl DataFetchServer {
     }
 
     /// Accepts a freshly upgraded `OpenDataChannel` socket onto the isolated data lane.
-    pub(super) fn accept(&self, socket: TcpStream, shutdown: Arc<AtomicBool>) {
+    pub(crate) fn accept(&self, socket: TcpStream, shutdown: Arc<AtomicBool>) {
         if shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -122,7 +122,7 @@ impl DataFetchServer {
     }
 
     /// Shuts down every active data-plane socket and joins all data-plane worker threads.
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let sockets: Vec<TcpStream> = self.active_sockets.lock().drain().map(|(_, s)| s).collect();
         for socket in sockets {
             let _ = socket.shutdown(Shutdown::Both);
@@ -269,7 +269,7 @@ fn record_sent_shuffle_chunks(
     );
 }
 
-pub(in crate::distributed) fn handle_fetch_chunk(
+pub(crate) fn handle_fetch_chunk(
     store: &ShufflePartitionStore,
     inbox: &WorkerJobRegistry,
     req: FetchChunkRequest,
@@ -283,7 +283,7 @@ pub(in crate::distributed) fn handle_fetch_chunk(
     }
 }
 
-pub(in crate::distributed) fn handle_fetch_batch(
+pub(crate) fn handle_fetch_batch(
     store: &ShufflePartitionStore,
     inbox: &WorkerJobRegistry,
     max_total_bytes: u32,

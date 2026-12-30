@@ -17,11 +17,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::super::DistributedError;
-use super::super::protocol::BufReader;
-use super::super::protocol::BufWriter;
-use super::CompactPartitionTable;
-use super::RemoteBlockExtent;
+use crate::distributed::DistributedError;
+use crate::distributed::partition_store::CompactPartitionTable;
+use crate::distributed::partition_store::RemoteBlockExtent;
+use crate::distributed::protocol::BufReader;
+use crate::distributed::protocol::BufWriter;
 
 /// One producer entry inside an [`ExchangeDirectory`].
 #[derive(Debug, Clone, PartialEq, Eq)]

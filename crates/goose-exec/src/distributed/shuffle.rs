@@ -30,12 +30,12 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
 
-use super::DistributedError;
-use super::protocol::BucketStat;
-use super::protocol::KeyRange;
-use super::protocol::OutgoingExchange;
 use crate::FastPath;
 use crate::FastPathSwitches;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::BucketStat;
+use crate::distributed::protocol::KeyRange;
+use crate::distributed::protocol::OutgoingExchange;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -61,15 +61,15 @@ pub const EXACT_REPLAY_KEYS: usize = 1_024;
 // Wire input, inflated frames and mounted rows coexist during decoding.
 const DECODE_WINDOW_BYTES: usize = 5 * COMMITTED_CHUNK_TARGET_BYTES;
 
-pub(super) fn decode_headroom(limit: usize, drivers: usize) -> usize {
+pub(crate) fn decode_headroom(limit: usize, drivers: usize) -> usize {
     (limit / 4).min(DECODE_WINDOW_BYTES.saturating_mul(drivers.max(1)))
 }
 
-pub(super) fn encode_headroom(limit: usize, drivers: usize) -> usize {
+pub(crate) fn encode_headroom(limit: usize, drivers: usize) -> usize {
     (limit / 6).min(COMMITTED_CHUNK_TARGET_BYTES.saturating_mul(drivers.max(1).saturating_mul(2)))
 }
 
-pub(super) fn decode_windows(limit: usize) -> usize {
+pub(crate) fn decode_windows(limit: usize) -> usize {
     (limit / 4 / DECODE_WINDOW_BYTES).max(1)
 }
 
@@ -175,7 +175,14 @@ pub fn with_streaming_shuffle_with_transport<T>(
     cancelled: &AtomicBool,
     transport: ShuffleTransport<'_>,
     produce: impl FnOnce(&StreamingShuffle<'_>) -> exn::Result<T, ExecError>,
-) -> Result<(T, Vec<BucketStat>, Option<super::packed::SealedSegment>), DistributedError> {
+) -> Result<
+    (
+        T,
+        Vec<BucketStat>,
+        Option<crate::distributed::packed::SealedSegment>,
+    ),
+    DistributedError,
+> {
     let stage_limit = transport.stage_limit;
     let producer_worker_id = transport.producer_worker_id;
     let n = exchange.target_addrs.len();
@@ -205,14 +212,16 @@ pub fn with_streaming_shuffle_with_transport<T>(
         } else {
             &exchange.bucket_owners
         };
-        Some(Mutex::new(super::packed::Publisher::open_with_owners(
-            store,
-            job,
-            attempt,
-            producer_worker_id,
-            bucket_owners,
-            transport.pool,
-        )?))
+        Some(Mutex::new(
+            crate::distributed::packed::Publisher::open_with_owners(
+                store,
+                job,
+                attempt,
+                producer_worker_id,
+                bucket_owners,
+                transport.pool,
+            )?,
+        ))
     } else {
         None
     };
@@ -396,7 +405,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
         .transpose()?;
     if let Some(attempt) = exchange.attempt {
         for stat in &mut stats {
-            stat.output = Some(super::protocol::ChunkRun {
+            stat.output = Some(crate::distributed::protocol::ChunkRun {
                 attempt,
                 fragment: producer_worker_id as u32,
                 bucket: stat.bucket_id,

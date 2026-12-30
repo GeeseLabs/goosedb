@@ -21,8 +21,8 @@ use goose_ir::Partitioning;
 use goose_ir::TableScanSpec;
 use goose_ir::properties::column_slot;
 
-use super::TcpExecEnv;
-use super::join_filter;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::join_filter;
 use crate::distributed::protocol::KeyRange;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan as P;
@@ -31,7 +31,7 @@ use crate::planner::filter_lineage::probe_columns;
 /// Compile-time identity of a scan occurrence. The compiler cuts each boxed
 /// fragment in place before moving it into a stage. It converts these temporary
 /// identities to local scan ordinals; neither plans nor wire messages retain them.
-pub(super) fn scan_id(spec: &TableScanSpec) -> usize {
+pub(crate) fn scan_id(spec: &TableScanSpec) -> usize {
     std::ptr::from_ref(spec) as usize
 }
 
@@ -56,7 +56,7 @@ pub struct CompositeScanTarget {
     pub producer_slots: Vec<u32>,
 }
 
-pub(super) fn register_filter_key(
+pub(crate) fn register_filter_key(
     keys: &mut Vec<FilterKeySpec>,
     slot: u32,
     want_membership: bool,
@@ -210,7 +210,7 @@ pub struct RightBuild {
 }
 
 impl RightBuild {
-    pub(super) fn route(&self, probe: &mut P, env: &TcpExecEnv<'_>) -> JoinEdge {
+    pub(crate) fn route(&self, probe: &mut P, env: &TcpExecEnv<'_>) -> JoinEdge {
         if self.eq_slots.is_empty() && self.bounds.is_empty() {
             return JoinEdge::new(false, Vec::new(), Vec::new(), self.promote, true);
         }
@@ -230,7 +230,7 @@ impl RightBuild {
 }
 
 impl JoinEdge {
-    pub(super) fn new(
+    pub(crate) fn new(
         from_left: bool,
         keys: Vec<FilterKeySpec>,
         targets: Vec<ScanTarget>,
@@ -539,7 +539,7 @@ fn is_low_confidence_broadcast_build(
     if broadcast_limit == 0 {
         return false;
     }
-    let est = super::stage_dag::estimate_plan_memory(
+    let est = crate::distributed::cluster::stage_dag::estimate_plan_memory(
         build_input,
         workers,
         catalog,
@@ -885,7 +885,7 @@ fn hashed_broadcast(plan: &P, keep: bool, env: &TcpExecEnv<'_>) -> Option<Hashed
 }
 
 /// Whether the children of a non-join operator must keep their hash layout.
-pub(super) fn child_keep(node: &P, keep: bool) -> bool {
+pub(crate) fn child_keep(node: &P, keep: bool) -> bool {
     match node {
         // A final aggregate can rely on its partial input already owning
         // each group. Keep that layout through the partial to the join.
@@ -949,7 +949,7 @@ fn earlier_stage_scans(plan: &mut P, keep: bool, env: &TcpExecEnv<'_>) -> HashSe
     scans
 }
 
-pub(super) fn join_edge(
+pub(crate) fn join_edge(
     plan: &mut P,
     keep: bool,
     incoming: &impl Fn(&TableScanSpec) -> bool,

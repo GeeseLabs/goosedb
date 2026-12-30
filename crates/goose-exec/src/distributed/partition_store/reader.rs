@@ -30,11 +30,8 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 
-use super::super::DistributedError;
-use super::super::job_registry::lease_now;
-use super::super::protocol::ChunkPayload;
-use super::super::shuffle_reservoir::ShuffleReservoirConfig;
-use super::super::shuffle_reservoir::WorkerShuffleReservoir;
+use crate::distributed::DistributedError;
+use crate::distributed::job_registry::lease_now;
 use crate::distributed::partition_store::AttemptPartitions;
 use crate::distributed::partition_store::AttemptSpec;
 use crate::distributed::partition_store::ChunkLoc;
@@ -56,6 +53,9 @@ use crate::distributed::partition_store::SpanSlice;
 use crate::distributed::partition_store::SpilledReadGroup;
 use crate::distributed::partition_store::encode_hot_local_payload;
 use crate::distributed::partition_store::encode_row_vector_wire;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::shuffle_reservoir::ShuffleReservoirConfig;
+use crate::distributed::shuffle_reservoir::WorkerShuffleReservoir;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -69,17 +69,17 @@ enum ShuffleLease {
 
 /// Per-worker unified pull-based shuffle partition store.
 pub struct ShufflePartitionStore {
-    pub(super) pool: Arc<MemoryPool>,
-    pub(super) force_spill: bool,
-    pub(super) reservoir: Arc<WorkerShuffleReservoir>,
-    pub(super) attempts: Mutex<HashMap<(u64, u64), Arc<AttemptPartitions>>>,
-    pub(super) aborted_attempts: Mutex<HashMap<(u64, u64), DistributedError>>,
+    pub(crate) pool: Arc<MemoryPool>,
+    pub(crate) force_spill: bool,
+    pub(crate) reservoir: Arc<WorkerShuffleReservoir>,
+    pub(crate) attempts: Mutex<HashMap<(u64, u64), Arc<AttemptPartitions>>>,
+    pub(crate) aborted_attempts: Mutex<HashMap<(u64, u64), DistributedError>>,
     leases: Mutex<HashMap<u64, ShuffleLease>>,
-    pub(super) attempt_cv: Condvar,
-    pub(super) space_mu: Mutex<()>,
-    pub(super) space_cv: Condvar,
-    pub(super) job_arbiters: Mutex<HashMap<u64, Arc<SpillArbiter>>>,
-    pub(super) replays: Arc<ReplayWaiters>,
+    pub(crate) attempt_cv: Condvar,
+    pub(crate) space_mu: Mutex<()>,
+    pub(crate) space_cv: Condvar,
+    pub(crate) job_arbiters: Mutex<HashMap<u64, Arc<SpillArbiter>>>,
+    pub(crate) replays: Arc<ReplayWaiters>,
 }
 
 impl ShufflePartitionStore {
@@ -125,12 +125,12 @@ impl ShufflePartitionStore {
             || (cfg.mem_limit != usize::MAX && self.pool.reserved_bytes() >= cfg.low_watermark)
     }
 
-    pub(super) fn notify_attempt_change(&self) {
+    pub(crate) fn notify_attempt_change(&self) {
         let _guard = self.attempts.lock();
         self.attempt_cv.notify_all();
     }
 
-    pub(super) fn notify_space(&self) {
+    pub(crate) fn notify_space(&self) {
         let _guard = self.space_mu.lock();
         self.space_cv.notify_all();
     }
@@ -158,17 +158,17 @@ impl ShufflePartitionStore {
         }
     }
 
-    pub(in crate::distributed) fn idle(&self, job_id: u64, now: Instant, ttl: Duration) -> bool {
+    pub(crate) fn idle(&self, job_id: u64, now: Instant, ttl: Duration) -> bool {
         !matches!(self.leases.lock().get(&job_id), Some(ShuffleLease::Active(last))
             if now.saturating_duration_since(*last) < ttl)
     }
 
     // Late pipelined fetches must still observe cancellation after the data is gone.
-    pub(in crate::distributed) fn expire_cancellations(&self, now: Instant) {
+    pub(crate) fn expire_cancellations(&self, now: Instant) {
         let mut leases = self.leases.lock();
         leases.retain(|_, lease| {
             !matches!(lease, ShuffleLease::Cancelled(at)
-            if now.saturating_duration_since(*at) >= super::super::transport::FRAME_TIMEOUT)
+            if now.saturating_duration_since(*at) >= crate::distributed::transport::FRAME_TIMEOUT)
         });
     }
 
@@ -316,7 +316,7 @@ impl ShufflePartitionStore {
 
     /// Unlink under the job registry lock so a reopened ID cannot lose its new
     /// attempts. Wait for spill I/O only after releasing that lock.
-    pub(in crate::distributed) fn retire(self: Arc<Self>, job_id: u64) -> impl FnOnce() {
+    pub(crate) fn retire(self: Arc<Self>, job_id: u64) -> impl FnOnce() {
         let mut leases = self.leases.lock();
         if matches!(leases.get(&job_id), Some(ShuffleLease::Active(_))) {
             leases.remove(&job_id);
@@ -583,7 +583,7 @@ impl ShufflePartitionStore {
             })
     }
 
-    pub(super) fn is_attempt_dropped(&self, job_id: u64, attempt: &Arc<AttemptPartitions>) -> bool {
+    pub(crate) fn is_attempt_dropped(&self, job_id: u64, attempt: &Arc<AttemptPartitions>) -> bool {
         self.attempts
             .lock()
             .get(&(job_id, attempt.attempt_id))
@@ -606,7 +606,7 @@ impl ShufflePartitionStore {
             .find_map(|(&(j, _), a)| (j == job_id).then(|| a.spill.clone()).flatten())
     }
 
-    pub(super) fn evict_for_headroom(
+    pub(crate) fn evict_for_headroom(
         &self,
         job_id: u64,
         attempt: &Arc<AttemptPartitions>,
@@ -1250,7 +1250,7 @@ impl ShufflePartitionStore {
         req: FetchChunkRequest,
         non_blocking: bool,
     ) -> Result<Option<(FetchChunkResponse, Option<PendingConsumeReclaim>)>, DistributedError> {
-        if req.partition_id == super::super::protocol::COMPLETION_BUCKET {
+        if req.partition_id == crate::distributed::protocol::COMPLETION_BUCKET {
             let attempt = self.get_attempt(req.job_id, req.attempt_id)?;
             let completion = attempt.completion.lock().clone().ok_or_else(|| {
                 DistributedError::transport("Committed producer output is unavailable")

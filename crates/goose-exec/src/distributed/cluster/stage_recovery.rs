@@ -30,14 +30,14 @@ use goose_ir::Partitioning;
 use goose_vector::QueryDeadline;
 use parking_lot::Mutex;
 
-use super::StageMembership;
-use super::TcpExecEnv;
-use super::coordinator::run_workers;
-use super::coordinator::send_tracked_stage;
-use super::speculation::Completion;
-use super::speculation::Entrant;
-use super::speculation::StageRace;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::StageMembership;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::coordinator::run_workers;
+use crate::distributed::cluster::coordinator::send_tracked_stage;
+use crate::distributed::cluster::speculation::Completion;
+use crate::distributed::cluster::speculation::Entrant;
+use crate::distributed::cluster::speculation::StageRace;
 use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::BucketStat;
@@ -225,7 +225,7 @@ struct InFlight {
 }
 
 pub struct StageRoster<'a> {
-    pub(super) restart_required: AtomicBool,
+    pub(crate) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     pub members: Mutex<Members>,
     pub health_check: Mutex<Weak<OnceLock<()>>>,
@@ -255,7 +255,7 @@ impl<'a> StageRoster<'a> {
     }
 
     /// Sends a stage and waits for its reply, but no longer than its worker holds a lease.
-    pub(super) fn send_stage(
+    pub(crate) fn send_stage(
         &self,
         env: &TcpExecEnv<'_>,
         addr: &str,
@@ -290,14 +290,14 @@ impl<'a> StageRoster<'a> {
     }
 
     /// Stops waiting for the workers that still owe a reply.
-    pub(super) fn abandon_stages(&self) {
+    pub(crate) fn abandon_stages(&self) {
         self.abandoned.store(true, Ordering::Release);
     }
 
     /// Gives up on workers that owe a reply after their lease has expired. A worker can hang or
     /// lose its network without closing the connection, which then stays silent until the stage
     /// timeout. A worker that left the membership but still answers a probe may finish.
-    pub(super) fn expire_stages(&self, membership: StageMembership<'_>) {
+    pub(crate) fn expire_stages(&self, membership: StageMembership<'_>) {
         let waiting: HashSet<_> = self
             .in_flight
             .lock()
@@ -358,21 +358,21 @@ impl<'a> StageRoster<'a> {
         Ok(())
     }
 
-    pub(super) fn single_worker(&self, width: usize) -> bool {
+    pub(crate) fn single_worker(&self, width: usize) -> bool {
         width == 1
             && self
                 .membership
                 .is_none_or(|membership| membership.capacity == 1)
     }
 
-    pub(super) fn is_single_worker(&self) -> bool {
+    pub(crate) fn is_single_worker(&self) -> bool {
         self.members.lock().opened.len() <= 1
             && self
                 .membership
                 .is_none_or(|membership| membership.capacity == 1)
     }
 
-    pub(super) fn matches_instance(&self, addr: &str, instance: u64) -> bool {
+    pub(crate) fn matches_instance(&self, addr: &str, instance: u64) -> bool {
         let members = self.members.lock();
         !members.lost.contains(addr) && members.instances.get(addr).is_none_or(|id| *id == instance)
     }
@@ -404,7 +404,7 @@ impl<'a> StageRoster<'a> {
     pub fn workers(
         &self,
         job: u64,
-        credit_job: Option<&super::scan_credit::CreditJob>,
+        credit_job: Option<&crate::distributed::cluster::scan_credit::CreditJob>,
     ) -> Result<Vec<String>, DistributedError> {
         self.workers_for(job, credit_job, false)
     }
@@ -415,7 +415,7 @@ impl<'a> StageRoster<'a> {
     pub fn workers_for(
         &self,
         job: u64,
-        credit_job: Option<&super::scan_credit::CreditJob>,
+        credit_job: Option<&crate::distributed::cluster::scan_credit::CreditJob>,
         require_direct: bool,
     ) -> Result<Vec<String>, DistributedError> {
         let mut m = self.members.lock();
@@ -453,7 +453,9 @@ impl<'a> StageRoster<'a> {
             }
             if replacement || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
-                let open = super::scan_credit::CreditJob::open_message(job, credit_job, &addr)?;
+                let open = crate::distributed::cluster::scan_credit::CreditJob::open_message(
+                    job, credit_job, &addr,
+                )?;
                 let reply = parking_lot::MutexGuard::unlocked(&mut m, || send_rpc(&addr, &open));
                 match reply {
                     Ok(WireMessage::Ack) => {
@@ -550,7 +552,7 @@ impl<'a> StageRoster<'a> {
         });
     }
 
-    pub(super) fn refresh_inputs(
+    pub(crate) fn refresh_inputs(
         &self,
         env: &TcpExecEnv<'_>,
         specs: &mut [IncomingExchangeSpec],
@@ -813,7 +815,7 @@ impl<'a> StageRoster<'a> {
                 .unwrap_or_default()
         };
 
-        let attempt = super::next_distributed_job_id();
+        let attempt = crate::distributed::cluster::next_distributed_job_id();
         *message_attempt = Some(attempt);
         let object_write = outgoing
             .as_ref()
@@ -1109,7 +1111,7 @@ impl<'a> StageRoster<'a> {
             .expect("only a failed fragment enters recovery"))
     }
 
-    pub(super) fn run_fragment(
+    pub(crate) fn run_fragment(
         &self,
         env: &TcpExecEnv<'_>,
         stage: u64,
@@ -1177,7 +1179,7 @@ impl<'a> StageRoster<'a> {
 
     /// Runs backups of the stage's stragglers on `addr`, the worker that completed fragment
     /// `shard`, until the stage can start no more.
-    pub(super) fn host_backups(
+    pub(crate) fn host_backups(
         &self,
         env: &TcpExecEnv<'_>,
         stage: u64,

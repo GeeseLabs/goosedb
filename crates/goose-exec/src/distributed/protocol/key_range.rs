@@ -16,12 +16,12 @@
 
 use std::sync::Arc;
 
-use super::buf::BufReader;
-use super::buf::BufWriter;
-use super::key_range_codec::MAX_TYPED_BOUND_BYTES;
-use super::key_range_codec::decode_bounded_key_range;
-use super::key_range_codec::encode_bounded_key_range;
 use crate::MemoryPool;
+use crate::distributed::protocol::buf::BufReader;
+use crate::distributed::protocol::buf::BufWriter;
+use crate::distributed::protocol::key_range_codec::MAX_TYPED_BOUND_BYTES;
+use crate::distributed::protocol::key_range_codec::decode_bounded_key_range;
+use crate::distributed::protocol::key_range_codec::encode_bounded_key_range;
 use crate::memory_pool::MemoryReservation;
 
 /// Typed `(min, max)` scalar summary for non-integer filter keys, preventing illegal

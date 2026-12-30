@@ -40,7 +40,6 @@ pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
 pub(crate) mod primitives;
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 
@@ -68,7 +67,6 @@ pub use engine::StreamCancelHandle;
 pub use engine::execute_physical_plan;
 pub use engine::execute_physical_plan_stream;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use engine::execute_sink_plan;
 pub use engine::sink_summary_to_batch;
 pub use error::ExecError;
@@ -94,7 +92,6 @@ pub use metrics::WorkerStageSample;
 pub use metrics::flow;
 pub use operators::hash_agg::HashAggMode;
 #[cfg(feature = "bench-internals")]
-#[doc(hidden)]
 pub use operators::hash_agg::bench_support;
 pub use planner::CostProfile;
 pub use planner::PhysicalPlan;

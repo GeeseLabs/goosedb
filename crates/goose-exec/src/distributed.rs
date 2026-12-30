@@ -20,50 +20,41 @@
 
 pub mod cluster;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod dispatch;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod dispatch;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod partition_store;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod partition_store;
 pub mod protocol;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod pull_stream;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod pull_stream;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod range_sort;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod range_sort;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod result_stream;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod result_stream;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use protocol::key_range_codec as runtime_filter_codec;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod shuffle_reservoir;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod shuffle_reservoir;
 pub(crate) mod slots;
 pub use slots::worker_capacity;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod stage_sessions;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod stage_sessions;
 pub mod transport;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod work_lease;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod work_lease;
@@ -72,7 +63,6 @@ pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
 pub use cluster::WorkerTunnelDispatcher;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use cluster::verify_plan_layouts;
 pub use dispatch::DispatchEvent;
 pub use dispatch::DispatchObserver;

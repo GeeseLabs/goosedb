@@ -21,9 +21,9 @@ use std::sync::mpsc;
 
 use goose_ir::Partitioning;
 
-use super::super::StageExchanges;
-use super::Output;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::StageExchanges;
+use crate::distributed::cluster::stage_dag::Output;
 use crate::distributed::cluster::stage_dag::StageDag;
 use crate::distributed::cluster::stage_dag::StageSpec;
 use crate::distributed::dispatch::StageScanBloom;

@@ -30,7 +30,7 @@ use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::send_rpc_typed_in_pool;
 use crate::distributed::transport::spawn_rpc;
-pub(in super::super) fn send_tracked_stage(
+pub(crate) fn send_tracked_stage(
     env: &TcpExecEnv<'_>,
     addr: &str,
     msg: &WireMessage,
@@ -53,7 +53,7 @@ pub(in super::super) fn send_tracked_stage(
             &observer.job,
             env.job_id,
             crate::config::DispatchEvent::Fragment {
-                stage: *stage_id & !super::super::PREPARED_STAGE,
+                stage: *stage_id & !crate::distributed::cluster::PREPARED_STAGE,
                 shard: *worker_id,
                 attempt: attempt_id,
                 address: addr,
@@ -107,7 +107,7 @@ pub(in super::super) fn send_tracked_stage(
         _ => (false, None, None),
     };
     let mut tails = tails.lock();
-    let stage = stage & !super::super::PREPARED_STAGE;
+    let stage = stage & !crate::distributed::cluster::PREPARED_STAGE;
     if tails.stages.len() >= crate::metrics::tails::MAX_STAGES && !tails.stages.contains_key(&stage)
     {
         tails.truncated = true;
@@ -137,7 +137,7 @@ pub(in super::super) fn send_tracked_stage(
     response
 }
 
-pub(super) fn send_stage_rpc(
+pub(crate) fn send_stage_rpc(
     env: &TcpExecEnv<'_>,
     addr: &str,
     msg: &WireMessage,
@@ -275,7 +275,7 @@ fn parse_canonical_ip(addr: &str) -> Option<std::net::IpAddr> {
 
 /// Membership words for one published key. Duplicate keys set no new bits, so the
 /// row estimate is capped by the key's distinct count where the plan derives one.
-pub(super) fn key_words(
+pub(crate) fn key_words(
     plan: &PhysicalPlan,
     slot: u32,
     rows: Option<f64>,
@@ -289,7 +289,7 @@ pub(super) fn key_words(
     KeyRange::capacity(keys) as u32
 }
 
-pub(super) fn loopback_endpoints(addrs: &[String]) -> bool {
+pub(crate) fn loopback_endpoints(addrs: &[String]) -> bool {
     !addrs.is_empty()
         && addrs
             .iter()
@@ -404,7 +404,7 @@ pub fn object_store_coalesce_groups(
 ///   with `overflow_object_store` attached so the worker's three-tier dual-watermark reservoir
 ///   spills locally first and dynamically overflows to S3 under memory/disk/slot pressure.
 /// - Pure `ShuffleMode::DirectTcp` (or `Auto` without `shuffle_uri`): memory + local disk spill.
-pub(super) fn build_stage_outgoing_exchange(
+pub(crate) fn build_stage_outgoing_exchange(
     eid: u64,
     part: Partitioning,
     target_addrs: Vec<String>,
@@ -471,7 +471,7 @@ pub fn run_workers<T: Send>(
 }
 
 impl TcpExecEnv<'_> {
-    pub(in super::super) fn run_tasks<I: Send, T: Send>(
+    pub(crate) fn run_tasks<I: Send, T: Send>(
         &self,
         tasks: impl IntoIterator<Item = I>,
         run: impl Fn(I) -> Result<T, DistributedError> + Sync,
@@ -494,7 +494,7 @@ impl TcpExecEnv<'_> {
     }
 }
 
-pub(super) fn map_workers<I: Send, T: Send>(
+pub(crate) fn map_workers<I: Send, T: Send>(
     workers: impl IntoIterator<Item = I>,
     run: impl Fn(I) -> T + Sync,
 ) -> Vec<T> {

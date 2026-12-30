@@ -31,13 +31,13 @@ pub use self::scheduler::StageScheduleMeta;
 pub use self::scheduler::max_heavy_concurrent_stages;
 #[cfg(feature = "test-utils")]
 pub use self::scheduler::select_next_ready;
-use super::SHARED_EXCHANGE;
-use super::StageExchanges;
-use super::TcpExecEnv;
-use super::join_filter::CompositeScanDomain;
-use super::join_filter::FilterKind;
-use super::join_filter::ScanDomain;
-use super::stage_join::FilterKeySpec;
+use crate::distributed::cluster::SHARED_EXCHANGE;
+use crate::distributed::cluster::StageExchanges;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::join_filter::CompositeScanDomain;
+use crate::distributed::cluster::join_filter::FilterKind;
+use crate::distributed::cluster::join_filter::ScanDomain;
+use crate::distributed::cluster::stage_join::FilterKeySpec;
 use crate::distributed::dispatch::StageScanBloom;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCteDef;
@@ -275,7 +275,7 @@ impl Inputs {
                 }
             });
             blooms.retain(|b| counts.get(&b.table_name).copied() == Some(1));
-            super::join_filter::cap_extended_scan_blooms(&mut blooms);
+            crate::distributed::cluster::join_filter::cap_extended_scan_blooms(&mut blooms);
         }
         blooms
     }
@@ -291,13 +291,13 @@ pub struct PipelineEdge {
 /// Metadata for a root `Exchange(Single) -> Sort` rewritten to sampled range-partitioned
 /// parallel global sorting across workers.
 #[derive(Debug, Clone)]
-pub(super) struct ParallelGlobalSortSpec {
+pub(crate) struct ParallelGlobalSortSpec {
     pub upstream_eid: u64,
     pub upstream_schema: goose_ir::Schema,
     pub sort_exprs: Vec<goose_ir::SortExpr>,
 }
 
-pub(super) struct ResolvedRoot {
+pub(crate) struct ResolvedRoot {
     pub plan: PhysicalPlan,
     pub pipeline: Option<PipelineEdge>,
     pub scan_blooms: Vec<StageScanBloom>,

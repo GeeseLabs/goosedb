@@ -42,9 +42,6 @@ use std::sync::atomic::Ordering;
 
 pub use coordinator::Coordinator;
 pub use coordinator::ExecuteOptions;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub use coordinator::PagedQueryResult;
 pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
 use goose_ir::ErrorCode;
@@ -55,21 +52,19 @@ use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::source::TableStorage;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use stage_layout::verify_plan_layouts;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use stage_recovery::StageRoster;
 pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 pub use worker::WorkerTunnelDispatcher;
 
-use super::DistributedError;
-use super::protocol::EncodedStageScan;
-use super::protocol::ObjectStoreShuffleSpec;
-use super::protocol::WireMessage;
-use super::transport::send_rpc;
-use super::transport::spawn_rpc;
+use crate::distributed::DistributedError;
+use crate::distributed::protocol::EncodedStageScan;
+use crate::distributed::protocol::ObjectStoreShuffleSpec;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::send_rpc;
+use crate::distributed::transport::spawn_rpc;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::WorkerStageSample;
 use crate::planner::PhysicalPlan;

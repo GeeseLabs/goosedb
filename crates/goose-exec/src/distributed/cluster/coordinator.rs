@@ -45,20 +45,20 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "test-utils")]
 pub use self::paged::PagedQueryResult;
-pub(super) use self::rpc::run_workers;
-pub(super) use self::rpc::send_tracked_stage;
+pub(crate) use self::rpc::run_workers;
+pub(crate) use self::rpc::send_tracked_stage;
 use self::work_lease::maybe_build_stage_work_lease;
 use self::work_lease::replace_exchange_source;
-use super::NEXT_DISTRIBUTED_ID;
-use super::TcpExecEnv;
-use super::broadcast_job_control;
-use super::exchange_stream::CompletedExchange;
-use super::exchange_stream::StageExchanges;
-use super::merge_optional_profile;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::config::StageExecutionMode;
 use crate::distributed::DistributedError;
+use crate::distributed::cluster::NEXT_DISTRIBUTED_ID;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::broadcast_job_control;
+use crate::distributed::cluster::exchange_stream::CompletedExchange;
+use crate::distributed::cluster::exchange_stream::StageExchanges;
+use crate::distributed::cluster::merge_optional_profile;
 use crate::distributed::dispatch::StageScanBloom;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::EncodedStageScan;
@@ -82,17 +82,17 @@ use crate::metrics::StageExecutionSummary;
 use crate::metrics::WorkerStageSample;
 use crate::planner::PhysicalPlan;
 
-pub(super) type WorkerSinkOutcomes = Vec<(usize, Vec<u8>)>;
-type StageRows<T = BucketStat> = (Vec<RowVector>, ExecutionProfileNode, Vec<T>);
-type PullTables = Vec<(
+pub(crate) type WorkerSinkOutcomes = Vec<(usize, Vec<u8>)>;
+pub(crate) type StageRows<T = BucketStat> = (Vec<RowVector>, ExecutionProfileNode, Vec<T>);
+pub(crate) type PullTables = Vec<(
     String,
     crate::distributed::partition_store::CompactPartitionTable,
 )>;
-type QueryRows = (Vec<RowVector>, ExecutionProfileNode, Option<SinkCommitInfo>);
-type TcpStageResult = (StageRows, WorkerSinkOutcomes, PullTables);
+pub(crate) type QueryRows = (Vec<RowVector>, ExecutionProfileNode, Option<SinkCommitInfo>);
+pub(crate) type TcpStageResult = (StageRows, WorkerSinkOutcomes, PullTables);
 
 #[derive(Clone, Copy)]
-struct TcpSink<'a> {
+pub(crate) struct TcpSink<'a> {
     run_id: &'a str,
     credentials: &'a [goose_vector::WireGrantEntry],
     single_file: bool,
@@ -115,17 +115,17 @@ pub struct ExecuteOptions<'a> {
 }
 
 /// Parameters for executing and recording a materialized distributed exchange stage.
-pub(super) struct ExchangeRunSpec<'a> {
-    pub(super) eid: u64,
-    pub(super) part: Partitioning,
-    pub(super) filter_keys: &'a [(u32, bool)],
-    pub(super) composite_keys: &'a [Vec<u32>],
-    pub(super) sort_sample_exprs: &'a [goose_ir::SortExpr],
-    pub(super) track_null_key: bool,
+pub(crate) struct ExchangeRunSpec<'a> {
+    pub(crate) eid: u64,
+    pub(crate) part: Partitioning,
+    pub(crate) filter_keys: &'a [(u32, bool)],
+    pub(crate) composite_keys: &'a [Vec<u32>],
+    pub(crate) sort_sample_exprs: &'a [goose_ir::SortExpr],
+    pub(crate) track_null_key: bool,
 }
 
 impl ExchangeRunSpec<'_> {
-    pub(super) fn plain(eid: u64, part: Partitioning, track_null_key: bool) -> Self {
+    pub(crate) fn plain(eid: u64, part: Partitioning, track_null_key: bool) -> Self {
         Self {
             eid,
             part,
@@ -137,15 +137,15 @@ impl ExchangeRunSpec<'_> {
     }
 }
 
-struct FragmentDispatchSpec<'a> {
+pub(crate) struct FragmentDispatchSpec<'a> {
     outgoing: Option<&'a mut OutgoingExchange>,
     sink: Option<TcpSink<'a>>,
     scan_blooms: &'a [StageScanBloom],
-    parallel_sort: Option<&'a super::stage_dag::ParallelGlobalSortSpec>,
+    parallel_sort: Option<&'a crate::distributed::cluster::stage_dag::ParallelGlobalSortSpec>,
     drain_paged_root: bool,
 }
 
-struct TcpDispatchSpec<'a> {
+pub(crate) struct TcpDispatchSpec<'a> {
     outgoing: Option<OutgoingExchange>,
     stage_scans: Option<Vec<EncodedStageScan>>,
     sink: Option<TcpSink<'a>>,
@@ -194,13 +194,14 @@ impl UnclearedJobs {
 pub struct Coordinator {
     #[cfg(feature = "test-utils")]
     observed_pools: Option<std::sync::mpsc::Sender<Arc<crate::MemoryPool>>>,
-    worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
+    worker_activity: Option<Arc<dyn crate::distributed::cluster::WorkerActivityObserver>>,
     uncleared: Arc<UnclearedJobs>,
-    pub(super) advertise_host: Option<String>,
-    pub(super) auth: Mutex<Option<RpcAuthToken>>,
-    pub(super) credit_servers: Mutex<HashMap<String, Arc<super::scan_credit::CreditServer>>>,
-    pub(super) lease_servers: Mutex<HashMap<String, Arc<WorkLeaseServer>>>,
-    pub(super) sink_runtime: Option<Arc<dyn SinkRuntime>>,
+    pub(crate) advertise_host: Option<String>,
+    pub(crate) auth: Mutex<Option<RpcAuthToken>>,
+    pub(crate) credit_servers:
+        Mutex<HashMap<String, Arc<crate::distributed::cluster::scan_credit::CreditServer>>>,
+    pub(crate) lease_servers: Mutex<HashMap<String, Arc<WorkLeaseServer>>>,
+    pub(crate) sink_runtime: Option<Arc<dyn SinkRuntime>>,
 }
 
 /// Retain the TCP attempts' pools beyond teardown for reservation checks.
@@ -374,7 +375,7 @@ fn resolve_object_store_shuffle(
     }
 }
 
-pub(super) fn finalize_execution_profile_fields(profile: &mut ExecutionProfile) {
+pub(crate) fn finalize_execution_profile_fields(profile: &mut ExecutionProfile) {
     profile.spilled_bytes = profile.aggregate_spilled_bytes();
     profile.spill_files = profile.aggregate_spill_files();
 }
@@ -546,7 +547,7 @@ fn run_with_watchers<T>(
     cancel: Option<&AtomicBool>,
     membership: Option<StageMembership<'_>>,
     stages: &StageExchanges<'_>,
-    roster: &super::stage_recovery::StageRoster<'_>,
+    roster: &crate::distributed::cluster::stage_recovery::StageRoster<'_>,
     run: impl FnOnce() -> Result<T, DistributedError>,
 ) -> Result<T, DistributedError> {
     if cancel.is_none() && membership.is_none() {
@@ -596,12 +597,12 @@ fn run_with_watchers<T>(
     })
 }
 
-type StageFilterSummaries = (Vec<(u32, KeyRange)>, Vec<(Vec<u32>, KeyRange)>);
+pub(crate) type StageFilterSummaries = (Vec<(u32, KeyRange)>, Vec<(Vec<u32>, KeyRange)>);
 
 impl Coordinator {
     pub fn with_worker_activity(
         mut self,
-        observer: Arc<dyn super::WorkerActivityObserver>,
+        observer: Arc<dyn crate::distributed::cluster::WorkerActivityObserver>,
     ) -> Self {
         self.worker_activity = Some(observer);
         self
@@ -792,7 +793,7 @@ impl Coordinator {
                 let (batches, root, summary) = local
                     .execute(
                         plan,
-                        &super::stage_layout::Layouts::new(
+                        &crate::distributed::cluster::stage_layout::Layouts::new(
                             config.dispatch_observer.clone(),
                             job_id,
                         ),
@@ -865,7 +866,7 @@ impl Coordinator {
                     worker_addrs.len(),
                     |_, addr| match send_rpc(
                         addr,
-                        &super::scan_credit::CreditJob::open_message(
+                        &crate::distributed::cluster::scan_credit::CreditJob::open_message(
                             job_id,
                             credit_server.as_ref(),
                             addr,
@@ -885,7 +886,7 @@ impl Coordinator {
                 // Pushed inbox partitions and stream credit belong to these physical workers.
                 // Moving a downstream fragment to a different worker loses those rows.
                 let fixed = config.stage_execution_mode == StageExecutionMode::Interactive;
-                let roster = super::stage_recovery::StageRoster::new(
+                let roster = crate::distributed::cluster::stage_recovery::StageRoster::new(
                     worker_addrs,
                     membership.filter(|_| !fixed),
                 );
@@ -932,7 +933,7 @@ impl Coordinator {
                     {
                         Self::exec_tcp_sink_stage(plan, &tcp_env, runtime)
                     } else {
-                        let root = super::stage_dag::StageDag::resolve_tcp(
+                        let root = crate::distributed::cluster::stage_dag::StageDag::resolve_tcp(
                             plan,
                             &tcp_env,
                             Self::can_overlap_pipeline(&tcp_env),
@@ -1038,7 +1039,7 @@ impl Coordinator {
                     }
                 }
                 if !live_opened.is_empty() {
-                    super::broadcast_job_control_observed(
+                    crate::distributed::cluster::broadcast_job_control_observed(
                         &live_opened,
                         &WireMessage::ClearJob { job_id },
                         self.worker_activity.as_deref(),
@@ -1211,7 +1212,7 @@ impl Coordinator {
                 }
             }
         }
-        let coalesce_attempt = super::next_distributed_job_id();
+        let coalesce_attempt = crate::distributed::cluster::next_distributed_job_id();
         if let Some(store) = env.shuffle_store {
             for g in 0..groups {
                 store.register_attempt(goose_vector::ShuffleSegmentId {
@@ -1240,7 +1241,7 @@ impl Coordinator {
                     env.stages.check_aborted()?;
                     if try_idx > 0 {
                         crate::ExecGlobalContext::current().record_coalesce_retry();
-                        group_attempt = super::next_distributed_job_id();
+                        group_attempt = crate::distributed::cluster::next_distributed_job_id();
                         if let Some(store) = env.shuffle_store {
                             store.register_attempt(goose_vector::ShuffleSegmentId {
                                 job: env.job_id,
@@ -1356,10 +1357,10 @@ impl Coordinator {
         Ok(())
     }
 
-    pub(super) fn run_and_record_exchange(
+    pub(crate) fn run_and_record_exchange(
         input: &PhysicalPlan,
         spec: ExchangeRunSpec<'_>,
-        pipeline: Option<super::stage_dag::PipelineEdge>,
+        pipeline: Option<crate::distributed::cluster::stage_dag::PipelineEdge>,
         scan_blooms: &[StageScanBloom],
         env: &TcpExecEnv<'_>,
     ) -> Result<StageFilterSummaries, DistributedError> {

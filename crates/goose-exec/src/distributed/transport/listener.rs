@@ -28,27 +28,27 @@ use std::time::Duration;
 
 use fastant::Instant;
 
-use super::FRAME_TIMEOUT;
-use super::INITIAL_FRAME_MAX_WAIT;
-use super::MAX_FRAME_BYTES;
-use super::MAX_QUEUED_CONNECTIONS;
-use super::MAX_QUEUED_STAGES;
-use super::MAX_SPLIT_FRAME_BYTES;
-use super::TRANSFER_TIMEOUT;
-use super::client::RpcAuthToken;
-use super::data_server;
-use super::reactor::IdleReturn;
-use super::reactor::QueuedConn;
-use super::reactor::ReadyQueue;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions;
+use crate::distributed::transport::FRAME_TIMEOUT;
+use crate::distributed::transport::INITIAL_FRAME_MAX_WAIT;
 use crate::distributed::transport::InterruptScope;
+use crate::distributed::transport::MAX_FRAME_BYTES;
+use crate::distributed::transport::MAX_QUEUED_CONNECTIONS;
+use crate::distributed::transport::MAX_QUEUED_STAGES;
+use crate::distributed::transport::MAX_SPLIT_FRAME_BYTES;
+use crate::distributed::transport::TRANSFER_TIMEOUT;
 use crate::distributed::transport::TimeoutCache;
+use crate::distributed::transport::client::RpcAuthToken;
+use crate::distributed::transport::data_server;
 use crate::distributed::transport::framing::credit_pool_size;
 use crate::distributed::transport::framing::deadline_after;
 use crate::distributed::transport::framing::interrupted;
 use crate::distributed::transport::host_cpus;
 use crate::distributed::transport::pool_sizes;
+use crate::distributed::transport::reactor::IdleReturn;
+use crate::distributed::transport::reactor::QueuedConn;
+use crate::distributed::transport::reactor::ReadyQueue;
 
 /// Finds the cancellation flag and query deadline of an open job. They bound a shuffle
 /// transfer for the job from the moment its request identifies the job through its reply.
@@ -343,7 +343,7 @@ fn serve_scoped_request(
 }
 
 fn return_idle_conn(
-    idle_return: &super::reactor::IdleReturn,
+    idle_return: &crate::distributed::transport::reactor::IdleReturn,
     stream: TcpStream,
     timeouts: TimeoutCache,
 ) {
@@ -572,7 +572,7 @@ pub(crate) fn start_stage_listener_with_data(
                     workers.push(handle);
                 }
             }
-            super::reactor::run_reactor(
+            crate::distributed::transport::reactor::run_reactor(
                 listener,
                 &shutdown,
                 &mut idle_rx,
@@ -613,9 +613,10 @@ pub(crate) fn resolve_callback_bind<'a>(
     worker_addrs: &[String],
     advertise_host: Option<&'a str>,
 ) -> Option<(&'static str, &'a str)> {
-    let needs_advertise = worker_addrs
-        .iter()
-        .any(|addr| !is_loopback_worker_addr(addr) && !super::tunnel::is_tunnel_addr(addr));
+    let needs_advertise = worker_addrs.iter().any(|addr| {
+        !is_loopback_worker_addr(addr)
+            && !crate::distributed::transport::tunnel::is_tunnel_addr(addr)
+    });
     let host = if !needs_advertise {
         "127.0.0.1"
     } else {

@@ -26,11 +26,7 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillRuntime;
 use parking_lot::Mutex;
 
-use super::super::DistributedError;
-use super::super::protocol::ChunkPayload;
-use super::super::shuffle_reservoir::DrainRoute;
-use super::super::shuffle_reservoir::SHUFFLE_LOCAL_DISK_CAP_PCT;
-use super::super::shuffle_reservoir::WorkerShuffleReservoir;
+use crate::distributed::DistributedError;
 use crate::distributed::partition_store::AttemptPartitions;
 use crate::distributed::partition_store::ChargedWireBytes;
 use crate::distributed::partition_store::ChunkLoc;
@@ -42,6 +38,10 @@ use crate::distributed::partition_store::SpillShardState;
 use crate::distributed::partition_store::SpillWriteOutcome;
 use crate::distributed::partition_store::encode_hot_local_payload;
 use crate::distributed::partition_store::encode_remote_block;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::shuffle_reservoir::DrainRoute;
+use crate::distributed::shuffle_reservoir::SHUFFLE_LOCAL_DISK_CAP_PCT;
+use crate::distributed::shuffle_reservoir::WorkerShuffleReservoir;
 use crate::memory_pool::MemoryReservation;
 
 /// Producer-side writer for one `(job_id, attempt_id)` inside [`ShufflePartitionStore`].
@@ -49,11 +49,11 @@ use crate::memory_pool::MemoryReservation;
 /// Dropping without calling [`Self::seal`] automatically aborts the attempt, drops any open
 /// spill files, and wakes pipelined consumers with a cancellation error.
 pub struct ShuffleAttemptWriter {
-    pub(super) store: Arc<ShufflePartitionStore>,
-    pub(super) attempt: Arc<AttemptPartitions>,
-    pub(super) spill: Option<Arc<dyn SpillRuntime>>,
-    pub(super) shards: Vec<Mutex<SpillShardState>>,
-    pub(super) finished: bool,
+    pub(crate) store: Arc<ShufflePartitionStore>,
+    pub(crate) attempt: Arc<AttemptPartitions>,
+    pub(crate) spill: Option<Arc<dyn SpillRuntime>>,
+    pub(crate) shards: Vec<Mutex<SpillShardState>>,
+    pub(crate) finished: bool,
 }
 
 impl ShuffleAttemptWriter {
@@ -484,7 +484,7 @@ impl ShuffleAttemptWriter {
     /// Returns `true` if at least one block was dispatched.
     fn try_dispatch_drains(&self, needed_bytes: usize) -> bool {
         struct InflightDrainGuard {
-            drains: Arc<super::InflightDrains>,
+            drains: Arc<crate::distributed::partition_store::InflightDrains>,
             reservoir: Arc<WorkerShuffleReservoir>,
         }
         impl Drop for InflightDrainGuard {
@@ -1106,7 +1106,7 @@ impl Drop for ShuffleAttemptWriter {
     }
 }
 
-pub(super) fn upload_remote_block_to_store(
+pub(crate) fn upload_remote_block_to_store(
     store: &dyn goose_vector::ShuffleStore,
     job_id: u64,
     producer_id: u32,
@@ -1118,7 +1118,7 @@ pub(super) fn upload_remote_block_to_store(
     let encoded = encode_remote_block(chunks)?;
     let wire_len = u32::try_from(encoded.len())
         .map_err(|_| DistributedError::internal("Remote shuffle overflow block exceeds 4 GiB"))?;
-    let segment_attempt = super::super::cluster::next_distributed_job_id();
+    let segment_attempt = crate::distributed::cluster::next_distributed_job_id();
     let seg_id = goose_vector::ShuffleSegmentId {
         job: job_id,
         attempt: segment_attempt,

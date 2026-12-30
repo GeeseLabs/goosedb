@@ -16,19 +16,19 @@
 
 use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
 
-use super::exchange::BucketStat;
-use super::exchange::IncomingExchangeSpec;
-use super::exchange::OutgoingExchange;
-use super::exchange::StageSplitPolicy;
-use super::key_range::KeyRange;
-use super::key_range_codec::MAX_TYPED_BOUND_BYTES;
-use super::plan_codec::validate_partitioning;
-use super::plan_codec::validate_physical_plan;
-use super::plan_codec::validate_profile_node;
-use super::plan_codec::validate_schema;
-use super::wire::WireMessage;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::MAX_SHUFFLE_PARTITIONS;
+use crate::distributed::protocol::exchange::BucketStat;
+use crate::distributed::protocol::exchange::IncomingExchangeSpec;
+use crate::distributed::protocol::exchange::OutgoingExchange;
+use crate::distributed::protocol::exchange::StageSplitPolicy;
+use crate::distributed::protocol::key_range::KeyRange;
+use crate::distributed::protocol::key_range_codec::MAX_TYPED_BOUND_BYTES;
+use crate::distributed::protocol::plan_codec::validate_partitioning;
+use crate::distributed::protocol::plan_codec::validate_physical_plan;
+use crate::distributed::protocol::plan_codec::validate_profile_node;
+use crate::distributed::protocol::plan_codec::validate_schema;
+use crate::distributed::protocol::wire::WireMessage;
 use crate::metrics::shuffle::HASH_SAMPLE;
 use crate::metrics::shuffle::MAX_PEERS;
 
@@ -272,7 +272,7 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
     Ok(())
 }
 
-pub(super) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
+pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
     match msg {
         WireMessage::RunCompactionTaskV2 { tenant, .. } => validate_tenant(tenant)?,
         WireMessage::ShuffleProfile { edges, .. } => {

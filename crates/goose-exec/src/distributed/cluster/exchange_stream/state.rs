@@ -85,7 +85,7 @@ impl CompletedExchange {
         self.kind == ExchangeKind::Hash
     }
 
-    pub(in crate::distributed::cluster) fn from_stage_result(
+    pub(crate) fn from_stage_result(
         part: &Partitioning,
         out: &OutgoingExchange,
         stats: &[BucketStat],
@@ -157,35 +157,34 @@ impl CompletedExchange {
 }
 
 pub struct StageExchanges<'a> {
-    pub(in crate::distributed::cluster) local_parent: Option<Arc<AtomicBool>>,
-    pub(in crate::distributed::cluster) local_spill: Option<Arc<dyn goose_vector::SpillRuntime>>,
-    pub(in crate::distributed::cluster) coordinator_pool: Arc<MemoryPool>,
-    pub(in crate::distributed::cluster) filter_state: Mutex<MemoryReservation>,
-    pub(in crate::distributed::cluster) static_progress: Mutex<HashMap<String, [u64; 5]>>,
+    pub(crate) local_parent: Option<Arc<AtomicBool>>,
+    pub(crate) local_spill: Option<Arc<dyn goose_vector::SpillRuntime>>,
+    pub(crate) coordinator_pool: Arc<MemoryPool>,
+    pub(crate) filter_state: Mutex<MemoryReservation>,
+    pub(crate) static_progress: Mutex<HashMap<String, [u64; 5]>>,
     pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     pub next_exchange: AtomicU64,
-    pub(in crate::distributed::cluster) next_stage: AtomicU64,
-    pub(in crate::distributed::cluster) task_origin: crate::engine::ProfileStart,
+    pub(crate) next_stage: AtomicU64,
+    pub(crate) task_origin: crate::engine::ProfileStart,
     pub task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
-    pub(in crate::distributed::cluster) task_details: bool,
+    pub(crate) task_details: bool,
     pub single: Mutex<HashSet<u64>>,
     pub replicated: Mutex<HashSet<u64>>,
     pub single_reader_outputs: Mutex<HashSet<u64>>,
-    pub(in crate::distributed::cluster) failure: Mutex<Option<DistributedError>>,
+    pub(crate) failure: Mutex<Option<DistributedError>>,
     pub cancelled: Arc<AtomicBool>,
-    pub(in crate::distributed::cluster) parent_cancelled: Option<&'a AtomicBool>,
-    pub(in crate::distributed::cluster) peak_memory_bytes: AtomicU64,
-    pub(in crate::distributed::cluster) final_stage_ns: AtomicU64,
-    pub(in crate::distributed::cluster) result_collect_ns: AtomicU64,
-    pub(in crate::distributed::cluster) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
-    pub(in crate::distributed::cluster) exchange_profiles:
-        Mutex<HashMap<u64, ExecutionProfileNode>>,
+    pub(crate) parent_cancelled: Option<&'a AtomicBool>,
+    pub(crate) peak_memory_bytes: AtomicU64,
+    pub(crate) final_stage_ns: AtomicU64,
+    pub(crate) result_collect_ns: AtomicU64,
+    pub(crate) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
+    pub(crate) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
     pub completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
     pub membership_facts: Mutex<HashMap<u64, crate::operators::subquery_join::BuildDomainFacts>>,
-    pub(in crate::distributed::cluster) object_store_exchanges: Mutex<HashSet<u64>>,
-    pub(in crate::distributed::cluster) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
-    pub(in crate::distributed::cluster) shuffle_used: Arc<AtomicBool>,
-    pub(in crate::distributed::cluster) overflow_dispatched: Arc<AtomicBool>,
+    pub(crate) object_store_exchanges: Mutex<HashSet<u64>>,
+    pub(crate) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
+    pub(crate) shuffle_used: Arc<AtomicBool>,
+    pub(crate) overflow_dispatched: Arc<AtomicBool>,
     pub aqe: Mutex<crate::metrics::AqeCounters>,
     pub speculation: Mutex<crate::metrics::SpeculationCounters>,
 }
@@ -249,7 +248,7 @@ impl<'a> StageExchanges<'a> {
         }
     }
 
-    pub(in crate::distributed::cluster) fn check_aborted(&self) -> Result<(), DistributedError> {
+    pub(crate) fn check_aborted(&self) -> Result<(), DistributedError> {
         if self
             .parent_cancelled
             .is_some_and(|f| f.load(Ordering::Acquire))
@@ -262,40 +261,26 @@ impl<'a> StageExchanges<'a> {
         Ok(())
     }
 
-    pub(in crate::distributed::cluster) fn record_stage_peak(&self, stage_peak: u64) {
+    pub(crate) fn record_stage_peak(&self, stage_peak: u64) {
         self.peak_memory_bytes
             .fetch_max(stage_peak, Ordering::Relaxed);
     }
 
-    pub(in crate::distributed::cluster) fn record_stage_summary(
-        &self,
-        summary: StageExecutionSummary,
-    ) {
+    pub(crate) fn record_stage_summary(&self, summary: StageExecutionSummary) {
         self.stage_telemetry.lock().push(summary);
     }
 
-    pub(in crate::distributed::cluster) fn record_exchange_profile(
-        &self,
-        exchange_id: u64,
-        profile: ExecutionProfileNode,
-    ) {
+    pub(crate) fn record_exchange_profile(&self, exchange_id: u64, profile: ExecutionProfileNode) {
         self.exchange_profiles.lock().insert(exchange_id, profile);
     }
 
-    pub(in crate::distributed::cluster) fn record_completed_exchange(
-        &self,
-        exchange_id: u64,
-        info: CompletedExchange,
-    ) {
+    pub(crate) fn record_completed_exchange(&self, exchange_id: u64, info: CompletedExchange) {
         self.completed_exchanges.lock().insert(exchange_id, info);
     }
 
     /// Returns `true` when `exchange_id` has completed execution and is confirmed to contain zero
     /// output rows (either via TCP `completed_exchanges` or local in-process `exchange_profiles`).
-    pub(in crate::distributed::cluster) fn exchange_is_known_empty(
-        &self,
-        exchange_id: u64,
-    ) -> bool {
+    pub(crate) fn exchange_is_known_empty(&self, exchange_id: u64) -> bool {
         if let Some(ce) = self.completed_exchanges.lock().get(&exchange_id) {
             return ce.total_rows == 0;
         }
@@ -309,19 +294,13 @@ impl<'a> StageExchanges<'a> {
         self.object_store_exchanges.lock().insert(exchange_id);
     }
 
-    pub(in crate::distributed::cluster) fn is_object_store_exchange(
-        &self,
-        exchange_id: u64,
-    ) -> bool {
+    pub(crate) fn is_object_store_exchange(&self, exchange_id: u64) -> bool {
         self.object_store_exchanges.lock().contains(&exchange_id)
     }
 
     /// Returns `true` iff `exchange_id` still hosts any local (memory or local-disk) partitions
     /// on producer workers, requiring direct-TCP reachability from downstream consumers.
-    pub(in crate::distributed::cluster) fn exchange_has_local_chunks(
-        &self,
-        exchange_id: u64,
-    ) -> bool {
+    pub(crate) fn exchange_has_local_chunks(&self, exchange_id: u64) -> bool {
         if self.is_object_store_exchange(exchange_id) {
             return false;
         }
@@ -332,21 +311,14 @@ impl<'a> StageExchanges<'a> {
     }
 
     /// Returns `true` iff `exchange_id` overflowed at least one block to remote object storage.
-    pub(in crate::distributed::cluster) fn exchange_has_remote_overflow(
-        &self,
-        exchange_id: u64,
-    ) -> bool {
+    pub(crate) fn exchange_has_remote_overflow(&self, exchange_id: u64) -> bool {
         self.completed_exchanges
             .lock()
             .get(&exchange_id)
             .is_some_and(|ce| ce.has_remote_overflow)
     }
 
-    pub(in crate::distributed::cluster) fn source(
-        &self,
-        id: u64,
-        input: &PhysicalPlan,
-    ) -> PhysicalPlan {
+    pub(crate) fn source(&self, id: u64, input: &PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::ExchangeSource {
             exchange_id: id,
             schema: input.schema(),
@@ -361,25 +333,19 @@ impl<'a> StageExchanges<'a> {
         &self,
         plan: &mut PhysicalPlan,
         workers: usize,
-        layouts: &super::super::stage_layout::Layouts,
+        layouts: &crate::distributed::cluster::stage_layout::Layouts,
         run: &(impl Fn(&PhysicalPlan, u64, Partitioning, bool) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
-        super::super::stage_dag::StageDag::resolve(plan, workers, self, layouts, run)
+        crate::distributed::cluster::stage_dag::StageDag::resolve(plan, workers, self, layouts, run)
     }
 
-    pub(in crate::distributed::cluster) fn record_failure(
-        &self,
-        error: DistributedError,
-    ) -> DistributedError {
+    pub(crate) fn record_failure(&self, error: DistributedError) -> DistributedError {
         self.record_first_failure(error).0
     }
 
     /// Records `error` unless an earlier failure is already recorded. Returns the recorded
     /// failure and whether this call recorded it, so exactly one caller cancels the workers.
-    pub(in crate::distributed::cluster) fn record_first_failure(
-        &self,
-        error: DistributedError,
-    ) -> (DistributedError, bool) {
+    pub(crate) fn record_first_failure(&self, error: DistributedError) -> (DistributedError, bool) {
         let mut failure = self.failure.lock();
         let first = failure.is_none();
         let recorded = failure.get_or_insert(error).clone();
