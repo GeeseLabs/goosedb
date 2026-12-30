@@ -4831,3 +4831,120 @@ fn empty_in_list_is_never_null_across_literal_dynamic_filter_and_encodings() {
         }
     }
 }
+
+#[test]
+fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("d", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("j", DataType::Utf8, false),
+    ]));
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(5),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta".into()),
+                    ScalarValue::Utf8("gamma".into()),
+                    ScalarValue::Utf8("delta".into()),
+                    ScalarValue::Utf8("epsilon".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8(r#"{"a":1}"#.into()),
+                    ScalarValue::Utf8("{not-json".into()),
+                    ScalarValue::Utf8(r#"[10,20]"#.into()),
+                    ScalarValue::Utf8("bad".into()),
+                    ScalarValue::Utf8(r#""ok""#.into()),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // 1. Int64 partial recovery (full + masked selection).
+    let div_expr = Expr::Try(Box::new(binary(lit(100_i64), BinaryOp::IntDiv, col("d"))));
+    let div_prog = ExprCompiler::compile_one(&div_expr, &schema, None).unwrap();
+    bounded(1 << 20, || {
+        let full = div_prog.eval_one(&batch, None).unwrap();
+        assert_eq!(full.get_scalar(0), ScalarValue::Int64(50));
+        assert!(full.is_null(1));
+        assert_eq!(full.get_scalar(2), ScalarValue::Int64(20));
+        assert!(full.is_null(3));
+        assert_eq!(full.get_scalar(4), ScalarValue::Int64(25));
+
+        let active =
+            SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, true, true, false, true]));
+        let masked = div_prog.eval_one(&batch, Some(&active)).unwrap();
+        assert!(masked.is_null(0));
+        assert!(masked.is_null(1));
+        assert_eq!(masked.get_scalar(2), ScalarValue::Int64(20));
+        assert!(masked.is_null(3));
+        assert_eq!(masked.get_scalar(4), ScalarValue::Int64(25));
+    });
+
+    // 2. Utf8 partial recovery through columnar concat/gather.
+    let utf8_expr = Expr::Try(Box::new(Expr::Cast {
+        expr: Box::new(binary(lit(100_i64), BinaryOp::IntDiv, col("d"))),
+        data_type: DataType::Utf8,
+    }));
+    let utf8_prog = ExprCompiler::compile_one(&utf8_expr, &schema, None).unwrap();
+    bounded(1 << 20, || {
+        let out = utf8_prog.eval_one(&batch, None).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("50".into()));
+        assert!(out.is_null(1));
+        assert_eq!(out.get_scalar(2), ScalarValue::Utf8("20".into()));
+        assert!(out.is_null(3));
+        assert_eq!(out.get_scalar(4), ScalarValue::Utf8("25".into()));
+    });
+
+    // 3. Variant partial recovery preserves arena payloads via assemble_case.
+    let var_expr = Expr::Try(Box::new(scalar_fn(ScalarFunc::ParseJson, vec![col("j")])));
+    let var_prog = ExprCompiler::compile_one(&var_expr, &schema, None).unwrap();
+    bounded(1 << 20, || {
+        let out = var_prog.eval_one(&batch, None).unwrap();
+        assert_eq!(
+            out.get_scalar(0),
+            ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"a":1}"#).unwrap())
+        );
+        assert!(out.is_null(1));
+        assert_eq!(
+            out.get_scalar(2),
+            ScalarValue::Variant(goose_ir::variant::parse_json(r#"[10,20]"#).unwrap())
+        );
+        assert!(out.is_null(3));
+        assert_eq!(
+            out.get_scalar(4),
+            ScalarValue::Variant(goose_ir::variant::parse_json(r#""ok""#).unwrap())
+        );
+    });
+
+    // 4. All-failing recovery returns a constant null vector.
+    let all_fail = Expr::Try(Box::new(binary(lit(1_i64), BinaryOp::IntDiv, lit(0_i64))));
+    let all_fail_prog = ExprCompiler::compile_one(&all_fail, &schema, None).unwrap();
+    bounded(1 << 20, || {
+        let out = all_fail_prog.eval_one(&batch, None).unwrap();
+        assert!(matches!(out, Vector::Constant(_)));
+        assert_eq!(out.len(), 5);
+        for r in 0..5 {
+            assert!(out.is_null(r));
+        }
+    });
+}

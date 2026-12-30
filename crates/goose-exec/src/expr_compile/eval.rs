@@ -73,45 +73,47 @@ pub(crate) fn literal_vector(value: &ScalarValue, len: usize) -> exn::Result<Vec
     Ok(Vector::new_constant(value.clone(), len))
 }
 
-fn copy_try_rows(
-    values: &Vector,
-    rows: &[u32],
-    out: &mut [ScalarValue],
-    out_guard: &mut EvalScratchGuard,
-) -> exn::Result<(), ExecError> {
-    for (i, &row) in rows.iter().enumerate() {
-        // Peel dictionaries without cloning constant payloads. NULL
-        // rows already have a typed placeholder in the recovery buffer.
-        let Some(decoded) = values.decoded_row(i) else {
-            continue;
-        };
-        let bytes = match decoded {
-            goose_vector::DecodedRow::Constant(sv) => match sv {
-                ScalarValue::Utf8(s) => s.len(),
-                ScalarValue::Binary(b) => b.len(),
-                ScalarValue::Variant(v) => v.as_bytes().len(),
-                _ => 0,
-            },
-            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, index) => {
-                views[index].len as usize
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, index) => {
-                views[index].0.len as usize
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, .. }, index) => {
-                slices[index].len as usize
-            }
-            goose_vector::DecodedRow::Flat(_, _) => 0,
-        };
-        out_guard
-            .try_reserve_additional(bytes)
-            .map_err(ExecError::from_vector)?;
-        out[row as usize] = match decoded {
-            goose_vector::DecodedRow::Flat(flat, index) => flat.get_scalar(index),
-            goose_vector::DecodedRow::Constant(sv) => sv.clone(),
-        };
+struct TryRecovery {
+    parts: Vec<Vector>,
+    order: Vec<u32>,
+    written: u32,
+}
+
+impl TryRecovery {
+    fn new(num_rows: usize) -> Self {
+        Self {
+            parts: Vec::new(),
+            order: vec![u32::MAX; num_rows],
+            written: 0,
+        }
     }
-    Ok(())
+
+    fn push(&mut self, rows: &[u32], values: Vector) {
+        for &row in rows {
+            self.order[row as usize] = self.written;
+            self.written += 1;
+        }
+        self.parts.push(values);
+    }
+
+    fn finish(mut self, ty: &DataType) -> exn::Result<Vector, ExecError> {
+        let n = self.order.len();
+        if self.parts.is_empty() {
+            return Ok(Vector::new_null(ty.clone(), n));
+        }
+        if self.parts.len() == 1 && self.written as usize == n {
+            return Ok(self.parts.pop().unwrap());
+        }
+        if self.written as usize != n {
+            self.parts.push(Vector::new_null(ty.clone(), 1));
+            for slot in &mut self.order {
+                if *slot == u32::MAX {
+                    *slot = self.written;
+                }
+            }
+        }
+        case::assemble_case(ty, &self.parts, &self.order)
+    }
 }
 
 pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
@@ -618,32 +620,32 @@ impl DagBlock {
             other => return other,
         }
         let active_len = active.map_or(n, SelectivityVector::active_count);
-        let mut out_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+        let mut out_guard = EvalScratchGuard::default();
         let workspace = active_len
             .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(n.saturating_mul(std::mem::size_of::<ScalarValue>()));
+            .saturating_add(n.saturating_mul(std::mem::size_of::<u32>()));
         out_guard
             .try_reserve_total(workspace)
             .map_err(ExecError::from_vector)?;
         let rows = active.unwrap_or(&SelectivityVector::all(n)).to_indices();
-        let mut out = vec![ScalarValue::Null(ty.clone()); n];
+        let mut recovery = TryRecovery::new(n);
         self.recover(
             frame,
+            ty,
             &rows,
-            &mut out,
-            &mut out_guard,
+            &mut recovery,
             QueryDeadline::current(),
             rows.len() == n,
         )?;
-        Vector::from_scalars(ty, &out).map_err(ExecError::from_vector)
+        recovery.finish(ty)
     }
 
     fn recover(
         &self,
         frame: Frame<'_>,
+        ty: &DataType,
         rows: &[u32],
-        out: &mut [ScalarValue],
-        out_guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+        recovery: &mut TryRecovery,
         deadline: QueryDeadline,
         known_failed: bool,
     ) -> exn::Result<(), ExecError> {
@@ -654,10 +656,12 @@ impl DagBlock {
             let mark = goose_vector::eval_memory::held_bytes();
             match self.on_rows(frame, rows) {
                 Ok(values) => {
-                    copy_try_rows(&values, rows, out, out_guard)?;
-                    drop(values);
-                    let now = goose_vector::eval_memory::held_bytes();
-                    goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
+                    let values = if values.data_type() == *ty {
+                        values
+                    } else {
+                        goose_function::cast_vector(&values, ty).map_err(ExecError::from_vector)?
+                    };
+                    recovery.push(rows, values);
                     return Ok(());
                 }
                 Err(err) if err.code.is_try_recoverable() => {
@@ -669,8 +673,8 @@ impl DagBlock {
         }
         if rows.len() > 1 {
             let (left, right) = rows.split_at(rows.len() / 2);
-            self.recover(frame, left, out, out_guard, deadline, false)?;
-            self.recover(frame, right, out, out_guard, deadline, false)?;
+            self.recover(frame, ty, left, recovery, deadline, false)?;
+            self.recover(frame, ty, right, recovery, deadline, false)?;
         }
         Ok(())
     }

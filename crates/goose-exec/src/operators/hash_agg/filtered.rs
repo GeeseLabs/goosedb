@@ -350,18 +350,6 @@ fn is_cached_infallible(expr: &Expr, batch: &RowVector, cache: &[(&Expr, Vector)
     }
 }
 
-fn same_physical_scalar(a: &ScalarValue, b: &ScalarValue) -> bool {
-    match (a, b) {
-        (ScalarValue::Float32(x), ScalarValue::Float32(y)) => x.to_bits() == y.to_bits(),
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
-        (ScalarValue::Decimal128(x, p1, s1), ScalarValue::Decimal128(y, p2, s2)) => {
-            x == y && p1 == p2 && s1 == s2
-        }
-        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => x.as_bytes() == y.as_bytes(),
-        _ => a == b,
-    }
-}
-
 #[stacksafe::stacksafe]
 fn collect_expr_nodes<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     out.push(expr);
@@ -383,7 +371,7 @@ fn same_physical_expr(left: &Expr, right: &Expr) -> bool {
         && left_nodes.into_iter().zip(right_nodes).all(|(l, r)| {
             l.get_type() == r.get_type()
                 && match (l, r) {
-                    (Expr::Literal(a), Expr::Literal(b)) => same_physical_scalar(a, b),
+                    (Expr::Literal(a), Expr::Literal(b)) => a.structural_eq(b),
                     (
                         Expr::Column {
                             id: li,
