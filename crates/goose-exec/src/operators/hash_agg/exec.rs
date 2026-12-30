@@ -653,7 +653,7 @@ impl HashAggExec {
             num_partitions: num_partitions.max(1).next_power_of_two(),
             key_types,
             metrics,
-            host: goose_ir::GlobalContext::current(),
+            host: crate::memory_pool::MemoryPool::resolve_host(None),
             fast_paths: FastPathSwitches::default(),
             perfect: PerfectConfig::default(),
         })

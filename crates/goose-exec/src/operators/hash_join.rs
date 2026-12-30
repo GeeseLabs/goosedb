@@ -60,10 +60,7 @@ pub fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     if let Some(limit) = pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         return (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024);
     }
-    match pool.and_then(|p| p.host()) {
-        Some(host) => rf_memory_budget_for_host(pool, host),
-        None => rf_memory_budget_for_host(pool, &goose_ir::GlobalContext::current()),
-    }
+    rf_memory_budget_for_host(pool, &MemoryPool::resolve_host(pool))
 }
 
 pub(crate) fn rf_memory_budget_for_host(
@@ -90,10 +87,7 @@ pub fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     if let Some(p) = pool.filter(|p| p.is_bounded()) {
         return p.available_bytes() / 2;
     }
-    match pool.and_then(|p| p.host()) {
-        Some(host) => direct_memory_budget_for_host(pool, host),
-        None => direct_memory_budget_for_host(pool, &goose_ir::GlobalContext::current()),
-    }
+    direct_memory_budget_for_host(pool, &MemoryPool::resolve_host(pool))
 }
 
 pub(crate) fn direct_memory_budget_for_host(

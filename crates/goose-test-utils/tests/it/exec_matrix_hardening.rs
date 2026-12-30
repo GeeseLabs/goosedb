@@ -408,9 +408,10 @@ fn salted_bloom_and_two_level_grace_agree() {
             spill_runtime: runtime.clone(),
         };
         let tight = MemoryPool::new(480 << 10);
+        let host = goose_ir::GlobalContext::current();
         let params = spill::GraceJoinParams {
             plan: &source,
-            host: goose_ir::GlobalContext::current(),
+            host: Arc::clone(&host),
             batch_size: 256,
             drivers: 1,
             memory_pool: Some(tight.clone()),
@@ -419,7 +420,7 @@ fn salted_bloom_and_two_level_grace_agree() {
             fast_paths: &FastPathSwitches::default(),
         };
         let mut actual = Vec::new();
-        spill::reset_level2_in_memory_join_count();
+        spill::reset_level2_in_memory_join_count(&host);
         spill::execute_single_partition(
             Some(write(&build, "build")),
             Some(write(&probe, "probe")),
@@ -432,7 +433,7 @@ fn salted_bloom_and_two_level_grace_agree() {
             },
         )
         .unwrap();
-        assert!(spill::level2_in_memory_join_count() > 1);
+        assert!(spill::level2_in_memory_join_count(&host) > 1);
         actual.sort();
         assert_eq!(actual, expected);
         check_pool(&tight);

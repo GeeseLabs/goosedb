@@ -135,8 +135,12 @@ impl ExecGlobalContext {
         }
     }
 
+    pub fn of(host: &GlobalContext) -> Arc<Self> {
+        host.service_or_init(Self::for_host)
+    }
+
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().service_or_init(Self::for_host)
+        Self::of(&GlobalContext::current())
     }
 
     pub fn with_morsel_threads(threads: usize) -> Self {

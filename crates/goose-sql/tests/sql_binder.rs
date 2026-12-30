@@ -2622,3 +2622,84 @@ fn null_predicates_having_without_group_by_and_volatile_tuple_in_bind_soundly() 
         "expected single RANDOM() node in bound tuple NOT IN, got {random_calls}"
     );
 }
+
+#[test]
+fn explicit_statement_clock_hook_and_binder_override_bypass_ambient_context() {
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+
+    struct ClockCatalog {
+        clock: SystemTime,
+    }
+
+    impl SchemaProvider for ClockCatalog {
+        fn table_schema(&self, _name: &str) -> Option<Schema> {
+            None
+        }
+
+        fn statement_time(&self) -> SystemTime {
+            self.clock
+        }
+    }
+
+    let provider_ts_secs = 1_700_000_000u64;
+    let catalog = ClockCatalog {
+        clock: UNIX_EPOCH + Duration::from_secs(provider_ts_secs),
+    };
+
+    // 1. Provider-supplied statement_time() binds CURRENT_TIMESTAMP without ambient context and
+    //    leaves evaluated_statement_clock() false when no clock function is used.
+    let mut binder = SqlBinder::new(&catalog);
+    binder.sql_to_statement("SELECT 1").unwrap();
+    assert!(!binder.evaluated_statement_clock());
+
+    let SqlStatement::Query(plan) = binder
+        .sql_to_statement("SELECT CURRENT_TIMESTAMP, NOW()")
+        .unwrap()
+    else {
+        panic!("expected query");
+    };
+    assert!(binder.evaluated_statement_clock());
+    let mut found_micros = Vec::new();
+    plan.any_expr(&mut |e| {
+        if let Expr::Literal(ScalarValue::TimestampMicros(us)) = e {
+            found_micros.push(*us);
+        }
+        false
+    });
+    assert_eq!(
+        found_micros,
+        vec![
+            (provider_ts_secs as i64) * 1_000_000,
+            (provider_ts_secs as i64) * 1_000_000,
+        ]
+    );
+
+    // 2. SqlBinder::with_statement_time() overrides the provider clock while preserving
+    //    evaluated_statement_clock() tracking.
+    let override_secs = 1_800_000_000u64;
+    let mut override_binder = SqlBinder::new(&catalog)
+        .with_statement_time(UNIX_EPOCH + Duration::from_secs(override_secs));
+    override_binder.sql_to_statement("SELECT 42").unwrap();
+    assert!(!override_binder.evaluated_statement_clock());
+
+    let SqlStatement::Query(override_plan) = override_binder
+        .sql_to_statement("SELECT CURRENT_TIMESTAMP")
+        .unwrap()
+    else {
+        panic!("expected query");
+    };
+    assert!(override_binder.evaluated_statement_clock());
+    let mut override_micros = Vec::new();
+    override_plan.any_expr(&mut |e| {
+        if let Expr::Literal(ScalarValue::TimestampMicros(us)) = e {
+            override_micros.push(*us);
+        }
+        false
+    });
+    assert_eq!(override_micros, vec![(override_secs as i64) * 1_000_000]);
+}

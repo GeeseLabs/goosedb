@@ -192,15 +192,15 @@ fn ensure_subquery_spill_supported(params: &GraceJoinParams<'_>) -> exn::Result<
 }
 
 #[cfg(feature = "test-utils")]
-pub fn reset_level2_in_memory_join_count() {
-    crate::ExecGlobalContext::current()
+pub fn reset_level2_in_memory_join_count(host: &goose_ir::GlobalContext) {
+    crate::ExecGlobalContext::of(host)
         .level2_in_memory_joins
         .store(0, Ordering::SeqCst);
 }
 
 #[cfg(feature = "test-utils")]
-pub fn level2_in_memory_join_count() -> usize {
-    crate::ExecGlobalContext::current()
+pub fn level2_in_memory_join_count(host: &goose_ir::GlobalContext) -> usize {
+    crate::ExecGlobalContext::of(host)
         .level2_in_memory_joins
         .load(Ordering::SeqCst)
 }
@@ -452,11 +452,7 @@ impl GraceSource {
         ctx: &GracePartitionContext<'a>,
         drivers: usize,
     ) -> GraceJoinParams<'a> {
-        let host = ctx
-            .memory_pool
-            .as_ref()
-            .and_then(|p| p.host().cloned())
-            .unwrap_or_else(goose_ir::GlobalContext::current);
+        let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
         GraceJoinParams {
             plan: self,
             host,
