@@ -22,16 +22,16 @@ use std::sync::atomic::Ordering;
 
 use asyncband::event::ManualResetEvent;
 
-use super::connection::ConnectCancel;
-use super::connection::Connection;
-use super::connection::connection_catalog_names;
-use super::local::LocalSql;
-use super::local::is_read_only_sql_verb;
-use super::spawn_blocking_in_context;
 use crate::client;
 use crate::error::CliError;
 use crate::output::QueryOutput;
 use crate::repl;
+use crate::sql::connection::ConnectCancel;
+use crate::sql::connection::Connection;
+use crate::sql::connection::connection_catalog_names;
+use crate::sql::local::LocalSql;
+use crate::sql::local::is_read_only_sql_verb;
+use crate::sql::spawn_blocking_in_context;
 use crate::tui::TuiStartupMode;
 use crate::tui::ai::ActiveAiChild;
 use crate::tui::ai::active_catalog_from_label;
@@ -625,7 +625,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
     }
 }
 
-pub(super) fn run_interactive_repl(
+pub(crate) fn run_interactive_repl(
     connection: Connection,
     connection_label: &str,
     settings: repl::ReplSettings,
@@ -638,7 +638,7 @@ pub(super) fn run_interactive_repl(
     )
 }
 
-pub(super) fn run_interactive_repl_with_startup(
+pub(crate) fn run_interactive_repl_with_startup(
     connection: Connection,
     connection_label: &str,
     settings: repl::ReplSettings,

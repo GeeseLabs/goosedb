@@ -22,14 +22,14 @@ use std::sync::atomic::Ordering;
 use asyncband::event::ManualResetEvent;
 use goose_dataframe::Database;
 
-use super::local::LocalSql;
 use crate::client;
 use crate::config;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
+use crate::sql::local::LocalSql;
 
-pub(super) enum ConnectCancel<'a> {
+pub(crate) enum ConnectCancel<'a> {
     Interrupt(&'a mut repl::Interrupt),
     Flag {
         flag: &'a AtomicBool,
@@ -58,13 +58,13 @@ impl ConnectCancel<'_> {
     }
 }
 
-pub(super) enum Connection {
+pub(crate) enum Connection {
     Local { sql: Arc<LocalSql>, label: String },
     Remote(Box<client::RemoteCatalogCache>),
 }
 
 impl Connection {
-    pub(super) fn local(sql: Arc<LocalSql>, warehouse: Option<&str>) -> Self {
+    pub(crate) fn local(sql: Arc<LocalSql>, warehouse: Option<&str>) -> Self {
         let redacted = warehouse
             .filter(|v| !matches!(*v, "" | ":memory:"))
             .map(goose_io::redact_uri)
@@ -79,14 +79,14 @@ impl Connection {
         }
     }
 
-    pub(super) fn remote(sql: client::Remote) -> Self {
+    pub(crate) fn remote(sql: client::Remote) -> Self {
         Self::Remote(Box::new(client::RemoteCatalogCache::new(
             sql,
             &tokio::runtime::Handle::current(),
         )))
     }
 
-    pub(super) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let (label, db) = match self {
             Self::Local { sql, label } => {
                 let active = sql.session.current_catalog().map(|cat| {
@@ -111,14 +111,14 @@ impl Connection {
             .collect()
     }
 
-    pub(super) fn catalog(&self) -> repl::CatalogSnapshot {
+    pub(crate) fn catalog(&self) -> repl::CatalogSnapshot {
         match self {
             Self::Local { sql, .. } => sql.catalog_snapshot(),
             Self::Remote(cache) => cache.snapshot(),
         }
     }
 
-    pub(super) fn open(args: &str, mut cancel: ConnectCancel<'_>) -> exn::Result<Self, CliError> {
+    pub(crate) fn open(args: &str, mut cancel: ConnectCancel<'_>) -> exn::Result<Self, CliError> {
         let words = connection_words(args)?;
         let (target, flags) = words
             .split_first()
@@ -181,7 +181,7 @@ impl Connection {
         Ok(Self::local(LocalSql::new(&db)?, Some(target)))
     }
 
-    pub(super) fn execute(
+    pub(crate) fn execute(
         &mut self,
         text: &str,
         mode: &repl::ReplSettings,
@@ -274,7 +274,7 @@ pub(crate) fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError
     Ok(words)
 }
 
-pub(super) fn connection_catalog_names(connection: &Connection) -> Vec<String> {
+pub(crate) fn connection_catalog_names(connection: &Connection) -> Vec<String> {
     let workspace = match connection {
         Connection::Local { sql, .. } => sql.session.workspace(),
         Connection::Remote(cache) => cache.remote.workspace().clone(),

@@ -14,7 +14,7 @@
 
 //! Managed local Flock static worker supervision and physical resource profile resolution.
 
-mod managed;
+pub(crate) mod managed;
 pub(crate) mod profile;
 
 use std::collections::BTreeMap;

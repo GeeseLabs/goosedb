@@ -26,10 +26,10 @@ use ratatui::widgets::Block;
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::FocusPane;
-use super::Modal;
-use super::StatusKind;
-use super::WorkbenchApp;
+use crate::tui::app::FocusPane;
+use crate::tui::app::Modal;
+use crate::tui::app::StatusKind;
+use crate::tui::app::WorkbenchApp;
 use crate::tui::editor::ComposerRenderCtx;
 use crate::tui::editor::format_prompt;
 use crate::tui::modals;

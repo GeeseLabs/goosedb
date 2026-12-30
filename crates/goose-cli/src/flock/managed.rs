@@ -38,10 +38,6 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::LocalWorkers;
-use super::profile::LocalFlockSpec;
-use super::profile::NodeLimits;
-use super::profile::show_profiles;
 use crate::cli::FlockCommand;
 use crate::cli::TableJsonFormat;
 use crate::client::Remote;
@@ -50,6 +46,10 @@ use crate::config::ByteSize;
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 use crate::execution_log::ConsoleLog;
+use crate::flock::LocalWorkers;
+use crate::flock::profile::LocalFlockSpec;
+use crate::flock::profile::NodeLimits;
+use crate::flock::profile::show_profiles;
 use crate::output::stdout_line;
 use crate::platform::ShutdownSignal;
 

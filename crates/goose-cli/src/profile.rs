@@ -19,7 +19,7 @@ pub(crate) mod memory;
 pub(crate) mod recorder;
 pub(crate) mod samples;
 pub(crate) mod scheduler;
-mod sys;
+pub(crate) mod sys;
 
 #[cfg(feature = "test-utils")]
 use std::io;
@@ -29,13 +29,13 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-pub(super) use recorder::capture_id;
-pub(super) use recorder::finish;
-pub(super) use recorder::start;
+pub(crate) use recorder::capture_id;
+pub(crate) use recorder::finish;
+pub(crate) use recorder::start;
 
 const CAPTURE_DIR: &str = "GOOSE_PROFILE_CAPTURE_DIR";
 
-pub(super) fn capture_path() -> Option<PathBuf> {
+pub(crate) fn capture_path() -> Option<PathBuf> {
     goose_ir::GlobalContext::current()
         .env_var_os(CAPTURE_DIR)
         .map(PathBuf::from)

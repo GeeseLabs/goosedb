@@ -19,7 +19,7 @@ use std::path::Path;
 
 use toml::de::DeTable;
 
-use super::ServerConfigFile;
+use crate::config::ServerConfigFile;
 use crate::error::CliError;
 
 pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigFile), CliError> {
@@ -167,7 +167,7 @@ pub fn diagnostic(text: &str, path: &Path, offset: usize, key: &str, reason: &st
     ))
 }
 
-pub(super) fn field_location(text: &str, path: &Path, section: &str, field: &str) -> String {
+pub(crate) fn field_location(text: &str, path: &Path, section: &str, field: &str) -> String {
     let offset = DeTable::parse(text)
         .ok()
         .and_then(|table| {

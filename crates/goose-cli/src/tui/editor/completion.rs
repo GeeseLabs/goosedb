@@ -27,7 +27,6 @@ use ratatui::widgets::List;
 use ratatui::widgets::ListItem;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::SqlEditor;
 use crate::repl::CatalogSnapshot;
 use crate::repl::complete::Completion;
 use crate::repl::complete::CompletionKind;
@@ -37,6 +36,7 @@ use crate::repl::complete::complete_sql;
 use crate::repl::complete::completion_scope;
 use crate::repl::complete::is_path_completion_context;
 use crate::repl::complete::should_auto_trigger_scope_completion;
+use crate::tui::editor::SqlEditor;
 use crate::tui::theme::Theme;
 use crate::tui::theme::truncate_ellipsis;
 
@@ -251,7 +251,7 @@ impl SqlEditor {
 }
 
 /// Renders a compact completion drawer floating directly above the composer.
-pub(super) fn render_completion_menu(
+pub(crate) fn render_completion_menu(
     frame: &mut Frame<'_>,
     composer_area: Rect,
     popup: &CompletionPopup,

@@ -20,7 +20,7 @@ use std::io::Write;
 use goose_control::ProfileNodeDto;
 use goose_ir::display::TreePrefix;
 
-pub(super) fn print_adaptive_encode_report(
+pub(crate) fn print_adaptive_encode_report(
     rep: &goose_io::ParquetEncodeReport,
     out: &mut dyn Write,
 ) -> io::Result<()> {
@@ -53,7 +53,7 @@ pub(super) fn print_adaptive_encode_report(
     Ok(())
 }
 
-pub(super) fn print_profile_node(
+pub(crate) fn print_profile_node(
     node: &ProfileNodeDto,
     pad: TreePrefix,
     out: &mut dyn Write,

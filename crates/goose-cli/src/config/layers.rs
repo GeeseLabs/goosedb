@@ -22,10 +22,10 @@ use goose_ir::GlobalContext;
 use toml::Table;
 use toml::Value;
 
-use super::ServerConfigFile;
-use super::non_empty_env;
-use super::resolve_config_path;
 use crate::cli::ConfigFiles;
+use crate::config::ServerConfigFile;
+use crate::config::non_empty_env;
+use crate::config::resolve_config_path;
 use crate::error::CliError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +58,7 @@ impl Settings {
     pub fn load(flags: &ConfigFiles, server: bool) -> exn::Result<Self, CliError> {
         let mut paths = Vec::new();
         let disabled = flags.no_config
-            || super::parse_bool_env(
+            || crate::config::parse_bool_env(
                 "GOOSE_NO_CONFIG",
                 false,
                 "GOOSE_NO_CONFIG must be 0, 1, false or true",
@@ -108,7 +108,7 @@ impl Settings {
                     path.display()
                 ))),
             };
-            let (mut table, _parsed) = super::diagnostic::parse(&text, &path)?;
+            let (mut table, _parsed) = crate::config::diagnostic::parse(&text, &path)?;
             let base = path.parent().unwrap_or(Path::new("."));
             for (section, fields) in &mut table {
                 let fields = fields.as_table_mut().ok_or_else(|| {
@@ -119,7 +119,7 @@ impl Settings {
                     if section == "auth" && matches!(name.as_str(), "token" | "token_file") {
                         auth_locations.insert(
                             name.clone(),
-                            super::diagnostic::field_location(&text, &path, section, name),
+                            crate::config::diagnostic::field_location(&text, &path, section, name),
                         );
                     }
                     if (section == "auth"

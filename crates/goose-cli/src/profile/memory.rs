@@ -31,13 +31,13 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
-pub(super) const ENABLE_ENV: &str = "GOOSE_PROFILE_MEMORY";
-pub(super) const INTERVAL_MS_ENV: &str = "GOOSE_PROFILE_MEMORY_INTERVAL_MS";
-pub(super) const DEFAULT_INTERVAL_MS: u64 = 15;
+pub(crate) const ENABLE_ENV: &str = "GOOSE_PROFILE_MEMORY";
+pub(crate) const INTERVAL_MS_ENV: &str = "GOOSE_PROFILE_MEMORY_INTERVAL_MS";
+pub(crate) const DEFAULT_INTERVAL_MS: u64 = 15;
 const MIN_INTERVAL_MS: u64 = 5;
 const MAX_INTERVAL_MS: u64 = 1_000;
 const MAX_SAMPLES: usize = 100_000;
-pub(super) const HEAP_PEAK_FILENAME: &str = "heap-peak.prof";
+pub(crate) const HEAP_PEAK_FILENAME: &str = "heap-peak.prof";
 #[cfg(all(
     feature = "jemalloc-profiling",
     target_os = "linux",
@@ -54,43 +54,43 @@ const HEAP_DUMP_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const HEAP_DUMP_COOLDOWN_NS: u64 = 100_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) struct HeapDumpInfo {
-    pub(super) file: String,
-    pub(super) t_ns: u64,
+pub(crate) struct HeapDumpInfo {
+    pub(crate) file: String,
+    pub(crate) t_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allocated_bytes: Option<u64>,
+    pub(crate) allocated_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) resident_bytes: Option<u64>,
+    pub(crate) resident_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) rss_bytes: Option<u64>,
+    pub(crate) rss_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) struct MemorySample {
-    pub(super) t_ns: u64,
+pub(crate) struct MemorySample {
+    pub(crate) t_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) rss_bytes: Option<u64>,
+    pub(crate) rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allocated_bytes: Option<u64>,
+    pub(crate) allocated_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) active_bytes: Option<u64>,
+    pub(crate) active_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) resident_bytes: Option<u64>,
+    pub(crate) resident_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) retained_bytes: Option<u64>,
+    pub(crate) retained_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) mapped_bytes: Option<u64>,
+    pub(crate) mapped_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MemoryCapture {
-    pub(super) pid: u64,
-    pub(super) interval_ms: u64,
+    pub(crate) pid: u64,
+    pub(crate) interval_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) vm_hwm_bytes: Option<u64>,
+    pub(crate) vm_hwm_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) heap_dump: Option<HeapDumpInfo>,
-    pub(super) samples: Vec<MemorySample>,
+    pub(crate) heap_dump: Option<HeapDumpInfo>,
+    pub(crate) samples: Vec<MemorySample>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,7 +154,7 @@ impl Sampler {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_INTERVAL_MS)
             .clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
-        let capture_dir = super::capture_path();
+        let capture_dir = crate::profile::capture_path();
         let prof_enabled = prof_enable();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
@@ -212,7 +212,7 @@ impl Sampler {
         }))
     }
 
-    pub(super) fn finish(mut self, dir: &Path) -> io::Result<()> {
+    pub(crate) fn finish(mut self, dir: &Path) -> io::Result<()> {
         let (lock, cvar) = &*self.stop;
         {
             let mut stopped = lock.lock();
@@ -315,7 +315,7 @@ fn read_vm_hwm_bytes() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_rss_bytes() -> Option<u64> {
-    super::sys::proc_rusage_v4().map(|usage| usage.ri_phys_footprint)
+    crate::profile::sys::proc_rusage_v4().map(|usage| usage.ri_phys_footprint)
 }
 
 #[cfg(target_os = "macos")]

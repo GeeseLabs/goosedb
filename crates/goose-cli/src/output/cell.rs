@@ -25,14 +25,14 @@ use goose_vector::Vector;
 use unicode_width::UnicodeWidthChar as _;
 use unicode_width::UnicodeWidthStr as _;
 
-pub(super) enum Cell<'a> {
+pub(crate) enum Cell<'a> {
     Value(ScalarValue),
     Text(&'a str),
     Variant(VariantRef<'a>),
     Null,
 }
 
-pub(super) fn cell(vector: &Vector, row: usize) -> Cell<'_> {
+pub(crate) fn cell(vector: &Vector, row: usize) -> Cell<'_> {
     match vector.decoded_row(row) {
         None => Cell::Null,
         Some(goose_vector::DecodedRow::Constant(value)) => match value {
@@ -51,7 +51,7 @@ pub(super) fn cell(vector: &Vector, row: usize) -> Cell<'_> {
     }
 }
 
-pub(super) fn rows(batch: &RowVector) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn rows(batch: &RowVector) -> impl Iterator<Item = usize> + '_ {
     (0..batch.num_rows).filter(|&row| {
         batch
             .selection
@@ -60,7 +60,7 @@ pub(super) fn rows(batch: &RowVector) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-pub(super) fn format_number_or_date(value: &ScalarValue, scratch: &mut String) {
+pub(crate) fn format_number_or_date(value: &ScalarValue, scratch: &mut String) {
     match value {
         ScalarValue::Date32(days) => {
             let (year, month, day) = goose_ir::civil_from_days(*days);
@@ -84,7 +84,7 @@ pub(super) fn format_number_or_date(value: &ScalarValue, scratch: &mut String) {
     }
 }
 
-pub(super) fn cell_text<'a>(value: Cell<'a>, scratch: &'a mut String, null: &'a str) -> &'a str {
+pub(crate) fn cell_text<'a>(value: Cell<'a>, scratch: &'a mut String, null: &'a str) -> &'a str {
     scratch.clear();
     match value {
         Cell::Text(text) => text,
@@ -100,7 +100,7 @@ pub(super) fn cell_text<'a>(value: Cell<'a>, scratch: &'a mut String, null: &'a 
     }
 }
 
-pub(super) fn cell_text_human<'a>(
+pub(crate) fn cell_text_human<'a>(
     value: Cell<'a>,
     scratch: &'a mut String,
     null: &'a str,
@@ -125,9 +125,9 @@ pub(super) fn cell_text_human<'a>(
 }
 
 pub struct OutputColumn {
-    pub(super) name: String,
-    pub(super) label: String,
-    pub(super) numeric: bool,
+    pub(crate) name: String,
+    pub(crate) label: String,
+    pub(crate) numeric: bool,
 }
 
 impl OutputColumn {
@@ -150,7 +150,7 @@ impl OutputColumn {
     }
 }
 
-pub(super) fn display_text(text: &str, markdown: bool) -> Cow<'_, str> {
+pub(crate) fn display_text(text: &str, markdown: bool) -> Cow<'_, str> {
     if !text
         .chars()
         .any(|ch| ch.is_control() || (markdown && matches!(ch, '|' | '\\')))

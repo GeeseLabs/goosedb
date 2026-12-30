@@ -26,11 +26,11 @@ use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
-use super::spawn_blocking_in_context;
 use crate::client;
 use crate::error::CliError;
 use crate::output::QueryOutput;
 use crate::repl;
+use crate::sql::spawn_blocking_in_context;
 use crate::workspace;
 
 const CATALOG_CACHE_TTL_NS: u64 = 30_000_000_000;
@@ -101,7 +101,7 @@ impl LocalSql {
         }))
     }
 
-    pub(super) async fn remote_async(
+    pub(crate) async fn remote_async(
         &self,
         sql: &str,
     ) -> exn::Result<Option<(client::Remote, String)>, CliError> {
@@ -132,7 +132,7 @@ impl LocalSql {
         Ok(Some((remote, prepared_sql)))
     }
 
-    pub(super) fn remote(
+    pub(crate) fn remote(
         &self,
         sql: &str,
     ) -> exn::Result<Option<(client::Remote, String)>, CliError> {
@@ -219,7 +219,7 @@ impl LocalSql {
         })
     }
 
-    pub(super) fn execute_interruptible(
+    pub(crate) fn execute_interruptible(
         self: &Arc<Self>,
         sql: &str,
         mode: &repl::ReplSettings,
@@ -289,7 +289,7 @@ impl LocalSql {
         Ok(handled)
     }
 
-    pub(super) fn invalidate_catalog(&self) {
+    pub(crate) fn invalidate_catalog(&self) {
         self.catalog.lock().take();
     }
 

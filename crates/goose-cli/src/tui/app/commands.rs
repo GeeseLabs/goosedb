@@ -14,13 +14,6 @@
 
 //! Converged meta-command execution, `.read` script queue, and SQL submission for the TUI.
 
-use super::BackendRequest;
-use super::FocusPane;
-use super::InspectorTab;
-use super::Modal;
-use super::ScriptQueueItem;
-use super::StatusKind;
-use super::WorkbenchApp;
 use crate::output::GridCellKind;
 use crate::repl::MAX_READ_DEPTH;
 use crate::repl::MetaPlan;
@@ -31,6 +24,13 @@ use crate::repl::registry;
 use crate::repl::registry::CommandId;
 use crate::repl::split_script_entries;
 use crate::tui::ai;
+use crate::tui::app::BackendRequest;
+use crate::tui::app::FocusPane;
+use crate::tui::app::InspectorTab;
+use crate::tui::app::Modal;
+use crate::tui::app::ScriptQueueItem;
+use crate::tui::app::StatusKind;
+use crate::tui::app::WorkbenchApp;
 use crate::tui::explore::DEFAULT_GROUP_COUNT_LIMIT;
 use crate::tui::explore::FILTER_OPS;
 use crate::tui::explore::FilterOp;
@@ -399,7 +399,7 @@ impl WorkbenchApp {
         }
     }
 
-    pub(super) fn dispatch_sql(
+    pub(crate) fn dispatch_sql(
         &mut self,
         sql: &str,
         table_pattern: Option<String>,
@@ -421,7 +421,7 @@ impl WorkbenchApp {
         );
     }
 
-    pub(super) fn pump_script_queue(&mut self, now_ns: u64) {
+    pub(crate) fn pump_script_queue(&mut self, now_ns: u64) {
         while !self.has_inflight_request() && !self.should_quit {
             let Some(item) = self.script_queue.pop_front() else {
                 self.clear_script_state();
@@ -543,7 +543,7 @@ impl WorkbenchApp {
         true
     }
 
-    pub(super) fn open_column_filter_modal(&mut self) -> bool {
+    pub(crate) fn open_column_filter_modal(&mut self) -> bool {
         if !self.ensure_explorable_stage(false) {
             return false;
         }
@@ -573,7 +573,7 @@ impl WorkbenchApp {
         true
     }
 
-    pub(super) fn apply_column_filter(
+    pub(crate) fn apply_column_filter(
         &mut self,
         column: String,
         kind: GridCellKind,
@@ -597,7 +597,7 @@ impl WorkbenchApp {
         Ok(())
     }
 
-    pub(super) fn explore_quick_match(&mut self, now_ns: u64) {
+    pub(crate) fn explore_quick_match(&mut self, now_ns: u64) {
         if !self.ensure_explorable_stage(false) {
             return;
         }
@@ -613,7 +613,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_cycle_sort(&mut self, col_idx: usize, now_ns: u64) {
+    pub(crate) fn explore_cycle_sort(&mut self, col_idx: usize, now_ns: u64) {
         if !self.ensure_explorable_stage(false) {
             return;
         }
@@ -627,7 +627,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_group_count(&mut self, now_ns: u64) {
+    pub(crate) fn explore_group_count(&mut self, now_ns: u64) {
         if !self.ensure_explorable_stage(false) {
             return;
         }
@@ -640,7 +640,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_cycle_nulls(&mut self, now_ns: u64) {
+    pub(crate) fn explore_cycle_nulls(&mut self, now_ns: u64) {
         if !self.ensure_explorable_stage(false) {
             return;
         }
@@ -652,7 +652,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_toggle_summarize(&mut self, now_ns: u64) {
+    pub(crate) fn explore_toggle_summarize(&mut self, now_ns: u64) {
         if !self.ensure_explorable_stage(true) {
             return;
         }
@@ -661,7 +661,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_undo(&mut self, now_ns: u64) {
+    pub(crate) fn explore_undo(&mut self, now_ns: u64) {
         if self.has_inflight_request() {
             self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
             return;
@@ -674,7 +674,7 @@ impl WorkbenchApp {
         self.dispatch_explore_step(prev, now_ns);
     }
 
-    pub(super) fn explore_edit_sql(&mut self) {
+    pub(crate) fn explore_edit_sql(&mut self) {
         let sql = self
             .explore
             .compile_sql()

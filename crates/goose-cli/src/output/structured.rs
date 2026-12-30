@@ -22,14 +22,14 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
-use super::RenderOptions;
-use super::cell::Cell;
-use super::cell::cell;
-use super::cell::cell_text;
-use super::cell::format_number_or_date;
-use super::cell::rows;
-use super::validate_batch_widths;
 use crate::cli::OutputFormat;
+use crate::output::RenderOptions;
+use crate::output::cell::Cell;
+use crate::output::cell::cell;
+use crate::output::cell::cell_text;
+use crate::output::cell::format_number_or_date;
+use crate::output::cell::rows;
+use crate::output::validate_batch_widths;
 
 fn write_csv_cell(out: &mut dyn Write, s: &str) -> io::Result<()> {
     if !s.is_empty() && !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n')) {
@@ -73,7 +73,7 @@ fn delimiter(format: OutputFormat) -> &'static [u8] {
     }
 }
 
-pub(super) fn print_delimited(
+pub(crate) fn print_delimited(
     out: &mut dyn Write,
     schema: &Schema,
     batches: &[RowVector],

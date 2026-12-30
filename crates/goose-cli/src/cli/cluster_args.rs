@@ -22,14 +22,14 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::ConfigFiles;
-use super::ConnectionArgs;
-use super::ExecutionArgs;
-use super::ObjectCacheArgs;
-use super::OutputFormat;
-use super::ShuffleCompressionArg;
-use super::ShuffleModeArg;
-use super::TableJsonFormat;
+use crate::cli::ConfigFiles;
+use crate::cli::ConnectionArgs;
+use crate::cli::ExecutionArgs;
+use crate::cli::ObjectCacheArgs;
+use crate::cli::OutputFormat;
+use crate::cli::ShuffleCompressionArg;
+use crate::cli::ShuffleModeArg;
+use crate::cli::TableJsonFormat;
 use crate::config::ByteSize;
 use crate::config::DurationSecs;
 

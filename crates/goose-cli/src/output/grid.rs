@@ -19,14 +19,14 @@ use std::borrow::Cow;
 use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 
-use super::QueryOutput;
-use super::RenderOptions;
-use super::cell::Cell;
-use super::cell::OutputColumn;
-use super::cell::cell;
-use super::cell::cell_text_human;
-use super::cell::rows;
-use super::filter_tables;
+use crate::output::QueryOutput;
+use crate::output::RenderOptions;
+use crate::output::cell::Cell;
+use crate::output::cell::OutputColumn;
+use crate::output::cell::cell;
+use crate::output::cell::cell_text_human;
+use crate::output::cell::rows;
+use crate::output::filter_tables;
 
 pub(crate) struct PreviewGrid {
     pub(crate) columns: Vec<GridColumn>,

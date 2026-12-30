@@ -54,7 +54,7 @@ fn perf_origin(data: &Path) -> io::Result<f64> {
 
 /// Parses a `samply import` PID/TID field, accepting either a JSON integer, a numeric string
 /// (`"3787571"`), or a Linux exec-generation string (`"3787571.1"`).
-pub(super) fn parse_samply_id(field: &Value) -> Option<u64> {
+pub(crate) fn parse_samply_id(field: &Value) -> Option<u64> {
     if let Some(n) = field.as_u64() {
         return Some(n);
     }
@@ -112,7 +112,7 @@ pub fn retain_samples(samples: &mut Value, start: f64, end: f64) -> io::Result<(
     Ok((kept, keep.len() - kept))
 }
 
-pub(super) fn clip(dir: &Path) -> io::Result<()> {
+pub(crate) fn clip(dir: &Path) -> io::Result<()> {
     let path = dir.join("cpu.json");
     let mut cpu: Value = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
     let query: Value =

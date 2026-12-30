@@ -21,7 +21,7 @@
 
 use std::ops::Range;
 
-use super::registry;
+use crate::repl::registry;
 
 /// Parsed statement boundary returned by [`split_statements`].
 #[derive(Clone, Debug, PartialEq, Eq)]

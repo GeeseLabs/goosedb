@@ -14,9 +14,9 @@
 
 //! Command-line parser definitions and shared argument groups.
 
-mod cluster_args;
-mod shorthand;
-mod sql_args;
+pub(crate) mod cluster_args;
+pub(crate) mod shorthand;
+pub(crate) mod sql_args;
 
 use std::path::PathBuf;
 

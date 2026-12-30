@@ -40,9 +40,9 @@ pub struct Bar {
     pub label: String,
     pub category: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<super::timeline::Details>,
+    pub details: Option<crate::profile::export::timeline::Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bucket: Option<super::timeline::Bucket>,
+    pub bucket: Option<crate::profile::export::timeline::Bucket>,
 }
 
 #[derive(Deserialize)]
@@ -442,11 +442,11 @@ fn fmt_mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-pub(super) fn write_svg(
+pub(crate) fn write_svg(
     mut out: impl Write,
     summary: SvgSummary<'_>,
     charts: &[Chart],
-    memory: Option<&super::memory::MemoryReport>,
+    memory: Option<&crate::profile::export::memory::MemoryReport>,
 ) -> io::Result<()> {
     let active_charts: Vec<&Chart> = charts.iter().filter(|c| !c.lanes.is_empty()).collect();
     let has_mem = memory.is_some_and(|m| !m.samples.is_empty());
@@ -620,7 +620,7 @@ pub(super) fn write_svg(
         type MemorySeries = (
             &'static str,
             &'static str,
-            fn(&super::memory::MemoryPoint) -> Option<u64>,
+            fn(&crate::profile::export::memory::MemoryPoint) -> Option<u64>,
         );
         let series: [MemorySeries; 5] = [
             ("OS RSS", "#18181b", |s| s.rss_bytes),

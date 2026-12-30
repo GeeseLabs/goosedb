@@ -14,8 +14,8 @@
 
 //! HTTP coordinator server lifecycle, graceful drain, and idle self-exit.
 
-mod auth;
-mod config;
+pub(crate) mod auth;
+pub(crate) mod config;
 pub(crate) mod reload;
 
 use std::sync::Arc;

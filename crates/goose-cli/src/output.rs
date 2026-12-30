@@ -14,12 +14,12 @@
 
 //! Buffered result formatting for local and remote SQL commands.
 
-mod agent;
-mod cell;
-mod grid;
-mod human;
-mod profile;
-mod structured;
+pub(crate) mod agent;
+pub(crate) mod cell;
+pub(crate) mod grid;
+pub(crate) mod human;
+pub(crate) mod profile;
+pub(crate) mod structured;
 
 use std::io;
 use std::io::Write;

@@ -14,8 +14,8 @@
 
 //! Auto-growing REPL prompt composer with SQL syntax highlighting, ghost hints, and completion.
 
-mod completion;
-mod render;
+pub(crate) mod completion;
+pub(crate) mod render;
 
 use unicode_width::UnicodeWidthChar as _;
 
@@ -29,7 +29,7 @@ pub(crate) const MAX_COMPOSER_LINES: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct SqlEditor {
-    pub(super) lines: Vec<String>,
+    pub(crate) lines: Vec<String>,
     /// 0-based line index.
     pub(crate) cursor_row: usize,
     /// 0-based char column index in `lines[cursor_row]`.
@@ -400,7 +400,7 @@ fn char_to_byte(line: &str, char_idx: usize) -> usize {
         .map_or(line.len(), |(byte_idx, _)| byte_idx)
 }
 
-pub(super) fn display_width_up_to(line: &str, char_idx: usize) -> usize {
+pub(crate) fn display_width_up_to(line: &str, char_idx: usize) -> usize {
     line.chars()
         .take(char_idx)
         .map(|ch| {

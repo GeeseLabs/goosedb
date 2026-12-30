@@ -17,15 +17,15 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::ByteSize;
-use super::CoordinatorTarget;
-use super::DurationSecs;
-use super::StageExecutionModeArg;
-use super::layers::Layer;
-use super::layers::Settings;
-use super::non_empty_env;
 use crate::cli::OutputFormat;
 use crate::cli::SqlOptions;
+use crate::config::ByteSize;
+use crate::config::CoordinatorTarget;
+use crate::config::DurationSecs;
+use crate::config::StageExecutionModeArg;
+use crate::config::layers::Layer;
+use crate::config::layers::Settings;
+use crate::config::non_empty_env;
 use crate::error::CliError;
 use crate::platform;
 use crate::workspace::Fallback;
@@ -123,7 +123,10 @@ pub(crate) fn resolve_remote_target_with_console(
         };
         let token = match explicit_token {
             Some(t) => Some(t),
-            None => Some(super::read_token_with_console(&token_file, console)?),
+            None => Some(crate::config::read_token_with_console(
+                &token_file,
+                console,
+            )?),
         };
         return Ok(Some(crate::config::CoordinatorTarget { endpoint, token }));
     }
@@ -134,7 +137,7 @@ pub(crate) fn resolve_remote_target_with_console(
             None => conn
                 .token_file
                 .as_deref()
-                .map(|path| super::read_token_with_console(path, console))
+                .map(|path| crate::config::read_token_with_console(path, console))
                 .transpose()?,
         };
         return Ok(Some(crate::config::CoordinatorTarget {
@@ -162,7 +165,9 @@ impl ResolvedConnection {
         };
         let token = match self.credential.map(|v| v.value) {
             Some(Credential::Inline(token)) => Some(token),
-            Some(Credential::File(path)) => Some(super::read_token_with_console(&path, console)?),
+            Some(Credential::File(path)) => {
+                Some(crate::config::read_token_with_console(&path, console)?)
+            }
             None => None,
         };
         Ok(Some(CoordinatorTarget {
@@ -389,7 +394,7 @@ impl ClientSettings {
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
-            super::parse_bool_env(
+            crate::config::parse_bool_env(
                 "GOOSE_TIMING",
                 false,
                 "GOOSE_TIMING expects true, false, 1 or 0",
@@ -718,7 +723,9 @@ impl ClientSettings {
         };
         let token = match &self.credential {
             Some(Credential::Inline(token)) => Some(token.clone()),
-            Some(Credential::File(path)) => Some(super::read_token_with_console(path, console)?),
+            Some(Credential::File(path)) => {
+                Some(crate::config::read_token_with_console(path, console)?)
+            }
             None => None,
         };
         Ok(Some(CoordinatorTarget {

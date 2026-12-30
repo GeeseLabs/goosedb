@@ -374,7 +374,7 @@ impl ProgressLine {
         Self {
             enabled: io::stderr().is_terminal(),
             styled: color
-                && super::color_enabled()
+                && crate::repl::color_enabled()
                 && global.env_var("TERM").as_deref() != Some("dumb"),
             started_ns: global.monotonic_ns(),
             visible: false,

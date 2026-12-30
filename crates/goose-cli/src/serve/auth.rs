@@ -26,7 +26,7 @@ use crate::error::CliError;
 use crate::execution_log::ConsoleLog;
 use crate::platform::resolve_string;
 
-pub(super) fn cluster_tokens(
+pub(crate) fn cluster_tokens(
     args: &ServeArgs,
     auth: &config::AuthSection,
     console: ConsoleLog,
@@ -43,13 +43,13 @@ pub(super) fn cluster_tokens(
     Ok(ClusterTokens::new(tokens))
 }
 
-pub(super) struct ServerAuth {
-    pub(super) authenticator: Option<goose_control::jobs::Authenticator>,
-    pub(super) dev_secret: Option<String>,
-    pub(super) insecure: bool,
+pub(crate) struct ServerAuth {
+    pub(crate) authenticator: Option<goose_control::jobs::Authenticator>,
+    pub(crate) dev_secret: Option<String>,
+    pub(crate) insecure: bool,
 }
 
-pub(super) fn server_auth(
+pub(crate) fn server_auth(
     args: &ServeArgs,
     auth: &config::AuthSection,
     has_bearer_token: bool,

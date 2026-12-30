@@ -14,9 +14,9 @@
 
 //! Core state machine, backend event handling, and lifecycle for the interactive workbench.
 
-mod commands;
-mod input;
-mod render;
+pub(crate) mod commands;
+pub(crate) mod input;
+pub(crate) mod render;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub(super) fn next(self) -> Self {
+    pub(crate) fn next(self) -> Self {
         match self {
             Self::Results => Self::Plan,
             Self::Plan => Self::Profile,
@@ -78,7 +78,7 @@ impl InspectorTab {
         }
     }
 
-    pub(super) fn prev(self) -> Self {
+    pub(crate) fn prev(self) -> Self {
         match self {
             Self::Results => Self::Profile,
             Self::Plan => Self::Results,
@@ -199,7 +199,7 @@ pub(crate) struct LayoutHitbox {
     pub(crate) inspector_body: Rect,
 }
 
-pub(super) enum ScriptQueueItem {
+pub(crate) enum ScriptQueueItem {
     Meta {
         text: String,
         plan_only: bool,
@@ -213,7 +213,7 @@ pub(super) enum ScriptQueueItem {
 }
 
 impl ScriptQueueItem {
-    pub(super) fn is_meta(&self) -> bool {
+    pub(crate) fn is_meta(&self) -> bool {
         matches!(self, Self::Meta { .. })
     }
 }
@@ -221,7 +221,7 @@ impl ScriptQueueItem {
 pub struct WorkbenchApp {
     pub connection_label: String,
     pub catalogs: Vec<String>,
-    pub(super) catalog_snapshot: CatalogSnapshot,
+    pub(crate) catalog_snapshot: CatalogSnapshot,
     pub catalog: CatalogExplorer,
     pub transcript: Transcript,
     pub editor: SqlEditor,
@@ -232,36 +232,36 @@ pub struct WorkbenchApp {
     pub focus: FocusPane,
     pub modal: Option<Modal>,
     pub status: StatusKind,
-    pub(super) status_detail: String,
+    pub(crate) status_detail: String,
     pub session: Session,
     pub history: ReplHistory,
     pub theme_kind: ThemeKind,
-    pub(super) detected_theme: ThemeKind,
+    pub(crate) detected_theme: ThemeKind,
     pub last_sql: String,
-    pub(super) last_output: Option<Arc<QueryOutput>>,
+    pub(crate) last_output: Option<Arc<QueryOutput>>,
     /// A `.connect` is running. Once it succeeds, connection-bound result state is cleared.
-    pub(super) pending_connect: bool,
+    pub(crate) pending_connect: bool,
     /// A context switch (`.connect`, `.use`, or `USE ...`) is running; if it fails, queued
     /// follow-up statements must abort instead of executing against the previous target.
-    pub(super) pending_context_switch: bool,
+    pub(crate) pending_context_switch: bool,
     pub explore: ExplorePipeline,
-    pub(super) explore_rollback: Option<ExplorePipeline>,
-    pub(super) pending_explore_dispatch: bool,
-    pub(super) auto_open_inspector: bool,
-    pub(super) cwd: Option<PathBuf>,
+    pub(crate) explore_rollback: Option<ExplorePipeline>,
+    pub(crate) pending_explore_dispatch: bool,
+    pub(crate) auto_open_inspector: bool,
+    pub(crate) cwd: Option<PathBuf>,
     pub should_quit: bool,
-    pub(super) pending_requests: Vec<BackendRequest>,
+    pub(crate) pending_requests: Vec<BackendRequest>,
     /// Whether a background catalog refresh is currently queued or running on the driver.
-    pub(super) pending_refresh: bool,
-    pub(super) script_queue: std::collections::VecDeque<ScriptQueueItem>,
+    pub(crate) pending_refresh: bool,
+    pub(crate) script_queue: std::collections::VecDeque<ScriptQueueItem>,
     /// Per-nesting-depth failure flag for active `.read` scripts; `script_failed.len()` is the
     /// active `.read` depth, so a parent SQL error does not poison an inner child script's exit.
-    pub(super) script_failed: Vec<bool>,
-    pub(super) pending_force_expanded: bool,
-    pub(super) pending_meta_suffix: Option<String>,
-    pub(super) cancel_requested: bool,
-    pub(super) run_started_ns: Option<u64>,
-    pub(super) last_interrupt_empty: bool,
+    pub(crate) script_failed: Vec<bool>,
+    pub(crate) pending_force_expanded: bool,
+    pub(crate) pending_meta_suffix: Option<String>,
+    pub(crate) cancel_requested: bool,
+    pub(crate) run_started_ns: Option<u64>,
+    pub(crate) last_interrupt_empty: bool,
     pub(crate) hitbox: LayoutHitbox,
 }
 
@@ -474,16 +474,16 @@ impl WorkbenchApp {
         Ok(())
     }
 
-    pub(super) fn script_depth(&self) -> usize {
+    pub(crate) fn script_depth(&self) -> usize {
         self.script_failed.len()
     }
 
-    pub(super) fn clear_script_state(&mut self) {
+    pub(crate) fn clear_script_state(&mut self) {
         self.script_queue.clear();
         self.script_failed.clear();
     }
 
-    pub(super) fn has_inflight_request(&self) -> bool {
+    pub(crate) fn has_inflight_request(&self) -> bool {
         self.is_running() || self.pending_refresh || !self.pending_requests.is_empty()
     }
 

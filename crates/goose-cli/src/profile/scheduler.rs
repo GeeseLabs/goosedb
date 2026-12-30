@@ -91,7 +91,7 @@ impl Snapshot {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn read() -> Self {
+    pub(crate) fn read() -> Self {
         Self::default()
     }
 }
@@ -102,9 +102,9 @@ pub(crate) mod linux {
 
     use goose_ir::GlobalContext;
 
-    use super::Snapshot;
-    use super::Thread;
-    use super::ThreadCounts;
+    use crate::profile::scheduler::Snapshot;
+    use crate::profile::scheduler::Thread;
+    use crate::profile::scheduler::ThreadCounts;
 
     fn field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
         status
@@ -192,7 +192,7 @@ pub(crate) mod linux {
     }
 
     impl Snapshot {
-        pub(in crate::profile) fn read() -> Self {
+        pub(crate) fn read() -> Self {
             let read = |path: &str| GlobalContext::current().read_host_to_string(path).ok();
             let steal_ticks = read("/proc/self/status")
                 .zip(read("/proc/stat"))

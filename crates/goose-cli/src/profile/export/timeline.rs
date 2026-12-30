@@ -22,9 +22,9 @@ use serde::Serialize;
 use serde::de::SeqAccess;
 use serde::de::Visitor;
 
-use super::charts::Bar;
-use super::charts::Chart;
-use super::charts::Lane;
+use crate::profile::export::charts::Bar;
+use crate::profile::export::charts::Chart;
+use crate::profile::export::charts::Lane;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Details {
@@ -46,7 +46,7 @@ pub struct Details {
     driver: Option<u64>,
 }
 
-pub(super) fn instance<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn instance<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
     Ok(Option::<u64>::deserialize(de)?.map(|id| id.to_string()))
 }
 
@@ -189,7 +189,7 @@ impl Tracks {
         }
         self.lanes.entry(key).or_default().bars.push(bar);
         self.pending += 1;
-        if self.window == 0.0 && self.raw_bytes > super::LIMIT {
+        if self.window == 0.0 && self.raw_bytes > crate::profile::export::LIMIT {
             self.window = initial_window(self.extent);
         }
         if self.window > 0.0 && self.pending >= 32_768 {
@@ -219,7 +219,7 @@ fn initial_window(extent: f64) -> f64 {
         .max(1.0)
 }
 
-pub(super) fn coarsen(chart: &mut Chart, window: &mut f64) -> bool {
+pub(crate) fn coarsen(chart: &mut Chart, window: &mut f64) -> bool {
     if *window > chart.extent {
         return false;
     }
@@ -235,15 +235,15 @@ pub(super) fn coarsen(chart: &mut Chart, window: &mut f64) -> bool {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Trace {
+pub(crate) struct Trace {
     #[serde(rename = "traceEvents", deserialize_with = "events")]
     tracks: Tracks,
     #[serde(default)]
-    pub(super) dropped: u64,
+    pub(crate) dropped: u64,
 }
 
 impl Trace {
-    pub(super) fn chart(mut self, pid: u64, id: &str, wall_us: f64) -> io::Result<(Chart, f64)> {
+    pub(crate) fn chart(mut self, pid: u64, id: &str, wall_us: f64) -> io::Result<(Chart, f64)> {
         if self
             .tracks
             .capture
@@ -312,10 +312,10 @@ fn events<'de, D: Deserializer<'de>>(de: D) -> Result<Tracks, D::Error> {
 pub struct ActiveOperator {
     pub operator: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) operator_id: Option<String>,
+    pub(crate) operator_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-    pub(super) state: String,
+    pub(crate) state: String,
     pub threads: usize,
 }
 
@@ -327,7 +327,7 @@ type ActiveKey = (String, Option<String>, Option<String>, String);
 /// When a sample lands inside a brief pipeline barrier (`scheduler idle` across workers) so no
 /// operator is active at the exact instant `t_us`, falls back to operators that ran during the
 /// preceding sampling interval `[prev_t_us, t_us]` ranked by overlapping core time.
-pub(super) fn sample_active_operators(
+pub(crate) fn sample_active_operators(
     trace_path: &std::path::Path,
     target_pid: u64,
     timestamps_us: &[f64],

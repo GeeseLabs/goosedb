@@ -18,24 +18,24 @@ use reqwest::Client;
 use reqwest::Method;
 use serde_json::Value;
 
-use super::Remote;
+use crate::client::Remote;
 use crate::error::CliError;
 
-pub(super) const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
+pub(crate) const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
 const STATE_HEADER: &str = "X-Goose-State-Id";
 
 const MAX_SUCCESS_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const MAX_OAUTH2_RESPONSE_BYTES: usize = 1024 * 1024;
 
-pub(super) enum BoundedBodyError {
+pub(crate) enum BoundedBodyError {
     TooLarge,
     Transport(reqwest::Error),
 }
 
 /// Reads an HTTP response body up to `limit` bytes. When `truncate_on_limit` is true (used for
 /// non-2xx diagnostic snippets), excess bytes are ignored rather than failing.
-pub(super) async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     response: &mut reqwest::Response,
     limit: usize,
     truncate_on_limit: bool,
@@ -62,7 +62,7 @@ pub(super) async fn read_bounded_body(
     Ok(body)
 }
 
-pub(super) fn check_affinity(
+pub(crate) fn check_affinity(
     response: &reqwest::Response,
     coordinator: Option<&str>,
 ) -> exn::Result<(), CliError> {
@@ -283,7 +283,7 @@ fn hash_seekable_file(file: &mut std::fs::File) -> exn::Result<Option<String>, C
     Ok(Some(hasher.finalize_hex()))
 }
 
-pub(super) fn request_error(base: &str, error: reqwest::Error) -> CliError {
+pub(crate) fn request_error(base: &str, error: reqwest::Error) -> CliError {
     use std::error::Error as _;
 
     let endpoint = goose_io::redact_uri(base);

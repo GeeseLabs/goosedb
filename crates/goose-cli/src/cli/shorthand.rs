@@ -19,9 +19,9 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use super::Cli;
-use super::Command;
-use super::ExploreTarget;
+use crate::cli::Cli;
+use crate::cli::Command;
+use crate::cli::ExploreTarget;
 use crate::internal_sql::RelationSource;
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[

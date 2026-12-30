@@ -19,8 +19,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::timeline;
-use super::timeline::ActiveOperator;
+use crate::profile::export::timeline;
+use crate::profile::export::timeline::ActiveOperator;
 use crate::profile::memory::HeapDumpInfo;
 use crate::profile::memory::MemoryCapture;
 use crate::profile::memory::MemorySample;
@@ -31,41 +31,41 @@ const VM_HWM_WARNING_RATIO: f64 = 1.05;
 
 #[derive(Debug, Serialize)]
 pub struct MemoryReport {
-    pub(super) interval_ms: u64,
-    pub(super) extent_us: f64,
+    pub(crate) interval_ms: u64,
+    pub(crate) extent_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) vm_hwm_bytes: Option<u64>,
+    pub(crate) vm_hwm_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) sampled_peak_rss_bytes: Option<u64>,
+    pub(crate) sampled_peak_rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm_hwm_gap_pct: Option<f64>,
     pub between_samples_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) heap_dump: Option<HeapDumpInfo>,
+    pub(crate) heap_dump: Option<HeapDumpInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_rss: Option<MemoryPeak>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) peak_allocated: Option<MemoryPeak>,
+    pub(crate) peak_allocated: Option<MemoryPeak>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) peak_resident: Option<MemoryPeak>,
-    pub(super) samples: Vec<MemoryPoint>,
+    pub(crate) peak_resident: Option<MemoryPeak>,
+    pub(crate) samples: Vec<MemoryPoint>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct MemoryPeak {
     pub t_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) rss_bytes: Option<u64>,
+    pub(crate) rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allocated_bytes: Option<u64>,
+    pub(crate) allocated_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) active_bytes: Option<u64>,
+    pub(crate) active_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) resident_bytes: Option<u64>,
+    pub(crate) resident_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) retained_bytes: Option<u64>,
+    pub(crate) retained_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) mapped_bytes: Option<u64>,
+    pub(crate) mapped_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breakdown: Option<RssBreakdown>,
     pub active_operators: Vec<ActiveOperator>,
@@ -87,26 +87,26 @@ pub struct RssBreakdown {
     pub dirty_pages_bytes: u64,
     pub non_jemalloc_rss_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) retained_bytes: Option<u64>,
+    pub(crate) retained_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct MemoryPoint {
-    pub(super) t_us: f64,
+pub(crate) struct MemoryPoint {
+    pub(crate) t_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) rss_bytes: Option<u64>,
+    pub(crate) rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allocated_bytes: Option<u64>,
+    pub(crate) allocated_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) active_bytes: Option<u64>,
+    pub(crate) active_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) resident_bytes: Option<u64>,
+    pub(crate) resident_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) retained_bytes: Option<u64>,
+    pub(crate) retained_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) mapped_bytes: Option<u64>,
+    pub(crate) mapped_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) top_ops: Vec<String>,
+    pub(crate) top_ops: Vec<String>,
 }
 
 fn breakdown_for(sample: &MemorySample) -> Option<RssBreakdown> {
