@@ -504,7 +504,7 @@ impl ProfileStart {
 }
 fn virtual_now_ns() -> Option<u64> {
     goose_ir::runtime::simulation_installed()
-        .then(goose_ir::GlobalContext::current)
+        .then(crate::pool::active_driver_host)
         .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
 }
 
