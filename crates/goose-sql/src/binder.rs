@@ -1011,6 +1011,10 @@ impl<'a> SqlBinder<'a> {
             }),
             Statement::AlterTable(alter) => self.bind_alter_table(*alter),
             Statement::Describe(table_name) => {
+                if table_name.0.is_empty() || table_name.0.iter().any(|part| part.value.is_empty())
+                {
+                    exn::bail!(SqlError::invalid_sql("DESCRIBE requires a table name"));
+                }
                 let name = self.resolve_table_reference(&table_name)?;
                 if name.is_empty() {
                     exn::bail!(SqlError::invalid_sql("DESCRIBE requires a table name"));

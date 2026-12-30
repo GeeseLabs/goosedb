@@ -66,10 +66,24 @@ pub(crate) fn relation_candidates<'a>(
 }
 
 pub(crate) fn exact_relation_name(name: &ast::ObjectName) -> String {
+    if let [single] = name.0.as_slice()
+        && single.value.contains(['/', '\\', ':'])
+    {
+        return single.value.clone();
+    }
     goose_ir::RelationRef::format_parts(name.0.iter().map(|part| part.value.as_str()))
 }
 
 pub(crate) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {
+    if let [single] = name.0.as_slice()
+        && single.value.contains(['/', '\\', ':'])
+    {
+        return if single.quote_style.is_some() {
+            single.value.clone()
+        } else {
+            single.value.to_ascii_lowercase()
+        };
+    }
     let parts: Vec<String> = ident_parts(name)
         .into_iter()
         .map(|part| {
