@@ -22,17 +22,14 @@ use std::path::PathBuf;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
 use goose_io::dataset_layout;
+/// Every extension that [`format_name`] recognizes, for shell completion.
+pub use goose_io::dataset_layout::DATA_FILE_EXTENSIONS;
 use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
 use goose_io::iceberg::metadata::is_iceberg_table_dir;
 use goose_ir::ErrorCode;
 
 use crate::error::CliError;
 use crate::internal_sql::RelationSource;
-
-/// Every extension that [`format_name`] recognizes, for shell completion.
-pub const DATA_FILE_EXTENSIONS: &[&str] = &[
-    "parquet", "parq", "pq", "avro", "csv", "tsv", "json", "jsonl", "ndjson", "goose",
-];
 
 const ICEBERG_READER: &str = "read_iceberg";
 

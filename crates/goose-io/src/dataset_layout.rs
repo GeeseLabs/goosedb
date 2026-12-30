@@ -36,6 +36,39 @@ pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 /// Table property key persisting declared partition columns in CAS generic table pointers.
 pub const CAS_PARTITION_COLUMNS_PROPERTY: &str = "goose.partition_columns";
 
+/// Canonical list of every built-in readable/writable data file extension recognized by
+/// `goose-io` and CLI dataset commands (including `.parq`/`.pq` Parquet aliases and `.ndjson`
+/// JSONL alias).
+pub const DATA_FILE_EXTENSIONS: &[&str] = &[
+    "parquet", "parq", "pq", "avro", "csv", "tsv", "json", "jsonl", "ndjson", "goose",
+];
+
+/// Canonical list of single-file data extensions exposed as SQL tables by `Directory` catalog
+/// mounts (`SHOW TABLES` and `SELECT`), intentionally excluding `.json` so project/config JSON
+/// files are not advertised as SQL tables.
+pub const DIRECTORY_CATALOG_EXTENSIONS: &[&str] = &[
+    "parquet", "parq", "pq", "csv", "tsv", "jsonl", "ndjson", "goose",
+];
+
+/// Returns `true` when `ext` (without a leading dot) is a built-in `Directory` catalog table
+/// file extension.
+pub fn is_directory_catalog_extension(ext: &str) -> bool {
+    DIRECTORY_CATALOG_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns `true` when `key` is an internal catalog-managed generic table pointer property
+/// (`goose.partition_columns` or `goose.catalog.managed_location`) that must not be exposed as
+/// user `WITH (...)` metadata or overwritten via user `ALTER TABLE` / `CREATE TABLE` properties.
+pub fn is_reserved_generic_table_property(key: &str) -> bool {
+    matches!(
+        key,
+        CAS_PARTITION_COLUMNS_PROPERTY
+            | crate::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY
+    )
+}
+
 /// Classification of a single directory entry inside a dataset root or Hive partition subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatasetEntryKind {

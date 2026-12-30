@@ -329,7 +329,7 @@ pub(crate) fn table_properties_rows(
                 .and_then(|cat| cat.load_table_pointer(&id.namespace, &id.name))
             {
                 for (k, v) in generic.properties {
-                    if k == goose_io::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY {
+                    if goose_io::dataset_layout::is_reserved_generic_table_property(&k) {
                         continue;
                     }
                     entries.insert(

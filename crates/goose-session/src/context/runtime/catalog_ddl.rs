@@ -649,6 +649,11 @@ impl SessionContext {
                             "Table property names cannot be empty"
                         ));
                     }
+                    if goose_io::dataset_layout::is_reserved_generic_table_property(key) {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Cannot modify reserved catalog property '{key}'"
+                        )));
+                    }
                     changed |= loaded.pointer.properties.get(key) != Some(value);
                 }
                 (entries.clone(), Vec::new(), changed)
@@ -660,6 +665,11 @@ impl SessionContext {
                         exn::bail!(DataFrameError::invalid_sql(
                             "Table property names cannot be empty"
                         ));
+                    }
+                    if goose_io::dataset_layout::is_reserved_generic_table_property(key) {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Cannot modify reserved catalog property '{key}'"
+                        )));
                     }
                     if loaded.pointer.properties.contains_key(key) {
                         changed = true;

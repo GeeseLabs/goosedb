@@ -347,19 +347,41 @@ impl SinkSpec {
     /// Returns `true` for a built-in sink that needs one writer for its output file.
     /// The sink runtime resolves this property for registered custom formats.
     pub fn is_single_file_target(&self) -> bool {
-        let ext = self
+        let clean = self
             .target_path
-            .trim_end_matches('/')
-            .rsplit('.')
+            .trim()
+            .split(['?', '#'])
             .next()
-            .unwrap_or("");
-        match self.format {
-            SinkFormat::Parquet => ext.eq_ignore_ascii_case("parquet"),
-            SinkFormat::Jsonl => {
-                ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson")
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+        let Some((stem, ext)) = file_name.rsplit_once('.') else {
+            return false;
+        };
+        if stem.is_empty() {
+            return false;
+        }
+        let inner_ext = if matches!(self.format, SinkFormat::Csv | SinkFormat::Jsonl)
+            && (ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("zst"))
+        {
+            match stem.rsplit_once('.') {
+                Some((inner_stem, inner)) if !inner_stem.is_empty() => inner,
+                _ => return false,
             }
-            SinkFormat::Csv => ext.eq_ignore_ascii_case("csv"),
-            SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
+        } else {
+            ext
+        };
+        match self.format {
+            SinkFormat::Parquet => {
+                inner_ext.eq_ignore_ascii_case("parquet")
+                    || inner_ext.eq_ignore_ascii_case("parq")
+                    || inner_ext.eq_ignore_ascii_case("pq")
+            }
+            SinkFormat::Jsonl => {
+                inner_ext.eq_ignore_ascii_case("jsonl") || inner_ext.eq_ignore_ascii_case("ndjson")
+            }
+            SinkFormat::Csv => inner_ext.eq_ignore_ascii_case("csv"),
+            SinkFormat::Goose => inner_ext.eq_ignore_ascii_case("goose"),
             SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom(_) => false,
         }
     }

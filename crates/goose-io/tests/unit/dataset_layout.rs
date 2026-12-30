@@ -396,3 +396,67 @@ fn hive_path_escape_roundtrip_property_over_seeded_corpus() {
         );
     }
 }
+
+#[test]
+fn canonical_extensions_sink_inference_and_reserved_cas_properties_agree() {
+    use goose_io::IoStorageProvider;
+    use goose_io::dataset_layout::DATA_FILE_EXTENSIONS;
+    use goose_io::dataset_layout::DIRECTORY_CATALOG_EXTENSIONS;
+    use goose_io::dataset_layout::is_directory_catalog_extension;
+    use goose_io::dataset_layout::is_reserved_generic_table_property;
+    use goose_io::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+    use goose_vector::SinkRuntime;
+
+    for ext in [
+        "parquet", "parq", "pq", "csv", "tsv", "jsonl", "ndjson", "goose",
+    ] {
+        assert!(DATA_FILE_EXTENSIONS.contains(&ext), "{ext}");
+        assert!(DIRECTORY_CATALOG_EXTENSIONS.contains(&ext), "{ext}");
+        assert!(is_directory_catalog_extension(ext), "{ext}");
+        assert!(
+            is_directory_catalog_extension(&ext.to_ascii_uppercase()),
+            "{ext}"
+        );
+    }
+    assert!(DATA_FILE_EXTENSIONS.contains(&"avro"));
+    assert!(DATA_FILE_EXTENSIONS.contains(&"json"));
+    assert!(!is_directory_catalog_extension("json"));
+
+    for path in [
+        "out.parquet",
+        "out.parq",
+        "out.PARQ",
+        "out.pq",
+        "s3://b/k.parq?v=1",
+    ] {
+        assert_eq!(
+            SinkFormat::infer_from_path(path),
+            Some(SinkFormat::Parquet),
+            "{path}"
+        );
+    }
+
+    let provider = IoStorageProvider::with_credentials(Default::default());
+    for path in ["out.parquet", "out.parq", "out.pq"] {
+        let spec = SinkSpec::new(path, SinkFormat::Parquet, SinkWriteMode::Overwrite);
+        assert!(spec.is_single_file_target(), "{path}");
+        assert!(provider.is_single_file_target(&spec), "{path}");
+    }
+    let gz_csv = SinkSpec::new("out.csv.gz", SinkFormat::Csv, SinkWriteMode::Overwrite);
+    assert!(gz_csv.is_single_file_target());
+    assert!(provider.is_single_file_target(&gz_csv));
+    let dir_spec = SinkSpec::new("out_dir", SinkFormat::Parquet, SinkWriteMode::Overwrite);
+    assert!(!provider.is_single_file_target(&dir_spec));
+
+    assert!(is_reserved_generic_table_property(
+        CAS_PARTITION_COLUMNS_PROPERTY
+    ));
+    assert!(is_reserved_generic_table_property(
+        CAS_MANAGED_LOCATION_PROPERTY
+    ));
+    assert!(!is_reserved_generic_table_property("goose.managed_by"));
+    assert!(!is_reserved_generic_table_property("team"));
+}

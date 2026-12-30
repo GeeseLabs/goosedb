@@ -218,11 +218,26 @@ impl SessionContext {
                 if !runtime::location_within_directory(&mount.source, &resolved.location) {
                     return Ok(SinkResolution::ExistingNonWritable);
                 }
-                if let TableStorage::Parquet { keys, .. } = resolved.source.storage()
-                    && goose_io::is_dedicated_dir_location(&resolved.location, keys)
-                    && !goose_io::is_parquet_dataset(&resolved.location, keys)?
-                {
-                    return Ok(SinkResolution::ExistingNonWritable);
+                match resolved.source.storage() {
+                    TableStorage::Parquet { keys, .. }
+                        if goose_io::is_dedicated_dir_location(&resolved.location, keys)
+                            && !goose_io::is_parquet_dataset(&resolved.location, keys)? =>
+                    {
+                        return Ok(SinkResolution::ExistingNonWritable);
+                    }
+                    storage @ (TableStorage::Csv(keys)
+                    | TableStorage::Tsv(keys)
+                    | TableStorage::Jsonl(keys))
+                        if goose_io::is_dedicated_dir_location(&resolved.location, keys)
+                            && !goose_io::is_text_dataset(
+                                &resolved.location,
+                                keys,
+                                storage.format_name(),
+                            )? =>
+                    {
+                        return Ok(SinkResolution::ExistingNonWritable);
+                    }
+                    _ => {}
                 }
                 let target = registration::directory_sink_target(&resolved)?;
                 if let Some(physical) = target

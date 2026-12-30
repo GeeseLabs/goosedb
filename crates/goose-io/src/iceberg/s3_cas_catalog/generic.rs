@@ -318,6 +318,12 @@ impl S3CasCatalogAdapter {
                 "DROP TABLE '{ident}' PURGE is not supported for external table locations outside the catalog warehouse"
             )));
         }
+        if !self.is_location_exclusively_owned_by(ident.namespace.levels(), &ident.name, &location)
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "DROP TABLE '{ident}' PURGE refused because another catalog table shares or overlaps its location"
+            )));
+        }
         self.check_no_local_symlinks(&loaded.pointer.location)?;
         crate::validate_dataset_ancestors(location.as_str(), &self.credentials)?;
         let _lock = if location.is_remote() {
@@ -488,6 +494,14 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<GenericTablePointer, IoError> {
         let label = build_ident(&bound.namespace, &bound.name)?.to_string();
+        if let Some(reserved) = table_properties
+            .keys()
+            .find(|key| crate::dataset_layout::is_reserved_generic_table_property(key))
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot modify reserved catalog property '{reserved}'"
+            )));
+        }
         let canonical = StorageLocation::parse(location)?;
         self.check_warehouse_child(&canonical)?;
         let declared_cols = schema.and_then(|s| schema_to_generic_column_specs(format, s));

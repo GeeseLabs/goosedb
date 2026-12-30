@@ -489,8 +489,9 @@ impl SessionContext {
             }
         }
         let custom = self.format_registry.extensions();
-        for extension in ["parquet", "csv", "tsv", "jsonl", "ndjson", "goose"]
-            .into_iter()
+        for extension in goose_io::dataset_layout::DIRECTORY_CATALOG_EXTENSIONS
+            .iter()
+            .copied()
             .chain(custom.iter().map(String::as_str))
         {
             let candidate = format!("{location}.{extension}");
@@ -777,10 +778,8 @@ impl SessionContext {
                         Some(name)
                     } else if let Some((stem, extension)) = name.rsplit_once('.') {
                         let extension = extension.to_ascii_lowercase();
-                        (matches!(
-                            extension.as_str(),
-                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose"
-                        ) || extensions.contains(&extension))
+                        (goose_io::dataset_layout::is_directory_catalog_extension(&extension)
+                            || extensions.contains(&extension))
                         .then_some(stem)
                     } else {
                         None

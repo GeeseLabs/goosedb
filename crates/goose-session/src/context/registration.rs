@@ -821,7 +821,11 @@ pub(crate) fn infer_storage_ownership(
 fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStorageOwnership {
     match storage {
         TableStorage::Memory => TableStorageOwnership::Memory,
-        TableStorage::Goose(keys) | TableStorage::Parquet { keys, .. } => {
+        TableStorage::Goose(keys)
+        | TableStorage::Parquet { keys, .. }
+        | TableStorage::Csv(keys)
+        | TableStorage::Tsv(keys)
+        | TableStorage::Jsonl(keys) => {
             let Some(location) =
                 root.filter(|root| goose_io::is_dedicated_dir_location(root, keys))
             else {
@@ -829,20 +833,21 @@ fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStor
                     paths: keys.to_vec(),
                 };
             };
-            if matches!(storage, TableStorage::Parquet { .. })
-                && !goose_io::is_parquet_dataset(location, keys).unwrap_or(false)
-            {
+            let owned = match storage {
+                TableStorage::Goose(_) => true,
+                TableStorage::Parquet { .. } => {
+                    goose_io::is_parquet_dataset(location, keys).unwrap_or(false)
+                }
+                _ => goose_io::is_text_dataset(location, keys, storage.format_name())
+                    .unwrap_or(false),
+            };
+            if !owned {
                 return TableStorageOwnership::PinnedOrExternal {
                     reason: "a directory spanning multiple datasets",
                 };
             }
             TableStorageOwnership::Directory {
                 location: location.to_owned(),
-            }
-        }
-        TableStorage::Csv(keys) | TableStorage::Tsv(keys) | TableStorage::Jsonl(keys) => {
-            TableStorageOwnership::Files {
-                paths: keys.to_vec(),
             }
         }
         TableStorage::Iceberg { .. } => match root {
@@ -878,6 +883,12 @@ pub(crate) fn directory_sink_target(
         {
             SinkFormat::Parquet
         }
+        TableStorage::Csv(keys) if goose_io::is_dedicated_dir_location(&table.location, keys) => {
+            SinkFormat::Csv
+        }
+        TableStorage::Jsonl(keys) if goose_io::is_dedicated_dir_location(&table.location, keys) => {
+            SinkFormat::Jsonl
+        }
         _ => return Ok(None),
     };
     append_target(source, &table.location, format)
@@ -888,22 +899,20 @@ fn append_target(
     location: &str,
     format: SinkFormat,
 ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
-    source
-        .append_options()?
-        .map(
-            |mut options| -> exn::Result<SinkTableTarget, goose_io::IoError> {
-                options
-                    .normalize_iceberg_write_options()
-                    .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
-                Ok(SinkTableTarget {
-                    path: location.to_owned(),
-                    format,
-                    partition_by: source.partition_columns(),
-                    options,
-                })
-            },
-        )
-        .transpose()
+    let mut options = match source.append_options()? {
+        Some(options) => options,
+        None if matches!(format, SinkFormat::Csv | SinkFormat::Jsonl) => Default::default(),
+        None => return Ok(None),
+    };
+    options
+        .normalize_iceberg_write_options()
+        .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
+    Ok(Some(SinkTableTarget {
+        path: location.to_owned(),
+        format,
+        partition_by: source.partition_columns(),
+        options,
+    }))
 }
 
 fn same_sink_target(a: &SinkTableTarget, b: &SinkTableTarget) -> bool {

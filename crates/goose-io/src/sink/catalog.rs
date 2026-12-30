@@ -29,7 +29,6 @@ use goose_ir::Schema;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::StorageLocation;
-use crate::iceberg::s3_cas_catalog::CatalogTablePointer;
 use crate::iceberg::s3_cas_catalog::LoadedGenericTable;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::is_remote_uri;
@@ -321,38 +320,8 @@ impl GenericCatalogSink<'_> {
     /// Returns `true` only when no other catalog table pointer references `location` (or a nested
     /// or enclosing path). Fails closed (`false`) if catalog enumeration or pointer loading fails.
     fn location_exclusively_owned(&self, location: &StorageLocation) -> bool {
-        let Ok(tables) = self.catalog.list_all_tables() else {
-            return false;
-        };
-        let unique: BTreeSet<(Vec<String>, String)> = tables.into_iter().collect();
-        for (namespace, name) in unique {
-            if namespace == self.cas.namespace && name == self.cas.name {
-                continue;
-            }
-            let Ok(pointer) = self.catalog.load_table_pointer(&namespace, &name) else {
-                return false;
-            };
-            let Some((_, pointer)) = pointer else {
-                continue;
-            };
-            let other = match &pointer {
-                CatalogTablePointer::Generic(ptr) => ptr.location.as_str(),
-                CatalogTablePointer::Iceberg(ptr) => ptr.metadata_location.as_str(),
-            };
-            if crate::same_storage_location(other, location.as_str()) {
-                return false;
-            }
-            let Ok(other_loc) = StorageLocation::parse(other) else {
-                return false;
-            };
-            if other_loc == *location
-                || other_loc.relative_to(location).is_some()
-                || location.relative_to(&other_loc).is_some()
-            {
-                return false;
-            }
-        }
-        true
+        self.catalog
+            .is_location_exclusively_owned_by(&self.cas.namespace, &self.cas.name, location)
     }
 
     /// Verifies that every expected output of this run is present in the new `-v-<run_id>`
