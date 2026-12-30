@@ -93,6 +93,50 @@ impl Column {
             value_memory: MemoryReservation::new(pool, "WindowExecValues"),
         }
     }
+
+    fn uses_values_output(dt: &DataType, expr: &WindowExpr) -> bool {
+        match dt {
+            DataType::Null => false,
+            _ if expr.func.is_offset() && expr.args.len() == 3 => true,
+            _ if expr.func.is_value()
+                || matches!(expr.func, WindowFunc::Min | WindowFunc::Max) =>
+            {
+                false
+            }
+            DataType::Boolean
+            | DataType::Int64
+            | DataType::UInt64
+            | DataType::Float64
+            | DataType::Decimal(_, _) => false,
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when evaluating `w` may grow a `MemoryReservation` (via
+    /// dynamic `Output::Values` or per-partition frame scratch). When every
+    /// window expression returns `false`, `execute_charged` can release raw
+    /// input batches before hash/scatter without risking a lost-input retry.
+    pub(super) fn may_grow_memory(dt: &DataType, w: &PreparedWindow) -> bool {
+        if Self::uses_values_output(dt, w.expr) {
+            return true;
+        }
+        let func = w.expr.func;
+        if func.is_rank() {
+            return false;
+        }
+        if func.is_value() || func.is_offset() {
+            return w.expr.ignore_nulls;
+        }
+        if func == WindowFunc::Count {
+            return false;
+        }
+        if matches!(func, WindowFunc::Sum | WindowFunc::Avg) {
+            return w.aggregate.as_ref().is_none_or(|spec| {
+                !(spec.input_type.is_numeric() && !spec.input_type.is_float())
+            });
+        }
+        true
+    }
     fn ensure_valid_bitmap(&mut self) -> &mut MutableBitmap {
         let len = self.len;
         let capacity = self.capacity.max(len);

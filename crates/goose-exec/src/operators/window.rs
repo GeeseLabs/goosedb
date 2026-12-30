@@ -556,6 +556,7 @@ fn execute_charged(
             concat_batches(input_schema.clone(), src, workers)?
         }
     };
+    let mut dropped_input = false;
     if !deferred {
         prefiltered = None;
         dense = None;
@@ -565,6 +566,7 @@ fn execute_charged(
             input_batches.clear();
             input_batches.shrink_to_fit();
             reservation.shrink(input_bytes.min(reservation.bytes()));
+            dropped_input = true;
         }
     }
     let n = batch.num_rows;
@@ -991,6 +993,18 @@ fn execute_charged(
         return Err(exn::Exn::new(ExecError::internal(
             "Window output schema mismatch",
         )));
+    }
+    // Once all input and prepared expression vectors are charged and no window column
+    // can grow dynamic output or frame scratch reservations, no further MemoryLimitExceeded
+    // can occur — drop the caller's raw input batches before allocating hash/scatter/output.
+    let may_grow_memory = fields
+        .iter()
+        .zip(&prepared)
+        .any(|(f, w)| frames::Column::may_grow_memory(&f.data_type, w));
+    if !deferred && !dropped_input && !may_grow_memory && !input_batches.is_empty() {
+        input_batches.clear();
+        input_batches.shrink_to_fit();
+        reservation.shrink(input_bytes.min(reservation.bytes()));
     }
     let nshards = if keys.is_empty() {
         1
