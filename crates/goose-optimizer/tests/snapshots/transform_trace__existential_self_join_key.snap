@@ -1,0 +1,44 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[k, u]], aggr=[[]]
+│ facts: unique=[(k)], not_null=[k, u], equiv=[[k, u]]
+└─ Project: [ak AS k, bk AS u]
+   │ facts: not_null=[k, u], equiv=[[k, u]]
+   └─ Join (Inner): on=[ak = bk], filter=(av < bv)
+      │ facts: not_null=[ak, bk], equiv=[[ak, bk]]
+      ├─ Project: [k AS ak, v AS av]
+      │  └─ TableScan: t projection=[*]
+      └─ Project: [k AS bk, v AS bv]
+         └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ExistentialSelfJoin (APPLIED) [verify: ok]
+Aggregate: groupBy=[[k, u]], aggr=[[]]
+│ facts: unique=[(k)], not_null=[k, u], equiv=[[k, u]]
+└─ Project: [ak AS k, ak AS u]
+   │ facts: unique=[(k)], not_null=[k, u], equiv=[[k, u]]
+   └─ Filter: (MIN(av) != MAX(av))
+      │ facts: unique=[(ak)], not_null=[ak]
+      └─ Aggregate: groupBy=[[ak]], aggr=[[MIN(av), MAX(av)]]
+         │ facts: unique=[(ak)], not_null=[ak]
+         └─ Filter: (ak IS NOT NULL)
+            │ facts: not_null=[ak]
+            └─ Project: [k AS ak, v AS av]
+               └─ TableScan: t projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[k, u]], aggr=[[]]
+│ facts: unique=[(k)], not_null=[k, u], equiv=[[k, u]]
+└─ Project: [ak AS k, ak AS u]
+   │ facts: unique=[(k)], not_null=[k, u], equiv=[[k, u]]
+   └─ Filter: (MIN(av) != MAX(av))
+      │ facts: unique=[(ak)], not_null=[ak]
+      └─ Aggregate: groupBy=[[ak]], aggr=[[MIN(av), MAX(av)]]
+         │ facts: unique=[(ak)], not_null=[ak]
+         └─ Filter: (ak IS NOT NULL)
+            │ facts: not_null=[ak]
+            └─ Project: [k AS ak, v AS av]
+               └─ TableScan: t projection=[*]

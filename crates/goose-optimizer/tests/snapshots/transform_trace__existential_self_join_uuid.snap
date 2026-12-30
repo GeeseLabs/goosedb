@@ -1,0 +1,32 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 3078
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[k, u]], aggr=[[]]
+│ facts: unique=[(k, u)], not_null=[k]
+└─ Project: [ak AS k, UUID() AS u]
+   │ facts: not_null=[k]
+   └─ Join (Inner): on=[ak = bk], filter=(av < bv)
+      │ facts: not_null=[ak, bk], equiv=[[ak, bk]]
+      ├─ Project: [k AS ak, v AS av]
+      │  └─ TableScan: t projection=[*]
+      └─ Project: [k AS bk, v AS bv]
+         └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ExistentialSelfJoin (unchanged) -- why-not: 1 join(s) present, none matched existential self-join pattern
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[k, u]], aggr=[[]]
+│ facts: unique=[(k, u)], not_null=[k]
+└─ Project: [ak AS k, UUID() AS u]
+   │ facts: not_null=[k]
+   └─ Join (Inner): on=[ak = bk], filter=(av < bv)
+      │ facts: not_null=[ak, bk], equiv=[[ak, bk]]
+      ├─ Project: [k AS ak, v AS av]
+      │  └─ TableScan: t projection=[*]
+      └─ Project: [k AS bk, v AS bv]
+         └─ TableScan: t projection=[*]

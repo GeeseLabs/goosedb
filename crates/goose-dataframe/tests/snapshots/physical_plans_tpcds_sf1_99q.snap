@@ -204,14 +204,13 @@ WithCtesExec
 └─ Body:
    └─ SortExec: [d_week_seq1 ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[__probe_0 = d_week_seq], pruned_cols=(15+0), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 53)], pruned_cols=(8+7), build=right
-            │     ├─ CteRefExec 1
-            │     └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-            │        ├─ CteRefExec 1
-            │        └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
-            └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
+         └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(0+15), build=right
+            ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
+            └─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 53)], pruned_cols=(8+7), build=right
+               ├─ CteRefExec 1
+               └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
+                  ├─ CteRefExec 1
+                  └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
