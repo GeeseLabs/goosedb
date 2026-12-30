@@ -432,9 +432,18 @@ impl TunnelSession {
     }
 }
 
-/// Registers a coordinator-side worker control tunnel in the current execution context's RPC pool.
+/// Registers a coordinator-side worker control tunnel in the active host's RPC pool.
 pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
-    crate::DistributedGlobalContext::current()
+    register_worker_tunnel_in(&goose_exec::pool::active_driver_host(), addr, session);
+}
+
+/// Registers a coordinator-side worker control tunnel in `host`'s RPC pool.
+pub fn register_worker_tunnel_in(
+    host: &goose_ir::GlobalContext,
+    addr: String,
+    session: Arc<TunnelSession>,
+) {
+    crate::DistributedGlobalContext::of(host)
         .rpc_pool()
         .register_tunnel(addr, session);
 }
@@ -442,7 +451,17 @@ pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
 /// Unregisters a coordinator-side worker control tunnel if the registered session matches
 /// `session`.
 pub fn unregister_worker_tunnel(addr: &str, session: &Arc<TunnelSession>) {
-    crate::DistributedGlobalContext::current()
+    unregister_worker_tunnel_in(&goose_exec::pool::active_driver_host(), addr, session);
+}
+
+/// Unregisters a coordinator-side worker control tunnel in `host`'s RPC pool if the registered
+/// session matches `session`.
+pub fn unregister_worker_tunnel_in(
+    host: &goose_ir::GlobalContext,
+    addr: &str,
+    session: &Arc<TunnelSession>,
+) {
+    crate::DistributedGlobalContext::of(host)
         .rpc_pool()
         .unregister_tunnel(addr, session);
 }
@@ -450,6 +469,21 @@ pub fn unregister_worker_tunnel(addr: &str, session: &Arc<TunnelSession>) {
 /// Dispatches an inbound worker-initiated RPC (such as `ChargeScanBytes`) arriving on the
 /// coordinator side of a worker control tunnel.
 pub fn dispatch_coordinator_tunnel_request(
+    expected_worker_addr: &str,
+    call_id: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    dispatch_coordinator_tunnel_request_in(
+        &goose_exec::pool::active_driver_host(),
+        expected_worker_addr,
+        call_id,
+        payload,
+    )
+}
+
+/// Dispatches an inbound worker-initiated RPC using `host`'s RPC pool.
+pub fn dispatch_coordinator_tunnel_request_in(
+    host: &goose_ir::GlobalContext,
     expected_worker_addr: &str,
     call_id: u64,
     payload: &[u8],
@@ -468,7 +502,7 @@ pub fn dispatch_coordinator_tunnel_request(
                     "Scan credit worker identity does not match tunnel",
                 )
             } else {
-                crate::DistributedGlobalContext::current()
+                crate::DistributedGlobalContext::of(host)
                     .rpc_pool()
                     .dispatch_tunnel_credit(
                         job_id,

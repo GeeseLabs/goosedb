@@ -270,7 +270,7 @@ pub const MAX_IDLE_PER_PEER: usize = 8;
 pub const MAX_IDLE_CONNECTIONS: usize = 256;
 
 fn max_idle_connections() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_exec::pool::active_driver_host()
         .open_file_limit()
         .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(16, 1024))
 }
@@ -538,7 +538,11 @@ impl ConnectionPool {
 // A scan credit listener belongs to one job. Its port can be rebound before the
 // previous accepted socket has observed shutdown.
 pub(crate) fn clear_credit_connections(job: u64) {
-    crate::DistributedGlobalContext::current()
+    clear_credit_connections_in(&goose_exec::pool::active_driver_host(), job);
+}
+
+pub(crate) fn clear_credit_connections_in(host: &goose_ir::GlobalContext, job: u64) {
+    crate::DistributedGlobalContext::of(host)
         .rpc_pool()
         .idle
         .lock()
@@ -599,7 +603,8 @@ fn exchange_payload_typed(
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    let pool = crate::DistributedGlobalContext::current().rpc_pool();
+    let pool =
+        crate::DistributedGlobalContext::of(&goose_exec::pool::active_driver_host()).rpc_pool();
     if crate::transport::tunnel::is_tunnel_addr(addr) {
         let session = pool.get_tunnel(addr).ok_or_else(|| {
             DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
@@ -653,8 +658,16 @@ fn exchange_payload_typed(
 
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
+    probe_worker_in(&goose_exec::pool::active_driver_host(), addr)
+}
+
+/// A fresh, idempotent health check using `host`'s RPC pool for tunnel lookups.
+pub fn probe_worker_in(
+    host: &goose_ir::GlobalContext,
+    addr: &str,
+) -> exn::Result<(), DistributedError> {
     if crate::transport::tunnel::is_tunnel_addr(addr) {
-        let session = crate::DistributedGlobalContext::current()
+        let session = crate::DistributedGlobalContext::of(host)
             .rpc_pool()
             .get_tunnel(addr)
             .ok_or_else(|| {

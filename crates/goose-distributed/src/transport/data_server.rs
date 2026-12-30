@@ -30,7 +30,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
 use crate::DistributedError;
@@ -46,7 +45,6 @@ use crate::transport::MAX_FRAME_BYTES;
 use crate::transport::framing::InterruptScope;
 use crate::transport::framing::PollHeader;
 use crate::transport::framing::TimeoutCache;
-use crate::transport::framing::host_cpus;
 
 const DATA_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DATA_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
@@ -79,10 +77,10 @@ impl DataFetchServer {
         store: Arc<ShufflePartitionStore>,
         inbox: Arc<WorkerJobRegistry>,
     ) -> Arc<Self> {
-        let cpus = host_cpus();
+        let host = store.host();
+        let cpus = host.available_parallelism();
         let warm = cpus.clamp(1, 64);
-        let max_conns =
-            data_connection_limit(cpus, goose_ir::GlobalContext::current().open_file_limit());
+        let max_conns = data_connection_limit(cpus, host.open_file_limit());
         let active_sockets: Arc<Mutex<HashMap<u64, TcpStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sockets_ref = Arc::clone(&active_sockets);
@@ -146,7 +144,8 @@ fn serve_data_connection(
         return;
     }
 
-    let mut last_activity_ns = GlobalContext::current().monotonic_ns();
+    let host = store.host();
+    let mut last_activity_ns = host.monotonic_ns();
     while !shutdown.load(Ordering::Acquire) {
         let header = match timeouts.read_header_with_poll(
             &mut socket,
@@ -156,7 +155,7 @@ fn serve_data_connection(
         ) {
             Ok(PollHeader::Eof) => break,
             Ok(PollHeader::Idle) => {
-                let now_ns = GlobalContext::current().monotonic_ns();
+                let now_ns = host.monotonic_ns();
                 if now_ns.saturating_sub(last_activity_ns) >= DATA_IDLE_TIMEOUT_NS {
                     break;
                 }
@@ -229,7 +228,7 @@ fn serve_data_connection(
         if !write_ok {
             break;
         }
-        last_activity_ns = GlobalContext::current().monotonic_ns();
+        last_activity_ns = host.monotonic_ns();
     }
     let _ = socket.shutdown(Shutdown::Both);
 }

@@ -69,6 +69,7 @@ enum ShuffleLease {
 
 /// Per-worker unified pull-based shuffle partition store.
 pub struct ShufflePartitionStore {
+    pub(crate) host: Arc<GlobalContext>,
     pub(crate) pool: Arc<MemoryPool>,
     pub(crate) force_spill: bool,
     pub(crate) reservoir: Arc<WorkerShuffleReservoir>,
@@ -85,23 +86,51 @@ pub struct ShufflePartitionStore {
 impl ShufflePartitionStore {
     /// Creates a new partition store charging hot shuffle chunks to `pool`.
     pub fn new(pool: Arc<MemoryPool>, force_spill: bool) -> Arc<Self> {
-        let cfg = ShuffleReservoirConfig::for_host(pool.limit_bytes());
-        Self::with_reservoir_config(pool, force_spill, cfg)
+        let host = goose_exec::pool::active_driver_host();
+        Self::new_for_host(host, pool, force_spill)
+    }
+
+    /// Creates a new partition store bound to an explicit [`GlobalContext`].
+    pub fn new_for_host(
+        host: Arc<GlobalContext>,
+        pool: Arc<MemoryPool>,
+        force_spill: bool,
+    ) -> Arc<Self> {
+        let cfg = ShuffleReservoirConfig::for_host_context(&host, pool.limit_bytes());
+        Self::with_reservoir_config_for_host(host, pool, force_spill, cfg)
     }
 
     /// Creates a partition store with an explicit [`ShuffleReservoirConfig`] (for deterministic
     /// tight-slot / dual-watermark testing).
+    #[cfg(feature = "test-utils")]
     pub fn with_reservoir_config(
         pool: Arc<MemoryPool>,
         force_spill: bool,
         cfg: ShuffleReservoirConfig,
     ) -> Arc<Self> {
+        let host = goose_exec::pool::active_driver_host();
+        Self::with_reservoir_config_for_host(host, pool, force_spill, cfg)
+    }
+
+    /// Creates a partition store with an explicit [`GlobalContext`] and [`ShuffleReservoirConfig`].
+    pub fn with_reservoir_config_for_host(
+        host: Arc<GlobalContext>,
+        pool: Arc<MemoryPool>,
+        force_spill: bool,
+        cfg: ShuffleReservoirConfig,
+    ) -> Arc<Self> {
         let metrics =
-            Arc::clone(crate::DistributedGlobalContext::current().shuffle_reservoir_metrics());
+            Arc::clone(crate::DistributedGlobalContext::of(&host).shuffle_reservoir_metrics());
+        let reservoir = Arc::new(WorkerShuffleReservoir::new_for_host(
+            Arc::clone(&host),
+            cfg,
+            metrics,
+        ));
         Arc::new(Self {
+            host,
             pool,
             force_spill,
-            reservoir: Arc::new(WorkerShuffleReservoir::new(cfg, metrics)),
+            reservoir,
             attempts: Mutex::default(),
             aborted_attempts: Mutex::default(),
             leases: Mutex::default(),
@@ -111,6 +140,10 @@ impl ShufflePartitionStore {
             job_arbiters: Mutex::default(),
             replays: Arc::default(),
         })
+    }
+
+    pub(crate) fn host(&self) -> &Arc<GlobalContext> {
+        &self.host
     }
 
     /// Returns this store's configured three-tier reservoir parameters.
@@ -358,13 +391,14 @@ impl ShufflePartitionStore {
         self.notify_space();
         self.reservoir.notify_all();
         self.replays.notify_all();
-        let deadline_ns = GlobalContext::current()
+        let deadline_ns = self
+            .host
             .monotonic_ns()
             .saturating_add(CLEAR_DRAIN_TIMEOUT_NS);
         for attempt in &removed {
             let mut inflight = attempt.inflight_drains.count.lock();
             while *inflight > 0 {
-                let now_ns = GlobalContext::current().monotonic_ns();
+                let now_ns = self.host.monotonic_ns();
                 if now_ns >= deadline_ns {
                     break;
                 }
@@ -643,9 +677,7 @@ impl ShufflePartitionStore {
         let mut can_evict = true;
         let mut transient_waits = 0u32;
         let mut stalled_waits = 0u32;
-        let wait_deadline_ns = GlobalContext::current()
-            .monotonic_ns()
-            .saturating_add(MAX_REPLAY_WAIT_NS);
+        let wait_deadline_ns = self.host.monotonic_ns().saturating_add(MAX_REPLAY_WAIT_NS);
         loop {
             if self.is_attempt_dropped(job_id, attempt) {
                 return Err(DistributedError::cancelled("Shuffle replay cancelled"));
@@ -700,7 +732,7 @@ impl ShufflePartitionStore {
                     }
                     if state.active.saturating_add(state.active_spans) > 0
                         && stalled_waits < MAX_STALLED_REPLAY_WAITS
-                        && GlobalContext::current().monotonic_ns() < wait_deadline_ns
+                        && self.host.monotonic_ns() < wait_deadline_ns
                     {
                         let wait = QueryDeadline::current().cap(Duration::from_millis(10));
                         if wait.is_zero() {
@@ -771,7 +803,7 @@ impl ShufflePartitionStore {
         }
         let wait_cap_ms = u64::from(req.wait_ms).min(MAX_PIPELINED_WAIT_MS);
         let deadline_ns = (wait_cap_ms > 0).then(|| {
-            GlobalContext::current()
+            self.host
                 .monotonic_ns()
                 .saturating_add(wait_cap_ms.saturating_mul(1_000_000))
         });
@@ -797,7 +829,7 @@ impl ShufflePartitionStore {
             let Some(end_ns) = deadline_ns else {
                 return Ok(None);
             };
-            let now_ns = GlobalContext::current().monotonic_ns();
+            let now_ns = self.host.monotonic_ns();
             if now_ns >= end_ns {
                 return Ok(None);
             }
@@ -844,7 +876,7 @@ impl ShufflePartitionStore {
             max_bytes
         };
         let wait_cap_ms = u64::from(req.wait_ms).min(MAX_PIPELINED_WAIT_MS);
-        let start_ns = (wait_cap_ms > 0).then(|| GlobalContext::current().monotonic_ns());
+        let start_ns = (wait_cap_ms > 0).then(|| self.host.monotonic_ns());
         let deadline_ns = start_ns.map(|s| s.saturating_add(wait_cap_ms.saturating_mul(1_000_000)));
 
         loop {
@@ -924,7 +956,7 @@ impl ShufflePartitionStore {
             let Some(end_ns) = deadline_ns else {
                 return Ok((Vec::new(), req.byte_offset, FetchStatus::Pending));
             };
-            let now_ns = GlobalContext::current().monotonic_ns();
+            let now_ns = self.host.monotonic_ns();
             if now_ns >= end_ns {
                 return Ok((Vec::new(), req.byte_offset, FetchStatus::Pending));
             }
