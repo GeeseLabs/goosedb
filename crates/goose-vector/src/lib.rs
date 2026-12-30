@@ -22,7 +22,7 @@ mod dispatch;
 pub mod eval_memory;
 pub mod io_scheduler;
 mod scan_budget;
-pub mod spill_workspace;
+mod spill_workspace;
 pub use container_memory::ContainerMemory;
 pub use container_memory::QueryMemoryLimitGuard;
 pub use container_memory::RetainedBuffer;
@@ -75,7 +75,7 @@ pub use spill_workspace::check_trace_quiescent;
 pub use spill_workspace::export_trace_jsonl;
 #[cfg(feature = "test-utils")]
 pub use spill_workspace::export_trace_jsonl_with_data_pool_brackets;
-pub mod batch;
+pub(crate) mod batch;
 pub mod bitmap;
 pub mod buffer;
 mod builder;
@@ -84,11 +84,11 @@ pub use builder::FixedColumnBuilder;
 pub use builder::FixedColumnRef;
 pub mod concrete;
 pub mod error;
-pub mod frame;
+pub(crate) mod frame;
 mod min_max;
 pub use min_max::min_max;
 pub mod runtime_filter;
-pub mod serialize;
+pub(crate) mod serialize;
 pub mod source;
 pub mod vector;
 
@@ -158,6 +158,7 @@ pub use serialize::encode_row_vector_chunk;
 #[cfg(feature = "test-utils")]
 pub use serialize::encode_row_vector_chunk_compressed;
 pub use serialize::row_vector_chunk_decode_reservation;
+#[cfg(feature = "test-utils")]
 pub use serialize::try_encode_row_vector_chunk_compressed;
 pub use source::ColumnEndpoints;
 pub use source::CustomMorsel;

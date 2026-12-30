@@ -1020,7 +1020,7 @@ impl<T: Copy + Default + Send + Sync + 'static> DerefMut for MutableBuffer<T> {
     }
 }
 
-#[doc(hidden)]
+/// Strong reference count of `slab`'s underlying allocation (test-only).
 #[cfg(feature = "test-utils")]
 pub fn slab_ref_count(slab: &AlignedSlab) -> usize {
     Arc::strong_count(&slab.raw)

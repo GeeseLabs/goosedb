@@ -669,7 +669,7 @@ pub struct PrimBuilder<T, P: Copy + Default + Send + Sync + 'static> {
 }
 
 impl<T, P: Copy + Default + Send + Sync + 'static> PrimBuilder<T, P> {
-    pub fn with_capacity_inner(capacity: usize) -> Self {
+    fn with_capacity_inner(capacity: usize) -> Self {
         Self {
             values: MutableBuffer::with_capacity(capacity),
             nulls: None,

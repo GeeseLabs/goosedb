@@ -119,7 +119,7 @@ impl VariantVectorBuilder {
         Ok(())
     }
 
-    pub fn try_append_variant_bytes_slice(
+    pub(crate) fn try_append_variant_bytes_slice(
         &mut self,
         bytes: &[u8],
     ) -> exn::Result<VariantSlice, VectorError> {
@@ -151,7 +151,7 @@ impl VariantVectorBuilder {
     }
 
     /// Reuses an existing `(offset, len)` span already stored in this builder's arena.
-    pub fn try_append_slice(&mut self, slice: VariantSlice) -> exn::Result<(), VectorError> {
+    pub(crate) fn try_append_slice(&mut self, slice: VariantSlice) -> exn::Result<(), VectorError> {
         let end = slice
             .offset
             .checked_add(slice.len)

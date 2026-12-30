@@ -18,16 +18,41 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::frame::*;
 use goose_vector::*;
 
 #[test]
 fn frame_materialization_budget_counts_width_and_repetitions() {
-    assert_eq!(remaining_frame_budget(128, &[(24, 4), (8, 4)]), Some(0));
-    assert_eq!(
-        remaining_frame_budget(128, &[(24, 4), (8, 4), (1, 1)]),
-        None
-    );
+    // Untrusted mount limit is 512 MiB (`512 * 2^20` bytes).
+    // With `rows = 2^20`, nominal widths (`Utf8` = 24B, `Int64` = 8B) plus a 480B repeated
+    // constant string charge `(24 + 480 + 8) * 2^20 == 512 MiB` exact (`remaining == 0`).
+    let rows = 1 << 20;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("i", DataType::Int64, false),
+    ]));
+    let exact = RowVector::new_with_rows(
+        Arc::clone(&schema),
+        vec![
+            Vector::new_constant(ScalarValue::Utf8("x".repeat(480)), rows),
+            Vector::new_constant(ScalarValue::Int64(7), rows),
+        ],
+        rows,
+    )
+    .unwrap();
+    assert!(GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&exact)).is_ok());
+
+    let over = RowVector::new_with_rows(
+        schema,
+        vec![
+            Vector::new_constant(ScalarValue::Utf8("x".repeat(481)), rows),
+            Vector::new_constant(ScalarValue::Int64(7), rows),
+        ],
+        rows,
+    )
+    .unwrap();
+    let over_slab = GooseFrame::encode_batch_aligned(&over);
+    assert!(GooseFrame::mount_slab(over_slab.clone()).is_err());
+    assert!(GooseFrame::mount_slab_trusted(over_slab).is_ok());
 }
 
 #[test]
@@ -41,7 +66,7 @@ fn local_and_public_mounts_validate_utf8_after_ascii_prefixes() {
         ],
     )
     .unwrap();
-    let batch = RowVector::new(schema, vec![column]).unwrap();
+    let batch = RowVector::new(Arc::clone(&schema), vec![column]).unwrap();
     let encoded = GooseFrame::encode_batch(&batch);
     let start = encoded.windows(4).position(|part| part == b"wxyz").unwrap();
     for pair in [[0xc3, 0xa9], [0xff, 0x80]] {
@@ -51,7 +76,20 @@ fn local_and_public_mounts_validate_utf8_after_ascii_prefixes() {
         assert!(GooseFrame::mount_slab(slab.clone()).is_err());
         assert!(GooseFrame::mount_slab_trusted(slab).is_err());
     }
-    assert!(is_ascii_frame(&vec![b'x'; 12000]));
+    let ascii_batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("x".repeat(12_000))])
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    let mounted_ascii =
+        GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&ascii_batch)).unwrap();
+    assert!(matches!(
+        mounted_ascii.column(0),
+        Vector::Flat(FlatVector::Utf8 { is_ascii: true, .. })
+    ));
 }
 
 #[test]

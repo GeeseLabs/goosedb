@@ -307,7 +307,7 @@ impl IoMorsel {
 
     pub fn downcast_custom<T: CustomMorsel + 'static>(&self) -> Option<&T> {
         match self {
-            Self::Custom(m) => m.as_any().downcast_ref::<T>(),
+            Self::Custom(m) => (&**m as &dyn Any).downcast_ref::<T>(),
             Self::Memory(_) => None,
         }
     }

@@ -415,6 +415,7 @@ impl ScanByteBudget {
     }
 
     /// Track a separate operation while charging the caller's ledger and remote reader.
+    #[cfg(feature = "test-utils")]
     pub fn tracked_child(&self, limit: Option<u64>, cancelled: Option<Arc<AtomicBool>>) -> Self {
         Self::tracked_with_cancellation(None, cancelled).with_parent_limits(limit, &[self])
     }
@@ -549,6 +550,7 @@ impl ScanByteBudget {
     }
 
     /// Starts a new progress interval, preserving the caller's query-wide scan charge.
+    #[cfg(feature = "test-utils")]
     pub fn reset_progress(&self) {
         if let Some(progress) = &self.progress {
             *progress.work.lock().expect("query scan work") = Default::default();
