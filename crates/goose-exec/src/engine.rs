@@ -24,13 +24,13 @@ mod context;
 pub(crate) mod grouping;
 pub(crate) mod pipeline;
 pub(crate) mod pull;
-mod recursive_union;
+pub(crate) mod recursive_union;
 pub(crate) mod result_worker;
-mod set_op_dedup;
-mod sort_exec;
+pub(crate) mod set_op_dedup;
+pub(crate) mod sort_exec;
 pub(crate) mod steps;
-mod subquery_join;
-mod variant_projection;
+pub(crate) mod subquery_join;
+pub(crate) mod variant_projection;
 pub(crate) mod witness;
 
 use std::collections::HashMap;
@@ -290,7 +290,7 @@ fn can_append_streaming_limit(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(super) fn execute_uncorrelated_single_build(
+pub(crate) fn execute_uncorrelated_single_build(
     right: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
@@ -725,14 +725,14 @@ fn execute_distinct(
 
 /// A terminal sorted result can leave its final merge paused between batches. Interior
 /// operators can require replay or retain memory and keep their spillable output.
-struct RootBatches {
-    rows: BatchStream,
-    profile: ExecutionProfileNode,
-    sort_metrics: Option<Arc<OperatorMetrics>>,
+pub(crate) struct RootBatches {
+    pub(crate) rows: BatchStream,
+    pub(crate) profile: ExecutionProfileNode,
+    pub(crate) sort_metrics: Option<Arc<OperatorMetrics>>,
 }
 
 impl RootBatches {
-    fn open(
+    pub(crate) fn open(
         plan: &PhysicalPlan,
         ctx: &ExecutionContext<'_>,
         summary: &mut Option<SinkCommitInfo>,
@@ -979,7 +979,7 @@ fn with_ordered_producer<T>(
     })
 }
 
-pub(super) fn execute_node_stream(
+pub(crate) fn execute_node_stream(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,

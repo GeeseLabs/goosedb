@@ -26,16 +26,16 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
-use super::ExchangeBatchStream;
-use super::ExecutionContext;
-use super::grouping::partial::DriverPartialAgg;
-use super::grouping::sink::AggregateSink;
-use super::pipeline::CrossJoinFanout;
-use super::pull::PhysicalPullSink;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::FastPath;
 use crate::distributed::shuffle::DriverShuffleWriter;
+use crate::engine::ExchangeBatchStream;
+use crate::engine::ExecutionContext;
+use crate::engine::grouping::partial::DriverPartialAgg;
+use crate::engine::grouping::sink::AggregateSink;
+use crate::engine::pipeline::CrossJoinFanout;
+use crate::engine::pull::PhysicalPullSink;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -72,7 +72,7 @@ pub enum PipelineSource<'plan> {
         metrics: Arc<OperatorMetrics>,
         name: String,
         /// The global TopN reading this scan, when splits can be ordered and skipped.
-        topn: Option<super::pipeline::ScanTopN>,
+        topn: Option<crate::engine::pipeline::ScanTopN>,
     },
     ExchangeStream {
         exchange_id: u64,
@@ -153,8 +153,8 @@ pub enum StreamStep {
         name: String,
         right_profile: ExecutionProfileNode,
     },
-    NotIn(Box<super::subquery_join::NotInMembership>),
-    CandidateJoin(Box<super::witness::CandidateJoin>),
+    NotIn(Box<crate::engine::subquery_join::NotInMembership>),
+    CandidateJoin(Box<crate::engine::witness::CandidateJoin>),
     ElidedJoinProject {
         _filter_charge: MemoryReservation,
         left_indices: Option<Vec<usize>>,
@@ -170,7 +170,7 @@ pub enum StreamStep {
         kind: Kind,
         name: String,
     },
-    SetOpDedup(Box<super::set_op_dedup::SetOpDedup>),
+    SetOpDedup(Box<crate::engine::set_op_dedup::SetOpDedup>),
 
     RowNumbers {
         next: std::sync::atomic::AtomicU64,
@@ -209,7 +209,7 @@ impl StreamStep {
     }
 }
 
-pub(super) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryReservation>) -> exn::Result<(), ExecError>
+pub(crate) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryReservation>) -> exn::Result<(), ExecError>
     + Sync
     + 'a;
 
@@ -242,7 +242,7 @@ pub enum DriverSink<'a> {
         Arc<OperatorMetrics>,
     ),
 
-    Witness(&'a super::witness::CandidateIndex),
+    Witness(&'a crate::engine::witness::CandidateIndex),
     GraceBuild(Arc<crate::operators::hash_join::spill::GraceBuildCollector>),
     GracePartition(Arc<crate::operators::hash_join::spill::GracePartitionWriters>),
 
@@ -269,12 +269,12 @@ pub struct PipelineResult {
 
 /// Pushes unary streaming physical nodes (`Filter`, `Unnest`, `Expand`, `Project`, `Limit`)
 /// onto `steps`. Returns `false` if `node` requires specialized handling.
-pub(super) fn try_push_simple_step(
+pub(crate) fn try_push_simple_step(
     steps: &mut Vec<StreamStep>,
     node: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
-    if let Some(spec) = super::subquery_join::NotInSpec::new(node)
+    if let Some(spec) = crate::engine::subquery_join::NotInSpec::new(node)
         && spec.admitted(ctx)
         && ctx.config.fast_paths.select(FastPath::JoinNotInFused)
     {
@@ -368,7 +368,7 @@ pub(super) fn try_push_simple_step(
     })
 }
 
-pub(super) fn streams_row_numbers(plan: &PhysicalPlan) -> bool {
+pub(crate) fn streams_row_numbers(plan: &PhysicalPlan) -> bool {
     plan.streams_row_numbers()
 }
 
@@ -455,7 +455,7 @@ fn coerce_join_key(
     Ok((wrap(left, l_dt), wrap(right, r_dt)))
 }
 
-pub(super) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
+pub(crate) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
     steps.iter().any(|s| match s {
         StreamStep::Limit { .. } => true,
         StreamStep::HashJoinProbe { early_stop, .. } => *early_stop,
@@ -463,7 +463,7 @@ pub(super) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
     })
 }
 
-pub(super) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
+pub(crate) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
     steps.iter().any(|s| match s {
         StreamStep::Limit { op, .. } => op.is_exhausted(),
         StreamStep::HashJoinProbe {
@@ -483,7 +483,7 @@ pub fn apply_steps_and_feed(
     apply_steps_and_feed_with_bytes(batch, None, steps, join_scratches, sink, ctx)
 }
 
-pub(super) fn apply_steps_and_feed_with_bytes(
+pub(crate) fn apply_steps_and_feed_with_bytes(
     batch: RowVector,
     in_bytes: Option<u64>,
     steps: &[StreamStep],
@@ -494,7 +494,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
     apply_steps_and_feed_with_fanout(batch, in_bytes, steps, join_scratches, sink, ctx, None)
 }
 
-pub(super) fn apply_steps_and_feed_with_fanout(
+pub(crate) fn apply_steps_and_feed_with_fanout(
     mut batch: RowVector,
     mut in_bytes: Option<u64>,
     steps: &[StreamStep],
@@ -812,7 +812,7 @@ pub(super) fn apply_steps_and_feed_with_fanout(
     feed_sink_with_bytes(sink, batch, in_bytes, None, ctx)
 }
 
-pub(super) fn feed_sink(
+pub(crate) fn feed_sink(
     sink: &mut DriverSink,
     batch: RowVector,
     donor: Option<&mut MemoryReservation>,
@@ -821,7 +821,7 @@ pub(super) fn feed_sink(
     feed_sink_with_bytes(sink, batch, None, donor, ctx)
 }
 
-pub(super) fn feed_sink_with_bytes(
+pub(crate) fn feed_sink_with_bytes(
     sink: &mut DriverSink,
     batch: RowVector,
     in_bytes: Option<u64>,
@@ -987,7 +987,7 @@ pub(super) fn feed_sink_with_bytes(
     Ok(())
 }
 
-pub(super) fn step_profile_node(
+pub(crate) fn step_profile_node(
     step: &StreamStep,
     child: ExecutionProfileNode,
 ) -> ExecutionProfileNode {

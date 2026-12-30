@@ -27,15 +27,15 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::Vector;
 
-use super::GroupingRequest;
-use super::bare_column_index;
-use super::lineage::Hop;
-use super::lineage::integer_probe_slot;
-use super::lineage::single_integer_inner_keys;
-use super::lineage::trace;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::GroupingRequest;
+use crate::engine::grouping::bare_column_index;
+use crate::engine::grouping::lineage::Hop;
+use crate::engine::grouping::lineage::integer_probe_slot;
+use crate::engine::grouping::lineage::single_integer_inner_keys;
+use crate::engine::grouping::lineage::trace;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
@@ -64,7 +64,7 @@ fn forwarding_chain(plan: &PhysicalPlan) -> impl Iterator<Item = &PhysicalPlan> 
     std::iter::successors(Some(plan), |plan| forwarded_input(plan))
 }
 
-pub(in crate::engine) fn partial_agg_group_count(plan: &PhysicalPlan) -> Option<usize> {
+pub(crate) fn partial_agg_group_count(plan: &PhysicalPlan) -> Option<usize> {
     match forwarding_chain(plan).last()? {
         PhysicalPlan::HashAgg {
             mode: HashAggMode::Partial,
@@ -124,7 +124,7 @@ struct BuildColumn<'a> {
     name: &'a str,
 }
 
-pub(super) enum FinalAggUniqueBypass {
+pub(crate) enum FinalAggUniqueBypass {
     Direct,
     BuildColProved {
         cols: Vec<(String, usize)>,
@@ -141,7 +141,7 @@ pub(super) enum FinalAggUniqueBypass {
 /// `HashAgg(Partial)` whose group key remains a proven unique key of the final group columns
 /// after passing only through filters, projections, and runtime-verified unique inner joins
 /// (optionally proving uniqueness of a build-side natural key on `table.build_batch`).
-pub(super) fn check_unique_final_agg_pipeline(
+pub(crate) fn check_unique_final_agg_pipeline(
     input: &PhysicalPlan,
     source: &PipelineSource,
     steps: &[StreamStep],
@@ -450,7 +450,7 @@ fn static_unique_pipeline_eligible(
 /// typed `NULL` literals (which parent operators never read, as guaranteed by
 /// `needed_output_cols`). If runtime uniqueness verification fails or falls back, the
 /// caller drops the speculative pipeline and runs the original unpruned `req.input`.
-pub(super) fn build_speculative_pruned_unique_input(
+pub(crate) fn build_speculative_pruned_unique_input(
     req: &GroupingRequest<'_, '_>,
     raw_input_schema: &Schema,
     final_group_len: usize,

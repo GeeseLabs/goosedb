@@ -27,30 +27,30 @@ use goose_vector::ScanAggOp;
 use goose_vector::ScanAggSpec;
 use goose_vector::ScanAggStateKind;
 
-use super::GroupingOutput;
-use super::GroupingRequest;
-use super::bare_column_index;
-use super::deferred_keys::DeferredFdRecovery;
-use super::deferred_keys::rank_before_recovery;
-use super::deferred_keys::reconstruct_deferred_fd_batches;
-use super::deferred_keys::try_defer_unique_join_group_keys;
-use super::dictionary::GroupDictionary;
-use super::lineage::Hop;
-use super::lineage::slots;
-use super::lineage::trace;
-use super::standard::certified_multi_int_group_bounds;
-use super::standard::certified_single_int_group_domain;
-use super::standard::configure_parallel_groups_with_domain;
-use super::standard::execute_raw_spill_grouping;
-use super::standard::execute_standard_grouping;
-use super::unique_bypass::FinalAggUniqueBypass;
-use super::unique_bypass::build_speculative_pruned_unique_input;
-use super::unique_bypass::check_unique_final_agg_pipeline;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::GroupingOutput;
+use crate::engine::grouping::GroupingRequest;
+use crate::engine::grouping::bare_column_index;
+use crate::engine::grouping::deferred_keys::DeferredFdRecovery;
+use crate::engine::grouping::deferred_keys::rank_before_recovery;
+use crate::engine::grouping::deferred_keys::reconstruct_deferred_fd_batches;
+use crate::engine::grouping::deferred_keys::try_defer_unique_join_group_keys;
+use crate::engine::grouping::dictionary::GroupDictionary;
+use crate::engine::grouping::lineage::Hop;
+use crate::engine::grouping::lineage::slots;
+use crate::engine::grouping::lineage::trace;
+use crate::engine::grouping::standard::certified_multi_int_group_bounds;
+use crate::engine::grouping::standard::certified_single_int_group_domain;
+use crate::engine::grouping::standard::configure_parallel_groups_with_domain;
+use crate::engine::grouping::standard::execute_raw_spill_grouping;
+use crate::engine::grouping::standard::execute_standard_grouping;
+use crate::engine::grouping::unique_bypass::FinalAggUniqueBypass;
+use crate::engine::grouping::unique_bypass::build_speculative_pruned_unique_input;
+use crate::engine::grouping::unique_bypass::check_unique_final_agg_pipeline;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose_pipeline;
 use crate::engine::pipeline::run_decomposed_pipeline;
@@ -147,12 +147,12 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
 }
 
 #[derive(Default)]
-pub(super) struct GroupingOptions<'a> {
-    pub(super) filters: Vec<goose_vector::RuntimeFilter>,
-    pub(super) output_steps: &'a [StreamStep],
-    pub(super) rank: Option<(usize, &'a [SortExpr])>,
-    pub(super) keep_dictionaries: Option<&'a mut Vec<GroupDictionary>>,
-    pub(super) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
+pub(crate) struct GroupingOptions<'a> {
+    pub(crate) filters: Vec<goose_vector::RuntimeFilter>,
+    pub(crate) output_steps: &'a [StreamStep],
+    pub(crate) rank: Option<(usize, &'a [SortExpr])>,
+    pub(crate) keep_dictionaries: Option<&'a mut Vec<GroupDictionary>>,
+    pub(crate) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
 }
 
 /// Streaming O(1)-memory ordered aggregation applies when upstream already delivers
@@ -266,7 +266,7 @@ impl KeyEncodingPlan {
                 };
                 dictionaries = fast_paths
                     .attempt(FastPath::AggGroupDictionary, || {
-                        Some(super::dictionary::prepare(
+                        Some(crate::engine::grouping::dictionary::prepare(
                             steps,
                             materialized_rows,
                             req,
@@ -298,7 +298,7 @@ impl KeyEncodingPlan {
 /// Upgrades a bare scan feeding the aggregate with at most one of two paths: the whole
 /// global aggregate moves into the scan, or its decimal inputs are decoded narrow.
 /// Returns true when the scan now emits the partial states this operator would.
-pub(super) fn try_push_scan_aggregates_or_narrow_decimals(
+pub(crate) fn try_push_scan_aggregates_or_narrow_decimals(
     source: &mut PipelineSource<'_>,
     agg_exec: &mut HashAggExec,
     input_schema: &Schema,
@@ -352,7 +352,7 @@ pub(super) fn try_push_scan_aggregates_or_narrow_decimals(
 }
 
 #[stacksafe::stacksafe]
-pub(in crate::engine) fn execute_grouping_filtered<'plan>(
+pub(crate) fn execute_grouping_filtered<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
     filters: Vec<goose_vector::RuntimeFilter>,
@@ -371,7 +371,7 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     )
 }
 
-pub(super) fn execute_grouping_filtered_inner<'plan>(
+pub(crate) fn execute_grouping_filtered_inner<'plan>(
     mut req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
     opts: GroupingOptions<'_>,
@@ -600,7 +600,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         )?
     };
     if !dictionaries.is_empty() && keep_dictionaries.is_none() {
-        out_batches = super::dictionary::decode_all(
+        out_batches = crate::engine::grouping::dictionary::decode_all(
             &mut dictionaries,
             out_batches,
             req.schema,

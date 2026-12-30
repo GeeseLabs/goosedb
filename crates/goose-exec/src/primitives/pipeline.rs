@@ -24,9 +24,6 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-pub(crate) use super::pipeline_finalize::FusedAggSink;
-pub(crate) use super::pipeline_finalize::FusedDriverOutcome;
-pub(crate) use super::pipeline_finalize::finalize_fused_primitives;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
@@ -55,6 +52,9 @@ use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::open_addr::max_groups_for_slots;
+pub(crate) use crate::primitives::pipeline_finalize::FusedAggSink;
+pub(crate) use crate::primitives::pipeline_finalize::FusedDriverOutcome;
+pub(crate) use crate::primitives::pipeline_finalize::finalize_fused_primitives;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::TileGroupInput;
@@ -295,7 +295,7 @@ pub enum PrimitiveMode {
 }
 
 impl PrimitiveMode {
-    pub(super) fn has_groups(&self) -> bool {
+    pub(crate) fn has_groups(&self) -> bool {
         match self {
             Self::Global { has_rows, .. } => *has_rows,
             Self::Grouped64 { table, .. } => table.num_groups() > 0,
@@ -326,7 +326,7 @@ impl PrimitiveMode {
     /// Streams accumulated state as bounded partial-state `RowVector` chunks (at most
     /// [`PARTIAL_CHUNK_GROUPS`] groups per chunk) into `on_chunk`, avoiding whole-table
     /// peak allocations during fallback or spill migration.
-    pub(super) fn for_each_partial_chunk(
+    pub(crate) fn for_each_partial_chunk(
         &self,
         plan: &FusedAggPlan,
         mut on_chunk: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
@@ -355,7 +355,7 @@ impl PrimitiveMode {
     }
 }
 
-pub(super) fn emit_grouped_partial_chunks<K: PackedKey>(
+pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
     table: &OpenAddrTable<K>,
     accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
@@ -420,23 +420,23 @@ impl PrimitiveDriverInner {
     }
 }
 
-pub(super) enum DriverStateKind {
+pub(crate) enum DriverStateKind {
     Primitive(Box<PrimitiveDriverInner>),
     Fallback(Box<AggregateSink>),
 }
 
 pub struct FusedAggDriver {
     plan: Arc<FusedAggPlan>,
-    pub(super) state: DriverStateKind,
-    pub(super) reservation: MemoryReservation,
-    pub(super) poison: Option<ExecError>,
+    pub(crate) state: DriverStateKind,
+    pub(crate) reservation: MemoryReservation,
+    pub(crate) poison: Option<ExecError>,
     spill: Option<Arc<AggSpillCoordinator>>,
     pool: Option<Arc<MemoryPool>>,
     rows_seen: u64,
 }
 
 impl FusedAggDriver {
-    pub(super) fn new(
+    pub(crate) fn new(
         plan: Arc<FusedAggPlan>,
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
@@ -475,14 +475,14 @@ impl FusedAggDriver {
         })
     }
 
-    pub(super) fn check_poison(&self) -> exn::Result<(), ExecError> {
+    pub(crate) fn check_poison(&self) -> exn::Result<(), ExecError> {
         if let Some(err) = &self.poison {
             return Err(exn::Exn::new(err.clone()));
         }
         Ok(())
     }
 
-    pub(super) fn ingest(
+    pub(crate) fn ingest(
         &mut self,
         batch: RowVector,
         flow_bytes: Option<u64>,
@@ -736,7 +736,7 @@ impl FusedAggDriver {
     /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded
     /// chunks (or streams directly into `AggSpillCoordinator` if `work` is provided or memory
     /// admission fails under tight pools).
-    pub(super) fn transition_to_fallback(&mut self) -> exn::Result<(), ExecError> {
+    pub(crate) fn transition_to_fallback(&mut self) -> exn::Result<(), ExecError> {
         self.transition_to_fallback_inner(None)
     }
 

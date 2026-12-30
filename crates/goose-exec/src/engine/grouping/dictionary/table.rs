@@ -33,7 +33,7 @@ use crate::primitives::open_addr::probe_slot;
 /// Compact contiguous UTF-8 interning table with power-of-two linear probing.
 /// Frozen instances are immutable and `Send + Sync`, allowing lock-free parallel
 /// dictionary remapping across rollup drivers.
-pub(super) struct ArenaStringTable {
+pub(crate) struct ArenaStringTable {
     arena: Vec<u8>,
     offsets: Vec<u32>,
     slots: Vec<u32>,
@@ -41,7 +41,7 @@ pub(super) struct ArenaStringTable {
 }
 
 impl ArenaStringTable {
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             arena: Vec::new(),
             offsets: vec![0],
@@ -50,7 +50,7 @@ impl ArenaStringTable {
         }
     }
 
-    pub(super) fn new(reservation: &mut MemoryReservation) -> Option<Self> {
+    pub(crate) fn new(reservation: &mut MemoryReservation) -> Option<Self> {
         let mut table = Self::empty();
         table.grow(reservation)?;
         Some(table)
@@ -68,11 +68,11 @@ impl ArenaStringTable {
         .ok()
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -84,7 +84,7 @@ impl ArenaStringTable {
     }
 
     #[inline]
-    pub(super) fn get(&self, s: &[u8]) -> Option<u32> {
+    pub(crate) fn get(&self, s: &[u8]) -> Option<u32> {
         if self.slots.is_empty() {
             return None;
         }
@@ -92,7 +92,7 @@ impl ArenaStringTable {
         (id != EMPTY_SLOT).then_some(id)
     }
 
-    pub(super) fn intern(
+    pub(crate) fn intern(
         &mut self,
         s: &[u8],
         max_labels: usize,
@@ -125,14 +125,14 @@ impl ArenaStringTable {
         Some(next_id_u32)
     }
 
-    pub(super) fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.arena
             .capacity()
             .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.slots.capacity().saturating_mul(size_of::<u32>()))
     }
 
-    pub(super) fn build_labels_vector(
+    pub(crate) fn build_labels_vector(
         &self,
         reservation: &mut MemoryReservation,
     ) -> Option<Vector> {

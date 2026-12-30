@@ -18,15 +18,15 @@ use fastant::Instant;
 use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 
-use super::GroupingOutput;
-use super::GroupingRequest;
-use super::execute::try_push_scan_aggregates_or_narrow_decimals;
 use crate::ProfileHashAggMode;
 use crate::ProfileOperatorKind;
 use crate::config::FastPath;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::GroupingOutput;
+use crate::engine::grouping::GroupingRequest;
+use crate::engine::grouping::execute::try_push_scan_aggregates_or_narrow_decimals;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose_pipeline;
 use crate::engine::pipeline::run_decomposed_pipeline;
@@ -46,7 +46,7 @@ pub enum PartialSink<'a> {
     Pull(&'a PhysicalPullSink),
 }
 
-pub(in crate::engine) fn try_streaming_partial(
+pub(crate) fn try_streaming_partial(
     plan: &PhysicalPlan,
     target: PartialSink<'_>,
     ctx: &ExecutionContext<'_>,
@@ -173,7 +173,7 @@ fn pool_under_pressure(ctx: &ExecutionContext<'_>) -> bool {
 }
 
 pub struct DriverPartialAgg<'a> {
-    pub(in crate::engine) exec: Arc<HashAggExec>,
+    pub(crate) exec: Arc<HashAggExec>,
     pub state: DriverAggState,
     reservation: MemoryReservation,
     output: PartialOutput<'a>,
@@ -214,7 +214,7 @@ impl<'a> DriverPartialAgg<'a> {
         }
     }
 
-    pub(in crate::engine) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         !self.flushed_any && !self.state.has_groups()
     }
 
@@ -295,7 +295,7 @@ impl<'a> DriverPartialAgg<'a> {
 
     /// Emits the groups held so far. A pipeline calls this between union branches,
     /// after their drivers returned.
-    pub(in crate::engine) fn flush_groups(
+    pub(crate) fn flush_groups(
         &mut self,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<(), ExecError> {
@@ -337,7 +337,7 @@ impl<'a> DriverPartialAgg<'a> {
     }
 
     /// Emits the remaining groups and closes the output once every driver returned.
-    pub(in crate::engine) fn finish(
+    pub(crate) fn finish(
         mut self,
         emit_global_identity: bool,
         ctx: &ExecutionContext<'_>,
@@ -369,7 +369,7 @@ fn outside_drivers(
 
 /// Executes a root `HashAggMode::Partial` stage whose materialized groups feed a distributed
 /// `StreamingShuffle`.
-pub(in crate::engine) fn try_execute_partial_for_shuffle(
+pub(crate) fn try_execute_partial_for_shuffle(
     plan: &PhysicalPlan,
     stream: &StreamingShuffle<'_>,
     ctx: &ExecutionContext<'_>,
@@ -402,12 +402,12 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
         needed_output_cols: None,
         positional_input: None,
     };
-    match super::execute::execute_grouping_filtered_inner(
+    match crate::engine::grouping::execute::execute_grouping_filtered_inner(
         req,
         ctx,
-        super::execute::GroupingOptions {
+        crate::engine::grouping::execute::GroupingOptions {
             shuffle_stream: Some(stream),
-            ..super::execute::GroupingOptions::default()
+            ..crate::engine::grouping::execute::GroupingOptions::default()
         },
     )? {
         GroupingOutput::Pipeline(source, steps) => {

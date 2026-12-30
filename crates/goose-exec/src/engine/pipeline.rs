@@ -21,17 +21,17 @@
 //! - [`stage`] runs a decomposed pipeline; [`driver_source`] and [`table_scan`] drive its sources.
 //! - [`sink`] builds per-driver sinks and merges them; [`scheduling`] runs the driver tasks.
 
-pub(super) mod cross_fanout;
+pub(crate) mod cross_fanout;
 pub(crate) mod decompose;
-mod driver_source;
+pub(crate) mod driver_source;
 pub(crate) mod join_build;
-mod join_filters;
+pub(crate) mod join_filters;
 pub(crate) mod output;
-mod scan_bloom;
-mod scan_topn;
+pub(crate) mod scan_bloom;
+pub(crate) mod scan_topn;
 pub(crate) mod scheduling;
 pub(crate) mod sink;
-mod sorted_join_source;
+pub(crate) mod sorted_join_source;
 pub(crate) mod source;
 pub(crate) mod stage;
 pub(crate) mod table_scan;
@@ -49,26 +49,26 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
 use parking_lot::Mutex;
 
-pub(in crate::engine) use self::cross_fanout::CrossJoinFanout;
+pub(crate) use self::cross_fanout::CrossJoinFanout;
 use self::decompose::decompose_for_sink;
-pub(super) use self::decompose::decompose_pipeline;
-pub(super) use self::join_build::join_materialized_probe;
-pub(super) use self::sink::topn_state;
-pub(super) use self::source::ScanTopN;
-pub(super) use self::stage::run_decomposed_pipeline;
+pub(crate) use self::decompose::decompose_pipeline;
+pub(crate) use self::join_build::join_materialized_probe;
+pub(crate) use self::sink::topn_state;
+pub(crate) use self::source::ScanTopN;
+pub(crate) use self::stage::run_decomposed_pipeline;
 #[cfg(feature = "test-utils")]
 pub use self::table_scan::ScanHeadroomInput;
 #[cfg(feature = "test-utils")]
 pub(crate) use self::table_scan::compute_scan_headroom_and_rows;
 #[cfg(feature = "test-utils")]
 pub(crate) use self::table_scan::compute_scan_slot_bytes;
-pub(super) use self::union::execute_filtered_union;
-use super::ExecutionContext;
-use super::grouping::partial::PartialSink;
-use super::pull::PhysicalPullSink;
-use super::steps::ForwardBatch;
-use super::steps::PipelineResult;
+pub(crate) use self::union::execute_filtered_union;
 use crate::distributed::shuffle::StreamingShuffle;
+use crate::engine::ExecutionContext;
+use crate::engine::grouping::partial::PartialSink;
+use crate::engine::pull::PhysicalPullSink;
+use crate::engine::steps::ForwardBatch;
+use crate::engine::steps::PipelineResult;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
@@ -83,9 +83,9 @@ use crate::planner::PhysicalPlan;
 /// cutoff its drivers share with the pipeline's scan.
 #[derive(Clone, Copy)]
 pub struct Rank<'a> {
-    pub(super) fetch: usize,
-    pub(super) order: &'a [SortExpr],
-    pub(super) cutoff: Option<&'a Arc<TopNCutoff>>,
+    pub(crate) fetch: usize,
+    pub(crate) order: &'a [SortExpr],
+    pub(crate) cutoff: Option<&'a Arc<TopNCutoff>>,
 }
 
 #[derive(Clone)]
@@ -124,7 +124,7 @@ pub enum PipelineSinkKind<'a> {
     ),
     Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
 
-    Witness(&'a super::witness::CandidateIndex),
+    Witness(&'a crate::engine::witness::CandidateIndex),
     GraceBuild(Arc<GraceBuildCollector>),
     GracePartition(Arc<GracePartitionWriters>),
 
@@ -153,7 +153,7 @@ impl PipelineSinkKind<'_> {
         }
     }
 
-    pub(super) fn target(&self) -> &Self {
+    pub(crate) fn target(&self) -> &Self {
         match self {
             Self::Branch { target, .. } => target.target(),
             _ => self,
@@ -193,7 +193,7 @@ impl PipelineSinkKind<'_> {
     }
 }
 
-pub(super) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
+pub(crate) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan { .. }
         | PhysicalPlan::Values { .. }
@@ -239,8 +239,8 @@ pub fn run_pipeline_with_filters(
     let has_unordered_join_probe = steps.iter().any(|s| {
         matches!(
             s,
-            super::steps::StreamStep::HashJoinProbe { .. }
-                | super::steps::StreamStep::CandidateJoin(_)
+            crate::engine::steps::StreamStep::HashJoinProbe { .. }
+                | crate::engine::steps::StreamStep::CandidateJoin(_)
         )
     });
     let ordered = !has_unordered_join_probe

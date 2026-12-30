@@ -24,8 +24,8 @@ use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::TableSource;
 
-use super::join_build::BuiltJoin;
 use crate::engine::ExecutionContext;
+use crate::engine::pipeline::join_build::BuiltJoin;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -52,22 +52,22 @@ fn estimate_build_selectivity(
     }
 }
 
-pub(super) struct ElisionTarget<'a> {
-    pub(super) scan_table_source: Option<&'a Arc<dyn TableSource>>,
-    pub(super) scan_proj_schema: Option<&'a Schema>,
-    pub(super) keys: &'a [(usize, String)],
+pub(crate) struct ElisionTarget<'a> {
+    pub(crate) scan_table_source: Option<&'a Arc<dyn TableSource>>,
+    pub(crate) scan_proj_schema: Option<&'a Schema>,
+    pub(crate) keys: &'a [(usize, String)],
 }
 
-pub(super) struct ElisionCandidate<'a> {
-    pub(super) right: &'a PhysicalPlan,
-    pub(super) right_key: &'a Expr,
-    pub(super) join_type: JoinType,
-    pub(super) build_batches: &'a [RowVector],
-    pub(super) join_metrics: &'a Arc<OperatorMetrics>,
-    pub(super) right_profile: &'a ExecutionProfileNode,
+pub(crate) struct ElisionCandidate<'a> {
+    pub(crate) right: &'a PhysicalPlan,
+    pub(crate) right_key: &'a Expr,
+    pub(crate) join_type: JoinType,
+    pub(crate) build_batches: &'a [RowVector],
+    pub(crate) join_metrics: &'a Arc<OperatorMetrics>,
+    pub(crate) right_profile: &'a ExecutionProfileNode,
 }
 
-pub(super) fn try_build_elided_exact_rf(
+pub(crate) fn try_build_elided_exact_rf(
     target: ElisionTarget<'_>,
     candidate: ElisionCandidate<'_>,
     ctx: &ExecutionContext<'_>,
@@ -118,7 +118,7 @@ pub(super) fn try_build_elided_exact_rf(
     }))
 }
 
-pub(super) fn collect_join_advisory_filters(
+pub(crate) fn collect_join_advisory_filters(
     ht: &HashJoinTable,
     right: &PhysicalPlan,
     multiple_keys: bool,
@@ -201,7 +201,7 @@ fn stable_membership(node: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
 /// If an earlier inner (or semi) join has already restricted the probe key, every
 /// matching row of this build has that membership too. Reuse the completed
 /// filter's shared payload; the original joins still check equality and multiplicity.
-pub(super) fn sibling_filters(
+pub(crate) fn sibling_filters(
     nodes: &[&PhysicalPlan],
     built: &[Option<BuiltJoin>],
     spec: &filter_lineage::JoinFilterSpec,
@@ -299,7 +299,7 @@ pub(super) fn sibling_filters(
 
 /// Materializes the small preserved side once and derives a probe-side membership filter
 /// for the opposite scan (sound for both `LeftSemi` and `LeftAnti`).
-pub(super) fn build_semi_probe_filter(
+pub(crate) fn build_semi_probe_filter(
     plan: &PhysicalPlan,
     keys: &[(usize, String)],
     base: u64,
@@ -322,9 +322,9 @@ pub(super) fn build_semi_probe_filter(
         unreachable!()
     };
     let (mut probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
-    if super::decompose::should_short_circuit_empty_join_side(
+    if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
-        super::decompose::JoinEmptySide::Left,
+        crate::engine::pipeline::decompose::JoinEmptySide::Left,
         right,
         &mut probe,
         ctx,
@@ -358,5 +358,5 @@ pub(super) fn build_semi_probe_filter(
         },
     )?;
     let source = crate::engine::steps::PipelineSource::replay(probe, left_schema, lp);
-    super::join_materialized_probe(plan, source, Some(filters), ctx)
+    crate::engine::pipeline::join_materialized_probe(plan, source, Some(filters), ctx)
 }

@@ -19,21 +19,21 @@ use std::sync::Arc;
 use goose_ir::JoinType;
 use goose_vector::RuntimeFilter;
 
-use super::ExecutionContext;
-use super::ProfileStart;
-use super::pipeline::PipelineSinkKind;
-use super::pipeline::run_pipeline_with_filters;
-use super::pipeline::run_streaming_pipeline;
-use super::steps::GlobalSinkResult;
-use super::steps::PipelineSource;
-use super::steps::StreamStep;
 use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExecutionContext;
+use crate::engine::ProfileStart;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::run_pipeline_with_filters;
+use crate::engine::pipeline::run_streaming_pipeline;
+use crate::engine::steps::GlobalSinkResult;
+use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
-pub(super) use crate::operators::witness::CandidateIndex;
-pub(super) use crate::operators::witness::CandidateJoin;
+pub(crate) use crate::operators::witness::CandidateIndex;
+pub(crate) use crate::operators::witness::CandidateJoin;
 use crate::planner::PhysicalPlan;
 use crate::planner::WitnessSpec as Spec;
 use crate::spill_buffer::BatchStream;
@@ -149,9 +149,9 @@ pub fn build(
     let GlobalSinkResult::Batches(mut batches) = left_result.sink_result else {
         unreachable!()
     };
-    if super::pipeline::decompose::should_short_circuit_empty_join_side(
+    if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
-        super::pipeline::decompose::JoinEmptySide::Left,
+        crate::engine::pipeline::decompose::JoinEmptySide::Left,
         right,
         &mut batches,
         ctx,
@@ -191,7 +191,7 @@ pub fn build(
     };
     let source = PipelineSource::replay(batches, left.schema(), profile);
     let Some(index) = index else {
-        return super::pipeline::join_materialized_probe(plan, source, None, ctx);
+        return crate::engine::pipeline::join_materialized_probe(plan, source, None, ctx);
     };
     let right_profile = observe_witness_right(&index, right, &metrics, ctx)?;
     let name = format!(

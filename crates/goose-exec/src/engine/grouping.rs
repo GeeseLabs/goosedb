@@ -23,8 +23,8 @@
 
 pub(crate) mod deferred_keys;
 pub(crate) mod dictionary;
-mod execute;
-mod lineage;
+pub(crate) mod execute;
+pub(crate) mod lineage;
 pub(crate) mod partial;
 pub(crate) mod sink;
 pub(crate) mod standard;
@@ -36,16 +36,16 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
-pub(super) use self::execute::execute_grouping_filtered;
+pub(crate) use self::execute::execute_grouping_filtered;
 use self::execute::execute_grouping_filtered_inner;
-pub(super) use self::partial::try_execute_partial_for_shuffle;
-pub(super) use self::unique_bypass::partial_agg_group_count;
-use super::ExecutionContext;
-use super::pipeline::PipelineSinkKind;
-use super::pipeline::run_decomposed_pipeline;
-use super::steps::GlobalSinkResult;
-use super::steps::PipelineSource;
-use super::steps::StreamStep;
+pub(crate) use self::partial::try_execute_partial_for_shuffle;
+pub(crate) use self::unique_bypass::partial_agg_group_count;
+use crate::engine::ExecutionContext;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::run_decomposed_pipeline;
+use crate::engine::steps::GlobalSinkResult;
+use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
@@ -66,7 +66,7 @@ pub struct GroupingRequest<'plan, 'a> {
     pub positional_input: Option<&'a Schema>,
 }
 
-pub(super) fn compute_step_needed_cols(
+pub(crate) fn compute_step_needed_cols(
     steps: &[StreamStep],
     source_schema: &Schema,
 ) -> Option<Vec<bool>> {
@@ -95,14 +95,14 @@ pub(super) fn compute_step_needed_cols(
     None
 }
 
-pub(super) use goose_ir::properties::column_slot as bare_column_index;
+pub(crate) use goose_ir::properties::column_slot as bare_column_index;
 
-pub(super) enum GroupingOutput<'plan> {
+pub(crate) enum GroupingOutput<'plan> {
     Complete(BatchStream, ExecutionProfileNode),
     Pipeline(PipelineSource<'plan>, Vec<StreamStep>),
 }
 
-pub(super) fn execute_grouping(
+pub(crate) fn execute_grouping(
     req: GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
@@ -112,7 +112,7 @@ pub(super) fn execute_grouping(
 
 /// Runs a grouping stage while allowing the caller (such as `CascadingRollupExec`) to
 /// retain dictionary-encoded group keys across downstream grouping before decoding once.
-pub(super) fn execute_grouping_keep_dicts(
+pub(crate) fn execute_grouping_keep_dicts(
     req: GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<

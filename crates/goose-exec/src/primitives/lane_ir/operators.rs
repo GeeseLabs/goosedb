@@ -31,18 +31,18 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
-use super::LaneLowerer;
-use super::LaneProgram;
-use super::Reg;
-use super::TILE_LANES;
-use super::TileRegisterFile;
-use super::TileSlice;
-use super::eval_tile;
-use super::eval_tile_masked;
-use super::tile_mask_for_len;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
+use crate::primitives::lane_ir::LaneLowerer;
+use crate::primitives::lane_ir::LaneProgram;
+use crate::primitives::lane_ir::Reg;
+use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileRegisterFile;
+use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
 

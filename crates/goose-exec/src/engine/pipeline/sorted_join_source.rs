@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use goose_vector::TableSource;
 
-use super::plan_is_simple_single_stage;
 use crate::engine::ExecutionContext;
+use crate::engine::pipeline::plan_is_simple_single_stage;
 use crate::engine::steps::PipelineSource;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
@@ -32,7 +32,7 @@ use crate::planner::cardinality::plan_base_rows;
 impl SortedJoinPlan {
     /// A bounded range build can run inside the probe pipeline. Other
     /// inequality sweeps need their own spillable source.
-    pub(super) fn needs_source(
+    pub(crate) fn needs_source(
         &self,
         plan: &PhysicalPlan,
         ctx: &ExecutionContext<'_>,
@@ -46,7 +46,7 @@ impl SortedJoinPlan {
 
     /// A join isolated by an empty-input guard already has its own source.
     /// Recheck merge admission using memory left after building upper joins.
-    pub(super) fn can_open(
+    pub(crate) fn can_open(
         &self,
         plan: &PhysicalPlan,
         ctx: &ExecutionContext<'_>,
@@ -58,7 +58,7 @@ impl SortedJoinPlan {
         }
     }
 
-    pub(super) fn open(
+    pub(crate) fn open(
         self,
         plan: &PhysicalPlan,
         ctx: &ExecutionContext<'_>,
@@ -100,7 +100,7 @@ fn use_external_sweep(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
         })
 }
 
-pub(super) fn build_asof_source(
+pub(crate) fn build_asof_source(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
@@ -408,9 +408,9 @@ fn build_merge_join_source(
     ) {
         let (mut right_stream, rp) =
             crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
-        if super::decompose::should_short_circuit_empty_join_side(
+        if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
-            super::decompose::JoinEmptySide::Right,
+            crate::engine::pipeline::decompose::JoinEmptySide::Right,
             left,
             &mut right_stream,
             ctx,
@@ -433,9 +433,9 @@ fn build_merge_join_source(
     } else {
         let (mut left_stream, lp) =
             crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
-        if super::decompose::should_short_circuit_empty_join_side(
+        if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
-            super::decompose::JoinEmptySide::Left,
+            crate::engine::pipeline::decompose::JoinEmptySide::Left,
             right,
             &mut left_stream,
             ctx,

@@ -38,15 +38,15 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::ExecutionContext;
-use super::grouping::bare_column_index;
-use super::pipeline::decompose::plan_is_volatile_or_oneshot;
-use super::pipeline::join_build::BuiltJoin;
-use super::pipeline::join_build::build_one_join;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::FastPath;
+use crate::engine::ExecutionContext;
+use crate::engine::grouping::bare_column_index;
+use crate::engine::pipeline::decompose::plan_is_volatile_or_oneshot;
+use crate::engine::pipeline::join_build::BuiltJoin;
+use crate::engine::pipeline::join_build::build_one_join;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -180,10 +180,10 @@ impl ShardedI64Set {
     }
 }
 
-pub(super) struct MatchedPlan<'a> {
+pub(crate) struct MatchedPlan<'a> {
     agg_plan: &'a PhysicalPlan,
     join_plan: &'a PhysicalPlan,
-    pub(super) left: &'a PhysicalPlan,
+    pub(crate) left: &'a PhysicalPlan,
     join_type: JoinType,
     key_slots: Vec<usize>,
     out_left_slots: Vec<usize>,
@@ -192,7 +192,7 @@ pub(super) struct MatchedPlan<'a> {
 }
 
 impl<'a> MatchedPlan<'a> {
-    pub(super) fn match_plan(plan: &'a PhysicalPlan, ctx: &ExecutionContext<'_>) -> Option<Self> {
+    pub(crate) fn match_plan(plan: &'a PhysicalPlan, ctx: &ExecutionContext<'_>) -> Option<Self> {
         let PhysicalPlan::HashAgg {
             input,
             group_exprs,
@@ -364,13 +364,13 @@ pub struct SetOpDedup {
     identity_output: bool,
     agg_schema: Arc<Schema>,
     pool: Option<Arc<MemoryPool>>,
-    pub(super) join_metrics: Arc<OperatorMetrics>,
-    pub(super) agg_metrics: Arc<OperatorMetrics>,
+    pub(crate) join_metrics: Arc<OperatorMetrics>,
+    pub(crate) agg_metrics: Arc<OperatorMetrics>,
     right_profile: ExecutionProfileNode,
 }
 
 impl SetOpDedup {
-    pub(super) fn try_build<'a>(
+    pub(crate) fn try_build<'a>(
         plan: &'a PhysicalPlan,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<Option<(&'a PhysicalPlan, Self)>, ExecError> {
@@ -492,7 +492,7 @@ impl SetOpDedup {
         )))
     }
 
-    pub(super) fn process_batch(
+    pub(crate) fn process_batch(
         &self,
         batch: RowVector,
         scratch: &mut JoinProbeScratch,

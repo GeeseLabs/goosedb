@@ -20,9 +20,9 @@
 //! is carried as a 64-bit validity bitmask per SSA register and runtime arithmetic/cast
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
-mod eval;
-mod load;
-mod lower;
+pub(crate) mod eval;
+pub(crate) mod load;
+pub(crate) mod lower;
 pub(crate) mod operators;
 
 pub use eval::eval_tile;

@@ -15,7 +15,7 @@
 //! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
 pub(crate) mod encode;
 pub(crate) mod rollup;
-mod table;
+pub(crate) mod table;
 
 use std::sync::Arc;
 
@@ -27,9 +27,7 @@ use goose_vector::Vector;
 use self::encode::EncodedColumn;
 use self::encode::encode;
 use self::encode::encode_with_drivers;
-pub(in crate::engine) use self::rollup::drain_and_unify_rollup_input;
-use super::deferred_keys::map_group_output;
-use super::deferred_keys::through_single_int_probes;
+pub(crate) use self::rollup::drain_and_unify_rollup_input;
 use crate::ExecError;
 use crate::ExecutionContext;
 use crate::HashAggMode;
@@ -40,6 +38,8 @@ use crate::engine::HashSet;
 use crate::engine::Schema;
 use crate::engine::StreamStep;
 use crate::engine::bare_column_index;
+use crate::engine::grouping::deferred_keys::map_group_output;
+use crate::engine::grouping::deferred_keys::through_single_int_probes;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::planner::properties::join_input_slots;

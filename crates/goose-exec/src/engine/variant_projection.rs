@@ -22,9 +22,9 @@ use goose_ir::tree::Transformed;
 use goose_ir::tree::transform_expr_down_infallible;
 use goose_vector::IoMorsel;
 
-use super::pipeline::PipelineSinkKind;
-use super::steps::PipelineSource;
-use super::steps::StreamStep;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StreamStep;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::filter_lineage::column_index;
 
@@ -80,7 +80,7 @@ fn record(expr: &Expr, schema: &Schema, uses: &mut [Uses]) -> bool {
     }
 }
 
-pub(super) fn apply(
+pub(crate) fn apply(
     source: &mut PipelineSource,
     steps: &mut [StreamStep],
     sink: &mut PipelineSinkKind<'_>,

@@ -24,12 +24,12 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use super::bare_column_index;
-use super::lineage::Hop;
-use super::lineage::slots;
-use super::lineage::trace;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
+use crate::engine::grouping::bare_column_index;
+use crate::engine::grouping::lineage::Hop;
+use crate::engine::grouping::lineage::slots;
+use crate::engine::grouping::lineage::trace;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
@@ -48,7 +48,7 @@ use crate::operators::project::ProjectOp;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(super) fn execute_raw_spill_grouping(
+pub(crate) fn execute_raw_spill_grouping(
     mut agg_exec_inner: HashAggExec,
     source: PipelineSource,
     mut steps: Vec<StreamStep>,
@@ -306,7 +306,7 @@ fn aggregate_spill_coordinator(
     }
 }
 
-pub(super) fn execute_standard_grouping(
+pub(crate) fn execute_standard_grouping(
     agg_exec: Arc<HashAggExec>,
     source: PipelineSource,
     steps: Vec<StreamStep>,

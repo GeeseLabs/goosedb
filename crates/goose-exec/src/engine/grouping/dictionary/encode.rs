@@ -29,9 +29,9 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
-use super::PACKED_INLINE_STR_MAX;
-use super::PARALLEL_ENCODE_MIN_CHUNK_ROWS;
-use super::PARALLEL_ENCODE_MIN_ROWS;
+use crate::engine::grouping::dictionary::PACKED_INLINE_STR_MAX;
+use crate::engine::grouping::dictionary::PARALLEL_ENCODE_MIN_CHUNK_ROWS;
+use crate::engine::grouping::dictionary::PARALLEL_ENCODE_MIN_ROWS;
 use crate::memory_pool::MemoryReservation;
 
 pub struct EncodedColumn {
@@ -41,7 +41,7 @@ pub struct EncodedColumn {
     pub reservation: MemoryReservation,
 }
 
-pub(super) fn build_label_vector(
+pub(crate) fn build_label_vector(
     representatives: Vec<&str>,
     bytes: usize,
     reservation: &mut MemoryReservation,
@@ -96,7 +96,7 @@ fn narrow_codes<T: Copy + Default + Send + Sync + 'static>(
     Some(narrow.freeze())
 }
 
-pub(super) fn finalize_encoded_column(
+pub(crate) fn finalize_encoded_column(
     representatives: Vec<&str>,
     codes: MutableBuffer<u32>,
     nulls: Option<Bitmap>,
@@ -132,7 +132,7 @@ pub(super) fn finalize_encoded_column(
     finish_encoded_column(codes, code_type, labels, reservation)
 }
 
-pub(super) fn finish_encoded_column(
+pub(crate) fn finish_encoded_column(
     codes: Vector,
     code_type: DataType,
     labels: Vector,
@@ -157,7 +157,7 @@ pub(super) fn finish_encoded_column(
     })
 }
 
-pub(super) fn effective_max_labels(
+pub(crate) fn effective_max_labels(
     has_out_of_line: bool,
     has_wide_inline: bool,
     max_labels: usize,
@@ -173,7 +173,7 @@ pub(super) fn effective_max_labels(
     (limit > 0).then_some(limit)
 }
 
-pub(super) fn encode_scratch_bytes(max_labels: usize, extra: usize) -> Option<usize> {
+pub(crate) fn encode_scratch_bytes(max_labels: usize, extra: usize) -> Option<usize> {
     // The map holds (&str, u32) plus a control byte. It rounds its bucket
     // count up to a power of two. The reverse list holds one &str per label.
     let buckets = max_labels
@@ -188,7 +188,7 @@ pub(super) fn encode_scratch_bytes(max_labels: usize, extra: usize) -> Option<us
         .checked_add(512)
 }
 
-pub(super) struct LabelBuilder<'a> {
+pub(crate) struct LabelBuilder<'a> {
     map: TableMap<&'a str, u32>,
     representatives: Vec<&'a str>,
     max_labels: usize,
@@ -249,7 +249,7 @@ impl<'a> LabelBuilder<'a> {
         Some(next as u32)
     }
 
-    pub(super) fn finish(self) -> (Vec<&'a str>, usize) {
+    pub(crate) fn finish(self) -> (Vec<&'a str>, usize) {
         let Self {
             map,
             representatives,
@@ -261,7 +261,7 @@ impl<'a> LabelBuilder<'a> {
     }
 }
 
-pub(super) fn encode_flat_utf8_parallel(
+pub(crate) fn encode_flat_utf8_parallel(
     views: &[StringView],
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: &Option<Bitmap>,

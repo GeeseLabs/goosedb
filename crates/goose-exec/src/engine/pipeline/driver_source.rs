@@ -25,15 +25,15 @@ use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
-use super::PipelineSinkKind;
-use super::scheduling::SinkDriverState;
-use super::scheduling::run_sink_driver_tasks_quanta;
-use super::scheduling::schedule_sink_drivers;
-use super::sink::build_driver_sink;
 use crate::ProfileOperatorKind as Kind;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
+use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::scheduling::SinkDriverState;
+use crate::engine::pipeline::scheduling::run_sink_driver_tasks_quanta;
+use crate::engine::pipeline::scheduling::schedule_sink_drivers;
+use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
@@ -50,13 +50,13 @@ use crate::pool::DriverTicket;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 
-pub(super) enum DriverSourcePlan<'plan> {
+pub(crate) enum DriverSourcePlan<'plan> {
     Table {
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,
         scan_schema_override: Option<Arc<Schema>>,
         scan_pass: Option<goose_vector::ScanPass>,
-        topn: Option<super::ScanTopN>,
+        topn: Option<crate::engine::pipeline::ScanTopN>,
     },
     ExchangeStream {
         stream: Arc<dyn ExchangeBatchStream>,
@@ -69,7 +69,7 @@ pub(super) enum DriverSourcePlan<'plan> {
     Grace(Box<GraceSource>),
 }
 
-pub(super) fn prepare_driver_source<'plan>(
+pub(crate) fn prepare_driver_source<'plan>(
     source: PipelineSource<'plan>,
 ) -> exn::Result<
     (
@@ -182,7 +182,7 @@ pub(super) fn prepare_driver_source<'plan>(
     }
 }
 
-pub(super) fn run_exchange_stream_source<'a>(
+pub(crate) fn run_exchange_stream_source<'a>(
     stream: Arc<dyn ExchangeBatchStream>,
     output_schema: Arc<Schema>,
     source_metrics: &Arc<OperatorMetrics>,
@@ -248,7 +248,7 @@ pub(super) fn run_exchange_stream_source<'a>(
 /// emission gets its own credit continuation and suspends as a blocked driver
 /// instead of waiting on the only thread. Other sinks, and every native run, run
 /// `work` inline.
-pub(super) fn emit_after_drivers<T: Send>(
+pub(crate) fn emit_after_drivers<T: Send>(
     kind: &PipelineSinkKind<'_>,
     work: impl FnOnce() -> exn::Result<T, ExecError> + Send,
 ) -> exn::Result<T, ExecError> {
@@ -263,7 +263,7 @@ pub(super) fn emit_after_drivers<T: Send>(
     }
 }
 
-pub(super) fn emit_unmatched_right_rows<'a>(
+pub(crate) fn emit_unmatched_right_rows<'a>(
     steps: &[StreamStep],
     sinks: &mut Vec<DriverSink<'a>>,
     kind: &PipelineSinkKind<'a>,

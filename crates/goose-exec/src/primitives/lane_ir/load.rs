@@ -14,13 +14,13 @@
 
 use goose_vector::StringView;
 
-use super::KernelErrorKind;
-use super::LaneType;
-use super::TILE_LANES;
-use super::TileSlice;
-use super::eval::record_err;
-use super::tile_mask_for_len;
 use crate::primitives::key_pack::KeyPackLayout;
+use crate::primitives::lane_ir::KernelErrorKind;
+use crate::primitives::lane_ir::LaneType;
+use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::eval::record_err;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::ColumnKind;
 use crate::primitives::span::ColumnSpan;
 #[cfg(feature = "test-utils")]
@@ -28,7 +28,7 @@ use crate::primitives::span::MutColumnSpan;
 use crate::primitives::span::Wide128;
 
 #[inline]
-pub(super) unsafe fn load_col_tile(
+pub(crate) unsafe fn load_col_tile(
     span: &ColumnSpan,
     ty: LaneType,
     slice: TileSlice<'_>,
@@ -361,7 +361,7 @@ pub(super) unsafe fn load_col_tile(
 }
 
 #[inline]
-pub(super) unsafe fn load_str_pack64_tile(
+pub(crate) unsafe fn load_str_pack64_tile(
     span: &ColumnSpan,
     max_bytes: u8,
     slice: TileSlice<'_>,
@@ -533,7 +533,7 @@ pub(super) unsafe fn load_str_pack64_tile(
 
 #[cfg(feature = "test-utils")]
 #[inline]
-pub(super) unsafe fn store_col_tile(
+pub(crate) unsafe fn store_col_tile(
     out: &mut MutColumnSpan,
     ty: LaneType,
     base_idx: usize,

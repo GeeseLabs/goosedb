@@ -68,10 +68,10 @@ pub(crate) fn utf8_runtime_filter_from_scan_bloom(
     Some(rf)
 }
 
-pub(super) struct CompiledScanBloom {
-    pub(super) projected_slots: Vec<usize>,
-    pub(super) bloom: Arc<BloomFilter>,
-    pub(super) is_empty: bool,
+pub(crate) struct CompiledScanBloom {
+    pub(crate) projected_slots: Vec<usize>,
+    pub(crate) bloom: Arc<BloomFilter>,
+    pub(crate) is_empty: bool,
 }
 
 impl CompiledScanBloom {
@@ -215,9 +215,9 @@ impl MorselBatchCursor for FallbackBloomMorselCursor {
     }
 }
 
-pub(super) struct BloomFilteredTableSource {
-    pub(super) inner: Arc<dyn TableSource>,
-    pub(super) blooms: Arc<[CompiledScanBloom]>,
+pub(crate) struct BloomFilteredTableSource {
+    pub(crate) inner: Arc<dyn TableSource>,
+    pub(crate) blooms: Arc<[CompiledScanBloom]>,
 }
 
 impl TableSource for BloomFilteredTableSource {

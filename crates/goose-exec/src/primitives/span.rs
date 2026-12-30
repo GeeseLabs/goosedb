@@ -650,7 +650,7 @@ impl HostBatchView {
         Self::with_selection(batch, needed_cols, batch.selection.as_ref())
     }
 
-    pub(super) fn with_selection(
+    pub(crate) fn with_selection(
         batch: &RowVector,
         needed_cols: Option<&[bool]>,
         selection: Option<&SelectivityVector>,
