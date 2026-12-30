@@ -80,7 +80,11 @@ impl ControlPlane {
                         .sources
                         .into_iter()
                         .filter_map(|src| match src {
-                            goose_sql::StatementSource::Table(parts) => Some(parts.join(".")),
+                            goose_sql::StatementSource::Table(parts) => {
+                                Some(goose_ir::RelationRef::format_parts(
+                                    parts.iter().map(String::as_str),
+                                ))
+                            }
                             _ => None,
                         })
                         .flat_map(|name| state.session.relation_sources(&name))
@@ -138,7 +142,7 @@ impl ControlPlane {
     ) -> exn::Result<(), ControlError> {
         let mount = name
             .and_then(|n| session.runtime_mount_for_table(n))
-            .map(|(mount, _, _)| mount);
+            .map(|mounted| mounted.mount);
         // A catalog that has yet to assign the location stands for it. The assigned one is
         // checked before the first write.
         let location = match mount {
@@ -231,7 +235,7 @@ impl ControlPlane {
         }
         let mount = session
             .runtime_mount_for_table(name)
-            .map(|(mount, _, _)| mount);
+            .map(|mounted| mounted.mount);
         let alias = mount.map(|mount| mount.alias.as_str());
         if let Some(locations) = session.external_locations(name) {
             for uri in locations {
@@ -360,7 +364,9 @@ impl ControlPlane {
                 let runtime = state.session.runtime_context();
                 let alias = match command.as_ref() {
                     ContextStatement::RegisterTable { name, .. } => {
-                        self.check_table_location(state, &name.join("."), TableAccess::Write)?;
+                        let relation =
+                            goose_ir::RelationRef::format_parts(name.iter().map(String::as_str));
+                        self.check_table_location(state, &relation, TableAccess::Write)?;
                         None
                     }
                     ContextStatement::Optimize {
@@ -374,7 +380,9 @@ impl ControlPlane {
                         target: Some(goose_sql::ContextTarget::Name(parts)),
                         ..
                     } => {
-                        self.check_table_location(state, &parts.join("."), TableAccess::Maintain)?;
+                        let relation =
+                            goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str));
+                        self.check_table_location(state, &relation, TableAccess::Maintain)?;
                         None
                     }
                     ContextStatement::Optimize { target: None, .. } => runtime.database(),

@@ -63,6 +63,7 @@ pub use optimize::OptimizeOptions;
 pub use optimize::optimize_output;
 pub use registration::StorageRevisions;
 pub use runtime::CatalogMetadata;
+pub use runtime::MountedRelation;
 pub use runtime::MountedTable;
 pub use runtime::RemoteView;
 pub use runtime::ResolvedRemoteSources;
@@ -531,7 +532,7 @@ impl SessionContext {
         self.catalog_filter.as_ref().is_none_or(|filter| {
             let alias = self
                 .runtime_mount_for_table(name)
-                .map(|(m, _, _)| m.alias.as_str());
+                .map(|mounted| mounted.mount.alias.as_str());
             filter(name, alias, self.registered_table_location(name), false)
         })
     }

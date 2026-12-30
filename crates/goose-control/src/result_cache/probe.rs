@@ -485,7 +485,7 @@ fn source_uses_delegated_auth(table_name: &str, state: &CatalogState) -> bool {
     if state
         .session
         .runtime_mount_for_table(table_name)
-        .is_some_and(|(mount, _, _)| mount.is_delegated())
+        .is_some_and(|mounted| mounted.mount.is_delegated())
     {
         return true;
     }

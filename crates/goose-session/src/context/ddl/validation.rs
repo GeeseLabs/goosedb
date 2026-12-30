@@ -158,7 +158,8 @@ impl SessionContext {
         if self.registered_source(table_name).is_some() && self.sink_mount(table_name).is_none() {
             return Ok(());
         }
-        if let Some((mount, _, _)) = self.runtime_mount_for_table(table_name) {
+        if let Some(mounted) = self.runtime_mount_for_table(table_name) {
+            let mount = mounted.mount;
             mount
                 .check_caller(self.caller.as_ref())
                 .map_err(DataFrameError::from_io)?;

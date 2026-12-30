@@ -1352,3 +1352,124 @@ async fn metrics_read_scope_allows_metrics_without_granting_admin_or_query_acces
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn denied_default_catalog_keeps_builtin_metadata_views_and_show_open_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh_dir = dir.path().join("wh");
+    let secret_dir = dir.path().join("secret_cat");
+    std::fs::create_dir_all(&wh_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+
+    let mut tokens = StaticTokens::default();
+    tokens
+        .add(
+            "tenant-key",
+            Principal {
+                subject: "tenant".into(),
+                tenant: "acme".into(),
+                roles: vec!["wh_reader".into()],
+                scopes: ["query:read".into()].into(),
+                quota: Default::default(),
+            },
+        )
+        .unwrap();
+
+    let plane = control(Authenticator::Static(tokens));
+    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        "[defaults]\ncatalog = \"secret_cat.secret_ns\"\n\
+         [catalogs.wh]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n\
+         [catalogs.secret_cat]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n",
+        goose_io::iceberg::metadata::path_to_file_uri(&wh_dir).unwrap(),
+        goose_io::iceberg::metadata::path_to_file_uri(&secret_dir).unwrap(),
+    ))
+    .unwrap();
+    plane.reload_workspace(None, Some(&ws)).unwrap();
+    for sql in [
+        "CREATE SCHEMA secret_cat.secret_ns",
+        "CREATE TABLE secret_cat.secret_ns.secret_tbl (id BIGINT) USING parquet",
+        "CREATE TABLE wh.default.public_tbl USING parquet AS SELECT 1 AS id",
+    ] {
+        plane.session_overlay().execute_sql(sql, None).unwrap();
+    }
+    let wh_rule = goose_control::CatalogAccessRule {
+        allow_roles: vec!["wh_reader".into()],
+        ..Default::default()
+    };
+    plane.set_access_policy(Some(goose_control::CatalogAccessPolicy::deny_by_default(
+        [("wh".to_owned(), wh_rule)].into(),
+    )));
+
+    let server = crate::common::TestHttpServer::start(plane).await;
+    let base = server.url();
+
+    // Built-in metadata views and unscoped SHOW statements succeed via both /api/v1/query and
+    // /api/v1/jobs without failing 403 against the denied default catalog or leaking its name.
+    for sql in [
+        "SELECT catalog_name FROM system.catalogs ORDER BY catalog_name",
+        "SELECT table_catalog, table_name FROM information_schema.tables",
+        "SELECT nspname FROM pg_catalog.pg_namespace",
+        "SHOW CATALOGS",
+        "SHOW SCHEMAS",
+        "SHOW TABLES",
+        "SHOW VIEWS",
+        "SELECT current_database(), current_schema()",
+    ] {
+        let (q_status, q_body) = request(
+            &base,
+            "POST",
+            "/api/v1/query",
+            "tenant-key",
+            None,
+            Some(json!({"sql": sql, "ephemeral": true})),
+        )
+        .await;
+        assert_eq!(q_status, 200, "/api/v1/query {sql}: {q_body}");
+        assert!(
+            !q_body.to_string().contains("secret_cat") && !q_body.to_string().contains("secret_ns"),
+            "leaked denied default catalog in /api/v1/query {sql}: {q_body}"
+        );
+
+        let (j_status, j_body) = request(
+            &base,
+            "POST",
+            "/api/v1/jobs",
+            "tenant-key",
+            None,
+            Some(json!({"sql": sql, "wait_ms": 5000})),
+        )
+        .await;
+        assert_eq!(j_status, 200, "/api/v1/jobs {sql}: {j_body}");
+        assert_eq!(j_body["state"], "SUCCEEDED", "/api/v1/jobs {sql}: {j_body}");
+    }
+
+    let (_, current) = request(
+        &base,
+        "POST",
+        "/api/v1/query",
+        "tenant-key",
+        None,
+        Some(json!({"sql": "SELECT current_database(), current_schema()", "ephemeral": true})),
+    )
+    .await;
+    assert_eq!(current["rows"], json!([["memory", "default"]]));
+
+    // Explicit access to the denied catalog remains rejected with 403.
+    for denied_sql in [
+        "SHOW TABLES FROM secret_cat",
+        "SELECT * FROM secret_cat.secret_ns.secret_tbl",
+    ] {
+        let (status, body) = request(
+            &base,
+            "POST",
+            "/api/v1/query",
+            "tenant-key",
+            None,
+            Some(json!({"sql": denied_sql, "ephemeral": true})),
+        )
+        .await;
+        assert_eq!(status, 403, "{denied_sql}: {body}");
+    }
+
+    server.stop().await;
+}

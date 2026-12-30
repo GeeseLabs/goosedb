@@ -195,32 +195,36 @@ impl SessionContext {
     pub(crate) fn catalog_mutation(
         &self,
         name: &str,
-        m: &MountSpec,
-        ns: Option<&str>,
-        leaf: &str,
+        mounted: &MountedRelation<'_>,
         drop_table: Option<bool>,
     ) -> exn::Result<Option<String>, IoError> {
-        let id = directory_table_id(ns, leaf);
+        let m = mounted.mount;
         let Some(store) = self.view_store(m)? else {
             return Ok(None);
         };
-        if store.load(&id)?.is_some() {
-            exn::bail!(IoError::invalid_sql(format!(
-                "'{name}' is a view, use DROP VIEW"
-            )));
+        let ids = mounted.read_table_ids();
+        for id in &ids {
+            if store.load(id)?.is_some() {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "'{name}' is a view, use DROP VIEW"
+                )));
+            }
         }
         match store {
             Store::Rest(client) => {
-                let rest = RestTable::new(*client, id.namespace, id.name);
-                let Some(loaded) = rest.load()? else {
+                for id in ids {
+                    let rest = RestTable::new((*client).clone(), id.namespace, id.name);
+                    let Some(loaded) = rest.load()? else {
+                        continue;
+                    };
+                    let owner = loaded.metadata.properties.get(MANAGED_BY);
+                    self.check_owner(name, owner.map(String::as_str))?;
+                    if let Some(purge) = drop_table
+                        && rest.drop_table(purge)?
+                    {
+                        return Ok(Some(loaded.metadata.location));
+                    }
                     return Ok(None);
-                };
-                let owner = loaded.metadata.properties.get(MANAGED_BY);
-                self.check_owner(name, owner.map(String::as_str))?;
-                if let Some(purge) = drop_table
-                    && rest.drop_table(purge)?
-                {
-                    return Ok(Some(loaded.metadata.location));
                 }
             }
             Store::Cas(_) => {}
@@ -273,7 +277,8 @@ impl SessionContext {
                     };
                     let mut ids = Vec::new();
                     for n in spaces {
-                        let parts = directory_table_id(Some(&n), "").namespace;
+                        let ns_parts = [n.clone()];
+                        let parts = directory_table_id(Some(&ns_parts), "").namespace;
                         let rows = match &store {
                             Store::Cas(c) => c.list_views(&parts),
                             Store::Rest(c) => {
@@ -322,7 +327,8 @@ impl SessionContext {
             if ns.is_empty() {
                 continue;
             }
-            let id = directory_table_id(Some(&ns), &name);
+            let ns_parts = [ns.clone()];
+            let id = directory_table_id(Some(&ns_parts), &name);
             let Ok(Some((md, _))) = store.load(&id) else {
                 continue;
             };
@@ -385,15 +391,15 @@ impl SessionContext {
         name: &str,
         sql: &str,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        let Some((m, ns, leaf)) = self.runtime.name_parts(name) else {
+        let Some(mounted) = self.runtime.name_parts(name) else {
             return Ok(None);
         };
-        let namespace = directory_table_id(ns, leaf).namespace.join("\x1f");
-        let key = format!("{}.{namespace}.{leaf}", m.alias);
+        let namespace = mounted.table_id().namespace.join("\x1f");
+        let key = format!("{}.{namespace}.{}", mounted.mount.alias, mounted.table);
         self.bind_definition(ViewDefinition {
             key,
             sql: sql.to_owned(),
-            database: Some(m.alias.clone()),
+            database: Some(mounted.mount.alias.clone()),
             namespace: Some(namespace),
             temporary: false,
             columns: None,
@@ -487,10 +493,10 @@ impl SessionContext {
             });
             return Ok(Some((key.to_owned(), definition)));
         }
-        let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
+        let Some(mounted) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
-        self.lookup_catalog_view(m, ns, leaf, name, binder, false)
+        self.lookup_catalog_view(&mounted, name, binder, false)
     }
 
     pub(crate) fn catalog_view_schema(
@@ -502,8 +508,12 @@ impl SessionContext {
         binder: &SqlBinder<'_>,
         walk: &mut ViewWalk,
     ) -> exn::Result<Option<Schema>, DataFrameError> {
-        let Some((key, view)) = self.lookup_catalog_view(m, Some(ns), leaf, name, binder, true)?
-        else {
+        let mounted = MountedRelation {
+            mount: m,
+            namespace: Some(ns.split('\x1f').map(str::to_owned).collect()),
+            table: leaf.to_owned(),
+        };
+        let Some((key, view)) = self.lookup_catalog_view(&mounted, name, binder, true)? else {
             return Ok(None);
         };
         if let Some(view) = view {
@@ -530,17 +540,24 @@ impl SessionContext {
     }
 
     pub(crate) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
-        let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
+        let Some(mounted) = self.runtime_mount_for_table(name) else {
             return Ok(false);
         };
+        let m = mounted.mount;
         if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
             return Ok(false);
         }
-        let id = directory_table_id(ns, leaf);
-        if self.load_catalog_view_metadata(m, &id)?.is_none() {
-            return Ok(false);
+        let mut found_id = None;
+        for id in mounted.read_table_ids() {
+            if self.load_catalog_view_metadata(m, &id)?.is_some() {
+                found_id = Some(id);
+                break;
+            }
         }
-        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        let Some(id) = found_id else {
+            return Ok(false);
+        };
+        let qualified = format!("{}.{}.{}", m.alias, id.namespace.join("."), id.name);
         if !self.visible_table(name) || !self.visible_in_mount(m, &qualified) {
             exn::bail!(IoError::access_denied("View access denied"));
         }
@@ -549,21 +566,28 @@ impl SessionContext {
 
     fn lookup_catalog_view(
         &self,
-        m: &MountSpec,
-        ns: Option<&str>,
-        leaf: &str,
+        mounted: &MountedRelation<'_>,
         display_name: &str,
         binder: &SqlBinder<'_>,
         listed: bool,
     ) -> exn::Result<Option<(String, Option<ViewDefinition>)>, DataFrameError> {
+        let m = mounted.mount;
         if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
             return Ok(None);
         }
-        let id = directory_table_id(ns, leaf);
-        let key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
-        let cached = binder.has_bound_view(&key);
+        let ids = mounted.read_table_ids();
+        let primary_key = format!(
+            "{}.{}.{}",
+            m.alias,
+            ids[0].namespace.join("\x1f"),
+            ids[0].name
+        );
+        let cached_key = ids
+            .iter()
+            .map(|id| format!("{}.{}.{}", m.alias, id.namespace.join("\x1f"), id.name))
+            .find(|k| binder.has_bound_view(k));
         if !listed
-            && !cached
+            && cached_key.is_none()
             && self
                 .resolve_adhoc_uri_source_checked(display_name)
                 .map_err(DataFrameError::from_io)?
@@ -571,19 +595,36 @@ impl SessionContext {
         {
             return Ok(None);
         }
-        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        if let Some(key) = cached_key {
+            let qualified = format!("{}.{}.{}", m.alias, mounted.display_schema(), mounted.table);
+            if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
+                exn::bail!(DataFrameError::access_denied("View access denied"));
+            }
+            return Ok(Some((key, None)));
+        }
+        let mut loaded = None;
+        for id in ids {
+            if let Some(md) = self
+                .load_catalog_view_metadata(m, &id)
+                .map_err(DataFrameError::from_io)?
+            {
+                loaded = Some((id, md));
+                break;
+            }
+        }
+        let Some((id, md)) = loaded else {
+            let qualified = format!("{}.{}.{}", m.alias, mounted.display_schema(), mounted.table);
+            if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
+                exn::bail!(DataFrameError::access_denied("View access denied"));
+            }
+            let _ = primary_key;
+            return Ok(None);
+        };
+        let key = format!("{}.{}.{}", m.alias, id.namespace.join("\x1f"), id.name);
+        let qualified = format!("{}.{}.{}", m.alias, id.namespace.join("."), id.name);
         if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
             exn::bail!(DataFrameError::access_denied("View access denied"));
         }
-        if cached {
-            return Ok(Some((key, None)));
-        }
-        let Some(md) = self
-            .load_catalog_view_metadata(m, &id)
-            .map_err(DataFrameError::from_io)?
-        else {
-            return Ok(None);
-        };
         let ver = md
             .current_version()
             .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
@@ -782,15 +823,15 @@ impl SessionContext {
         transform_plan_up_infallible(plan, &mut |mut node| {
             if let LogicalPlan::TableScan(scan) = &mut node
                 && self.registered_source(&scan.table_name).is_none()
-                && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&scan.table_name)
+                && let Some(mounted) = self.runtime_mount_for_table(&scan.table_name)
             {
-                if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
+                if !matches!(
+                    mounted.mount.kind,
+                    MountKind::Iceberg | MountKind::IcebergRest
+                ) {
                     return Transformed::no(node);
                 }
-                scan.table_name = match ns {
-                    Some(n) => format!("{}.{n}.{leaf}", m.alias),
-                    None => format!("{}.{leaf}", m.alias),
-                };
+                scan.table_name = mounted.qualified_name();
                 return Transformed::yes(node);
             }
             transform_plan_exprs_infallible(node, &mut |expr| {
@@ -939,12 +980,13 @@ impl SessionContext {
                     "VIEW '{name}' needs a writable catalog mount; mount a catalog or use CREATE TEMP VIEW"
                 ))
             };
-            let Some((m, namespace, leaf)) = self.runtime.name_parts(&name) else {
+            let Some(mounted) = self.runtime.name_parts(&name) else {
                 if create.is_none() && conditional {
                     return Ok(unchanged);
                 }
                 exn::bail!(no_catalog());
             };
+            let m = mounted.mount;
             if m.read_only {
                 exn::bail!(DataFrameError::access_denied(format!(
                     "Cannot write into read-only catalog '{}'",
@@ -955,7 +997,7 @@ impl SessionContext {
                 .view_store(m)
                 .map_err(DataFrameError::from_io)?
                 .ok_or_else(no_catalog)?;
-            let id = directory_table_id(namespace, leaf);
+            let mut id = mounted.table_id();
             if create.is_some()
                 && self
                     .mounted_table(&name)
@@ -964,7 +1006,16 @@ impl SessionContext {
             {
                 exn::bail!(exists());
             }
-            let current = store.load(&id).map_err(DataFrameError::from_io)?;
+            let mut current = store.load(&id).map_err(DataFrameError::from_io)?;
+            if current.is_none()
+                && create.is_none()
+                && let Some(fallback) = mounted.fallback_table_id()
+            {
+                current = store.load(&fallback).map_err(DataFrameError::from_io)?;
+                if current.is_some() {
+                    id = fallback;
+                }
+            }
             if let Some((md, _)) = &current
                 && (create.is_none() || replace)
             {
@@ -1005,7 +1056,7 @@ impl SessionContext {
             }
             db = Some(m.alias.clone());
             ns = Some(id.namespace.join("\x1f"));
-            key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
+            key = format!("{}.{}.{}", m.alias, id.namespace.join("\x1f"), id.name);
             target = Some((store, id, m.alias.clone()));
         }
         let Some((sql, cols, options)) = create else {

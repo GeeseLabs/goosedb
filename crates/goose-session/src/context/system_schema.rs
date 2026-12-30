@@ -135,8 +135,10 @@ pub(crate) fn table_format_and_read_only(
     let format = match mount.kind {
         MountKind::IcebergRest => "iceberg".into(),
         MountKind::Iceberg => {
-            let ns = (!namespaces.is_empty()).then(|| namespaces.join("\x1f"));
-            let id = crate::context::runtime::directory_table_id(ns.as_deref(), table);
+            let id = crate::context::runtime::directory_table_id(
+                (!namespaces.is_empty()).then_some(namespaces),
+                table,
+            );
             ctx.mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
                     goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
@@ -152,20 +154,24 @@ pub(crate) fn table_format_and_read_only(
         }
         MountKind::Sample => "sample".into(),
         MountKind::Directory => {
-            let ns = (!namespaces.is_empty()).then(|| namespaces.join("."));
-            let full = parts.join(".");
-            ctx.inspect_mount_table(catalog, ns.as_deref(), table, &full)
-                .ok()
-                .flatten()
-                .map(|resolved| {
-                    detect_source_format(
-                        ctx,
-                        resolved.source.as_ref(),
-                        Some(mount),
-                        Some(&resolved.location),
-                    )
-                })
-                .unwrap_or_else(|| "directory".into())
+            let full = goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str));
+            ctx.inspect_mount_table_parts(
+                catalog,
+                (!namespaces.is_empty()).then_some(namespaces),
+                table,
+                &full,
+            )
+            .ok()
+            .flatten()
+            .map(|resolved| {
+                detect_source_format(
+                    ctx,
+                    resolved.source.as_ref(),
+                    Some(mount),
+                    Some(&resolved.location),
+                )
+            })
+            .unwrap_or_else(|| "directory".into())
         }
     };
     (format, read_only)
@@ -307,14 +313,11 @@ pub(crate) fn table_properties_rows(
         if mount.kind == MountKind::Sample {
             continue;
         }
-        let sep = if mount.kind == MountKind::Directory {
-            "."
-        } else {
-            "\x1f"
-        };
-        let ns = (!namespaces.is_empty()).then(|| namespaces.join(sep));
         if mount.kind == MountKind::Iceberg {
-            let id = crate::context::runtime::directory_table_id(ns.as_deref(), table);
+            let id = crate::context::runtime::directory_table_id(
+                (!namespaces.is_empty()).then_some(namespaces),
+                table,
+            );
             if let Ok(Some((
                 _,
                 goose_io::iceberg::s3_cas_catalog::CatalogTablePointer::Generic(generic),
@@ -340,10 +343,13 @@ pub(crate) fn table_properties_rows(
                 continue;
             }
         }
-        let full = parts.join(".");
-        let Ok(Some(resolved)) =
-            ctx.inspect_mount_table(catalog_alias, ns.as_deref(), table, &full)
-        else {
+        let full = goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str));
+        let Ok(Some(resolved)) = ctx.inspect_mount_table_parts(
+            catalog_alias,
+            (!namespaces.is_empty()).then_some(namespaces),
+            table,
+            &full,
+        ) else {
             continue;
         };
         if let Some(iceberg) = resolved

@@ -30,9 +30,6 @@ use crate::context::runtime::sql_views::Store;
 use crate::context::runtime::sql_views::optional_endpoint;
 use crate::context::runtime::*;
 
-/// A table name split into its mount, namespace and leaf.
-type MountedName<'a> = (&'a MountSpec, Option<&'a str>, &'a str);
-
 /// The current revision of a table in an attached Iceberg catalog.
 pub(crate) struct CatalogTable {
     pub metadata_location: String,
@@ -71,18 +68,16 @@ impl SessionContext {
     /// Loads a table of an Iceberg catalog mount and binds later commits to its revision.
     pub(crate) fn catalog_table(
         &self,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-        table: &str,
+        mounted: &MountedRelation<'_>,
     ) -> exn::Result<Option<CatalogTable>, IoError> {
-        let Some(entry) = self.load_iceberg_catalog_entry(mount, namespace, table)? else {
+        let Some(entry) = self.load_iceberg_catalog_entry(mounted)? else {
             return Ok(None);
         };
         let credentials = match entry.backend {
             LoadedCatalogBackend::Rest { grants, .. } => {
                 self.location_policy()
                     .check_read_path(&entry.metadata_location)?;
-                self.rest_credentials(mount, &entry.metadata_location, grants)?
+                self.rest_credentials(mounted.mount, &entry.metadata_location, grants)?
             }
             LoadedCatalogBackend::S3Cas { credentials, .. } => credentials,
         };
@@ -193,7 +188,9 @@ impl SessionContext {
         Ok(contents
             .into_iter()
             .flat_map(|contents| contents.tables.into_iter().chain(contents.views))
-            .map(|leaf| format!("{}.{schema}.{leaf}", mount.alias))
+            .map(|leaf| {
+                goose_ir::RelationRef::format_parts([mount.alias.as_str(), schema, leaf.as_str()])
+            })
             .collect())
     }
 
@@ -416,8 +413,8 @@ impl SessionContext {
     /// hide it.
     fn alterable_mount<'a>(
         &'a self,
-        name: &'a str,
-    ) -> exn::Result<Option<MountedName<'a>>, DataFrameError> {
+        name: &str,
+    ) -> exn::Result<Option<MountedRelation<'a>>, DataFrameError> {
         if self.view_schema(name).is_some() {
             exn::bail!(DataFrameError::invalid_sql(format!(
                 "'{name}' is a view, not a table"
@@ -426,33 +423,35 @@ impl SessionContext {
         if self.registered_source(name).is_some() {
             return Ok(None);
         }
-        let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
+        let Some(mounted) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
-        if !mount.is_iceberg_catalog() {
+        if !mounted.mount.is_iceberg_catalog() {
             return Ok(None);
         }
         // This also rejects a catalog view and a table with another owner.
-        self.catalog_mutation(name, mount, namespace, table, None)
+        self.catalog_mutation(name, &mounted, None)
             .map_err(DataFrameError::from_io)?;
-        Ok(Some((mount, namespace, table)))
+        Ok(Some(mounted))
     }
 
     fn missing_catalog_table(
         &self,
         name: &str,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-        table: &str,
+        mounted: &MountedRelation<'_>,
     ) -> exn::Exn<DataFrameError> {
+        let mount = mounted.mount;
         if mount.kind == MountKind::Iceberg
-            && let Ok(Some(_)) = self
+            && let Ok(catalog) = self
                 .mount_credentials(mount, &mount.source)
-                .and_then(|creds| {
-                    let id = directory_table_id(namespace, table);
-                    S3CasCatalogAdapter::open(&mount.source, creds)?
-                        .discover(&id.namespace, &id.name)
-                })
+                .and_then(|creds| S3CasCatalogAdapter::open(&mount.source, creds))
+            && mounted.read_table_ids().into_iter().any(|id| {
+                catalog
+                    .discover(&id.namespace, &id.name)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
         {
             return DataFrameError::invalid_sql(format!(
                 "Run REGISTER TABLE before changing the discovered table '{name}'"
@@ -476,31 +475,37 @@ impl SessionContext {
             write_origin: self.write_origin.clone(),
             ..Default::default()
         };
-        let location = if let Some((mount, namespace, table)) = self.alterable_mount(name)? {
+        let location = if let Some(mounted) = self.alterable_mount(name)? {
             let found = self
-                .catalog_table(mount, namespace, table)
+                .catalog_table(&mounted)
                 .map_err(DataFrameError::from_io)?;
             match found {
                 Some(found) => {
                     options.iceberg_catalog = Some(Box::new(found.binding));
                     found.location
                 }
-                None if mount.kind == MountKind::Iceberg => {
+                None if mounted.mount.kind == MountKind::Iceberg => {
                     let credentials = self
-                        .mount_credentials(mount, &mount.source)
+                        .mount_credentials(mounted.mount, &mounted.mount.source)
                         .map_err(DataFrameError::from_io)?;
-                    let catalog = S3CasCatalogAdapter::open(&mount.source, credentials)
+                    let catalog = S3CasCatalogAdapter::open(&mounted.mount.source, credentials)
                         .map_err(DataFrameError::from_io)?;
-                    let id = directory_table_id(namespace, table);
-                    let Some(loaded) = catalog
-                        .load_generic_table(&id.namespace, &id.name)
-                        .map_err(DataFrameError::from_io)?
-                    else {
-                        return Err(self.missing_catalog_table(name, mount, namespace, table));
+                    let mut loaded = None;
+                    for id in mounted.read_table_ids() {
+                        if let Some(found) = catalog
+                            .load_generic_table(&id.namespace, &id.name)
+                            .map_err(DataFrameError::from_io)?
+                        {
+                            loaded = Some(found);
+                            break;
+                        }
+                    }
+                    let Some(loaded) = loaded else {
+                        return Err(self.missing_catalog_table(name, &mounted));
                     };
                     return self.alter_generic_cas_table(name, &catalog, loaded, change);
                 }
-                None => return Err(self.missing_catalog_table(name, mount, namespace, table)),
+                None => return Err(self.missing_catalog_table(name, &mounted)),
             }
         } else {
             let target = goose_sql::SchemaProvider::resolve_write_target(self, name)
@@ -553,14 +558,16 @@ impl SessionContext {
     ) -> exn::Result<String, DataFrameError> {
         self.flush_pending_tables();
         self.validate_write_mount(Some(name))?;
-        let Some((mount, namespace, table)) = self.alterable_mount(name)? else {
+        let Some(mounted) = self.alterable_mount(name)? else {
             exn::bail!(DataFrameError::invalid_sql(
                 "RENAME TO is only supported for tables of an attached Iceberg catalog"
             ));
         };
-        let (levels, leaf) = self.renamed_identifier(mount, namespace, new_name)?;
+        let mount = mounted.mount;
+        let (levels, leaf) =
+            self.renamed_identifier(mount, mounted.namespace.as_deref(), new_name)?;
         let found = self
-            .catalog_table(mount, namespace, table)
+            .catalog_table(&mounted)
             .map_err(DataFrameError::from_io)?;
         let label = format!("{}.{}.{leaf}", mount.alias, levels.join("."));
         let (old_location, renamed) = match found {
@@ -588,12 +595,18 @@ impl SessionContext {
                 let Store::Cas(catalog) = self.schema_store(mount)? else {
                     unreachable!("CAS mount resolves to Store::Cas");
                 };
-                let id = directory_table_id(namespace, table);
-                let Some(loaded) = catalog
-                    .load_generic_table(&id.namespace, &id.name)
-                    .map_err(DataFrameError::from_io)?
-                else {
-                    return Err(self.missing_catalog_table(name, mount, namespace, table));
+                let mut loaded = None;
+                for id in mounted.read_table_ids() {
+                    if let Some(found) = catalog
+                        .load_generic_table(&id.namespace, &id.name)
+                        .map_err(DataFrameError::from_io)?
+                    {
+                        loaded = Some((id, found));
+                        break;
+                    }
+                }
+                let Some((id, loaded)) = loaded else {
+                    return Err(self.missing_catalog_table(name, &mounted));
                 };
                 let res = catalog
                     .rename_generic_table_with_origin(
@@ -606,7 +619,7 @@ impl SessionContext {
                     .map(drop);
                 (loaded.pointer.location, res)
             }
-            None => return Err(self.missing_catalog_table(name, mount, namespace, table)),
+            None => return Err(self.missing_catalog_table(name, &mounted)),
         };
         renamed.map_err(|error| {
             let message = match error.code {
@@ -698,18 +711,26 @@ impl SessionContext {
     /// checks. An invalid new name is returned as written and fails on execution.
     pub fn renamed_table(&self, name: &str, new_name: &[String]) -> String {
         self.runtime_mount_for_table(name)
-            .and_then(|(mount, namespace, _)| {
-                let (levels, leaf) = self.renamed_identifier(mount, namespace, new_name).ok()?;
-                Some(format!("{}.{}.{leaf}", mount.alias, levels.join(".")))
+            .and_then(|mounted| {
+                let (levels, leaf) = self
+                    .renamed_identifier(mounted.mount, mounted.namespace.as_deref(), new_name)
+                    .ok()?;
+                let mut parts: Vec<&str> = Vec::with_capacity(2 + levels.len());
+                parts.push(&mounted.mount.alias);
+                parts.extend(levels.iter().map(String::as_str));
+                parts.push(&leaf);
+                Some(goose_ir::RelationRef::format_parts(parts))
             })
-            .unwrap_or_else(|| new_name.join("."))
+            .unwrap_or_else(|| {
+                goose_ir::RelationRef::format_parts(new_name.iter().map(String::as_str))
+            })
     }
 
     /// Resolves the new name of a table. Parts it omits stay those of the renamed table.
     fn renamed_identifier(
         &self,
         mount: &MountSpec,
-        namespace: Option<&str>,
+        namespace: Option<&[String]>,
         new_name: &[String],
     ) -> exn::Result<(Vec<String>, String), DataFrameError> {
         let same_catalog = |alias: &str| {
@@ -722,27 +743,30 @@ impl SessionContext {
                 mount.alias
             )))
         };
-        let (schema, leaf) = match new_name {
-            [leaf] => (namespace, leaf),
+        let (schema, leaf): (Option<Vec<String>>, &String) = match new_name {
+            [leaf] => (namespace.map(|ns| ns.to_vec()), leaf),
             [first, leaf] if self.runtime.mounts.resolve(first).is_some() => {
                 same_catalog(first)?;
                 (None, leaf)
             }
-            [schema, leaf] => (Some(schema.as_str()), leaf),
-            [catalog, schema, leaf] => {
+            [schema, leaf] => (Some(vec![schema.clone()]), leaf),
+            [catalog, middle @ .., leaf] if !middle.is_empty() => {
                 same_catalog(catalog)?;
-                (Some(schema.as_str()), leaf)
+                (Some(middle.to_vec()), leaf)
             }
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "RENAME TO requires a name of the form [[catalog.]schema.]table"
             )),
         };
-        if matches!(leaf.as_str(), "." | "..") || leaf.contains(['.', '/', '\\', ':', '\0']) {
+        if matches!(leaf.as_str(), "." | "..") || leaf.contains(['/', '\\', ':', '\0']) {
             exn::bail!(DataFrameError::invalid_sql(format!(
                 "Invalid table name '{leaf}'"
             )));
         }
-        Ok((directory_table_id(schema, leaf).namespace, leaf.clone()))
+        Ok((
+            directory_table_id(schema.as_deref(), leaf).namespace,
+            leaf.clone(),
+        ))
     }
 
     /// Creates the table of a `CREATE TABLE AS` whose catalog assigns a location only then, and
@@ -765,12 +789,13 @@ impl SessionContext {
             .clone()
             .ok_or_else(|| DataFrameError::internal("New table has no name or location"))?;
         self.validate_write_mount(Some(&name))?;
-        let (mount, namespace, table) = self
+        let mounted = self
             .runtime_mount_for_table(&name)
-            .filter(|(mount, _, _)| mount.kind == MountKind::IcebergRest)
+            .filter(|mounted| mounted.mount.kind == MountKind::IcebergRest)
             .ok_or_else(|| DataFrameError::internal("New table has no location"))?;
+        let mount = mounted.mount;
         let rest = self
-            .rest_table(mount, namespace, table)
+            .rest_table(mount, mounted.namespace.as_deref(), &mounted.table)
             .map_err(DataFrameError::from_io)?;
         let commit_props = std::mem::take(&mut spec.options.commit_properties);
         let idempotency_key = spec.options.idempotency_key.take();

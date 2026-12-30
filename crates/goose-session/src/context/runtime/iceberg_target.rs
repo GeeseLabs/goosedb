@@ -27,7 +27,6 @@ use goose_io::iceberg::s3_cas_catalog::CatalogTableEntry;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::mounts::MountKind;
-use goose_io::mounts::MountSpec;
 use goose_ir::SinkFormat;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
@@ -35,7 +34,7 @@ use goose_vector::TableSource;
 
 use crate::DataFrameError;
 use crate::context::SessionContext;
-use crate::context::runtime::directory_table_id;
+use crate::context::runtime::MountedRelation;
 use crate::context::runtime::location_within_directory;
 
 /// Resolution contract for [`SessionContext::resolve_iceberg_target`].
@@ -93,68 +92,71 @@ impl SessionContext {
     /// Loads a table entry from an attached S3-CAS or Iceberg REST catalog mount.
     pub(crate) fn load_iceberg_catalog_entry(
         &self,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-        table: &str,
+        mounted: &MountedRelation<'_>,
     ) -> exn::Result<Option<LoadedCatalogEntry>, IoError> {
+        let mount = mounted.mount;
         if mount.kind == MountKind::IcebergRest {
-            let rest = self.rest_table(mount, namespace, table)?;
-            let Some(loaded) = rest.load()? else {
-                return Ok(None);
-            };
-            let binding = rest.bind(Some(&loaded));
-            return Ok(Some(LoadedCatalogEntry {
-                location: loaded.metadata.location,
-                metadata_location: loaded.metadata_location,
-                binding,
-                backend: LoadedCatalogBackend::Rest {
-                    rest,
-                    grants: loaded.credentials,
-                },
-            }));
+            for id in mounted.read_table_ids() {
+                let rest = self.rest_table(mount, Some(&id.namespace), &id.name)?;
+                if let Some(loaded) = rest.load()? {
+                    let binding = rest.bind(Some(&loaded));
+                    return Ok(Some(LoadedCatalogEntry {
+                        location: loaded.metadata.location,
+                        metadata_location: loaded.metadata_location,
+                        binding,
+                        backend: LoadedCatalogBackend::Rest {
+                            rest,
+                            grants: loaded.credentials,
+                        },
+                    }));
+                }
+            }
+            return Ok(None);
         }
         let credentials = self.mount_credentials(mount, &mount.source)?;
         let catalog = S3CasCatalogAdapter::open(&mount.source, credentials.clone())?;
-        let id = directory_table_id(namespace, table);
-        let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
-            return Ok(None);
-        };
-        let location = loaded
-            .metadata
-            .json()
-            .get("location")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| IoError::data_corruption("Iceberg table metadata has no location"))?
-            .to_owned();
-        let owner = loaded
-            .metadata
-            .json()
-            .pointer("/properties/goose.managed_by")
-            .and_then(|o| o.as_str())
-            .map(str::to_owned);
-        let metadata_location = loaded.pointer.metadata_location;
-        let warehouse = catalog.warehouse().to_owned();
-        let binding = IcebergCatalogWrite {
-            kind: IcebergCatalogKind::S3Cas,
-            warehouse: warehouse.clone(),
-            namespace: id.namespace.clone(),
-            name: id.name.clone(),
-            base: Some((loaded.etag, metadata_location.clone())),
-        };
-        Ok(Some(LoadedCatalogEntry {
-            location,
-            metadata_location,
-            binding,
-            backend: LoadedCatalogBackend::S3Cas {
-                credentials,
-                target: S3CasTableTarget {
-                    warehouse,
-                    namespace: id.namespace,
-                    name: id.name,
+        for id in mounted.read_table_ids() {
+            let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
+                continue;
+            };
+            let location = loaded
+                .metadata
+                .json()
+                .get("location")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| IoError::data_corruption("Iceberg table metadata has no location"))?
+                .to_owned();
+            let owner = loaded
+                .metadata
+                .json()
+                .pointer("/properties/goose.managed_by")
+                .and_then(|o| o.as_str())
+                .map(str::to_owned);
+            let metadata_location = loaded.pointer.metadata_location;
+            let warehouse = catalog.warehouse().to_owned();
+            let binding = IcebergCatalogWrite {
+                kind: IcebergCatalogKind::S3Cas,
+                warehouse: warehouse.clone(),
+                namespace: id.namespace.clone(),
+                name: id.name.clone(),
+                base: Some((loaded.etag, metadata_location.clone())),
+            };
+            return Ok(Some(LoadedCatalogEntry {
+                location,
+                metadata_location,
+                binding,
+                backend: LoadedCatalogBackend::S3Cas {
+                    credentials,
+                    target: S3CasTableTarget {
+                        warehouse,
+                        namespace: id.namespace,
+                        name: id.name,
+                    },
+                    owner,
                 },
-                owner,
-            },
-        }))
+            }));
+        }
+        Ok(None)
     }
 
     /// Resolves a registered or mounted table by name, enforces read policy, verifies it is an
@@ -183,7 +185,7 @@ impl SessionContext {
         if is_registered && let Some(filter) = &self.catalog_filter {
             let alias = self
                 .runtime_mount_for_table(name)
-                .map(|(m, _, _)| m.alias.as_str());
+                .map(|m| m.mount.alias.as_str());
             let canonical = self.resolve_registered_key(name);
             let reg_loc = self.registered_table_location(canonical.unwrap_or(name));
             for candidate in std::iter::once(name).chain(canonical) {
@@ -248,7 +250,8 @@ impl SessionContext {
             )));
         }
 
-        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
+        if let Some(mounted) = self.runtime_mount_for_table(name) {
+            let mount = mounted.mount;
             if matches!(mode, IcebergTargetMode::ReadClone) {
                 self.check_clone_filter(name, Some(&mount.alias), &mount.source)?;
             }
@@ -274,32 +277,30 @@ impl SessionContext {
             }
             match mount.kind {
                 MountKind::Iceberg => {
-                    let Some(entry) = self
-                        .load_iceberg_catalog_entry(mount, namespace, table)
-                        .map_err(io)?
-                    else {
+                    let Some(entry) = self.load_iceberg_catalog_entry(&mounted).map_err(io)? else {
                         let credentials =
                             self.mount_credentials(mount, &mount.source).map_err(io)?;
                         let catalog =
                             S3CasCatalogAdapter::open(&mount.source, credentials).map_err(io)?;
-                        let id = directory_table_id(namespace, table);
-                        if let Some(CatalogTableEntry::Generic(loaded)) = catalog
-                            .load_table_entry(&id.namespace, &id.name)
-                            .map_err(io)?
-                        {
-                            return Err(unsupported_format_error(
-                                name,
-                                &loaded.pointer.format,
-                                mode,
-                            )
-                            .into());
-                        }
-                        if matches!(mode, IcebergTargetMode::MaintainOptimize)
-                            && catalog.view_exists(&id.namespace, &id.name).map_err(io)?
-                        {
-                            exn::bail!(DataFrameError::invalid_sql(format!(
-                                "View '{name}' does not support OPTIMIZE"
-                            )));
+                        for id in mounted.read_table_ids() {
+                            if let Some(CatalogTableEntry::Generic(loaded)) = catalog
+                                .load_table_entry(&id.namespace, &id.name)
+                                .map_err(io)?
+                            {
+                                return Err(unsupported_format_error(
+                                    name,
+                                    &loaded.pointer.format,
+                                    mode,
+                                )
+                                .into());
+                            }
+                            if matches!(mode, IcebergTargetMode::MaintainOptimize)
+                                && catalog.view_exists(&id.namespace, &id.name).map_err(io)?
+                            {
+                                exn::bail!(DataFrameError::invalid_sql(format!(
+                                    "View '{name}' does not support OPTIMIZE"
+                                )));
+                            }
                         }
                         return Ok(None);
                     };
@@ -345,21 +346,18 @@ impl SessionContext {
                 }
                 MountKind::IcebergRest => {
                     if mode.requires_mutation() {
-                        self.catalog_mutation(name, mount, namespace, table, None)
-                            .map_err(io)?;
+                        self.catalog_mutation(name, &mounted, None).map_err(io)?;
                     }
-                    let Some(entry) = self
-                        .load_iceberg_catalog_entry(mount, namespace, table)
-                        .map_err(io)?
-                    else {
+                    let Some(entry) = self.load_iceberg_catalog_entry(&mounted).map_err(io)? else {
                         if matches!(mode, IcebergTargetMode::MaintainOptimize)
                             && let Some(store) = self.view_store(mount).map_err(io)?
                         {
-                            let id = directory_table_id(namespace, table);
-                            if store.load(&id).map_err(io)?.is_some() {
-                                exn::bail!(DataFrameError::invalid_sql(format!(
-                                    "View '{name}' does not support OPTIMIZE"
-                                )));
+                            for id in mounted.read_table_ids() {
+                                if store.load(&id).map_err(io)?.is_some() {
+                                    exn::bail!(DataFrameError::invalid_sql(format!(
+                                        "View '{name}' does not support OPTIMIZE"
+                                    )));
+                                }
                             }
                         }
                         return Ok(None);
@@ -401,9 +399,14 @@ impl SessionContext {
                     let source = if matches!(mode, IcebergTargetMode::ReadClone) {
                         self.mounted_table(name).map_err(io)?
                     } else {
-                        self.inspect_mount_table(&mount.alias, namespace, table, name)
-                            .map_err(io)?
-                            .map(|resolved| resolved.source)
+                        self.inspect_mount_table_parts(
+                            &mount.alias,
+                            mounted.namespace.as_deref(),
+                            &mounted.table,
+                            name,
+                        )
+                        .map_err(io)?
+                        .map(|resolved| resolved.source)
                     };
                     let Some(source) = source else {
                         return Ok(None);
@@ -453,7 +456,12 @@ impl SessionContext {
                 }
                 MountKind::Sample => {
                     let Some(resolved) = self
-                        .inspect_mount_table(&mount.alias, namespace, table, name)
+                        .inspect_mount_table_parts(
+                            &mount.alias,
+                            mounted.namespace.as_deref(),
+                            &mounted.table,
+                            name,
+                        )
                         .map_err(io)?
                     else {
                         return Ok(None);

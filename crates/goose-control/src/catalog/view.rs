@@ -70,7 +70,7 @@ impl ControlPlane {
         tables.retain(|name, record| {
             let alias = session
                 .runtime_mount_for_table(name)
-                .map(|(m, _, _)| m.alias.as_str());
+                .map(|mounted| mounted.mount.alias.as_str());
             control
                 .authorize_table(TableAccess::Show, name, alias, Some(&record.location))
                 .is_ok()
@@ -159,7 +159,7 @@ impl ControlPlane {
             let alias = state
                 .session
                 .runtime_mount_for_table(name)
-                .map(|(m, _, _)| m.alias.as_str());
+                .map(|mounted| mounted.mount.alias.as_str());
             control.authorize_table(TableAccess::Show, name, alias, Some(&record.location))?;
             return Ok(ResolvedCatalogTable {
                 mount_alias: alias.map(str::to_owned),
