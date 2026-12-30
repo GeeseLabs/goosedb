@@ -18,13 +18,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 
-use super::HttpOut;
-use super::ParsedHttpRequest;
-use super::router::parse_json;
-use super::router::unknown_route;
-use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::http_server::HttpOut;
+use crate::http_server::ParsedHttpRequest;
+use crate::http_server::router::parse_json;
+use crate::http_server::router::unknown_route;
+use crate::http_server::spawn_checked;
 
 #[derive(Serialize)]
 struct LocalEngineStatus {
@@ -124,7 +124,7 @@ struct HeartbeatRequest {
     shuffle_reservoir: Option<crate::cluster::WorkerShuffleReservoirStats>,
 }
 
-pub(super) async fn cluster_reload(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+pub(crate) async fn cluster_reload(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     if !req.body.is_empty()
         && serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
     {
@@ -139,7 +139,7 @@ pub(super) async fn cluster_reload(req: &ParsedHttpRequest, control: &ControlPla
     }
 }
 
-pub(super) fn cluster_status(control: &ControlPlane) -> HttpOut {
+pub(crate) fn cluster_status(control: &ControlPlane) -> HttpOut {
     let threads = control.catalog.read_session().config().num_drivers;
     HttpOut::json(
         200,
@@ -152,7 +152,7 @@ pub(super) fn cluster_status(control: &ControlPlane) -> HttpOut {
     )
 }
 
-pub(super) async fn register_worker(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+pub(crate) async fn register_worker(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     let parsed: RegisterWorkerRequest = match parse_json(&req.body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -213,7 +213,7 @@ pub(super) async fn register_worker(req: &ParsedHttpRequest, control: &ControlPl
     }
 }
 
-pub(super) fn worker_heartbeat(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+pub(crate) fn worker_heartbeat(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     let parsed: HeartbeatRequest = match parse_json(&req.body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -235,7 +235,7 @@ pub(super) fn worker_heartbeat(req: &ParsedHttpRequest, control: &ControlPlane) 
     }
 }
 
-pub(super) fn worker_drain_or_undrain(
+pub(crate) fn worker_drain_or_undrain(
     path: &str,
     req: &ParsedHttpRequest,
     control: &ControlPlane,
@@ -306,7 +306,7 @@ pub(super) fn worker_drain_or_undrain(
     unknown_route(req)
 }
 
-pub(super) async fn worker_slots(
+pub(crate) async fn worker_slots(
     id: &str,
     req: &ParsedHttpRequest,
     control: &ControlPlane,
@@ -376,7 +376,7 @@ pub(super) async fn worker_slots(
     }
 }
 
-pub(super) fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
+pub(crate) fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
     #[derive(Deserialize)]
     struct WorkerPatch {
         state: String,

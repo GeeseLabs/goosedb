@@ -29,10 +29,10 @@ use goose_vector::RowVector;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::format::Encoder;
-use super::format::Format;
-use super::format::schema_header;
 use crate::ControlError;
+use crate::jobs::format::Encoder;
+use crate::jobs::format::Format;
+use crate::jobs::format::schema_header;
 
 pub enum ResultChunk {
     Data(Vec<u8>),
@@ -181,7 +181,7 @@ impl LiveArrow {
             cancel,
         }
     }
-    pub(super) async fn wait_ready(&self) {
+    pub(crate) async fn wait_ready(&self) {
         self.ready.wait().await;
     }
     pub async fn wait(&self, timeout: Duration) {
@@ -275,10 +275,10 @@ impl LiveArrow {
             let output = Writer {
                 send,
                 cancel: self.cancel.clone(),
-                runtime: super::runtime(),
+                runtime: crate::jobs::runtime(),
                 finalizing: self.finalizing.clone(),
             };
-            let failed = |e: super::PageError| ControlError::internal(e.to_string());
+            let failed = |e: crate::jobs::PageError| ControlError::internal(e.to_string());
             let mut encoder = Encoder::new(output, schema, format, None).map_err(failed)?;
             // Emit the first-line schema frame only when the client negotiated it and the schema
             // exceeds the response-header cap.

@@ -21,9 +21,9 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 
-use super::*;
+use crate::http_server::*;
 
-pub(super) const PATH: &str = "/api/v1/uploads";
+pub(crate) const PATH: &str = "/api/v1/uploads";
 
 // Only a successfully terminated HTTP body sends the empty packet. A disconnected
 // sender must abort a partial multipart write, never publish it as a shorter file.
@@ -150,7 +150,7 @@ async fn receive(
     Ok((total, hasher.finalize_hex()))
 }
 
-pub(super) async fn route(
+pub(crate) async fn route(
     req: &ParsedHttpRequest,
     control: ControlPlane,
     body: Option<(&mut TcpStream, Vec<u8>)>,

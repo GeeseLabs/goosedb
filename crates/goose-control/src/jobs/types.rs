@@ -23,17 +23,17 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::auth::AuthState;
-use super::auth::Authenticator;
-use super::auth::BearerToken;
-use super::auth::ClusterTokens;
-use super::params::deserialize_params;
 use crate::ControlError;
 use crate::FieldDto;
 use crate::ProfileNodeDto;
 use crate::QueryExecutionResponse;
 use crate::RboTraceDto;
 use crate::RoutingMode;
+use crate::jobs::auth::AuthState;
+use crate::jobs::auth::Authenticator;
+use crate::jobs::auth::BearerToken;
+use crate::jobs::auth::ClusterTokens;
+use crate::jobs::params::deserialize_params;
 use crate::now_epoch_ms;
 
 pub const CHUNK_ROWS: usize = 65_536;
@@ -269,7 +269,7 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
 }
 
 impl JobRequest {
-    pub(super) fn storage_key(&self, subject: &str, ordinal: usize) -> Option<String> {
+    pub(crate) fn storage_key(&self, subject: &str, ordinal: usize) -> Option<String> {
         let key = self.idempotency_key.as_deref().filter(|k| !k.is_empty())?;
         let mut hash = blake3::Hasher::new_derive_key("goose.job.statement.v1");
         for part in [self.tenant.id(), subject, key] {
@@ -432,7 +432,7 @@ pub struct JobRecord {
     pub recovered_interrupted: bool,
     /// A local failure whose terminal write could not be verified.
     #[serde(skip)]
-    pub(super) publication_uncertain: bool,
+    pub(crate) publication_uncertain: bool,
     pub routing_mode: Option<RoutingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_execution_mode: Option<String>,
@@ -466,7 +466,7 @@ pub struct JobRecord {
     #[serde(default)]
     pub progress: JobProgressDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) payload_hash: Option<String>,
+    pub(crate) payload_hash: Option<String>,
     pub logical_plan: Option<String>,
     pub optimized_plan: Option<String>,
     pub physical_plan: Option<String>,
@@ -493,14 +493,14 @@ fn default_owner() -> String {
 }
 
 impl JobRecord {
-    pub(super) fn same_result(&self, other: &Self) -> bool {
+    pub(crate) fn same_result(&self, other: &Self) -> bool {
         self.state == JobState::Succeeded
             && other.state == JobState::Succeeded
             && self.job_id == other.job_id
             && self.result_uri == other.result_uri
     }
 
-    pub(super) fn can_rebind(&self) -> bool {
+    pub(crate) fn can_rebind(&self) -> bool {
         !self.committed
             && self.sink_summary.is_none()
             && !self.recovered_interrupted
@@ -508,7 +508,7 @@ impl JobRecord {
             && matches!(self.state, JobState::Failed | JobState::Cancelled)
     }
 
-    pub(super) fn observe_scan(&mut self, budget: &goose_vector::ScanByteBudget) {
+    pub(crate) fn observe_scan(&mut self, budget: &goose_vector::ScanByteBudget) {
         if let Some((total, done, rows, bytes)) = budget.progress() {
             let (stage, stages, spilled) = budget.stage_progress();
             self.progress.distributed_execution_id = budget.distributed_execution_id();
@@ -571,7 +571,7 @@ impl JobRecord {
         }
     }
 
-    pub(super) fn new(id: String, q: &JobRequest) -> Self {
+    pub(crate) fn new(id: String, q: &JobRequest) -> Self {
         Self {
             job_id: id,
             write_origin: q.write_origin.clone(),
@@ -625,11 +625,11 @@ impl JobRecord {
         }
     }
 
-    pub(super) fn finish_succeeded(&mut self) {
+    pub(crate) fn finish_succeeded(&mut self) {
         self.finalize_record(JobState::Succeeded, None);
     }
 
-    pub(super) fn finish_with_error(
+    pub(crate) fn finish_with_error(
         &mut self,
         error: &ControlError,
         report_override: Option<goose_ir::ErrorReport>,
@@ -839,11 +839,11 @@ impl JobOptions {
     }
 
     /// Keep two full waves of admitted jobs, with the previous history size as a floor.
-    pub fn memory_job_store(&self) -> super::MemoryJobStore {
+    pub fn memory_job_store(&self) -> crate::jobs::MemoryJobStore {
         let active = self
             .effective_max_concurrent_jobs()
             .saturating_add(self.effective_max_queued_jobs());
-        super::MemoryJobStore::new(active.saturating_mul(2).max(200))
+        crate::jobs::MemoryJobStore::new(active.saturating_mul(2).max(200))
     }
 
     pub(crate) fn take_auth(&mut self) -> AuthState {

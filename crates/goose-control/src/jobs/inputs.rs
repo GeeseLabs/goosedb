@@ -18,14 +18,14 @@ use std::sync::Arc;
 
 use goose_sql::SchemaProvider;
 
-use super::JobManager;
-use super::JobRequest;
-use super::JobState;
-use super::PageError;
-use super::id::is_valid_job_id;
-use super::uploads;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::jobs::JobManager;
+use crate::jobs::JobRequest;
+use crate::jobs::JobState;
+use crate::jobs::PageError;
+use crate::jobs::id::is_valid_job_id;
+use crate::jobs::uploads;
 
 const MAX_INPUTS_PER_JOB: usize = 32;
 
@@ -40,7 +40,7 @@ fn is_valid_input_alias(alias: &str) -> bool {
 }
 
 impl JobManager {
-    pub(super) fn bind_job_inputs(
+    pub(crate) fn bind_job_inputs(
         &self,
         control: &ControlPlane,
         req: &JobRequest,

@@ -18,23 +18,23 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::HttpOut;
-use super::ParsedHttpRequest;
-use super::request_timeout_ms;
-use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
 use crate::catalog::sql_type;
+use crate::http_server::HttpOut;
+use crate::http_server::ParsedHttpRequest;
+use crate::http_server::request_timeout_ms;
+use crate::http_server::spawn_checked;
 use crate::jobs::PageError;
 use crate::jobs::QueryInclude;
 use crate::jobs::SubmissionOptions;
 use crate::jobs::format::Format;
 
-pub(super) const PATH: &str = "/api/v1/query";
-pub(super) const MAX_WAIT_MS: u64 = 30_000;
+pub(crate) const PATH: &str = "/api/v1/query";
+pub(crate) const MAX_WAIT_MS: u64 = 30_000;
 const TIMEOUT_WAIT_GRACE_MS: u64 = 250;
 const DEFAULT_ROWS: usize = 1_000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
@@ -46,7 +46,7 @@ fn page_limit(limit: Option<usize>) -> usize {
         .clamp(1, crate::jobs::CHUNK_ROWS)
 }
 
-pub(super) fn prefers_json(req: &ParsedHttpRequest) -> bool {
+pub(crate) fn prefers_json(req: &ParsedHttpRequest) -> bool {
     let Some(accept) = req.headers.get("accept") else {
         return false;
     };
@@ -55,7 +55,7 @@ pub(super) fn prefers_json(req: &ParsedHttpRequest) -> bool {
     quality("application/json") > quality("text/html")
 }
 
-pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
+pub(crate) fn manifest(control: &ControlPlane) -> HttpOut {
     let options = &control.jobs.options;
     HttpOut::json(
         200,
@@ -90,14 +90,14 @@ fn poll(control: &ControlPlane, id: &str, limit: usize) -> Value {
     next
 }
 
-pub(super) fn results_link(control: &ControlPlane, id: &str, offset: usize, limit: usize) -> Value {
+pub(crate) fn results_link(control: &ControlPlane, id: &str, offset: usize, limit: usize) -> Value {
     link(
         control,
         format!("/api/v1/jobs/{id}/results?offset={offset}&limit={limit}"),
     )
 }
 
-pub(super) fn status(req: &ParsedHttpRequest, control: &ControlPlane, job: JobRecord) -> HttpOut {
+pub(crate) fn status(req: &ParsedHttpRequest, control: &ControlPlane, job: JobRecord) -> HttpOut {
     #[derive(Serialize)]
     struct Status {
         #[serde(flatten)]
@@ -117,11 +117,11 @@ pub(super) fn status(req: &ParsedHttpRequest, control: &ControlPlane, job: JobRe
 }
 
 impl ParsedHttpRequest {
-    pub(super) fn api_error(&self, err: &ControlError) -> HttpOut {
+    pub(crate) fn api_error(&self, err: &ControlError) -> HttpOut {
         self.api_error_with_status(err.code.http_status(), err)
     }
 
-    pub(super) fn api_error_with_status(&self, status: u16, err: &ControlError) -> HttpOut {
+    pub(crate) fn api_error_with_status(&self, status: u16, err: &ControlError) -> HttpOut {
         if self.path == PATH {
             HttpOut::error_with_budget(status, err, MAX_QUERY_ERROR_BYTES)
         } else {
@@ -134,7 +134,7 @@ pub fn error(err: &ControlError) -> HttpOut {
     HttpOut::error_with_budget(err.code.http_status(), err, MAX_QUERY_ERROR_BYTES)
 }
 
-pub(super) fn parse_submission(
+pub(crate) fn parse_submission(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
     tenant: goose_ir::TenantTag,
@@ -189,7 +189,7 @@ fn effective_timeout_wait_ms(request: &JobRequest, control: &ControlPlane) -> Op
         .map(|t| t.saturating_add(TIMEOUT_WAIT_GRACE_MS))
 }
 
-pub(super) fn effective_wait_ms(
+pub(crate) fn effective_wait_ms(
     requested: Option<u64>,
     default_ms: u64,
     request: &JobRequest,
@@ -200,7 +200,7 @@ pub(super) fn effective_wait_ms(
     timeout_bound.map_or(base, |bound| base.min(bound))
 }
 
-pub(super) async fn run_dry_run(
+pub(crate) async fn run_dry_run(
     control: &ControlPlane,
     request: JobRequest,
 ) -> exn::Result<HttpOut, ControlError> {
@@ -261,7 +261,7 @@ pub(super) async fn run_dry_run(
     .await
 }
 
-pub(super) async fn run(
+pub(crate) async fn run(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
     tenant: goose_ir::TenantTag,
@@ -325,7 +325,7 @@ async fn execute(
         ));
     }
     if job.state != JobState::Succeeded {
-        return Err(super::jobs::failed_job_error(&job, "Query failed").into());
+        return Err(crate::http_server::jobs::failed_job_error(&job, "Query failed").into());
     }
     let ctrl = control.clone();
     spawn_checked("Query result failed", move || {

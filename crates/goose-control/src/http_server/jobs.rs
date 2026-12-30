@@ -18,15 +18,15 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::json;
 
-use super::HttpOut;
-use super::ParsedHttpRequest;
-use super::query;
-use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
 use crate::JobState;
 use crate::http_protocol::spawn_control_checked;
+use crate::http_server::HttpOut;
+use crate::http_server::ParsedHttpRequest;
+use crate::http_server::query;
+use crate::http_server::spawn_checked;
 use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
@@ -331,7 +331,7 @@ async fn results(
     }
 }
 
-pub(super) async fn route(
+pub(crate) async fn route(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
     tenant: goose_ir::TenantTag,

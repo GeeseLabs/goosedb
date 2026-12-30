@@ -22,9 +22,9 @@ use goose_io::OpenDalObjectStore;
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
-use super::JobRecord;
-use super::JobState;
 use crate::ControlError;
+use crate::jobs::JobRecord;
+use crate::jobs::JobState;
 
 pub trait JobStore: Send + Sync {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError>;
@@ -103,11 +103,11 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
             .as_deref()
             .and_then(|k| keyed(index, &job.tenant_id, Some(&job.owner_subject), k))
     {
-        if !super::payload_hashes_compatible(
+        if !crate::jobs::payload_hashes_compatible(
             prior.payload_hash.as_deref(),
             job.payload_hash.as_deref(),
         ) {
-            return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
+            return Err(ControlError::conflict(crate::jobs::IDEMPOTENCY_MISMATCH).into());
         }
         if !prior.can_rebind() {
             return Err(exn::Exn::new(ControlError::cas_conflict(
@@ -222,12 +222,12 @@ impl JobStore for MemoryJobStore {
     }
 }
 
-pub(super) struct ObjectStoreJobStore {
+pub(crate) struct ObjectStoreJobStore {
     pub coordinator_id: String,
     pub hot: Arc<dyn JobStore>,
     pub remote: Arc<OpenDalObjectStore>,
-    pub lease: Arc<super::lease::StateLease>,
-    pub results: Arc<super::results::Results>,
+    pub lease: Arc<crate::jobs::lease::StateLease>,
+    pub results: Arc<crate::jobs::results::Results>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -312,11 +312,11 @@ impl ObjectStoreJobStore {
             let (expected, prior) = if let Some((etag, data)) = previous {
                 let binding: Binding = serde_json::from_slice(&data)
                     .map_err(|e| ControlError::internal(format!("Invalid job binding: {e}")))?;
-                if !super::is_valid_job_id(&binding.job_id) {
+                if !crate::jobs::is_valid_job_id(&binding.job_id) {
                     exn::bail!(ControlError::internal("Invalid bound job ID"));
                 }
                 let prior = self.read_job(&binding.job_id)?;
-                if !super::payload_hashes_compatible(
+                if !crate::jobs::payload_hashes_compatible(
                     binding.payload_hash.as_deref(),
                     job.payload_hash.as_deref(),
                 ) && prior.as_ref().is_some_and(|p| {
@@ -325,18 +325,18 @@ impl ObjectStoreJobStore {
                         && p.owner_subject == job.owner_subject
                         && p.idempotency_key == job.idempotency_key
                 }) {
-                    return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
+                    return Err(ControlError::conflict(crate::jobs::IDEMPOTENCY_MISMATCH).into());
                 }
                 if !prior.is_some_and(|prior| {
                     prior.job_id == binding.job_id
                         && prior.tenant_id == job.tenant_id
                         && prior.owner_subject == job.owner_subject
                         && prior.idempotency_key == job.idempotency_key
-                        && super::payload_hashes_compatible(
+                        && crate::jobs::payload_hashes_compatible(
                             prior.payload_hash.as_deref(),
                             binding.payload_hash.as_deref(),
                         )
-                        && super::payload_hashes_compatible(
+                        && crate::jobs::payload_hashes_compatible(
                             binding.payload_hash.as_deref(),
                             job.payload_hash.as_deref(),
                         )
@@ -474,13 +474,13 @@ impl ObjectStoreJobStore {
                 job
             });
         }
-        if !super::is_valid_job_id(id) {
+        if !crate::jobs::is_valid_job_id(id) {
             return None;
         }
         let job = match self.read_job(id) {
             Ok(Some(job)) if job.job_id != id => return None,
             Ok(Some(job)) if job.state.terminal() => job,
-            Ok(Some(job)) => match super::job_epoch(&job.job_id) {
+            Ok(Some(job)) => match crate::jobs::job_epoch(&job.job_id) {
                 Some(epoch) if epoch < self.lease.first_epoch() => self.interrupted(job),
                 // Our initial PUT may be visible before the claim or hot insertion.
                 Some(epoch) if self.lease.issued(epoch) => return self.hot.get(id),
@@ -496,7 +496,7 @@ impl ObjectStoreJobStore {
             },
             Ok(None) => {
                 let missing_job = missing()?;
-                match super::job_epoch(&missing_job.job_id) {
+                match crate::jobs::job_epoch(&missing_job.job_id) {
                     Some(epoch) if epoch < self.lease.first_epoch() => {
                         self.interrupted(missing_job)
                     }
@@ -579,7 +579,7 @@ impl JobStore for ObjectStoreJobStore {
                 let mut failed = job.clone();
                 failed.result_uri = None;
                 let error = if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-                    let timeout = super::StopReason::Timeout.error();
+                    let timeout = crate::jobs::StopReason::Timeout.error();
                     failed.finish_with_error(&timeout, None);
                     timeout.into()
                 } else {
@@ -640,7 +640,7 @@ impl JobStore for ObjectStoreJobStore {
                     // Older claims can outlive their record. Preserve the original ID
                     // and hash to prevent an unverified second execution.
                     let mut job =
-                        JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
+                        JobRecord::new(entry.job_id.clone(), &crate::jobs::JobRequest::default());
                     job.coordinator_id = self.coordinator_id.clone();
                     job.state_id = Some(self.lease.state_id().to_owned());
                     job.tenant_id = tenant.into();

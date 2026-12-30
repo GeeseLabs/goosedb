@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
-use super::lease;
+use crate::jobs::lease;
 use crate::now_epoch_ms;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -84,7 +84,7 @@ pub fn new_job_id() -> String {
     encode_job_id(bits)
 }
 
-pub(super) fn encode_job_id(bits: u128) -> String {
+pub(crate) fn encode_job_id(bits: u128) -> String {
     let mut id = String::with_capacity(30);
     id.push_str("job_");
     for shift in (0..26).rev() {
