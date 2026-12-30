@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::GenericTablePointer;
 use goose_iceberg_catalog::LoadedGenericTable;
-use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
@@ -29,6 +28,7 @@ use goose_ir::WriteOriginWire;
 use super::S3CasCatalogAdapter;
 use super::build_ident;
 use super::errors::ensure_commit_unknown;
+use super::errors::is_table_not_found;
 use super::map_cas_error;
 use super::schema_to_generic_column_specs;
 use crate::CommitOutcome;
@@ -173,14 +173,7 @@ impl S3CasCatalogAdapter {
         let conflict = error.code == ErrorCode::CasConflict;
         let current = match self.inner.load_table_pointer(ident) {
             Ok(current) => Some(current),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<S3CasError>(),
-                    Some(S3CasError::TableNotFound(_))
-                ) =>
-            {
-                None
-            }
+            Err(err) if is_table_not_found(&err) => None,
             Err(_) => return CommitOutcome::Unknown(ensure_commit_unknown(error)),
         };
         let create = expected_etag.is_none();

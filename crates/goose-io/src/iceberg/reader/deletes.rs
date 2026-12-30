@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -352,6 +351,31 @@ pub(super) fn estimate_pos_delete_map_bytes(map: &HashMap<String, RoaringTreemap
     total.max(std::mem::size_of::<HashMap<String, RoaringTreemap>>())
 }
 
+enum ResidentDelete {
+    Dv(Arc<RoaringTreemap>),
+    Pos(Arc<HashMap<String, RoaringTreemap>>),
+    Eq(Arc<EqualityDeleteSet>),
+}
+
+impl ResidentDelete {
+    fn is_equality(&self) -> bool {
+        match self {
+            Self::Dv(bm) => {
+                let _ = Arc::as_ptr(bm);
+                false
+            }
+            Self::Pos(map) => {
+                let _ = Arc::as_ptr(map);
+                false
+            }
+            Self::Eq(eq) => {
+                let _ = Arc::as_ptr(eq);
+                true
+            }
+        }
+    }
+}
+
 /// Bounded per-table-source cache of decoded Iceberg delete files and deletion vectors.
 ///
 /// Live scans deduplicate via `Weak::upgrade()`, while resident retention is capped by both
@@ -360,8 +384,8 @@ pub(super) struct LazyDeleteCache {
     dv_bitmaps: HashMap<(String, i64, i64), Weak<RoaringTreemap>>,
     pos_delete_files: HashMap<String, Weak<HashMap<String, RoaringTreemap>>>,
     eq_delete_files: HashMap<(String, Vec<i32>), Weak<EqualityDeleteSet>>,
-    /// `(owned_arc, is_equality_delete, estimated_bytes)` — equality sets own their reservation.
-    resident: VecDeque<(Arc<dyn std::any::Any + Send + Sync>, bool, usize)>,
+    /// `(entry, estimated_bytes)` — equality sets own their reservation.
+    resident: VecDeque<(ResidentDelete, usize)>,
     resident_bytes: usize,
     resident_charge: IoMemoryCharge,
     resident_eq_bytes: usize,
@@ -420,21 +444,17 @@ impl LazyDeleteCache {
             .is_some_and(|weak| weak.strong_count() > 0)
     }
 
-    fn retain_resident(
-        &mut self,
-        entry: Arc<dyn std::any::Any + Send + Sync>,
-        is_eq: bool,
-        bytes: usize,
-    ) {
+    fn retain_resident(&mut self, entry: ResidentDelete, bytes: usize) {
         if bytes > self.max_bytes || self.max_entries == 0 {
             return;
         }
+        let is_eq = entry.is_equality();
         while !self.resident.is_empty()
             && (self.resident.len() >= self.max_entries
                 || self.resident_bytes.saturating_add(bytes) > self.max_bytes)
         {
-            if let Some((_, evicted_is_eq, evicted_bytes)) = self.resident.pop_front() {
-                if evicted_is_eq {
+            if let Some((evicted, evicted_bytes)) = self.resident.pop_front() {
+                if evicted.is_equality() {
                     self.resident_eq_bytes -= evicted_bytes;
                 }
                 self.resident_bytes = self.resident_bytes.saturating_sub(evicted_bytes);
@@ -455,7 +475,7 @@ impl LazyDeleteCache {
             // hold their Arc and Weak deduplicates concurrent readers until the scan ends.
             return;
         }
-        self.resident.push_back((entry, is_eq, bytes));
+        self.resident.push_back((entry, bytes));
         self.resident_bytes = next_bytes;
     }
 
@@ -472,7 +492,7 @@ impl LazyDeleteCache {
         }
         let bytes = estimate_roaring_bytes(&bm);
         self.dv_bitmaps.insert(key, Arc::downgrade(&bm));
-        self.retain_resident(Arc::clone(&bm) as Arc<dyn Any + Send + Sync>, false, bytes);
+        self.retain_resident(ResidentDelete::Dv(Arc::clone(&bm)), bytes);
         (bm, true)
     }
 
@@ -490,7 +510,7 @@ impl LazyDeleteCache {
         }
         let bytes = estimate_pos_delete_map_bytes(&map);
         self.pos_delete_files.insert(key, Arc::downgrade(&map));
-        self.retain_resident(Arc::clone(&map) as Arc<dyn Any + Send + Sync>, false, bytes);
+        self.retain_resident(ResidentDelete::Pos(Arc::clone(&map)), bytes);
         (map, true)
     }
 
@@ -509,7 +529,7 @@ impl LazyDeleteCache {
         self.eq_delete_files.insert(key, Arc::downgrade(&eq));
         if eq.spill.is_none() {
             let bytes = eq.keys.retained_bytes() + std::mem::size_of::<EqualityDeleteSet>();
-            self.retain_resident(Arc::clone(&eq) as Arc<dyn Any + Send + Sync>, true, bytes);
+            self.retain_resident(ResidentDelete::Eq(Arc::clone(&eq)), bytes);
         }
         (eq, true)
     }
