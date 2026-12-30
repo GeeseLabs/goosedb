@@ -367,6 +367,49 @@ pub(crate) fn eval_div64(
     }
 }
 
+pub(super) fn eval_integer_ratio(
+    ctx: &mut TileStepCtx<'_>,
+    types: &[LaneType],
+    dst: Reg,
+    lhs: Reg,
+    rhs: Reg,
+) {
+    fn integer(bits: u64, ty: LaneType) -> i128 {
+        match ty {
+            LaneType::I64 => i128::from(bits as i64),
+            LaneType::U64 => i128::from(bits),
+            _ => unreachable!("integer ratio requires integer inputs"),
+        }
+    }
+
+    let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
+    let live = ctx.regs.valid[l] & ctx.regs.valid[r] & ctx.active_mask;
+    ctx.regs.valid[d] = live;
+    let (a, b, out) = reg_bin_refs(&mut ctx.regs.lo, d, l, r);
+    // Dense projections copy the whole tile, including inactive positions.
+    for i in 0..ctx.tile_len {
+        if live & (1 << i) == 0 {
+            out[i] = 0;
+        } else if b[i] == 0 {
+            out[i] = 0;
+            record_err(
+                ctx.err_mask,
+                ctx.err_kind,
+                i,
+                live,
+                KernelErrorKind::DivisionByZero,
+            );
+        } else {
+            out[i] = goose_ir::decimal::integer_division(
+                integer(a[i], types[l]),
+                integer(b[i], types[r]),
+            )
+            .expect("nonzero 64-bit divisor")
+            .to_bits();
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) fn eval_rem64(ctx: &mut TileStepCtx<'_>, dst: Reg, lhs: Reg, rhs: Reg, ty: LaneType) {
     let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);

@@ -23,10 +23,33 @@ use goose_types::decimal::decimal_type;
 use goose_types::decimal::format;
 use goose_types::decimal::from_be_bytes;
 use goose_types::decimal::from_f64;
+use goose_types::decimal::integer_ratio;
 use goose_types::decimal::minimal_be_bytes;
 use goose_types::decimal::normalize;
 use goose_types::decimal::parse_coefficient;
 use goose_types::decimal::rescale;
+
+#[test]
+fn integer_ratios_round_once_across_the_exact_conversion_boundary() {
+    let limit = 1u64 << 53;
+    for (value, count, expected) in [
+        (limit as i128 - 1, limit, 1.0f64.next_down()),
+        (limit as i128, 3, limit as f64 / 3.0),
+        (limit as i128 + 1, 3, 3_002_399_751_580_331.0),
+        (limit as i128, limit + 1, 1.0f64.next_down()),
+        (0, u64::MAX, 0.0),
+        (i128::MAX, u64::MAX, (1u128 << 63) as f64),
+    ] {
+        assert_eq!(integer_ratio(value, count).to_bits(), expected.to_bits());
+        if value != 0 {
+            assert_eq!(
+                integer_ratio(-value, count).to_bits(),
+                (-expected).to_bits()
+            );
+        }
+    }
+    assert_eq!(integer_ratio(i128::MIN, 1), i128::MIN as f64);
+}
 
 #[test]
 fn binary_coefficients_round_once_before_checking_precision() {

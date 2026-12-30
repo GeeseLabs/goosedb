@@ -643,6 +643,14 @@ pub mod operators {
     }
     pub mod project {
         pub use crate::operators::project::*;
+
+        /// Exercise the installed projection without retrying the whole compiled program.
+        pub fn eval_lane_outputs(
+            project: &ProjectOp,
+            batch: &goose_vector::RowVector,
+        ) -> Option<exn::Result<Vec<goose_vector::Vector>, crate::ExecError>> {
+            project.lane_project.get()?.as_ref()?.try_eval(batch)
+        }
     }
     pub mod semi_filter {
         pub use crate::operators::semi_filter::*;

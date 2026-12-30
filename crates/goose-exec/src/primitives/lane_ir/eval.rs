@@ -21,6 +21,7 @@ mod decimal128;
 
 use self::arith64::eval_add64;
 use self::arith64::eval_div64;
+use self::arith64::eval_integer_ratio;
 use self::arith64::eval_mul64;
 use self::arith64::eval_neg64;
 use self::arith64::eval_rem64;
@@ -312,6 +313,9 @@ pub(crate) unsafe fn eval_tile_masked(
                 ty,
                 check_div_zero,
             } => eval_div64(&mut ctx, dst, lhs, rhs, ty, check_div_zero),
+            LaneInst::IntegerRatio { dst, lhs, rhs } => {
+                eval_integer_ratio(&mut ctx, &program.reg_types, dst, lhs, rhs)
+            }
             LaneInst::Rem64 { dst, lhs, rhs, ty } => eval_rem64(&mut ctx, dst, lhs, rhs, ty),
             LaneInst::Neg64 {
                 dst,
