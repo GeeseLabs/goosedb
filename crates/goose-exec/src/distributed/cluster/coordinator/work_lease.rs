@@ -127,6 +127,7 @@ pub(super) fn maybe_build_stage_work_lease(
     let _ = ts.plan_worker_files(
         goose_vector::ScanPlanRequest::new(shared_projection, &spec.filters, morsel_size)
             .with_runtime_filters(&shared_filters)
+            .with_length_projections(&spec.length_projections)
             .with_drivers(target_drivers),
         shared_filters.len(),
         &mut |files| {
@@ -217,6 +218,7 @@ pub(super) fn maybe_build_stage_work_lease(
     let Ok((morsels, _)) = ts.plan_morsels(
         goose_vector::ScanPlanRequest::new(shared_projection, &spec.filters, morsel_size)
             .with_runtime_filters(&shared_filters)
+            .with_length_projections(&spec.length_projections)
             .with_drivers(target_drivers),
     ) else {
         return None;

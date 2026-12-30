@@ -53,7 +53,7 @@ Single-file `.goose` targets reject `PARTITION_BY`.
 
 ### Length-Only Scan Projections
 
-New `.goose` files write a per-chunk `GLN1` length region sidecar for `Utf8` and `Binary` columns. The optimizer rewrites `LENGTH(Utf8)`, `OCTET_LENGTH`, and empty-string predicates (`col = ''` / `col <> ''`) into virtual `Int32` length projections when the raw column is not otherwise needed; the scan then reads only the length region and other projected columns, skipping the string payload, dictionary and FSST data. The sidecar is additive: older readers ignore it, and new readers fall back to decoding the raw column for `.goose` files written before length regions existed. See [Ch. 10: `.goose` Wire Specification](../../architecture/goose-format-spec.md#length-regions-gln1).
+New `.goose` files write a per-chunk `GLN1` length region sidecar for `Utf8` and `Binary` columns written with the standard paged encodings (`ENCODING 'frame'` chunks omit it and use the fallback path). The optimizer rewrites `LENGTH(Utf8)`, `OCTET_LENGTH`, and empty-string predicates (`col = ''` / `col <> ''`) into virtual `Int32` length projections when the raw column is not otherwise needed; the scan then reads only the length region and other projected columns, skipping the string payload, dictionary and FSST data. The sidecar is additive: older readers ignore it, and new readers fall back to decoding the raw column for `.goose` files written before length regions existed. See [Ch. 10: `.goose` Wire Specification](../../architecture/goose-format-spec.md#length-regions-gln1).
 
 ### Column Encodings
 

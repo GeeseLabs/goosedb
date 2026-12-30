@@ -707,6 +707,13 @@ impl<'a> ColumnChunkView<'a> {
         })
     }
 
+    /// Bytes a normal scan reads, excluding the optional length region.
+    pub fn scan_storage_bytes(&self) -> u64 {
+        let length = find_length_span(self.batch, self.chunk_idx_u32())
+            .map_or(0, |s| u64::from(s.compressed_len));
+        self.storage_bytes().saturating_sub(length)
+    }
+
     pub fn storage_bytes(&self) -> u64 {
         let idx = self.chunk_idx_u32();
         let mut total = self.batch.paged_data_len[self.chunk_idx]

@@ -365,9 +365,11 @@ impl PhysicalPlan {
                 scans.iter().try_fold(0u64, |sum, spec| {
                     let source = catalog.get(&spec.table_name)?;
                     let projection = extend_projection_with_filters(spec);
-                    sum.checked_add(
-                        source.estimated_scan_input_bytes(projection.as_deref(), &spec.filters)?,
-                    )
+                    sum.checked_add(source.estimated_scan_input_bytes_with_lengths(
+                        projection.as_deref(),
+                        &spec.length_projections,
+                        &spec.filters,
+                    )?)
                 })
             } else {
                 None

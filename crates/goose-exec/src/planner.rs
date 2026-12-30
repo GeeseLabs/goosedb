@@ -575,7 +575,11 @@ pub fn estimate_scan_work_with_stats(
         return output_work;
     }
     let input_bytes = catalog.get(&spec.table_name).and_then(|source| {
-        source.estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+        source.estimated_scan_input_bytes_with_lengths(
+            spec.projection.as_deref(),
+            &spec.length_projections,
+            &spec.filters,
+        )
     });
     output_work.max(input_bytes.unwrap_or_default())
 }

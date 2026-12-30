@@ -97,6 +97,56 @@ impl TableSource for GooseTableSource {
         Some(bytes)
     }
 
+    fn estimated_scan_input_bytes_with_lengths(
+        &self,
+        projection: Option<&[usize]>,
+        length_projections: &[goose_vector::LengthProjection],
+        filters: &[Expr],
+    ) -> Option<u64> {
+        if length_projections.is_empty() {
+            return self.estimated_scan_input_bytes(projection, filters);
+        }
+        let cols: Vec<usize> = projection
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| (0..self.schema.len()).collect());
+        let mut bytes = 0u64;
+        for f in &self.files {
+            for s_idx in 0..f.file.num_stripes() {
+                let sv = f.file.stripe(s_idx).ok()?;
+                if self.prune(sv, filters).unwrap_or(false) {
+                    continue;
+                }
+                for &idx in &cols {
+                    if let Ok(col) = sv.column(idx) {
+                        bytes = bytes.saturating_add(col.scan_storage_bytes());
+                    }
+                }
+                let mut seen_spans: Vec<(u64, u32)> = Vec::new();
+                let mut all_have_spans = true;
+                for lp in length_projections {
+                    let col = sv.column(lp.column).ok()?;
+                    if let Some(span) = col.paged_meta().ok()?.length {
+                        let key = (span.offset, span.compressed_len);
+                        if !seen_spans.contains(&key) {
+                            seen_spans.push(key);
+                            bytes = bytes.saturating_add(u64::from(span.compressed_len));
+                        }
+                    } else {
+                        all_have_spans = false;
+                        bytes = bytes.saturating_add(col.scan_storage_bytes());
+                    }
+                }
+                if cols.is_empty() && all_have_spans && !length_projections.is_empty() {
+                    let dummy = length_projections[0].column;
+                    if let Ok(p) = sv.column(dummy).and_then(|c| c.paged_meta()) {
+                        bytes = bytes.saturating_add(u64::from(p.page_index.compressed_len));
+                    }
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     fn estimated_key_spread(&self, column: &str, filters: &[Expr]) -> Option<f64> {
         let index = self.schema.index_of(column)?;
         let mut spread = crate::table_source::KeySpread::default();

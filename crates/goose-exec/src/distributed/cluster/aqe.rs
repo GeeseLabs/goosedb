@@ -883,7 +883,11 @@ fn scan_leaf_input_bytes(
         combined
     });
     source
-        .estimated_scan_input_bytes(effective_proj.as_deref(), &spec.filters)
+        .estimated_scan_input_bytes_with_lengths(
+            effective_proj.as_deref(),
+            &spec.length_projections,
+            &spec.filters,
+        )
         .or_else(|| source.estimated_size_bytes())
 }
 

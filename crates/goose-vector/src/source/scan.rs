@@ -600,6 +600,16 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    /// Estimated bytes read by a scan that also requests virtual length projections.
+    fn estimated_scan_input_bytes_with_lengths(
+        &self,
+        projection: Option<&[usize]>,
+        _length_projections: &[LengthProjection],
+        filters: &[Expr],
+    ) -> Option<u64> {
+        self.estimated_scan_input_bytes(projection, filters)
+    }
+
     /// Mean share of an integer column's domain that lies within the bounds of one storage unit
     /// surviving `filters`, weighted by rows. It is the chance that a key drawn from the domain
     /// keeps a given unit: near `1.0` when keys are scattered over all units, near zero when the

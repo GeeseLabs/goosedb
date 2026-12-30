@@ -33,6 +33,7 @@ use goose_ir::map_expr_children_infallible;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up_infallible;
 
 use crate::BuiltinRuleId;
@@ -62,16 +63,13 @@ impl OptimizerRule for LengthPushdown {
         let Some(stats) = stats else {
             return Ok((plan, false, Some(root_id)));
         };
+        if !has_length_candidate(&plan) {
+            return Ok((plan, false, Some(root_id)));
+        }
         let mut decisions = HashMap::new();
         let mut path = Vec::new();
         let mut ancestors = Vec::new();
-        collect_decisions(
-            &plan,
-            &mut path,
-            &mut ancestors,
-            stats,
-            &mut decisions,
-        )?;
+        collect_decisions(&plan, &mut path, &mut ancestors, stats, &mut decisions)?;
         if decisions.is_empty() {
             return Ok((plan, false, Some(root_id)));
         }
@@ -115,6 +113,36 @@ struct LenRefs {
 }
 
 type LengthEnv = Vec<Option<LenRefs>>;
+
+fn has_length_candidate(plan: &LogicalPlan) -> bool {
+    plan.any_expr(&mut |expr| match expr {
+        Expr::ScalarFunction {
+            func: ScalarFunc::Length | ScalarFunc::OctetLength,
+            ..
+        } => true,
+        Expr::BinaryExpr {
+            op: BinaryOp::Eq | BinaryOp::NotEq,
+            left,
+            right,
+            ..
+        } => {
+            matches!(left.as_ref(), Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty())
+                || matches!(right.as_ref(), Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty())
+        }
+        _ => false,
+    })
+}
+
+fn scan_filter_covered(filter: &Expr, ancestors: &[&LogicalPlan]) -> bool {
+    ancestors.iter().any(|ancestor| {
+        let LogicalPlan::Filter { predicate, .. } = ancestor else {
+            return false;
+        };
+        split_conjunction(predicate.clone())
+            .iter()
+            .any(|conjunct| conjunct == filter)
+    })
+}
 
 #[stacksafe::stacksafe]
 fn collect_decisions<'a>(
@@ -189,6 +217,14 @@ fn analyze_scan(
                 &mut kinds,
                 &mut referenced,
             ) {
+                exclusive = false;
+                break;
+            }
+            if expr_mentions_column(filter, &full_schema, col_idx)
+                && !scan_filter_covered(filter, ancestors)
+            {
+                // Removing a pushed scan filter is only safe when an enclosing Filter still
+                // evaluates it; otherwise keep the raw column and skip the rewrite.
                 exclusive = false;
                 break;
             }
@@ -439,10 +475,7 @@ fn empty_predicate_op(
         return None;
     }
     let Expr::BinaryExpr {
-        left,
-        op,
-        right,
-        ..
+        left, op, right, ..
     } = expr
     else {
         return None;
@@ -450,9 +483,8 @@ fn empty_predicate_op(
     if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
         return None;
     }
-    let empty_literal = |expr: &Expr| {
-        matches!(expr, Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty())
-    };
+    let empty_literal =
+        |expr: &Expr| matches!(expr, Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty());
     let matches = (is_tracked_column(left, schema, tracked) && empty_literal(right))
         || (is_tracked_column(right, schema, tracked) && empty_literal(left));
     matches.then_some(*op)
@@ -478,10 +510,8 @@ fn rewrite_node(
             path.pop();
             let schema = input.schema_ref().into_owned();
             let mut local = false;
-            let original = std::mem::replace(
-                predicate,
-                Expr::Literal(ScalarValue::Null(DataType::Null)),
-            );
+            let original =
+                std::mem::replace(predicate, Expr::Literal(ScalarValue::Null(DataType::Null)));
             *predicate = rewrite_expr(original, &schema, &env, &mut local);
             *changed |= local;
             Ok(env)
@@ -520,10 +550,8 @@ fn rewrite_node(
             let mut local = false;
             let mut out_env = vec![None; schema.len()];
             for (j, expr) in exprs.iter_mut().enumerate() {
-                let original = std::mem::replace(
-                    expr,
-                    Expr::Literal(ScalarValue::Null(DataType::Null)),
-                );
+                let original =
+                    std::mem::replace(expr, Expr::Literal(ScalarValue::Null(DataType::Null)));
                 let rewritten = rewrite_expr(original, &in_schema, &env, &mut local);
                 if let Expr::Column {
                     id,
@@ -531,8 +559,7 @@ fn rewrite_node(
                     name,
                     ..
                 } = &rewritten
-                    && let Some(index) =
-                        in_schema.resolve_column(*id, qualifier.as_deref(), name)
+                    && let Some(index) = in_schema.resolve_column(*id, qualifier.as_deref(), name)
                     && let Some(Some(refs)) = env.get(index)
                 {
                     out_env[j] = Some(refs.clone());
@@ -555,10 +582,8 @@ fn rewrite_node(
             let in_schema = input.schema_ref().into_owned();
             let mut local = false;
             for expr in group_exprs.iter_mut().chain(aggr_exprs.iter_mut()) {
-                let original = std::mem::replace(
-                    expr,
-                    Expr::Literal(ScalarValue::Null(DataType::Null)),
-                );
+                let original =
+                    std::mem::replace(expr, Expr::Literal(ScalarValue::Null(DataType::Null)));
                 *expr = rewrite_expr(original, &in_schema, &env, &mut local);
             }
             *changed |= local;
@@ -622,9 +647,9 @@ fn rewrite_scan(
         let full_schema = qualified_scan_schema(spec);
         let before = spec.filters.len();
         spec.filters.retain(|filter| {
-            !columns.iter().any(|(column, _)| {
-                expr_mentions_column(filter, &full_schema, *column)
-            })
+            !columns
+                .iter()
+                .any(|(column, _)| expr_mentions_column(filter, &full_schema, *column))
         });
         if spec.filters.len() != before {
             *changed = true;
@@ -667,12 +692,7 @@ fn build_env(spec: &TableScanSpec) -> Result<LengthEnv, IrError> {
     Ok(env)
 }
 
-fn rewrite_expr(
-    expr: Expr,
-    schema: &Schema,
-    env: &LengthEnv,
-    changed: &mut bool,
-) -> Expr {
+fn rewrite_expr(expr: Expr, schema: &Schema, env: &LengthEnv, changed: &mut bool) -> Expr {
     let res = transform_expr_up_infallible(expr, &mut |node| {
         if let Some(replacement) = length_replacement(&node, schema, env) {
             *changed = true;
@@ -718,10 +738,7 @@ fn length_replacement(expr: &Expr, schema: &Schema, env: &LengthEnv) -> Option<E
 
 fn empty_replacement(expr: &Expr, schema: &Schema, env: &LengthEnv) -> Option<Expr> {
     let Expr::BinaryExpr {
-        left,
-        op,
-        right,
-        ..
+        left, op, right, ..
     } = expr
     else {
         return None;
@@ -729,9 +746,8 @@ fn empty_replacement(expr: &Expr, schema: &Schema, env: &LengthEnv) -> Option<Ex
     if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
         return None;
     }
-    let empty_literal = |expr: &Expr| {
-        matches!(expr, Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty())
-    };
+    let empty_literal =
+        |expr: &Expr| matches!(expr, Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty());
     let column = if empty_literal(right) && is_column_expr(left) {
         left.as_ref()
     } else if empty_literal(left) && is_column_expr(right) {
@@ -758,14 +774,9 @@ fn empty_replacement(expr: &Expr, schema: &Schema, env: &LengthEnv) -> Option<Ex
     } else {
         BinaryOp::Gt
     };
-    Some(binary(
-        len,
-        cmp,
-        Expr::Literal(ScalarValue::Int32(0)),
-    ))
+    Some(binary(len, cmp, Expr::Literal(ScalarValue::Int32(0))))
 }
 
 fn is_column_expr(expr: &Expr) -> bool {
     matches!(expr, Expr::Column { .. })
 }
-

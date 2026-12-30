@@ -268,6 +268,15 @@ impl ColumnChunkMeta {
             .saturating_add(index_bytes(self.page_dict_mask))
     }
 
+    /// Bytes a normal scan reads, excluding the length region.
+    pub fn scan_storage_bytes(&self) -> u64 {
+        let index_bytes = |s: Option<BlockSpan>| s.map_or(0, |b| u64::from(b.compressed_len));
+        self.paged
+            .scan_storage_bytes()
+            .saturating_add(index_bytes(self.bloom))
+            .saturating_add(index_bytes(self.page_dict_mask))
+    }
+
     pub fn effective_bytes(&self) -> u64 {
         self.logical_bytes.max(self.uncompressed_len)
     }

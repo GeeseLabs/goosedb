@@ -280,6 +280,16 @@ impl TableSource for BloomFilteredTableSource {
         self.inner.estimated_scan_input_bytes(projection, filters)
     }
 
+    fn estimated_scan_input_bytes_with_lengths(
+        &self,
+        projection: Option<&[usize]>,
+        length_projections: &[goose_ir::LengthProjection],
+        filters: &[Expr],
+    ) -> Option<u64> {
+        self.inner
+            .estimated_scan_input_bytes_with_lengths(projection, length_projections, filters)
+    }
+
     fn estimated_key_spread(&self, column: &str, filters: &[Expr]) -> Option<f64> {
         self.inner.estimated_key_spread(column, filters)
     }

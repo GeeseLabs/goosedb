@@ -74,7 +74,9 @@ fn agg_plan(input: LogicalPlan, group: Option<Expr>, aggr: Vec<Expr>) -> Logical
         group_exprs.push(g);
     }
     for a in &aggr {
-        fields.push(Field::new(a.output_name(), a.get_type(), true).with_id(goose_ir::next_column_id()));
+        fields.push(
+            Field::new(a.output_name(), a.get_type(), true).with_id(goose_ir::next_column_id()),
+        );
     }
     LogicalPlan::Aggregate {
         default_groups: Vec::new(),
@@ -133,7 +135,10 @@ fn q27_shape_pushes_length_and_empty_predicate() {
     let LogicalPlan::Project { input, .. } = &out else {
         panic!()
     };
-    let LogicalPlan::Aggregate { input, aggr_exprs, .. } = input.as_ref() else {
+    let LogicalPlan::Aggregate {
+        input, aggr_exprs, ..
+    } = input.as_ref()
+    else {
         panic!()
     };
     let Expr::Aggregate { args, .. } = &aggr_exprs[0] else {
@@ -146,12 +151,18 @@ fn q27_shape_pushes_length_and_empty_predicate() {
     let LogicalPlan::Filter { predicate, .. } = input.as_ref() else {
         panic!()
     };
-    let Expr::BinaryExpr { left, op, right, .. } = predicate else {
+    let Expr::BinaryExpr {
+        left, op, right, ..
+    } = predicate
+    else {
         panic!()
     };
     assert_eq!(*op, BinaryOp::Gt);
     assert!(matches!(left.as_ref(), Expr::Column { name, .. } if name == "__goose_len_0"));
-    assert!(matches!(right.as_ref(), Expr::Literal(goose_ir::ScalarValue::Int32(0))));
+    assert!(matches!(
+        right.as_ref(),
+        Expr::Literal(goose_ir::ScalarValue::Int32(0))
+    ));
 
     let (_, changed_again) = LengthPushdown
         .optimize_with_stats(out, Some(&LengthStats))
@@ -199,7 +210,10 @@ fn octet_length_and_binary_length_use_byte_projection() {
         .filter(|lp| lp.column == 2)
         .map(|lp| lp.kind)
         .collect();
-    assert_eq!(s_kinds, vec![goose_ir::LengthKind::Char, goose_ir::LengthKind::Byte]);
+    assert_eq!(
+        s_kinds,
+        vec![goose_ir::LengthKind::Char, goose_ir::LengthKind::Byte]
+    );
     let LogicalPlan::Project { exprs, .. } = &out else {
         panic!()
     };
@@ -329,7 +343,10 @@ fn empty_string_equality_and_nested_expressions_rewrite() {
         panic!()
     };
     assert_eq!(*op, BinaryOp::Eq);
-    assert!(matches!(right.as_ref(), Expr::Literal(goose_ir::ScalarValue::Int32(0))));
+    assert!(matches!(
+        right.as_ref(),
+        Expr::Literal(goose_ir::ScalarValue::Int32(0))
+    ));
 }
 
 #[test]
@@ -356,5 +373,52 @@ fn full_optimizer_prunes_the_raw_column_after_length_pushdown() {
     assert_eq!(scan.length_projections.len(), 1);
     assert_eq!(scan.length_projections[0].column, 1);
     assert_eq!(scan.length_projections[0].kind, goose_ir::LengthKind::Char);
+    assert!(scan.filters.is_empty());
+}
+
+#[test]
+fn scan_filter_without_enclosing_filter_blocks_rewrite() {
+    let schema = hits_schema();
+    let mut scan = TableScanSpec::new("hits", schema.clone());
+    let url = col_ref(&schema.fields[1]);
+    scan.filters
+        .push(binary(url.clone(), BinaryOp::NotEq, lit("")));
+    let plan = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::TableScan(scan)),
+        exprs: vec![length(url)],
+        schema: Schema::new(vec![Field::new("l", DataType::Int32, true)]),
+    };
+    let (out, changed) = LengthPushdown
+        .optimize_with_stats(plan, Some(&LengthStats))
+        .unwrap();
+    assert!(!changed);
+    let scan = find_scan(&out).unwrap();
+    assert_eq!(scan.filters.len(), 1);
+    assert!(scan.length_projections.is_empty());
+}
+
+#[test]
+fn q27_with_pushed_scan_filter_still_rewrites_when_filter_is_covered() {
+    let schema = hits_schema();
+    let mut scan = TableScanSpec::new("hits", schema.clone());
+    let url = col_ref(&schema.fields[1]);
+    let predicate = binary(url.clone(), BinaryOp::NotEq, lit(""));
+    scan.filters.push(predicate.clone());
+    let filter = LogicalPlan::Filter {
+        input: Box::new(LogicalPlan::TableScan(scan)),
+        predicate,
+    };
+    let agg = agg_plan(
+        filter,
+        Some(col_ref(&schema.fields[0])),
+        vec![avg(length(url))],
+    );
+    let plan = project_identity(agg);
+    let (out, changed) = LengthPushdown
+        .optimize_with_stats(plan, Some(&LengthStats))
+        .unwrap();
+    assert!(changed);
+    let scan = find_scan(&out).unwrap();
+    assert_eq!(scan.length_projections.len(), 1);
     assert!(scan.filters.is_empty());
 }

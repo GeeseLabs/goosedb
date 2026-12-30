@@ -92,7 +92,11 @@ fn known_scan_bytes(
         if let PhysicalPlan::Scan { spec } = node {
             let bytes = catalog.get(&spec.table_name).and_then(|source| {
                 source
-                    .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+                    .estimated_scan_input_bytes_with_lengths(
+                        spec.projection.as_deref(),
+                        &spec.length_projections,
+                        &spec.filters,
+                    )
                     .or_else(|| source.estimated_size_bytes())
             });
             complete &= bytes.is_some();

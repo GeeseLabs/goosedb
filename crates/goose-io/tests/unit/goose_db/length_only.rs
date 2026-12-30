@@ -271,3 +271,35 @@ fn goose_scan_length_projection_reads_less_than_raw_string_scan() {
         "length-only scan read {length_bytes} bytes, raw scan read {raw_bytes}"
     );
 }
+
+#[test]
+fn goose_pure_length_scan_splits_pages_with_multiple_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lengths_split.goose");
+    write_length_file(&path);
+    let db = inspect(&path);
+    let source = db.open_table("t");
+    let lengths = [LengthProjection {
+        column: 1,
+        kind: LengthKind::Char,
+        id: ColumnId::UNBOUND,
+    }];
+    let req = goose_vector::ScanPlanRequest::new(Some(&[]), &[], 4096)
+        .with_length_projections(&lengths)
+        .with_drivers(4);
+    let (morsels, _) = source.plan_morsels(req).unwrap();
+    assert!(morsels.len() > 1, "expected page-split morsels");
+    let mut rows = Vec::new();
+    for m in &morsels {
+        for b in source.read_morsel(m, 4096).unwrap() {
+            rows.extend(rows_of(&b.compact()));
+        }
+    }
+    assert_eq!(rows.len(), 20);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row[0],
+            expected_len(&expected_strings_at(i), LengthKind::Char)
+        );
+    }
+}

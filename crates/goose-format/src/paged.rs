@@ -163,6 +163,16 @@ impl PagedColumnMeta {
         Ok(())
     }
 
+    /// Bytes a normal scan of this chunk reads: page data, sidecars, page index and skip
+    /// indexes, excluding the optional length region (which only length-only scans fetch).
+    pub fn scan_storage_bytes(&self) -> u64 {
+        self.storage_bytes().saturating_sub(
+            self.length
+                .as_ref()
+                .map_or(0, |s| u64::from(s.compressed_len)),
+        )
+    }
+
     pub fn storage_bytes(&self) -> u64 {
         let mut total = self
             .data_len

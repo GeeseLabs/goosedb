@@ -62,8 +62,9 @@ pub struct LengthRegion<'a> {
 }
 
 impl<'a> LengthRegion<'a> {
-    /// Validates the region header and descriptor table; page blocks are checked when decoded.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, IoError> {
+    /// Validates the header and descriptor-table length without walking every descriptor.
+    /// Used when decoding pages one at a time; each accessed descriptor is still validated.
+    pub fn parse_header(bytes: &'a [u8]) -> Result<Self, IoError> {
         if bytes.len() < HEADER_BYTES || bytes[0..4] != LENGTH_REGION_MAGIC {
             exn::bail!(IoError::data_corruption(
                 "Invalid Goose length region magic"
@@ -82,29 +83,40 @@ impl<'a> LengthRegion<'a> {
             ));
         }
         let page_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let table_end = page_count
+        page_count
             .checked_mul(DESCRIPTOR_BYTES)
             .and_then(|n| n.checked_add(HEADER_BYTES))
             .filter(|&end| end <= bytes.len())
             .ok_or_else(|| IoError::data_corruption("Truncated Goose length region descriptors"))?;
-        // Validate every descriptor's range up front so page access cannot read out of bounds.
-        for page in 0..page_count {
-            let desc = descriptor(bytes, page)?;
-            let start = desc.rel_offset as usize;
-            let end = start
-                .checked_add(desc.len as usize)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| IoError::data_corruption("Invalid Goose length page bounds"))?;
-            if start < table_end || end <= start {
-                exn::bail!(IoError::data_corruption("Invalid Goose length page bounds"));
-            }
-            if desc.flags & !SUPPORTED_PAGE_FLAGS != 0 {
-                exn::bail!(IoError::data_corruption(
-                    "Unsupported Goose length page flags"
-                ));
-            }
-        }
         Ok(Self { bytes, page_count })
+    }
+
+    /// Validates the region header and every descriptor; page blocks are checked when decoded.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, IoError> {
+        let region = Self::parse_header(bytes)?;
+        let table_end = HEADER_BYTES + region.page_count * DESCRIPTOR_BYTES;
+        for page in 0..region.page_count {
+            region.validate_descriptor(page, table_end)?;
+        }
+        Ok(region)
+    }
+
+    fn validate_descriptor(&self, page: usize, table_end: usize) -> Result<Descriptor, IoError> {
+        let desc = descriptor(self.bytes, page)?;
+        let start = desc.rel_offset as usize;
+        let end = start
+            .checked_add(desc.len as usize)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| IoError::data_corruption("Invalid Goose length page bounds"))?;
+        if start < table_end || end <= start {
+            exn::bail!(IoError::data_corruption("Invalid Goose length page bounds"));
+        }
+        if desc.flags & !SUPPORTED_PAGE_FLAGS != 0 {
+            exn::bail!(IoError::data_corruption(
+                "Unsupported Goose length page flags"
+            ));
+        }
+        Ok(desc)
     }
 
     pub fn page_count(&self) -> usize {
@@ -117,7 +129,8 @@ impl<'a> LengthRegion<'a> {
                 "Goose length page index out of bounds"
             ));
         }
-        let desc = descriptor(self.bytes, page)?;
+        let table_end = HEADER_BYTES + self.page_count * DESCRIPTOR_BYTES;
+        let desc = self.validate_descriptor(page, table_end)?;
         let start = desc.rel_offset as usize;
         let end = start + desc.len as usize;
         let block = &self.bytes[start..end];
@@ -166,6 +179,11 @@ impl<'a> LengthRegion<'a> {
         active_rows: &[u32],
         kind: LengthKind,
     ) -> Result<DecodedLengthPage, IoError> {
+        if active_rows.iter().any(|&row| row as usize >= num_rows) {
+            exn::bail!(IoError::data_corruption(
+                "Goose length selected row out of bounds"
+            ));
+        }
         let block = self.page_block(page)?;
         let flags = descriptor(self.bytes, page)?.flags;
         let (nulls, body_start, all_null) =

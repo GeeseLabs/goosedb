@@ -605,7 +605,7 @@ impl CustomMorsel for GooseMorsel {
         aggs: &[goose_vector::ScanAggSpec],
         partial_schema: Arc<Schema>,
     ) -> Option<Arc<dyn CustomMorsel>> {
-        if aggs.is_empty() {
+        if aggs.is_empty() || !self.length_outputs.is_empty() {
             return None;
         }
         let sv = self.file.stripe(self.stripe_idx).ok()?;

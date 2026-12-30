@@ -73,7 +73,7 @@ The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`,
 
 `BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `IndexedBlockSpan` pairs `chunk_idx: u32` with `span: BlockSpan`.
 
-`StripeBatch.extensions` carries optional additive metadata that older readers ignore. The `goose.length_spans` extension is a sorted table of variable-width column chunks that have a length region: `count: u32` followed by `count` entries of `chunk_idx: u32` and a 20-byte `BlockSpan` (24 bytes per entry). The table is validated against the stripe batch's chunk count, chunk indices must be strictly increasing, and its spans must lie inside the file. Readers treat a missing extension as "no length regions" and fall back to decoding the raw column.
+`StripeBatch.extensions` carries optional additive metadata that older readers ignore. The `goose.length_spans` extension is a sorted table of variable-width column chunks that have a length region: `count: u32` followed by `count` entries of `chunk_idx: u32` and a 20-byte `BlockSpan` (24 bytes per entry). The table is validated against the stripe batch's chunk count and strictly increasing chunk indices; each span is range-checked against the chunk data when its paged metadata is validated. Readers treat a missing extension as "no length regions" and fall back to decoding the raw column.
 
 `ScalarPool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 
@@ -170,7 +170,7 @@ Defined TLV record kinds:
 
 ### Length regions (`GLN1`)
 
-Each `Utf8` / `Binary` column chunk writes one length region covering the chunk's pages. It lets `LENGTH` / `OCTET_LENGTH` / empty-string predicates read only row lengths instead of decoding string payloads, dictionaries or FSST symbols. The region is a compact byte block with its own CRC32 per page block:
+Each `Utf8` / `Binary` column chunk written through the standard paged encodings writes one length region covering the chunk's pages (`ENCODING 'frame'` chunks omit it and fall back to raw decode). It lets `LENGTH` / `OCTET_LENGTH` / empty-string predicates read only row lengths instead of decoding string payloads, dictionaries or FSST symbols. The region is a compact byte block with its own CRC32 per page block:
 
 ```text
 [magic "GLN1"][version u16 = 1][flags u16 = 0][page_count u32]
@@ -183,7 +183,7 @@ Each `Utf8` / `Binary` column chunk writes one length region covering the chunk'
 - `rel_offset` is relative to the start of the length region; `len` and `crc32` cover the page block. Descriptor reserved bytes and unsupported header/page flags are corruption errors.
 - Page blocks align one-to-one with the chunk's data pages (same `page_rows`). The null header uses the same `0` / `1` / `2` + bitmap encoding as data pages; null rows store length `0`.
 - Byte lengths are stored as `min_byte_len` plus bit-packed deltas. UTF-8 chunks also store `byte_len - char_len` as `min_char_delta` plus bit-packed deltas, so `LENGTH(Utf8)` (Unicode scalar count) is computed as `byte_len - (min_char_delta + delta)` without scanning UTF-8 bytes. `Binary` chunks omit the char-delta stream and decode `LENGTH`/`OCTET_LENGTH` as byte length.
-- A reader verifies the region header, descriptor bounds, per-page CRC32, stream bit widths (`<= 32`), and `char_len <= byte_len`; truncation or mismatches fail with `DataCorruption`.
+- A reader verifies the region header, descriptor bounds, per-page CRC32, stream bit widths (`<= 64`), and `char_len <= byte_len`; truncation or mismatches fail with `DataCorruption`.
 
 The footer `goose.length_spans` extension points at each chunk's region. A `.goose` file without the extension (older writer) is read normally: length-only scans decode the raw column and derive lengths from the decoded values.
 

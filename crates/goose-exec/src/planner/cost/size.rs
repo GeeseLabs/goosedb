@@ -670,7 +670,13 @@ impl<'a> PlanSizer<'a> {
                 None => (0..s.schema.len()).try_fold(0, add_column),
             }
         }) {
-            return estimate(rows, base, total as f64 * rows / base.max(1.0));
+            // Virtual length outputs decode as one Int32 value per row.
+            let virtual_bytes = (base * 4.0 * s.length_projections.len() as f64) as u64;
+            return estimate(
+                rows,
+                base,
+                (total.saturating_add(virtual_bytes)) as f64 * rows / base.max(1.0),
+            );
         }
         let nominal = projected.nominal_row_bytes() as f64;
         let file_bytes = source

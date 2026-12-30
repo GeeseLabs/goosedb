@@ -62,6 +62,7 @@ pub enum LengthKind {
 )]
 pub struct LengthProjection {
     /// Column index in the table schema.
+    #[rkyv(with = crate::rkyv_ext::UsizeAsU64)]
     pub column: usize,
     pub kind: LengthKind,
     /// Identity of the virtual output field appended to the scan schema.
@@ -126,12 +127,10 @@ impl TableScanSpec {
                     .fields
                     .get(lp.column)
                     .ok_or_else(|| IrError::invalid_plan("Invalid length projection column"))?;
-                Ok(Field::new(
-                    format!("__goose_len_{i}"),
-                    DataType::Int32,
-                    src.nullable,
+                Ok(
+                    Field::new(format!("__goose_len_{i}"), DataType::Int32, src.nullable)
+                        .with_id(lp.id),
                 )
-                .with_id(lp.id))
             })
             .collect()
     }

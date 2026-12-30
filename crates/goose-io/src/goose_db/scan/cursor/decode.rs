@@ -333,7 +333,7 @@ impl GooseMorselCursor {
             .get(out_idx)
             .ok_or_else(|| IoError::internal("Missing Goose length output"))?;
         let vec = if let Some(bytes) = &self.length_loaded[out_idx] {
-            let region = LengthRegion::parse(bytes)?;
+            let region = LengthRegion::parse_header(bytes)?;
             let decoded = match sparse_indices {
                 Some(active_rows) => {
                     region.decode_page_selected(p_idx, p_rows, active_rows, out.kind)?

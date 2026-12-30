@@ -410,11 +410,10 @@ impl GooseTableSource {
                     src.name
                 )));
             }
-            output_fields.push(Field::new(
-                format!("__goose_len_{i}"),
-                DataType::Int32,
-                src.nullable,
-            ));
+            output_fields.push(
+                Field::new(format!("__goose_len_{i}"), DataType::Int32, src.nullable)
+                    .with_id(lp.id),
+            );
         }
         let output_schema = Arc::new(Schema::new(output_fields));
         // A column without a length region on any stripe falls back to decoding the raw column
@@ -425,7 +424,9 @@ impl GooseTableSource {
             'files: for f in &self.files {
                 for s_idx in 0..f.file.num_stripes() {
                     let sv = f.file.stripe(s_idx)?;
-                    if sv.column(lp.column)?.paged_meta()?.length.is_none() {
+                    let cv = sv.column(lp.column)?;
+                    cv.validate_for_field(self.schema.field(lp.column))?;
+                    if cv.paged_meta()?.length.is_none() {
                         has_region = false;
                         break 'files;
                     }
@@ -620,16 +621,38 @@ impl GooseTableSource {
             let mut est_bytes = 0u64;
             let mut split_pages: Option<usize> = None;
             let mut all_paged_splittable = !needed.is_empty();
+            let mut length_spans_seen: Vec<(u64, u32)> = Vec::new();
             for (i, lp) in length_projections.iter().enumerate() {
-                if !length_fallbacks[i]
-                    && let Some(span) = sv.column(lp.column)?.paged_meta()?.length
-                {
-                    est_bytes = est_bytes.saturating_add(u64::from(span.compressed_len));
+                if length_fallbacks[i] {
+                    continue;
+                }
+                if let Some(span) = sv.column(lp.column)?.paged_meta()?.length {
+                    let key = (span.offset, span.compressed_len);
+                    if !length_spans_seen.contains(&key) {
+                        length_spans_seen.push(key);
+                        est_bytes = est_bytes.saturating_add(u64::from(span.compressed_len));
+                    }
                 }
             }
+            let fallback_cols: Vec<usize> = length_projections
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| length_fallbacks[*i])
+                .map(|(_, lp)| lp.column)
+                .collect();
             for &col_i in &needed {
                 let col_v = sv.column(col_i)?;
-                est_bytes = est_bytes.saturating_add(col_v.storage_bytes());
+                let data_needed = raw_projection.contains(&col_i)
+                    || predicates
+                        .iter()
+                        .any(|(local_col, _)| needed[*local_col] == col_i)
+                    || fallback_cols.contains(&col_i);
+                if data_needed {
+                    est_bytes = est_bytes.saturating_add(col_v.scan_storage_bytes());
+                } else if let Ok(p) = col_v.paged_meta() {
+                    // Pure length-only scans read only the dummy column's page index.
+                    est_bytes = est_bytes.saturating_add(u64::from(p.page_index.compressed_len));
+                }
                 if all_paged_splittable {
                     if let Ok(p) = col_v.paged_meta() {
                         let pc = p.page_count as usize;
@@ -781,13 +804,9 @@ impl GooseTableSource {
                     nullable: self.schema.field(lp.column).nullable,
                 });
             }
-            let morsel_count = if stripe_stages.is_empty() && projection.is_empty() {
-                1
-            } else {
-                match (split_stride, s.split_pages) {
-                    (Some(stride), Some(p_cnt)) if p_cnt > stride => p_cnt.div_ceil(stride),
-                    _ => 1,
-                }
+            let morsel_count = match (split_stride, s.split_pages) {
+                (Some(stride), Some(p_cnt)) if p_cnt > stride => p_cnt.div_ceil(stride),
+                _ => 1,
             };
             let slot_id = if remote_prefetch {
                 let mut active_local_cols = Vec::with_capacity(needed.len());

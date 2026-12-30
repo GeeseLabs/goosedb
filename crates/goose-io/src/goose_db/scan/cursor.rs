@@ -223,7 +223,7 @@ pub(super) enum GooseCursorPhase {
         pending: Option<PendingAsyncRanges>,
     },
     LoadLengthRegions {
-        targets: Vec<(usize, BlockSpan)>,
+        targets: Vec<(usize, BlockSpan, usize)>,
         pending: Option<PendingAsyncRanges>,
     },
     LoadPayloadMetas {
@@ -640,6 +640,10 @@ impl MorselBatchCursor for GooseMorselCursor {
                     };
 
                     if stage_pos >= self.stages.len() {
+                        if self.active_pages.is_empty() {
+                            self.finish_empty_scan();
+                            continue;
+                        }
                         self.phase = if self.morsel.length_outputs.is_empty() {
                             GooseCursorPhase::LoadPayloadMetas {
                                 payload_cols: Vec::new(),
@@ -954,14 +958,22 @@ impl MorselBatchCursor for GooseMorselCursor {
                         unreachable!()
                     };
                     let ranges = if pending.is_none() && targets.is_empty() {
-                        let mut ranges = Vec::new();
+                        let mut ranges: Vec<(u64, usize)> = Vec::new();
                         for (i, out) in self.morsel.length_outputs.iter().enumerate() {
                             if self.length_loaded[i].is_some() {
                                 continue;
                             }
                             if let Some(span) = out.span {
-                                ranges.push((span.offset, span.compressed_len as usize));
-                                targets.push((i, span));
+                                let range = (span.offset, span.compressed_len as usize);
+                                let range_idx = match ranges.iter().position(|&r| r == range) {
+                                    Some(idx) => idx,
+                                    None => {
+                                        let idx = ranges.len();
+                                        ranges.push(range);
+                                        idx
+                                    }
+                                };
+                                targets.push((i, span, range_idx));
                             }
                         }
                         ranges
@@ -975,7 +987,11 @@ impl MorselBatchCursor for GooseMorselCursor {
                             return Ok(MorselPoll::PendingIo { signal, observed });
                         }
                         FetchStep::Ready(bytes_list) => {
-                            for ((i, span), bytes) in targets.into_iter().zip(bytes_list) {
+                            for (i, span, range_idx) in targets {
+                                let bytes =
+                                    bytes_list.get(range_idx).cloned().ok_or_else(|| {
+                                        IoError::internal("Missing Goose length region")
+                                    })?;
                                 span.verify(&bytes)?;
                                 let region = crate::goose_db::paged::LengthRegion::parse(&bytes)?;
                                 if region.page_count() != self.page_row_starts.len() {

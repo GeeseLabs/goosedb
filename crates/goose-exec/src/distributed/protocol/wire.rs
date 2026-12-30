@@ -782,7 +782,7 @@ impl std::fmt::Debug for WireMessage {
 }
 
 /// Current worker RPC envelope version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
 /// control and stage frame ends with this tag.
