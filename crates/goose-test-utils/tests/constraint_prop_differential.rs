@@ -3003,7 +3003,7 @@ fn expression_case(seed: u64, stats: &mut FuzzStats) -> Result<(), String> {
 
 /// Runs `case` over the configured seeds on all cores and reports the lowest failing seed.
 fn sweep(test: &str, case: fn(u64, &mut FuzzStats) -> Result<(), String>) -> FuzzStats {
-    let global = GlobalContext::global();
+    let global = GlobalContext::builder_from_host().build();
     let setting = |key: &str, default: u64| {
         global.env_var(key).map_or(default, |v| {
             v.parse()

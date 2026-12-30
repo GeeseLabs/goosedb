@@ -408,7 +408,8 @@ pub fn background_reconcile_task(
     inflight: &Arc<std::sync::atomic::AtomicBool>,
     spill_due: bool,
 ) -> Option<impl FnOnce() + Send + 'static + use<>> {
-    background_reconcile_task_for_host(goose_ir::GlobalContext::global(), inflight, spill_due)
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    background_reconcile_task_for_host(&host, inflight, spill_due)
 }
 
 /// Builds a non-overlapping background reconciliation task bound to an explicit host context.

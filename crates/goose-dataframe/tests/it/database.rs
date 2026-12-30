@@ -81,7 +81,7 @@ fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     let worker = session.clone();
     std::thread::spawn(move || {
         let ambient = GlobalContext::current();
-        assert!(Arc::ptr_eq(&ambient, GlobalContext::global()));
+        assert!(!ambient.is_isolated());
         worker.apply_workspace_spec(&spec).unwrap();
         assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
         assert_eq!(mounts(&worker.workspace()), mounts(&spec));

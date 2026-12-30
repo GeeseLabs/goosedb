@@ -195,7 +195,8 @@ fn open_file_limit_honors_explicit_and_proc_overrides() {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(
-        GlobalContext::global()
+        GlobalContext::builder_from_host()
+            .build()
             .open_file_limit()
             .is_some_and(|n| n > 0)
     );

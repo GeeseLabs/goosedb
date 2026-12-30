@@ -509,7 +509,7 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
 
 #[test]
 fn optimizer_rule_coverage_and_differential_results() {
-    let env = GlobalContext::global();
+    let env = GlobalContext::builder_from_host().build();
     let choice = env.env_var("GOOSE_SQL_DIRECTION");
     let start = env
         .env_var("GOOSE_SQL_TEST_SEED")

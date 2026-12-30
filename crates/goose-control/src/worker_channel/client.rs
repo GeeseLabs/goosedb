@@ -154,7 +154,7 @@ impl WorkerChannelClient {
             worker,
             cfg,
             timeouts,
-            Arc::clone(goose_ir::GlobalContext::global()),
+            goose_ir::GlobalContext::builder_from_host().build(),
         )
         .await
     }

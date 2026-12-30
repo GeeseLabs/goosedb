@@ -567,7 +567,8 @@ fn check_seed(
     })?;
     if opt2 != full_opt {
         stats.non_fixpoint_plans += 1;
-        if GlobalContext::global()
+        if GlobalContext::builder_from_host()
+            .build()
             .env_var("GOOSE_OPT_FUZZ_SHOW_NON_FIXPOINT")
             .is_some()
             && stats.non_fixpoint_plans <= 3
@@ -991,11 +992,12 @@ fn paired_mismatch_survives_row_reduction() {
 /// `GOOSE_OPT_FUZZ_SEEDS` and `GOOSE_OPT_FUZZ_SEED_BASE`).
 #[test]
 fn sql_metamorphic_differential_gate() {
-    let seed_base = GlobalContext::global()
+    let host = GlobalContext::builder_from_host().build();
+    let seed_base = host
         .env_var("GOOSE_OPT_FUZZ_SEED_BASE")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(1);
-    let count = GlobalContext::global()
+    let count = host
         .env_var("GOOSE_OPT_FUZZ_SEEDS")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(DEFAULT_SEEDS);

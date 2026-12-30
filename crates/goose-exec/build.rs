@@ -103,7 +103,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../goose-common/src/global.rs");
     println!("cargo:rerun-if-env-changed=GOOSE_BUILD_COMMIT");
-    let host = global::GlobalContext::global();
+    let host = global::GlobalContext::builder_from_host().build();
     let commit = host
         .env_var("GOOSE_BUILD_COMMIT")
         .filter(|s| !s.trim().is_empty())

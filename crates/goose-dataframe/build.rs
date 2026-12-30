@@ -41,7 +41,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../goose-common/src/global.rs");
     println!("cargo:rerun-if-changed=../../.cargo/goose-linker");
-    let host = global::GlobalContext::global();
+    let host = global::GlobalContext::builder_from_host().build();
     let target = host.env_var("CARGO_CFG_TARGET_OS").expect("target OS");
     let out = PathBuf::from(host.env_var_os("OUT_DIR").expect("build output directory"));
     match target.as_str() {
