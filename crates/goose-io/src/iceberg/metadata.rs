@@ -545,6 +545,21 @@ impl IcebergTableMetadata {
             ))
         };
 
+        if let Some(fields) = json
+            .get_mut("schema")
+            .and_then(|schema| schema.get_mut("fields"))
+            .and_then(Value::as_array_mut)
+        {
+            normalize_iceberg_fields_json(fields);
+        }
+        if let Some(schemas) = json.get_mut("schemas").and_then(Value::as_array_mut) {
+            for schema in schemas {
+                if let Some(fields) = schema.get_mut("fields").and_then(Value::as_array_mut) {
+                    normalize_iceberg_fields_json(fields);
+                }
+            }
+        }
+
         // Normalize the legacy schema and partition layout without upgrading the table,
         // synthesizing a write identity, or renumbering v1 snapshots.
         if json["format-version"] == 1 {
@@ -899,6 +914,56 @@ impl IcebergTableMetadata {
             }
         })?;
         Ok(Some(parsed.into_iter().collect()))
+    }
+}
+
+/// Fills omitted `element-required` (`list`) and `value-required` (`map`) flags with `false`
+/// before strongly typed `goose_iceberg_spec::IcebergType` deserialization.
+pub(crate) fn normalize_iceberg_fields_json(fields: &mut [Value]) {
+    let mut stack: Vec<&mut Value> = fields
+        .iter_mut()
+        .filter_map(|field| field.get_mut("type"))
+        .collect();
+    while let Some(ty) = stack.pop() {
+        let Some(obj) = ty.as_object_mut() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("struct") => {
+                if let Some(children) = obj.get_mut("fields").and_then(Value::as_array_mut) {
+                    stack.extend(
+                        children
+                            .iter_mut()
+                            .filter_map(|field| field.get_mut("type")),
+                    );
+                }
+            }
+            Some("list") => {
+                obj.entry("element-required").or_insert(Value::Bool(false));
+                if let Some(element) = obj.get_mut("element") {
+                    stack.push(element);
+                }
+            }
+            Some("map") => {
+                obj.entry("value-required").or_insert(Value::Bool(false));
+                let mut key_slot = None;
+                let mut val_slot = None;
+                for (k, v) in obj.iter_mut() {
+                    if k == "key" {
+                        key_slot = Some(v);
+                    } else if k == "value" {
+                        val_slot = Some(v);
+                    }
+                }
+                if let Some(k) = key_slot {
+                    stack.push(k);
+                }
+                if let Some(v) = val_slot {
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

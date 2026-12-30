@@ -839,7 +839,16 @@ pub(crate) fn parse_manifest_file_bytes_with_schemas(
         let schema: Option<ManifestSchema> = header
             .metadata
             .get("schema")
-            .map(|raw| serde_json::from_slice(raw))
+            .map(|raw| {
+                let mut val: serde_json::Value = serde_json::from_slice(raw)?;
+                if let Some(fields) = val
+                    .get_mut("fields")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    crate::iceberg::metadata::normalize_iceberg_fields_json(fields);
+                }
+                serde_json::from_value(val)
+            })
             .transpose()
             .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
         let mut ordered_historical: Vec<&IcebergSchema> = historical_schemas.iter().collect();
