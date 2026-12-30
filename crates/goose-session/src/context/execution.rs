@@ -769,12 +769,10 @@ impl SessionContext {
         let PhysicalResources { catalog, runtime } = self.execution_resources(&plan, catalog)?;
         let config = config.clone();
         let global = self.global.clone();
-        let tenant = self.tenant.clone();
         let cancel = self.execution.cancel_flag.clone();
         let pool = pool.or_else(|| self.execution.query_pool.clone());
         Ok(Box::new(move || {
             let _global = global.enter();
-            let _tenant = tenant.enter();
             let _deadline = config.query_deadline.enter();
             let _budget = config.scan_byte_budget.enter();
             plan.register_scan_progress(&config.scan_byte_budget, &catalog);
@@ -787,7 +785,6 @@ impl SessionContext {
                     config.query_deadline,
                     move |output| {
                         let _global = global.enter();
-                        let _tenant = tenant.enter();
                         let _deadline = config.query_deadline.enter();
                         let _budget = config.scan_byte_budget.enter();
                         let (batches, profile) = coordinator

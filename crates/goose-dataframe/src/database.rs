@@ -702,7 +702,6 @@ impl Session {
     ) -> exn::Result<(), DataFrameError> {
         let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
-        let _tenant = ctx.tenant().enter();
         let shared = self.db.baseline.lock();
         ctx.apply_workspace_with_catalog(spec, posture, Some(&shared))?;
         self.table_budget.publish(&ctx);
@@ -783,11 +782,7 @@ impl Session {
             exn::bail!(DataFrameError::invalid_sql("Table name must not be empty"));
         }
         let _global = self.db.global.enter();
-        let (tenant, check) = {
-            let ctx = self.ctx.lock();
-            (ctx.tenant().clone(), ctx.memory_table_budget(name))
-        };
-        let _tenant = tenant.enter();
+        let check = self.ctx.lock().memory_table_budget(name);
         // SAFETY: The caller guarantees the stream contract and transfers ownership.
         let (schema, batches) =
             unsafe { goose_io::arrow_ffi::import_arrow_stream_checked(&mut stream, check) }

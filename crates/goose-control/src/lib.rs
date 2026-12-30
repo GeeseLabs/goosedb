@@ -434,9 +434,6 @@ pub fn background_reconcile_task(
     let guard = ResetGuard(inflight.clone());
     Some(move || {
         let _reset = guard;
-        let _maintain = WorkloadClass::Maintain
-            .scheduling_tenant(&goose_ir::TenantTag::default())
-            .enter();
         let io = goose_io::IoGlobalContext::current();
         if spill_due {
             let count = io.spill_governor().reconcile_cleanup();

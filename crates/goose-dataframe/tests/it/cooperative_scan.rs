@@ -348,13 +348,13 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
         let expected = expected_payload.clone();
         let query_handle = s.spawn(|| {
             let _h = host.enter();
-            let _t = TenantTag::new("scan_tenant", 100).unwrap().enter();
             let cfg = ExecutionConfig {
                 num_drivers: 1,
                 batch_size: 128,
                 ..ExecutionConfig::default()
             };
-            let mut ctx = SessionContext::with_config(cfg);
+            let mut ctx = SessionContext::with_config(cfg)
+                .with_tenant(TenantTag::new("scan_tenant", 100).unwrap());
             ctx.register_table("t", Arc::new(src));
             let (batches, _) = execute_sql_direct(&ctx, "SELECT payload FROM t WHERE k = 4200");
             assert_eq!(batches.len(), 1);
@@ -369,16 +369,17 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
         // Schedule a peer task onto the SAME 1-worker pool and open `phase2_gate` FROM INSIDE
         // `goose-worker-0`, proving `goose-worker-0` yielded cooperatively during Phase 2 I/O!
         let _h = host.enter();
-        let _t = TenantTag::new("peer_tenant", 300).unwrap().enter();
-        MorselThreadPool::global().scope(1, &|_| {
-            let thread_name = std::thread::current().name().unwrap_or("").to_owned();
-            assert!(
-                thread_name.starts_with("goose-worker-"),
-                "expected peer task to run on sole pool worker, got {thread_name:?}"
-            );
-            peer_ran_on_worker.store(true, Ordering::Release);
-            phase2_gate.open();
-        });
+        MorselThreadPool::global()
+            .for_tenant(&TenantTag::new("peer_tenant", 300).unwrap())
+            .scope(1, &|_| {
+                let thread_name = std::thread::current().name().unwrap_or("").to_owned();
+                assert!(
+                    thread_name.starts_with("goose-worker-"),
+                    "expected peer task to run on sole pool worker, got {thread_name:?}"
+                );
+                peer_ran_on_worker.store(true, Ordering::Release);
+                phase2_gate.open();
+            });
 
         query_handle.join().unwrap();
     });

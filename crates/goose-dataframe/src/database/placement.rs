@@ -112,7 +112,6 @@ impl Session {
         ));
         Ok(QueryStream {
             tracks_progress: false,
-            tenant: ctx.tenant().clone(),
             pool: ctx.config.memory_limit_bytes.map_or_else(
                 goose_exec::MemoryPool::unbounded,
                 goose_exec::MemoryPool::new,

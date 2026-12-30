@@ -12,15 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::future::Future;
-use std::marker::PhantomData;
-use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
 pub const DEFAULT_TENANT_WEIGHT: u32 = 100;
@@ -56,9 +49,6 @@ impl Default for TenantTag {
     }
 }
 
-thread_local! {
-    static CURRENT_TENANT: RefCell<TenantTag> = const { RefCell::new(TenantTag::DEFAULT) };
-}
 impl TenantTag {
     const DEFAULT: Self = Self {
         id: None,
@@ -89,36 +79,5 @@ impl TenantTag {
     }
     pub fn is_default(&self) -> bool {
         self.id.is_none() && self.weight == DEFAULT_TENANT_WEIGHT
-    }
-    pub fn current() -> Self {
-        CURRENT_TENANT.with_borrow(Clone::clone)
-    }
-    pub fn enter(&self) -> TenantScope {
-        TenantScope(CURRENT_TENANT.replace(self.clone()), PhantomData)
-    }
-    pub fn scope<F: Future>(self, future: F) -> WithTenantTag<F> {
-        WithTenantTag {
-            tenant: self,
-            future: Box::pin(future),
-        }
-    }
-}
-
-#[must_use]
-pub struct TenantScope(TenantTag, PhantomData<Rc<()>>);
-impl Drop for TenantScope {
-    fn drop(&mut self) {
-        let _ = CURRENT_TENANT.try_with(|tls| tls.replace(std::mem::take(&mut self.0)));
-    }
-}
-pub struct WithTenantTag<F> {
-    tenant: TenantTag,
-    future: Pin<Box<F>>,
-}
-impl<F: Future> Future for WithTenantTag<F> {
-    type Output = F::Output;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _scope = self.tenant.enter();
-        self.future.as_mut().poll(cx)
     }
 }
