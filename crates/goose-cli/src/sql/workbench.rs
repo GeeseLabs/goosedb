@@ -521,6 +521,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     catalog,
                     snapshot,
                 } => match run_configured_ai_cmd(
+                    conn.ctx(),
                     ai_cmd.as_deref(),
                     &prompt,
                     &catalog,
@@ -649,7 +650,8 @@ pub(crate) fn run_interactive_repl_with_startup(
 ) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
-    let dumb_term = goose_ir::GlobalContext::current()
+    let dumb_term = settings
+        .ctx()
         .env_var("TERM")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {

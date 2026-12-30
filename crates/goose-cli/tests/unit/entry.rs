@@ -293,6 +293,7 @@ fn all_subcommands_accept_both_version_flags() {
 
 #[test]
 fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
+    let ctx = goose_ir::GlobalContext::isolated().build();
     let control = goose_control::ControlPlane::new(Default::default());
     let mut result =
         api::output::QueryOutput::from(control.execute_sql("SHOW TABLES", None).unwrap());
@@ -303,7 +304,7 @@ fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
         (true, Some("missing"), false),
         (true, None, false),
     ] {
-        let mut mode = api::output::RenderOptions::new(OutputFormat::Table);
+        let mut mode = api::output::RenderOptions::new(&ctx, OutputFormat::Table);
         mode.terminal = terminal;
         mode.table_pattern = pattern.map(str::to_owned);
         let mut err = Vec::new();
@@ -319,7 +320,7 @@ fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
             .execute_sql("SHOW TABLES FROM sample.tpch", None)
             .unwrap(),
     );
-    let mut mode = api::output::RenderOptions::new(OutputFormat::Table);
+    let mut mode = api::output::RenderOptions::new(&ctx, OutputFormat::Table);
     mode.terminal = true;
     mode.table_pattern = Some(String::new());
     let mut err = Vec::new();
@@ -346,6 +347,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
             None,
         )
         .unwrap();
+    let ctx = goose_ir::GlobalContext::isolated().build();
     let copy = api::output::QueryOutput::from(copy);
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -361,7 +363,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
         for profile in [false, true] {
             out.clear();
             err.clear();
-            let mut opts = api::output::RenderOptions::new(format);
+            let mut opts = api::output::RenderOptions::new(&ctx, format);
             if expanded {
                 opts.expanded = api::config::ExpandedMode::On;
             }
@@ -391,7 +393,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     err.clear();
     api::output::render_sql_output(
         &query,
-        &api::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(&ctx, OutputFormat::Csv),
         true,
         true,
         &mut out,
@@ -409,7 +411,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     err = Vec::new();
     api::output::render_sql_output(
         &explain,
-        &api::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(&ctx, OutputFormat::Csv),
         false,
         false,
         &mut out,
@@ -441,7 +443,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     let mut shared_err = SharedOut(log.clone());
     api::output::render_sql_output(
         &query,
-        &api::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(&ctx, OutputFormat::Csv),
         false,
         true,
         &mut buffered_out,

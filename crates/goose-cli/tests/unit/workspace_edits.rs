@@ -193,7 +193,8 @@ dataset = "telemetry"
         .unwrap()
         .with_workspace(base)
         .unwrap();
-    let settings = repl::ReplSettings::new(api::cli::OutputFormat::Table, false, false, false);
+    let settings =
+        repl::ReplSettings::new(&ctx, api::cli::OutputFormat::Table, false, false, false);
     let mut out = Vec::new();
     remote.submit("select 1").await.unwrap();
     assert!(

@@ -325,14 +325,14 @@ pub(crate) struct TerminalProbe {
 
 /// Probes the connected terminal (in raw mode) for both its background luminance (OSC 11,
 /// with `COLORFGBG` fallback) and DSR cursor-position reporting (`\x1b[6n`) in one round-trip.
-pub(crate) fn probe_terminal(color_enabled: bool) -> TerminalProbe {
+pub(crate) fn probe_terminal(ctx: &goose_ir::GlobalContext, color_enabled: bool) -> TerminalProbe {
     let (osc_theme, supports_cursor_position, cursor_position) =
-        query_terminal_capabilities(color_enabled);
+        query_terminal_capabilities(ctx, color_enabled);
     let theme = if !color_enabled {
         ThemeKind::Mono
     } else if let Some(kind) = osc_theme {
         kind
-    } else if let Some(raw) = goose_ir::GlobalContext::current().env_var("COLORFGBG")
+    } else if let Some(raw) = ctx.env_var("COLORFGBG")
         && let Some(kind) = parse_colorfgbg(&raw)
     {
         kind
@@ -428,6 +428,7 @@ pub fn parse_colorfgbg(value: &str) -> Option<ThemeKind> {
 
 #[cfg(unix)]
 fn query_terminal_capabilities(
+    ctx: &goose_ir::GlobalContext,
     color_enabled: bool,
 ) -> (Option<ThemeKind>, bool, Option<(u16, u16)>) {
     use std::io::IsTerminal;
@@ -460,13 +461,12 @@ fn query_terminal_capabilities(
     }
 
     const TIMEOUT_NS: u64 = 60_000_000;
-    let clock = goose_ir::GlobalContext::current();
-    let deadline = clock.monotonic_ns().saturating_add(TIMEOUT_NS);
+    let deadline = ctx.monotonic_ns().saturating_add(TIMEOUT_NS);
     let mut buf = Vec::with_capacity(64);
     let mut chunk = [0u8; 64];
 
     while buf.len() < 160 {
-        let now = clock.monotonic_ns();
+        let now = ctx.monotonic_ns();
         if now >= deadline {
             break;
         }
@@ -509,6 +509,7 @@ fn query_terminal_capabilities(
 
 #[cfg(not(unix))]
 fn query_terminal_capabilities(
+    _ctx: &goose_ir::GlobalContext,
     _color_enabled: bool,
 ) -> (Option<ThemeKind>, bool, Option<(u16, u16)>) {
     (None, true, None)

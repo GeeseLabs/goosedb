@@ -70,11 +70,15 @@ impl CompletionPopup {
 
 impl SqlEditor {
     /// Triggers or refreshes inline completion using the live catalog snapshot.
-    pub(crate) fn trigger_completion(&mut self, catalog: &CatalogSnapshot) {
+    pub(crate) fn trigger_completion(
+        &mut self,
+        ctx: &goose_ir::GlobalContext,
+        catalog: &CatalogSnapshot,
+    ) {
         let full = self.text();
         let cursor = self.cursor_byte_offset();
         let before = &full[..cursor];
-        let (replace_byte_start, items) = complete_sql(before, catalog);
+        let (replace_byte_start, items) = complete_sql(ctx, before, catalog);
         if items.is_empty() {
             self.completion = None;
         } else {
@@ -89,7 +93,12 @@ impl SqlEditor {
 
     /// Auto-triggers completion for dot-commands (`.`, `\`) and qualified identifiers (`tbl.`),
     /// avoiding eager filesystem scans while typing path arguments.
-    pub(crate) fn auto_trigger_completion(&mut self, typed: char, catalog: &CatalogSnapshot) {
+    pub(crate) fn auto_trigger_completion(
+        &mut self,
+        ctx: &goose_ir::GlobalContext,
+        typed: char,
+        catalog: &CatalogSnapshot,
+    ) {
         let full = self.text();
         let cursor = self.cursor_byte_offset();
         let before = &full[..cursor];
@@ -101,7 +110,7 @@ impl SqlEditor {
             if typed == ';' {
                 self.completion = None;
             } else {
-                self.trigger_completion(catalog);
+                self.trigger_completion(ctx, catalog);
             }
             return;
         }
@@ -113,18 +122,22 @@ impl SqlEditor {
         let is_qualifier_dot = typed == '.' && self.cursor_col >= 2;
         let is_scope_clause = typed == ' ' && should_auto_trigger_scope_completion(before);
         if starts_meta || is_qualifier_dot || is_scope_clause {
-            self.trigger_completion(catalog);
+            self.trigger_completion(ctx, catalog);
         }
     }
 
-    pub(crate) fn refresh_completion_if_open(&mut self, catalog: &CatalogSnapshot) {
+    pub(crate) fn refresh_completion_if_open(
+        &mut self,
+        ctx: &goose_ir::GlobalContext,
+        catalog: &CatalogSnapshot,
+    ) {
         if self.completion.is_some() {
             let full = self.text();
             let cursor = self.cursor_byte_offset();
             if self.is_empty() || is_path_completion_context(&full[..cursor]) {
                 self.completion = None;
             } else {
-                self.trigger_completion(catalog);
+                self.trigger_completion(ctx, catalog);
             }
         }
     }
@@ -134,7 +147,12 @@ impl SqlEditor {
     /// or non-path argument-requiring dot-command), immediately re-triggers completion for the
     /// next level. Path commands and directories avoid eager directory scans unless explicitly
     /// drilled with `Right` or requested with `Tab`.
-    pub(crate) fn accept_completion(&mut self, catalog: &CatalogSnapshot, drill: bool) -> bool {
+    pub(crate) fn accept_completion(
+        &mut self,
+        ctx: &goose_ir::GlobalContext,
+        catalog: &CatalogSnapshot,
+        drill: bool,
+    ) -> bool {
         if drill
             && !self
                 .completion
@@ -176,14 +194,18 @@ impl SqlEditor {
         updated.push_str(&full[cursor..]);
         self.set_text_with_cursor_byte(&updated, new_cursor);
         if should_expand {
-            self.trigger_completion(catalog);
+            self.trigger_completion(ctx, catalog);
         }
         true
     }
 
     /// Steps back one hierarchical completion level (e.g. `sample.tpch.` -> `sample.`,
     /// `data/sub/` -> `data/`, `.set format ` -> `.set ` -> `.`) and refreshes the popup.
-    pub(crate) fn step_back_completion(&mut self, catalog: &CatalogSnapshot) -> bool {
+    pub(crate) fn step_back_completion(
+        &mut self,
+        ctx: &goose_ir::GlobalContext,
+        catalog: &CatalogSnapshot,
+    ) -> bool {
         if self.completion.is_none() {
             return false;
         }
@@ -199,7 +221,7 @@ impl SqlEditor {
         let new_cursor = updated.len();
         updated.push_str(&full[cursor..]);
         self.set_text_with_cursor_byte(&updated, new_cursor);
-        self.trigger_completion(catalog);
+        self.trigger_completion(ctx, catalog);
         true
     }
 

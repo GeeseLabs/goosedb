@@ -177,8 +177,7 @@ impl LocalSql {
             String::new()
         };
         check_interrupt()?;
-        let clock = goose_ir::GlobalContext::current();
-        let started_ns = clock.monotonic_ns();
+        let started_ns = self.ctx.monotonic_ns();
         let map_df_err = |err: exn::Exn<goose_dataframe::DataFrameError>| {
             if interrupted.load(Ordering::Acquire) && err.code == goose_ir::ErrorCode::Cancelled {
                 exn::Exn::new(CliError::interrupted())
@@ -193,7 +192,7 @@ impl LocalSql {
         if !is_read_only_sql_verb(first_word) || profile.sink_summary.is_some() {
             self.invalidate_catalog();
         }
-        let wall_ms = clock.monotonic_ns().saturating_sub(started_ns) as f64 / 1e6;
+        let wall_ms = self.ctx.monotonic_ns().saturating_sub(started_ns) as f64 / 1e6;
         // The session keeps the finished query's scan ledger until the next query starts:
         // `progress.bytes_scanned` is decoded vector output, while `completed_scan_bytes` is
         // physical storage I/O bytes across completed scan ranges.
@@ -240,7 +239,7 @@ impl LocalSql {
         let explain = mode.explain;
         let mut query =
             spawn_blocking_in_context(&self.ctx, move || local.execute(&sql, explain, &signal));
-        let mut progress = repl::ProgressLine::new(mode.editor.color);
+        let mut progress = repl::ProgressLine::new(&self.ctx, mode.editor.color);
         tokio::runtime::Handle::current().block_on(async {
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_millis(151),
@@ -307,8 +306,7 @@ impl LocalSql {
     }
 
     pub fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
-        let clock = goose_ir::GlobalContext::current();
-        let now_ns = clock.monotonic_ns();
+        let now_ns = self.ctx.monotonic_ns();
         let mut cache = self.catalog.lock();
         if let Some((_, snapshot)) = cache
             .as_ref()
@@ -317,7 +315,7 @@ impl LocalSql {
             return snapshot.clone();
         }
         let snapshot = repl::CatalogSnapshot::local(&self.session);
-        *cache = Some((clock.monotonic_ns(), snapshot.clone()));
+        *cache = Some((self.ctx.monotonic_ns(), snapshot.clone()));
         snapshot
     }
 }

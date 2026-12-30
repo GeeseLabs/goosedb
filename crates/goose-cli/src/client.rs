@@ -507,7 +507,7 @@ impl Remote {
         color: bool,
         confirmed_terminal: &mut bool,
     ) -> exn::Result<Value, CliError> {
-        let mut progress = repl::ProgressLine::new(color);
+        let mut progress = repl::ProgressLine::new(&self.ctx, color);
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
         let record = self
             .wait_with_progress_tracked(

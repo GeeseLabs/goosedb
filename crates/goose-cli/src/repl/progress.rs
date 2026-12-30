@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goose_dataframe::ExecutionProgressSnapshot;
@@ -361,6 +362,7 @@ impl LineFields<'_> {
 }
 
 pub(crate) struct ProgressLine {
+    ctx: Arc<goose_ir::GlobalContext>,
     enabled: bool,
     styled: bool,
     started_ns: u64,
@@ -369,14 +371,14 @@ pub(crate) struct ProgressLine {
 }
 
 impl ProgressLine {
-    pub(crate) fn new(color: bool) -> Self {
-        let global = goose_ir::GlobalContext::current();
+    pub(crate) fn new(ctx: &Arc<goose_ir::GlobalContext>, color: bool) -> Self {
         Self {
+            ctx: Arc::clone(ctx),
             enabled: io::stderr().is_terminal(),
             styled: color
-                && crate::repl::color_enabled()
-                && global.env_var("TERM").as_deref() != Some("dumb"),
-            started_ns: global.monotonic_ns(),
+                && crate::repl::color_enabled(ctx)
+                && ctx.env_var("TERM").as_deref() != Some("dumb"),
+            started_ns: ctx.monotonic_ns(),
             visible: false,
             display: DisplayState::default(),
         }
@@ -403,12 +405,8 @@ impl ProgressLine {
         if !self.enabled {
             return;
         }
-        let elapsed = Duration::from_nanos(
-            goose_ir::GlobalContext::current()
-                .monotonic_ns()
-                .saturating_sub(self.started_ns),
-        );
-        let width = crate::output::tty_columns(true, true, 80).saturating_sub(1);
+        let elapsed = Duration::from_nanos(self.ctx.monotonic_ns().saturating_sub(self.started_ns));
+        let width = crate::output::tty_columns(&self.ctx, true, true, 80).saturating_sub(1);
         let Some(line) = self
             .display
             .line(elapsed, progress, finished, self.styled, width)

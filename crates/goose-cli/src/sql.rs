@@ -69,25 +69,10 @@ pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
 ) -> exn::Result<(), CliError> {
-    run_sql_with_upload_in(ctx, args, None, None).await
+    run_sql_with_upload(ctx, args, None, None).await
 }
 
-// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
 pub(crate) async fn run_sql_with_upload(
-    args: SqlArgs,
-    format: Option<CopyFormat>,
-    copy_append_target: Option<&str>,
-) -> exn::Result<(), CliError> {
-    run_sql_with_upload_in(
-        goose_ir::GlobalContext::global(),
-        args,
-        format,
-        copy_append_target,
-    )
-    .await
-}
-
-pub(crate) async fn run_sql_with_upload_in(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
     format: Option<CopyFormat>,
@@ -325,7 +310,8 @@ pub(crate) async fn run_sql_with_upload_in(
         }
         return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
-    let mut mode = repl::ReplSettings::new(settings.format, args.explain, args.perf, interactive);
+    let mut mode =
+        repl::ReplSettings::new(ctx, settings.format, args.explain, args.perf, interactive);
     mode.render.ascii = settings.ascii;
     mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
@@ -363,7 +349,7 @@ pub(crate) async fn run_sql_with_upload_in(
         } else if stdout_is_tty && explicit_format.is_none() {
             // Keep interactive TTY preview responsive when a parent process leaves an idle
             // `stdin=PIPE` open without writing.
-            !stdin_has_queued_input()
+            !stdin_has_queued_input(ctx)
         } else {
             // Non-TTY stdout or explicit `--format` expects deterministic piped SQL or EOF:
             // block for the first byte instead of timing out slow upstream pipelines.
@@ -387,7 +373,7 @@ pub(crate) async fn run_sql_with_upload_in(
     }
 
     if let Some(target) = target {
-        if crate::profile::capture_path().is_some()
+        if crate::profile::capture_path(ctx).is_some()
             && script
                 .as_deref()
                 .is_none_or(|s| split_sql_statement_ranges(s).len() != 1)
@@ -596,9 +582,7 @@ pub(crate) async fn run_sql_with_upload_in(
 
     if let Some(ref path) = args.shorthand_file {
         warehouse = None;
-        let abs = goose_ir::GlobalContext::current()
-            .absolute_path(path)
-            .unwrap_or_else(|_| path.clone());
+        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
         let source_sql = crate::cli::file_source_sql(&abs);
         crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
     }
@@ -613,9 +597,7 @@ pub(crate) async fn run_sql_with_upload_in(
             )));
         }
         warehouse = None;
-        let abs = goose_ir::GlobalContext::current()
-            .absolute_path(path)
-            .unwrap_or_else(|_| path.clone());
+        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
         let source_sql = crate::cli::file_source_sql(&abs);
         crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
         let run_preview = !stdin_is_tty || !stdout_is_tty;
@@ -691,9 +673,7 @@ pub(crate) async fn run_sql_with_upload_in(
                     None => format!("FROM {}", staged.source_sql),
                 };
                 if args.options.format.is_none()
-                    && goose_ir::GlobalContext::current()
-                        .non_empty_env("GOOSE_FORMAT")
-                        .is_none()
+                    && ctx.non_empty_env("GOOSE_FORMAT").is_none()
                     && !settings.agent_mode
                     && stdout_is_tty
                 {
@@ -878,7 +858,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
             let statements = split_sql_statement_ranges(&script);
-            let env_capture = crate::profile::capture_path();
+            let env_capture = crate::profile::capture_path(&global);
             if env_capture.is_some() && statements.len() != 1 {
                 exn::bail!(CliError::invalid_arg(
                     "profiling requires one SQL statement"
@@ -932,7 +912,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     .as_deref()
                     .or_else(|| inline_capture_dir.as_ref().map(|d| d.path()));
                 let started_capture = if active_capture.is_some() {
-                    crate::profile::start().is_ok()
+                    crate::profile::start(&global).is_ok()
                 } else {
                     false
                 };
@@ -1075,7 +1055,7 @@ fn read_first_stdin_byte() -> exn::Result<Option<u8>, CliError> {
 /// `0 ms`. Non-regular open pipes wait up to a short `50 ms` budget so concurrent pipeline writers
 /// (`cat script.sql | goose ./warehouse`) do not race startup under CPU load, while open idle
 /// subprocess pipes (`stdin=PIPE`) finish promptly without hanging.
-fn stdin_has_queued_input() -> bool {
+fn stdin_has_queued_input(ctx: &goose_ir::GlobalContext) -> bool {
     const PIPE_PROBE_BUDGET_NS: u64 = 50_000_000;
 
     #[cfg(unix)]
@@ -1088,10 +1068,9 @@ fn stdin_has_queued_input() -> bool {
         {
             return st.st_size > 0;
         }
-        let clock = goose_ir::GlobalContext::current();
-        let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+        let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
         let ready = loop {
-            let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+            let remaining_ns = deadline_ns.saturating_sub(ctx.monotonic_ns());
             let timeout_ms =
                 (remaining_ns.saturating_add(999_999) / 1_000_000).min(50) as libc::c_int;
             let mut pfd = libc::pollfd {
@@ -1146,8 +1125,7 @@ fn stdin_has_queued_input() -> bool {
                 unsafe { GetFileSizeEx(handle, &mut size) != 0 && size > 0 }
             }
             FILE_TYPE_PIPE => {
-                let clock = goose_ir::GlobalContext::current();
-                let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+                let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
                 loop {
                     let mut avail: u32 = 0;
                     // SAFETY: null buffer with size 0 queries `avail` without reading or blocking.
@@ -1167,7 +1145,7 @@ fn stdin_has_queued_input() -> bool {
                     if avail > 0 {
                         return true;
                     }
-                    if clock.monotonic_ns() >= deadline_ns {
+                    if ctx.monotonic_ns() >= deadline_ns {
                         return false;
                     }
                     // SAFETY: sleeps the calling thread for 1 ms within the 50 ms startup budget.
@@ -1179,7 +1157,7 @@ fn stdin_has_queued_input() -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = PIPE_PROBE_BUDGET_NS;
+        let _ = (ctx, PIPE_PROBE_BUDGET_NS);
         false
     }
 }

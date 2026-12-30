@@ -199,7 +199,8 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         use goose_cli::test_utils::tui::FocusPane;
         use goose_cli::test_utils::tui::WorkbenchApp;
 
-        let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+        let ctx = goose_ir::GlobalContext::builder_from_host().build();
+        let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
         settings.editor.history_file = None;
         let mut cas_app = WorkbenchApp::new(
             "local:memory/default".into(),

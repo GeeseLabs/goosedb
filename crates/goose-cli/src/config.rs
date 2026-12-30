@@ -589,11 +589,6 @@ pub(crate) fn non_empty_env_in(ctx: &goose_ir::GlobalContext, key: &str) -> Opti
     ctx.non_empty_env(key)
 }
 
-// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-pub(crate) fn non_empty_env(key: &str) -> Option<String> {
-    non_empty_env_in(goose_ir::GlobalContext::global(), key)
-}
-
 pub(crate) fn parse_bool_env(
     ctx: &goose_ir::GlobalContext,
     key: &str,

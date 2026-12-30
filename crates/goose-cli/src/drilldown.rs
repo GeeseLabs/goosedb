@@ -272,12 +272,7 @@ pub(crate) fn check_result(sql: &str, result: &QueryOutput) -> io::Result<()> {
     Ok(())
 }
 
-// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-pub(crate) fn save(dir: &Path, result: &QueryOutput) -> io::Result<()> {
-    save_in(GlobalContext::global(), dir, result)
-}
-
-pub(crate) fn save_in(ctx: &GlobalContext, dir: &Path, result: &QueryOutput) -> io::Result<()> {
+pub(crate) fn save(ctx: &GlobalContext, dir: &Path, result: &QueryOutput) -> io::Result<()> {
     if !goose_control::jobs::is_valid_job_id(&result.query_id) {
         return Err(io::Error::other("Invalid query ID"));
     }

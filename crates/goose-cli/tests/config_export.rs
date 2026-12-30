@@ -174,7 +174,8 @@ fn repl_dot_config_export_writes_round_trippable_toml_and_json() {
     let out_toml = dir.join("exported.toml");
     let out_json = dir.join("exported.json");
 
-    let mut settings = ReplSettings::new(OutputFormat::Markdown, false, false, false);
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Markdown, false, false, false);
     settings.render.show_types = false;
 
     let script = format!(

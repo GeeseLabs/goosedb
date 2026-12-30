@@ -292,13 +292,6 @@ fn resolve_connection_state(
     })
 }
 
-// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-pub(crate) fn resolve_coordinator_target(
-    remote: &crate::cli::ConnectionArgs,
-) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    resolve_coordinator_target_in(goose_ir::GlobalContext::global(), remote)
-}
-
 /// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
 /// same target/credential precedence as [`ClientSettings::resolve`].
 pub(crate) fn resolve_coordinator_target_in(
@@ -438,7 +431,7 @@ impl ClientSettings {
                 .client
                 .history_size
                 .unwrap_or(crate::repl::DEFAULT_HISTORY_SIZE),
-            color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(),
+            color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(ctx),
         };
         let expanded = if opts.expanded {
             crate::config::ExpandedMode::On
@@ -625,7 +618,7 @@ impl ClientSettings {
             add(
                 "client.color",
                 editor.color.to_string(),
-                if crate::repl::color_enabled() {
+                if crate::repl::color_enabled(ctx) {
                     configured("client", "color")
                 } else {
                     "environment"

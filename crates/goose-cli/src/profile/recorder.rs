@@ -20,6 +20,7 @@ use std::io;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::timeline::Activity;
@@ -41,6 +42,7 @@ thread_local! {
 }
 
 struct Capture {
+    ctx: Arc<goose_ir::GlobalContext>,
     clock_start: crate::profile::sys::Clock,
     scheduler_start: crate::profile::scheduler::Snapshot,
     origin_ns: u64,
@@ -140,15 +142,16 @@ struct Lane {
     totals: BTreeMap<Label, Total>,
 }
 
-pub fn start() -> Result<(), &'static str> {
-    let scheduler_start = crate::profile::scheduler::Snapshot::read();
-    let origin_ns = goose_ir::GlobalContext::current().monotonic_ns();
-    let memory = crate::profile::memory::Sampler::start(origin_ns)
+pub fn start(ctx: &Arc<goose_ir::GlobalContext>) -> Result<(), &'static str> {
+    let scheduler_start = crate::profile::scheduler::Snapshot::read(ctx);
+    let origin_ns = ctx.monotonic_ns();
+    let memory = crate::profile::memory::Sampler::start(ctx, origin_ns)
         .map_err(|_| "could not start memory sampler thread")?;
     CAPTURE
         .set(Capture {
+            ctx: Arc::clone(ctx),
             scheduler_start,
-            clock_start: crate::profile::sys::Clock::now(),
+            clock_start: crate::profile::sys::Clock::now(ctx),
             origin_ns,
             counters: crate::profile::sys::read_counts(),
             memory: Mutex::new(memory),
@@ -157,19 +160,14 @@ pub fn start() -> Result<(), &'static str> {
         .map_err(|_| "a capture is already active")?;
     // The calibration run measures process counters over the same SQL boundary
     // with event collection disabled. Both runs still use an isolated child.
-    if goose_ir::GlobalContext::current()
-        .env_var_os("GOOSE_PROFILE_COUNTERS_ONLY")
-        .is_none()
-    {
+    if ctx.env_var_os("GOOSE_PROFILE_COUNTERS_ONLY").is_none() {
         goose_ir::timeline::install(Observer {
             event: record,
             current_operator,
             operator_cost,
             timestamp: || {
-                let origin_ns = CAPTURE.get().expect("capture installed").origin_ns;
-                goose_ir::GlobalContext::current()
-                    .monotonic_ns()
-                    .saturating_sub(origin_ns)
+                let capture = CAPTURE.get().expect("capture installed");
+                capture.ctx.monotonic_ns().saturating_sub(capture.origin_ns)
             },
         })
         .map_err(|_| "a trace observer is already installed")?;
@@ -242,10 +240,9 @@ fn record(event: Event) {
             }
             return;
         }
-        let clock = goose_ir::GlobalContext::current();
         let tick = Tick {
-            wall: clock.monotonic_ns().saturating_sub(capture.origin_ns),
-            cpu: clock.thread_cpu_time_ns(),
+            wall: capture.ctx.monotonic_ns().saturating_sub(capture.origin_ns),
+            cpu: capture.ctx.thread_cpu_time_ns(),
         };
         if let (Some(frame), Some(last)) = (lane.stack.last_mut(), lane.previous) {
             let duration = tick.wall.saturating_sub(last.wall);
@@ -399,14 +396,12 @@ pub(crate) fn finish(
     if let Some(sampler) = capture.memory.lock().take() {
         sampler.finish(dir)?;
     }
-    let clock_end = crate::profile::sys::Clock::now();
+    let clock_end = crate::profile::sys::Clock::now(&capture.ctx);
     let counters = crate::profile::sys::read_counts()
         .zip(capture.counters)
         .and_then(|(end, start)| end.since(start));
-    let query_wall_ns = goose_ir::GlobalContext::current()
-        .monotonic_ns()
-        .saturating_sub(capture.origin_ns);
-    let scheduler_end = crate::profile::scheduler::Snapshot::read();
+    let query_wall_ns = capture.ctx.monotonic_ns().saturating_sub(capture.origin_ns);
+    let scheduler_end = crate::profile::scheduler::Snapshot::read(&capture.ctx);
     let pid = std::process::id();
     let driver_pid = pid ^ (1 << 30);
     let mut data = capture.data.lock();

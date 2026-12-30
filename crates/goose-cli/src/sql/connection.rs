@@ -138,7 +138,7 @@ impl Connection {
             [] => None,
             [flag, value] if flag == "--token" => Some(value.clone()),
             [flag, value] if flag == "--token-file" => {
-                Some(config::read_token(ctx, &repl::expand_path(value))?)
+                Some(config::read_token(ctx, &repl::expand_path(ctx, value))?)
             }
             _ => exn::bail!(CliError::invalid_arg(
                 "Expected .connect <target> [--token <token> | --token-file <path>]"
@@ -182,7 +182,7 @@ impl Connection {
         } else {
             target.as_str()
         };
-        let path = repl::expand_path(target_raw);
+        let path = repl::expand_path(ctx, target_raw);
         let target = path
             .to_str()
             .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 database path"))?;

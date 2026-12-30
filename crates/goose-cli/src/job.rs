@@ -90,7 +90,7 @@ pub(crate) async fn run(
         coordinator: coordinator.clone(),
     };
     let render_settings = |fmt: OutputFormat, is_tty: bool| {
-        let mut settings = ReplSettings::new(fmt, false, false, false);
+        let mut settings = ReplSettings::new(&remote.ctx, fmt, false, false, false);
         settings.render.terminal = is_tty;
         settings.render.ascii = client.ascii;
         settings.render.expanded = client.expanded;
@@ -499,7 +499,7 @@ async fn save_job_result(
             .prefix("goose-job-save-")
             .tempdir()
             .map_err(crate::repl::output_error)?;
-        crate::drilldown::save_in(&remote.ctx, tmp_dir.path(), &output)
+        crate::drilldown::save(&remote.ctx, tmp_dir.path(), &output)
             .map_err(crate::repl::output_error)?;
         let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
         if ext.as_deref() == Some("goose") {
@@ -528,7 +528,7 @@ async fn save_job_result(
     let fmt = explicit_format
         .or_else(|| format_from_output_path(dest))
         .unwrap_or(client.format);
-    let mut settings = ReplSettings::new(fmt, false, false, false);
+    let mut settings = ReplSettings::new(&remote.ctx, fmt, false, false, false);
     settings.render.terminal = false;
     settings.render.ascii = client.ascii;
     settings.render.expanded = client.expanded;

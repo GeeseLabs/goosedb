@@ -196,7 +196,11 @@ fn contains_ci(candidate: &str, needle: &str) -> bool {
             .contains(&needle.to_ascii_lowercase())
 }
 
-pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Completion>) {
+pub fn complete_sql(
+    ctx: &goose_ir::GlobalContext,
+    before: &str,
+    catalog: &CatalogSnapshot,
+) -> (usize, Vec<Completion>) {
     let trimmed = before.trim_start();
     let leading = before.len() - trimmed.len();
     if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
@@ -211,7 +215,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
                 ArgCompleter::Path { allow_stdout } => {
                     let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
                     let prefix = quote.map_or(value, |ch| &value[ch.len_utf8()..]);
-                    let mut choices = paths(prefix, quote);
+                    let mut choices = paths(ctx, prefix, quote);
                     if allow_stdout && quote.is_none() && starts("stdout", value) {
                         choices.insert(0, completion("stdout".into(), CompletionKind::Value));
                     }
@@ -315,7 +319,7 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
     }
 
     if let Some(start) = open_string(before) {
-        return (start, paths(&before[start..], Some('\'')));
+        return (start, paths(ctx, &before[start..], Some('\'')));
     }
     let start = before
         .char_indices()
@@ -783,14 +787,14 @@ fn matches<'a>(
     items
 }
 
-fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
+fn paths(ctx: &goose_ir::GlobalContext, prefix: &str, quote: Option<char>) -> Vec<Completion> {
     let (directory, name) = prefix
         .rsplit_once('/')
         .map_or(("", prefix), |(dir, name)| (&prefix[..dir.len() + 1], name));
     let folder = if directory.is_empty() {
         std::path::PathBuf::from(".")
     } else {
-        resolve_path(&unescape_path(directory, quote))
+        resolve_path(ctx, &unescape_path(directory, quote))
     };
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();

@@ -63,7 +63,8 @@ fn inspect_json_accepts_closed_pipe() {
 
 #[test]
 fn tui_interactive_errors_do_not_poison_clean_exit() {
-    let settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     let mut app = WorkbenchApp::new(
         String::new(),
         String::new(),
@@ -139,7 +140,8 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         screen
     };
 
-    let settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     let mut app = WorkbenchApp::new(
         "local".into(),
         "memory".into(),
@@ -375,7 +377,7 @@ fn interrupted_download_releases_decoder() {
         let endpoint = format!("http://{}", server.local_addr().unwrap());
         let ctx = goose_ir::GlobalContext::isolated().build();
         let mut remote = Remote::from_endpoint_and_token(&ctx, &endpoint, None).unwrap();
-        let settings = ReplSettings::new(OutputFormat::Table, false, false, false);
+        let settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, false);
         let serve = async {
             let job = r#"{"job_id":"job_1","state":"SUCCEEDED","sql":"select 1","params":{},"needed_workers":1,"submitted_at_ms":0,"wall_ms":1,"total_rows":1,"bytes_scanned":0,"pruned_row_groups":0,"pruned_files":0,"schema":[],"rbo_trace":[]}"#;
             respond(&server, "POST /api/v1/jobs", job).await;

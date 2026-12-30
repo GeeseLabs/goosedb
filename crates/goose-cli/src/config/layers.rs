@@ -55,11 +55,6 @@ impl Settings {
             .copied()
     }
 
-    // Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-    pub(crate) fn load(flags: &ConfigFiles, server: bool) -> exn::Result<Self, CliError> {
-        Self::load_in(GlobalContext::global(), flags, server)
-    }
-
     pub fn load_in(
         ctx: &GlobalContext,
         flags: &ConfigFiles,

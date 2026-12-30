@@ -215,7 +215,7 @@ pub fn main() {
             Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
             Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console).await.map(|()| 0),
             Command::Sql(args) => sql::run(&ctx, *args).await.map(|()| 0),
-            Command::Copy(args) => copy::run(*args).await.map(|()| 0),
+            Command::Copy(args) => copy::run(&ctx, *args).await.map(|()| 0),
             Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
             Command::Serve(args) => serve::run(&ctx, *args, console).await.map(|()| 0),
             Command::Worker(args) => worker::run(&ctx, *args, console).await.map(|()| 0),

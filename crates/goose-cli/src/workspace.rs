@@ -127,15 +127,6 @@ pub(crate) struct WorkspaceSelection<'a> {
 }
 
 impl WorkspaceSelection<'_> {
-    // Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-    pub async fn local_options(
-        &self,
-        discover: bool,
-    ) -> exn::Result<goose_dataframe::DatabaseOptions, CliError> {
-        self.local_options_in(goose_ir::GlobalContext::global(), discover)
-            .await
-    }
-
     /// Opens local database options for the selected Goosefile. `discover` allows an untrusted
     /// Goosefile in the working directory.
     pub async fn local_options_in(
@@ -157,15 +148,6 @@ impl WorkspaceSelection<'_> {
             options.workspace = Some(spec);
         }
         Ok(options)
-    }
-
-    // Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-    pub async fn connect(
-        &self,
-        target: &crate::config::CoordinatorTarget,
-    ) -> exn::Result<crate::client::Remote, CliError> {
-        self.connect_in(goose_ir::GlobalContext::global(), target)
-            .await
     }
 
     /// Connects a remote client whose jobs carry the selected Goosefile. Remote commands never
@@ -193,20 +175,6 @@ impl WorkspaceSelection<'_> {
             .with_stage_execution_mode(settings.execution.stage_execution_mode)
             .with_workspace(spec)
     }
-}
-
-// Bridge for `copy.rs` until `copy.rs` threads an explicit `GlobalContext`.
-pub(crate) fn location(
-    flag: Option<String>,
-    configured: Option<String>,
-    fallback: Fallback,
-) -> exn::Result<Option<String>, CliError> {
-    location_in(
-        goose_ir::GlobalContext::global(),
-        flag,
-        configured,
-        fallback,
-    )
 }
 
 pub fn location_in(
@@ -784,20 +752,26 @@ pub fn edit(
             )
             .map_err(crate::repl::output_error)?,
             ("init", path) => {
-                let path = crate::repl::expand_path(if path.is_empty() {
-                    "Goosefile.toml"
-                } else {
-                    path
-                });
+                let path = crate::repl::expand_path(
+                    ctx,
+                    if path.is_empty() {
+                        "Goosefile.toml"
+                    } else {
+                        path
+                    },
+                );
                 init(ctx, &path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
             ("save", path) => {
-                let path = crate::repl::expand_path(if path.is_empty() {
-                    "Goosefile.toml"
-                } else {
-                    path
-                });
+                let path = crate::repl::expand_path(
+                    ctx,
+                    if path.is_empty() {
+                        "Goosefile.toml"
+                    } else {
+                        path
+                    },
+                );
                 save(ctx, &path, current)?;
                 writeln!(out, "Saved {}", path.display()).map_err(crate::repl::output_error)?;
             }
@@ -809,7 +783,7 @@ pub fn edit(
                 };
             }
             ("load", path) if !path.is_empty() => {
-                let path = crate::repl::expand_path(path);
+                let path = crate::repl::expand_path(ctx, path);
                 let selected = profile(ctx, None);
                 let spec = parse_local_file(ctx, &path, selected.as_deref(), posture)?;
                 let base = spec.defaults.clone();
