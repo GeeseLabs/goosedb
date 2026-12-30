@@ -29,18 +29,19 @@ pub(crate) fn quote_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Only engine reader names may be interpolated as functions.
-pub(crate) fn file_relation(path: &str, reader: Option<&'static str>) -> String {
-    let literal = quote_string_literal(path);
-    match reader {
-        Some(function) => format!("{function}({literal})"),
-        None => literal,
-    }
-}
-
 pub(crate) struct DottedSegment {
     pub(crate) text: String,
     pub(crate) was_quoted: bool,
+}
+
+impl AsRef<str> for DottedSegment {
+    fn as_ref(&self) -> &str {
+        if self.was_quoted {
+            &self.text
+        } else {
+            self.text.trim()
+        }
+    }
 }
 
 /// Parses a dotted SQL identifier into segments while honoring `"..."` quotes and `""` escapes.
@@ -273,7 +274,7 @@ pub fn quote_sql_identifier(value: &str) -> exn::Result<String, CliError> {
     quote_qualified(&segments)
 }
 
-pub(crate) fn quote_qualified(parts: &[DottedSegment]) -> exn::Result<String, CliError> {
+pub(crate) fn quote_qualified(parts: &[impl AsRef<str>]) -> exn::Result<String, CliError> {
     if parts.is_empty() {
         exn::bail!(CliError::invalid_arg(
             "Expected a table name with nonempty identifier segments"
@@ -281,11 +282,7 @@ pub(crate) fn quote_qualified(parts: &[DottedSegment]) -> exn::Result<String, Cl
     }
     let mut formatted = Vec::with_capacity(parts.len());
     for seg in parts {
-        let name = if seg.was_quoted {
-            seg.text.as_str()
-        } else {
-            seg.text.trim()
-        };
+        let name = seg.as_ref();
         if name.is_empty() {
             exn::bail!(CliError::invalid_arg(
                 "Expected a table name with nonempty identifier segments"

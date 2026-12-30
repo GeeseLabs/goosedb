@@ -27,6 +27,7 @@ use goose_io::iceberg::metadata::is_iceberg_table_dir;
 use goose_ir::ErrorCode;
 
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 
 /// Every extension that [`format_name`] recognizes, for shell completion.
 pub const DATA_FILE_EXTENSIONS: &[&str] = &[
@@ -220,8 +221,8 @@ pub(crate) fn reader(location: &str) -> Option<&'static str> {
 }
 
 /// Reads a remote URI. The engine itself recognizes a dataset directory from its listing.
-pub(crate) fn uri_sql(uri: &str) -> String {
-    crate::repl::ident::file_relation(uri, reader(uri))
+pub(crate) fn uri_sql(uri: &str) -> RelationSource {
+    RelationSource::file(uri, reader(uri))
 }
 
 /// A local file or directory that one table function reads as one relation.
@@ -308,11 +309,8 @@ impl Dataset {
     }
 
     /// The table function call that reads this dataset.
-    pub(crate) fn sql(&self) -> exn::Result<String, CliError> {
-        Ok(crate::repl::ident::file_relation(
-            &self.sql_path()?,
-            Some(self.reader),
-        ))
+    pub(crate) fn sql(&self) -> exn::Result<RelationSource, CliError> {
+        Ok(RelationSource::file(&self.sql_path()?, Some(self.reader)))
     }
 
     /// Whether this is an Iceberg table that only its catalog can read: the directory does not
@@ -345,8 +343,8 @@ impl Dataset {
         let mut stream = db
             .query(
                 &format!(
-                    "COPY (SELECT * FROM {}) TO {target} WITH (FORMAT GOOSE, OVERWRITE true)",
-                    self.sql()?
+                    "COPY ({}) TO {target} WITH (FORMAT GOOSE, OVERWRITE true)",
+                    self.sql()?.all().to_sql()
                 ),
                 &[],
             )

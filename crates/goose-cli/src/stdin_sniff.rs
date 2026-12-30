@@ -23,13 +23,13 @@ use goose_io::TableSource as _;
 use goose_io::TextFormat;
 use goose_io::TextScanOptions;
 use goose_io::TextTableSource;
-use goose_io::workspace::ViewSpec;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 
 use crate::cli::InputFormatArg;
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 
 /// Prefix size buffered when classifying bare piped stdin.
 pub const STDIN_SNIFF_PREFIX_BYTES: usize = 64 * 1024;
@@ -148,7 +148,7 @@ pub enum StdinKind {
 /// Staged stdin data file held alive for the duration of a local query or command.
 pub struct StagedStdin {
     pub format: StdinDataFormat,
-    pub source_sql: String,
+    pub source_sql: RelationSource,
     _file: tempfile::NamedTempFile,
 }
 
@@ -315,17 +315,10 @@ pub fn workspace_has_relation(spec: &WorkspaceSpec, name: &str) -> bool {
 }
 
 /// Registers `_` and `stdin` views in `spec` whenever neither collides with existing entries.
-pub fn bind_stdin_views(spec: &mut WorkspaceSpec, source_sql: &str) {
-    let view_sql = format!("SELECT * FROM {source_sql}");
+pub fn bind_stdin_views(spec: &mut WorkspaceSpec, source_sql: &RelationSource) {
     for alias in ["_", "stdin"] {
         if !workspace_has_relation(spec, alias) {
-            spec.views.insert(
-                alias.to_owned(),
-                ViewSpec {
-                    sql: view_sql.clone(),
-                    description: None,
-                },
-            );
+            source_sql.all().temp_view(alias).bind(spec);
         }
     }
 }
@@ -742,7 +735,7 @@ fn write_staged_file(
         .path()
         .to_str()
         .ok_or_else(|| CliError::invalid_arg("Temporary stdin path is not valid UTF-8"))?;
-    let source_sql = crate::repl::ident::file_relation(path, Some(format.reader_fn()));
+    let source_sql = RelationSource::file(path, Some(format.reader_fn()));
     Ok(StagedStdin {
         format,
         source_sql,

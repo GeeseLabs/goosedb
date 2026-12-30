@@ -22,6 +22,7 @@ use clap::Parser;
 use super::Cli;
 use super::Command;
 use super::ExploreTarget;
+use crate::internal_sql::RelationSource;
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "copy",
@@ -387,7 +388,7 @@ pub(crate) fn preview_row_limit(max_rows: Option<usize>, agent_mode: bool) -> Op
     }
 }
 
-pub(crate) fn file_source_sql(path: &Path) -> String {
+pub(crate) fn file_source_sql(path: &Path) -> RelationSource {
     crate::dataset::uri_sql(&path.to_string_lossy())
 }
 
@@ -425,28 +426,13 @@ pub(crate) fn sanitized_file_stem(path: &Path) -> Option<String> {
 pub(crate) fn bind_file_explore_views(
     spec: &mut goose_io::workspace::WorkspaceSpec,
     path: &Path,
-    source_sql: &str,
+    source_sql: &RelationSource,
 ) {
-    let view_sql = format!("SELECT * FROM {source_sql}");
-    if !crate::stdin_sniff::workspace_has_relation(spec, "_") {
-        spec.views.insert(
-            "_".to_owned(),
-            goose_io::workspace::ViewSpec {
-                sql: view_sql.clone(),
-                description: None,
-            },
-        );
-    }
-    if let Some(stem) = sanitized_file_stem(path)
-        && !crate::stdin_sniff::workspace_has_relation(spec, &stem)
-    {
-        spec.views.insert(
-            stem,
-            goose_io::workspace::ViewSpec {
-                sql: view_sql,
-                description: None,
-            },
-        );
+    let stem = sanitized_file_stem(path);
+    for name in ["_"].into_iter().chain(stem.as_deref()) {
+        if !crate::stdin_sniff::workspace_has_relation(spec, name) {
+            source_sql.all().temp_view(name).bind(spec);
+        }
     }
 }
 

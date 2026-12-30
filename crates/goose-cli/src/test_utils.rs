@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use crate::internal_sql::RelationSource;
+
 pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;

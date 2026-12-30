@@ -30,6 +30,9 @@ use crate::client::Remote;
 use crate::config;
 use crate::config::ByteSize;
 use crate::error::CliError;
+use crate::internal_sql::InternalSelect;
+use crate::internal_sql::RelationSource;
+use crate::repl::ident::quote_string_literal;
 use crate::workspace;
 
 /// Maximum accepted JSON-RPC line length over stdio (4 MiB) to bound memory on malformed streams.
@@ -354,14 +357,6 @@ fn default_summarize_max_scan_rows() -> u64 {
 
 fn default_sample_rows() -> u8 {
     DEFAULT_SAMPLE_ROWS
-}
-
-fn quote_sql_parts(parts: &[impl AsRef<str>]) -> String {
-    parts
-        .iter()
-        .map(|part| format!("\"{}\"", part.as_ref().replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 fn first_sql_token_starts_query(sql: &str) -> bool {
@@ -727,33 +722,38 @@ impl Server {
                 schema,
                 pattern,
             } => {
-                let mut sql = String::from(
-                    "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE TRUE",
-                );
+                let mut filter = String::from("TRUE");
                 for (predicate, value) in [
                     ("table_catalog =", catalog),
                     ("table_schema =", schema),
                     ("table_name LIKE", pattern),
                 ] {
                     if let Some(value) = value {
-                        sql.push_str(&format!(" AND {predicate} '{}'", value.replace('\'', "''")));
+                        filter.push_str(&format!(
+                            " AND {predicate} {}",
+                            quote_string_literal(&value)
+                        ));
                     }
                 }
-                sql.push_str(" ORDER BY 1, 2, 3");
-                sql
+                InternalSelect::tables(true)
+                    .filter(filter)
+                    .order_by("1, 2, 3")
+                    .to_sql()
             }
             Tool::DescribeTable { table, sample_rows } => {
                 let table = self.resolve_mcp_table(&table).await?;
-                format!("SELECT * FROM {table} LIMIT {sample_rows}")
+                table.all().limit(usize::from(sample_rows)).to_sql()
             }
             Tool::SummarizeTable {
                 table,
                 max_scan_rows,
             } => {
                 let quoted = self.resolve_mcp_table(&table).await?;
-                let sql = format!(
-                    "SUMMARIZE (SELECT * FROM {quoted} LIMIT {max_scan_rows}) AS _goose_summary"
-                );
+                let summary = quoted
+                    .all()
+                    .checked_limit(max_scan_rows)?
+                    .subquery("_goose_summary");
+                let sql = format!("SUMMARIZE {summary}");
                 let data = self.execute(&sql).await?;
                 let col_names: Vec<&str> = data["columns"]
                     .as_array()
@@ -787,18 +787,12 @@ impl Server {
             }
             Tool::SampleTable { table, rows, seed } => {
                 let quoted = self.resolve_mcp_table(&table).await?;
-                let sample_sql = match seed {
-                    Some(seed) => format!(
-                        "SELECT * FROM {quoted} TABLESAMPLE BERNOULLI ({rows} ROWS) REPEATABLE ({seed}) LIMIT {rows}"
-                    ),
-                    None => format!(
-                        "SELECT * FROM {quoted} TABLESAMPLE BERNOULLI ({rows} ROWS) LIMIT {rows}"
-                    ),
-                };
+                let limit = usize::from(rows);
+                let sample_sql = quoted.sample(rows, seed).all().limit(limit).to_sql();
                 return match self.execute(&sample_sql).await {
                     Ok(result) => Ok(result),
                     Err(err) if is_tablesample_unsupported(&err) => {
-                        let fallback = format!("SELECT * FROM {quoted} LIMIT {rows}");
+                        let fallback = quoted.all().limit(limit).to_sql();
                         self.execute(&fallback).await
                     }
                     Err(err) => Err(err),
@@ -938,9 +932,10 @@ impl Server {
         predicate: &str,
         limit: usize,
     ) -> exn::Result<Vec<(String, String, String)>, CliError> {
-        let sql = format!(
-            "SELECT table_catalog, table_schema, table_name FROM information_schema.tables WHERE {predicate} LIMIT {limit}"
-        );
+        let sql = InternalSelect::tables(false)
+            .filter(predicate)
+            .limit(limit)
+            .to_sql();
         Ok(self
             .query_remote_rows(remote, &sql, limit)
             .await?
@@ -956,9 +951,7 @@ impl Server {
         remote: &Remote,
         catalog: &str,
     ) -> exn::Result<bool, CliError> {
-        let lit = format!("'{}'", catalog.replace('\'', "''"));
-        let sql =
-            format!("SELECT catalog_name FROM system.catalogs WHERE catalog_name = {lit} LIMIT 1");
+        let sql = InternalSelect::catalog(catalog).to_sql();
         Ok(!self.query_remote_rows(remote, &sql, 1).await?.is_empty())
     }
 
@@ -967,18 +960,18 @@ impl Server {
         remote: &Remote,
         parts: &[String],
         raw_table: &str,
-    ) -> exn::Result<Option<String>, CliError> {
-        let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    ) -> exn::Result<Option<RelationSource>, CliError> {
+        let lit = quote_string_literal;
         let format_resolved = |cat: &str, schema: &str, tbl: &str| {
             if cat == "memory" && (schema.is_empty() || schema == "default") {
-                quote_sql_parts(&["memory", "default", tbl])
+                RelationSource::qualified(&["memory", "default", tbl])
             } else if schema.is_empty() {
-                quote_sql_parts(&[cat, tbl])
+                RelationSource::qualified(&[cat, tbl])
             } else {
                 let mut segs = vec![cat];
                 segs.extend(schema.split('.'));
                 segs.push(tbl);
-                quote_sql_parts(&segs)
+                RelationSource::qualified(&segs)
             }
         };
         let active_cat_and_schema = async || -> (String, String) {
@@ -1030,7 +1023,9 @@ impl Server {
                         )
                         .await?;
                 }
-                Ok(rows.first().map(|(_, _, tbl)| quote_sql_parts(&[tbl])))
+                rows.first()
+                    .map(|(_, _, tbl)| RelationSource::qualified(&[tbl]))
+                    .transpose()
             }
             [qualifier, name] => {
                 // Built-in `memory` uses 3-part `memory.default.<table>`; 2-part `memory.<table>`
@@ -1051,7 +1046,7 @@ impl Server {
                         )
                         .await?;
                     if let Some((cat, _, tbl)) = root_or_default.first() {
-                        return Ok(Some(quote_sql_parts(&[cat, tbl])));
+                        return RelationSource::qualified(&[cat, tbl]).map(Some);
                     }
                     let matches = self
                         .lookup_remote_tables(
@@ -1066,7 +1061,7 @@ impl Server {
                         .await?;
                     return match matches.as_slice() {
                         [] => Ok(None),
-                        [(cat, schema, tbl)] => Ok(Some(format_resolved(cat, schema, tbl))),
+                        [(cat, schema, tbl)] => format_resolved(cat, schema, tbl).map(Some),
                         _ => exn::bail!(CliError::invalid_arg(format!(
                             "Table '{raw_table}' is ambiguous across multiple schemas in catalog '{qualifier}'; specify catalog.schema.table"
                         ))),
@@ -1085,9 +1080,9 @@ impl Server {
                         1,
                     )
                     .await?;
-                Ok(rows
-                    .first()
-                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl)))
+                rows.first()
+                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl))
+                    .transpose()
             }
             [catalog, middle @ .., name] => {
                 let schema = middle.join(".");
@@ -1103,9 +1098,9 @@ impl Server {
                         1,
                     )
                     .await?;
-                Ok(rows
-                    .first()
-                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl)))
+                rows.first()
+                    .map(|(cat, schema, tbl)| format_resolved(cat, schema, tbl))
+                    .transpose()
             }
             [] => Ok(None),
         }
@@ -1117,7 +1112,7 @@ impl Server {
     /// Local backends delegate directly to [`Session::catalog_table_exists`], sharing the SQL
     /// binder's single source of truth for exact-before-folded lookup, built-in metadata views,
     /// `memory.default.<table>`, directory root precedence, and multi-level directory namespaces.
-    async fn resolve_mcp_table(&self, table: &str) -> exn::Result<String, CliError> {
+    async fn resolve_mcp_table(&self, table: &str) -> exn::Result<RelationSource, CliError> {
         if table.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
             exn::bail!(CliError::invalid_arg(
                 "Table name cannot contain NUL or newline characters"
@@ -1149,7 +1144,7 @@ impl Server {
                     .catalog_table_exists(&exact_name)
                     .map_err(CliError::from_dataframe)?
                 {
-                    return Ok(quote_sql_parts(&exact));
+                    return RelationSource::qualified(&exact);
                 }
                 let folded_name = folded.join(".");
                 if folded_name != exact_name
@@ -1157,7 +1152,7 @@ impl Server {
                         .catalog_table_exists(&folded_name)
                         .map_err(CliError::from_dataframe)?
                 {
-                    return Ok(quote_sql_parts(&folded));
+                    return RelationSource::qualified(&folded);
                 }
                 exn::bail!(CliError::new(
                     goose_ir::ErrorCode::TableNotFound,
@@ -1168,7 +1163,7 @@ impl Server {
                 if folded.len() == 2 {
                     let candidate = format!("{}.{}", folded[0], folded[1]);
                     if goose_dataframe::context::is_builtin_metadata_table(&candidate) {
-                        return Ok(quote_sql_parts(&folded));
+                        return RelationSource::qualified(&folded);
                     }
                 }
                 if let Some(resolved) = self.resolve_remote_parts(remote, &exact, table).await? {

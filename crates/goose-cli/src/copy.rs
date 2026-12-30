@@ -35,6 +35,8 @@ use crate::client;
 use crate::config;
 use crate::dataset::Dataset;
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
+use crate::internal_sql::delimiter_literal;
 use crate::platform::prepare_local_warehouse;
 use crate::repl::ident;
 use crate::repl::ident::quote_string_literal;
@@ -92,45 +94,21 @@ fn parse_delimiter(raw: &str) -> exn::Result<u8, CliError> {
     Ok(*byte)
 }
 
-fn sql_delimiter_literal(byte: u8) -> String {
-    match byte {
-        b'\t' => r"\t".to_owned(),
-        b'\'' => "''".to_owned(),
-        b'\\' => r"\\".to_owned(),
-        other => (other as char).to_string(),
-    }
-}
-
 fn format_reader_expr(
     location: &str,
     format: Option<CopyFormat>,
     delimiter: Option<u8>,
     no_header: bool,
-) -> String {
+) -> RelationSource {
     let Some(fmt) = format else {
-        return quote_string_literal(location);
+        return RelationSource::file(location, None);
     };
-    let func = fmt.reader_fn();
-    let mut opts = Vec::new();
-    if matches!(fmt, CopyFormat::Csv | CopyFormat::Tsv) {
-        if fmt == CopyFormat::Csv
-            && let Some(delim) = delimiter
-        {
-            opts.push(format!("delimiter = '{}'", sql_delimiter_literal(delim)));
-        }
-        if no_header {
-            opts.push("header = false".to_owned());
-        }
-    }
-    if opts.is_empty() {
-        ident::file_relation(location, Some(func))
-    } else {
-        format!(
-            "{func}({}, {})",
-            quote_string_literal(location),
-            opts.join(", ")
-        )
-    }
+    RelationSource::reader(
+        location,
+        fmt.reader_fn(),
+        delimiter.filter(|_| fmt == CopyFormat::Csv),
+        no_header && matches!(fmt, CopyFormat::Csv | CopyFormat::Tsv),
+    )
 }
 
 fn build_copy_options(
@@ -159,7 +137,7 @@ fn build_copy_options(
         CopyFormat::Csv => {
             parts.push("FORMAT CSV".to_owned());
             if let Some(delim) = delimiter {
-                parts.push(format!("DELIMITER '{}'", sql_delimiter_literal(delim)));
+                parts.push(format!("DELIMITER {}", delimiter_literal(delim)));
             }
             if no_header {
                 parts.push("HEADER false".to_owned());
@@ -191,29 +169,29 @@ fn build_copy_options(
 }
 
 fn build_select_sql(
-    source_expr: &str,
+    source_expr: &RelationSource,
     filter: Option<&str>,
     limit: Option<u64>,
 ) -> exn::Result<String, CliError> {
-    let mut select_sql = format!("SELECT * FROM {source_expr}");
+    let mut select = source_expr.all();
     if let Some(pred) = filter {
         let trimmed = pred.trim();
         if trimmed.is_empty() {
             exn::bail!(CliError::invalid_arg("--where expression cannot be empty"));
         }
         // The line break ends a trailing `--` comment before the rest of the statement.
-        select_sql.push_str(&format!(" WHERE (\n{trimmed}\n)"));
+        select = select.filter(format!("(\n{trimmed}\n)"));
     }
     if let Some(limit) = limit {
-        select_sql.push_str(&format!(" LIMIT {limit}"));
+        select = select.checked_limit(limit)?;
     }
-    Ok(select_sql)
+    Ok(select.to_sql())
 }
 
 /// Compiles `CopyArgs` and a resolved source relation expression into runnable GooseDB SQL.
 pub fn compile_copy_sql(
     args: &CopyArgs,
-    source_expr: &str,
+    source_expr: &RelationSource,
     dst_location: Option<&str>,
     dst_format: CopyFormat,
 ) -> exn::Result<CopySqlPlan, CliError> {
@@ -473,7 +451,7 @@ fn classify_copy_source(args: &CopyArgs, bias: CopySourceBias) -> CopySourceKind
                 } else {
                     CopySourceKind::LocalFile
                 }
-            } else if crate::repl::quote_table(src).is_ok() {
+            } else if RelationSource::table(src).is_ok() {
                 CopySourceKind::Table
             } else if path.is_dir() {
                 CopySourceKind::LocalDir
@@ -488,7 +466,7 @@ fn resolve_source_dry_run(
     args: &CopyArgs,
     delimiter: Option<u8>,
     bias: CopySourceBias,
-) -> exn::Result<String, CliError> {
+) -> exn::Result<RelationSource, CliError> {
     match classify_copy_source(args, bias) {
         CopySourceKind::Stdin => Ok(format_reader_expr(
             "-",
@@ -509,12 +487,12 @@ fn resolve_source_dry_run(
             }
             Ok(file_reader_expr(args, delimiter))
         }
-        CopySourceKind::Table => crate::repl::quote_table(&args.source),
+        CopySourceKind::Table => RelationSource::table(&args.source),
     }
 }
 
 /// Reads the file or URI `args.source` in the format given by the options or its extension.
-fn file_reader_expr(args: &CopyArgs, delimiter: Option<u8>) -> String {
+fn file_reader_expr(args: &CopyArgs, delimiter: Option<u8>) -> RelationSource {
     let format = args
         .from_format
         .or_else(|| CopyFormat::from_location(&args.source));
@@ -578,7 +556,10 @@ fn local_dataset(args: &CopyArgs) -> exn::Result<Dataset, CliError> {
     }
 }
 
-fn local_source_expr(args: &CopyArgs, delimiter: Option<u8>) -> exn::Result<String, CliError> {
+fn local_source_expr(
+    args: &CopyArgs,
+    delimiter: Option<u8>,
+) -> exn::Result<RelationSource, CliError> {
     let data = local_dataset(args)?;
     match CopyFormat::from_reader_fn(data.reader) {
         None => data.sql(),
@@ -821,7 +802,11 @@ async fn run_copy_to_table(
             (args.source.clone(), fmt)
         };
 
-        let tail = build_select_sql("__goose_upload", args.filter.as_deref(), args.limit)?;
+        let tail = build_select_sql(
+            &RelationSource::table("__goose_upload")?,
+            args.filter.as_deref(),
+            args.limit,
+        )?;
         let sql = SqlArgs {
             command: Some(format!("{prefix} {tail}")),
             inputs: vec![format!("__goose_upload={upload_src}")],
@@ -849,7 +834,7 @@ async fn run_copy_to_table(
     let src_expr = if is_remote_src {
         file_reader_expr(&args, delimiter)
     } else {
-        crate::repl::quote_table(&args.source)?
+        RelationSource::table(&args.source)?
     };
     let tail = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
     let sql = SqlArgs {
@@ -1038,7 +1023,7 @@ async fn run_copy_to_file_or_stdout(
             }
             local_source_expr(&args, delimiter)?
         }
-        CopySourceKind::Table => crate::repl::quote_table(&args.source)?,
+        CopySourceKind::Table => RelationSource::table(&args.source)?,
     };
 
     let settings_file = config::layers::Settings::load(&args.remote.files, false)?.file;
@@ -1097,7 +1082,7 @@ async fn run_remote_copy_to_file(
     let src_expr = if source_kind == CopySourceKind::RemoteUri {
         file_reader_expr(&args, delimiter)
     } else {
-        crate::repl::quote_table(&args.source)?
+        RelationSource::table(&args.source)?
     };
 
     if dst_is_remote {
@@ -1165,7 +1150,7 @@ async fn run_remote_copy_to_file(
         .map_err(crate::repl::output_error)?;
     crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
     let staged_goose = tmp_dir.path().join(format!("{}.goose", output.query_id));
-    let staged_src = ident::file_relation(&staged_goose.to_string_lossy(), Some("read_goose"));
+    let staged_src = RelationSource::file(&staged_goose.to_string_lossy(), Some("read_goose"));
     let db =
         Database::open(":memory:", DatabaseOptions::default()).map_err(CliError::from_dataframe)?;
     // Filter and limit were already applied remotely on the coordinator.
@@ -1202,7 +1187,7 @@ fn query_local_copy_db(
 fn execute_local_db_copy(
     db: &std::sync::Arc<Database>,
     args: &CopyArgs,
-    source_expr: &str,
+    source_expr: &RelationSource,
     dst_location: Option<&str>,
     dst_format: CopyFormat,
     dst_is_remote: bool,

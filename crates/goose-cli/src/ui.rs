@@ -38,6 +38,7 @@ use crate::config;
 use crate::config::ByteSize;
 use crate::config::ServerConfigFile;
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 use crate::platform::ShutdownSignal;
 use crate::platform::prepare_local_warehouse;
 use crate::platform::reconcile_shutdown;
@@ -205,8 +206,8 @@ fn mount_local_target(
         spec.defaults.catalog.get_or_insert_with(|| "local".into());
     }
     if let Some(file) = &mount.focused_file {
-        let escaped = file.to_string_lossy().replace('\'', "''");
-        crate::cli::bind_file_explore_views(spec, file, &format!("'{escaped}'"));
+        let source = RelationSource::file(&file.to_string_lossy(), None);
+        crate::cli::bind_file_explore_views(spec, file, &source);
     }
     Ok(())
 }
