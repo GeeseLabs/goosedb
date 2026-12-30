@@ -209,9 +209,9 @@ impl PropagateCtx<'_> {
     fn mark_equiv_fixed(&mut self, orig_id: Option<PlanId>, scope_id: ScopeId, safe: bool) {
         if let Some(id) = orig_id {
             self.memo
-                .set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, safe);
+                .set_bool_fact(id, scope_id, crate::MemoFactTag::EquivSafeInv as u8, safe);
             self.memo
-                .mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+                .mark_subtree_fixed(id, scope_id, crate::SubtreePassTag::EquivInv as u8);
         }
     }
 
@@ -230,10 +230,10 @@ impl PropagateCtx<'_> {
             && let Some(id) = orig_id
             && self
                 .memo
-                .is_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV)
-            && let Some(safe) = self
-                .memo
-                .get_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV)
+                .is_subtree_fixed(id, scope_id, crate::SubtreePassTag::EquivInv as u8)
+            && let Some(safe) =
+                self.memo
+                    .get_bool_fact(id, scope_id, crate::MemoFactTag::EquivSafeInv as u8)
         {
             let (props, schema) = if flags.need_props {
                 let mut props = (*self.memo.properties_with_env(&plan, id, scope_id, env)).clone();

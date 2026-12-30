@@ -37,7 +37,7 @@ use goose_ir::transform_plan_down_infallible;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::SUBTREE_JOIN_REDUCTIONS;
+use crate::SubtreePassTag;
 
 pub struct JoinReductions;
 impl OptimizerRule for JoinReductions {
@@ -60,7 +60,7 @@ impl OptimizerRule for JoinReductions {
             plan,
             root_id,
             ScopeId::EMPTY,
-            Some((SUBTREE_JOIN_REDUCTIONS, true)),
+            Some((SubtreePassTag::JoinReductions as u8, true)),
             PlanFeatures::HAS_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
             &mut |p, node_id, child_ids, memo, scope, env| {
                 if let LogicalPlan::Filter { input, predicate } = &p

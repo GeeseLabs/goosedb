@@ -34,7 +34,7 @@ pub(crate) use plan::check_plan_node_canonical;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::SUBTREE_CANONICALIZE;
+use crate::SubtreePassTag;
 
 /// Canonicalizes scalar expressions and logical plan shapes into a deterministic
 /// normal form while strictly preserving error, overflow, float, and three-valued
@@ -61,7 +61,7 @@ impl OptimizerRule for Canonicalize {
             plan,
             root_id,
             ScopeId::EMPTY,
-            Some((SUBTREE_CANONICALIZE, false)),
+            Some((SubtreePassTag::Canonicalize as u8, false)),
             goose_ir::memo::PlanFeatures::EMPTY,
             &mut |node, id, child_ids, memo, scope, env| {
                 canonicalize_plan_node_lazy(node, id, child_ids, memo, scope, env)

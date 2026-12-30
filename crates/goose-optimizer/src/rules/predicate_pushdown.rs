@@ -190,9 +190,9 @@ pub(super) fn push_in_scope(
         _ => None,
     };
     let subtree_tag = if allow_inverse {
-        crate::SUBTREE_PREDICATE_PUSHDOWN_INV
+        crate::SubtreePassTag::PredicatePushdownInv as u8
     } else {
-        crate::SUBTREE_PREDICATE_PUSHDOWN_NOINV
+        crate::SubtreePassTag::PredicatePushdownNoinv as u8
     };
     if known_child_nodes.is_none()
         && let Some(id) = orig_id
@@ -377,9 +377,13 @@ pub(super) fn push_in_scope(
                 && let Some(id) = orig_id
             {
                 ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-                ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                    .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+                ctx.memo.set_bool_fact(
+                    id,
+                    scope_id,
+                    crate::MemoFactTag::StructInfallible as u8,
+                    struct_safe,
+                );
                 ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
             }
             orig_id
@@ -556,9 +560,13 @@ pub(super) fn push_in_scope(
                 && let Some(id) = orig_id
             {
                 ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-                ctx.memo
-                    .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                    .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+                ctx.memo.set_bool_fact(
+                    id,
+                    scope_id,
+                    crate::MemoFactTag::StructInfallible as u8,
+                    struct_safe,
+                );
                 ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
             }
             orig_id
@@ -654,9 +662,13 @@ pub(super) fn push_in_scope(
             && let Some(id) = orig_id
         {
             ctx.memo
-                .set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
-            ctx.memo
-                .set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                .set_bool_fact(id, scope_id, crate::MemoFactTag::Infallible as u8, safe);
+            ctx.memo.set_bool_fact(
+                id,
+                scope_id,
+                crate::MemoFactTag::StructInfallible as u8,
+                struct_safe,
+            );
             ctx.memo.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
         }
         orig_id

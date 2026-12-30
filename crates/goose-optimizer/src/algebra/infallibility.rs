@@ -35,8 +35,7 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::cte_replay_slots;
 
 use super::bounds::BoundsCache;
-use crate::FACT_INFALLIBLE;
-use crate::FACT_STRUCT_INFALLIBLE;
+use crate::MemoFactTag;
 
 #[cfg(feature = "test-utils")]
 std::thread_local! {
@@ -533,9 +532,9 @@ fn plan_is_infallible_memo_impl(
         return false;
     }
     let fact = if structural {
-        FACT_STRUCT_INFALLIBLE
+        MemoFactTag::StructInfallible as u8
     } else {
-        FACT_INFALLIBLE
+        MemoFactTag::Infallible as u8
     };
     if let Some(cached) = memo.get_bool_fact(id, scope, fact) {
         return cached;

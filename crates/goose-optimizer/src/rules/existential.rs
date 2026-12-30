@@ -40,8 +40,7 @@ use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::SUBTREE_EXISTENTIAL_FALSE;
-use crate::SUBTREE_EXISTENTIAL_TRUE;
+use crate::SubtreePassTag;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::canonical;
 use crate::support::bindings::is_duplicate_insensitive_join_right;
@@ -629,9 +628,9 @@ impl OptimizerRule for ExistentialSelfJoin {
                 return Ok(None);
             }
             let tag = if mode {
-                SUBTREE_EXISTENTIAL_TRUE
+                SubtreePassTag::ExistentialTrue as u8
             } else {
-                SUBTREE_EXISTENTIAL_FALSE
+                SubtreePassTag::ExistentialFalse as u8
             };
             if ctx.memo.is_stats_subtree_fixed(orig_id, scope, tag) {
                 ctx.memo.record_subtree_skip();

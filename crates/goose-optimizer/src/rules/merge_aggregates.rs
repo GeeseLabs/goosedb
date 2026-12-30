@@ -72,7 +72,11 @@ impl OptimizerRule for MergeSameTableAggregates {
             let features = memo.features_of(id);
             if !features.contains(PlanFeatures::HAS_AGGREGATE)
                 || !features.contains(PlanFeatures::HAS_JOIN)
-                || memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_FUSE_AGGREGATES)
+                || memo.is_subtree_fixed(
+                    id,
+                    ScopeId::EMPTY,
+                    crate::SubtreePassTag::FuseAggregates as u8,
+                )
             {
                 return (plan, false, Some(id));
             }
@@ -85,7 +89,11 @@ impl OptimizerRule for MergeSameTableAggregates {
             }
             let (out, changed, out_id) = walk_children(plan, id, memo);
             if !changed {
-                memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_FUSE_AGGREGATES);
+                memo.mark_subtree_fixed(
+                    id,
+                    ScopeId::EMPTY,
+                    crate::SubtreePassTag::FuseAggregates as u8,
+                );
             }
             (out, changed, out_id)
         }

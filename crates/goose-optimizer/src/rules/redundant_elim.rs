@@ -32,7 +32,7 @@ use goose_ir::transform_expr_up_opt;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::SUBTREE_REDUNDANT_ELIM;
+use crate::SubtreePassTag;
 use crate::support::bindings::slot;
 use crate::support::bindings::total;
 
@@ -606,7 +606,7 @@ impl OptimizerRule for RedundantElimination {
             plan,
             root_id,
             ScopeId::EMPTY,
-            Some((SUBTREE_REDUNDANT_ELIM, false)),
+            Some((SubtreePassTag::RedundantElim as u8, false)),
             goose_ir::memo::PlanFeatures::EMPTY,
             &mut |mut node, node_id, child_ids, memo, scope, env| match &mut node {
                 LogicalPlan::Filter { input, .. }

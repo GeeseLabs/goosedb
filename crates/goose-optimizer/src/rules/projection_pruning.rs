@@ -782,7 +782,7 @@ fn prune_with_id(
     });
     if can_memo_all
         && let Some(id) = orig_id
-        && memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL)
+        && memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SubtreePassTag::PruneAll as u8)
     {
         return Ok((plan, false, Some(id)));
     }
@@ -791,7 +791,7 @@ fn prune_with_id(
         && can_memo_all
         && let Some(id) = orig_id
     {
-        memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL);
+        memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SubtreePassTag::PruneAll as u8);
     }
     Ok((out, changed, out_id))
 }
