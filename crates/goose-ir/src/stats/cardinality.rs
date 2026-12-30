@@ -21,7 +21,7 @@ use crate::JoinType;
 use crate::LogicalPlan;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
-use crate::split_conjunction;
+use crate::split_conjunction_ref;
 use crate::stats::CardinalityEstimate;
 use crate::stats::Estimate;
 use crate::stats::Provenance;
@@ -560,7 +560,7 @@ struct ColumnOrigin<'a> {
     null_padded: bool,
     filtered: bool,
     domain: Option<u64>,
-    col_filters: Vec<(Expr, crate::Schema)>,
+    col_filters: Vec<(&'a Expr, crate::Schema)>,
 }
 
 impl ColumnOrigin<'_> {
@@ -709,7 +709,7 @@ fn resolve_column_origin<'a>(
             let target_id = resolved_idx.map(|i| proj.field(i).column_id());
             let mut col_filters = Vec::new();
             for f in &spec.filters {
-                for conjunct in split_conjunction(f.clone()) {
+                for conjunct in split_conjunction_ref(f) {
                     let mut refs = HashSet::new();
                     conjunct.referenced_ids_in(&spec.schema, &mut refs);
                     let mut names = HashSet::new();
@@ -780,7 +780,7 @@ fn resolve_column_origin<'a>(
             let mut origin = resolve_column_origin(input, id, qualifier, name, ctes)?;
             if referenced.contains(&key) {
                 origin.filtered = true;
-                for conjunct in split_conjunction(predicate.clone()) {
+                for conjunct in split_conjunction_ref(predicate) {
                     let mut refs = HashSet::new();
                     conjunct.referenced_ids_in(&schema, &mut refs);
                     if refs.contains(&key) {
@@ -982,7 +982,7 @@ fn resolved_filter_evidence(
 ) -> Option<(f64, Provenance)> {
     let used_default = std::cell::Cell::new(false);
     let (sel, source) = super::range_selectivity::conjunction_fraction(
-        filters,
+        filters.iter().flat_map(split_conjunction_ref),
         &cur.schema(),
         &|field| {
             let origin = resolve_column_origin(
@@ -1476,8 +1476,8 @@ fn estimate_node<'a>(
             let child = assess(input, ctes);
             let sel = match input.as_ref() {
                 LogicalPlan::TableScan(spec) => {
-                    let mut sels: Vec<f64> = split_conjunction(predicate.clone())
-                        .iter()
+                    let mut sels: Vec<f64> = split_conjunction_ref(predicate)
+                        .into_iter()
                         .filter(|c| !spec.filters.contains(c))
                         .map(estimate_predicate_selectivity)
                         .collect();

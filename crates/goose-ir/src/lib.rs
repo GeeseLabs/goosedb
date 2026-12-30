@@ -127,6 +127,7 @@ pub use expr::min;
 pub use expr::qualified_col;
 pub use expr::scalar_fn;
 pub use expr::split_conjunction;
+pub use expr::split_conjunction_ref;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;

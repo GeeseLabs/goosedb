@@ -16,7 +16,6 @@ use std::collections::HashSet;
 
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -24,27 +23,12 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
+use goose_ir::split_conjunction_ref;
 
 use super::support::bind;
 use super::support::bind_error;
 use super::support::columns;
 use super::support::find_plan;
-
-fn split_conjunction(expr: &Expr) -> Vec<&Expr> {
-    match expr {
-        Expr::BinaryExpr {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } => {
-            let mut out = split_conjunction(left);
-            out.extend(split_conjunction(right));
-            out
-        }
-        other => vec![other],
-    }
-}
 
 fn names(expr: &Expr) -> String {
     columns(expr)
@@ -89,7 +73,7 @@ fn on_equalities_become_left_oriented_keys_and_the_rest_stays_residual() {
     assert_eq!(*join_type, JoinType::Inner);
     assert_eq!(keys(&on), ["a=k", "b=b"]);
     // The addition can overflow and must stay behind the guard.
-    let residual: Vec<_> = split_conjunction(filter.as_ref().unwrap())
+    let residual: Vec<_> = split_conjunction_ref(filter.as_ref().unwrap())
         .into_iter()
         .map(names)
         .collect();

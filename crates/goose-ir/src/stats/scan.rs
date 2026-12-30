@@ -78,16 +78,16 @@ fn filter_domains(
     }
     let terms: Vec<_> = filters
         .iter()
-        .cloned()
-        .flat_map(crate::split_conjunction)
+        .flat_map(crate::split_conjunction_ref)
         .collect();
-    let mut seen: HashSet<_> = scan
+    let hints: HashSet<_> = scan
         .into_iter()
         .flat_map(|(s, _)| terms.iter().flat_map(|f| scan_bounds(f, &s.schema)))
         .collect();
+    let mut seen = HashSet::new();
     let terms: Vec<_> = terms
         .into_iter()
-        .filter(|f| seen.insert(f.clone()))
+        .filter(|&f| !hints.contains(f) && seen.insert(f))
         .collect();
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
@@ -115,7 +115,7 @@ fn filter_domains(
     };
     if let Some((spec, base)) = scan
         && let Some(sel) = super::range_selectivity::conjunction_fraction(
-            &terms,
+            terms.iter().copied(),
             &spec.schema,
             &|field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
             &|field, literal| {

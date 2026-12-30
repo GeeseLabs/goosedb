@@ -598,9 +598,9 @@ impl LogicalProperties {
     }
 
     /// Keep the conjuncts whose restriction the bounded facts above did not retain.
-    fn record_enforced(
+    fn record_enforced<'a>(
         &mut self,
-        terms: impl IntoIterator<Item = (Expr, Option<(usize, ProvenDomain)>)>,
+        terms: impl IntoIterator<Item = (&'a Expr, Option<(usize, ProvenDomain)>)>,
         index: &SchemaSlotIndex<'_>,
     ) {
         let mut work = 0usize;
@@ -615,7 +615,7 @@ impl LogicalProperties {
                     continue;
                 }
             }
-            if let Some(p) = SlotPredicate::new(&term, index) {
+            if let Some(p) = SlotPredicate::new(term, index) {
                 if !self.enforced.definitions.is_empty()
                     && let Some(expanded) = p.expand(&self.enforced.definitions)
                 {
@@ -633,13 +633,10 @@ impl LogicalProperties {
         }
         let schema = slot_schema(schema);
         let index = SchemaSlotIndex::new(&schema);
-        let terms: Vec<_> = predicates
-            .into_iter()
-            .map(|p| {
-                let restriction = ProvenDomain::from_predicate_with_index(&p.0, &index);
-                (Arc::unwrap_or_clone(p.0), restriction)
-            })
-            .collect();
+        let terms = predicates.iter().map(|p| {
+            let term = p.0.as_ref();
+            (term, ProvenDomain::from_predicate_with_index(term, &index))
+        });
         self.record_enforced(terms, &index);
     }
 
@@ -821,7 +818,7 @@ impl LogicalProperties {
 
     /// Facts common to every branch that can produce rows.
     fn union_enforced(
-        inputs: &[Self],
+        inputs: &[Cow<'_, Self>],
         schema: &Schema,
     ) -> (Vec<(usize, ProvenDomain)>, Vec<SlotPredicate>) {
         let live: Vec<_> = inputs.iter().filter(|p| !p.is_contradictory()).collect();
@@ -1026,9 +1023,9 @@ impl LogicalProperties {
         let schema = index.schema();
         let direct = |e: &Expr| index.unique_slot(e);
         let mut terms = Vec::new();
-        for term in crate::split_conjunction(predicate.clone()) {
+        for term in crate::split_conjunction_ref(predicate) {
             // Singleton comparisons also populate constants through record_domain.
-            let restriction = ProvenDomain::from_predicate_with_index(&term, index);
+            let restriction = ProvenDomain::from_predicate_with_index(term, index);
             if let Some((i, d)) = &restriction {
                 self.tighten_domain(*i, d.clone());
             } else if let Expr::BinaryExpr {
@@ -1036,7 +1033,7 @@ impl LogicalProperties {
                 op: BinaryOp::Eq,
                 right,
                 ..
-            } = &term
+            } = term
                 && let (Some(a), Some(b)) = (direct(left), direct(right))
                 && schema.field(a).data_type == schema.field(b).data_type
             {
@@ -1336,8 +1333,38 @@ impl LogicalProperties {
         input_schemas: &[&Schema],
         out_schema: Arc<Schema>,
     ) -> Self {
-        let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan, input_schemas);
-        let mut facts = Self::from_inputs(plan, children.into_iter(), input_schemas);
+        let safe = children.iter().all(|p| p.infallible);
+        Self::derive_node(
+            plan,
+            children.into_iter().map(Cow::Owned),
+            safe,
+            input_schemas,
+            out_schema,
+        )
+    }
+
+    pub(crate) fn from_shared_children(
+        plan: &LogicalPlan,
+        children: &[Arc<Self>],
+        input_schemas: &[&Schema],
+        out_schema: Arc<Schema>,
+    ) -> Self {
+        let safe = children.iter().all(|p| p.infallible);
+        let inputs = children.iter().map(|p| Cow::Borrowed(p.as_ref()));
+        Self::derive_node(plan, inputs, safe, input_schemas, out_schema)
+    }
+
+    // Pass-through operators need independent output facts. Operators that build a
+    // new result can read cached inputs directly without copying their collections.
+    fn derive_node<'p>(
+        plan: &LogicalPlan,
+        children: impl Iterator<Item = Cow<'p, Self>>,
+        children_infallible: bool,
+        input_schemas: &[&Schema],
+        out_schema: Arc<Schema>,
+    ) -> Self {
+        let safe = children_infallible && node_is_infallible(plan, input_schemas);
+        let mut facts = Self::from_inputs(plan, children, input_schemas);
         facts.schema = Some(out_schema);
         facts.infallible = safe;
         facts
@@ -1358,9 +1385,9 @@ impl LogicalProperties {
         Self::from_children_with_output_schema(plan, children, input_schemas, schema)
     }
 
-    fn from_inputs<'a>(
+    fn from_inputs<'a, 'p>(
         plan: &'a LogicalPlan,
-        mut children: impl Iterator<Item = Self>,
+        mut children: impl Iterator<Item = Cow<'p, Self>>,
         input_schemas: &[&'a Schema],
     ) -> Self {
         let mut next = || children.next().expect("logical input facts");
@@ -1396,7 +1423,9 @@ impl LogicalProperties {
             // Scan limits, advisory filters, and inferred schema nullability are not
             // guaranteed enforced constraints; enforcing Filter nodes prove predicates.
             LogicalPlan::TableScan(_) | LogicalPlan::CteRef { .. } => Self::default(),
-            LogicalPlan::WithCtes { .. } => children.last().unwrap_or_default(),
+            LogicalPlan::WithCtes { .. } => {
+                children.last().map(Cow::into_owned).unwrap_or_default()
+            }
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -1411,19 +1440,19 @@ impl LogicalProperties {
                 p
             }
             LogicalPlan::Filter { input, predicate } => {
-                let mut p = next();
+                let mut p = next().into_owned();
                 p.min_rows = 0;
                 p.apply_filter_predicate(predicate, &child_schema(0, input));
                 p
             }
             LogicalPlan::Sort { input, exprs } => {
-                let mut p = next();
+                let mut p = next().into_owned();
                 let schema = child_schema(0, input);
                 p.ordering = OrderKey::prefix(exprs, &schema);
                 p
             }
             LogicalPlan::Limit { skip, fetch, .. } => {
-                let mut p = next();
+                let mut p = next().into_owned();
                 p.limit(*skip, *fetch);
                 p
             }
@@ -1530,29 +1559,16 @@ impl LogicalProperties {
                     let rs = child_schema(1, right);
                     let (on, residual) =
                         crate::plan::split_join_condition(condition.as_ref(), &ls, &rs);
-                    let (mut l, mut r) = (next(), next());
-                    // Joins that rebuild both sides keep facts of each side whose rows survive
-                    // without NULL extension. The others extend one side's facts in place.
                     let inner = matches!(join_type, JoinType::Inner | JoinType::Cross);
-                    let take = |p: &mut Self, keep: bool| {
-                        if keep {
-                            std::mem::take(&mut p.enforced)
-                        } else {
-                            EnforcedFacts::default()
-                        }
-                    };
-                    let lf = take(&mut l, inner || *join_type == JoinType::Left);
-                    let rf = take(&mut r, inner || *join_type == JoinType::Right);
                     let mut p = multiplicity::join(
                         *join_type,
                         &on,
                         residual.as_ref(),
                         (&ls, &rs),
                         schema,
-                        l,
-                        r,
+                        next(),
+                        next(),
                     );
-                    p.join_enforced(lf, rf, ls.len());
                     if inner {
                         // Direct typed keys already form equivalences.
                         let keys = on.iter().filter(|(a, b)| {
@@ -1560,10 +1576,12 @@ impl LogicalProperties {
                                 !is_substitutable_eq_type(&ls.field(a).data_type)
                             })
                         });
-                        let terms: Vec<_> =
-                            keys.map(|(a, b)| (a.clone().eq(b.clone()), None)).collect();
+                        let terms: Vec<_> = keys.map(|(a, b)| a.clone().eq(b.clone())).collect();
                         if !terms.is_empty() {
-                            p.record_enforced(terms, &SchemaSlotIndex::new(&ls.merge(&rs)));
+                            p.record_enforced(
+                                terms.iter().map(|term| (term, None)),
+                                &SchemaSlotIndex::new(&ls.merge(&rs)),
+                            );
                         }
                     }
                     p
@@ -1584,7 +1602,7 @@ impl LogicalProperties {
                     )
                 }
                 JoinKind::Asof(asof) => {
-                    let mut p = next();
+                    let mut p = next().into_owned();
                     p.ordering.clear();
                     if asof.join_type == AsofJoinType::Inner {
                         p.min_rows = 0;
@@ -1595,7 +1613,7 @@ impl LogicalProperties {
             LogicalPlan::Union { schema, .. } => {
                 let inputs: Vec<_> = children.collect();
                 let (domains, predicates) = Self::union_enforced(&inputs, schema);
-                let mut p = multiplicity::union(inputs.into_iter(), schema);
+                let mut p = multiplicity::union(&inputs, schema);
                 for (i, d) in domains {
                     if !p.slot_within(i, &d) {
                         p.tighten_enforced(i, &d);
@@ -1610,7 +1628,7 @@ impl LogicalProperties {
                 partition_limit,
                 ..
             } => {
-                let mut p = next();
+                let mut p = next().into_owned();
                 p.ordering.clear();
                 let start = child_schema(0, input).len();
                 let prefix = WindowExpr::prefix_function(window_exprs);
@@ -1639,7 +1657,10 @@ impl LogicalProperties {
                 let child = next();
                 let empty = child.is_contradictory();
                 let mut p = Self {
-                    functional_deps: child.functional_deps,
+                    functional_deps: match child {
+                        Cow::Owned(p) => p.functional_deps,
+                        Cow::Borrowed(p) => p.functional_deps.clone(),
+                    },
                     ..Self::default()
                 };
                 if empty {
