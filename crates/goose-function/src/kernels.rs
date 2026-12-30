@@ -80,6 +80,7 @@ use goose_vector::vector::FlatVector;
 use goose_vector::vector::StringViewBuilder;
 use goose_vector::vector::Vector;
 pub use hash::hash_key_column;
+pub use hash::hash_key_column_scoped;
 pub use hash::hash_key_row;
 pub use hash::hash_vector;
 

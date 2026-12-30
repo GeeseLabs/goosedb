@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Thread-local memory admission scope for live expression kernel allocations.
+//! Memory admission scopes for live expression kernel allocations.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -39,31 +39,47 @@ struct ActiveScope {
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Option<ActiveScope>> = const { RefCell::new(None) };
+    // Compatibility for kernels that still use the free reservation functions.
+    static ACTIVE: RefCell<Vec<ActiveScope>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Scoped guard activating live memory admission for kernel allocations on the current thread.
+/// Owns reservations for one evaluation, independently of the calling thread's active kernel.
 /// Any unabsorbed bytes held by this scope are automatically released on drop (including error
 /// returns and unwinds).
 pub struct EvalMemoryScope {
-    previous: Option<ActiveScope>,
+    entered: bool,
     current: ActiveScope,
     _not_send: PhantomData<Rc<()>>,
 }
 
 impl EvalMemoryScope {
-    #[must_use]
-    pub fn enter(tracker: Arc<dyn EvalMemoryTracker>) -> Self {
-        let current = ActiveScope {
-            tracker,
-            held: Arc::new(AtomicUsize::new(0)),
-        };
-        let previous = ACTIVE.with(|slot| slot.borrow_mut().replace(current.clone()));
+    /// Create an explicit scope without changing admission for other kernels.
+    pub fn new(tracker: Arc<dyn EvalMemoryTracker>) -> Self {
         Self {
-            previous,
-            current,
+            entered: false,
+            current: ActiveScope {
+                tracker,
+                held: Arc::new(AtomicUsize::new(0)),
+            },
             _not_send: PhantomData,
         }
+    }
+
+    #[must_use]
+    pub fn enter(tracker: Arc<dyn EvalMemoryTracker>) -> Self {
+        let mut scope = Self::new(tracker);
+        ACTIVE.with_borrow_mut(|stack| stack.push(scope.current.clone()));
+        scope.entered = true;
+        scope
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.current.held.load(Ordering::Acquire)
+    }
+
+    /// Only the original tracker may absorb these reservations without a new admission.
+    pub fn tracked_by(&self, tracker: &dyn EvalMemoryTracker) -> bool {
+        std::ptr::addr_eq(self.current.tracker.as_ref(), tracker)
     }
 
     /// Atomically transfers ownership of all bytes currently held by this scope to the caller.
@@ -82,9 +98,16 @@ impl EvalMemoryScope {
 
 impl Drop for EvalMemoryScope {
     fn drop(&mut self) {
-        ACTIVE.with(|slot| {
-            *slot.borrow_mut() = self.previous.take();
-        });
+        if self.entered {
+            // A reservation may absorb an outer scope while a nested kernel is live.
+            ACTIVE.with_borrow_mut(|stack| {
+                let index = stack
+                    .iter()
+                    .rposition(|s| Arc::ptr_eq(&s.held, &self.current.held))
+                    .expect("entered evaluation scope");
+                stack.remove(index);
+            });
+        }
         self.release_all();
     }
 }
@@ -133,20 +156,31 @@ impl EvalScratchGuard {
     }
 
     pub fn try_reserve_total(&mut self, total: usize) -> exn::Result<(), VectorError> {
+        self.try_reserve_in(None, total)
+    }
+
+    /// Bind the first charge to the supplied evaluation, inheriting the active kernel
+    /// only when no scope was supplied. Growth stays with the original tracker.
+    pub fn try_reserve_in(
+        &mut self,
+        scope: Option<&EvalMemoryScope>,
+        total: usize,
+    ) -> exn::Result<(), VectorError> {
         if total <= self.bytes {
             return Ok(());
         }
         let add = total - self.bytes;
-        let scope = match &self.scope {
-            Some(s) => s.clone(),
-            None => match ACTIVE.with(|slot| slot.borrow().clone()) {
-                Some(s) => s,
-                None => return Ok(()),
-            },
-        };
-        scope.tracker.try_reserve(add)?;
-        if self.scope.is_none() {
-            self.scope = Some(scope);
+        if let Some(bound) = &self.scope {
+            bound.tracker.try_reserve(add)?;
+        } else {
+            let Some(owner) = scope
+                .map(|s| s.current.clone())
+                .or_else(|| ACTIVE.with_borrow(|stack| stack.last().cloned()))
+            else {
+                return Ok(());
+            };
+            owner.tracker.try_reserve(add)?;
+            self.scope = Some(owner);
         }
         self.bytes = total;
         Ok(())
@@ -167,7 +201,7 @@ impl Drop for EvalScratchGuard {
 /// Returns whether a bounded evaluation memory scope is currently active on this thread.
 #[inline]
 pub fn is_active() -> bool {
-    ACTIVE.with(|slot| slot.borrow().is_some())
+    ACTIVE.with_borrow(|stack| !stack.is_empty())
 }
 
 /// Returns the number of bytes currently held by the active evaluation memory scope, or `0`
@@ -176,7 +210,7 @@ pub fn is_active() -> bool {
 pub fn held_bytes() -> usize {
     ACTIVE.with(|slot| {
         slot.borrow()
-            .as_ref()
+            .last()
             .map_or(0, |s| s.held.load(Ordering::Acquire))
     })
 }
@@ -190,7 +224,7 @@ pub fn try_reserve_eval_bytes(bytes: usize) -> exn::Result<(), VectorError> {
     }
     ACTIVE.with(|slot| {
         let borrow = slot.borrow();
-        let Some(scope) = borrow.as_ref() else {
+        let Some(scope) = borrow.last() else {
             return Ok(());
         };
         scope.tracker.try_reserve(bytes)?;
@@ -208,7 +242,7 @@ pub fn release_eval_bytes(bytes: usize) {
     }
     ACTIVE.with(|slot| {
         let borrow = slot.borrow();
-        let Some(scope) = borrow.as_ref() else {
+        let Some(scope) = borrow.last() else {
             return;
         };
         let mut cur = scope.held.load(Ordering::Acquire);

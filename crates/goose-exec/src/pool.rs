@@ -459,11 +459,11 @@ impl QuantumBudget<'_> {
             .vruntime(id)
             .saturating_add(goose_ir::wfq::cost_to_vdelta(elapsed, q.clock.weight(id)));
         q.ready.iter().any(|scope| {
-            if scope.task.tenant.id() == id {
+            if scope.task.query.tenant.id() == id {
                 self.task
                     .is_none_or(|task| !std::ptr::eq(task, scope.task.as_ref()))
             } else {
-                q.clock.vruntime(scope.task.tenant.id()) < projected
+                q.clock.vruntime(scope.task.query.tenant.id()) < projected
             }
         })
     }
@@ -510,7 +510,7 @@ impl Drop for ScopeCompletion<'_> {
         }
         drop(c);
         let mut q = self.shared.queue.lock();
-        q.clock.deactivate(&task.tenant);
+        q.clock.deactivate(&task.query.tenant);
         self.shared
             .active
             .store(q.clock.active_tenants(), Ordering::Relaxed);
@@ -581,6 +581,36 @@ impl Driver0Path {
     }
 }
 
+/// Live query resources shared by worker claims and shuffle continuations.
+/// Capture once at submission, independently of driver tuning and scheduling state.
+struct QueryExecutionScope {
+    context: Arc<goose_ir::GlobalContext>,
+    tenant: goose_ir::TenantTag,
+    deadline: goose_vector::QueryDeadline,
+    scan_budget: goose_vector::ScanByteBudget,
+}
+
+impl QueryExecutionScope {
+    fn capture() -> Self {
+        Self {
+            context: goose_ir::GlobalContext::current(),
+            tenant: goose_ir::TenantTag::current(),
+            deadline: goose_vector::QueryDeadline::current(),
+            scan_budget: goose_vector::ScanByteBudget::current(),
+        }
+    }
+
+    /// Install the submitting query for synchronous APIs that still read ambient state.
+    #[must_use]
+    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, impl Drop) {
+        let context = self.context.enter();
+        let tenant = self.tenant.enter();
+        let deadline = self.deadline.replace();
+        let scan = self.scan_budget.enter();
+        (scan, deadline, tenant, context)
+    }
+}
+
 struct ScopeTask {
     profile_pipeline: usize,
     profiling_active: bool,
@@ -588,10 +618,7 @@ struct ScopeTask {
     flow_op: u32,
     driver0_path: Option<Mutex<Driver0Path>>,
     pool: std::sync::Weak<PoolState>,
-    context: Arc<goose_ir::GlobalContext>,
-    tenant: goose_ir::TenantTag,
-    deadline: goose_vector::QueryDeadline,
-    scan_budget: goose_vector::ScanByteBudget,
+    query: QueryExecutionScope,
     func: ErasedFn,
     nested: bool,
     worker_node: bool,
@@ -681,7 +708,12 @@ impl QueueState {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| !nested_only || r.task.nested)
-                .min_by_key(|(_, r)| (self.clock.vruntime(r.task.tenant.id()), !r.task.nested))
+                .min_by_key(|(_, r)| {
+                    (
+                        self.clock.vruntime(r.task.query.tenant.id()),
+                        !r.task.nested,
+                    )
+                })
                 .map(|(i, _)| i)?
         };
         self.claim_at(i)
@@ -695,7 +727,7 @@ impl QueueState {
             self.ready.push_back(runnable);
         }
         if task.worker_node {
-            self.start_driver(&task.tenant);
+            self.start_driver(&task.query.tenant);
         }
         task.completion.lock().in_flight += 1;
         Some((task, driver))
@@ -927,7 +959,7 @@ impl MorselThreadPool {
         let mut runnable = q.running.clone();
         for scope in &q.ready {
             *runnable
-                .entry(scope.task.tenant.id().to_owned())
+                .entry(scope.task.query.tenant.id().to_owned())
                 .or_default() += scope.drivers.len();
         }
         q.clock
@@ -959,7 +991,8 @@ impl MorselThreadPool {
         }
         let path = goose_ir::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
-        let tenant = goose_ir::TenantTag::current();
+        let query = QueryExecutionScope::capture();
+        let tenant = &query.tenant;
         let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
         let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
         let _nested_timer = in_driver.then(|| NestedTimer {
@@ -989,7 +1022,7 @@ impl MorselThreadPool {
             shared.outer.fetch_add(1, Ordering::Relaxed);
             OuterScope(&shared.outer)
         });
-        queue.clock.activate(&tenant);
+        queue.clock.activate(tenant);
         let active = queue.clock.active_tenants();
         if shared.active.swap(active, Ordering::Relaxed) == 1 && active > 1 {
             shared.changed.notify_all();
@@ -1003,13 +1036,13 @@ impl MorselThreadPool {
         let mut initial_wait = None;
         if num_drivers == 1 && active == 1 && (!self.worker_node || nested) {
             if self.worker_node {
-                queue.start_driver(&tenant);
+                queue.start_driver(tenant);
             }
             drop(queue);
             let start = fastant::Instant::now();
             let budget = QuantumBudget {
                 shared,
-                tenant: &tenant,
+                tenant,
                 start,
                 external: !nested,
                 task: None,
@@ -1023,7 +1056,7 @@ impl MorselThreadPool {
                     driver: 0,
                     owner: profile_owner,
                 });
-                with_driver(shared, &tenant, profile_pipeline, 0, || {
+                with_driver(shared, &query, profile_pipeline, 0, || {
                     let step_res = branch.run(0, || step(0, init(0), &budget));
                     if matches!(step_res, QuantumStep::Done) {
                         branch.completed(0);
@@ -1033,10 +1066,10 @@ impl MorselThreadPool {
             }));
             queue = shared.queue.lock();
             if self.worker_node {
-                queue.stop_driver(&tenant);
+                queue.stop_driver(tenant);
             }
             queue.clock.charge(
-                &tenant,
+                tenant,
                 cpu.map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
                     .max(1),
             );
@@ -1051,7 +1084,7 @@ impl MorselThreadPool {
                     initial_wait = Some((reason.timeout(), Some(reason)));
                 }
                 outcome => {
-                    queue.clock.deactivate(&tenant);
+                    queue.clock.deactivate(tenant);
                     shared
                         .active
                         .store(queue.clock.active_tenants(), Ordering::Relaxed);
@@ -1112,10 +1145,7 @@ impl MorselThreadPool {
             flow_op,
             driver0_path: path.handle().map(|h| Mutex::new(Driver0Path::new(h))),
             pool: Arc::downgrade(shared),
-            context: goose_ir::GlobalContext::current(),
-            tenant: tenant.clone(),
-            deadline: goose_vector::QueryDeadline::current(),
-            scan_budget: goose_vector::ScanByteBudget::current(),
+            query,
             func: erased,
             nested,
             worker_node: self.worker_node,
@@ -1170,7 +1200,7 @@ impl MorselThreadPool {
         }
         if run_first {
             if self.worker_node {
-                queue.start_driver(&task.tenant);
+                queue.start_driver(&task.query.tenant);
             }
             task.completion.lock().in_flight += 1;
         }
@@ -1235,12 +1265,12 @@ impl MorselThreadPool {
 
 fn with_driver<T>(
     pool: &PoolState,
-    tenant: &goose_ir::TenantTag,
+    query: &QueryExecutionScope,
     pipeline: usize,
     driver: usize,
     run: impl FnOnce() -> T,
 ) -> T {
-    let _query_cpu = goose_vector::ScanByteBudget::current().enter_query_cpu();
+    let _query_cpu = query.scan_budget.enter_query_cpu();
     struct Restore(
         Option<(*const PoolState, goose_ir::TenantTag)>,
         Option<(usize, usize)>,
@@ -1252,7 +1282,7 @@ fn with_driver<T>(
         }
     }
     let _guard = Restore(
-        CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), tenant.clone()))),
+        CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), query.tenant.clone()))),
         CURRENT_PIPELINE_DRIVER.replace(Some((pipeline, driver))),
     );
     run()
@@ -1290,16 +1320,13 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         settled: false,
     };
     let _node = MorselThreadPool::enter_worker(task.node.clone());
-    let _context = task.context.enter();
-    let _tenant = task.tenant.enter();
-    let _deadline = task.deadline.replace();
-    let _scan = task.scan_budget.enter();
+    let _query = task.query.enter();
     let _flow_op = (task.flow_op != goose_vector::NO_FLOW_OP)
         .then(|| goose_vector::enter_thread_flow_op(task.flow_op));
     let start = fastant::Instant::now();
     let budget = QuantumBudget {
         shared,
-        tenant: &task.tenant,
+        tenant: &task.query.tenant,
         start,
         external,
         task: Some(task),
@@ -1314,7 +1341,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             driver,
             owner: task.profile_owner,
         });
-        with_driver(shared, &task.tenant, task.profile_pipeline, driver, || {
+        with_driver(shared, &task.query, task.profile_pipeline, driver, || {
             if driver == 0
                 && let Some(d0) = &task.driver0_path
             {
@@ -1357,9 +1384,9 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     }
     let mut c = task.completion.lock();
     if task.worker_node {
-        q.stop_driver(&task.tenant);
+        q.stop_driver(&task.query.tenant);
     }
-    q.clock.charge(&task.tenant, elapsed);
+    q.clock.charge(&task.query.tenant, elapsed);
     if c.abandoned {
         next = QuantumStep::Done;
     }
@@ -1425,8 +1452,8 @@ pub(crate) struct DetachedScopeFixture {
 impl DetachedScopeFixture {
     pub(crate) fn new(remaining: usize, in_flight: usize) -> Self {
         let state = Arc::new(PoolState::new(None));
-        let tenant = goose_ir::TenantTag::current();
-        state.queue.lock().clock.activate(&tenant);
+        let query = QueryExecutionScope::capture();
+        state.queue.lock().clock.activate(&query.tenant);
         let func: &'static (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) =
             Box::leak(Box::new(|_: usize, _: &QuantumBudget<'_>| {
                 QuantumStep::Continue(())
@@ -1438,10 +1465,7 @@ impl DetachedScopeFixture {
             flow_op: goose_vector::NO_FLOW_OP,
             driver0_path: None,
             pool: Arc::downgrade(&state),
-            context: goose_ir::GlobalContext::current(),
-            tenant,
-            deadline: goose_vector::QueryDeadline::current(),
-            scan_budget: goose_vector::ScanByteBudget::current(),
+            query,
             func: std::ptr::from_ref(func),
             nested: false,
             worker_node: false,

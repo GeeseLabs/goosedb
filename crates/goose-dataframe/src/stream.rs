@@ -417,7 +417,10 @@ impl PlannedQuery<'_> {
 
     /// Optimizes and physically plans the query immediately, deferring execution startup
     /// (and background producer threads) until the returned stream is first polled.
-    pub(crate) fn prepare_lazy_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
+    pub(crate) fn prepare_lazy_stream(
+        self,
+        register: impl FnOnce(goose_exec::StreamCancelHandle) + Send + 'static,
+    ) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.ctx.enter_context();
         let (exec_config, schema, physical, catalog) =
             self.ctx.with_execution_config(None, |config| {
@@ -438,7 +441,16 @@ impl PlannedQuery<'_> {
             let _context = exec_ctx.enter_context();
             let _deadline = exec_ctx.config.query_deadline.enter();
             let _budget = exec_ctx.config.scan_byte_budget.enter();
-            exec_ctx.execute_physical_stream(&exec_ctx.config, physical, exec_schema, catalog)
+            let stream = exec_ctx.execute_physical_stream(
+                &exec_ctx.config,
+                physical,
+                exec_schema,
+                catalog,
+            )?;
+            if let RecordBatchSource::Pull(local) = &stream.batches {
+                register(local.cancel_handle());
+            }
+            Ok(stream)
         }))
     }
 

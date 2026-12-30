@@ -544,11 +544,9 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-control/src/catalog_refresh.rs", 1),
     ("crates/goose-dataframe/src/ffi.rs", 2),
     ("crates/goose-exec/src/distributed/transport/client.rs", 1),
-    ("crates/goose-exec/src/engine/pull.rs", 1),
-    ("crates/goose-exec/src/memory_pool/reservation.rs", 1),
     ("crates/goose-exec/src/operators/hash_agg/filtered.rs", 1),
     ("crates/goose-exec/src/pool.rs", 7),
-    ("crates/goose-exec/src/pool/credit.rs", 2),
+    ("crates/goose-exec/src/pool/credit.rs", 1),
     ("crates/goose-exec/src/primitives/lane_ir/operators.rs", 2),
     ("crates/goose-exec/src/primitives/span.rs", 1),
     ("crates/goose-format/src/paged/wire_codec.rs", 1),
@@ -581,7 +579,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-vector/src/scan_budget/cpu.rs", 2),
     ("crates/goose-vector/src/serialize.rs", 1),
     ("crates/goose-vector/src/source/spill.rs", 1),
-    ("crates/goose-vector/src/spill_workspace.rs", 1),
     ("crates/goose-vector/src/vector.rs", 1),
 ];
 

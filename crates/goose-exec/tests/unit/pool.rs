@@ -181,12 +181,18 @@ fn scoped_workers_inherit_the_host_scan_budget_and_deadline() {
     let budget = goose_vector::ScanByteBudget::new(Some(64));
     let _deadline = deadline.enter();
     let _scope = budget.enter();
-    MorselThreadPool::global().scope(8, &|_| {
+    let check = || {
         assert!(Arc::ptr_eq(&goose_ir::GlobalContext::current(), &host));
         assert_eq!(goose_vector::QueryDeadline::current(), deadline);
         goose_vector::ScanByteBudget::current().charge(1).unwrap();
-    });
-    assert_eq!(budget.remaining(), Some(56));
+    };
+    MorselThreadPool::global().scope(8, &|_| check());
+    credit::run(2, |_| {
+        check();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(budget.remaining(), Some(54));
 }
 
 use std::panic::AssertUnwindSafe;

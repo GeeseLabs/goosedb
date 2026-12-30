@@ -125,10 +125,6 @@ impl QueryState {
         }
     }
 
-    fn start_pull<T>(&self, pull: impl FnOnce() -> T) -> T {
-        StreamCancelHandle::with_registration(self.cancel.clone(), self.active.clone(), pull)
-    }
-
     pub(super) fn counters(&self) -> ProgressCounters {
         let (splits_total, splits_done, rows_scanned, bytes_scanned) =
             self.scans.progress().unwrap_or_default();
@@ -346,7 +342,7 @@ impl Session {
         };
         for range in prior {
             let (mut stream, _, _) = execute(range, false)?;
-            state.start_pull(|| stream.try_for_each(|batch| batch.map(drop)))?;
+            stream.try_for_each(|batch| batch.map(drop))?;
         }
         let (stream, explain, eager) = execute(last, scoped)?;
         if eager {
@@ -435,7 +431,17 @@ impl Session {
                     plan,
                     sink: None,
                 }
-                .prepare_lazy_stream()?;
+                .prepare_lazy_stream({
+                    let active = state.active.clone();
+                    let cancel = state.cancel.clone();
+                    move |handle| {
+                        *active.lock() = Some(handle.clone());
+                        // Cancellation before publication could only signal the parent.
+                        if cancel.load(Ordering::Acquire) {
+                            handle.request_cancel();
+                        }
+                    }
+                })?;
                 Ok((stream, None, false))
             }
             statement => {
@@ -608,9 +614,7 @@ impl Iterator for QueryStream {
             if self.tracks_progress {
                 self.state.check_running()?;
             }
-            let item = self
-                .state
-                .start_pull(|| self.state.stream.lock().as_mut().and_then(Iterator::next));
+            let item = self.state.stream.lock().as_mut().and_then(Iterator::next);
             // Cancellation or timeout can occur during a blocking pull.
             if self.tracks_progress {
                 self.state.check_running()?;

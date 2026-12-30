@@ -199,17 +199,17 @@ pub fn scope_quanta<S, Init, Step>(
     Step: Fn(usize, S, &QuantumBudget<'_>) -> QuantumStep<S> + Sync,
 {
     let shared = &pool.state;
-    let tenant = goose_ir::TenantTag::current();
+    let query = super::QueryExecutionScope::capture();
     {
         let mut queue = shared.queue.lock();
-        queue.clock.activate(&tenant);
+        queue.clock.activate(&query.tenant);
         shared
             .active
             .store(queue.clock.active_tenants(), Ordering::Relaxed);
     }
     let _active = ActiveTenant {
         shared,
-        tenant: &tenant,
+        tenant: &query.tenant,
     };
     let path = goose_ir::task_path::Fork::detach(num_drivers);
     let branch = path.branch();
@@ -268,7 +268,7 @@ pub fn scope_quanta<S, Init, Step>(
             let state = states[driver].take();
             let budget = QuantumBudget {
                 shared,
-                tenant: &tenant,
+                tenant: &query.tenant,
                 // Simulated quanta are measured in logical units, never in host time.
                 start: fastant::Instant::ZERO,
                 external: false,
@@ -277,7 +277,7 @@ pub fn scope_quanta<S, Init, Step>(
                 sim: Some(&quantum),
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
-                with_driver(shared, &tenant, pipeline, driver, || {
+                with_driver(shared, &query, pipeline, driver, || {
                     branch.run(driver, || {
                         step(driver, state.unwrap_or_else(|| init(driver)), &budget)
                     })
@@ -289,7 +289,7 @@ pub fn scope_quanta<S, Init, Step>(
                 runtime.advance_by(runtime.unit_ns());
             }
             let cost = units.max(1).saturating_mul(runtime.unit_ns());
-            shared.queue.lock().clock.charge(&tenant, cost.max(1));
+            shared.queue.lock().clock.charge(&query.tenant, cost.max(1));
             phases[driver] = match result {
                 Ok(QuantumStep::Continue(next)) => {
                     states[driver] = Some(next);
