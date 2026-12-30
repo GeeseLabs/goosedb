@@ -52,6 +52,7 @@ use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::TableSource;
@@ -910,6 +911,81 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
     let ctx = ExecutionContext::local(&cfg, &catalog);
     let err = execute_physical_plan(&oom_plan, &ctx).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+}
+
+#[test]
+fn compacted_projection_stays_within_its_output_reservation() {
+    // A sparse first surviving tile can be followed by full ones.
+    let n = 200usize;
+    let schema = Schema::from_fields([Field::new("x", DataType::Int64, false)]);
+    let data = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(n, |i| i as i64),
+            nulls: None,
+        })],
+    )
+    .unwrap();
+    let source: Arc<dyn TableSource> =
+        Arc::new(MemoryTableSource::new("t", schema.clone(), vec![data]));
+    let x = col_ref(schema.field(0));
+    let budget = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
+        + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+    for (first, end, limit) in [
+        (0, n, budget),
+        (48, n, budget),
+        (63, n, budget),
+        (64, n, budget),
+        (127, n, budget),
+        (135, n, budget),
+        (199, n, budget),
+        // A single early survivor leaves a large backing allocation. Allow
+        // and deny the extra reservation for a compact copy.
+        (0, 1, budget * 2),
+        (0, 1, budget),
+    ] {
+        let plan = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("t", schema.clone()),
+                }),
+                predicate: x
+                    .clone()
+                    .gt(lit(first as i64 - 1))
+                    .and(x.clone().lt(lit(end as i64))),
+            }),
+            exprs: vec![x.clone().add(lit(1i64))],
+            schema: Schema::from_fields([Field::new("next", DataType::Int64, false)]),
+        };
+        let pool = goose_exec::MemoryPool::new(limit);
+        let scope = EvalMemoryScope::enter(pool.clone());
+        let (out, _) = run_physical(Arc::clone(&source), &plan, 1, n, true);
+        drop(scope);
+        assert_eq!(pool.reserved_bytes(), 0);
+        let mut retained = 0;
+        let mut expected = first;
+        for batch in out {
+            batch
+                .column(0)
+                .visit_allocations(&mut |_, bytes| retained += bytes);
+            for row in batch.active_indices() {
+                expected += 1;
+                assert_eq!(batch.column(0).get_scalar(row), V::Int64(expected as i64));
+            }
+        }
+        assert_eq!(expected, end);
+        if limit > budget {
+            assert_eq!(
+                retained,
+                MutableBuffer::<i64>::allocation_bytes_for_capacity(1)
+            );
+        }
+        assert!(
+            retained <= pool.peak_bytes(),
+            "first={first}, retained={retained}, peak={}",
+            pool.peak_bytes()
+        );
+    }
 }
 
 #[test]

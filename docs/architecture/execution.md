@@ -54,6 +54,10 @@ GooseDB eliminates scan long tails via cooperative **tail work stealing**: when 
 
 The CPU backend evaluates up to 64 rows at a time. Each register carries a validity mask. A separate active mask tracks the rows that still participate. For `SELECT x + 1 AS a, x + 1 AS b`, the two outputs share one computed column and its validity bitmap. Standalone projection retains the input row positions. A fused filter and projection can pack surviving rows directly into the output. Unsupported projection expressions use their original bound nodes on those same rows.
 
+In `SELECT (x + y) * 2, (x + y) + 3`, the sum can stay in one register. Adding `x + y` to the output requires a full column for the sum. The `lane_ir` benchmarks exercise both projections with identical input data so you can measure the cost of that column.
+
+For fully active batches of at least 4,096 rows, a standalone projection can use whole-column kernels if the referenced inputs are flat and all expressions use only `BIGINT` columns, literals, addition, subtraction and multiplication. Every arithmetic result must be an output. Under those conditions the kernels can write straight into the final columns. If allocation tracking pushes this evaluation over budget, the executor releases its reservations and tries the lane program once.
+
 The aggregate driver advances its input cursor only after accepting a tile. On a handoff it transfers the accumulated prefix and feeds only the unconsumed rows to the ordinary operators. Before migrating existing groups, the driver checks the pending expressions in batch order. This prevents a migration failure from hiding a SQL error even when the handoff began with a rejected input layout or a memory limit. Each physical filter keeps its own row counts.
 
 ### Hash Aggregation (`AggHashTable<K>`)

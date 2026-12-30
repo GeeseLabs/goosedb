@@ -44,12 +44,10 @@ use crate::primitives::lane_ir::FilterCounts;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileSlice;
-use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::lane_ir::eval_tile_masked;
 use crate::primitives::lane_ir::operators::KeptIndicesBuf;
 use crate::primitives::lane_ir::operators::LaneMaterializer;
 use crate::primitives::lane_ir::operators::LaneProjection;
-use crate::primitives::lane_ir::operators::initial_lane_cap;
 use crate::primitives::lane_ir::operators::lane_output_est_bytes;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
@@ -245,7 +243,6 @@ impl FusedFilterProjectOp {
         };
 
         let max_kept = in_rows;
-        let max_words = max_kept.div_ceil(64);
         let est_bytes = if self.need_kept_indices {
             max_kept.saturating_mul(size_of::<u32>())
         } else {
@@ -270,160 +267,88 @@ impl FusedFilterProjectOp {
 
         let had_error = with_lane_regs(num_regs, |regs| {
             let mut lane_buf = [0u8; TILE_LANES];
-            if let Some(sel_indices) = view.sel_slice() {
-                let active_n = sel_indices.len();
-                let mut base = 0usize;
-                while base < active_n {
-                    let tile_len = (active_n - base).min(TILE_LANES);
-                    // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
-                    let out = unsafe {
-                        eval_tile(
-                            program,
-                            view.cols_slice(),
-                            &mut [],
-                            Some(sel_indices),
-                            base,
+            let sel = view.sel_slice();
+            let rows = view.active_len() as usize;
+            for base in (0..rows).step_by(TILE_LANES) {
+                let tile_len = (rows - base).min(TILE_LANES);
+                let full_mask = tile_mask_for_len(tile_len);
+                let init_mask =
+                    dense_sel_bm.map_or(full_mask, |bm| bm.get_word(base / TILE_LANES) & full_mask);
+                if init_mask == 0 {
+                    continue;
+                }
+                // SAFETY: The view borrows the input and its selection for this loop.
+                // The tile stays within either the selected indices or the dense row range.
+                let out = unsafe {
+                    eval_tile_masked(
+                        program,
+                        view.cols_slice(),
+                        &mut [],
+                        TileSlice {
+                            sel,
+                            base_idx: base,
                             tile_len,
-                            regs,
-                        )
+                            active_mask: init_mask,
+                        },
+                        regs,
+                    )
+                };
+                if out.error_mask != 0 {
+                    return true;
+                }
+                counts.record(regs, init_mask);
+                let mask = out.active_mask;
+                if mask == 0 {
+                    continue;
+                }
+                if lane_outputs.is_empty() && sel.is_none() {
+                    kept_rows += if let Some(kb) = kept_buf.as_mut() {
+                        compact_tile_mask(mask, base as u32, tile_len, &mut kb.0, kept_rows)
+                    } else {
+                        mask.count_ones() as usize
                     };
-                    if out.error_mask != 0 {
-                        return true;
+                    continue;
+                }
+                let full = mask == u64::MAX;
+                let cnt = if full {
+                    TILE_LANES
+                } else {
+                    decode_mask_lanes(mask, &mut lane_buf)
+                };
+                let lanes = (!full).then_some(&lane_buf[..cnt]);
+                if !lane_outputs.is_empty() {
+                    let bufs = mats.get_or_insert_with(|| {
+                        // Allocate once, on the first surviving tile. Growing geometrically
+                        // could exceed the reservation while both buffers are live.
+                        let remaining = rows - base - tile_len;
+                        self.projection.materializers(max_kept.min(cnt + remaining))
+                    });
+                    for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
+                        mat.append_tile(kept_rows, mask, lanes, regs, spec.reg.0 as usize);
                     }
-                    counts.record(regs, tile_mask_for_len(tile_len));
-                    let mask = out.active_mask;
-                    if mask != 0 {
-                        let full_64 = mask == u64::MAX && tile_len == TILE_LANES;
-                        let cnt = if full_64 {
-                            TILE_LANES
-                        } else {
-                            decode_mask_lanes(mask, &mut lane_buf)
-                        };
-                        let lanes_opt = (!full_64).then_some(&lane_buf[..cnt]);
-                        if !lane_outputs.is_empty() {
-                            let bufs = mats.get_or_insert_with(|| {
-                                let init_cap = initial_lane_cap(cnt, max_kept);
-                                lane_outputs
-                                    .iter()
-                                    .map(|spec| {
-                                        LaneMaterializer::with_compact_capacity(
-                                            &spec.data_type,
-                                            init_cap,
-                                            max_words,
-                                        )
-                                    })
-                                    .collect()
-                            });
-                            for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
-                                mat.append_compact_tile(
-                                    kept_rows,
-                                    mask,
-                                    lanes_opt,
-                                    regs,
-                                    spec.reg.0 as usize,
-                                );
+                }
+                if let Some(kb) = kept_buf.as_mut() {
+                    let dst = &mut kb.0[kept_rows..kept_rows + cnt];
+                    match (sel, lanes) {
+                        (Some(indices), None) => dst.copy_from_slice(&indices[base..base + cnt]),
+                        (Some(indices), Some(lanes)) => {
+                            for (d, &lane) in dst.iter_mut().zip(lanes) {
+                                *d = indices[base + lane as usize];
                             }
                         }
-                        if let Some(kb) = kept_buf.as_mut() {
-                            let dst = &mut kb.0[kept_rows..kept_rows + cnt];
-                            if full_64 {
-                                dst.copy_from_slice(&sel_indices[base..base + TILE_LANES]);
-                            } else {
-                                for (d, &lane) in dst.iter_mut().zip(&lane_buf[..cnt]) {
-                                    *d = sel_indices[base + lane as usize];
-                                }
+                        (None, None) => {
+                            for (i, d) in dst.iter_mut().enumerate() {
+                                *d = (base + i) as u32;
                             }
                         }
-                        kept_rows += cnt;
-                    }
-                    base += tile_len;
-                }
-            } else {
-                let mut base = 0usize;
-                let mut word_idx = 0usize;
-                while base < num_rows {
-                    let tile_len = (num_rows - base).min(TILE_LANES);
-                    let init_mask = match dense_sel_bm {
-                        Some(bm) => bm.get_word(word_idx) & tile_mask_for_len(tile_len),
-                        None => tile_mask_for_len(tile_len),
-                    };
-                    if init_mask != 0 {
-                        // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
-                        let out = unsafe {
-                            eval_tile_masked(
-                                program,
-                                view.cols_slice(),
-                                &mut [],
-                                TileSlice {
-                                    sel: None,
-                                    base_idx: base,
-                                    tile_len,
-                                    active_mask: init_mask,
-                                },
-                                regs,
-                            )
-                        };
-                        if out.error_mask != 0 {
-                            return true;
-                        }
-                        counts.record(regs, init_mask);
-                        let mask = out.active_mask;
-                        if mask != 0 {
-                            let full_64 = mask == u64::MAX && tile_len == TILE_LANES;
-                            let cnt = if !lane_outputs.is_empty() {
-                                let cnt = if full_64 {
-                                    TILE_LANES
-                                } else {
-                                    decode_mask_lanes(mask, &mut lane_buf)
-                                };
-                                let lanes_opt = (!full_64).then_some(&lane_buf[..cnt]);
-                                let bufs = mats.get_or_insert_with(|| {
-                                    let init_cap = initial_lane_cap(cnt, max_kept);
-                                    lane_outputs
-                                        .iter()
-                                        .map(|spec| {
-                                            LaneMaterializer::with_compact_capacity(
-                                                &spec.data_type,
-                                                init_cap,
-                                                max_words,
-                                            )
-                                        })
-                                        .collect()
-                                });
-                                for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
-                                    mat.append_compact_tile(
-                                        kept_rows,
-                                        mask,
-                                        lanes_opt,
-                                        regs,
-                                        spec.reg.0 as usize,
-                                    );
-                                }
-                                if let Some(kb) = kept_buf.as_mut() {
-                                    let dst = &mut kb.0[kept_rows..kept_rows + cnt];
-                                    let base_u32 = base as u32;
-                                    if full_64 {
-                                        for (i, d) in dst.iter_mut().enumerate() {
-                                            *d = base_u32 + i as u32;
-                                        }
-                                    } else {
-                                        for (d, &lane) in dst.iter_mut().zip(&lane_buf[..cnt]) {
-                                            *d = base_u32 + u32::from(lane);
-                                        }
-                                    }
-                                }
-                                cnt
-                            } else if let Some(kb) = kept_buf.as_mut() {
-                                compact_tile_mask(mask, base as u32, tile_len, &mut kb.0, kept_rows)
-                            } else {
-                                mask.count_ones() as usize
-                            };
-                            kept_rows += cnt;
+                        (None, Some(lanes)) => {
+                            for (d, &lane) in dst.iter_mut().zip(lanes) {
+                                *d = base as u32 + u32::from(lane);
+                            }
                         }
                     }
-                    base += tile_len;
-                    word_idx += 1;
                 }
+                kept_rows += cnt;
             }
             false
         });

@@ -263,11 +263,24 @@ fn repeated_lane_outputs_share_values_and_validity() {
     let catalog = Default::default();
     let ctx = ExecutionContext::local(&cfg, &catalog);
 
-    for (n, stride) in [(63usize, 1), (64, 1), (65, 1), (65, 8)] {
+    for (n, stride, skip_tile) in [
+        (63usize, 1, None),
+        (64, 1, None),
+        (65, 1, None),
+        (65, 8, None),
+        (193, 1, Some(0)),
+        (193, 1, Some(1)),
+        (193, 1, Some(3)),
+        (4095, 1, None),
+        (4096, 1, None),
+        (4097, 1, None),
+        (4096, 1, Some(1)),
+    ] {
+        let active = |i: usize| i.is_multiple_of(stride) && Some(i / 64) != skip_tile;
         // Inactive inputs would overflow if either operator evaluated them.
         let values: Vec<_> = (0..n)
             .map(|i| {
-                if !i.is_multiple_of(stride) {
+                if !active(i) {
                     V::Int64(i64::MAX)
                 } else if i.is_multiple_of(11) {
                     V::Null(DataType::Int64)
@@ -276,16 +289,27 @@ fn repeated_lane_outputs_share_values_and_validity() {
                 }
             })
             .collect();
-        let indices: Vec<_> = (0..n as u32).step_by(stride).collect();
+        let indices: Vec<_> = (0..n).filter(|&i| active(i)).collect();
         let batch = RowVector::new(
             input.clone(),
             vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
-        let selected =
-            batch.with_selection(SelectivityVector::from_sorted_u32_indices(n, &indices));
+        if skip_tile.is_some() {
+            assert_eq!(
+                project.process(batch.clone()).unwrap_err().code,
+                ErrorCode::Overflow
+            );
+        }
+        let selected = batch.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
+            &(0..n).map(active).collect::<Vec<_>>(),
+        )));
+        let direct = eval_lane_outputs(&project, &selected)
+            .expect("masked arithmetic should stay in the lane program")
+            .unwrap();
         let standalone = project.process(selected).unwrap();
-        assert!(standalone.active_indices().eq((0..n).step_by(stride)));
+        assert_eq!(standalone.num_rows, n);
+        assert!(standalone.active_indices().eq(indices.iter().copied()));
 
         let plan = PhysicalPlan::Project {
             input: Box::new(PhysicalPlan::Filter {
@@ -299,19 +323,25 @@ fn repeated_lane_outputs_share_values_and_validity() {
             schema: output.clone(),
         };
         let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
-        assert_eq!(batches.len(), 1);
-        for out in [&standalone, &batches[0]] {
-            assert_eq!(out.active_rows(), indices.len());
-            for (row, value) in out.active_indices().zip(values.iter().step_by(stride)) {
-                let expected = [1, 2, 1].map(|scale| match value {
-                    V::Int64(v) => V::Int64((v + 1) * scale),
-                    _ => V::Null(DataType::Int64),
-                });
-                assert_eq!(out.get_row(row), expected);
-            }
+        for out in std::iter::once(&standalone).chain(&batches) {
             let first = out.column(0).storage_identity().unwrap();
             assert_eq!(out.column(2).storage_identity(), Some(first));
         }
+        let mut filtered = batches
+            .iter()
+            .flat_map(|b| b.active_indices().map(move |r| b.get_row(r)));
+        for i in indices {
+            let expected = [1, 2, 1].map(|scale| match &values[i] {
+                V::Int64(v) => V::Int64((v + 1) * scale),
+                _ => V::Null(DataType::Int64),
+            });
+            assert_eq!(standalone.get_row(i), expected);
+            assert_eq!(filtered.next().unwrap(), expected);
+            for (col, value) in direct.iter().zip(expected) {
+                assert_eq!(col.get_scalar(i), value);
+            }
+        }
+        assert_eq!(filtered.next(), None);
     }
 }
 
