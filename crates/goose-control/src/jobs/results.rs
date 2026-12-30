@@ -38,7 +38,7 @@ use super::JobRecord;
 use super::JobState;
 use crate::ControlError;
 use crate::QueryExecutionResponse;
-use crate::scalar_to_json;
+use crate::history::scalar_to_wire_json;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageError {
@@ -508,12 +508,9 @@ impl ResultWriter {
 }
 
 pub(crate) fn lossless_value(v: &ScalarValue) -> Value {
-    const SAFE: u64 = (1 << 53) - 1;
     match v {
-        ScalarValue::Int64(n) if n.unsigned_abs() > SAFE => Value::String(n.to_string()),
-        ScalarValue::UInt64(n) if *n > SAFE => Value::String(n.to_string()),
         ScalarValue::Binary(_) => Value::String(v.to_string().trim_start_matches("\\x").to_owned()),
-        v => scalar_to_json(v),
+        v => scalar_to_wire_json(v),
     }
 }
 

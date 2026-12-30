@@ -28,6 +28,45 @@ use goose_exec::ExecutionProfile;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::MetricsSnapshot;
 use goose_exec::ProfileOperatorKind;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+
+#[test]
+fn json_cells_distinguish_nulls_and_preserve_large_integers() {
+    let wire_variant = |json| {
+        scalar_to_wire_json(&ScalarValue::Variant(
+            goose_ir::variant::parse_json(json).unwrap(),
+        ))
+    };
+    assert!(scalar_to_wire_json(&ScalarValue::Null(DataType::Variant)).is_null());
+    assert_eq!(wire_variant("null"), "null");
+    assert_eq!(wire_variant(r#""null""#), r#""null""#);
+    assert_eq!(
+        scalar_to_wire_json(&ScalarValue::Int64(i64::MIN)),
+        i64::MIN.to_string()
+    );
+    assert_eq!(
+        scalar_to_wire_json(&ScalarValue::UInt64(u64::MAX)),
+        u64::MAX.to_string()
+    );
+    assert_eq!(
+        scalar_to_wire_json(&ScalarValue::Int64((1 << 53) - 1)),
+        (1_i64 << 53) - 1
+    );
+    // Raw `scalar_to_json` stays unquoted for JSONL exports (`COPY ... TO '*.jsonl'`).
+    assert_eq!(
+        scalar_to_json(&ScalarValue::Variant(
+            goose_ir::variant::parse_json(r#""hello""#).unwrap()
+        )),
+        "hello"
+    );
+    assert!(
+        scalar_to_json(&ScalarValue::Variant(
+            goose_ir::variant::parse_json("null").unwrap()
+        ))
+        .is_null()
+    );
+}
 
 #[test]
 fn incomplete_file_counts_survive_exchange_aggregation_and_profile_json() {

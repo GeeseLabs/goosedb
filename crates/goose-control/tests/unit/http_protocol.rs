@@ -70,7 +70,7 @@ async fn declared_body_length_is_not_reserved_before_bytes_arrive() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arrow_and_http_terminators_require_successful_publication() {
     let mut responses = Vec::new();
-    for committed in [false, true] {
+    for (chunked, committed) in [(false, false), (true, false), (true, true)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap());
         let (client, server) = tokio::join!(client, listener.accept());
@@ -79,10 +79,11 @@ async fn arrow_and_http_terminators_require_successful_publication() {
         let stream = Arc::new(LiveArrow::new(Arc::default()));
         let producer = stream.clone();
         let worker = std::thread::spawn(move || {
-            producer
-                .start_empty(&goose_ir::Schema::new(vec![]))
-                .unwrap();
-            producer.finish_encoder().unwrap();
+            let started = producer.start_empty(&goose_ir::Schema::new(vec![]));
+            if chunked {
+                started.unwrap();
+                producer.finish_encoder().unwrap();
+            }
             producer.publish(committed);
         });
         stream.wait(Duration::from_secs(5)).await;
@@ -93,15 +94,20 @@ async fn arrow_and_http_terminators_require_successful_publication() {
         out.stream = Some(body);
         out.live = Some(guard);
         assert_eq!(
-            write_http_response(&mut server, out, false, true)
+            write_http_response(&mut server, out, false, chunked)
                 .await
                 .is_ok(),
-            committed
+            !chunked || committed
         );
         drop(server);
         worker.join().unwrap();
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes).await.unwrap();
+        if !chunked {
+            assert!(bytes.starts_with(b"HTTP/1.1 400 "));
+            assert!(String::from_utf8_lossy(&bytes).contains("stream_unsupported"));
+            continue;
+        }
         assert!(bytes.starts_with(b"HTTP/1.1 200 OK"));
         responses.push(bytes);
     }

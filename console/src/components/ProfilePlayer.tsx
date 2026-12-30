@@ -45,8 +45,8 @@ import { HighlightedSql, PlansTabs, ProfileDag, RboTraceView } from "./ProfileDa
 type PlayerTab = "flow" | "dag" | "timeline" | "plans" | "diff";
 
 export interface ProfilePlayerProps {
-  /** Initial profile document (e.g. opened from a live Job in Console). */
-  initialProfile?: ParsedProfile | null;
+  /** Job opened from the Console, shown immediately while the full profile loads. */
+  initialJob?: JobRecord | null;
   /** Raw text embedded in an offline HTML capture (`<script id="goose-profile">`). */
   initialRawText?: string | null;
   /** Recent Console jobs for quick one-click loading when connected. */
@@ -548,14 +548,14 @@ function FlowReplayView({
 }
 
 export function ProfilePlayer({
-  initialProfile = null,
+  initialJob = null,
   initialRawText = null,
   recentJobs = [],
   onLoadJob,
   standalone = false,
 }: ProfilePlayerProps) {
   const [profile, setProfile] = useState<ParsedProfile | null>(() => {
-    if (initialProfile) return initialProfile;
+    if (initialJob) return fromJobRecord(initialJob, false);
     if (initialRawText) {
       try {
         return parseProfileText(initialRawText);
@@ -572,23 +572,22 @@ export function ProfilePlayer({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const loadGeneration = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const compareInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (initialProfile) {
-      setProfile(initialProfile);
-      setTab(defaultTabFor(initialProfile));
-      setSelectedOp(null);
-      setError(null);
-    }
-  }, [initialProfile]);
+    if (initialJob) void handlePickJob(initialJob);
+    return () => { loadGeneration.current++; };
+  }, [initialJob]);
 
-  async function handleFile(file: File, asCompare = false) {
+  async function loadProfile(load: () => Promise<ParsedProfile | null> | ParsedProfile | null, asCompare = false) {
+    const generation = ++loadGeneration.current;
     setError(null);
     setLoading(true);
     try {
-      const parsed = await readProfileFile(file);
+      const parsed = await load();
+      if (generation !== loadGeneration.current || !parsed) return;
       if (asCompare) {
         setCompareProfile(parsed);
         setTab("diff");
@@ -599,28 +598,20 @@ export function ProfilePlayer({
         setTab(defaultTabFor(parsed));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to parse profile file");
+      if (generation === loadGeneration.current) {
+        setError(err instanceof Error ? err.message : "Failed to load profile");
+      }
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }
 
-  async function handlePickJob(job: JobRecord) {
-    setError(null);
-    setLoading(true);
-    try {
-      const loaded = onLoadJob ? await onLoadJob(job) : fromJobRecord(job, false);
-      if (loaded) {
-        setProfile(loaded);
-        setCompareProfile(null);
-        setSelectedOp(null);
-        setTab(defaultTabFor(loaded));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load job profile");
-    } finally {
-      setLoading(false);
-    }
+  function handleFile(file: File, asCompare = false) {
+    return loadProfile(() => readProfileFile(file), asCompare);
+  }
+
+  function handlePickJob(job: JobRecord) {
+    return loadProfile(() => onLoadJob ? onLoadJob(job) : fromJobRecord(job, false));
   }
 
   const diff = useMemo(
@@ -793,6 +784,8 @@ export function ProfilePlayer({
                 className="soft-btn !h-7 !px-2 !text-[12px]"
                 title="Close current profile"
                 onClick={() => {
+                  loadGeneration.current++;
+                  setLoading(false);
                   setProfile(null);
                   setCompareProfile(null);
                   setError(null);

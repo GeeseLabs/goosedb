@@ -211,7 +211,7 @@ function ordinary(value: unknown): unknown {
 function decodeRow(line: string, types: Map<string, string>): Row {
   // The parse context supplies the original token, including digits outside Number's range.
   const obj = JSON.parse(line, (_k: string, value: unknown, ctx?: {source?: string}) =>
-    typeof value === "number" ? new Numeric(ctx!.source!) : value);
+    typeof value === "number" ? new Numeric(ctx?.source ?? (Object.is(value, -0) ? "-0" : String(value))) : value);
   // A bare number line arrives as a Numeric wrapper, which is an object but not a row.
   if (!obj || typeof obj !== "object" || Array.isArray(obj) || obj instanceof Numeric) throw new Error("Invalid NDJSON row");
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => {
@@ -223,6 +223,12 @@ function decodeRow(line: string, types: Map<string, string>): Row {
       // BigInt also accepts "", whitespace and hexadecimal text; only plain integers are results.
       if (!integerText.test(exact)) throw new Error("Invalid integer result");
       return [k, BigInt(exact)];
+    }
+    if (v !== null && (type === "BINARY" || type === "VARBINARY")) {
+      if (typeof v !== "string" || v.length % 2 || /[^0-9a-f]/i.test(v)) throw new Error("Invalid binary result");
+      const bytes = new Uint8Array(v.length / 2);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(v.slice(2 * i, 2 * i + 2), 16);
+      return [k, bytes];
     }
     if ((type === "DOUBLE" || type === "REAL" || type === "FLOAT64" || type === "FLOAT32") && typeof v === "string" && nonFinite.test(v)) return [k, Number(v)];
     if ((type === "TIMESTAMP" || type === "TIMESTAMPTZ") && typeof v === "string") {
@@ -325,6 +331,11 @@ function encodeParams(params?: Record<string, unknown>): Record<string, unknown>
       if (Number.isNaN(value.getTime())) throw new RangeError("Invalid Date parameter");
       out[name] = {type: "TIMESTAMPTZ", value: value.toISOString()};
     } else {
+      const typed = value as TypedParam | null;
+      const integer = typeof typed?.type === "string" && /^(BIGINT|INT64|UINT64)$/i.test(typed.type.trim());
+      const number = integer ? typed.value : value;
+      if (typeof number === "number" && (integer || Number.isInteger(number)) && !Number.isSafeInteger(number))
+        throw new RangeError("Use bigint or a decimal string for integer parameter $" + name);
       out[name] = value;
     }
   }
@@ -586,6 +597,7 @@ export class Client {
         });
       } catch (error) {
         if (!streaming || !isStreamPreflightRejection(error)) throw error;
+        signal?.throwIfAborted();
         streaming = false;
         delete payload.result_mode;
         response = await this.#request("POST", "", {
@@ -823,6 +835,19 @@ export class JobHandle {
   }
 
   async *result(signal?: AbortSignal): AsyncGenerator<Row> {
+    let complete = false;
+    try {
+      yield* this.readRows(signal);
+      complete = true;
+    } finally {
+      if (this.streaming) this.detach();
+      if (this.signal?.aborted || (this.streaming && !complete && !terminal.has(this.state))) {
+        await this.cancel().catch(() => {});
+      }
+    }
+  }
+
+  private async *readRows(signal?: AbortSignal): AsyncGenerator<Row> {
     const effective = this.combineSignals(signal);
     const response = await this.openResultStream(signal);
     if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/x-ndjson") {
@@ -882,7 +907,6 @@ export class JobHandle {
       if (expected != null && received < expected) {
         throw new Error("Truncated NDJSON result: received " + received + " of " + expected + " rows");
       }
-      if (this.streaming) this.detach();
     } catch (error) {
       if (this.streaming && !effective?.aborted) {
         try {
@@ -896,7 +920,6 @@ export class JobHandle {
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
-      if (this.signal?.aborted) await this.cancel().catch(() => {});
     }
   }
 

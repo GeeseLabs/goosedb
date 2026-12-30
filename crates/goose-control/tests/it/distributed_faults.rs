@@ -1256,7 +1256,7 @@ mod http {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn http_1_0_result_stream_is_close_delimited_not_chunked() {
+    async fn http_1_0_result_stream_has_a_content_length() {
         let server = Server::start().await;
         let id = finished_job(&server, "SELECT 42 AS n UNION ALL SELECT 43").await;
         let path = format!("/api/v1/jobs/{id}/results");
@@ -1283,16 +1283,13 @@ mod http {
             head.to_ascii_lowercase().contains("connection: close"),
             "{head}"
         );
-        // The HTTP/1.0 body is exactly the payload: no chunk sizes and no terminator.
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
         let lines: Vec<_> = body.lines().collect();
         assert_eq!(lines.len(), 3, "{body:?}");
         assert!(
             lines[1..].contains(&"42") && lines[1..].contains(&"43"),
             "{body:?}"
         );
-        // An HTTP/1.0 peer asking to keep the connection alive still gets a close-delimited
-        // stream: the server downgrades to `Connection: close` and closes the socket, which
-        // `raw` observes as end of input within its deadline.
         let keep_alive = request("HTTP/1.0").replace("Connection: close", "Connection: keep-alive");
         let response = server.raw(keep_alive.as_bytes()).await;
         assert_eq!(status(&response), 200, "{response}");

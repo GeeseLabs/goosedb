@@ -122,7 +122,7 @@ func TestTypedValuesNullsAndNonFiniteFloats(t *testing.T) {
 	if first["i"] != int64(math.MinInt64) || first["u"] != uint64(0) || !math.IsNaN(float(first["f"])) || !math.IsInf(float(first["g"]), -1) {
 		t.Fatal(first)
 	}
-	if first["d"] != "-0.0000000001" || first["ts"] != "2024-02-29T23:59:59.999999Z" || first["b"] != "00ff" || first["s"] != "é中🪿" {
+	if first["d"] != "-0.0000000001" || first["ts"] != "2024-02-29T23:59:59.999999Z" || !reflect.DeepEqual(first["b"], []byte{0, 255}) || first["s"] != "é中🪿" {
 		t.Fatal(first)
 	}
 	for k, v := range nulls {
@@ -133,7 +133,7 @@ func TestTypedValuesNullsAndNonFiniteFloats(t *testing.T) {
 	if !math.IsInf(float(nulls["g"]), 1) {
 		t.Fatal(nulls["g"])
 	}
-	if last["i"] != int64(9007199254740993) || last["u"] != uint64(math.MaxUint64) || float(last["f"]) != 1.5e300 || last["s"] != "<script>&amp;" {
+	if last["i"] != int64(9007199254740993) || last["u"] != uint64(math.MaxUint64) || float(last["f"]) != 1.5e300 || !reflect.DeepEqual(last["b"], []byte{}) || last["s"] != "<script>&amp;" {
 		t.Fatal(last)
 	}
 }
@@ -885,6 +885,36 @@ func TestWideSchemaFramedAsFirstLine(t *testing.T) {
 	var jobErr *JobError
 	if _, _, err := open(t, "", "RUNNING", "FAILED", -1, WithResultMode("stream")); !errors.As(err, &jobErr) || jobErr.Code != "overflow" {
 		t.Fatalf("expected the job failure, got %v", err)
+	}
+}
+
+func TestEarlyLiveCloseCancelsOnce(t *testing.T) {
+	var deletes atomic.Int32
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			io.WriteString(w, `{"job_id":"job_live","state":"RUNNING","schema":[{"name":"b","data_type":"VARBINARY"}]}`)
+		case http.MethodGet:
+			ndjson("{\"b\":\"00Ff\"}\n{\"b\":null}\n")(w, r)
+		case http.MethodDelete:
+			deletes.Add(1)
+			io.WriteString(w, `{"job_id":"job_live","state":"CANCELLED"}`)
+		}
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows, err := c.QueryStream(ctx, "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() || !reflect.DeepEqual(rows.Row()["b"], []byte{0, 255}) {
+		t.Fatal(rows.Row(), rows.Err())
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rows.job.stop != nil || deletes.Load() != 1 {
+		t.Fatal("expected detached callback and one cancellation")
 	}
 }
 

@@ -119,21 +119,16 @@ function authHeaders(extra?: Record<string, string>, tokenOverride?: string): Re
   return headers;
 }
 
-// For older coordinators, read large IDs from the original JSON token before
-// a rounded number can be displayed or used to target a worker registration.
-function preserveId(key: string, value: unknown, context?: { source?: string }) {
-  if (typeof value === "number" && !Number.isSafeInteger(value) &&
-      /^(attempt|distributed_execution_id|instance_id|generation)$/.test(key)) {
-    return context?.source ?? "ID unavailable";
-  }
-  return value;
-}
-
+// Preserve integer tokens before parsing, including nested result cells and
+// legacy worker IDs in browsers without JSON.parse reviver source support.
 function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
     if (!text) return null;
-    const legacyIds = /"(attempt|distributed_execution_id|instance_id|generation)"\s*:\s*\d{16}/.test(text);
-    const parsed: unknown = JSON.parse(text, legacyIds ? preserveId : undefined);
+    if (/\d{16}/.test(text)) {
+      text = text.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token =>
+        /^-?\d{16,}$/.test(token) && !Number.isSafeInteger(Number(token)) ? '"' + token + '"' : token);
+    }
+    const parsed: unknown = JSON.parse(text);
     return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -568,7 +563,7 @@ export const api = {
       return await fetchMaterializedPage(viewJob, offset, limit, signal);
     } catch (err) {
       // Derived view job may have been evicted while scrolling; re-materialize once.
-      if (err instanceof ApiError && err.status === 410) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) {
         derivedViewCache.delete(resultViewCacheKey(jobId, built));
         const fresh = await materializeResultView(jobId, built, signal);
         return await fetchMaterializedPage(fresh, offset, limit, signal);
@@ -643,7 +638,7 @@ export const api = {
     const built = buildValidatedResultView(schema, view);
     const viewJob = await materializeResultView(jobId, built);
     let res = await fetchExport(viewJob.job_id);
-    if (res.status === 410) {
+    if (res.status === 404 || res.status === 410) {
       derivedViewCache.delete(resultViewCacheKey(jobId, built));
       const fresh = await materializeResultView(jobId, built);
       res = await fetchExport(fresh.job_id);

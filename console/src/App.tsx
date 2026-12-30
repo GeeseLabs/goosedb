@@ -77,6 +77,13 @@ function readInitialRange(): TimeRangeKey {
   return "5m";
 }
 
+function nextTabNumber(tabs: SqlWorksheetTab[]) {
+  return tabs.reduce((next, tab) => {
+    const n = Number(/^tab-(\d+)$/.exec(tab.id)?.[1]);
+    return Number.isSafeInteger(n) ? Math.max(next, n + 1) : next;
+  }, 1);
+}
+
 function readInitialTabs(): SqlWorksheetTab[] {
   try {
     const raw =
@@ -84,6 +91,12 @@ function readInitialTabs(): SqlWorksheetTab[] {
     if (raw) {
       const parsed = JSON.parse(raw) as SqlWorksheetTab[];
       if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((t) => t.id && t.title)) {
+        const seen = new Set<string>();
+        let next = nextTabNumber(parsed);
+        for (const tab of parsed) {
+          if (seen.has(tab.id)) tab.id = "tab-" + next++;
+          seen.add(tab.id);
+        }
         return parsed;
       }
     }
@@ -124,7 +137,7 @@ export function App() {
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
-  const [activeProfile, setActiveProfile] = useState<ParsedProfile | null>(null);
+  const [profileJob, setProfileJob] = useState<JobRecord | null>(null);
   const [jobsNextCursor, setJobsNextCursor] = useState<string | null>(null);
   const [loadingMoreJobs, setLoadingMoreJobs] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -132,10 +145,10 @@ export function App() {
 
   // SQL multi-tab browser scratchpad state (persisted in localStorage)
   const [sqlTabs, setSqlTabs] = useState<SqlWorksheetTab[]>(readInitialTabs);
-  const [activeTabId, setActiveTabId] = useState<string>(() => readInitialTabs()[0].id);
+  const [activeTabId, setActiveTabId] = useState(sqlTabs[0].id);
   const [importedJob, setImportedJob] = useState<JobRecord | null>(null);
   const [importedDockTab, setImportedDockTab] = useState<SqlDockTab | null>(null);
-  const tabSeqRef = useRef(sqlTabs.length + 1);
+  const tabSeqRef = useRef(nextTabNumber(sqlTabs));
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(0);
@@ -377,8 +390,7 @@ export function App() {
 
   function handleOpenJobInPlayer(job: JobRecord) {
     setPage("profile");
-    setActiveProfile(fromJobRecord(job, false));
-    void loadJobIntoProfile(job).then((loaded) => setActiveProfile(loaded));
+    setProfileJob(job);
   }
 
   function handleInspectQueryId(queryId: string) {
@@ -761,7 +773,7 @@ export function App() {
                 )}
                 {page === "profile" && (
                   <ProfilePlayer
-                    initialProfile={activeProfile}
+                    initialJob={profileJob}
                     recentJobs={jobs}
                     onLoadJob={loadJobIntoProfile}
                   />

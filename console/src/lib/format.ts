@@ -308,6 +308,9 @@ export function formatCell(
   dataType?: string,
 ): { text: string; kind: "null" | "bool" | "json" | "num" | "str" } {
   if (val === null || val === undefined) return { text: "NULL", kind: "null" };
+  if (dataType?.toUpperCase() === "VARIANT") {
+    return { text: typeof val === "string" ? val : JSON.stringify(val), kind: "json" };
+  }
   if (typeof val === "boolean") return { text: val ? "true" : "false", kind: "bool" };
   if (typeof val === "number") {
     if (!Number.isFinite(val)) return { text: String(val), kind: "num" };

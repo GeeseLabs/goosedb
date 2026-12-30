@@ -543,6 +543,30 @@ pub fn scalar_to_json(val: &ScalarValue) -> Value {
     }
 }
 
+/// Encodes a scalar for HTTP JSON and console responses: stringifies integers beyond
+/// JavaScript `Number.MAX_SAFE_INTEGER` and keeps JSON `null`/string `Variant` payloads
+/// distinct from SQL `NULL`.
+pub fn scalar_to_wire_json(val: &ScalarValue) -> Value {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    match val {
+        ScalarValue::Int64(v) if v.unsigned_abs() > MAX_SAFE_INTEGER => {
+            Value::String(v.to_string())
+        }
+        ScalarValue::UInt64(v) if *v > MAX_SAFE_INTEGER => Value::String(v.to_string()),
+        ScalarValue::Variant(v) => {
+            let json = v.to_json_string();
+            // Reserve wire null for SQL NULL. Keep JSON string quotes so the
+            // string "null" remains distinct from the JSON null literal.
+            if json == "null" || json.starts_with('"') {
+                Value::String(json)
+            } else {
+                serde_json::from_str(&json).unwrap_or(Value::String(json))
+            }
+        }
+        other => scalar_to_json(other),
+    }
+}
+
 pub fn batches_to_json_rows(
     schema: &Schema,
     batches: &[RowVector],
@@ -561,7 +585,7 @@ pub fn batches_to_json_rows(
                 let row_vals = compacted
                     .get_row(r)
                     .iter()
-                    .map(scalar_to_json)
+                    .map(scalar_to_wire_json)
                     .collect::<Vec<_>>();
                 rows.push(row_vals);
             } else {
