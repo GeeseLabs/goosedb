@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Spill capacity policies, pressure watermarks, reclaimer/fault hooks, and per-query spill
-//! accounting for [`super::governor::SpillGovernor`].
+//! accounting for [`crate::spill::governor::SpillGovernor`].
 
 #[cfg(feature = "test-utils")]
 use std::path::Path;
@@ -31,25 +31,25 @@ use crate::IoError;
 use crate::spill::volume::SpillVolumeSnapshot;
 
 /// Default protected headroom floor on a dedicated scratch volume (`8 GiB`).
-pub(super) const DEFAULT_DEDICATED_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_DEDICATED_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Default protected headroom floor when spill shares `/` (`16 GiB`).
-pub(super) const DEFAULT_ROOT_RESERVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_ROOT_RESERVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Default protected headroom percentage on dedicated scratch volumes (`5%`).
-pub(super) const DEFAULT_DEDICATED_RESERVE_PCT: u64 = 5;
+pub(crate) const DEFAULT_DEDICATED_RESERVE_PCT: u64 = 5;
 /// Default protected headroom percentage when spill shares `/` (`10%`).
-pub(super) const DEFAULT_ROOT_RESERVE_PCT: u64 = 10;
+pub(crate) const DEFAULT_ROOT_RESERVE_PCT: u64 = 10;
 /// Floor for adaptive reserve clamping on constrained development/CI volumes (`64 MiB`).
-pub(super) const ADAPTIVE_MIN_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const ADAPTIVE_MIN_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Default minimum free inodes kept available before rejecting new spill files.
-pub(super) const DEFAULT_MIN_FREE_INODES: u64 = 64;
+pub(crate) const DEFAULT_MIN_FREE_INODES: u64 = 64;
 /// Default interval between cached `fstatfs` volume refreshes.
-pub(super) const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Pressure watermark percentages against usable device headroom.
-pub(super) const GUARDED_PCT: u64 = 75;
-pub(super) const RECLAIM_PCT: u64 = 85;
-pub(super) const OVERFLOW_PCT: u64 = 90;
-pub(super) const RESUME_PCT: u64 = 65;
+pub(crate) const GUARDED_PCT: u64 = 75;
+pub(crate) const RECLAIM_PCT: u64 = 85;
+pub(crate) const OVERFLOW_PCT: u64 = 90;
+pub(crate) const RESUME_PCT: u64 = 65;
 
 /// Hysteresis pressure level for a physical spill device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,8 +106,8 @@ pub trait SpillFaultHook: Send + Sync {
     }
 }
 
-/// Capacity policy enforced by [`super::governor::SpillGovernor`] on each physical filesystem
-/// device.
+/// Capacity policy enforced by [`crate::spill::governor::SpillGovernor`] on each physical
+/// filesystem device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpillCapacityPolicy {
     /// Optional explicit upper bound on spill bytes accounted on a single device.
@@ -231,7 +231,7 @@ const QUERY_STATE_SHEDDING: u8 = 1;
 const QUERY_STATE_FINISHED: u8 = 2;
 
 /// Details of the single victim query selected by
-/// [`super::governor::SpillGovernor::shed_heaviest_victim`].
+/// [`crate::spill::governor::SpillGovernor::shed_heaviest_victim`].
 #[derive(Debug, Clone)]
 pub struct ShedVictim {
     pub query_id: String,
@@ -255,7 +255,7 @@ pub enum ShedOutcome {
 /// Shared per-query spill ledger spanning local and remote runtimes for one query.
 #[derive(Debug)]
 pub struct QuerySpillAccount {
-    pub(super) tenant: goose_ir::TenantTag,
+    pub(crate) tenant: goose_ir::TenantTag,
     query_id: String,
     generation: u64,
     quota_bytes: Option<u64>,
@@ -291,7 +291,7 @@ impl QuerySpillAccount {
         )
     }
 
-    pub(super) fn for_tenant(
+    pub(crate) fn for_tenant(
         tenant: goose_ir::TenantTag,
         query_id: String,
         generation: u64,
@@ -392,7 +392,7 @@ impl QuerySpillAccount {
         Ok(())
     }
 
-    pub(super) fn try_begin_shedding(&self, error: IoError) -> bool {
+    pub(crate) fn try_begin_shedding(&self, error: IoError) -> bool {
         if self
             .state
             .compare_exchange(
@@ -451,7 +451,7 @@ impl QuerySpillAccount {
             .saturating_add(self.cleanup_pending_bytes())
     }
 
-    pub(super) fn try_reserve_quota(&self, bytes: u64) -> exn::Result<(), IoError> {
+    pub(crate) fn try_reserve_quota(&self, bytes: u64) -> exn::Result<(), IoError> {
         self.check_active(self.generation)?;
         // A reservation moving from pending to live must never appear as
         // spare capacity to a concurrent writer on either tier.
@@ -472,7 +472,7 @@ impl QuerySpillAccount {
         Ok(())
     }
 
-    pub(super) fn release_pending(&self, bytes: u64) {
+    pub(crate) fn release_pending(&self, bytes: u64) {
         if bytes != 0 {
             sub_saturating(&self.pending_bytes, bytes);
         }
@@ -509,15 +509,15 @@ impl QuerySpillAccount {
         }
     }
 
-    pub(super) fn commit_local(&self, reserved: u64, written: u64) {
+    pub(crate) fn commit_local(&self, reserved: u64, written: u64) {
         self.commit_tier(SpillTier::Local, reserved, written);
     }
 
-    pub(super) fn release_local_live(&self, bytes: u64, defer_to_cleanup: bool) {
+    pub(crate) fn release_local_live(&self, bytes: u64, defer_to_cleanup: bool) {
         self.release_tier_live(SpillTier::Local, bytes, defer_to_cleanup);
     }
 
-    pub(super) fn clear_cleanup_pending(&self, bytes: u64) {
+    pub(crate) fn clear_cleanup_pending(&self, bytes: u64) {
         if bytes != 0 {
             sub_saturating(&self.cleanup_pending_bytes, bytes);
         }
@@ -554,7 +554,7 @@ impl QuerySpillAccount {
     }
 }
 
-pub(super) fn sub_saturating(counter: &AtomicU64, delta: u64) {
+pub(crate) fn sub_saturating(counter: &AtomicU64, delta: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(delta))
     });

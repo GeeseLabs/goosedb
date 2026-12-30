@@ -25,16 +25,16 @@ use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
 use goose_ir::WriteOriginWire;
 
-use super::S3CasCatalogAdapter;
-use super::build_ident;
-use super::errors::ensure_commit_unknown;
-use super::errors::is_table_not_found;
-use super::map_cas_error;
-use super::schema_to_generic_column_specs;
 use crate::CommitOutcome;
 use crate::IoError;
 use crate::PurgeOutcome;
 use crate::StorageLocation;
+use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use crate::iceberg::s3_cas_catalog::build_ident;
+use crate::iceberg::s3_cas_catalog::errors::ensure_commit_unknown;
+use crate::iceberg::s3_cas_catalog::errors::is_table_not_found;
+use crate::iceberg::s3_cas_catalog::map_cas_error;
+use crate::iceberg::s3_cas_catalog::schema_to_generic_column_specs;
 use crate::location::DatasetInventory;
 
 /// Reserved catalog pointer property recording that the table directory was allocated and is
@@ -288,7 +288,7 @@ impl S3CasCatalogAdapter {
 
     /// Drops an already-loaded generic table revision pinned by its ETag, avoiding a TOCTOU
     /// re-load between pointer inspection and conditional deletion.
-    pub(super) fn drop_loaded_generic_table_with_outcome(
+    pub(crate) fn drop_loaded_generic_table_with_outcome(
         &self,
         loaded: LoadedGenericTable,
         purge: bool,

@@ -29,22 +29,22 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
-use super::account::GUARDED_PCT;
-use super::account::OVERFLOW_PCT;
-pub use super::account::QuerySpillAccount;
-pub use super::account::QuerySpillState;
-use super::account::RECLAIM_PCT;
-use super::account::RESUME_PCT;
-pub use super::account::ReclaimOutcome;
-pub use super::account::ShedOutcome;
-pub use super::account::ShedVictim;
-pub use super::account::SpillCapacityPolicy;
-#[cfg(feature = "test-utils")]
-pub use super::account::SpillFaultHook;
-pub use super::account::SpillPressureState;
-pub use super::account::SpillSpaceReclaimer;
-pub use super::account::SpillTier;
 use crate::IoError;
+use crate::spill::account::GUARDED_PCT;
+use crate::spill::account::OVERFLOW_PCT;
+pub use crate::spill::account::QuerySpillAccount;
+pub use crate::spill::account::QuerySpillState;
+use crate::spill::account::RECLAIM_PCT;
+use crate::spill::account::RESUME_PCT;
+pub use crate::spill::account::ReclaimOutcome;
+pub use crate::spill::account::ShedOutcome;
+pub use crate::spill::account::ShedVictim;
+pub use crate::spill::account::SpillCapacityPolicy;
+#[cfg(feature = "test-utils")]
+pub use crate::spill::account::SpillFaultHook;
+pub use crate::spill::account::SpillPressureState;
+pub use crate::spill::account::SpillSpaceReclaimer;
+pub use crate::spill::account::SpillTier;
 use crate::spill::object::RemoteCleanupQueue;
 use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
@@ -1195,7 +1195,7 @@ pub struct SpillExtentReservation {
 }
 
 impl SpillExtentReservation {
-    pub(super) fn tenant(&self) -> &goose_ir::TenantTag {
+    pub(crate) fn tenant(&self) -> &goose_ir::TenantTag {
         &self.account.tenant
     }
 
