@@ -442,6 +442,50 @@ impl LaneLowerer {
         })
     }
 
+    /// Lower `x FILTER (WHERE p)` as `CASE WHEN p THEN x END`. Only direct
+    /// columns can be read eagerly here. A fallible argument needs a guard.
+    pub(in crate::primitives) fn lower_filtered_column(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        arg: usize,
+        predicate: usize,
+    ) -> Option<Reg> {
+        for (id, ty) in [(arg, DataType::Int64), (predicate, DataType::Boolean)] {
+            let node = region.block.nodes.get(id)?;
+            if !matches!(node.op.as_ref(), Op::Column(_)) || node.output_type != ty {
+                return None;
+            }
+        }
+        let cond = self.lower_node(region, predicate)?.reg;
+        let value = self.lower_node(region, arg)?;
+        let null = self.emit_null(value.lane_ty)?;
+        self.emit_select(cond, value.reg, null, value.lane_ty)
+    }
+
+    fn emit_null(&mut self, ty: LaneType) -> Option<Reg> {
+        let dst = self.alloc_reg(ty)?;
+        self.emit(LaneInst::ConstNull { dst, ty });
+        Some(dst)
+    }
+
+    fn emit_select(
+        &mut self,
+        cond: Reg,
+        then_val: Reg,
+        else_val: Reg,
+        ty: LaneType,
+    ) -> Option<Reg> {
+        let dst = self.alloc_reg(ty)?;
+        self.emit(LaneInst::Select {
+            dst,
+            cond,
+            then_val,
+            else_val,
+            ty,
+        });
+        Some(dst)
+    }
+
     /// Lower only nodes reachable from demanded outputs. A register is reusable
     /// by node ID in this block, including when two names reference the same slot.
     #[stacksafe::stacksafe]
@@ -617,33 +661,18 @@ impl LaneLowerer {
                         let ev = self.lower_single(e)?;
                         self.coerce_val(&ev, out_dt)?
                     }
-                    None => {
-                        let dst = self.alloc_reg(target_lane)?;
-                        self.emit(LaneInst::ConstNull {
-                            dst,
-                            ty: target_lane,
-                        });
-                        LoweredVal {
-                            reg: dst,
-                            lane_ty: target_lane,
-                            data_type: out_dt.clone(),
-                        }
-                    }
+                    None => LoweredVal {
+                        reg: self.emit_null(target_lane)?,
+                        lane_ty: target_lane,
+                        data_type: out_dt.clone(),
+                    },
                 };
                 for _ in 0..pushed_not_true {
                     self.pop_mask();
                 }
                 for (cond_reg, then_reg) in branches.into_iter().rev() {
-                    let dst = self.alloc_reg(target_lane)?;
-                    self.emit(LaneInst::Select {
-                        dst,
-                        cond: cond_reg,
-                        then_val: then_reg,
-                        else_val: acc.reg,
-                        ty: target_lane,
-                    });
                     acc = LoweredVal {
-                        reg: dst,
+                        reg: self.emit_select(cond_reg, then_reg, acc.reg, target_lane)?,
                         lane_ty: target_lane,
                         data_type: out_dt.clone(),
                     };
@@ -663,10 +692,8 @@ impl LaneLowerer {
     fn lower_literal(&mut self, sv: &ScalarValue, dt: &DataType) -> Option<LoweredVal> {
         if sv.is_null() {
             let lane_ty = Self::lane_type_of(dt)?;
-            let dst = self.alloc_reg(lane_ty)?;
-            self.emit(LaneInst::ConstNull { dst, ty: lane_ty });
             return Some(LoweredVal {
-                reg: dst,
+                reg: self.emit_null(lane_ty)?,
                 lane_ty,
                 data_type: dt.clone(),
             });

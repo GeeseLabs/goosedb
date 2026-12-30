@@ -16,6 +16,8 @@
 //! Aggregate`) into `goose-exec`, preserving `MemoryPool`, `SpillArbiter`, and
 //! `ExecutionProfile` contracts with seamless fallback to `HashAggExec`.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use goose_ir::DataType;
@@ -153,8 +155,8 @@ impl FusedAggPlan {
             }
         }
 
-        // Keys and arguments see the same active rows. Bind them together so
-        // their shared arithmetic has one definition and one checked type.
+        // Bind keys, arguments and per-aggregate filters in a common row domain.
+        // A FILTER changes one argument's validity, never the pipeline's active rows.
         let combined;
         let bound = if agg_exec
             .agg_specs
@@ -168,7 +170,7 @@ impl FusedAggPlan {
             let args = agg_exec
                 .agg_specs
                 .iter()
-                .filter_map(|spec| spec.arg_expr.as_ref());
+                .flat_map(|spec| spec.arg_expr.iter().chain(&spec.filter_expr));
             let expressions = agg_exec
                 .group_exprs
                 .iter()
@@ -217,13 +219,26 @@ impl FusedAggPlan {
         };
 
         let mut arguments = arguments.iter();
+        let mut filtered = HashMap::new();
         let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
         for (spec, prim) in agg_exec.agg_specs.iter().zip(&prim_specs) {
             if spec.arg_expr.is_none() {
                 agg_arg_regs.push(None);
                 continue;
             }
-            let mut val = lowerer.lower_node(&mut region, *arguments.next()?)?;
+            let arg = *arguments.next()?;
+            if spec.filter_expr.is_some() {
+                let predicate = *arguments.next()?;
+                let reg = match filtered.entry((arg, predicate)) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        *entry.insert(lowerer.lower_filtered_column(&mut region, arg, predicate)?)
+                    }
+                };
+                agg_arg_regs.push(Some(reg));
+                continue;
+            }
+            let mut val = lowerer.lower_node(&mut region, arg)?;
             if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
                 val = lowerer.coerce_val(&val, &DataType::Float64)?;
             }

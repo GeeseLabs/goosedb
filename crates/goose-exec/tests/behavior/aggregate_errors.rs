@@ -40,16 +40,22 @@ use crate::rows::make_batch;
 
 #[test]
 fn fused_aggregate_preserves_batch_error_order() {
-    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let schema = Schema::from_fields([
+        Field::new("x", DataType::Int64, false),
+        Field::nullable("keep", DataType::Boolean),
+    ]);
     let x = col_ref(schema.field(0));
-    let quotient = binary(x.clone() + lit(1_i64), BinaryOp::IntDiv, x.clone());
+    let quotient = sum(binary(x.clone() + lit(1_i64), BinaryOp::IntDiv, x.clone()));
 
     let check =
-        |arg: &Expr, zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
+        |agg: &Expr, zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
             let mut values = vec![ScalarValue::Int64(1); zero.max(max) + 1];
             values[zero] = ScalarValue::Int64(0);
             values[max] = ScalarValue::Int64(i64::MAX);
-            let batch = make_batch(&schema, vec![values]);
+            let mut keep = vec![ScalarValue::Boolean(true); values.len()];
+            keep[zero] = ScalarValue::Null(DataType::Boolean);
+            keep[max] = ScalarValue::Boolean(false);
+            let batch = make_batch(&schema, vec![values, keep]);
             let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
             let tables =
                 HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
@@ -62,12 +68,11 @@ fn fused_aggregate_preserves_batch_error_order() {
                     predicate,
                 };
             }
-            let agg = sum(arg.clone());
             let output = Field::new("s", agg.get_type(), true);
             let plan = PhysicalPlan::HashAgg {
                 input: Box::new(input),
                 group_exprs: vec![],
-                aggr_exprs: vec![agg],
+                aggr_exprs: vec![agg.clone()],
                 default_groups: vec![],
                 default_key_positions: vec![],
                 mode: HashAggMode::Single,
@@ -111,7 +116,7 @@ fn fused_aggregate_preserves_batch_error_order() {
     // The accumulated prefix would overflow UInt64 on migration. The remaining
     // filter must report division by zero before that state is serialized.
     check(
-        &lit(ScalarValue::UInt64(u64::MAX)),
+        &sum(lit(ScalarValue::UInt64(u64::MAX))),
         64,
         0,
         129,
@@ -123,9 +128,27 @@ fn fused_aggregate_preserves_batch_error_order() {
         0,
         64,
         129,
-        Some(x.eq(lit(1_i64))),
+        Some(x.clone().eq(lit(1_i64))),
         Ok(ScalarValue::Int64(126)),
     );
+
+    // Aggregate FILTER must hide both faults, including a NULL predicate at zero.
+    // A direct column may use a register. The fallible quotient needs a guard.
+    for (mut agg, expected) in [(sum(x), 63), (quotient, 126)] {
+        let Expr::Aggregate { filter, .. } = &mut agg else {
+            unreachable!()
+        };
+        *filter = Some(Box::new(col_ref(schema.field(1))));
+        check(&agg, 0, 64, 129, None, Ok(ScalarValue::Int64(expected)));
+        check(
+            &agg,
+            0,
+            1,
+            129,
+            None,
+            Ok(ScalarValue::Null(DataType::Int64)),
+        );
+    }
 }
 
 #[test]
