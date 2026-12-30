@@ -37,6 +37,7 @@ use super::lock::lock_sink_target;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::StorageLocation;
+use crate::iceberg::s3_cas_catalog::CatalogTablePointer;
 use crate::iceberg::s3_cas_catalog::LoadedGenericTable;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::is_remote_uri;
@@ -188,11 +189,13 @@ impl GenericCatalogSink<'_> {
 
         let remote = is_remote_uri(next);
         // Only directories that BOTH carry the persisted catalog-managed ownership property AND
-        // pass strict catalog-owned path checks belong exclusively to this table and may be
-        // deleted after the pointer moves. Registered or explicit LOCATION paths stay untouched.
+        // pass strict catalog-owned path checks AND are not referenced by any other table pointer
+        // in this catalog belong exclusively to this table and may be deleted after the pointer
+        // moves. Registered, shared, or explicit LOCATION paths stay untouched.
         let owned = crate::iceberg::s3_cas_catalog::pointer_has_managed_location(
             &current.pointer.properties,
-        ) && catalog_owned_location(cas, old.as_str()).is_some();
+        ) && catalog_owned_location(cas, old.as_str()).is_some()
+            && self.location_exclusively_owned(&old);
         if !remote {
             catalog.check_no_local_symlinks(next)?;
         }
@@ -251,12 +254,13 @@ impl GenericCatalogSink<'_> {
             declared: None,
             staged_layouts: &[],
         };
-        let written = super::publish_dataset(&staged, next, self.schema, files, rules)
-            .and_then(|summary| self.remove_strays(next, run_id, &summary).map(|()| summary));
-        let run_outputs = written
+        let published = super::publish_dataset(&staged, next, self.schema, files, rules);
+        let run_outputs = published
             .as_ref()
             .ok()
             .map(|summary| (summary.target_path.clone(), output_keys(summary)));
+        let written = published
+            .and_then(|summary| self.remove_strays(next, run_id, &summary).map(|()| summary));
         let outcome = match written {
             Ok(summary) => if cas.is_dml_write {
                 catalog.repoint_generic_table_outcome(&current, next, &config.write_origin)
@@ -278,7 +282,10 @@ impl GenericCatalogSink<'_> {
         };
         match &outcome {
             CommitOutcome::Committed(_) => {
+                // Re-check exclusive ownership after CAS so a concurrent `REGISTER TABLE` sharing
+                // `old` never loses its underlying files when this table advances to `next`.
                 if let Some(old_inventory) = old_inventory
+                    && self.location_exclusively_owned(&old)
                     && let Err(error) = old_inventory.delete(&config.credentials)
                 {
                     log::warn!("Failed to remove a replaced table version: {error}");
@@ -296,21 +303,57 @@ impl GenericCatalogSink<'_> {
                     self.remove_published_files(next, target_path, outputs, false);
                 } else if remote {
                     super::sweep_uncommitted_remote_run_objects(config, run_id, &BTreeSet::new());
-                } else if let Err(error) =
-                    DatasetInventory::validate(next, config.format.as_str(), &config.credentials)
-                        .and_then(|files| files.delete(&config.credentials))
-                {
-                    log::warn!("Failed to remove an unpublished table version: {error}");
                 }
+                // On local publication failure before verified `run_outputs` exist, rely on
+                // staging cleanup rather than re-listing `next`, which could delete a concurrent
+                // dataset.
             }
             CommitOutcome::Unknown(_) => self.retain(next, Some(run_id)),
         }
         Ok(outcome)
     }
 
-    /// A failed attempt of this run may have left objects in the new `-v-<run_id>` directory.
-    /// They would become table rows once the pointer names the directory. Any pre-existing object
-    /// that does not belong to `run_id` fails closed instead of being deleted.
+    /// Returns `true` only when no other catalog table pointer references `location` (or a nested
+    /// or enclosing path). Fails closed (`false`) if catalog enumeration or pointer loading fails.
+    fn location_exclusively_owned(&self, location: &StorageLocation) -> bool {
+        let Ok(tables) = self.catalog.list_all_tables() else {
+            return false;
+        };
+        let unique: BTreeSet<(Vec<String>, String)> = tables.into_iter().collect();
+        for (namespace, name) in unique {
+            if namespace == self.cas.namespace && name == self.cas.name {
+                continue;
+            }
+            let Ok(pointer) = self.catalog.load_table_pointer(&namespace, &name) else {
+                return false;
+            };
+            let Some((_, pointer)) = pointer else {
+                continue;
+            };
+            let other = match &pointer {
+                CatalogTablePointer::Generic(ptr) => ptr.location.as_str(),
+                CatalogTablePointer::Iceberg(ptr) => ptr.metadata_location.as_str(),
+            };
+            if crate::same_storage_location(other, location.as_str()) {
+                return false;
+            }
+            let Ok(other_loc) = StorageLocation::parse(other) else {
+                return false;
+            };
+            if other_loc == *location
+                || other_loc.relative_to(location).is_some()
+                || location.relative_to(&other_loc).is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies that every expected output of this run is present in the new `-v-<run_id>`
+    /// directory before CAS, and removes any leftover objects from earlier failed attempts of this
+    /// run. Any missing expected output or pre-existing object that does not belong to `run_id`
+    /// fails closed before the pointer moves.
     fn remove_strays(
         &self,
         next: &str,
@@ -320,12 +363,19 @@ impl GenericCatalogSink<'_> {
         if !is_remote_uri(next) || !next.ends_with(&format!("-v-{run_id}")) {
             return Ok(());
         }
-        let strays = DatasetInventory::validate(
+        let expected = output_keys(summary);
+        let inventory = DatasetInventory::validate(
             next,
             self.config.format.as_str(),
             &self.config.credentials,
-        )?
-        .without(&output_keys(summary));
+        )?;
+        let listed: BTreeSet<&str> = inventory.files().iter().map(String::as_str).collect();
+        if expected.iter().any(|key| !listed.contains(key.as_str())) {
+            exn::bail!(
+                self.conflict("is missing expected output files in the new version directory")
+            );
+        }
+        let strays = inventory.without(&expected);
         if strays.files().is_empty() {
             return Ok(());
         }
@@ -400,8 +450,14 @@ impl GenericCatalogSink<'_> {
                 ),
             }
         } else {
-            let managed_location =
-                !config.explicit_location && catalog_owned_location(cas, target).is_some();
+            // Preserve absent managed ownership when reusing an existing location (for example,
+            // an implicit same-format `CREATE OR REPLACE` on a registered or explicit-location
+            // UUID-shaped directory).
+            let managed_location = !config.explicit_location
+                && catalog_owned_location(cas, target).is_some()
+                && cas.base.as_ref().is_none_or(|base| {
+                    crate::iceberg::s3_cas_catalog::pointer_has_managed_location(&base.properties)
+                });
             catalog.publish_generic_sink_outcome(
                 cas,
                 config.format.as_str(),
@@ -433,6 +489,11 @@ impl GenericCatalogSink<'_> {
                 };
                 if !custom && created_files {
                     self.remove_outputs(&summary, single_file);
+                } else if !custom && remote {
+                    // An in-place overwrite already replaced existing files in `target`; retain
+                    // the newly published outputs so abort cleanup cannot wipe a concurrently
+                    // renamed table.
+                    self.retain(target, None);
                 }
             }
             CommitOutcome::Unknown(_) => self.retain(target, None),

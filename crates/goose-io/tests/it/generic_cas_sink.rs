@@ -933,3 +933,180 @@ async fn s3a_spellings_name_the_same_table() {
     })
     .await;
 }
+
+#[test]
+fn implicit_replace_preserves_unmanaged_ownership_and_shared_register_blocks_old_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+
+    // 1. An explicit LOCATION whose path happens to carry a UUID v4 suffix stays unmarked even
+    // after a subsequent implicit same-format CREATE OR REPLACE.
+    let explicit_uuid =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    let mut create_explicit = wh.create(&explicit_uuid);
+    create_explicit.explicit_location = true;
+    wh.run(&create_explicit, 1).unwrap();
+    assert!(
+        !wh.pointer()
+            .properties
+            .contains_key("goose.catalog.managed_location")
+    );
+
+    let implicit_replace = wh.overwrite(false);
+    assert!(!implicit_replace.explicit_location);
+    wh.run(&implicit_replace, 2).unwrap();
+    assert_eq!(wh.pointer().location, explicit_uuid);
+    assert!(
+        !wh.pointer()
+            .properties
+            .contains_key("goose.catalog.managed_location"),
+        "implicit same-format replace must not promote an unmanaged UUID directory"
+    );
+
+    // 2. A catalog-managed table whose current directory is also referenced by a registered
+    // sibling table must not delete that shared directory when the original table advances.
+    wh.catalog
+        .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let managed =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    wh.run(&wh.create(&managed), 10).unwrap();
+    assert_eq!(
+        wh.pointer()
+            .properties
+            .get("goose.catalog.managed_location")
+            .map(String::as_str),
+        Some("true")
+    );
+    let shared_alias =
+        GenericTablePointer::with_generated_uuid("csv", &managed, BTreeMap::new()).unwrap();
+    wh.catalog
+        .create_generic_table_with_origin(&ns(), "alias", &shared_alias, &WriteOriginWire::Adhoc)
+        .unwrap();
+
+    wh.run(&wh.overwrite(true), 20).unwrap();
+    let v2 = wh.pointer().location;
+    assert_ne!(v2, managed);
+    assert!(
+        !tree(&local_path(&managed)).is_empty(),
+        "shared directory referenced by registered alias must not be deleted"
+    );
+    assert!(!tree(&local_path(&v2)).is_empty());
+
+    // Once no sibling table references `v2`, advancing to `v3` deletes `v2` cleanly.
+    wh.run(&wh.overwrite(true), 30).unwrap();
+    let v3 = wh.pointer().location;
+    assert_ne!(v3, v2);
+    assert!(!local_path(&v2).exists());
+    assert!(!tree(&local_path(&managed)).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_in_place_rename_retains_outputs_and_remove_strays_guards_completeness() {
+    with_s3(|state, wh| {
+        // Subcase A: remote in-place DML overwrite + concurrent RENAME TABLE -> CasConflict,
+        // and subsequent remote abort sweeps must retain the newly published overwrite files.
+        let explicit = format!("s3://{BUCKET}/wh/ns/explicit");
+        let mut create = wh.create(&explicit);
+        create.explicit_location = true;
+        wh.run(&create, 1).unwrap();
+        let before_keys = state.keys_with_prefix("wh/ns/explicit/");
+        assert_eq!(before_keys.len(), 1);
+
+        let overwrite = wh.overwrite(true);
+        let run = goose_io::new_run_id();
+        let staged = write_part(&overwrite, &run, 2);
+        let uploaded_key = staged.staged_files[0]
+            .remote_uri
+            .as_ref()
+            .unwrap()
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        // Simulate concurrent RENAME TABLE ns.t TO ns.renamed after binding (using the same
+        // data directory) right as `commit_sink` publishes in place and re-checks the pointer.
+        let gate = state.pause_next("DELETE", &before_keys[0]);
+        let renamed_ptr = wh.pointer();
+        let error = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| commit_sink(&overwrite, &schema(), vec![staged]));
+            tokio::runtime::Handle::current().block_on(gate.wait());
+            wh.catalog
+                .create_generic_table_with_origin(
+                    &ns(),
+                    "renamed",
+                    &renamed_ptr,
+                    &WriteOriginWire::Adhoc,
+                )
+                .unwrap();
+            wh.catalog
+                .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
+                .unwrap();
+            gate.release.set();
+            writer.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(
+            state.keys_with_prefix("wh/ns/explicit/"),
+            vec![uploaded_key.clone()]
+        );
+        // Executor abort cleanup (even repeated) must not sweep the newly published overwrite.
+        cleanup_aborted_remote_sink(&overwrite, &run);
+        cleanup_aborted_remote_sink(&overwrite, &run);
+        assert_eq!(
+            state.keys_with_prefix("wh/ns/explicit/"),
+            vec![uploaded_key]
+        );
+
+        // Subcase B: managed remote overwrite fails closed before CAS when an expected output
+        // object is missing, keeping the old pointer and old files intact.
+        let managed =
+            S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+        wh.run(&wh.create(&managed), 10).unwrap();
+        let old_prefix = managed
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        let old_keys = state.keys_with_prefix(&format!("{old_prefix}/"));
+        assert_eq!(old_keys.len(), 1);
+
+        let overwrite = wh.overwrite(true);
+        let run = goose_io::new_run_id();
+        let staged = write_part(&overwrite, &run, 20);
+        let missing_key = staged.staged_files[0]
+            .remote_uri
+            .as_ref()
+            .unwrap()
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        state.objects.write().unwrap().remove(&missing_key);
+        let error = commit_sink(&overwrite, &schema(), vec![staged]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(wh.pointer().location, managed);
+        assert_eq!(state.keys_with_prefix(&format!("{old_prefix}/")), old_keys);
+
+        // Subcase C: an empty remote versioned overwrite whose `remove_strays` fails on a
+        // foreign bystander still rolls back its newly written empty part file via the retained
+        // publication summary, leaving only the foreign file in `next` and preserving `old`.
+        let overwrite = wh.overwrite(true);
+        let run = goose_io::new_run_id();
+        let next_prefix = format!("{old_prefix}-v-{run}");
+        let bystander = format!("{next_prefix}/part-foreign-w0-d0-00000.csv");
+        state.insert(&bystander, b"id\n99\n".to_vec());
+        let staging = staging_dir_for_location(&overwrite.target_location(), &run);
+        let empty_outcome = DriverSinkWriter::new(overwrite.clone(), schema(), staging, 0, 0)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let error = commit_sink(&overwrite, &schema(), vec![empty_outcome]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(wh.pointer().location, managed);
+        assert_eq!(state.keys_with_prefix(&format!("{old_prefix}/")), old_keys);
+        assert_eq!(
+            state.keys_with_prefix(&format!("{next_prefix}/")),
+            vec![bystander],
+            "empty overwrite rollback must delete its own empty output and keep foreign objects"
+        );
+    })
+    .await;
+}
