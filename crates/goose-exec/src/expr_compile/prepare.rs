@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -878,6 +877,18 @@ pub(crate) fn expr_decimal_inputs_in_contract(expr: &Expr, batch: &RowVector) ->
         .all(|(slot, p)| decimal_column_within_precision(&batch.columns[slot], p))
 }
 
+/// Field equality omits qualifiers, which can change the slot of a name-bound reference.
+pub(crate) fn same_input_layout(a: &Schema, b: &Schema) -> bool {
+    std::ptr::eq(a, b)
+        || (a.len() == b.len()
+            && a.fields.iter().zip(&b.fields).all(|(a, b)| {
+                a.id == b.id
+                    && a.name == b.name
+                    && a.qualifier == b.qualifier
+                    && a.data_type == b.data_type
+            }))
+}
+
 impl CompiledProgram {
     /// Checks physical column width, physical type compatibility, and decimal precision
     /// contract without reading `batch.schema`.
@@ -903,25 +914,14 @@ impl CompiledProgram {
         {
             return false;
         }
-        let same = Arc::ptr_eq(&batch.schema, &self.input_schema)
-            || batch
-                .schema
-                .fields
-                .iter()
-                .zip(&self.input_schema.fields)
-                .all(|(a, b)| {
-                    a.id == b.id
-                        && a.name == b.name
-                        && a.qualifier == b.qualifier
-                        && a.data_type == b.data_type
-                });
-        same || self.bound_slots.iter().all(|b| {
-            batch
-                .schema
-                .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
-                == Some(b.slot)
-                && batch.schema.field(b.slot).data_type == b.data_type
-        })
+        same_input_layout(&batch.schema, &self.input_schema)
+            || self.bound_slots.iter().all(|b| {
+                batch
+                    .schema
+                    .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
+                    == Some(b.slot)
+                    && batch.schema.field(b.slot).data_type == b.data_type
+            })
     }
 
     pub(crate) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {

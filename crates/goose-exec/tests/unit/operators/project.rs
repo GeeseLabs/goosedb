@@ -30,6 +30,64 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 #[test]
+fn name_bound_projections_keep_their_input_slot() {
+    let x = |q| Field::new("x", DataType::Int64, false).with_qualifier(q);
+    let duplicate = |name| Field::new(name, DataType::Int64, false).with_id(goose_ir::ColumnId(7));
+    let output = Arc::new(Schema::from_fields(
+        ["raw", "next"].map(|name| Field::new(name, DataType::Int64, false)),
+    ));
+    for (input, runtime, expr) in [
+        (
+            [x("l"), x("r")],
+            [x("r"), x("l")],
+            goose_ir::col_typed(Some("l".into()), "x", DataType::Int64),
+        ),
+        (
+            [duplicate("a"), duplicate("b")],
+            [duplicate("a"), duplicate("b")],
+            goose_ir::col_typed(None, "b", DataType::Int64),
+        ),
+    ] {
+        let schema = Schema::from_fields(input);
+        let runtime = Arc::new(Schema::from_fields(runtime));
+        let next = expr.clone() + lit(1i64);
+        let dictionary = Vector::from_dictionary(
+            goose_vector::AlignedBuffer::from_slice(&[0]),
+            Vector::from_scalars(&DataType::Int64, &[41_i64.into()]).unwrap(),
+            None,
+        )
+        .unwrap();
+        for (column, first, expected) in [
+            (Vector::new_constant(41i64.into(), 1), expr, 41),
+            (dictionary, next.clone(), 42),
+        ] {
+            let batch = RowVector::new(
+                runtime.clone(),
+                vec![Vector::new_constant(5i64.into(), 1), column],
+            )
+            .unwrap();
+            let op = ProjectOp::new_compiled(
+                vec![first, next.clone()],
+                &schema,
+                output.clone(),
+                OperatorMetrics::new_arc(),
+            );
+            for enabled in ["0", "1"] {
+                let _guard = goose_ir::GlobalContext::isolated()
+                    .env("GOOSE_EXEC_PRIMITIVES", enabled)
+                    .build()
+                    .enter();
+                let out = op.process(batch.clone()).unwrap();
+                assert_eq!(
+                    out.get_row(0),
+                    [ScalarValue::Int64(expected), ScalarValue::Int64(42)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_decimal_widening_keeps_selection_and_division_compacts() {
     let decimal = DataType::Decimal(8, 2);
     let schema = Arc::new(Schema::new(vec![
