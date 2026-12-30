@@ -433,22 +433,19 @@ pub fn register_allocator_purge_hook(hook: fn()) {
 
 #[cfg(target_os = "linux")]
 fn native_page_size() -> usize {
-    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| {
-        use std::ffi::c_int;
-        use std::ffi::c_long;
-        // `_SC_PAGESIZE` is 30 across Linux x86_64/aarch64 glibc and musl.
-        const SC_PAGESIZE: c_int = 30;
-        unsafe extern "C" {
-            fn sysconf(name: c_int) -> c_long;
-        }
-        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query returning OS page size.
-        let size = unsafe { sysconf(SC_PAGESIZE) };
-        usize::try_from(size)
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(4096)
-    })
+    use std::ffi::c_int;
+    use std::ffi::c_long;
+    // `_SC_PAGESIZE` is 30 across Linux x86_64/aarch64 glibc and musl.
+    const SC_PAGESIZE: c_int = 30;
+    unsafe extern "C" {
+        fn sysconf(name: c_int) -> c_long;
+    }
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query returning OS page size.
+    let size = unsafe { sysconf(SC_PAGESIZE) };
+    usize::try_from(size)
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(4096)
 }
 
 /// Parses Linux `/proc/self/statm` (`size resident shared ...`) into anonymous RSS bytes
@@ -508,19 +505,10 @@ impl Drop for GlobalContextGuard {
 }
 
 impl GlobalContext {
-    /// Default process context.
-    pub fn global() -> &'static Arc<Self> {
-        static DEFAULT: OnceLock<Arc<GlobalContext>> = OnceLock::new();
-        DEFAULT
-            .get_or_init(|| GlobalContextBuilder::new(HostMode::System, Default::default()).build())
-    }
-
     /// Process-unique even when independent hosts use identical clocks and entropy.
     pub fn next_opaque_id() -> u64 {
-        Self::global()
-            .services
-            .runtime
-            .next_id
+        static NEXT_OPAQUE_ID: AtomicU64 = AtomicU64::new(0);
+        NEXT_OPAQUE_ID
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
     }
@@ -549,13 +537,17 @@ impl GlobalContext {
         })
     }
 
-    /// Context active on this thread, or the process default.
+    /// Context active on this thread, or the private unentered fallback context.
     pub fn current() -> Arc<Self> {
+        static UNENTERED_FALLBACK: OnceLock<Arc<GlobalContext>> = OnceLock::new();
         CURRENT.with(|current| {
-            current
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Self::global().clone())
+            current.borrow().clone().unwrap_or_else(|| {
+                UNENTERED_FALLBACK
+                    .get_or_init(|| {
+                        GlobalContextBuilder::new(HostMode::System, Default::default()).build()
+                    })
+                    .clone()
+            })
         })
     }
 
@@ -1226,7 +1218,6 @@ impl GlobalContext {
 pub mod runtime {
     use std::sync::Arc;
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
 
     pub use crate::global::Slot;
     pub use crate::global::simulation::*;
@@ -1256,7 +1247,6 @@ pub mod runtime {
         pub io: Slot,
         pub exec: Slot,
         pub distributed: Slot,
-        pub(crate) next_id: AtomicU64,
     }
 
     #[derive(Default)]

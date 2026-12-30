@@ -241,3 +241,27 @@ fn proc_statm_rss_subtracts_shared_pages_and_handles_edge_cases() {
         assert_eq!(malformed.process_rss_bytes(), None);
     }
 }
+
+#[test]
+fn next_opaque_id_stays_unique_across_independent_simulated_runtimes() {
+    let first_host = GlobalContext::isolated()
+        .independent_runtime()
+        .unix_micros(0)
+        .simulation(SimRuntime::from_seed(42))
+        .build();
+    let second_host = GlobalContext::isolated()
+        .independent_runtime()
+        .unix_micros(0)
+        .simulation(SimRuntime::from_seed(42))
+        .build();
+    let first = {
+        let _guard = first_host.enter();
+        GlobalContext::next_opaque_id()
+    };
+    let second = {
+        let _guard = second_host.enter();
+        GlobalContext::next_opaque_id()
+    };
+    assert!(first > 0);
+    assert!(second > first);
+}

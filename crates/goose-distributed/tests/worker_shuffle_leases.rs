@@ -27,7 +27,9 @@ use goose_vector::SpillRuntime;
 #[test]
 fn cancel_and_idle_expiry_release_sealed_shuffle() {
     for spill in [false, true] {
-        let clock = Arc::new(SimClock::new(GlobalContext::global().monotonic_ns()));
+        let clock = Arc::new(SimClock::new(
+            GlobalContext::builder_from_host().build().monotonic_ns(),
+        ));
         let host = GlobalContext::builder_from_host()
             .monotonic_clock(clock.clone())
             .build();

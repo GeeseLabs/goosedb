@@ -411,7 +411,7 @@ mod replay_tests {
         let chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send> =
             Box::new((0u64..4).map(move |seq| (run, seq)));
         let inner = Arc::new(CommittedInner {
-            host: Arc::clone(goose_ir::GlobalContext::global()),
+            host: goose_ir::GlobalContext::builder_from_host().build(),
             peers: HashMap::new(),
             pool: pool.clone(),
             cancelled: Default::default(),
@@ -599,7 +599,7 @@ mod replay_tests {
             Box::new(all_chunks.into_iter());
         let stream = CommittedStream {
             inner: Arc::new(CommittedInner {
-                host: Arc::clone(goose_ir::GlobalContext::global()),
+                host: goose_ir::GlobalContext::builder_from_host().build(),
                 peers: HashMap::new(),
                 pool: pool.clone(),
                 cancelled: Default::default(),
@@ -697,7 +697,7 @@ mod replay_tests {
         let chunks = vec![(run, 0u64)].into_iter();
         let stream = CommittedStream {
             inner: Arc::new(CommittedInner {
-                host: Arc::clone(goose_ir::GlobalContext::global()),
+                host: goose_ir::GlobalContext::builder_from_host().build(),
                 peers: HashMap::new(),
                 pool: pool.clone(),
                 cancelled: Default::default(),
