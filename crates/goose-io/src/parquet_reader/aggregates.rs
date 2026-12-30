@@ -32,7 +32,7 @@ use crate::table_source::ParquetMorsel;
 /// A complete partial state owns no file handles or prefetch tickets. The original
 /// morsels remain usable if another row group declines the same aggregate list.
 #[derive(Debug)]
-pub(super) struct FooterRow(pub(super) RowVector);
+pub(crate) struct FooterRow(pub(crate) RowVector);
 
 impl CustomMorsel for FooterRow {
     fn as_any(&self) -> &dyn Any {
@@ -108,7 +108,7 @@ impl ParquetMorsel {
             if descr.max_rep_level() != 0
                 || descr.path().parts().len() != 1
                 || chunk.num_values() != group.num_rows()
-                || super::map_parquet_type(descr).ok()? != field.data_type
+                || crate::parquet_reader::map_parquet_type(descr).ok()? != field.data_type
             {
                 return None;
             }

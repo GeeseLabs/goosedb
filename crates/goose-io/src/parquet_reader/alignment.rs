@@ -33,21 +33,21 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::runtime_filter::RuntimeFilter;
 
-use super::CachedParquetFile;
-use super::cursor;
-use super::metadata::align_file_schema;
-use super::morsel;
-use super::page_index::PageScanPlan;
-use super::prefetch::PrefetchMorselTicket;
 use crate::IoError;
 use crate::local_scan::LocalUringDriver;
+use crate::parquet_reader::CachedParquetFile;
+use crate::parquet_reader::cursor;
+use crate::parquet_reader::metadata::align_file_schema;
+use crate::parquet_reader::morsel;
+use crate::parquet_reader::page_index::PageScanPlan;
+use crate::parquet_reader::prefetch::PrefetchMorselTicket;
 use crate::pread::ColumnChunkSlice;
 use crate::table_source::IoMorsel;
 use crate::table_source::ParquetMorsel;
 use crate::table_source::TableSource;
 
 /// The common physical representation must preserve every value of each source type.
-pub(super) fn merged_type(left: &DataType, right: &DataType) -> Option<DataType> {
+pub(crate) fn merged_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left == right || *right == DataType::Null {
         return Some(left.clone());
     }
@@ -80,7 +80,7 @@ pub(super) fn merged_type(left: &DataType, right: &DataType) -> Option<DataType>
     }
 }
 
-pub(super) fn unify_file_schemas(files: &mut [CachedParquetFile]) -> exn::Result<Schema, IoError> {
+pub(crate) fn unify_file_schemas(files: &mut [CachedParquetFile]) -> exn::Result<Schema, IoError> {
     let mut fields: Vec<goose_ir::Field> = Vec::new();
     let mut indices = HashMap::<String, usize>::new();
     for (file_idx, file) in files.iter().enumerate() {
@@ -183,7 +183,7 @@ pub(crate) fn indexed_morsel_parts(
     Some((m, None))
 }
 
-pub(super) fn tail_morsel(split: &IoMorsel) -> Option<&ParquetMorsel> {
+pub(crate) fn tail_morsel(split: &IoMorsel) -> Option<&ParquetMorsel> {
     let m = split.downcast_custom::<ParquetMorsel>()?;
     let plan = m.plan.as_deref();
     if plan.is_some_and(|p| p.alignment.is_some() || p.arrow_cache.is_some() || p.filters.is_some())
@@ -363,8 +363,8 @@ pub(crate) fn read_parquet_morsel_streaming(
 }
 
 /// A scan driver's `io_uring` reads of local Parquet files.
-pub(super) struct ParquetLocalPrefetcher {
-    pub(super) driver: LocalUringDriver,
+pub(crate) struct ParquetLocalPrefetcher {
+    pub(crate) driver: LocalUringDriver,
 }
 
 impl LocalScanPrefetcher for ParquetLocalPrefetcher {
@@ -478,7 +478,7 @@ pub(crate) fn stream_parquet_or_hive(
     Ok(())
 }
 
-pub(super) fn align_parquet_batch(
+pub(crate) fn align_parquet_batch(
     batch: RowVector,
     hm: &ParquetAlignment,
     out_schema: &Arc<Schema>,
@@ -536,7 +536,7 @@ pub(super) fn align_parquet_batch(
     ))
 }
 
-pub(super) fn requested_columns(
+pub(crate) fn requested_columns(
     schema: &Schema,
     projection: &[usize],
     filters: &[Expr],

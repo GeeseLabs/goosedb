@@ -22,12 +22,12 @@ use goose_ir::Schema;
 use goose_ir::plan::CsvSinkOptions;
 use goose_vector::RowVector;
 
-use super::SinkConfig;
-use super::SinkFormat;
 use crate::IoError;
 use crate::TextCompression;
 use crate::local_io::AdmittedFile;
 use crate::opendal_store::upload::upload_error;
+use crate::sink::SinkConfig;
+use crate::sink::SinkFormat;
 
 enum TextOutput {
     Remote(crate::opendal_store::upload::Upload),
@@ -101,7 +101,7 @@ impl TextEncoder {
     }
 }
 
-pub(super) struct TextPartWriter {
+pub(crate) struct TextPartWriter {
     format: SinkFormat,
     csv: CsvSinkOptions,
     schema: Schema,
@@ -113,7 +113,7 @@ pub(super) struct TextPartWriter {
 }
 
 impl TextPartWriter {
-    pub(super) fn new_remote(
+    pub(crate) fn new_remote(
         upload: crate::opendal_store::upload::Upload,
         schema: &Schema,
         config: &SinkConfig,
@@ -121,7 +121,7 @@ impl TextPartWriter {
         Self::with_output(schema, config, TextOutput::Remote(upload))
     }
 
-    pub(super) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
+    pub(crate) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
         let sink = self.encoder.finish()?;
         let TextOutput::Remote(mut upload) = sink.output else {
             unreachable!("remote text upload")
@@ -130,7 +130,7 @@ impl TextPartWriter {
         Ok((uri, self.rows_written, sink.bytes))
     }
 
-    pub(super) fn new_file(
+    pub(crate) fn new_file(
         path: &Path,
         schema: &Schema,
         config: &SinkConfig,
@@ -146,7 +146,7 @@ impl TextPartWriter {
         )
     }
 
-    pub(super) fn new_in_memory(
+    pub(crate) fn new_in_memory(
         schema: &Schema,
         config: &SinkConfig,
     ) -> exn::Result<Self, IoError> {
@@ -202,7 +202,7 @@ impl TextPartWriter {
         Ok(())
     }
 
-    pub(super) fn initial_bytes(schema: &Schema, compression: TextCompression) -> usize {
+    pub(crate) fn initial_bytes(schema: &Schema, compression: TextCompression) -> usize {
         // Allow for the streaming codec window and its working buffers.
         let codec = match compression {
             TextCompression::None => 0,
@@ -220,7 +220,7 @@ impl TextPartWriter {
             )
     }
 
-    pub(super) fn write_reserved(
+    pub(crate) fn write_reserved(
         &mut self,
         batch: &RowVector,
         resize: &mut goose_vector::SinkMemoryReservation,
@@ -251,7 +251,7 @@ impl TextPartWriter {
         Ok(())
     }
 
-    pub(super) fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
         self.write_lines(batch, |_| Ok(()))
     }
 
@@ -311,7 +311,7 @@ impl TextPartWriter {
         Ok(())
     }
 
-    pub(super) fn estimated_bytes_written(&self) -> u64 {
+    pub(crate) fn estimated_bytes_written(&self) -> u64 {
         match &self.encoder {
             TextEncoder::Plain(sink) => sink.bytes,
             TextEncoder::Gzip(encoder) => encoder.get_ref().bytes,
@@ -319,7 +319,7 @@ impl TextPartWriter {
         }
     }
 
-    pub(super) fn finish_file(self) -> exn::Result<(PathBuf, u64, u64), IoError> {
+    pub(crate) fn finish_file(self) -> exn::Result<(PathBuf, u64, u64), IoError> {
         let sink = self.encoder.finish()?;
         let TextOutput::File { path, .. } = sink.output else {
             unreachable!("file text output")
@@ -327,7 +327,7 @@ impl TextPartWriter {
         Ok((path, self.rows_written, sink.bytes))
     }
 
-    pub(super) fn finish_to_vec(self) -> exn::Result<(Vec<u8>, u64, u64), IoError> {
+    pub(crate) fn finish_to_vec(self) -> exn::Result<(Vec<u8>, u64, u64), IoError> {
         let sink = self.encoder.finish()?;
         let TextOutput::Memory(buf) = sink.output else {
             unreachable!("memory text output")

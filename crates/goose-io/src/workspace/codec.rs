@@ -21,10 +21,10 @@ use serde::de::Error as _;
 use serde_json::Value;
 use serde_json::json;
 
-use super::TableFormatSpec;
-use super::TrustPosture;
-use super::WorkspaceSpec;
 use crate::IoError;
+use crate::workspace::TableFormatSpec;
+use crate::workspace::TrustPosture;
+use crate::workspace::WorkspaceSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceFormat {
@@ -50,7 +50,7 @@ impl From<shared::WorkspaceFormat> for WorkspaceFormat {
     }
 }
 
-pub(super) fn map_workspace_error(
+pub(crate) fn map_workspace_error(
     err: shared::WorkspaceError,
     posture: Option<&TrustPosture>,
 ) -> exn::Exn<IoError> {
@@ -63,7 +63,7 @@ pub(super) fn map_workspace_error(
             if matches!(posture, Some(TrustPosture::UntrustedProject { .. }))
                 && !msg.contains("Review the Goosefile")
             {
-                super::validate::trust_required(&msg).into()
+                crate::workspace::validate::trust_required(&msg).into()
             } else {
                 IoError::access_denied(msg).into()
             }
@@ -97,7 +97,7 @@ pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpe
     spec.cas_catalogs.retain(|name| {
         matches!(
             spec.catalogs.get(name),
-            Some(super::CatalogSpec::Iceberg { .. })
+            Some(crate::workspace::CatalogSpec::Iceberg { .. })
         )
     });
     Ok(spec)
@@ -173,7 +173,7 @@ fn rewrite_toml_cas_catalog_types(rendered: &str, spec: &WorkspaceSpec) -> Strin
     out
 }
 
-pub(super) fn parse_raw_document(src: &str, format: WorkspaceFormat) -> Option<Value> {
+pub(crate) fn parse_raw_document(src: &str, format: WorkspaceFormat) -> Option<Value> {
     let src = src.trim_start_matches('\u{feff}');
     match format {
         WorkspaceFormat::Toml => toml::from_str(src).ok(),
@@ -181,7 +181,7 @@ pub(super) fn parse_raw_document(src: &str, format: WorkspaceFormat) -> Option<V
     }
 }
 
-pub(super) fn declared_cas_catalogs_in_doc(doc: &Value) -> std::collections::BTreeSet<String> {
+pub(crate) fn declared_cas_catalogs_in_doc(doc: &Value) -> std::collections::BTreeSet<String> {
     doc.get("catalogs")
         .and_then(Value::as_object)
         .into_iter()
@@ -191,7 +191,7 @@ pub(super) fn declared_cas_catalogs_in_doc(doc: &Value) -> std::collections::BTr
         .collect()
 }
 
-pub(super) fn extract_cas_catalogs_from_text(
+pub(crate) fn extract_cas_catalogs_from_text(
     src: &str,
     format: WorkspaceFormat,
 ) -> std::collections::BTreeSet<String> {
@@ -200,18 +200,18 @@ pub(super) fn extract_cas_catalogs_from_text(
         .unwrap_or_default()
 }
 
-pub(super) fn default_version() -> u32 {
+pub(crate) fn default_version() -> u32 {
     1
 }
 
-pub(super) fn version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+pub(crate) fn version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
     match u32::deserialize(de)? {
         1 => Ok(1),
         _ => Err(D::Error::custom("Expected Goosefile version 1")),
     }
 }
 
-pub(super) fn table_format<'de, D: Deserializer<'de>>(de: D) -> Result<TableFormatSpec, D::Error> {
+pub(crate) fn table_format<'de, D: Deserializer<'de>>(de: D) -> Result<TableFormatSpec, D::Error> {
     let mut value = Value::deserialize(de)?;
     if value.is_string() {
         value = json!({"type": value});
@@ -232,7 +232,7 @@ fn parse_bsize_value(value: Value) -> Option<u64> {
     }
 }
 
-pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+pub(crate) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
     let Some(value) = Option::<Value>::deserialize(de)? else {
         return Ok(None);
     };
@@ -241,7 +241,7 @@ pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>,
     })
 }
 
-pub(super) fn serialize_duration_ms<S: serde::Serializer>(
+pub(crate) fn serialize_duration_ms<S: serde::Serializer>(
     ms: &Option<u64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -251,7 +251,7 @@ pub(super) fn serialize_duration_ms<S: serde::Serializer>(
     }
 }
 
-pub(super) fn duration_ms<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+pub(crate) fn duration_ms<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
     let Some(value) = Option::<Value>::deserialize(de)? else {
         return Ok(None);
     };

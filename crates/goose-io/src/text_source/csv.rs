@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use goose_ir::Schema;
 
-use super::TextScanOptions;
 use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::JoinAllResults;
@@ -29,6 +28,7 @@ use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 use crate::object_store::spawn_blocking_io;
 use crate::opendal_store::is_remote_uri;
+use crate::text_source::TextScanOptions;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
 /// Streaming O(1)-memory state machine that computes quote-safe, record-aligned `(start, end)`
@@ -60,7 +60,7 @@ pub struct CsvStripeScanner {
     stripe_lines: Vec<usize>,
 }
 
-pub(super) fn count_newlines(bytes: &[u8], prev_cr: &mut bool) -> usize {
+pub(crate) fn count_newlines(bytes: &[u8], prev_cr: &mut bool) -> usize {
     let mut count = 0usize;
     for &b in bytes {
         if *prev_cr {
@@ -79,14 +79,14 @@ pub(super) fn count_newlines(bytes: &[u8], prev_cr: &mut bool) -> usize {
     count
 }
 
-pub(super) struct PlainChunk {
-    pub(super) first_end: Option<usize>,
+pub(crate) struct PlainChunk {
+    pub(crate) first_end: Option<usize>,
     complete: Option<usize>,
     newlines: usize,
 }
 
 impl PlainChunk {
-    pub(super) fn inspect(bytes: &[u8], quote: u8) -> Option<Self> {
+    pub(crate) fn inspect(bytes: &[u8], quote: u8) -> Option<Self> {
         if bytes.is_empty() || bytes.contains(&quote) {
             return None;
         }
@@ -114,13 +114,13 @@ impl PlainChunk {
 /// The incoming quote state depends on preceding ranges. Compute both
 /// transitions independently of their completion order, without keeping
 /// per-record offsets or duplicating the input buffer.
-pub(super) enum CsvProbe {
+pub(crate) enum CsvProbe {
     Plain(PlainChunk),
     Quoted(Box<[CsvStripeScanner; 2]>),
 }
 
 impl CsvProbe {
-    pub(super) fn inspect(
+    pub(crate) fn inspect(
         bytes: &[u8],
         delimiter: u8,
         options: &TextScanOptions,
@@ -247,7 +247,7 @@ impl CsvStripeScanner {
 
     /// Resolve in byte order. When a block straddles the header, a stripe
     /// cut, a pending escape or a record size limit, replay its exact bytes.
-    pub(super) fn feed_probe(
+    pub(crate) fn feed_probe(
         &mut self,
         bytes: &[u8],
         probe: Option<CsvProbe>,
@@ -421,7 +421,7 @@ impl CsvStripeScanner {
         Ok((scan.total_len, scan.ranges))
     }
 
-    pub(super) fn finish_checked_with_lines(mut self) -> exn::Result<CsvStripeScan, IoError> {
+    pub(crate) fn finish_checked_with_lines(mut self) -> exn::Result<CsvStripeScan, IoError> {
         if !self.bom_resolved && self.bom_len > 0 {
             self.bom_resolved = true;
             let mut tmp = [0u8; 3];
@@ -448,16 +448,16 @@ impl CsvStripeScanner {
     }
 }
 
-pub(super) struct CsvStripeScan {
-    pub(super) total_len: u64,
-    pub(super) ranges: Vec<(u64, u64)>,
-    pub(super) start_lines: Vec<usize>,
+pub(crate) struct CsvStripeScan {
+    pub(crate) total_len: u64,
+    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(crate) start_lines: Vec<usize>,
 }
 
 /// Computes quote-safe, record-aligned `(start, end)` byte stripes and their 1-based starting
 /// line numbers for a local or remote CSV/TSV file by streaming bounded chunks (`chunk_bytes`)
 /// in O(1) memory.
-pub(super) fn compute_quote_safe_csv_stripes_streaming(
+pub(crate) fn compute_quote_safe_csv_stripes_streaming(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     stripe_bytes: u64,
@@ -536,25 +536,25 @@ enum CsvField {
 }
 
 #[derive(Default)]
-pub(super) struct CsvRecord {
+pub(crate) struct CsvRecord {
     fields: Vec<CsvField>,
     unescaped: Vec<u8>,
 }
 
 impl CsvRecord {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.fields.len()
     }
 
     /// A quoted field is literal text: `""` is an empty string rather than a missing value.
-    pub(super) fn quoted(&self, index: usize) -> bool {
+    pub(crate) fn quoted(&self, index: usize) -> bool {
         matches!(
             self.fields[index],
             CsvField::Borrowed(_, true) | CsvField::Unescaped(_)
         )
     }
 
-    pub(super) fn get<'a>(
+    pub(crate) fn get<'a>(
         &'a self,
         input: &'a [u8],
         index: usize,
@@ -578,7 +578,7 @@ fn byte_matches(word: u64, needle: u8) -> u64 {
 }
 
 #[inline]
-pub(super) fn visit_separators<B>(
+pub(crate) fn visit_separators<B>(
     bytes: &[u8],
     needles: [u8; 3],
     mut visit: impl FnMut(usize) -> ControlFlow<B>,
@@ -604,7 +604,7 @@ pub(super) fn visit_separators<B>(
 
 /// The caller has validated the complete block as UTF-8. ASCII separator offsets
 /// can therefore address fields directly without validating each field again.
-pub(super) fn plain_records<E>(
+pub(crate) fn plain_records<E>(
     text: &str,
     delimiter: u8,
     mut visit: impl FnMut(usize, &[usize], usize) -> Result<bool, E>,
@@ -640,19 +640,19 @@ pub(super) fn plain_records<E>(
 }
 
 /// Dependency-free RFC 4180 CSV/TSV cursor.
-pub(super) struct CsvCursor<'a> {
+pub(crate) struct CsvCursor<'a> {
     data: &'a [u8],
-    pub(super) pos: usize,
-    pub(super) line: usize,
-    pub(super) record_line: usize,
-    pub(super) line_prev_cr: bool,
+    pub(crate) pos: usize,
+    pub(crate) line: usize,
+    pub(crate) record_line: usize,
+    pub(crate) line_prev_cr: bool,
     skip_blank: bool,
     delim: u8,
     options: &'a TextScanOptions,
 }
 
 impl<'a> CsvCursor<'a> {
-    pub(super) fn new(data: &'a [u8], delim: u8, options: &'a TextScanOptions) -> Self {
+    pub(crate) fn new(data: &'a [u8], delim: u8, options: &'a TextScanOptions) -> Self {
         let pos = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
             3
         } else {
@@ -670,7 +670,7 @@ impl<'a> CsvCursor<'a> {
         }
     }
 
-    pub(super) fn skip_records(
+    pub(crate) fn skip_records(
         &mut self,
         count: usize,
         ignore_errors: bool,
@@ -700,7 +700,7 @@ impl<'a> CsvCursor<'a> {
             .map_or(self.data.len(), |i| start + i + 1);
     }
 
-    pub(super) fn next_valid(
+    pub(crate) fn next_valid(
         &mut self,
         row: &mut Vec<String>,
         ignore_errors: bool,
@@ -758,7 +758,7 @@ impl<'a> CsvCursor<'a> {
         }
     }
 
-    pub(super) fn next_record(&mut self, out: &mut Vec<String>) -> exn::Result<bool, IoError> {
+    pub(crate) fn next_record(&mut self, out: &mut Vec<String>) -> exn::Result<bool, IoError> {
         let mut record = CsvRecord::default();
         if !self.read_fields(&mut record)? {
             return Ok(false);
@@ -770,7 +770,7 @@ impl<'a> CsvCursor<'a> {
         Ok(true)
     }
 
-    pub(super) fn next_fields(
+    pub(crate) fn next_fields(
         &mut self,
         row: &mut CsvRecord,
         ignore_errors: bool,
@@ -882,7 +882,7 @@ impl<'a> CsvCursor<'a> {
     }
 }
 
-pub(super) fn map_csv_headers(names: &[String], schema: &Schema) -> Arc<[Option<usize>]> {
+pub(crate) fn map_csv_headers(names: &[String], schema: &Schema) -> Arc<[Option<usize>]> {
     let mut used = vec![false; names.len()];
     schema
         .fields
@@ -898,7 +898,7 @@ pub(super) fn map_csv_headers(names: &[String], schema: &Schema) -> Arc<[Option<
         .collect()
 }
 
-pub(super) fn normalize_csv_names(names: &mut [String]) {
+pub(crate) fn normalize_csv_names(names: &mut [String]) {
     for (i, name) in names.iter_mut().enumerate() {
         if name.trim().is_empty() {
             *name = format!("column_{i}");
@@ -906,7 +906,7 @@ pub(super) fn normalize_csv_names(names: &mut [String]) {
     }
 }
 
-pub(super) fn csv_columns(
+pub(crate) fn csv_columns(
     cursor: &mut CsvCursor<'_>,
     options: &TextScanOptions,
 ) -> exn::Result<Vec<String>, IoError> {
@@ -933,7 +933,7 @@ pub(super) fn csv_columns(
     Ok(names)
 }
 
-pub(super) fn sniff_delimiter(sample: &[u8], options: &TextScanOptions, truncated: bool) -> u8 {
+pub(crate) fn sniff_delimiter(sample: &[u8], options: &TextScanOptions, truncated: bool) -> u8 {
     let mut best = (1, b',');
     for delim in *b",;\t|" {
         let mut cursor = CsvCursor::new(sample, delim, options);
@@ -976,7 +976,7 @@ pub(super) fn sniff_delimiter(sample: &[u8], options: &TextScanOptions, truncate
     best.1
 }
 
-pub(super) fn valid_csv_width(
+pub(crate) fn valid_csv_width(
     file_key: &str,
     line: usize,
     actual: usize,
@@ -987,11 +987,13 @@ pub(super) fn valid_csv_width(
         if options.ignore_errors {
             return Ok(false);
         }
-        exn::bail!(IoError::data_corruption(super::format_csv_error(
-            file_key,
-            Some(line),
-            &format!("record has {actual} columns, expected {count}"),
-        )));
+        exn::bail!(IoError::data_corruption(
+            crate::text_source::format_csv_error(
+                file_key,
+                Some(line),
+                &format!("record has {actual} columns, expected {count}"),
+            )
+        ));
     }
     Ok(true)
 }

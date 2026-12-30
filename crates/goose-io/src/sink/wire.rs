@@ -17,9 +17,9 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::DriverSinkOutcome;
-use super::SinkCommitSummary;
 use crate::IoError;
+use crate::sink::DriverSinkOutcome;
+use crate::sink::SinkCommitSummary;
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "goose_ir::SinkSortField")]
@@ -33,7 +33,7 @@ struct SortFieldDef {
 #[serde(transparent)]
 pub struct SortFieldWire(#[serde(with = "SortFieldDef")] pub goose_ir::SinkSortField);
 
-pub(super) mod sink_format_serde {
+pub(crate) mod sink_format_serde {
     #[derive(serde::Serialize, serde::Deserialize)]
     enum Wire {
         Parquet,
@@ -78,7 +78,7 @@ pub(super) mod sink_format_serde {
     }
 }
 
-pub(super) mod sink_write_mode_serde {
+pub(crate) mod sink_write_mode_serde {
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(remote = "goose_ir::SinkWriteMode")]
     enum SinkWriteModeDef {
@@ -101,7 +101,7 @@ pub(super) mod sink_write_mode_serde {
     }
 }
 
-pub(super) mod iceberg_catalog_serde {
+pub(crate) mod iceberg_catalog_serde {
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(
         remote = "goose_ir::plan::IcebergCatalogKind",
@@ -147,7 +147,7 @@ pub(super) mod iceberg_catalog_serde {
     }
 }
 
-pub(super) mod temporal_columns {
+pub(crate) mod temporal_columns {
     pub(crate) fn serialize<S: serde::Serializer>(
         columns: &std::collections::BTreeMap<String, goose_ir::plan::IcebergTemporalType>,
         serializer: S,
@@ -172,7 +172,7 @@ pub(super) mod temporal_columns {
     }
 }
 
-pub(super) mod base_spec {
+pub(crate) mod base_spec {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Wire {
         spec_id: i32,
@@ -207,7 +207,7 @@ pub(super) mod base_spec {
     }
 }
 
-pub(super) mod cas_generic_catalog_serde {
+pub(crate) mod cas_generic_catalog_serde {
     use std::collections::BTreeMap;
 
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -270,7 +270,7 @@ pub(super) mod cas_generic_catalog_serde {
     }
 }
 
-pub(super) mod expected_version {
+pub(crate) mod expected_version {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Wrapper {
         #[serde(alias = "snapshot_id")]

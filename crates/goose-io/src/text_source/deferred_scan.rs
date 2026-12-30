@@ -21,32 +21,32 @@ use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 
-use super::CSV_SCAN_CHUNK_BYTES;
-use super::CsvColumns;
-use super::TextFormat;
-use super::TextMorsel;
-use super::TextMorselPayload;
-use super::TextScanOptions;
-use super::csv;
-use super::csv::CsvCursor;
-use super::csv::CsvProbe;
-use super::csv::CsvRecord;
-use super::csv::CsvStripeScanner;
-use super::document;
-use super::format_csv_error;
-use super::open_text_file;
-use super::wrap_csv_error;
 use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::table_source::CustomMorsel;
 use crate::table_source::IoMorsel;
+use crate::text_source::CSV_SCAN_CHUNK_BYTES;
+use crate::text_source::CsvColumns;
+use crate::text_source::TextFormat;
+use crate::text_source::TextMorsel;
+use crate::text_source::TextMorselPayload;
+use crate::text_source::TextScanOptions;
+use crate::text_source::csv;
+use crate::text_source::csv::CsvCursor;
+use crate::text_source::csv::CsvProbe;
+use crate::text_source::csv::CsvRecord;
+use crate::text_source::csv::CsvStripeScanner;
+use crate::text_source::document;
+use crate::text_source::format_csv_error;
+use crate::text_source::open_text_file;
+use crate::text_source::wrap_csv_error;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 use crate::text_stream::TextCompression;
 use crate::text_stream::TextRecords;
 
-pub(super) struct CsvScan {
+pub(crate) struct CsvScan {
     groups: Vec<parking_lot::Mutex<CsvFiles>>,
     store: Option<Arc<dyn ObjectStore>>,
     stripe_bytes: usize,
@@ -82,7 +82,7 @@ struct CsvFile {
     input: CsvInput,
 }
 
-pub(super) fn estimated_splits(files: &[TextMorsel], stripe_bytes: u64) -> usize {
+pub(crate) fn estimated_splits(files: &[TextMorsel], stripe_bytes: u64) -> usize {
     files
         .iter()
         .map(|file| {
@@ -98,7 +98,7 @@ pub(super) fn estimated_splits(files: &[TextMorsel], stripe_bytes: u64) -> usize
 }
 
 impl CsvScan {
-    pub(super) fn new(
+    pub(crate) fn new(
         files: Vec<TextMorsel>,
         store: Option<Arc<dyn ObjectStore>>,
         stripe_bytes: u64,
@@ -673,7 +673,7 @@ impl CsvFile {
     }
 }
 
-pub(super) struct PositionalScan {
+pub(crate) struct PositionalScan {
     files: Vec<PositionalFile>,
     stripe: usize,
     splits: usize,
@@ -692,7 +692,7 @@ struct PositionalFile {
 }
 
 impl PositionalScan {
-    pub(super) fn new(
+    pub(crate) fn new(
         files: Vec<TextMorsel>,
         stripe: u64,
         store: Option<Arc<dyn ObjectStore>>,

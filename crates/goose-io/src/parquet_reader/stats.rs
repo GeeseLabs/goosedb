@@ -30,37 +30,37 @@ use goose_ir::stats::Provenance;
 use goose_parquet::endpoints::EndpointFold;
 use goose_vector::ColumnEndpoints;
 
-use super::ParquetFiles;
-use super::ParquetTableSource;
-use super::alignment::requested_columns;
-use super::metadata;
-use super::metadata::row_group_rows;
 use crate::IoError;
+use crate::parquet_reader::ParquetFiles;
+use crate::parquet_reader::ParquetTableSource;
+use crate::parquet_reader::alignment::requested_columns;
+use crate::parquet_reader::metadata;
+use crate::parquet_reader::metadata::row_group_rows;
 use crate::table_source::TableSource;
 
 #[derive(Clone, Copy)]
-pub(super) struct DistinctCounts {
-    pub(super) including_null: Estimate<u64>,
-    pub(super) non_null: Estimate<u64>,
+pub(crate) struct DistinctCounts {
+    pub(crate) including_null: Estimate<u64>,
+    pub(crate) non_null: Estimate<u64>,
 }
 
 /// Groups with equal bounds and NDV contribute the same fraction for any literal.
-pub(super) struct FrequencyBand {
-    pub(super) min: ScalarValue,
-    pub(super) max: ScalarValue,
-    pub(super) distinct: Option<u64>,
-    pub(super) rows: u64,
+pub(crate) struct FrequencyBand {
+    pub(crate) min: ScalarValue,
+    pub(crate) max: ScalarValue,
+    pub(crate) distinct: Option<u64>,
+    pub(crate) rows: u64,
 }
 
 #[derive(Clone, Default)]
 pub struct ColumnEstimates {
-    pub(super) ndv: OnceLock<Option<DistinctCounts>>,
-    pub(super) frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
-    pub(super) bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
+    pub(crate) ndv: OnceLock<Option<DistinctCounts>>,
+    pub(crate) frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
+    pub(crate) bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
 }
 
 impl ParquetTableSource {
-    pub(super) fn distinct_counts(&self, name: &str) -> Option<DistinctCounts> {
+    pub(crate) fn distinct_counts(&self, name: &str) -> Option<DistinctCounts> {
         let col = self.schema.index_of(name)?;
         if col >= self.physical_schema.len() || self.files.is_lazy() {
             return None;
@@ -376,7 +376,7 @@ impl ParquetTableSource {
         })
     }
 
-    pub(super) fn frequency_bands(&self, col: usize) -> Option<Arc<[FrequencyBand]>> {
+    pub(crate) fn frequency_bands(&self, col: usize) -> Option<Arc<[FrequencyBand]>> {
         let mut bands = BTreeMap::<_, u64>::new();
         for file in self.files.eager_slice() {
             let Some(root) = file.col_map[col] else {
@@ -421,7 +421,7 @@ impl ParquetTableSource {
         )
     }
 
-    pub(super) fn estimated_split_count_impl(
+    pub(crate) fn estimated_split_count_impl(
         &self,
         req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<usize, IoError> {
@@ -458,7 +458,7 @@ impl ParquetTableSource {
         Ok(splits)
     }
 
-    pub(super) fn estimated_scan_input_bytes_impl(
+    pub(crate) fn estimated_scan_input_bytes_impl(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -501,7 +501,7 @@ impl ParquetTableSource {
         Some(bytes)
     }
 
-    pub(super) fn estimated_key_spread_impl(&self, column: &str, filters: &[Expr]) -> Option<f64> {
+    pub(crate) fn estimated_key_spread_impl(&self, column: &str, filters: &[Expr]) -> Option<f64> {
         let physical = &self.physical_schema;
         let index = self.schema.index_of(column)?;
         let tests = self.partition_tests(filters, &[]);
@@ -536,7 +536,7 @@ impl ParquetTableSource {
         spread.finish()
     }
 
-    pub(super) fn row_count_upper_bound_impl(&self) -> Option<u64> {
+    pub(crate) fn row_count_upper_bound_impl(&self) -> Option<u64> {
         match &self.files {
             ParquetFiles::Eager(_) => self.total_rows.upper_bound(),
             ParquetFiles::Lazy(lazy) => lazy.iter().try_fold(0u64, |rows, file| {
@@ -546,7 +546,7 @@ impl ParquetTableSource {
         }
     }
 
-    pub(super) fn statistics_version_impl(&self) -> Option<String> {
+    pub(crate) fn statistics_version_impl(&self) -> Option<String> {
         let mut fp = crate::table_source::StatsFingerprint::new("parquet");
         let eager = self.files.eager_slice();
         fp.u64(eager.len() as u64);
@@ -580,7 +580,7 @@ impl ParquetTableSource {
         Some(fp.finish("parquet"))
     }
 
-    pub(super) fn estimated_decoded_column_bytes_impl(&self, index: usize) -> Option<u64> {
+    pub(crate) fn estimated_decoded_column_bytes_impl(&self, index: usize) -> Option<u64> {
         let field = self.physical_schema.fields.get(index)?;
         if !field.data_type.is_variable_width() {
             return self
@@ -611,7 +611,7 @@ impl ParquetTableSource {
         Some(bytes)
     }
 
-    pub(super) fn exact_column_endpoints_impl(
+    pub(crate) fn exact_column_endpoints_impl(
         &self,
         name: &str,
         interrupt: &(dyn Fn() -> exn::Result<(), IoError> + Sync),
@@ -701,7 +701,7 @@ impl ParquetTableSource {
         Ok(fold.finish())
     }
 
-    pub(super) fn column_stats_impl(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
+    pub(crate) fn column_stats_impl(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.physical_schema.index_of(name)?;
         if self.files.is_lazy() {
             return None;
@@ -739,7 +739,7 @@ impl ParquetTableSource {
             .clone()
     }
 
-    pub(super) fn estimated_equality_rows_impl(
+    pub(crate) fn estimated_equality_rows_impl(
         &self,
         name: &str,
         value: &ScalarValue,

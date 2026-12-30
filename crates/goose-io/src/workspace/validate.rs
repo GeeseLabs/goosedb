@@ -16,17 +16,17 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::AuthSpec;
-use super::CatalogSpec;
-use super::SecretValue;
-use super::TableFormatSpec;
-use super::WorkspaceLimits;
-use super::WorkspaceSpec;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::LocationPolicy;
 use crate::aws_credentials::sigv4::SigV4Scope;
 use crate::mounts::MountRegistry;
+use crate::workspace::AuthSpec;
+use crate::workspace::CatalogSpec;
+use crate::workspace::SecretValue;
+use crate::workspace::TableFormatSpec;
+use crate::workspace::WorkspaceLimits;
+use crate::workspace::WorkspaceSpec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustPosture {
@@ -41,14 +41,14 @@ pub struct LintWarning {
     pub message: String,
 }
 
-pub(super) fn trust_required(reason: &str) -> IoError {
+pub(crate) fn trust_required(reason: &str) -> IoError {
     IoError::access_denied(format!(
         "{reason}. Review the Goosefile, then select it explicitly with -w or pass --no-workspace to ignore it"
     ))
 }
 
 impl TrustPosture {
-    pub(super) fn check_document(&self, path: &Path) -> exn::Result<(), IoError> {
+    pub(crate) fn check_document(&self, path: &Path) -> exn::Result<(), IoError> {
         if let Self::UntrustedProject { root } = self {
             check_project_path(root, path)?;
         }
@@ -88,7 +88,7 @@ impl WorkspaceLimits {
     fn validate(&self) -> exn::Result<(), IoError> {
         goose_iceberg_workspace::WorkspaceLimits::from(self)
             .validate()
-            .map_err(|err| super::codec::map_workspace_error(err, None))
+            .map_err(|err| crate::workspace::codec::map_workspace_error(err, None))
     }
 }
 

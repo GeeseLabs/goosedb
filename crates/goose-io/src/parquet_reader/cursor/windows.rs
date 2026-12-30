@@ -25,12 +25,6 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use parquet::file::reader::ChunkReader;
 
-use super::CursorBackend;
-use super::CursorPhase;
-use super::ParquetMorselCursor;
-use super::object_fetch::PayloadDictionary;
-use super::object_fetch::PendingIndexedWindowIo;
-use super::object_fetch::spawn_object_chunk_fetch;
 use crate::IoError;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
@@ -39,6 +33,12 @@ use crate::parquet_decoder::MorselWindow;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::gather_payload_column_cached;
 use crate::parquet_decoder::supports_native_col;
+use crate::parquet_reader::cursor::CursorBackend;
+use crate::parquet_reader::cursor::CursorPhase;
+use crate::parquet_reader::cursor::ParquetMorselCursor;
+use crate::parquet_reader::cursor::object_fetch::PayloadDictionary;
+use crate::parquet_reader::cursor::object_fetch::PendingIndexedWindowIo;
+use crate::parquet_reader::cursor::object_fetch::spawn_object_chunk_fetch;
 use crate::parquet_reader::morsel::ColSlot;
 use crate::parquet_reader::morsel::DecodeScratch;
 use crate::parquet_reader::morsel::PayloadColumn;
@@ -53,7 +53,7 @@ use crate::parquet_reader::morsel::try_build_native_window_column;
 use crate::parquet_reader::morsel::window_rows_for_budget;
 use crate::pread::ColumnChunkSlice;
 
-pub(super) fn take_window_rows(
+pub(crate) fn take_window_rows(
     batch: &RowVector,
     offset: usize,
     max_rows: usize,
@@ -72,31 +72,31 @@ pub(super) fn take_window_rows(
     n
 }
 
-pub(super) struct NativeWindowState {
-    pub(super) active: Option<Vec<u32>>,
-    pub(super) columns: Vec<PayloadColumn>,
-    pub(super) window_vecs: Box<[Option<Vector>]>,
-    pub(super) total: usize,
-    pub(super) width_rows: usize,
-    pub(super) per_page: usize,
-    pub(super) start: usize,
-    pub(super) cursor: usize,
-    pub(super) scratch: DecodeScratch,
-    pub(super) pending_io: Option<PendingIndexedWindowIo>,
-    pub(super) pending_batch: Option<(RowVector, usize)>,
+pub(crate) struct NativeWindowState {
+    pub(crate) active: Option<Vec<u32>>,
+    pub(crate) columns: Vec<PayloadColumn>,
+    pub(crate) window_vecs: Box<[Option<Vector>]>,
+    pub(crate) total: usize,
+    pub(crate) width_rows: usize,
+    pub(crate) per_page: usize,
+    pub(crate) start: usize,
+    pub(crate) cursor: usize,
+    pub(crate) scratch: DecodeScratch,
+    pub(crate) pending_io: Option<PendingIndexedWindowIo>,
+    pub(crate) pending_batch: Option<(RowVector, usize)>,
 }
 
-pub(super) struct FallbackState {
-    pub(super) slots: Vec<ColSlot>,
-    pub(super) stage_slot_idxs: Vec<usize>,
-    pub(super) scratch: DecodeScratch,
-    pub(super) b_size: usize,
-    pub(super) read_so_far: usize,
-    pub(super) pending_batch: Option<(RowVector, usize)>,
+pub(crate) struct FallbackState {
+    pub(crate) slots: Vec<ColSlot>,
+    pub(crate) stage_slot_idxs: Vec<usize>,
+    pub(crate) scratch: DecodeScratch,
+    pub(crate) b_size: usize,
+    pub(crate) read_so_far: usize,
+    pub(crate) pending_batch: Option<(RowVector, usize)>,
 }
 
 impl ParquetMorselCursor {
-    pub(super) fn is_indexed_payload_col(&self, col_idx: usize, dt: &DataType) -> bool {
+    pub(crate) fn is_indexed_payload_col(&self, col_idx: usize, dt: &DataType) -> bool {
         let rg = self.rg_meta();
         self.pages
             .as_ref()
@@ -106,7 +106,7 @@ impl ParquetMorselCursor {
             && supports_native_col(rg, col_idx, dt)
     }
 
-    pub(super) fn build_native_window_state(
+    pub(crate) fn build_native_window_state(
         &self,
         active: Option<Vec<u32>>,
         cached: Vec<Option<CachedFilterCol>>,
@@ -388,7 +388,7 @@ impl ParquetMorselCursor {
         }
     }
 
-    pub(super) fn build_fallback_state(&self) -> exn::Result<FallbackState, IoError> {
+    pub(crate) fn build_fallback_state(&self) -> exn::Result<FallbackState, IoError> {
         let rg = self.rg_meta();
         let out_col_count = self.proj_indices.len();
         let mut slots: Vec<ColSlot> = Vec::with_capacity(out_col_count + self.stages.len());
@@ -436,7 +436,7 @@ impl ParquetMorselCursor {
         })
     }
 
-    pub(super) fn step_gather_single_window(
+    pub(crate) fn step_gather_single_window(
         &mut self,
         active: Option<Vec<u32>>,
         mut cached: Vec<Option<CachedFilterCol>>,
@@ -546,7 +546,7 @@ impl ParquetMorselCursor {
         Ok(None)
     }
 
-    pub(super) fn step_emit_native_windows(
+    pub(crate) fn step_emit_native_windows(
         &mut self,
         mut ws: NativeWindowState,
     ) -> exn::Result<Option<MorselPoll>, IoError> {
@@ -810,7 +810,7 @@ impl ParquetMorselCursor {
         Ok(Some(MorselPoll::Batch(batch)))
     }
 
-    pub(super) fn step_emit_fallback(
+    pub(crate) fn step_emit_fallback(
         &mut self,
         mut fb: FallbackState,
     ) -> exn::Result<MorselPoll, IoError> {

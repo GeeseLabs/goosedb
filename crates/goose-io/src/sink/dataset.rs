@@ -23,20 +23,6 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 
-use super::SinkCommitSummary;
-use super::SinkConfig;
-use super::SinkFormat;
-use super::SinkWriteMode;
-use super::StagedDataFile;
-use super::lock::RemoteDatasetCommit;
-use super::lock::RemoteSingleFileCommit;
-use super::lock::commit_local_dir_atomic;
-use super::lock::commit_local_single_file;
-use super::lock::commit_remote_dataset_files;
-use super::lock::commit_remote_single_file;
-use super::lock::dir_is_empty;
-use super::lock::validate_local_dir_overwrite_target;
-use super::text::TextPartWriter;
 use crate::IoError;
 use crate::ParquetTableSource;
 use crate::TableSource;
@@ -53,6 +39,20 @@ use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::redact_uri;
+use crate::sink::SinkCommitSummary;
+use crate::sink::SinkConfig;
+use crate::sink::SinkFormat;
+use crate::sink::SinkWriteMode;
+use crate::sink::StagedDataFile;
+use crate::sink::lock::RemoteDatasetCommit;
+use crate::sink::lock::RemoteSingleFileCommit;
+use crate::sink::lock::commit_local_dir_atomic;
+use crate::sink::lock::commit_local_single_file;
+use crate::sink::lock::commit_remote_dataset_files;
+use crate::sink::lock::commit_remote_single_file;
+use crate::sink::lock::dir_is_empty;
+use crate::sink::lock::validate_local_dir_overwrite_target;
+use crate::sink::text::TextPartWriter;
 use crate::text_source::sample_text_layout;
 use crate::text_source::sample_text_layout_from_keys;
 
@@ -65,7 +65,7 @@ pub fn validate_sample_target(
 ) -> exn::Result<(), IoError> {
     let location = config.target_location();
     config.validate_dataset_target(&location)?;
-    super::validate_partition_columns(config, schema)?;
+    crate::sink::validate_partition_columns(config, schema)?;
     match config.format {
         SinkFormat::Iceberg => check_iceberg_directory(config, &[], |location| {
             crate::iceberg::writer::preflight_existing_overwrite(
@@ -92,7 +92,7 @@ pub fn validate_sample_target(
     Ok(())
 }
 
-pub(super) fn validate_iceberg_overwrite(
+pub(crate) fn validate_iceberg_overwrite(
     config: &SinkConfig,
     staged: &[StagedDataFile],
 ) -> exn::Result<(), IoError> {
@@ -229,13 +229,13 @@ fn existing_keys(
 
 /// How the files of an existing dataset and a new write are combined.
 #[derive(Clone, Copy, Default)]
-pub(super) struct PublishRules<'a> {
+pub(crate) struct PublishRules<'a> {
     /// Leave the files that are already there for the caller to remove.
-    pub(super) keep_existing: bool,
+    pub(crate) keep_existing: bool,
     /// Columns a catalog declares for the dataset. Text files alone do not record types.
-    pub(super) declared: Option<&'a Schema>,
+    pub(crate) declared: Option<&'a Schema>,
     /// Layout decisions used while staging non-empty append shards.
-    pub(super) staged_layouts: &'a [AppendSchemaDecision],
+    pub(crate) staged_layouts: &'a [AppendSchemaDecision],
 }
 
 fn resolve_declared_schema<'a>(
@@ -574,7 +574,7 @@ fn settle_text_schema(
 
 /// Inspects an existing Parquet, CSV or JSONL directory target (local or remote) to reconcile
 /// Hive partition routing and `PathOnlyHive` physical column projection before staging parts.
-pub(super) fn resolve_dataset_existing_layout(
+pub(crate) fn resolve_dataset_existing_layout(
     config: &SinkConfig,
     schema: &Schema,
 ) -> exn::Result<Option<AppendSchemaDecision>, IoError> {
@@ -690,7 +690,7 @@ fn validate_existing(
     Ok(())
 }
 
-pub(super) fn prepare_remote(
+pub(crate) fn prepare_remote(
     config: &SinkConfig,
     schema: &Schema,
     store: &OpenDalObjectStore,
@@ -756,7 +756,7 @@ fn empty_append(config: &SinkConfig, target_path: PathBuf) -> SinkCommitSummary 
     }
 }
 
-pub(super) fn commit_remote(
+pub(crate) fn commit_remote(
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
@@ -886,7 +886,7 @@ fn first_local_goose_file(dir: &Path) -> exn::Result<Option<PathBuf>, IoError> {
     Ok(found)
 }
 
-pub(super) fn commit_local(
+pub(crate) fn commit_local(
     config: &SinkConfig,
     schema: &Schema,
     staged_files: Vec<StagedDataFile>,

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! High-level object listing, conditional writes, deletion, and S3 multipart cleanup
-//! for [`super::OpenDalObjectStore`].
+//! for [`crate::opendal_store::OpenDalObjectStore`].
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -26,24 +26,6 @@ use goose_ir::ErrorCode;
 use opendal::Operator;
 use reqsign_core::SignRequest;
 
-use super::DEFAULT_OP_TIMEOUT;
-use super::InvalidateCacheLease;
-use super::ListedEntry;
-use super::OpenDalObjectStore;
-use super::ResolvedTarget;
-use super::grant_prop;
-use super::is_oss_endpoint;
-use super::normalize_etag;
-use super::uri;
-use super::uri::ParsedLocation;
-use super::uri::ParsedScheme;
-use super::uri::is_local_location;
-use super::uri::local_path_from_location;
-use super::uri::map_opendal_error;
-use super::uri::map_opendal_error_with_context;
-use super::uri::parse_location;
-use super::uri::redact_uri;
-use super::uri::remote_uri_from_key;
 use crate::IoError;
 use crate::credentials::ScopedGrant;
 use crate::global::S3CasProbeKey;
@@ -51,6 +33,24 @@ use crate::global::S3CasProbeOutcome;
 use crate::object_store::ObjectStore;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
+use crate::opendal_store::DEFAULT_OP_TIMEOUT;
+use crate::opendal_store::InvalidateCacheLease;
+use crate::opendal_store::ListedEntry;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::ResolvedTarget;
+use crate::opendal_store::grant_prop;
+use crate::opendal_store::is_oss_endpoint;
+use crate::opendal_store::normalize_etag;
+use crate::opendal_store::uri;
+use crate::opendal_store::uri::ParsedLocation;
+use crate::opendal_store::uri::ParsedScheme;
+use crate::opendal_store::uri::is_local_location;
+use crate::opendal_store::uri::local_path_from_location;
+use crate::opendal_store::uri::map_opendal_error;
+use crate::opendal_store::uri::map_opendal_error_with_context;
+use crate::opendal_store::uri::parse_location;
+use crate::opendal_store::uri::redact_uri;
+use crate::opendal_store::uri::remote_uri_from_key;
 
 /// Bounded runtime cache size for S3 conditional-write probe outcomes.
 const MAX_S3_CAS_PROBE_CACHE_ENTRIES: usize = 1024;
@@ -1289,7 +1289,7 @@ impl OpenDalObjectStore {
         self.read_whole(key, true).await
     }
 
-    pub(super) async fn read_whole(
+    pub(crate) async fn read_whole(
         &self,
         key: &str,
         admit_local: bool,

@@ -20,21 +20,21 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::SampleField;
-use super::TextFileEntry;
-use super::TextFormat;
-use super::TextScanOptions;
-use super::document;
-use super::infer_schema_from_sample;
-use super::open_text_file;
-use super::read_sample_prefix;
-use super::resolve_compression;
-use super::resolve_file_len;
-use super::sniff_delimiter;
 use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
+use crate::text_source::SampleField;
+use crate::text_source::TextFileEntry;
+use crate::text_source::TextFormat;
+use crate::text_source::TextScanOptions;
+use crate::text_source::document;
+use crate::text_source::infer_schema_from_sample;
+use crate::text_source::open_text_file;
+use crate::text_source::read_sample_prefix;
+use crate::text_source::resolve_compression;
+use crate::text_source::resolve_file_len;
+use crate::text_source::sniff_delimiter;
 use crate::text_stream::TextCompression;
 use crate::text_stream::read_prefix;
 
@@ -93,7 +93,7 @@ fn fields_fit(fields: &[SampleField]) -> bool {
     }) <= MAX_ENTRY_BYTES / 2
 }
 
-pub(super) fn sample_file(
+pub(crate) fn sample_file(
     entry: &TextFileEntry,
     store: Option<&Arc<dyn ObjectStore>>,
     format: TextFormat,

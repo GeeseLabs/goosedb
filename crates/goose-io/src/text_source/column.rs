@@ -22,12 +22,12 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::TextScanOptions;
-use super::infer::JsonText;
-use super::infer::csv_word_with_column;
-use super::infer::is_null_text_with;
-use super::infer::json_word;
 use crate::IoError;
+use crate::text_source::TextScanOptions;
+use crate::text_source::infer::JsonText;
+use crate::text_source::infer::csv_word_with_column;
+use crate::text_source::infer::is_null_text_with;
+use crate::text_source::infer::json_word;
 
 /// Borrow the display spelling of a short, already validated JSON number.
 /// A decimal with at most 15 significant digits round-trips through f64.
@@ -165,7 +165,7 @@ impl Column {
 
     /// A quoted field is never a null marker for a string column, so `""`
     /// reads as an empty string and `"NULL"` as the text `NULL`.
-    pub(super) fn csv(
+    pub(crate) fn csv(
         &mut self,
         raw: Option<&str>,
         quoted: bool,
