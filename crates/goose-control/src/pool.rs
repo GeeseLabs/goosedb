@@ -703,8 +703,21 @@ impl Pool {
             .sum()
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn try_publish_warm<'a>(
         &'a self,
+        cluster: &'a ClusterState,
+        id: &str,
+        demand: &WorkerDemand,
+        required: usize,
+        retry: bool,
+    ) -> WarmAdmission<'a> {
+        self.try_publish_warm_for(&Default::default(), cluster, id, demand, required, retry)
+    }
+
+    pub(crate) fn try_publish_warm_for<'a>(
+        &'a self,
+        tenant: &goose_ir::TenantTag,
         cluster: &'a ClusterState,
         id: &str,
         demand: &WorkerDemand,
@@ -781,9 +794,14 @@ impl Pool {
                 })
             });
         }
-        let tenant = goose_ir::TenantTag::current();
-        state.clock.activate(&tenant);
-        let lease = self.grant(&mut state, id, tenant, final_mem, chosen.into_iter());
+        state.clock.activate(tenant);
+        let lease = self.grant(
+            &mut state,
+            id,
+            tenant.clone(),
+            final_mem,
+            chosen.into_iter(),
+        );
         self.notify(&mut state);
         WarmAdmission::Published(lease)
     }
@@ -863,7 +881,14 @@ impl Pool {
         cancel: Option<&AtomicBool>,
         status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<Lease<'a>, ControlError> {
-        match self.acquire_outcome_with_demand(cluster, id, req, cancel, status)? {
+        match self.acquire_outcome_with_demand(
+            Default::default(),
+            cluster,
+            id,
+            req,
+            cancel,
+            status,
+        )? {
             AcquireOutcome::Leased(lease) => Ok(lease),
             AcquireOutcome::NoWorkers => Err(exn::Exn::new(ControlError::transport(
                 "No healthy workers available in static cluster",
@@ -882,6 +907,7 @@ impl Pool {
         status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<AcquireOutcome<'a>, ControlError> {
         self.acquire_outcome_with_demand(
+            Default::default(),
             cluster,
             id,
             PoolAcquireRequest {
@@ -897,13 +923,13 @@ impl Pool {
 
     pub fn acquire_outcome_with_demand<'a>(
         &'a self,
+        tenant: goose_ir::TenantTag,
         cluster: &'a ClusterState,
         id: &str,
         req: PoolAcquireRequest<'_>,
         cancel: Option<&AtomicBool>,
         mut status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<AcquireOutcome<'a>, ControlError> {
-        let tenant = goose_ir::TenantTag::current();
         let mut registration = Registration {
             pool: self,
             tenant: &tenant,

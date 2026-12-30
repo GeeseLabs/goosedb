@@ -201,16 +201,40 @@ pub struct ControlPlane {
     pub(crate) principal: Arc<goose_io::auth::Principal>,
     pub(crate) caller: Option<goose_io::auth::CallerIdentity>,
     pub(crate) tenant: Option<goose_ir::TenantTag>,
+    pub catalog: ControlCatalog,
+    pub(crate) request_generation: Option<ServerGeneration>,
+    pub(crate) operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
+    pub(crate) overlay: bool,
+    instance: Arc<ControlInstance>,
+}
+
+impl std::ops::Deref for ControlPlane {
+    type Target = ControlInstance;
+
+    fn deref(&self) -> &Self::Target {
+        &self.instance
+    }
+}
+
+// Configuration builders and direct field writes detach only the modified facade.
+impl std::ops::DerefMut for ControlPlane {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.instance)
+    }
+}
+
+/// Resources shared by the coordinator and its request and SQL session overlays.
+#[derive(Clone)]
+pub struct ControlInstance {
+    portal_pool: std::sync::OnceLock<Arc<goose_exec::MemoryPool>>,
+    cancel_pool: Arc<jobs::ControlPool>,
+    io_pool: Arc<jobs::ControlPool>,
     pub(crate) global: Arc<goose_ir::GlobalContext>,
     pub(crate) coordinator: Arc<Coordinator>,
     pub jobs: Arc<JobManager>,
-    pub catalog: ControlCatalog,
-    pub(crate) request_generation: Option<ServerGeneration>,
     pub(crate) reloader: Option<ReloadHandler>,
     pub(crate) reload_lock: Arc<parking_lot::Mutex<Option<WorkspaceSourceDocument>>>,
-    pub(crate) operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     pub(crate) table_authorizer: Option<Arc<dyn TableAuthorizer>>,
-    pub(crate) overlay: bool,
     pub history: Arc<QueryHistory>,
     pub cluster: Arc<ClusterState>,
     pub(crate) result_cache: Arc<result_cache::ResultCache>,
@@ -434,38 +458,11 @@ where
     T: Send + 'static,
 {
     let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
     tokio::task::spawn_blocking(move || {
-        let _tenant = tenant.enter();
+        let _tenant = goose_ir::TenantTag::default().enter();
         let _context = global.enter();
         run()
     })
-}
-
-/// Runs a local control-plane cancellation or timeout stop on a dedicated thread pool isolated
-/// from both query execution and remote object-store I/O.
-pub(crate) async fn spawn_control_cancel<F, T>(run: F) -> Result<T, &'static str>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    crate::jobs::spawn_control_cancel(run).await
-}
-
-/// Runs a durable control-plane store lookup on a dedicated I/O pool isolated from both query
-/// execution and local in-memory job cancellation.
-pub(crate) async fn spawn_control_io_blocking<F, T>(run: F) -> Result<T, &'static str>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    crate::jobs::spawn_control_io_blocking(run).await
-}
-
-/// Schedules a fire-and-forget cancellation (e.g., on PGWire disconnect) on the dedicated cancel
-/// pool so saturated query threads cannot delay cancellation.
-pub(crate) fn submit_control_cancel(run: impl FnOnce() + Send + 'static) {
-    crate::jobs::submit_control_cancel(run);
 }
 
 #[cfg(feature = "test-utils")]
@@ -479,6 +476,10 @@ pub fn parse_tenant_for_test(id: Option<&str>) -> Result<goose_ir::TenantTag, Co
 impl ControlPlane {
     pub fn set_caller_for_test(&mut self, caller: Option<goose_io::auth::CallerIdentity>) {
         self.caller = caller;
+    }
+
+    pub fn portal_pool_for_test(&self) -> &Arc<goose_exec::MemoryPool> {
+        self.portal_pool()
     }
 
     pub fn has_tenant_for_test(&self) -> bool {

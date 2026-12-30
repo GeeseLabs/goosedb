@@ -129,6 +129,7 @@ pub struct WorkerChannelClient {
     coord_session: Arc<TunnelSession>,
     dispatcher: Option<Arc<WorkerTunnelDispatcher>>,
     dispatcher_close_lock: Arc<Mutex<()>>,
+    cancel_pool: Arc<crate::jobs::ControlPool>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     writer_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -250,6 +251,9 @@ impl WorkerChannelClient {
             },
         );
 
+        // An outbound worker runs independently of any coordinator instance.
+        let cancel_pool = crate::jobs::ControlPool::cancel(&global);
+        let reader_pool = cancel_pool.clone();
         let reader_queue = Arc::clone(&queue);
         let reader_closed = Arc::clone(&closed);
         let reader_waiters = Arc::clone(&heartbeat_waiters);
@@ -332,7 +336,7 @@ impl WorkerChannelClient {
             } else {
                 reader_queue.close_abort();
             }
-            let _ = crate::spawn_control_cancel(move || {
+            let _ = reader_pool.run(Default::default(), move || {
                 let _guard = reader_close_lock.lock();
                 reader_dispatcher.close();
             })
@@ -350,6 +354,7 @@ impl WorkerChannelClient {
             coord_session,
             dispatcher: Some(dispatcher),
             dispatcher_close_lock,
+            cancel_pool,
             reader_task: Some(reader_task),
             writer_task: Some(writer_task),
         })
@@ -522,11 +527,13 @@ impl WorkerChannelClient {
         self.queue.close_abort();
         if let Some(dispatcher) = self.dispatcher.take() {
             let close_lock = Arc::clone(&self.dispatcher_close_lock);
-            let _ = crate::spawn_control_cancel(move || {
-                let _guard = close_lock.lock();
-                dispatcher.close();
-            })
-            .await;
+            let _ = self
+                .cancel_pool
+                .run(Default::default(), move || {
+                    let _guard = close_lock.lock();
+                    dispatcher.close();
+                })
+                .await;
         }
     }
 }
@@ -548,7 +555,7 @@ impl Drop for WorkerChannelClient {
         }
         if let Some(dispatcher) = self.dispatcher.take() {
             let close_lock = Arc::clone(&self.dispatcher_close_lock);
-            crate::submit_control_cancel(move || {
+            self.cancel_pool.submit(Default::default(), move || {
                 let _guard = close_lock.lock();
                 dispatcher.close();
             });

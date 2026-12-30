@@ -408,30 +408,42 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
     register(&cluster, "w1", "addr1");
     let heavy = goose_ir::TenantTag::new("heavy", 300).unwrap();
     let light = goose_ir::TenantTag::new("light", 100).unwrap();
-    {
-        let _tag = light.enter();
-        // Historical service puts light ahead of heavy on the fair clock.
-        drop(
-            guard
-                .pool_for_test()
-                .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
-                .unwrap(),
-        );
-    }
-    let lease_heavy = {
-        let _tag = heavy.enter();
-        guard
+    let acquire = |tenant, id| {
+        let outcome = guard
             .pool_for_test()
-            .acquire(&cluster, "job_2", 1, 1, None, |_| Ok(()))
-            .unwrap()
+            .acquire_outcome_with_demand(
+                tenant,
+                &cluster,
+                id,
+                goose_control::pool::PoolAcquireRequest {
+                    need: 1,
+                    bytes: 1,
+                    affinity_keys: &[],
+                    estimated_memory_bytes: 0,
+                },
+                None,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let goose_control::pool::AcquireOutcome::Leased(lease) = outcome else {
+            panic!("expected a lease")
+        };
+        lease
     };
-    let _tag = light.enter();
-    let lease_light = guard
-        .pool_for_test()
-        .acquire(&cluster, "job_3", 1, 1, None, |_| Ok(()))
-        .unwrap();
+    // Historical service puts light ahead of heavy on the fair clock.
+    drop(acquire(light.clone(), "job_1"));
+    let lease_heavy = acquire(heavy, "job_2");
+    let lease_light = acquire(light, "job_3");
     assert_eq!(lease_heavy.addrs, ["addr1"]);
     assert_eq!(lease_light.addrs, ["addr1"]);
+    let slots = guard.pool_for_test().tenant_slots();
+    for id in ["heavy", "light"] {
+        assert!(
+            slots
+                .iter()
+                .any(|(row, _, leased)| row.tenant_id == id && *leased == 1)
+        );
+    }
 }
 
 #[test]

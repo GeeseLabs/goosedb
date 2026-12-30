@@ -20,11 +20,9 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use asyncband::shutdown::ShutdownWatch;
-use goose_exec::MemoryPool;
 use goose_exec::MemoryReservation;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -73,10 +71,8 @@ use crate::jobs::live::ResultChunk;
 
 /// Statements or portals one session may keep.
 pub(super) const MAX_PREPARED: usize = 1024;
-// Allow two default inline results per session and eight such sessions process-wide.
-const MAX_PINNED_BYTES: usize = 32 << 20;
-static PORTAL_POOL: LazyLock<Arc<MemoryPool>> =
-    LazyLock::new(|| MemoryPool::new(8 * MAX_PINNED_BYTES));
+// Allow two default inline results per session.
+pub(super) const MAX_PINNED_BYTES: usize = 32 << 20;
 const ROW_CHUNK_BYTES: usize = 64 << 10;
 const JOB_POLL: Duration = Duration::from_secs(30);
 
@@ -967,23 +963,18 @@ impl<'a> Session<'a> {
             Bound(String),
             Abandoned,
         }
-        struct SubmitCancelGuard {
+        struct SubmitCancelGuard<'a> {
             state: Arc<parking_lot::Mutex<SubmitCancelState>>,
-            jobs: Arc<crate::JobManager>,
+            control: &'a ControlPlane,
         }
-        impl Drop for SubmitCancelGuard {
+        impl Drop for SubmitCancelGuard<'_> {
             fn drop(&mut self) {
                 let mut st = self.state.lock();
                 if let SubmitCancelState::Bound(id) =
                     std::mem::replace(&mut *st, SubmitCancelState::Abandoned)
                 {
                     drop(st);
-                    let jobs = self.jobs.clone();
-                    crate::submit_control_cancel(move || {
-                        if let Err(e) = jobs.cancel_job(&id) {
-                            log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
-                        }
-                    });
+                    self.control.cancel_abandoned(id, self.control.tenant());
                 }
             }
         }
@@ -993,7 +984,7 @@ impl<'a> Session<'a> {
         let submit_state = Arc::new(parking_lot::Mutex::new(SubmitCancelState::Pending));
         let cancel_guard = SubmitCancelGuard {
             state: Arc::clone(&submit_state),
-            jobs: plane.jobs.clone(),
+            control: &plane,
         };
         let submit_state_bg = Arc::clone(&submit_state);
         let control = plane.clone();
@@ -1019,7 +1010,7 @@ impl<'a> Session<'a> {
                             cancelled,
                             job: slot,
                         }) => {
-                            *slot = Some(id.clone());
+                            *slot = Some((id.clone(), control.tenant()));
                             *cancelled
                         }
                         _ => true,
@@ -1027,12 +1018,7 @@ impl<'a> Session<'a> {
                 }
             };
             if should_cancel {
-                let jobs = control.jobs.clone();
-                crate::submit_control_cancel(move || {
-                    if let Err(e) = jobs.cancel_job(&id) {
-                        log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
-                    }
-                });
+                control.cancel_abandoned(id, control.tenant());
             }
             Ok(Some((access, job)))
         });
@@ -1048,8 +1034,8 @@ impl<'a> Session<'a> {
             return Err(refusal.take().unwrap_or_else(PgError::cancelled).into());
         };
         let id = job.job_id.clone();
-        if active.started(&id) {
-            cancel_job(plane.jobs.clone(), id.clone()).await;
+        if active.started(&id, plane.tenant()) {
+            cancel_job(&plane, id.clone(), plane.tenant()).await;
         }
         while !job.state.terminal() {
             job = tokio::select! {
@@ -1121,7 +1107,10 @@ impl<'a> Session<'a> {
         let bytes = bytes
             .filter(|&n| n > 0 && n <= MAX_PINNED_BYTES - used)
             .ok_or_else(limit)?;
-        let mut reservation = MemoryReservation::new(Some(PORTAL_POOL.clone()), "PgWire portal");
+        let mut reservation = MemoryReservation::new(
+            Some(self.shared.control.portal_pool().clone()),
+            "PgWire portal",
+        );
         reservation.try_grow(bytes).map_err(|_| limit())?;
         Ok(Arc::new(PinnedResult { data, reservation }))
     }

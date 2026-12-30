@@ -80,11 +80,12 @@ impl ControlPlane {
         );
         let cluster = Arc::new(ClusterState::new(cfg.scale_out_threshold_bytes));
         cluster.set_shuffle_uri(effective_shuffle_uri);
-        Self {
-            principal: Arc::new(goose_io::auth::Principal::operator()),
-            caller: None,
-            tenant: Default::default(),
-            global: goose_ir::GlobalContext::current(),
+        let global = goose_ir::GlobalContext::current();
+        let instance = Arc::new(crate::ControlInstance {
+            portal_pool: Default::default(),
+            cancel_pool: jobs::ControlPool::cancel(&global),
+            io_pool: jobs::ControlPool::io(&global),
+            global,
             coordinator: Arc::new(
                 Coordinator::with_sink_runtime(sink_runtime)
                     .with_worker_activity(cluster.clone())
@@ -93,13 +94,9 @@ impl ControlPlane {
             jobs: Arc::new(JobManager::in_memory(Arc::new(MemoryJobStore::new(
                 cfg.max_history,
             )))),
-            catalog,
-            request_generation: None,
             reloader: None,
             reload_lock: Arc::default(),
-            operator_runtime: None,
             table_authorizer: None,
-            overlay: false,
             history: Arc::new(QueryHistory::new(cfg.max_history)),
             cluster,
             result_cache: Arc::new(result_cache::ResultCache::new(cfg.result_cache)),
@@ -121,6 +118,16 @@ impl ControlPlane {
             state_credentials: cfg.state_credentials,
             catalog_update: Arc::default(),
             adhoc_write_epoch: Arc::default(),
+        });
+        Self {
+            instance,
+            principal: Arc::new(goose_io::auth::Principal::operator()),
+            caller: None,
+            tenant: Default::default(),
+            catalog,
+            request_generation: None,
+            operator_runtime: None,
+            overlay: false,
         }
     }
 
@@ -130,23 +137,27 @@ impl ControlPlane {
     }
 
     pub fn tenant(&self) -> goose_ir::TenantTag {
-        self.tenant
-            .clone()
-            .unwrap_or_else(goose_ir::TenantTag::current)
+        self.tenant.clone().unwrap_or_default()
     }
 
     pub fn session_overlay_with_tenant(&self, tenant: goose_ir::TenantTag) -> Self {
+        let _tenant = tenant.enter();
         self.session_overlay().with_tenant(tenant)
     }
 
-    pub(crate) fn enter_tenant(&self) -> Option<goose_ir::TenantScope> {
-        self.tenant.as_ref().map(goose_ir::TenantTag::enter)
+    pub(crate) fn enter_tenant(&self) -> goose_ir::TenantScope {
+        self.tenant().enter()
     }
 
     /// Uses an explicit host context for requests and new SQL session overlays.
     pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
         self.catalog = self.catalog.fork_with_global_context(global.clone());
-        self.global = global;
+        if !Arc::ptr_eq(&self.global, &global) {
+            self.portal_pool = Default::default();
+            self.cancel_pool = jobs::ControlPool::cancel(&global);
+            self.io_pool = jobs::ControlPool::io(&global);
+            self.global = global;
+        }
         self
     }
 

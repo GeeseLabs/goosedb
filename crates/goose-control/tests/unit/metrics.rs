@@ -60,8 +60,8 @@ fn prometheus_families_have_one_header_and_contiguous_samples() {
     let control = ControlPlane::new(Default::default());
     control.execute_sql("SELECT 1", None).unwrap();
     for id in ["metric-a", "metric-b"] {
-        let _scope = goose_ir::TenantTag::new(id, 150).unwrap().enter();
-        drop(control.cluster.begin_query());
+        let tenant = goose_ir::TenantTag::new(id, 150).unwrap();
+        drop(control.cluster.begin_query_for(tenant));
     }
     let metrics = control.prometheus_metrics();
     check(&metrics);

@@ -878,10 +878,14 @@ pub(crate) async fn spawn_checked<T: Send + 'static>(
 }
 
 pub(crate) async fn spawn_control_checked<T: Send + 'static>(
+    control: &crate::ControlPlane,
+    tenant: goose_ir::TenantTag,
     panic_ctx: &'static str,
     f: impl FnOnce() -> exn::Result<T, ControlError> + Send + 'static,
 ) -> exn::Result<T, ControlError> {
-    crate::spawn_control_cancel(f)
+    control
+        .cancel_pool
+        .run(tenant, f)
         .await
         .map_err(|e| exn::Exn::new(ControlError::internal(format!("{panic_ctx}: {e}"))))
         .and_then(|r| r)

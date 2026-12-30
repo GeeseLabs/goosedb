@@ -61,10 +61,8 @@ pub(crate) use self::id::job_epoch;
 pub use self::id::new_job_id;
 pub(crate) use self::id::resume_after;
 pub use self::params::bind_params;
+pub(crate) use self::pool::ControlPool;
 use self::pool::QueryExecutionPool;
-pub(crate) use self::pool::spawn_control_cancel;
-pub(crate) use self::pool::spawn_control_io_blocking;
-pub(crate) use self::pool::submit_control_cancel;
 pub use self::results::PageError;
 pub(crate) use self::results::ResultData;
 use self::results::Results;
@@ -571,6 +569,8 @@ impl JobManager {
         };
         let timer = |delay: Duration, reason: StopReason, stream: Option<Arc<live::LiveArrow>>| {
             let manager = Arc::downgrade(self);
+            let pool = control.cancel_pool.clone();
+            let tenant = req.tenant.clone();
             let id = job.job_id.clone();
             runtime()
                 .spawn(control.global.scope(async move {
@@ -580,7 +580,8 @@ impl JobManager {
                     tokio::time::sleep(delay).await;
                     if let Some(manager) = manager.upgrade() {
                         let timed_out = id.clone();
-                        match crate::spawn_control_cancel(move || manager.stop(&timed_out, reason))
+                        match pool
+                            .run(tenant, move || manager.stop(&timed_out, reason))
                             .await
                         {
                             Ok(Ok(_)) => {}

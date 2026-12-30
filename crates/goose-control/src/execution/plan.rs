@@ -68,6 +68,7 @@ pub(super) enum ExecutionDispatch<'a> {
 
 pub(super) struct SqlExecContext<'a> {
     pub(super) query_id: &'a str,
+    pub(super) scheduling_tenant: &'a goose_ir::TenantTag,
     pub(super) max_rows: Option<usize>,
     pub(super) started_ns: u64,
     pub(super) chosen_route: &'a mut RoutingMode,
@@ -721,7 +722,7 @@ impl ControlPlane {
             if !initial.is_empty()
                 && let Some((ns, _)) = budget.observed_query_cpu()
             {
-                crate::metrics::record_worker_cpu(ns);
+                crate::metrics::record_worker_cpu(ctx.scheduling_tenant, ns);
             }
             let observed = budget.stage_progress().2.saturating_sub(before);
             let reported = result
