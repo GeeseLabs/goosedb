@@ -25,10 +25,15 @@ use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
+use crate::primitives::key_pack::INLINE_STR3_BITS;
 use crate::primitives::key_pack::KeyPacker;
 use crate::primitives::key_pack::KeyScalar;
+pub use crate::primitives::key_pack::PackedWord as Word;
+pub use crate::primitives::key_pack::U192;
 use crate::primitives::key_pack::fixed_bits;
+pub(crate) use crate::primitives::key_pack::pack_inline_view3 as inline_word;
 use crate::primitives::key_pack::scalar_key_word;
+use crate::primitives::key_pack::unpack_inline_view3;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntEnc {
@@ -65,29 +70,6 @@ impl FieldBits {
 pub struct Layout {
     pub fields: Vec<FieldBits>,
     pub bits: u32,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct U192([u64; 3]);
-
-impl U192 {
-    #[inline]
-    fn to_le_bytes(self) -> [u8; 24] {
-        let mut out = [0u8; 24];
-        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
-        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
-        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
-        out
-    }
-}
-
-impl std::ops::BitOrAssign for U192 {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0[0] |= rhs.0[0];
-        self.0[1] |= rhs.0[1];
-        self.0[2] |= rhs.0[2];
-    }
 }
 
 pub enum Words {
@@ -229,13 +211,6 @@ pub(crate) fn i64_scalar_enc(v: i64) -> IntEnc {
 #[inline]
 pub(crate) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
     a.max(b)
-}
-
-// Three bytes and their length fit in 26 bits. Normalize unused inline
-// padding so equal strings or binary values have one packed representation.
-pub(crate) fn inline_word(view: goose_vector::StringView) -> u32 {
-    let mask = (1 << (view.len * 8)) - 1;
-    (view.len << 24) | (view.prefix_u32_le() & mask)
 }
 
 impl Layout {
@@ -386,7 +361,7 @@ impl Layout {
                 _ => IntEnc::Full,
             };
             let width = match ty {
-                DataType::Utf8 | DataType::Binary => 26,
+                DataType::Utf8 | DataType::Binary => INLINE_STR3_BITS,
                 _ => enc.width(fixed_bits(ty)?),
             };
             let mut nullable = match reader {
@@ -447,117 +422,6 @@ impl Layout {
             bits = next.bits;
         }
         Some(Self { fields, bits })
-    }
-}
-
-pub trait Word: Copy + Eq + Default + std::ops::BitOrAssign {
-    fn shifted(v: u128, shift: u32) -> Self;
-    fn bit_set(self, bit: u32) -> bool;
-    fn extract(self, offset: u32, width: u32) -> u128;
-    fn hash(self) -> u64;
-}
-
-impl Word for u64 {
-    #[inline]
-    fn shifted(v: u128, shift: u32) -> Self {
-        (v as u64) << shift
-    }
-    #[inline]
-    fn bit_set(self, bit: u32) -> bool {
-        self & (1u64 << bit) != 0
-    }
-    #[inline]
-    fn extract(self, offset: u32, width: u32) -> u128 {
-        let mask = u64::MAX >> (64 - width);
-        u128::from((self >> offset) & mask)
-    }
-    #[inline]
-    fn hash(self) -> u64 {
-        goose_ir::hash::hash_u64(self)
-    }
-}
-impl Word for u128 {
-    #[inline]
-    fn shifted(v: u128, shift: u32) -> Self {
-        v << shift
-    }
-    #[inline]
-    fn bit_set(self, bit: u32) -> bool {
-        self & (1u128 << bit) != 0
-    }
-    #[inline]
-    fn extract(self, offset: u32, width: u32) -> u128 {
-        let mask = u128::MAX >> (128 - width);
-        (self >> offset) & mask
-    }
-    #[inline]
-    fn hash(self) -> u64 {
-        goose_ir::hash::hash_bytes(&self.to_le_bytes())
-    }
-}
-impl Word for U192 {
-    #[inline]
-    fn shifted(v: u128, shift: u32) -> Self {
-        let lo = v as u64;
-        let hi = (v >> 64) as u64;
-        let word_idx = (shift / 64) as usize;
-        let bit_off = shift % 64;
-        let mut out = [0u64; 3];
-        if word_idx < 3 {
-            out[word_idx] |= lo << bit_off;
-            if bit_off > 0 && word_idx + 1 < 3 {
-                out[word_idx + 1] |= lo >> (64 - bit_off);
-            }
-            if hi != 0 && word_idx + 1 < 3 {
-                out[word_idx + 1] |= hi << bit_off;
-                if bit_off > 0 && word_idx + 2 < 3 {
-                    out[word_idx + 2] |= hi >> (64 - bit_off);
-                }
-            }
-        }
-        Self(out)
-    }
-    #[inline]
-    fn bit_set(self, bit: u32) -> bool {
-        (self.0[(bit / 64) as usize] >> (bit % 64)) & 1 != 0
-    }
-    #[inline]
-    fn extract(self, offset: u32, width: u32) -> u128 {
-        let w = (offset / 64) as usize;
-        let b = offset % 64;
-        let lo = if b == 0 {
-            self.0[w]
-        } else {
-            let hi_part = if w + 1 < 3 {
-                self.0[w + 1] << (64 - b)
-            } else {
-                0
-            };
-            (self.0[w] >> b) | hi_part
-        };
-        let hi = if width <= 64 {
-            0u64
-        } else if b == 0 {
-            if w + 1 < 3 { self.0[w + 1] } else { 0 }
-        } else {
-            let mid = if w + 1 < 3 { self.0[w + 1] >> b } else { 0 };
-            let top = if w + 2 < 3 {
-                self.0[w + 2] << (64 - b)
-            } else {
-                0
-            };
-            mid | top
-        };
-        let raw = u128::from(lo) | (u128::from(hi) << 64);
-        if width >= 128 {
-            raw
-        } else {
-            raw & ((1u128 << width) - 1)
-        }
-    }
-    #[inline]
-    fn hash(self) -> u64 {
-        goose_ir::hash::hash_bytes(&self.to_le_bytes())
     }
 }
 
@@ -944,10 +808,7 @@ impl GenericAggTable {
                             views.len(),
                             key.is_none(),
                         );
-                        let v = key.unwrap_or_default() as u32;
-                        views.push(goose_vector::StringView::new_inline(
-                            &v.to_le_bytes()[..(v >> 24) as usize],
-                        ));
+                        views.push(unpack_inline_view3(key.unwrap_or_default() as u32));
                     }
                 }
             }

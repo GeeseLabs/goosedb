@@ -38,6 +38,7 @@ use crate::operators::window::ordered_prefix::finalize_f64_exact;
 use crate::operators::window::ordered_prefix::finalize_i64;
 use crate::operators::window::ordered_prefix::finalize_u64;
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::pack_ordered_u64_chunk;
 
 /// Uninitialized `(sort key, row)` slot of a packed sort buffer.
 type PackedSlot = MaybeUninit<(u64, u32)>;
@@ -56,30 +57,16 @@ pub(crate) fn build_packed_one(
     }
     let eff = MorselThreadPool::effective_workers(n, 16, workers);
     if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS {
-        let dst = &mut buf.spare_capacity_mut()[..n];
-        let first_row = rows[0];
-        let first_key = col.key(first_row as usize);
-        dst[0].write((first_key, first_row));
-        let mut min_key = first_key;
-        let mut max_key = first_key;
-        let mut prev_key = first_key;
-        let mut prev_row = first_row;
-        let mut sorted = true;
-        let mut rows_asc = true;
-        for i in 1..n {
-            let r = rows[i];
-            let k = col.key(r as usize);
-            dst[i].write((k, r));
-            min_key = min_key.min(k);
-            max_key = max_key.max(k);
-            sorted &= prev_key < k || (prev_key == k && prev_row <= r);
-            rows_asc &= prev_row < r;
-            prev_key = k;
-            prev_row = r;
-        }
-        // SAFETY: every slot in `0..n` was written above.
+        let stats = pack_ordered_u64_chunk(rows, col, &mut buf.spare_capacity_mut()[..n]);
+        // SAFETY: `pack_ordered_u64_chunk` initialized every slot in `0..n`.
         unsafe { buf.set_len(n) };
-        return (buf, min_key, max_key, sorted, rows_asc);
+        return (
+            buf,
+            stats.min_key,
+            stats.max_key,
+            stats.sorted,
+            stats.rows_asc,
+        );
     }
 
     let chunk_size = n.div_ceil(eff);
@@ -95,49 +82,25 @@ pub(crate) fn build_packed_one(
     let stats = MorselThreadPool::global().map(num_chunks, eff, |ci| {
         let start = ci * chunk_size;
         let end = (start + chunk_size).min(n);
-        let src = &rows[start..end];
         let mut dst = dst_chunks[ci].lock();
-        let first_row = src[0];
-        let first_key = col.key(first_row as usize);
-        dst[0].write((first_key, first_row));
-        let mut min_key = first_key;
-        let mut max_key = first_key;
-        let mut prev_key = first_key;
-        let mut prev_row = first_row;
-        let mut sorted = true;
-        let mut rows_asc = true;
-        for i in 1..src.len() {
-            let r = src[i];
-            let k = col.key(r as usize);
-            dst[i].write((k, r));
-            min_key = min_key.min(k);
-            max_key = max_key.max(k);
-            sorted &= prev_key < k || (prev_key == k && prev_row <= r);
-            rows_asc &= prev_row < r;
-            prev_key = k;
-            prev_row = r;
-        }
-        (
-            min_key, max_key, first_key, prev_key, first_row, prev_row, sorted, rows_asc,
-        )
+        pack_ordered_u64_chunk(&rows[start..end], col, &mut dst)
     });
     drop(dst_chunks);
     // SAFETY: disjoint chunk slices covered `0..n` and every worker wrote every slot.
     unsafe { buf.set_len(n) };
 
-    let mut min_key = stats[0].0;
-    let mut max_key = stats[0].1;
-    let mut sorted = stats[0].6;
-    let mut rows_asc = stats[0].7;
+    let mut min_key = stats[0].min_key;
+    let mut max_key = stats[0].max_key;
+    let mut sorted = stats[0].sorted;
+    let mut rows_asc = stats[0].rows_asc;
     for w in stats.windows(2) {
-        let (_, _, _, prev_last_key, _, prev_last_row, _, _) = w[0];
-        let (cmin, cmax, cur_first_key, _, cur_first_row, _, csorted, crows_asc) = w[1];
-        min_key = min_key.min(cmin);
-        max_key = max_key.max(cmax);
-        sorted &= csorted
-            && (prev_last_key < cur_first_key
-                || (prev_last_key == cur_first_key && prev_last_row <= cur_first_row));
-        rows_asc &= crows_asc && prev_last_row < cur_first_row;
+        let (prev, cur) = (w[0], w[1]);
+        min_key = min_key.min(cur.min_key);
+        max_key = max_key.max(cur.max_key);
+        sorted &= cur.sorted
+            && (prev.last_key < cur.first_key
+                || (prev.last_key == cur.first_key && prev.last_row <= cur.first_row));
+        rows_asc &= cur.rows_asc && prev.last_row < cur.first_row;
     }
     (buf, min_key, max_key, sorted, rows_asc)
 }

@@ -22,7 +22,7 @@ use goose_vector::FlatVector;
 
 use crate::memory_pool::MemoryReservation;
 use crate::operators::window::ordered_prefix;
-use crate::primitives::key_pack::KeyScalar;
+pub use crate::primitives::key_pack::OrderedKeyCol as PackedCol;
 
 /// Maximum free pool headroom optional packed-order scratch must leave behind on bounded pools.
 const PACKED_SCRATCH_HEADROOM_MAX: usize = 8 * 1024 * 1024;
@@ -48,71 +48,6 @@ pub(crate) fn acquire_packed_scratch<'a>(
     scratch.clear();
     scratch.try_grow_with_headroom(bytes, headroom).ok()?;
     Some(PackedScratchGuard(scratch))
-}
-
-/// Order-preserving fixed-width column encoder for cache-local window partition sorting.
-/// Only constructed for non-null fixed-width columns so each row encodes directly into a `u64`
-/// matching the exact canonical SQL ordering (`OrderedF32`/`OrderedF64` for floats).
-#[derive(Clone, Copy)]
-pub enum PackedCol<'a> {
-    Int8(&'a [i8], bool),
-    Int16(&'a [i16], bool),
-    Int32(&'a [i32], bool),
-    Int64(&'a [i64], bool),
-
-    UInt8(&'a [u8], bool),
-    UInt16(&'a [u16], bool),
-    UInt32(&'a [u32], bool),
-    UInt64(&'a [u64], bool),
-
-    Float32(&'a [f32], bool),
-    Float64(&'a [f64], bool),
-}
-
-impl<'a> PackedCol<'a> {
-    pub fn from_flat(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        if v.nulls().is_some() {
-            return None;
-        }
-        Self::from_flat_values(v, asc)
-    }
-
-    pub(crate) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        Some(match v {
-            FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
-            FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                Self::Int32(values.as_slice(), asc)
-            }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                Self::Int64(values.as_slice(), asc)
-            }
-            FlatVector::UInt8 { values, .. } => Self::UInt8(values.as_slice(), asc),
-            FlatVector::UInt16 { values, .. } => Self::UInt16(values.as_slice(), asc),
-            FlatVector::UInt32 { values, .. } => Self::UInt32(values.as_slice(), asc),
-            FlatVector::UInt64 { values, .. } => Self::UInt64(values.as_slice(), asc),
-            FlatVector::Float32 { values, .. } => Self::Float32(values.as_slice(), asc),
-            FlatVector::Float64 { values, .. } => Self::Float64(values.as_slice(), asc),
-            _ => return None,
-        })
-    }
-
-    #[inline]
-    pub fn key(&self, row: usize) -> u64 {
-        let (k, asc) = match *self {
-            Self::Int8(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int16(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int32(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int64(s, asc) => (s[row].order_key(), asc),
-            Self::UInt8(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt16(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt32(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt64(s, asc) => (s[row], asc),
-            Self::Float32(s, asc) => (u64::from(s[row].order_key()), asc),
-            Self::Float64(s, asc) => (s[row].order_key(), asc),
-        };
-        if asc { k } else { !k }
-    }
 }
 
 pub(crate) enum PackedOrder<'a> {
