@@ -46,7 +46,7 @@ use crate::protocol::ScanCreditEndpoint;
 use crate::protocol::WireMessage;
 use crate::result_stream::ResultChannel;
 use crate::slots::WorkerSlots;
-use crate::slots::worker_capacity;
+use crate::slots::worker_capacity_for_host;
 use crate::transport::ListenerThread;
 use crate::transport::RpcAuthScope;
 use crate::transport::RpcAuthToken;
@@ -140,6 +140,7 @@ impl WorkerScanCreditLease {
 }
 
 pub struct WorkerState {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
     tunnel_jobs: Mutex<HashMap<u64, u64>>,
     scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
@@ -330,7 +331,15 @@ impl WorkerNode {
     }
 
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(Some(bind_addr), config, None, None, None)
+        Self::start_for_host(goose_exec::pool::active_driver_host(), bind_addr, config)
+    }
+
+    pub fn start_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        bind_addr: &str,
+        config: ExecutionConfig,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(host, Some(bind_addr), config, None, None, None)
     }
 
     pub fn start_with_storage(
@@ -338,7 +347,21 @@ impl WorkerNode {
         config: ExecutionConfig,
         storage: Arc<dyn WorkerStorageProvider>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_with_storage_and_token(bind_addr, config, storage, None)
+        Self::start_with_storage_for_host(
+            goose_exec::pool::active_driver_host(),
+            bind_addr,
+            config,
+            storage,
+        )
+    }
+
+    pub fn start_with_storage_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        bind_addr: &str,
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_with_storage_and_token_for_host(host, bind_addr, config, storage, None)
     }
 
     pub fn start_with_storage_and_token(
@@ -347,7 +370,23 @@ impl WorkerNode {
         storage: Arc<dyn WorkerStorageProvider>,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(Some(bind_addr), config, Some(storage), auth, None)
+        Self::start_with_storage_and_token_for_host(
+            goose_exec::pool::active_driver_host(),
+            bind_addr,
+            config,
+            storage,
+            auth,
+        )
+    }
+
+    pub fn start_with_storage_and_token_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        bind_addr: &str,
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+        auth: Option<RpcAuthToken>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(host, Some(bind_addr), config, Some(storage), auth, None)
     }
 
     pub fn start_with_optional_observer(
@@ -357,7 +396,25 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(Some(bind_addr), config, Some(storage), auth, observer)
+        Self::start_with_optional_observer_for_host(
+            goose_exec::pool::active_driver_host(),
+            bind_addr,
+            config,
+            storage,
+            auth,
+            observer,
+        )
+    }
+
+    pub fn start_with_optional_observer_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        bind_addr: &str,
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+        auth: Option<RpcAuthToken>,
+        observer: Option<FragmentObserver>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(host, Some(bind_addr), config, Some(storage), auth, observer)
     }
 
     /// Starts a worker without binding any inbound TCP listener (control-plane tunnel only).
@@ -367,7 +424,24 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(None, config, Some(storage), auth, observer)
+        Self::start_tunnel_only_for_host(
+            goose_exec::pool::active_driver_host(),
+            config,
+            storage,
+            auth,
+            observer,
+        )
+    }
+
+    /// Starts a tunnel-only worker bound to an explicit [`goose_ir::GlobalContext`].
+    pub fn start_tunnel_only_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+        auth: Option<RpcAuthToken>,
+        observer: Option<FragmentObserver>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(host, None, config, Some(storage), auth, observer)
     }
 
     /// Creates a tunnel dispatcher bound to this worker's execution state.
@@ -376,14 +450,17 @@ impl WorkerNode {
     }
 
     fn start_inner(
+        host: Arc<goose_ir::GlobalContext>,
         bind_addr: Option<&str>,
         config: ExecutionConfig,
         storage: Option<Arc<dyn WorkerStorageProvider>>,
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        let memory = MemoryPool::worker_root(
-            crate::slots::worker_memory_budget(config.memory_limit_bytes).unwrap_or(usize::MAX),
+        let memory = MemoryPool::worker_root_for_host(
+            crate::slots::worker_memory_budget_for_host(&host, config.memory_limit_bytes)
+                .unwrap_or(usize::MAX),
+            Arc::clone(&host),
         );
         let stage_shuffle_cap = config
             .memory_limit_bytes
@@ -416,7 +493,7 @@ impl WorkerNode {
         };
         let addr = listener.as_ref().map(|(_, addr)| *addr);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let cpu_workers = config.num_drivers.min(crate::transport::host_cpus());
+        let cpu_workers = config.num_drivers.min(host.available_parallelism().max(1));
         let local_addr = addr.map_or_else(String::new, |a| a.to_string());
         let state = Arc::new(WorkerState {
             tunnel_jobs: Mutex::default(),
@@ -424,16 +501,19 @@ impl WorkerNode {
             observer,
             local_addr,
             partition_store: ShufflePartitionStore::new(shuffle_pool, config.shuffle_force_spill),
-            slots: Arc::new(WorkerSlots::new(worker_capacity(
-                config.num_drivers,
-                config.memory_limit_bytes,
-            ))),
-            cpu_pool: Arc::new(MorselThreadPool::for_worker(cpu_workers)),
+            slots: Arc::new(WorkerSlots::for_host(
+                Arc::clone(&host),
+                worker_capacity_for_host(&host, config.num_drivers, config.memory_limit_bytes),
+            )),
+            cpu_pool: Arc::new(
+                MorselThreadPool::for_worker(cpu_workers).with_host(Arc::clone(&host)),
+            ),
             instance_id: crate::cluster::next_distributed_job_id(),
             auth: auth.clone(),
             storage,
             config,
-            inbox: Arc::new(WorkerJobRegistry::default()),
+            inbox: Arc::new(WorkerJobRegistry::for_host(Arc::clone(&host))),
+            host,
             memory,
             active_tasks: AtomicUsize::new(0),
             accepting_stages: Mutex::new(true),

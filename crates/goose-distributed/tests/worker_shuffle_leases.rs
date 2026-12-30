@@ -27,11 +27,16 @@ use goose_vector::SpillRuntime;
 #[test]
 fn cancel_and_idle_expiry_release_sealed_shuffle() {
     for spill in [false, true] {
+        let clock = Arc::new(SimClock::new(GlobalContext::global().monotonic_ns()));
+        let host = GlobalContext::builder_from_host()
+            .monotonic_clock(clock.clone())
+            .build();
+        let _scope = host.enter();
         let config = ExecutionConfig {
             shuffle_force_spill: spill,
             ..Default::default()
         };
-        let worker = WorkerNode::start("127.0.0.1:0", config).unwrap();
+        let worker = WorkerNode::start_for_host(Arc::clone(&host), "127.0.0.1:0", config).unwrap();
         let inbox = &worker.state().inbox;
         let store = worker.partition_store();
         let dir = tempfile::tempdir().unwrap();
@@ -68,11 +73,6 @@ fn cancel_and_idle_expiry_release_sealed_shuffle() {
         send_rpc(&worker.addr(), &WireMessage::CancelJob { job_id: 1 }).unwrap();
         assert!(!store.has_attempt(1, 1));
         let stage = inbox.enter_stage(2, false).unwrap();
-        let clock = Arc::new(SimClock::new(GlobalContext::current().monotonic_ns()));
-        let host = GlobalContext::isolated()
-            .monotonic_clock(clock.clone())
-            .build();
-        let _scope = host.enter();
         const HOUR_NS: u64 = 3_600_000_000_000;
         clock.advance_by(HOUR_NS);
         inbox.reap_idle();

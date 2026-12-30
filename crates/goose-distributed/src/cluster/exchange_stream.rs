@@ -178,12 +178,12 @@ pub(crate) fn build_stage_exchange_stream_override(
     // All exchanges and consumers of this stage share one cap for resident indexes.
     let directories = pool.child(packed::directory_budget(pool.limit_bytes()));
     let inbox = Arc::clone(inbox);
+    let host = Arc::clone(inbox.host());
     let cancelled_arc = Arc::clone(cancelled);
     let spec_map_arc = Arc::new(spec_map);
     let store_exchanges_arc: Arc<[u64]> = Arc::from(incoming_object_store_exchanges);
     let fetcher = DataLaneShuffleFetcher::for_tenant(auth, Some(Arc::clone(&pool)), tenant);
-    let prefetch_workers =
-        (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(1, 32);
+    let prefetch_workers = (host.available_parallelism() / 2).clamp(1, 32);
     Ok(Arc::new(move |node| {
         let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
             return Ok(None);
@@ -245,7 +245,7 @@ pub(crate) fn build_stage_exchange_stream_override(
                 let prefixes = store
                     .segment_index_prefixes(
                         &prefix_reqs,
-                        unique_runs.len().clamp(1, segment_open_concurrency()),
+                        unique_runs.len().clamp(1, segment_open_concurrency(&host)),
                     )
                     .map_err(ExecError::from_io)?;
                 for ((run, observed), prefetched) in
@@ -292,6 +292,7 @@ pub(crate) fn build_stage_exchange_stream_override(
             let stream: Arc<dyn goose_exec::engine::ExchangeBatchStream> =
                 Arc::new(CommittedStream {
                     inner: Arc::new(CommittedInner {
+                        host: Arc::clone(&host),
                         peers,
                         pool: pool.clone(),
                         source,

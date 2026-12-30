@@ -464,7 +464,13 @@ impl Coordinator {
             && input_plan.reserved_stage.is_none()
             && env.credit_job.is_none()
             && stage_work_lease.as_ref().is_none_or(|l| l.is_static))
-        .then(|| StageRace::new(env.config.speculation, active_workers))
+        .then(|| {
+            StageRace::new(
+                Arc::clone(&env.stages.host),
+                env.config.speculation,
+                active_workers,
+            )
+        })
         .flatten();
         let run = |wid: usize, addr: &str| {
             let _close = race.as_ref().map(|race| race.close_on_drop(wid));

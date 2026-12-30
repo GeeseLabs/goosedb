@@ -40,14 +40,40 @@ pub const RECORD_CHARGE: usize = size_of::<(u16, u64, u64, u32)>() + ENTRY;
 pub const INDEX_PREFIX_BYTES: usize = 64 << 10;
 pub const WINDOW: usize = 8 << 20;
 
-fn max_adaptive_stage_bytes(pool: &MemoryPool) -> usize {
+fn max_adaptive_stage_bytes_for_host(host: &goose_ir::GlobalContext, pool: &MemoryPool) -> usize {
     if pool.is_bounded() {
         return (pool.limit_bytes() / 8).clamp(128 << 20, 1024 << 20);
     }
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
+    host.memory_capacity_bytes()
         .map(|bytes| (bytes / 16).clamp(128 << 20, 1024 << 20))
         .unwrap_or(256 << 20)
+}
+
+/// Resolves the staging buffer of a producer that writes to `num_owners` consumers against `host`.
+pub fn adaptive_stage_limit_for_host(
+    host: &goose_ir::GlobalContext,
+    requested: usize,
+    num_owners: usize,
+    block: usize,
+    pool: &MemoryPool,
+) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let desired = requested
+        .max(num_owners.saturating_mul(WINDOW))
+        .min(max_adaptive_stage_bytes_for_host(host, pool));
+    if !pool.is_bounded() {
+        return desired;
+    }
+    let capped = desired
+        .min(pool.limit_bytes() / 8)
+        .min(pool.available_bytes() / 4);
+    if capped >= block.saturating_mul(2) {
+        capped
+    } else {
+        0
+    }
 }
 
 /// Resolves the staging buffer of a producer that writes to `num_owners` consumers.
@@ -66,20 +92,27 @@ pub fn adaptive_stage_limit(
     if requested == 0 {
         return 0;
     }
-    let desired = requested
-        .max(num_owners.saturating_mul(WINDOW))
-        .min(max_adaptive_stage_bytes(pool));
-    if !pool.is_bounded() {
-        return desired;
+    if pool.is_bounded() {
+        let max_stage = (pool.limit_bytes() / 8).clamp(128 << 20, 1024 << 20);
+        let desired = requested
+            .max(num_owners.saturating_mul(WINDOW))
+            .min(max_stage);
+        let capped = desired
+            .min(pool.limit_bytes() / 8)
+            .min(pool.available_bytes() / 4);
+        return if capped >= block.saturating_mul(2) {
+            capped
+        } else {
+            0
+        };
     }
-    let capped = desired
-        .min(pool.limit_bytes() / 8)
-        .min(pool.available_bytes() / 4);
-    if capped >= block.saturating_mul(2) {
-        capped
-    } else {
-        0
-    }
+    adaptive_stage_limit_for_host(
+        &goose_exec::pool::active_driver_host(),
+        requested,
+        num_owners,
+        block,
+        pool,
+    )
 }
 
 /// Bytes charged for one staged frame: its payload plus the staging entry.

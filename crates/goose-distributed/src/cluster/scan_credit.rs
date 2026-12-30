@@ -48,6 +48,7 @@ pub struct CreditServer {
 }
 
 pub struct CreditJob {
+    distributed: Arc<crate::DistributedGlobalContext>,
     pub server: Arc<CreditServer>,
     pub(crate) stage_limit: Option<u64>,
     id: u64,
@@ -150,7 +151,7 @@ pub fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
 impl Drop for CreditJob {
     fn drop(&mut self) {
         self.server.jobs.write().remove(&self.id);
-        crate::DistributedGlobalContext::current()
+        self.distributed
             .rpc_pool()
             .unregister_tunnel_credit(self.id);
         self.job.workers.write().take();
@@ -160,6 +161,7 @@ impl Drop for CreditJob {
 impl Coordinator {
     fn insert_credit_job(
         &self,
+        host: &goose_ir::GlobalContext,
         bind: Option<(&str, &str)>,
         job_id: u64,
         keys: &[String],
@@ -187,10 +189,12 @@ impl Coordinator {
         });
         server.jobs.write().insert(job_id, job.clone());
         let jobs_ref = Arc::clone(&server.jobs);
-        crate::DistributedGlobalContext::current()
+        let distributed = crate::DistributedGlobalContext::of(host);
+        distributed
             .rpc_pool()
             .register_tunnel_credit(job_id, Arc::new(move |msg| charge(msg, &jobs_ref)));
         Ok(CreditJob {
+            distributed,
             server,
             stage_limit: job.budget.remaining(),
             id: job_id,
@@ -206,20 +210,33 @@ impl Coordinator {
                 .all(|addr| is_loopback_worker_addr(addr) || is_tunnel_addr(addr))
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn register_credit_job(
         &self,
         job_id: u64,
         worker_addrs: &[String],
     ) -> exn::Result<Option<CreditJob>, DistributedError> {
+        let host = self.resolve_host();
+        self.register_credit_job_for_host(&host, job_id, worker_addrs)
+    }
+
+    pub(crate) fn register_credit_job_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+        job_id: u64,
+        worker_addrs: &[String],
+    ) -> exn::Result<Option<CreditJob>, DistributedError> {
         if worker_addrs.iter().all(|a| is_tunnel_addr(a)) {
-            return self.insert_credit_job(None, job_id, worker_addrs).map(Some);
+            return self
+                .insert_credit_job(host, None, job_id, worker_addrs)
+                .map(Some);
         }
-        let Some((bind, host)) =
+        let Some((bind, advertise)) =
             resolve_callback_bind(worker_addrs, self.advertise_host.as_deref())
         else {
             return Ok(None);
         };
-        self.insert_credit_job(Some((bind, host)), job_id, worker_addrs)
+        self.insert_credit_job(host, Some((bind, advertise)), job_id, worker_addrs)
             .map(Some)
     }
 }

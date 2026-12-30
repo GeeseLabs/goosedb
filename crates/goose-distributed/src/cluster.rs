@@ -66,6 +66,7 @@ use crate::DistributedError;
 use crate::protocol::EncodedStageScan;
 use crate::protocol::ObjectStoreShuffleSpec;
 use crate::protocol::WireMessage;
+pub use crate::slots::worker_capacity_for_host;
 use crate::transport::send_rpc;
 use crate::transport::spawn_rpc;
 

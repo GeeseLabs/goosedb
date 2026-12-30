@@ -189,7 +189,11 @@ pub async fn accept_worker_channel_with_timeouts(
     let slots = if slot_capacity > 0 {
         slot_capacity
     } else {
-        goose_distributed::worker_capacity(cpu_cores.max(1), None)
+        goose_distributed::cluster::worker_capacity_for_host(
+            &control.global,
+            cpu_cores.max(1),
+            None,
+        )
     };
 
     {
