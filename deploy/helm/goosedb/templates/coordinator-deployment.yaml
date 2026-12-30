@@ -86,6 +86,10 @@ spec:
         - name: coordinator
           {{- include "goosedb.container" . | nindent 10 }}
             - {name: workspace, mountPath: /etc/goose, readOnly: true}
+          env:
+            - name: GOOSE_ADVERTISE_HOST
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
           args:
             - serve
             - --http

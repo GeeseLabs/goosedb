@@ -52,6 +52,7 @@ services:
     ports:
       - "${GOOSE_HTTP_PORT:-127.0.0.1:8080}:8080"
     environment:
+      GOOSE_ADVERTISE_HOST: coordinator
       GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-dev-token}"
       GOOSE_CLUSTER_TOKEN: "${GOOSE_CLUSTER_TOKEN:-goose-dev-cluster-token}"
     command:

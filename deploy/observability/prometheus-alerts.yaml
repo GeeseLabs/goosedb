@@ -48,13 +48,13 @@ spec:
       interval: 15s
       rules:
         - alert: GooseAllWorkersDraining
-          expr: goose_healthy_workers == 0 and goose_draining_workers > 0 and goose_active_queries > 0
+          expr: goose_draining_workers > 0 and goose_healthy_workers == 0
           for: 2m
           labels:
             severity: warning
           annotations:
-            summary: "All Goose workers are draining while queries are active"
-            description: "No healthy workers remain while {{ $value }} workers are draining and queries are still active."
+            summary: "All Goose workers are draining"
+            description: "No healthy workers remain while {{ $value }} workers are draining."
 
         - alert: GooseQueryQueueBacklog
           expr: (goose_queued_jobs > 0) or (goose_queued_queries > 5)

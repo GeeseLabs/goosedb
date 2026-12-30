@@ -121,6 +121,7 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+    stop_grace_period: 35s
 
   gooseflow:
     build:

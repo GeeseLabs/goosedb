@@ -1539,10 +1539,8 @@ def _docker_spill_usage(container_name: str) -> tuple[int, int]:
             container_name,
             "sh",
             "-c",
-            "if [ -d /worker-scratch/spill ]; then "
-            "c=$(find /worker-scratch/spill -type f 2>/dev/null | wc -l); "
-            "b=$(du -sb /worker-scratch/spill 2>/dev/null | awk '{print $1}'); "
-            "echo \"${c:-0} ${b:-0}\"; else echo '0 0'; fi",
+            "find /worker-scratch/spill -type f -printf '%s\\n' 2>/dev/null | "
+            "awk '{ bytes += $1 } END { printf \"%d %.0f\\n\", NR, bytes }'",
         ],
         capture_output=True,
         text=True,
@@ -2182,8 +2180,8 @@ def snapshot_shuffle_reservoir_metrics(
     """Extract three-tier shuffle reservoir and cleanup observability counters from `/metrics`."""
     counter_names = (
         "goose_shuffle_reservoir_gate_opens_total",
-        "goose_shuffle_reservoir_local_drains_total",
-        "goose_shuffle_reservoir_s3_overflow_drains_total",
+        "goose_shuffle_reservoir_local_spill_bytes_total",
+        "goose_shuffle_reservoir_s3_overflow_blocks_total",
         "goose_shuffle_reservoir_s3_overflow_bytes_total",
         "goose_shuffle_reservoir_backpressure_waits_total",
         "goose_shuffle_reconciled_cleanups_total",
@@ -2208,9 +2206,9 @@ def evaluate_zero_leak_state(
         "goose_spill_governor_cleanup_pending_bytes",
         "goose_spill_workspace_used_bytes",
         "goose_spill_workspace_waiters",
-        "goose_shuffle_reservoir_hot_bytes",
-        "goose_shuffle_reservoir_local_inflight",
-        "goose_shuffle_reservoir_s3_inflight",
+        "goose_shuffle_reservoir_mem_bytes",
+        "goose_shuffle_reservoir_inflight_local_slots",
+        "goose_shuffle_reservoir_inflight_s3_slots",
         "goose_shuffle_pending_cleanup_jobs",
     )
     dynamic_zero_gauges = [
