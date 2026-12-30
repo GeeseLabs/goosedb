@@ -21,6 +21,8 @@ use goose_vector::MutableBitmap;
 use goose_vector::Vector;
 
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::KeyPacker;
+use crate::primitives::key_pack::fixed_bits;
 
 /// Per-column domain compression metadata for multi-key integer joins.
 /// Every build value `v` in `[min, min + span]` maps bijectively via
@@ -84,16 +86,7 @@ pub(super) use with_int_slice;
 /// Returns true for every integer type whose values embed losslessly in `i64`.
 #[inline]
 pub(crate) fn is_i64_integer(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-    )
+    dt.is_integer() && *dt != DataType::UInt64
 }
 
 /// Returns true when `probe` can be packed directly into an `i64` build domain of type `build`
@@ -217,12 +210,10 @@ pub(super) fn pack_cross_type_int_probe(
 }
 
 pub fn width(t: &DataType) -> Option<u32> {
-    match t {
-        DataType::Int8 | DataType::UInt8 => Some(8),
-        DataType::Int16 | DataType::UInt16 => Some(16),
-        DataType::Int32 | DataType::UInt32 | DataType::Date32 => Some(32),
-        DataType::Int64 | DataType::TimestampMicros => Some(64),
-        _ => None,
+    if is_i64_integer(t) || matches!(t, DataType::Date32 | DataType::TimestampMicros) {
+        fixed_bits(t)
+    } else {
+        None
     }
 }
 
@@ -312,20 +303,15 @@ pub(super) fn compute_domain_bounds(
     any.then(|| mins.into_iter().zip(maxs).collect())
 }
 
-pub(super) fn build_domain_fields(bounds: &[(i64, i64)]) -> (Vec<DomainField>, u32) {
+pub(super) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
     let mut fields = Vec::with_capacity(bounds.len());
-    let mut shift = 0u32;
+    let mut packer = KeyPacker::new(128);
     for &(min, max) in bounds {
-        let span = (max as u64).wrapping_sub(min as u64);
-        let bits = if span == 0 {
-            0
-        } else {
-            64 - span.leading_zeros()
-        };
+        let span = min.abs_diff(max);
+        let (shift, _) = packer.push(u64::BITS - span.leading_zeros(), false)?;
         fields.push(DomainField { min, span, shift });
-        shift = shift.saturating_add(bits);
     }
-    (fields, shift)
+    Some((fields, packer.bits))
 }
 
 /// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`).

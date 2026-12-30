@@ -22,6 +22,7 @@ use goose_vector::FlatVector;
 
 use super::ordered_prefix;
 use crate::memory_pool::MemoryReservation;
+use crate::primitives::key_pack::KeyScalar;
 
 /// Maximum free pool headroom optional packed-order scratch must leave behind on bounded pools.
 const PACKED_SCRATCH_HEADROOM_MAX: usize = 8 * 1024 * 1024;
@@ -99,19 +100,16 @@ impl<'a> PackedCol<'a> {
     #[inline]
     pub fn key(&self, row: usize) -> u64 {
         let (k, asc) = match *self {
-            Self::Int8(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int16(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int32(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int64(s, asc) => ((s[row] as u64) ^ (1u64 << 63), asc),
-            Self::UInt8(s, asc) => (s[row] as u64, asc),
-            Self::UInt16(s, asc) => (s[row] as u64, asc),
-            Self::UInt32(s, asc) => (s[row] as u64, asc),
+            Self::Int8(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int16(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int32(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int64(s, asc) => (s[row].order_key(), asc),
+            Self::UInt8(s, asc) => (u64::from(s[row]), asc),
+            Self::UInt16(s, asc) => (u64::from(s[row]), asc),
+            Self::UInt32(s, asc) => (u64::from(s[row]), asc),
             Self::UInt64(s, asc) => (s[row], asc),
-            Self::Float32(s, asc) => (
-                crate::operators::ordering::encode_f32_ord(s[row]) as u64,
-                asc,
-            ),
-            Self::Float64(s, asc) => (crate::operators::ordering::encode_f64_ord(s[row]), asc),
+            Self::Float32(s, asc) => (u64::from(s[row].order_key()), asc),
+            Self::Float64(s, asc) => (s[row].order_key(), asc),
         };
         if asc { k } else { !k }
     }

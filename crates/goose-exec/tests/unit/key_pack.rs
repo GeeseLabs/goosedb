@@ -1,0 +1,199 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_exec::test_utils::operators::hash_agg::packed::Layout;
+use goose_exec::test_utils::operators::hash_agg::packed::encode;
+use goose_exec::test_utils::operators::hash_agg::table::KeyColReader;
+use goose_exec::test_utils::operators::hash_join::lookup::KeyScratch;
+use goose_exec::test_utils::operators::hash_join::lookup::Lookup;
+use goose_exec::test_utils::operators::hash_join::lookup::Storage;
+use goose_exec::test_utils::operators::sort::radix::KeyLayout;
+use goose_exec::test_utils::operators::window::PackedCol;
+use goose_exec::test_utils::primitives::key_pack::KeyPackLayout;
+use goose_exec::test_utils::primitives::key_pack::PackedKeyWidth;
+use goose_ir::DataType;
+use goose_ir::SortExpr;
+use goose_ir::col;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+
+fn check_keys(flat: FlatVector, ranks: &[u8]) {
+    let keys = [flat];
+    let v = &keys[0];
+    let reader = KeyColReader::from_flat(v);
+    let layout = Layout::new(&[v.data_type()], &[reader], &[], vec![]).unwrap();
+    let mut words = vec![0u128; ranks.len()];
+    encode(&mut words, layout.fields[0], &KeyColReader::from_flat(v));
+    for (row, &word) in words.iter().enumerate() {
+        let mut scalar = [0u128];
+        encode(
+            &mut scalar,
+            layout.fields[0],
+            &KeyColReader::Const(&v.get_scalar(row)),
+        );
+        assert_eq!(scalar[0], word);
+    }
+    for asc in [true, false] {
+        let radix = KeyLayout::plan(&keys, &[SortExpr::new(col("k"), asc, false)]).unwrap();
+        let window = PackedCol::from_flat(v, asc);
+        let key = |i| radix.encode_row_u128(&keys, i);
+        for (i, &a) in ranks.iter().enumerate() {
+            for (j, &b) in ranks.iter().enumerate() {
+                let expected = if asc { a.cmp(&b) } else { b.cmp(&a) };
+                assert_eq!(words[i] == words[j], a == b);
+                assert_eq!(key(i).cmp(&key(j)), expected);
+                if let Some(w) = window {
+                    assert_eq!(w.key(i).cmp(&w.key(j)), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_and_column_keys_agree_on_sql_equivalence_and_order() {
+    macro_rules! boundaries {
+        ($kind:ident, $ty:ty $(, $field:ident: $value:expr)*) => {
+            check_keys(FlatVector::$kind {
+                values: AlignedBuffer::from_slice(&[<$ty>::MIN, -1, 0, 1, <$ty>::MAX]),
+                nulls: None,
+                $($field: $value,)*
+            }, &[0, 1, 2, 3, 4]);
+        };
+    }
+    boundaries!(Int8, i8);
+    boundaries!(Int16, i16);
+    boundaries!(Int32, i32);
+    boundaries!(Int64, i64);
+    boundaries!(Date32, i32);
+    boundaries!(TimestampMicros, i64);
+    boundaries!(Decimal128, i128, precision: 38, scale: 2);
+    macro_rules! floats {
+        ($kind:ident, $ty:ty) => {
+            check_keys(
+                FlatVector::$kind {
+                    values: AlignedBuffer::from_slice(&[
+                        <$ty>::NEG_INFINITY,
+                        -1.0,
+                        -0.0,
+                        0.0,
+                        1.0,
+                        <$ty>::INFINITY,
+                        <$ty>::NAN,
+                        <$ty>::from_bits(!0),
+                    ]),
+                    nulls: None,
+                },
+                &[0, 1, 2, 2, 3, 4, 5, 5],
+            );
+        };
+    }
+    floats!(Float32, f32);
+    floats!(Float64, f64);
+}
+
+#[test]
+fn nullable_fields_ignore_payload_and_sort_independently_of_direction() {
+    let field = |valid: &[bool]| FlatVector::Int16 {
+        values: AlignedBuffer::from_slice(&[0, 0, 0, 1, -1]),
+        nulls: Some(Bitmap::from_bools(valid)),
+    };
+    let keys = [
+        field(&[true, true, false, false, false]),
+        field(&[true, false, true, false, false]),
+    ];
+    let layout = Layout::static_fixed(&[DataType::Int16, DataType::Int16]).unwrap();
+    let mut words = [0u64; 5];
+    for (field, key) in layout.fields.iter().zip(&keys) {
+        encode(&mut words, *field, &KeyColReader::from_flat(key));
+    }
+    let (a, b) = (1 << 16, 1 << 33);
+    assert_eq!(words, [0, b, a, a | b, a | b]);
+    for first in [false, true] {
+        for asc in [false, true] {
+            let specs = [
+                SortExpr::new(col("a"), asc, first),
+                SortExpr::new(col("b"), !asc, !first),
+            ];
+            let radix = KeyLayout::plan_fixed_nullable(&keys, &specs, 6).unwrap();
+            let encoded = |row| radix.encode_row_u64(&keys, row);
+            let order = if first { [2, 3, 0, 1] } else { [1, 0, 3, 2] };
+            assert!(order.windows(2).all(|w| encoded(w[0]) < encoded(w[1])));
+            assert_eq!(encoded(3), encoded(4));
+        }
+    }
+}
+
+#[test]
+fn composite_width_limits_preserve_the_last_bit() {
+    macro_rules! pair {
+        ($kind:ident) => {
+            FlatVector::$kind {
+                values: AlignedBuffer::from_slice(&[0, 1]),
+                nulls: None,
+            }
+        };
+    }
+    for (key, bytes, tagged) in [
+        (pair!(Int16), 4, Some(PackedKeyWidth::U64)),
+        (pair!(Int32), 8, Some(PackedKeyWidth::W128)),
+        (pair!(Int64), 16, None),
+    ] {
+        let types = [key.data_type(), key.data_type()];
+        let keys = [key.take(&[0, 0]), key];
+        let specs = ["a", "b"].map(|name| SortExpr::new(col(name), true, false));
+        let plan = |cap| KeyLayout::plan_with_cap(&keys, &specs, cap).unwrap();
+        assert!(!plan(bytes - 1).exact);
+        assert!(plan(bytes).exact);
+        assert_eq!(plan(bytes).total_bytes, bytes);
+        let key = |i| plan(bytes).encode_row_u128(&keys, i);
+        assert_eq!(key(1) ^ key(0), 1 << (128 - bytes * 8));
+        let layout = KeyPackLayout::plan(&types, &[true; 2]).unwrap();
+        assert_eq!(layout.fields[1].bit_offset as usize, bytes * 4);
+        assert_eq!(
+            KeyPackLayout::plan(&types, &[false; 2]).map(|p| p.width()),
+            tagged
+        );
+    }
+}
+
+fn ints(a: i64, b: i64) -> FlatVector {
+    FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[a, b]),
+        nulls: None,
+    }
+}
+
+#[test]
+fn join_domains_at_capacity_accept_constant_suffixes_and_reject_overflow() {
+    for (second, last, bits) in [
+        (0, 0, 64),
+        (1, 0, 65),
+        (i64::MIN, 0, 128),
+        (i64::MIN, 1, 129),
+    ] {
+        let keys = vec![ints(i64::MIN, i64::MAX), ints(0, second), ints(0, last)];
+        let index = Lookup::build(keys.clone(), 2, 1).unwrap();
+        assert!(matches!(
+            (&index.storage, bits),
+            (Storage::DomainU64 { .. }, 64)
+                | (Storage::DomainU128 { .. }, 65 | 128)
+                | (Storage::Generic { .. }, 129)
+        ));
+        let mut scratch = KeyScratch::default();
+        let probe = index.probe(&keys, 2, scratch.buffers());
+        assert!(probe.contains(0) && probe.contains(1));
+    }
+}

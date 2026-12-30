@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_ir::types::canonicalize_f64_nan;
 
 use super::CmpOp;
@@ -34,6 +32,7 @@ use super::load::store_col_tile;
 use super::tile_mask_for_len;
 use crate::primitives::hash::hash_mix64;
 use crate::primitives::hash::hash_mix128;
+use crate::primitives::key_pack::KeyScalar;
 use crate::primitives::span::ColumnSpan;
 use crate::primitives::span::MutColumnSpan;
 use crate::primitives::span::Wide128;
@@ -1666,10 +1665,8 @@ pub(crate) unsafe fn eval_tile_masked(
                         {
                             if ((sv >> i) & 1) != 0 {
                                 let raw = match fmode {
-                                    1 => u64::from(canonical_f32_bits(
-                                        f64::from_bits(src_val) as f32
-                                    )),
-                                    2 => canonical_f64_bits(f64::from_bits(src_val)),
+                                    1 => u64::from((f64::from_bits(src_val) as f32).key_bits()),
+                                    2 => f64::from_bits(src_val).key_bits(),
                                     _ => src_val,
                                 };
                                 let v = (raw & pmask) | nbit;

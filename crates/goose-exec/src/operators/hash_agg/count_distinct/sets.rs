@@ -18,7 +18,12 @@ use std::sync::OnceLock;
 
 use goose_ir::variant::VariantRef;
 
-const EMPTY_GID: u32 = u32::MAX;
+use crate::primitives::open_addr::EMPTY_SLOT as EMPTY_GID;
+use crate::primitives::open_addr::LoadFactor;
+use crate::primitives::open_addr::grow_slots;
+use crate::primitives::open_addr::mix_key;
+use crate::primitives::open_addr::probe_slot;
+
 const INIT_CAP: usize = 16;
 const BYTES_PAGE_SIZE: usize = 64 * 1024;
 const LAZY_INDEX_THRESHOLD: usize = 2048;
@@ -74,27 +79,22 @@ impl GroupSlotIndex {
 
 #[inline(always)]
 fn pair_hash_u32(gid: u32, key: u32) -> u64 {
-    goose_ir::hash::hash_u64((u64::from(gid) << 32) | u64::from(key))
+    mix_key((u64::from(gid) << 32) | u64::from(key))
 }
 
 #[inline(always)]
 fn pair_hash_u64(gid: u32, key: u64) -> u64 {
-    goose_ir::hash::hash_u64(key ^ u64::from(gid).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    mix_key(key ^ u64::from(gid).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 #[inline(always)]
 fn pair_hash_u128(gid: u32, key: i128) -> u64 {
     let lo = key as u64;
     let hi = (key >> 64) as u64;
-    goose_ir::hash::hash_u64(
+    mix_key(
         lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ u64::from(gid).wrapping_mul(0xbf58_476d_1ce4_e5b9),
     )
-}
-
-#[inline(always)]
-fn pair_hash_bytes(gid: u32, val_hash: u32) -> u64 {
-    goose_ir::hash::hash_u64((u64::from(gid) << 32) | u64::from(val_hash))
 }
 
 // ============================================================================
@@ -145,49 +145,30 @@ impl<S: FlatSlot> FlatSet<S> {
         self.slots.capacity().saturating_mul(size_of::<S>())
     }
 
-    fn grow(&mut self, min_cap: usize) {
-        let new_cap = min_cap
-            .max(self.slots.len() * 2)
-            .max(INIT_CAP)
-            .next_power_of_two();
-        let mask = new_cap - 1;
-        let mut next = vec![S::EMPTY; new_cap];
-        for slot in &self.slots {
-            if slot.gid() == EMPTY_GID {
-                continue;
-            }
-            let mut idx = S::hash(slot.gid(), slot.key()) as usize & mask;
-            while next[idx].gid() != EMPTY_GID {
-                idx = (idx + 1) & mask;
-            }
-            next[idx] = *slot;
-        }
-        self.slots = next;
-    }
-
     #[inline(always)]
     pub fn insert(&mut self, gid: u32, key: S::Key) -> bool {
         debug_assert_ne!(gid, EMPTY_GID);
         let _ = self.group_index.take();
-        if self.slots.is_empty() {
-            self.grow(INIT_CAP);
-        } else if (self.len + 1) * 10 > self.slots.len() * 7 {
-            self.grow(self.slots.len() * 2);
+        if self.len >= LoadFactor::SevenTenths.limit(self.slots.len()) {
+            grow_slots(
+                &mut self.slots,
+                INIT_CAP,
+                S::EMPTY,
+                |slot| slot.gid() == EMPTY_GID,
+                |slot| S::hash(slot.gid(), slot.key()),
+                None,
+            )
+            .expect("distinct slot capacity overflow");
         }
-        let mask = self.slots.len() - 1;
-        let mut idx = S::hash(gid, key) as usize & mask;
-        loop {
-            let slot = self.slots[idx];
-            if slot.gid() == EMPTY_GID {
-                self.slots[idx] = S::new(gid, key);
-                self.len += 1;
-                return true;
-            }
-            if slot.gid() == gid && slot.key() == key {
-                return false;
-            }
-            idx = (idx + 1) & mask;
+        let idx = probe_slot(&self.slots, S::hash(gid, key), |slot| {
+            slot.gid() == EMPTY_GID || (slot.gid() == gid && slot.key() == key)
+        });
+        if self.slots[idx].gid() != EMPTY_GID {
+            return false;
         }
+        self.slots[idx] = S::new(gid, key);
+        self.len += 1;
+        true
     }
 
     #[inline]
@@ -493,67 +474,11 @@ impl FlatSetBytes {
         (page_idx << 47) | (off << 31) | paged_tag31(bytes)
     }
 
-    fn grow(&mut self, min_cap: usize) {
-        let new_cap = min_cap
-            .max(self.slots.len() * 2)
-            .max(INIT_CAP)
-            .next_power_of_two();
-        let mask = new_cap - 1;
-        let mut next = vec![SlotBytes::EMPTY; new_cap];
-        for slot in &self.slots {
-            if slot.gid == EMPTY_GID {
-                continue;
-            }
-            let mut idx = pair_hash_bytes(slot.gid, slot.val_hash) as usize & mask;
-            while next[idx].gid != EMPTY_GID {
-                idx = (idx + 1) & mask;
-            }
-            next[idx] = *slot;
-        }
-        self.slots = next;
-    }
-
     #[inline(always)]
     pub(super) fn insert_non_variant_unchecked_index(&mut self, gid: u32, bytes: &[u8]) -> bool {
         debug_assert!(!self.is_variant);
         let val_hash = goose_ir::hash::hash_bytes(bytes) as u32;
-        if self.slots.is_empty() {
-            self.grow(INIT_CAP);
-        } else if (self.len + 1) * 4 > self.slots.len() * 3 {
-            self.grow(self.slots.len() * 2);
-        }
-        let mask = self.slots.len() - 1;
-        let mut idx = pair_hash_bytes(gid, val_hash) as usize & mask;
-        let is_inline = bytes.len() <= INLINE_BYTES_MAX;
-        let packed_inline = if is_inline {
-            pack_inline_bytes(bytes)
-        } else {
-            0
-        };
-        let tag31 = if !is_inline { paged_tag31(bytes) } else { 0 };
-        let mut inline_buf = [0u8; 8];
-        loop {
-            let slot = self.slots[idx];
-            if slot.gid == EMPTY_GID {
-                let loc = self.store_bytes(bytes);
-                self.slots[idx] = SlotBytes { gid, val_hash, loc };
-                self.len += 1;
-                return true;
-            }
-            if slot.gid == gid && slot.val_hash == val_hash {
-                if is_inline {
-                    if slot.loc == packed_inline {
-                        return false;
-                    }
-                } else if (slot.loc & LOC_INLINE_BIT) == 0
-                    && ((slot.loc & LOC_LARGE_BIT) != 0 || (slot.loc & LOC_TAG_MASK) == tag31)
-                    && self.slot_bytes(slot.loc, &mut inline_buf) == bytes
-                {
-                    return false;
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
+        self.insert_hashed(gid, bytes, val_hash, false)
     }
 
     #[inline]
@@ -573,54 +498,60 @@ impl FlatSetBytes {
         if self.group_index.get().is_some() {
             let _ = self.group_index.take();
         }
-        if self.slots.is_empty() {
-            self.grow(INIT_CAP);
-        } else if (self.len + 1) * 4 > self.slots.len() * 3 {
-            self.grow(self.slots.len() * 2);
+        self.insert_hashed(gid, bytes, val_hash, self.is_variant)
+    }
+
+    #[inline(always)]
+    fn insert_hashed(&mut self, gid: u32, bytes: &[u8], val_hash: u32, is_variant: bool) -> bool {
+        if self.len >= LoadFactor::ThreeQuarters.limit(self.slots.len()) {
+            grow_slots(
+                &mut self.slots,
+                INIT_CAP,
+                SlotBytes::EMPTY,
+                |slot| slot.gid == EMPTY_GID,
+                |slot| pair_hash_u32(slot.gid, slot.val_hash),
+                None,
+            )
+            .expect("distinct slot capacity overflow");
         }
-        let mask = self.slots.len() - 1;
-        let mut idx = pair_hash_bytes(gid, val_hash) as usize & mask;
         let is_inline = bytes.len() <= INLINE_BYTES_MAX;
         let packed_inline = if is_inline {
             pack_inline_bytes(bytes)
         } else {
             0
         };
-        let tag31 = if !is_inline && !self.is_variant {
+        let tag31 = if !is_inline && !is_variant {
             paged_tag31(bytes)
         } else {
             0
         };
         let mut inline_buf = [0u8; 8];
-        loop {
-            let slot = self.slots[idx];
+        let idx = probe_slot(&self.slots, pair_hash_u32(gid, val_hash), |slot| {
             if slot.gid == EMPTY_GID {
-                let loc = self.store_bytes(bytes);
-                self.slots[idx] = SlotBytes { gid, val_hash, loc };
-                self.len += 1;
                 return true;
             }
-            if slot.gid == gid && slot.val_hash == val_hash {
-                if self.is_variant {
-                    let stored = VariantRef::from_bytes(self.slot_bytes(slot.loc, &mut inline_buf))
-                        .expect("stored Variant bytes");
-                    let incoming = VariantRef::from_bytes(bytes).expect("valid Variant bytes");
-                    if stored == incoming {
-                        return false;
-                    }
-                } else if is_inline {
-                    if slot.loc == packed_inline {
-                        return false;
-                    }
-                } else if (slot.loc & LOC_INLINE_BIT) == 0
-                    && ((slot.loc & LOC_LARGE_BIT) != 0 || (slot.loc & LOC_TAG_MASK) == tag31)
-                    && self.slot_bytes(slot.loc, &mut inline_buf) == bytes
-                {
-                    return false;
-                }
+            if slot.gid != gid || slot.val_hash != val_hash {
+                return false;
             }
-            idx = (idx + 1) & mask;
+            if is_variant {
+                let stored = VariantRef::from_bytes(self.slot_bytes(slot.loc, &mut inline_buf))
+                    .expect("stored Variant bytes");
+                return stored == VariantRef::from_bytes(bytes).expect("valid Variant bytes");
+            }
+            if is_inline {
+                return slot.loc == packed_inline;
+            }
+            (slot.loc & LOC_INLINE_BIT) == 0
+                && ((slot.loc & LOC_LARGE_BIT) != 0 || (slot.loc & LOC_TAG_MASK) == tag31)
+                && self.slot_bytes(slot.loc, &mut inline_buf) == bytes
+        });
+        if self.slots[idx].gid != EMPTY_GID {
+            return false;
         }
+        let loc = self.store_bytes(bytes);
+        self.slots[idx] = SlotBytes { gid, val_hash, loc };
+        self.len += 1;
+        true
     }
 
     pub(super) fn visit_all(&self, mut f: impl FnMut(u32, &[u8], u32)) {

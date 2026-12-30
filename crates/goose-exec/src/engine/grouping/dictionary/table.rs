@@ -24,6 +24,11 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::memory_pool::MemoryReservation;
+use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::LoadFactor;
+use crate::primitives::open_addr::MIN_TABLE_SLOTS;
+use crate::primitives::open_addr::grow_slots;
+use crate::primitives::open_addr::probe_slot;
 
 /// Compact contiguous UTF-8 interning table with power-of-two linear probing.
 /// Frozen instances are immutable and `Send + Sync`, allowing lock-free parallel
@@ -46,16 +51,21 @@ impl ArenaStringTable {
     }
 
     pub(super) fn new(reservation: &mut MemoryReservation) -> Option<Self> {
-        const INITIAL_SLOTS: usize = 64;
-        reservation
-            .try_grow(INITIAL_SLOTS * size_of::<u32>())
-            .ok()?;
-        Some(Self {
-            arena: Vec::new(),
-            offsets: vec![0],
-            slots: vec![u32::MAX; INITIAL_SLOTS],
-            hasher: goose_ir::hash::TableHashBuilder,
-        })
+        let mut table = Self::empty();
+        table.grow(reservation)?;
+        Some(table)
+    }
+
+    fn grow(&mut self, reservation: &mut MemoryReservation) -> Option<()> {
+        grow_slots(
+            &mut self.slots,
+            MIN_TABLE_SLOTS,
+            EMPTY_SLOT,
+            |id| id == EMPTY_SLOT,
+            |id| self.hasher.hash_one(label(&self.arena, &self.offsets, id)),
+            Some(reservation),
+        )
+        .ok()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -66,15 +76,11 @@ impl ArenaStringTable {
         self.len() == 0
     }
 
-    #[inline]
-    fn bytes_of(&self, id: u32) -> &[u8] {
-        let i = id as usize;
-        &self.arena[self.offsets[i] as usize..self.offsets[i + 1] as usize]
-    }
-
-    #[inline]
-    fn hash_bytes(&self, s: &[u8]) -> u64 {
-        self.hasher.hash_one(s)
+    #[inline(always)]
+    fn probe(&self, s: &[u8], hash: u64) -> usize {
+        probe_slot(&self.slots, hash, |id| {
+            id == EMPTY_SLOT || label(&self.arena, &self.offsets, id) == s
+        })
     }
 
     #[inline]
@@ -82,18 +88,8 @@ impl ArenaStringTable {
         if self.slots.is_empty() {
             return None;
         }
-        let mask = self.slots.len() - 1;
-        let mut idx = (self.hash_bytes(s) as usize) & mask;
-        loop {
-            let id = self.slots[idx];
-            if id == u32::MAX {
-                return None;
-            }
-            if self.bytes_of(id) == s {
-                return Some(id);
-            }
-            idx = (idx + 1) & mask;
-        }
+        let id = self.slots[self.probe(s, self.hasher.hash_one(s))];
+        (id != EMPTY_SLOT).then_some(id)
     }
 
     pub(super) fn intern(
@@ -102,48 +98,22 @@ impl ArenaStringTable {
         max_labels: usize,
         reservation: &mut MemoryReservation,
     ) -> Option<u32> {
-        let mask = self.slots.len() - 1;
-        let hash = self.hash_bytes(s);
-        let mut idx = (hash as usize) & mask;
-        loop {
-            let id = self.slots[idx];
-            if id == u32::MAX {
-                break;
-            }
-            if self.bytes_of(id) == s {
-                return Some(id);
-            }
-            idx = (idx + 1) & mask;
+        let hash = self.hasher.hash_one(s);
+        let mut idx = self.probe(s, hash);
+        if self.slots[idx] != EMPTY_SLOT {
+            return Some(self.slots[idx]);
         }
         let next_id = self.len();
-        if next_id >= max_labels {
+        if next_id >= max_labels || next_id >= EMPTY_SLOT as usize {
             return None;
         }
         let new_arena_len = self.arena.len().checked_add(s.len())?;
         let new_arena_u32 = u32::try_from(new_arena_len).ok()?;
         let next_id_u32 = u32::try_from(next_id).ok()?;
 
-        if (next_id + 1).saturating_mul(2) > self.slots.len() {
-            let old_cap = self.slots.len();
-            let new_cap = old_cap.checked_mul(2)?;
-            reservation
-                .try_grow(new_cap.checked_mul(size_of::<u32>())?)
-                .ok()?;
-            let mut new_slots = vec![u32::MAX; new_cap];
-            let new_mask = new_cap - 1;
-            for existing in 0..next_id_u32 {
-                let mut pos = (self.hash_bytes(self.bytes_of(existing)) as usize) & new_mask;
-                while new_slots[pos] != u32::MAX {
-                    pos = (pos + 1) & new_mask;
-                }
-                new_slots[pos] = existing;
-            }
-            self.slots = new_slots;
-            reservation.shrink(old_cap * size_of::<u32>());
-            idx = (hash as usize) & new_mask;
-            while self.slots[idx] != u32::MAX {
-                idx = (idx + 1) & new_mask;
-            }
+        if next_id >= LoadFactor::Half.limit(self.slots.len()) {
+            self.grow(reservation)?;
+            idx = probe_slot(&self.slots, hash, |id| id == EMPTY_SLOT);
         }
 
         reservation
@@ -170,7 +140,7 @@ impl ArenaStringTable {
         let views_bytes = n.checked_mul(size_of::<StringView>())?;
         let mut ool_bytes = 0usize;
         for id in 0..n as u32 {
-            let s = self.bytes_of(id);
+            let s = label(&self.arena, &self.offsets, id);
             if s.len() > StringView::INLINE_MAX {
                 ool_bytes = ool_bytes.checked_add(s.len())?;
             }
@@ -183,7 +153,7 @@ impl ArenaStringTable {
         let mut views = MutableBuffer::<StringView>::with_capacity(n);
         let mut payload = Vec::with_capacity(ool_bytes);
         for id in 0..n as u32 {
-            let s = self.bytes_of(id);
+            let s = label(&self.arena, &self.offsets, id);
             if s.len() <= StringView::INLINE_MAX {
                 views.push(StringView::new_inline(s));
             } else {
@@ -213,4 +183,10 @@ impl ArenaStringTable {
         }
         Some(labels)
     }
+}
+
+#[inline]
+fn label<'a>(arena: &'a [u8], offsets: &[u32], id: u32) -> &'a [u8] {
+    let i = id as usize;
+    &arena[offsets[i] as usize..offsets[i + 1] as usize]
 }

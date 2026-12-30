@@ -30,8 +30,6 @@ use goose_ir::DataType;
 use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::Schema;
-use goose_ir::hash::TableSet;
-use goose_ir::hash::hash_u64;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -60,6 +58,10 @@ use crate::operators::hash_join::JoinProbeScratch;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
+use crate::primitives::open_addr::LoadFactor;
+use crate::primitives::open_addr::grow_slots;
+use crate::primitives::open_addr::mix_key;
+use crate::primitives::open_addr::probe_slot;
 
 const OVERFLOW_SHARDS: usize = 256;
 
@@ -92,8 +94,45 @@ fn is_existence_int_type(dt: &DataType) -> bool {
 
 #[derive(Default)]
 struct OverflowShard {
-    set: TableSet<i64>,
-    charged: usize,
+    slots: Vec<i64>,
+    len: usize,
+    // Zero marks a vacancy, but is also a valid EXCEPT key.
+    has_zero: bool,
+}
+
+impl OverflowShard {
+    #[inline(always)]
+    fn insert(
+        &mut self,
+        key: i64,
+        reservation: &Mutex<MemoryReservation>,
+    ) -> exn::Result<bool, ExecError> {
+        if key == 0 {
+            return Ok(!std::mem::replace(&mut self.has_zero, true));
+        }
+        let hash = mix_key(key as u64);
+        let mut pos = 0;
+        if !self.slots.is_empty() {
+            pos = probe_slot(&self.slots, hash, |v| v == 0 || v == key);
+            if self.slots[pos] == key {
+                return Ok(false);
+            }
+        }
+        if self.len >= LoadFactor::SevenEighths.limit(self.slots.len()) {
+            grow_slots(
+                &mut self.slots,
+                4,
+                0,
+                |v| v == 0,
+                |v| mix_key(v as u64),
+                Some(&mut reservation.lock()),
+            )?;
+            pos = probe_slot(&self.slots, hash, |v| v == 0);
+        }
+        self.slots[pos] = key;
+        self.len += 1;
+        Ok(true)
+    }
 }
 
 struct ShardedI64Set {
@@ -120,7 +159,8 @@ impl ShardedI64Set {
     ) -> exn::Result<usize, ExecError> {
         let mut buckets: [Vec<(u32, i64)>; OVERFLOW_SHARDS] = std::array::from_fn(|_| Vec::new());
         for &(row, val) in candidates {
-            let shard = (hash_u64(val as u64) as usize) & (OVERFLOW_SHARDS - 1);
+            // Leave the low bits independent for probing within each shard.
+            let shard = (mix_key(val as u64) >> (64 - OVERFLOW_SHARDS.ilog2())) as usize;
             buckets[shard].push((row, val));
         }
         let mut kept = 0usize;
@@ -130,16 +170,10 @@ impl ShardedI64Set {
             }
             let mut shard = self.shards[shard_idx].lock();
             for &(row, val) in entries {
-                if shard.set.insert(val) {
+                if shard.insert(val, &self.reservation)? {
                     out_bits.set(row as usize);
                     kept += 1;
                 }
-            }
-            let needed = shard.set.capacity().saturating_mul(16);
-            if needed > shard.charged {
-                let delta = needed - shard.charged;
-                self.reservation.lock().try_grow(delta)?;
-                shard.charged = needed;
             }
         }
         Ok(kept)
