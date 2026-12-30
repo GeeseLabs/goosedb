@@ -21,6 +21,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use goose_iceberg_spec::puffin;
+use goose_vector::eval_memory::ReadBudget;
+use goose_vector::eval_memory::ReadReservation;
 use roaring::RoaringTreemap;
 
 use crate::CacheHint;
@@ -178,6 +180,7 @@ pub fn read_puffin_deletion_vector(
     }
     file.seek(SeekFrom::Start(start))
         .map_err(|e| IoError::data_corruption(format!("Puffin DV seek failed: {e}")))?;
+    let _input = ReadBudget::current().reserve(size, "Puffin deletion vector input")?;
     let mut blob = Vec::new();
     blob.try_reserve_exact(size).map_err(|e| {
         IoError::data_corruption(format!("Could not allocate Puffin DV buffer: {e}"))
@@ -196,11 +199,12 @@ pub fn read_puffin_deletion_vector(
 /// Fetches raw Iceberg v3 `deletion-vector-v1` blob bytes asynchronously from an [`ObjectStore`]
 /// without performing Roaring decoding on the async I/O runtime.
 pub(crate) async fn fetch_puffin_dv_blob_async(
+    memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
     content_offset: i64,
     content_size_in_bytes: i64,
-) -> exn::Result<bytes::Bytes, IoError> {
+) -> exn::Result<(bytes::Bytes, ReadReservation), IoError> {
     let (start, size, end) = validate_puffin_dv_bounds(content_offset, content_size_in_bytes)?;
     // The cache checks the authorized version lease before probing the origin.
     // Reuse its length for the hot read so read_all never requests it again.
@@ -210,6 +214,12 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
             "Truncated Puffin file",
         )));
     }
+    let input_size = if file_len <= 512 * 1024 {
+        file_len as usize
+    } else {
+        size
+    };
+    let input = memory.reserve(input_size, "Puffin deletion vector input")?;
     if file_len <= 512 * 1024 {
         let all = crate::IoGlobalContext::current()
             .read_transferred(
@@ -236,7 +246,7 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
             )));
         }
         let start_u = start as usize;
-        return Ok(all.slice(start_u..start_u + size));
+        return Ok((all.slice(start_u..start_u + size), input));
     }
 
     let head = store
@@ -267,11 +277,7 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
             "Truncated Puffin DV blob",
         )));
     }
-    Ok(blob)
-}
-
-pub(crate) fn decode_puffin_dv_blob(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
-    decode_deletion_vector_v1(blob)
+    Ok((blob, input))
 }
 
 /// Reads an Iceberg v3 `deletion-vector-v1` blob from an [`ObjectStore`] (routing through
@@ -285,10 +291,13 @@ pub fn read_puffin_deletion_vector_from_store(
     let store = Arc::clone(store);
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
-    let blob = crate::run_io(crate::object_store::before_deadline(deadline, async move {
-        fetch_puffin_dv_blob_async(&store, &key, content_offset, content_size_in_bytes).await
-    }))?;
-    decode_puffin_dv_blob(&blob)
+    let memory = ReadBudget::current();
+    let (blob, _input) =
+        crate::run_io(crate::object_store::before_deadline(deadline, async move {
+            fetch_puffin_dv_blob_async(&memory, &store, &key, content_offset, content_size_in_bytes)
+                .await
+        }))?;
+    decode_deletion_vector_v1(&blob)
 }
 
 fn validate_puffin_dv_bounds(
@@ -343,9 +352,22 @@ pub fn encode_deletion_vector_v1(sorted_positions: &[u64]) -> exn::Result<Vec<u8
 
 /// Decodes an Apache Iceberg v3 `deletion-vector-v1` binary blob into a compact [`RoaringTreemap`].
 pub fn decode_deletion_vector_v1(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
-    puffin::read_vector(blob).map_err(|e| {
+    Ok(decode_puffin_dv_blob(blob, &ReadBudget::current())?.0)
+}
+
+pub(crate) fn decode_puffin_dv_blob(
+    blob: &[u8],
+    memory: &ReadBudget,
+) -> exn::Result<(RoaringTreemap, ReadReservation), IoError> {
+    // Use the serialized size estimate before constructing the Roaring containers.
+    let charge = memory.reserve(
+        blob.len().max(size_of::<RoaringTreemap>()),
+        "Puffin deletion bitmap",
+    )?;
+    let bitmap = puffin::read_vector(blob).map_err(|e| {
         exn::Exn::new(IoError::data_corruption(format!(
             "Invalid Iceberg v3 deletion vector: {e}"
         )))
-    })
+    })?;
+    Ok((bitmap, charge))
 }

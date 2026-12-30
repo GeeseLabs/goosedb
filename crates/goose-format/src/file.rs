@@ -33,6 +33,7 @@ use bytes::Bytes;
 use exn::Result;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::eval_memory::ReadBudget;
 use rkyv::rancor::Error;
 use rkyv::util::AlignedVec;
 
@@ -506,6 +507,14 @@ impl GooseFileView {
             FileHeader::decode(tail)?;
         }
 
+        // FileTrailer has already bounded both lengths. Admit the simultaneous
+        // input and aligned output before fetching or decompressing either.
+        let fetched_len = if trailer.footer_offset < tail_start {
+            comp_len
+        } else {
+            0
+        };
+        let _footer = ReadBudget::current().reserve(fetched_len + uncomp_len, "Goose footer")?;
         let fetched: Bytes;
         let payload: &[u8] = if trailer.footer_offset >= tail_start {
             let rel = (trailer.footer_offset - tail_start) as usize;

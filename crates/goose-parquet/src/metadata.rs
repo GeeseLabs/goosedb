@@ -101,11 +101,14 @@ pub fn read_with_scratch(
         IoError::data_corruption(format!("Failed to read parquet metadata {label}: {e}"))
     };
     let trailer = PARQUET_TRAILER_BYTES as usize;
+    let _footer;
     if file_size >= PARQUET_TRAILER_BYTES {
         let tail_len = file_size.min(prefetch_bytes.max(trailer) as u64) as usize;
         scratch.resize(tail_len, 0);
         read_exact(file_size - tail_len as u64, scratch)?;
         let total = footer_length(scratch, file_size, || label.to_string())?;
+        _footer = goose_vector::eval_memory::ReadBudget::current()
+            .reserve(total as usize, "Parquet footer")?;
         if total <= MAX_REUSED_FOOTER_BYTES + PARQUET_TRAILER_BYTES {
             let footer_len = total as usize - trailer;
             let already = tail_len - trailer;

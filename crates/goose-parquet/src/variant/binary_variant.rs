@@ -12,54 +12,159 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use arrow_array::Array;
 use arrow_array::BinaryArray;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType as ArrowType;
 use goose_ir::VariantBuilder;
-use goose_vector::VariantVectorBuilder;
-use goose_vector::Vector;
+use goose_ir::VariantRef;
 
-use super::arrow_convert::UuidLayout;
+use super::arrow_convert::LogicalLayout;
 use crate::IoError;
+
+fn size(n: usize) -> Result<[u8; 4], IoError> {
+    u32::try_from(n)
+        .map(u32::to_le_bytes)
+        .map_err(|_| IoError::overflow("Parquet VARIANT exceeds 32-bit offsets"))
+}
+
+/// Append one unshredded VARIANT(1) to the two binary column buffers.
+pub fn encode_variant(
+    input: VariantRef<'_>,
+    metadata: &mut Vec<u8>,
+    value: &mut Vec<u8>,
+) -> Result<(), IoError> {
+    let mut keys = HashMap::new();
+    encode_value(input, &mut keys, value, 0)?;
+    if keys.is_empty() {
+        metadata.extend([1, 0, 0]);
+        return Ok(());
+    }
+    // Dictionary IDs follow first occurrence. Backfill offsets in ID order.
+    let mut names = vec![""; keys.len()];
+    for (key, id) in keys {
+        names[id] = key;
+    }
+    metadata.push(1 | (3 << 6)); // version 1, four-byte offsets
+    metadata.extend(size(names.len())?);
+    let mut offset = 0;
+    metadata.extend(size(offset)?);
+    for name in &names {
+        offset += name.len();
+        metadata.extend(size(offset)?);
+    }
+    for name in names {
+        metadata.extend_from_slice(name.as_bytes());
+    }
+    Ok(())
+}
+
+fn encode_value<'a>(
+    input: VariantRef<'a>,
+    keys: &mut HashMap<&'a str, usize>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), IoError> {
+    if depth > 128 {
+        return Err(IoError::invalid_sql(
+            "Parquet VARIANT exceeds nesting limit",
+        ));
+    }
+    let mut primitive = |kind: u8, payload: &[u8]| {
+        out.push(kind << 2);
+        out.extend_from_slice(payload);
+    };
+    match input {
+        VariantRef::JsonNull => primitive(0, &[]),
+        VariantRef::Boolean(b) => primitive(if b { 1 } else { 2 }, &[]),
+        VariantRef::Int(n) => primitive(6, &n.to_le_bytes()),
+        VariantRef::UInt(n) => match i64::try_from(n) {
+            Ok(n) => primitive(6, &n.to_le_bytes()),
+            Err(_) => {
+                primitive(10, &[0]);
+                out.extend(i128::from(n).to_le_bytes());
+            }
+        },
+        VariantRef::Float(n) => primitive(7, &n.to_le_bytes()),
+        VariantRef::Decimal(n, scale) => {
+            goose_ir::decimal::check_unbounded(n, scale).map_err(IoError::from)?;
+            primitive(10, &[scale as u8]);
+            out.extend(n.to_le_bytes());
+        }
+        VariantRef::Date32(n) => primitive(11, &n.to_le_bytes()),
+        VariantRef::TimestampMicros(n) => primitive(13, &n.to_le_bytes()),
+        VariantRef::Binary(bytes) => {
+            primitive(15, &size(bytes.len())?);
+            out.extend_from_slice(bytes);
+        }
+        VariantRef::String(s) => {
+            if s.len() <= 63 {
+                out.push((s.len() as u8) << 2 | 1);
+            } else {
+                primitive(16, &size(s.len())?);
+            }
+            out.extend_from_slice(s.as_bytes());
+        }
+        // Four-byte counts, IDs and offsets allow a single pass over the payload.
+        VariantRef::Array(a) => {
+            out.push(3 | (7 << 2));
+            out.extend(size(a.len())?);
+            encode_children(a.iter(), keys, out, depth)?;
+        }
+        VariantRef::Object(o) => {
+            out.push(2 | (31 << 2));
+            out.extend(size(o.len())?);
+            for (name, _) in o.iter() {
+                let next = keys.len();
+                out.extend(size(*keys.entry(name).or_insert(next))?);
+            }
+            encode_children(o.iter().map(|(_, child)| child), keys, out, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_children<'a>(
+    children: impl ExactSizeIterator<Item = VariantRef<'a>>,
+    keys: &mut HashMap<&'a str, usize>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), IoError> {
+    let offsets = out.len();
+    let start = offsets + (children.len() + 1) * 4;
+    out.resize(start, 0);
+    for (i, child) in children.enumerate() {
+        encode_value(child, keys, out, depth + 1)?;
+        let end = size(out.len() - start)?;
+        let pos = offsets + (i + 1) * 4;
+        out[pos..pos + 4].copy_from_slice(&end);
+    }
+    Ok(())
+}
 
 fn invalid() -> IoError {
     IoError::data_corruption("Invalid Parquet VARIANT binary encoding")
 }
 
-pub(super) fn decode_array(
-    array: &dyn Array,
-    uuid: Option<&UuidLayout>,
-) -> exn::Result<Vector, IoError> {
-    let data = array
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(invalid)?;
+pub(super) fn decode_row(
+    data: &StructArray,
+    row: usize,
+    value: &mut VariantBuilder,
+    layout: Option<&LogicalLayout>,
+) -> exn::Result<(), IoError> {
     let metadata = data
         .column_by_name("metadata")
         .and_then(|a| a.as_any().downcast_ref::<BinaryArray>())
+        .filter(|a| a.is_valid(row))
         .ok_or_else(invalid)?;
-    let mut output = VariantVectorBuilder::with_capacity(data.len());
-    let mut value = VariantBuilder::new();
-    for row in 0..data.len() {
-        if data.is_null(row) {
-            output.append_null();
-            continue;
-        }
-        if metadata.is_null(row) {
-            return Err(invalid().into());
-        }
-        value.clear();
-        let dictionary = Dictionary::read(metadata.value(row))?;
-        if !decode_shredded(data, row, &dictionary, &mut value, uuid, 0)? {
-            value.add_json_null();
-        }
-        output
-            .try_append_builder(&mut value)
-            .map_err(crate::from_vector)?;
+    let dictionary = Dictionary::read(metadata.value(row))?;
+    if !decode_shredded(data, row, &dictionary, value, layout, 0)? {
+        value.add_json_null();
     }
-    Ok(Vector::Flat(output.finish()))
+    Ok(())
 }
 
 // A field missing from an object is omitted. A missing array element or root
@@ -69,7 +174,7 @@ fn decode_shredded(
     row: usize,
     keys: &Dictionary<'_>,
     out: &mut VariantBuilder,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
     depth: usize,
 ) -> exn::Result<bool, IoError> {
     if depth > 128 {
@@ -99,7 +204,7 @@ fn decode_shredded(
         return Ok(false);
     };
     let typed = data.column(index).as_ref();
-    let uuid = UuidLayout::child(uuid, index);
+    let uuid = LogicalLayout::child(uuid, index);
     if let ArrowType::Struct(_) = typed.data_type() {
         let object = typed.as_struct();
         out.begin_object();
@@ -130,7 +235,7 @@ fn decode_shredded(
                     row,
                     keys,
                     out,
-                    UuidLayout::child(uuid, i),
+                    LogicalLayout::child(uuid, i),
                     depth + 1,
                 )? {
                     return Err(invalid().into());
@@ -160,7 +265,7 @@ fn decode_shredded(
                     i,
                     keys,
                     out,
-                    UuidLayout::child(uuid, 0),
+                    LogicalLayout::child(uuid, 0),
                     depth + 1,
                 )? {
                     out.add_json_null();

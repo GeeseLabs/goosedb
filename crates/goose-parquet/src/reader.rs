@@ -27,6 +27,7 @@ use goose_ir::split_conjunction;
 use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::eval_memory::ReadBudget;
 use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
@@ -111,11 +112,13 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
             .map_err(crate::parquet_error_to_io)?;
         let size = metadata::footer_length(&tail, len, || "Parquet input".into())?;
         let start = len - size;
+        let _large_footer;
         let footer = if size <= n {
             tail.slice((n - size) as usize..)
         } else {
             let size =
                 usize::try_from(size).map_err(|_| IoError::overflow("Parquet footer size"))?;
+            _large_footer = ReadBudget::current().reserve(size, "Parquet footer")?;
             source
                 .get_bytes(start, size)
                 .map_err(crate::parquet_error_to_io)?

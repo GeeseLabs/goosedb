@@ -198,6 +198,60 @@ impl Drop for EvalScratchGuard {
     }
 }
 
+/// Capture the query pool before dispatching I/O to another thread. Standalone
+/// readers use the shared container data pool.
+#[derive(Clone)]
+pub struct ReadBudget {
+    query: Option<Arc<dyn EvalMemoryTracker>>,
+    host: Option<crate::ContainerMemory>,
+}
+
+impl ReadBudget {
+    pub fn current() -> Self {
+        let query = ACTIVE.with(|slot| slot.borrow().last().map(|s| Arc::clone(&s.tracker)));
+        let host = if query.is_none() {
+            crate::ContainerMemory::current()
+        } else {
+            None
+        };
+        Self { query, host }
+    }
+
+    pub fn reserve(
+        &self,
+        bytes: usize,
+        owner: &str,
+    ) -> exn::Result<ReadReservation, crate::IoError> {
+        if let Some(query) = &self.query {
+            query
+                .try_reserve(bytes)
+                .map_err(crate::IoError::from_vector)?;
+        } else if let Some(host) = &self.host {
+            host.try_reserve(bytes, owner)
+                .map_err(crate::IoError::from_vector)?;
+        }
+        Ok(ReadReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+pub struct ReadReservation {
+    budget: ReadBudget,
+    bytes: usize,
+}
+
+impl Drop for ReadReservation {
+    fn drop(&mut self) {
+        if let Some(query) = &self.budget.query {
+            query.release(self.bytes);
+        } else if let Some(host) = &self.budget.host {
+            host.release(self.bytes);
+        }
+    }
+}
+
 /// Returns whether a bounded evaluation memory scope is currently active on this thread.
 #[inline]
 pub fn is_active() -> bool {

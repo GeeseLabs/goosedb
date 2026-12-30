@@ -36,6 +36,7 @@ use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::child_mapping_key;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::check_parquet_column;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
@@ -121,19 +122,31 @@ pub(super) fn match_parquet_column(
     ice_field: &IcebergField,
     name_mapping: Option<&HashMap<String, i32>>,
 ) -> Option<usize> {
-    let roots = meta
-        .file_metadata()
-        .schema_descr()
-        .root_schema()
-        .get_fields();
-    let ranges = crate::parquet_variant::root_leaf_ranges(meta);
+    let desc = meta.file_metadata().schema_descr();
+    let roots = desc.root_schema().get_fields();
     let any_has_id = roots.iter().any(|root| parquet_type_has_id(root));
-    roots.iter().enumerate().find_map(|(root_idx, root)| {
-        if root.is_group() {
+    desc.columns().iter().enumerate().find_map(|(index, col)| {
+        if col.max_rep_level() != 0 {
             return None;
         }
-        parquet_root_matches(root, root_idx, any_has_id, ice_field, name_mapping)
-            .then(|| ranges[root_idx].start)
+        let info = col.self_type().get_basic_info();
+        let id = if any_has_id {
+            info.has_id().then(|| info.id())?
+        } else if let Some(names) = name_mapping {
+            let (root, children) = col.path().parts().split_first()?;
+            children
+                .iter()
+                .try_fold(*names.get(root)?, |parent, child| {
+                    names.get(&child_mapping_key(parent, child)).copied()
+                })?
+        } else {
+            let root = desc.get_column_root_idx(index);
+            if roots[root].is_group() {
+                return None;
+            }
+            i32::try_from(root + 1).ok()?
+        };
+        (id == ice_field.id).then_some(index)
     })
 }
 

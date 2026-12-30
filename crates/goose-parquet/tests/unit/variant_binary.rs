@@ -36,3 +36,36 @@ fn arrays_validate_offsets_and_preserve_json_null() {
         assert!(decode_value(bad, &keys, &mut VariantBuilder::new(), 0).is_err());
     }
 }
+
+#[test]
+fn unshredded_binary_roundtrip_preserves_primitive_tags_and_shared_keys() {
+    use goose_ir::VariantValue;
+
+    for (value, tag) in [
+        (VariantValue::json_null(), 0),
+        (VariantValue::int((1 << 53) + 1), 6 << 2),
+        (
+            VariantValue::decimal128(-123456789012345678901, 11),
+            10 << 2,
+        ),
+        (VariantValue::timestamp_micros(-123456), 13 << 2),
+        (VariantValue::binary(&[0, 255]).unwrap(), 15 << 2),
+        (
+            goose_ir::variant::parse_json(r#"[{"a":{"b":true}},{"a":null}]"#).unwrap(),
+            31,
+        ),
+    ] {
+        let (mut metadata, mut bytes) = (Vec::new(), Vec::new());
+        goose_parquet::variant::encode_variant(value.as_ref(), &mut metadata, &mut bytes).unwrap();
+        assert_eq!(bytes[0], tag);
+        let mut builder = VariantBuilder::new();
+        decode_value(
+            &bytes,
+            &Dictionary::read(&metadata).unwrap(),
+            &mut builder,
+            0,
+        )
+        .unwrap();
+        assert_eq!(builder.finish().unwrap().as_bytes(), value.as_bytes());
+    }
+}

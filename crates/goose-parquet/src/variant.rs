@@ -71,10 +71,11 @@ use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::Type as ParquetType;
 
-use self::arrow_convert::UuidLayout;
+use self::arrow_convert::LogicalLayout;
 pub use self::arrow_convert::arrow_array_to_variant_vector;
 pub use self::arrow_convert::ipc_array_to_vector;
 use self::arrow_convert::record_batch_to_row_vector;
+pub use self::binary_variant::encode_variant;
 use crate::decoder::fallback;
 use crate::schema::map_parquet_type;
 
@@ -314,6 +315,23 @@ pub(crate) fn root_ranges(
         .collect()
 }
 
+/// Match each physical leaf to its immediate group in descriptor order.
+/// VARIANT carries the logical annotation and Iceberg ID on that group.
+pub fn leaf_parents(schema: &ParquetType) -> Vec<&ParquetType> {
+    fn visit<'a>(group: &'a ParquetType, parents: &mut Vec<&'a ParquetType>) {
+        for child in group.get_fields() {
+            if child.is_group() {
+                visit(child, parents);
+            } else {
+                parents.push(group);
+            }
+        }
+    }
+    let mut parents = Vec::new();
+    visit(schema, &mut parents);
+    parents
+}
+
 fn count_parquet_leaves(t: &ParquetType) -> usize {
     match t {
         ParquetType::PrimitiveType { .. } => 1,
@@ -495,15 +513,6 @@ impl<'a> ArrowScan<'a> {
             .zip(&legacy_leaves)
             .filter_map(|(root, legacy)| legacy.is_none().then_some(root))
             .collect::<Vec<_>>();
-        let variant_roots: Vec<_> = decoded_indices
-            .iter()
-            .map(|&root| {
-                matches!(
-                    roots[root].get_basic_info().logical_type_ref(),
-                    Some(LogicalType::Variant(_))
-                )
-            })
-            .collect();
         let mask = nested_projection::project_leaves(
             &parquet_schema,
             builder.metadata().row_group(morsel.row_group_idx),
@@ -620,12 +629,20 @@ impl<'a> ArrowScan<'a> {
                 .project(&decoded_indices)
                 .map_err(IoError::from)?,
         );
-        let uuid_leaves: Vec<_> = parquet_schema
+        let parents = leaf_parents(parquet_schema.root_schema());
+        let logical_leaves: Vec<_> = parquet_schema
             .columns()
             .iter()
             .enumerate()
             .filter(|(index, _)| mask.leaf_included(*index))
-            .map(|(_, column)| matches!(column.logical_type_ref(), Some(LogicalType::Uuid)))
+            .map(|(index, column)| {
+                let parent = parents[index].get_basic_info().logical_type_ref();
+                if column.name() == "metadata" && matches!(parent, Some(LogicalType::Variant(_))) {
+                    parent
+                } else {
+                    column.logical_type_ref()
+                }
+            })
             .collect();
         let reader = builder
             .with_row_groups(vec![morsel.row_group_idx])
@@ -635,14 +652,13 @@ impl<'a> ArrowScan<'a> {
             .build()
             .map_err(crate::parquet_error_to_io)?;
 
-        let uuid_roots = UuidLayout::project(reader.schema().fields(), &uuid_leaves)?;
+        let logical_roots = LogicalLayout::project(reader.schema().fields(), &logical_leaves)?;
         Ok(ArrowDecoder {
             reader,
             decoded_schema,
             decoded_indices,
             legacy,
-            uuid_roots,
-            variant_roots,
+            logical_roots,
             evolution,
             projection: proj_indices.to_vec(),
             schema: Arc::clone(proj_schema),
@@ -672,8 +688,7 @@ pub struct ArrowDecoder {
             parquet::schema::types::ColumnDescPtr,
         )>,
     >,
-    uuid_roots: Vec<Option<UuidLayout>>,
-    variant_roots: Vec<bool>,
+    logical_roots: Vec<Option<LogicalLayout>>,
     evolution: Vec<Option<Projection>>,
     projection: Vec<usize>,
     schema: Arc<Schema>,
@@ -792,8 +807,7 @@ impl ArrowDecoder {
             &rb,
             &self.decoded_schema,
             &legacy,
-            &self.uuid_roots,
-            &self.variant_roots,
+            &self.logical_roots,
             &evolution,
             0,
         )?;

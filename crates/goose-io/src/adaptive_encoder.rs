@@ -40,6 +40,7 @@ use crate::arrow_batch::to_record_batch;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::nested_parquet::VARIANT_EXTENSION;
 use crate::iceberg::stored_type::StoredType;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::CrcWriter;
@@ -177,6 +178,7 @@ fn field_extension(field: &arrow_schema::Field) -> Option<LogicalType> {
         .metadata()
         .get("ARROW:extension:name")
         .and_then(|name| match name.as_str() {
+            VARIANT_EXTENSION => Some(LogicalType::variant(Some(1))),
             "arrow.json" => Some(LogicalType::Json),
             "arrow.uuid" => Some(LogicalType::Uuid),
             _ => None,
@@ -203,6 +205,15 @@ fn annotate_parquet_type(
 ) -> parquet::errors::Result<parquet::schema::types::TypePtr> {
     if let Some(logical) = field_extension(source) {
         let info = field.get_basic_info();
+        if matches!(logical, LogicalType::Variant(_)) {
+            return Type::group_type_builder(field.name())
+                .with_repetition(info.repetition())
+                .with_logical_type(Some(logical))
+                .with_id(info.has_id().then(|| info.id()))
+                .with_fields(field.get_fields().to_vec())
+                .build()
+                .map(Arc::new);
+        }
         return Type::primitive_type_builder(field.name(), field.get_physical_type())
             .with_length(if logical == LogicalType::Uuid { 16 } else { -1 })
             .with_repetition(info.repetition())
@@ -270,8 +281,7 @@ fn annotate_parquet_type(
     }
 }
 
-// The Arrow converter needs optional extension support for JSON and UUID.
-// Carry both logical types directly on their Parquet leaves (including nested leaves).
+// Restore extension annotations recursively, including VARIANT groups.
 fn annotated_schema(arrow: &ArrowSchema) -> exn::Result<Option<SchemaDescriptor>, IoError> {
     if !arrow.fields.iter().any(|f| has_any_extension(f)) {
         return Ok(None);
@@ -345,11 +355,16 @@ impl AdaptiveParquetWriter {
                 "Iceberg and Parquet schema widths differ"
             ));
         }
-        if !columns.iter().any(|c| {
-            c.primitive_type().is_none()
-                || c.stored_type().is_some()
-                || matches!(c.primitive_type(), Some("time" | "timestamptz"))
-        }) {
+        if !columns
+            .iter()
+            .zip(&self.arrow_schema.fields)
+            .any(|(c, field)| {
+                c.primitive_type().is_none()
+                    || c.stored_type().is_some()
+                    || matches!(c.primitive_type(), Some("time" | "timestamptz" | "variant"))
+                    || matches!(field_extension(field), Some(LogicalType::Variant(_)))
+            })
+        {
             return Ok(());
         }
         for column in columns {
@@ -369,8 +384,11 @@ impl AdaptiveParquetWriter {
         let schema = Arc::make_mut(&mut self.arrow_schema);
         let mut fields = schema.fields.to_vec();
         for (field, column) in fields.iter_mut().zip(columns) {
-            if column.primitive_type().is_none() {
-                if *field.data_type() != ArrowDataType::Utf8 {
+            if matches!(column.primitive_type(), None | Some("variant")) {
+                if !matches!(
+                    field_extension(field),
+                    Some(LogicalType::Json | LogicalType::Variant(_))
+                ) {
                     exn::bail!(IoError::internal("Incompatible nested Iceberg column type"));
                 }
                 *field =
@@ -398,6 +416,14 @@ impl AdaptiveParquetWriter {
                         ),
                         _ => exn::bail!(IoError::internal("Incompatible Iceberg column type")),
                     }
+                }
+                (Some("string"), ArrowDataType::Struct(_))
+                    if matches!(field_extension(field), Some(LogicalType::Variant(_))) =>
+                {
+                    Arc::make_mut(field)
+                        .metadata_mut()
+                        .insert("ARROW:extension:name", "arrow.json");
+                    ArrowDataType::Utf8
                 }
                 (Some("time"), ArrowDataType::Int64) => {
                     ArrowDataType::Time64(TimeUnit::Microsecond)

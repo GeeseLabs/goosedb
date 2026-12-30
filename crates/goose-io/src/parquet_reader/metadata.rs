@@ -32,6 +32,8 @@ pub(crate) use goose_parquet::schema::ScalarEncoding;
 pub(crate) use goose_parquet::schema::map_parquet_type;
 pub use goose_parquet::schema::parquet_schema_from_metadata;
 pub(crate) use goose_parquet::schema::scalar_encoding;
+use goose_vector::eval_memory::ReadBudget;
+use goose_vector::eval_memory::ReadReservation;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::FileReader;
@@ -94,12 +96,19 @@ pub(super) fn load_remote_files_with_known_sizes(
         .into_iter()
         .map(|(key, listed_len)| (key.to_owned(), listed_len))
         .collect();
-    let fetch_ctx = (Arc::clone(store), budget, io, capacity, footer_only);
+    let fetch_ctx = (
+        Arc::clone(store),
+        budget,
+        io,
+        capacity,
+        footer_only,
+        ReadBudget::current(),
+    );
     run_interleaved_fetch_decode(
         fetch_ctx,
         entries,
         width,
-        |(store, budget, io, capacity, footer_only), (key, listed_len)| {
+        |(store, budget, io, capacity, footer_only, memory), (key, listed_len)| {
             let listed_len = *listed_len;
             let capacity = *capacity;
             let footer_only = *footer_only;
@@ -111,6 +120,7 @@ pub(super) fn load_remote_files_with_known_sizes(
                     store.as_ref(),
                     estimated_bytes,
                     fetch_parquet_footer_bytes(
+                        memory,
                         store,
                         key,
                         footer_only,
@@ -340,6 +350,7 @@ pub(crate) fn read_local_with_exactness(
             path.display()
         ))
     };
+    let _footer = ReadBudget::current().reserve(total as usize, "Parquet footer")?;
     // Use the general reader for valid footers too large to cache.
     const MAX_BUFFERED: u64 = (64 << 20) + PARQUET_TRAILER_BYTES;
     if total > MAX_BUFFERED {
@@ -671,13 +682,14 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
     let budget = goose_vector::ScanByteBudget::current();
+    let memory = ReadBudget::current();
     crate::object_store::run_io(async move {
         crate::object_store::query_read(&budget, deadline, async move {
             let io = crate::IoGlobalContext::current();
             io.read(
                 store.as_ref(),
                 PARQUET_FOOTER_PREFETCH_BYTES,
-                read_parquet_footer(&store, &key, footer_only, listed_len, None),
+                read_parquet_footer(&memory, &store, &key, footer_only, listed_len, None),
             )
             .await
         })
@@ -686,6 +698,7 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
 }
 
 pub(crate) struct RawParquetFooter {
+    reservation: ReadReservation,
     pub(crate) file_len: u64,
     pub(crate) footer_start: u64,
     pub(crate) raw_footer: Bytes,
@@ -721,25 +734,28 @@ fn wrap_listed_len_footer_error(
 }
 
 pub(crate) async fn read_parquet_footer(
+    memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
     footer_only: bool,
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let raw = fetch_parquet_footer_bytes(store, key, footer_only, listed_len, budget).await?;
+    let raw =
+        fetch_parquet_footer_bytes(memory, store, key, footer_only, listed_len, budget).await?;
     decode_parquet_footer_metadata(key, listed_len, raw)
 }
 
 /// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
 pub(crate) async fn fetch_parquet_footer_bytes(
+    memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
     footer_only: bool,
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<RawParquetFooter, IoError> {
-    fetch_parquet_footer_bytes_inner(store, key, footer_only, listed_len, budget)
+    fetch_parquet_footer_bytes_inner(memory, store, key, footer_only, listed_len, budget)
         .await
         .map_err(|error| wrap_listed_len_footer_error(key, listed_len, error))
 }
@@ -751,6 +767,7 @@ pub(crate) fn decode_parquet_footer_metadata(
     raw: RawParquetFooter,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     let RawParquetFooter {
+        reservation: _reservation,
         file_len,
         footer_start,
         raw_footer,
@@ -783,6 +800,7 @@ pub(crate) fn decode_parquet_footer_metadata(
 }
 
 async fn fetch_parquet_footer_bytes_inner(
+    memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
     footer_only: bool,
@@ -853,6 +871,7 @@ async fn fetch_parquet_footer_bytes_inner(
     } else {
         None
     };
+    let reservation = memory.reserve(total_footer_bytes as usize, "Parquet footer")?;
     let raw_footer: Bytes = if footer_start >= tail_start {
         let offset = (footer_start - tail_start) as usize;
         tail.slice(offset..)
@@ -863,6 +882,7 @@ async fn fetch_parquet_footer_bytes_inner(
         let combined_len = missing_len
             .checked_add(tail.len())
             .ok_or_else(|| IoError::overflow("Parquet footer size overflow"))?;
+        let _prefix = memory.reserve(missing_len, "Parquet footer prefix")?;
         let prefix = store
             .get_with_hint(
                 key,
@@ -882,6 +902,7 @@ async fn fetch_parquet_footer_bytes_inner(
     };
 
     Ok(RawParquetFooter {
+        reservation,
         file_len,
         footer_start,
         raw_footer,

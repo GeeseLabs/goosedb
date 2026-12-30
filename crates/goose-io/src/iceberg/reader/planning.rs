@@ -387,14 +387,22 @@ impl IcebergTableSource {
                     plan: None,
                 };
                 let mut cache = crate::parquet_variant::ArrowScanCache::default();
-                for (source, field) in column_sources.iter_mut().zip(&target_fields) {
+                let mut delete_projections = HashMap::new();
+                for (ci, (source, field)) in
+                    column_sources.iter_mut().zip(&target_fields).enumerate()
+                {
                     if let evolution::FileColumnSource::Nested { root, leaves } = source
                         && field.field_type.is_object()
                     {
                         let first = leaves.first().copied().ok_or_else(|| {
                             IoError::data_corruption("Iceberg nested root has no leaves")
                         })?;
-                        *leaves = cache.select_iceberg_children(
+                        let projection = if ci < self.schema.len() {
+                            &mut cache
+                        } else {
+                            delete_projections.entry(ci).or_default()
+                        };
+                        *leaves = projection.select_iceberg_children(
                             meta,
                             *root,
                             first,
@@ -404,6 +412,7 @@ impl IcebergTableSource {
                     }
                 }
                 Some(Arc::new(morsel::PhysicalColumns {
+                    delete_projections,
                     projected: Default::default(),
                     template,
                     metadata: Arc::clone(&footer.metadata),

@@ -65,6 +65,7 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
+use parquet::basic::LogicalType;
 
 use super::Child;
 use super::Layout;
@@ -76,8 +77,7 @@ pub(super) fn record_batch_to_row_vector(
     rb: &RecordBatch,
     schema: &Arc<Schema>,
     legacy: &[Option<Vector>],
-    uuid_roots: &[Option<UuidLayout>],
-    variant_roots: &[bool],
+    logical_roots: &[Option<LogicalLayout>],
     evolution: &[Option<&(Layout, Vec<usize>)>],
     offset: usize,
 ) -> exn::Result<RowVector, IoError> {
@@ -89,11 +89,9 @@ pub(super) fn record_batch_to_row_vector(
             values.slice(offset, num_rows)
         } else {
             let arr = rb.column(arrow_idx);
-            let uuid = uuid_roots.get(arrow_idx).and_then(Option::as_ref);
+            let uuid = logical_roots.get(arrow_idx).and_then(Option::as_ref);
             arrow_idx += 1;
-            if variant_roots[idx] {
-                binary_variant::decode_array(arr.as_ref(), uuid)?
-            } else if let Some((layout, _)) = evolution[idx] {
+            if let Some((layout, _)) = evolution[idx] {
                 arrow_array_to_variant_selected(arr.as_ref(), false, uuid, Some(layout))?
             } else {
                 // A text root maps to VARIANT only for a JSON annotation or a JSON
@@ -126,7 +124,7 @@ fn arrow_array_to_vector(
     arr: &ArrayRef,
     dt: &DataType,
     parse_json_strings: bool,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
 ) -> exn::Result<Vector, IoError> {
     let len = arr.len();
     match dt {
@@ -402,7 +400,7 @@ fn arrow_array_to_vector(
                         }
                     }
                 }
-                ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(UuidLayout::Leaf)) => {
+                ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(LogicalLayout::Uuid)) => {
                     let a = arr.as_fixed_size_binary();
                     for i in 0..len {
                         if a.is_valid(i) {
@@ -441,7 +439,7 @@ pub fn arrow_array_to_variant_vector(
 fn arrow_array_to_variant(
     arr: &dyn Array,
     parse_json_strings: bool,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
 ) -> exn::Result<Vector, IoError> {
     arrow_array_to_variant_selected(arr, parse_json_strings, uuid, None)
 }
@@ -449,7 +447,7 @@ fn arrow_array_to_variant(
 fn arrow_array_to_variant_selected(
     arr: &dyn Array,
     parse_json_strings: bool,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
     layout: Option<&Layout>,
 ) -> exn::Result<Vector, IoError> {
     let len = arr.len();
@@ -525,21 +523,28 @@ fn arrow_timestamp_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoErr
     })
 }
 
-/// UUID uses the same Arrow storage type as unannotated fixed-width bytes.
-/// Walk the projected Arrow schema and the selected physical leaves in the same order
-/// so only the Parquet logical annotations control UUID formatting.
-pub(super) enum UuidLayout {
-    Leaf,
-    Struct(Vec<Option<UuidLayout>>),
-    Element(Box<UuidLayout>),
+/// Align physical annotations with the projected Arrow tree. In particular, an
+/// ordinary struct can have the same field names and storage as a VARIANT.
+pub(super) enum LogicalLayout {
+    Uuid,
+    Json,
+    VariantMetadata,
+    Variant(Vec<Option<LogicalLayout>>),
+    Struct(Vec<Option<LogicalLayout>>),
+    Element(Box<LogicalLayout>),
 }
 
-impl UuidLayout {
+impl LogicalLayout {
     pub(super) fn project(
         fields: &arrow_schema::Fields,
-        leaves: &[bool],
+        leaves: &[Option<&LogicalType>],
     ) -> exn::Result<Vec<Option<Self>>, IoError> {
-        if !leaves.contains(&true) {
+        if !leaves.iter().any(|ty| {
+            matches!(
+                ty,
+                Some(LogicalType::Uuid | LogicalType::Variant(_) | LogicalType::Json)
+            )
+        }) {
             return Ok(Vec::new());
         }
         let mut leaves = leaves.iter().copied();
@@ -555,9 +560,9 @@ impl UuidLayout {
         Ok(roots)
     }
 
-    fn project_type(
+    fn project_type<'a>(
         data_type: &ArrowDataType,
-        leaves: &mut impl Iterator<Item = bool>,
+        leaves: &mut impl Iterator<Item = Option<&'a LogicalType>>,
     ) -> exn::Result<Option<Self>, IoError> {
         Ok(match data_type {
             ArrowDataType::Struct(fields) => {
@@ -565,10 +570,20 @@ impl UuidLayout {
                     .iter()
                     .map(|field| Self::project_type(field.data_type(), leaves))
                     .collect::<exn::Result<Vec<_>, IoError>>()?;
-                children
+                if children
                     .iter()
-                    .any(Option::is_some)
-                    .then_some(Self::Struct(children))
+                    .any(|child| matches!(child, Some(Self::VariantMetadata)))
+                    && fields
+                        .iter()
+                        .any(|field| matches!(field.name().as_str(), "value" | "typed_value"))
+                {
+                    Some(Self::Variant(children))
+                } else {
+                    children
+                        .iter()
+                        .any(Option::is_some)
+                        .then_some(Self::Struct(children))
+                }
             }
             ArrowDataType::List(field)
             | ArrowDataType::LargeList(field)
@@ -576,11 +591,17 @@ impl UuidLayout {
             | ArrowDataType::Map(field, _) => Self::project_type(field.data_type(), leaves)?
                 .map(|element| Self::Element(Box::new(element))),
             _ => match leaves.next() {
-                Some(true) if *data_type == ArrowDataType::FixedSizeBinary(16) => Some(Self::Leaf),
-                Some(false) => None,
-                Some(true) => exn::bail!(IoError::data_corruption(
+                Some(Some(LogicalType::Uuid))
+                    if *data_type == ArrowDataType::FixedSizeBinary(16) =>
+                {
+                    Some(Self::Uuid)
+                }
+                Some(Some(LogicalType::Uuid)) => exn::bail!(IoError::data_corruption(
                     "Expected fixed-size Arrow binary storage for Parquet UUID"
                 )),
+                Some(Some(LogicalType::Variant(_))) => Some(Self::VariantMetadata),
+                Some(Some(LogicalType::Json)) => Some(Self::Json),
+                Some(_) => None,
                 None => exn::bail!(IoError::data_corruption(
                     "Arrow projection does not match Parquet leaf columns"
                 )),
@@ -590,7 +611,7 @@ impl UuidLayout {
 
     pub(super) fn child(layout: Option<&Self>, index: usize) -> Option<&Self> {
         match layout? {
-            Self::Struct(children) => children.get(index)?.as_ref(),
+            Self::Struct(children) | Self::Variant(children) => children.get(index)?.as_ref(),
             Self::Element(element) if index == 0 => Some(element.as_ref()),
             _ => None,
         }
@@ -601,7 +622,7 @@ pub(super) fn encode_arrow_row(
     arr: &dyn Array,
     row: usize,
     vb: &mut VariantBuilder,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
 ) -> exn::Result<(), IoError> {
     encode_selected_row(arr, row, vb, uuid, None)
 }
@@ -610,7 +631,7 @@ fn encode_selected_row(
     arr: &dyn Array,
     row: usize,
     vb: &mut VariantBuilder,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
     layout: Option<&Layout>,
 ) -> exn::Result<(), IoError> {
     if arr.is_null(row) {
@@ -656,6 +677,13 @@ fn encode_selected_row(
         ArrowDataType::BinaryView => vb
             .add_binary(arr.as_binary_view().value(row))
             .map_err(IoError::from)?,
+        ArrowDataType::Utf8 if matches!(uuid, Some(LogicalLayout::Json)) => {
+            let v =
+                goose_ir::variant::parse_json(arr.as_string::<i32>().value(row)).map_err(|e| {
+                    IoError::data_corruption(format!("Invalid nested Parquet JSON: {e}"))
+                })?;
+            vb.add_value(v.as_ref()).map_err(IoError::from)?;
+        }
         ArrowDataType::Utf8 => vb
             .add_string(arr.as_string::<i32>().value(row))
             .map_err(IoError::from)?,
@@ -668,7 +696,7 @@ fn encode_selected_row(
         ArrowDataType::LargeBinary => vb
             .add_binary(arr.as_binary::<i64>().value(row))
             .map_err(IoError::from)?,
-        ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(UuidLayout::Leaf)) => {
+        ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(LogicalLayout::Uuid)) => {
             let uuid = uuid_text(arr.as_fixed_size_binary().value(row))?;
             vb.add_string(std::str::from_utf8(&uuid).expect("hex is ASCII"))
                 .map_err(IoError::from)?;
@@ -681,6 +709,9 @@ fn encode_selected_row(
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow StructArray"))?;
+            if matches!(uuid, Some(LogicalLayout::Variant(_))) {
+                return binary_variant::decode_row(sa, row, vb, uuid);
+            }
             vb.begin_object();
             if let Some(Layout::Struct(children)) = layout {
                 for (name, choice) in children {
@@ -690,7 +721,7 @@ fn encode_selected_row(
                             sa.column(*index).as_ref(),
                             row,
                             vb,
-                            UuidLayout::child(uuid, *index),
+                            LogicalLayout::child(uuid, *index),
                             Some(nested),
                         )?,
                         Child::Missing(value) => {
@@ -701,7 +732,7 @@ fn encode_selected_row(
             } else {
                 for (index, (field, col)) in fields.iter().zip(sa.columns()).enumerate() {
                     vb.add_string(field.name()).map_err(IoError::from)?;
-                    encode_arrow_row(col.as_ref(), row, vb, UuidLayout::child(uuid, index))?;
+                    encode_arrow_row(col.as_ref(), row, vb, LogicalLayout::child(uuid, index))?;
                 }
             }
             vb.end_object().map_err(IoError::from)?;
@@ -715,7 +746,7 @@ fn encode_selected_row(
             let offsets = la.value_offsets();
             let start = offsets[row] as usize;
             let end = offsets[row + 1] as usize;
-            let uuid = UuidLayout::child(uuid, 0);
+            let uuid = LogicalLayout::child(uuid, 0);
             vb.begin_array();
             for i in start..end {
                 encode_selected_row(
@@ -737,7 +768,7 @@ fn encode_selected_row(
             let offsets = la.value_offsets();
             let start = offsets[row] as usize;
             let end = offsets[row + 1] as usize;
-            let uuid = UuidLayout::child(uuid, 0);
+            let uuid = LogicalLayout::child(uuid, 0);
             vb.begin_array();
             for i in start..end {
                 encode_selected_row(
@@ -758,7 +789,7 @@ fn encode_selected_row(
             let values = la.values();
             let start = la.value_offset_at(row);
             let end = start + (*size as usize);
-            let uuid = UuidLayout::child(uuid, 0);
+            let uuid = LogicalLayout::child(uuid, 0);
             vb.begin_array();
             for i in start..end {
                 encode_selected_row(
@@ -781,9 +812,9 @@ fn encode_selected_row(
             let offsets = ma.value_offsets();
             let start = offsets[row] as usize;
             let end = offsets[row + 1] as usize;
-            let entries = UuidLayout::child(uuid, 0);
-            let key_uuid = UuidLayout::child(entries, 0);
-            let value_uuid = UuidLayout::child(entries, 1);
+            let entries = LogicalLayout::child(uuid, 0);
+            let key_uuid = LogicalLayout::child(entries, 0);
+            let value_uuid = LogicalLayout::child(entries, 1);
             vb.begin_object();
             let mut key_scratch = EvalScratchGuard::default();
             for i in start..end {
@@ -830,7 +861,7 @@ fn hex_key(bytes: &[u8], scratch: &mut EvalScratchGuard) -> exn::Result<String, 
 pub(super) fn arrow_map_key_to_string(
     keys: &dyn Array,
     row: usize,
-    uuid: Option<&UuidLayout>,
+    uuid: Option<&LogicalLayout>,
     scratch: &mut EvalScratchGuard,
 ) -> exn::Result<String, IoError> {
     if keys.is_null(row) {
@@ -864,7 +895,7 @@ pub(super) fn arrow_map_key_to_string(
         ArrowDataType::UInt32 => keys.as_primitive::<UInt32Type>().value(row).to_string(),
         ArrowDataType::UInt64 => keys.as_primitive::<UInt64Type>().value(row).to_string(),
         ArrowDataType::Boolean => keys.as_boolean().value(row).to_string(),
-        ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(UuidLayout::Leaf)) => {
+        ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(LogicalLayout::Uuid)) => {
             let uuid = uuid_text(keys.as_fixed_size_binary().value(row))?;
             String::from_utf8(uuid.to_vec()).expect("hex is ASCII")
         }

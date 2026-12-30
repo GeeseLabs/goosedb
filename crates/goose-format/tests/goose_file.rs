@@ -495,6 +495,17 @@ fn large_footer_uses_lz4_and_round_trips() {
 
     // Verify 2-GET open from 56-byte tail also decompresses LZ4 footer cleanly.
     let tail_56 = &bytes[bytes.len() - FILE_TRAILER_BYTES..];
+    {
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(64 << 10))
+            .build();
+        let _scope = host.enter();
+        let err = GooseFileView::open_from_tail(bytes.len() as u64, tail_56, |_, _| {
+            panic!("oversized decompression must be rejected before fetching")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    }
     let view2 = GooseFileView::open_from_tail(bytes.len() as u64, tail_56, |offset, size| {
         Ok(Bytes::copy_from_slice(
             &bytes[offset as usize..offset as usize + size],
