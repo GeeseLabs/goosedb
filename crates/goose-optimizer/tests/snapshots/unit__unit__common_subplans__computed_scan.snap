@@ -1,0 +1,36 @@
+---
+source: crates/goose-optimizer/tests/unit/common_subplans.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+UnionAll
+├─ Filter: (CAST(x AS Float64) > 1)
+│  └─ TableScan: t projection=[*]
+└─ Filter: ((y > 2) AND (CAST(x AS Float64) > 1))
+   │ facts: not_null=[y], bounds={y: [3, 9223372036854775807]}
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] CommonSubplans (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ Filter: (CAST(x AS Float64) > 1)
+│     └─ TableScan: t projection=[*]
+└─ Body:
+   └─ UnionAll
+      ├─ CteRef 1
+      └─ Filter: (y > 2)
+         │ facts: not_null=[y], bounds={y: [3, 9223372036854775807]}
+         └─ CteRef 1
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ Filter: (CAST(x AS Float64) > 1)
+│     └─ TableScan: t projection=[*]
+└─ Body:
+   └─ UnionAll
+      ├─ CteRef 1
+      └─ Filter: (y > 2)
+         │ facts: not_null=[y], bounds={y: [3, 9223372036854775807]}
+         └─ CteRef 1

@@ -641,3 +641,39 @@ fn narrowing_respects_short_circuit_order() {
         }
     }
 }
+
+#[test]
+fn single_total_or_arms_narrow_once() {
+    use goose_ir::col;
+    use goose_ir::is_not_null;
+    use goose_ir::is_null;
+    use goose_ir::lit;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
+
+    let join = inner_join(
+        scan("l", &["lk", "a"]),
+        scan("r", &["rk", "b"]),
+        vec![(col("lk"), col("rk"))],
+    );
+    for arm in [
+        is_null(col("b")),
+        is_not_null(col("b")),
+        Expr::Between {
+            expr: Box::new(col("b")),
+            low: Box::new(lit(1i64)),
+            high: Box::new(lit(3i64)),
+            negated: false,
+        },
+    ] {
+        let plan = filter(join.clone(), col("a").gt(lit(0i64)).or(arm));
+        let (out, changed) = PostLayoutPruning.optimize(plan).unwrap();
+        assert!(changed && out.display_tree().contains("__narrow_or_"));
+        assert_eq!(out.schema(), join.schema());
+        assert_eq!(
+            PostLayoutPruning.optimize(out.clone()).unwrap(),
+            (out, false)
+        );
+    }
+}

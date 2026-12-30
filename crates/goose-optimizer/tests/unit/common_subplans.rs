@@ -386,3 +386,74 @@ fn shares_commuted_inner_equijoin_with_pruned_projection_and_keeps_outer_join_or
         "LEFT JOIN must never be treated as commutative by CommonSubplans"
     );
 }
+
+#[test]
+fn computed_scan_filters_survive_repeated_inlining_rounds() {
+    use goose_ir::Expr;
+    use goose_ir::cast;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_optimizer::Optimizer;
+    use goose_optimizer::TraceOptions;
+    use goose_optimizer::rules::InlineCte;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::scan;
+
+    let int = |name: &str| goose_ir::col_typed(None, name, DataType::Int64);
+    let x = || cast(int("x"), DataType::Float64);
+    let simple = col("x").gt(lit(0i64));
+    let case = Expr::Case {
+        operand: None,
+        when_then: vec![(simple.clone(), lit(true))],
+        else_expr: Some(Box::new(lit(false))),
+        data_type: DataType::Boolean,
+    };
+    for (predicate, share, snapshot) in [
+        (simple, false, None),
+        (x().gt(lit(1.0)), true, Some("computed_scan")),
+        (case, true, None),
+        (((x() * lit(2.0)) + x()).gt(lit(1.0)), true, None),
+        (
+            (int("x") % int("y")).gt(lit(0i64)),
+            false,
+            Some("fallible_scan"),
+        ),
+    ] {
+        let branch = |p| filter(scan("t", &["x", "y"]), p);
+        let left = branch(predicate.clone());
+        let right = branch(col("y").gt(lit(2i64)).and(predicate));
+        let plan = LogicalPlan::Union {
+            schema: left.schema(),
+            inputs: vec![left, right],
+        };
+        if let Some(name) = snapshot {
+            let options = TraceOptions::default()
+                .with_facts(true)
+                .with_verify(true)
+                .with_all_passes(true)
+                .with_why_not("CommonSubplans");
+            let result = Optimizer::with_rules(vec![Box::new(CommonSubplans::new())], 1)
+                .optimize_with_trace_options(plan.clone(), None, &options)
+                .unwrap();
+            assert!(
+                !result.has_verify_errors(),
+                "{:?}",
+                result.first_verify_error()
+            );
+            insta::with_settings!({snapshot_path => "../snapshots"}, {
+                insta::assert_snapshot!(name, result.render_trace(&options));
+            });
+        }
+        goose_optimizer::test_utils::assert_converges_bound(&plan);
+        let (out, changed) = CommonSubplans::new().optimize(plan).unwrap();
+        assert_eq!(changed, share, "{}", out.display_tree());
+        assert_eq!(
+            InlineCte.optimize(out.clone()).unwrap(),
+            (out.clone(), false)
+        );
+        assert_eq!(
+            CommonSubplans::new().optimize(out.clone()).unwrap(),
+            (out, false)
+        );
+    }
+}

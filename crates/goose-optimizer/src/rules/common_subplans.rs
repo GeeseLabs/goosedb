@@ -244,7 +244,7 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
         .collect();
     if !terms
         .iter()
-        .all(|e| crate::support::bindings::total(e, &schema))
+        .all(|e| goose_function::expr_properties(e, Some(&schema)).can_speculate())
         || !scan
             .filters
             .iter()
@@ -259,7 +259,7 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
     }
     let i = terms
         .iter()
-        .position(|e| e.any_expr(&mut |n| matches!(n, Expr::ScalarFunction { .. })))?;
+        .position(super::inline_cte::has_computed_filter_expr)?;
     let predicate = terms.remove(i);
     let mut scan = scan.clone();
     scan.filters.clear();
