@@ -45,6 +45,10 @@ fn temp_bench_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums() {
+    assert_eq!(BenchConfig::default().threads, 1);
+    let configured_host = goose_ir::GlobalContext::isolated().parallelism(6).build();
+    assert_eq!(BenchConfig::for_host(&configured_host).threads, 6);
+
     let dir = temp_bench_dir("det_cache");
     let data_dir = dir.join("dataset");
 

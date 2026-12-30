@@ -124,15 +124,24 @@ pub struct BenchConfig {
     pub disabled_fast_paths: FastPathSet,
 }
 
+impl BenchConfig {
+    /// Resolves default driver concurrency from `host`.
+    pub fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        Self {
+            threads: host.available_parallelism(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for BenchConfig {
     fn default() -> Self {
-        let threads = goose_ir::GlobalContext::current().available_parallelism();
         Self {
             suite: BenchSuiteKind::Core,
             seed: DEFAULT_BENCH_SEED,
             rows: DEFAULT_BENCH_ROWS,
             row_group_size: DEFAULT_ROW_GROUP_SIZE,
-            threads,
+            threads: 1,
             warmup: DEFAULT_WARMUP,
             iterations: DEFAULT_ITERATIONS,
             data_dir: None,
