@@ -31,6 +31,7 @@ use super::GooseMorsel;
 use super::GooseMorselLease;
 use super::GooseTableSource;
 use super::SharedStripeMeta;
+use super::length_plan::LengthReadPlan;
 use super::planning::page_start_row;
 use crate::IoError;
 use crate::goose_db::root::LocationReader;
@@ -74,12 +75,13 @@ impl TableSource for GooseTableSource {
             let summed = cols.iter().try_fold(0u64, |bytes, &idx| {
                 let sum = self.column_summaries.get(idx)?;
                 (sum.storage_bytes > 0 || self.total_rows == 0)
-                    .then(|| bytes.saturating_add(sum.storage_bytes))
+                    .then(|| bytes.saturating_add(sum.scan_storage_bytes))
             });
             if summed.is_some() {
                 return summed;
             }
         }
+        let plan = LengthReadPlan::default();
         let mut bytes = 0u64;
         for f in &self.files {
             for s_idx in 0..f.file.num_stripes() {
@@ -87,11 +89,8 @@ impl TableSource for GooseTableSource {
                 if self.prune(sv, filters).unwrap_or(false) {
                     continue;
                 }
-                for &idx in &cols {
-                    if let Ok(col) = sv.column(idx) {
-                        bytes = bytes.saturating_add(col.storage_bytes());
-                    }
-                }
+                let (_, stripe_bytes) = plan.stripe_scan_bytes(&sv, &cols, &[]).ok()?;
+                bytes = bytes.saturating_add(stripe_bytes);
             }
         }
         Some(bytes)
@@ -106,6 +105,7 @@ impl TableSource for GooseTableSource {
         if length_projections.is_empty() {
             return self.estimated_scan_input_bytes(projection, filters);
         }
+        let plan = LengthReadPlan::resolve(&self.schema, &self.files, length_projections).ok()?;
         let cols: Vec<usize> = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.len()).collect());
@@ -116,32 +116,8 @@ impl TableSource for GooseTableSource {
                 if self.prune(sv, filters).unwrap_or(false) {
                     continue;
                 }
-                for &idx in &cols {
-                    if let Ok(col) = sv.column(idx) {
-                        bytes = bytes.saturating_add(col.scan_storage_bytes());
-                    }
-                }
-                let mut seen_spans: Vec<(u64, u32)> = Vec::new();
-                let mut all_have_spans = true;
-                for lp in length_projections {
-                    let col = sv.column(lp.column).ok()?;
-                    if let Some(span) = col.paged_meta().ok()?.length {
-                        let key = (span.offset, span.compressed_len);
-                        if !seen_spans.contains(&key) {
-                            seen_spans.push(key);
-                            bytes = bytes.saturating_add(u64::from(span.compressed_len));
-                        }
-                    } else {
-                        all_have_spans = false;
-                        bytes = bytes.saturating_add(col.scan_storage_bytes());
-                    }
-                }
-                if cols.is_empty() && all_have_spans && !length_projections.is_empty() {
-                    let dummy = length_projections[0].column;
-                    if let Ok(p) = sv.column(dummy).and_then(|c| c.paged_meta()) {
-                        bytes = bytes.saturating_add(u64::from(p.page_index.compressed_len));
-                    }
-                }
+                let (_, stripe_bytes) = plan.stripe_scan_bytes(&sv, &cols, &[]).ok()?;
+                bytes = bytes.saturating_add(stripe_bytes);
             }
         }
         Some(bytes)
@@ -178,6 +154,7 @@ impl TableSource for GooseTableSource {
         fp.u64(self.column_summaries.len() as u64);
         for sum in &self.column_summaries {
             fp.u64(sum.storage_bytes);
+            fp.u64(sum.scan_storage_bytes);
             fp.u64(sum.logical_bytes);
             fp.u64(sum.null_count);
             if let Some(min) = sum.min_value() {

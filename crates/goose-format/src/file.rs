@@ -628,8 +628,12 @@ impl GooseFileView {
                 "Goose file claims {total_rows} rows but its stripes hold {stripe_rows}"
             )));
         }
-        let column_summaries =
-            decode_summaries(&archived.column_summaries, &ir_schema, total_rows)?;
+        let column_summaries = decode_summaries(
+            &archived.column_summaries,
+            &archived.stripes,
+            &ir_schema,
+            total_rows,
+        )?;
         let extensions = rkyv::deserialize::<Extensions, Error>(&archived.extensions)
             .map_err(invalid_archive)?;
         let ordered_skip_indexes = batch_skip_indexes_sorted(&archived.stripes);

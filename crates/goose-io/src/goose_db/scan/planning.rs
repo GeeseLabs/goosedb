@@ -24,7 +24,6 @@ use goose_function::predicate::EarlyPredicate;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::LengthKind;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
 use goose_vector::LengthProjection;
@@ -39,6 +38,7 @@ use super::GooseMorselLease;
 use super::GooseMorselSourceCtx;
 use super::GooseTableSource;
 use super::LengthOutput;
+use super::length_plan::LengthReadPlan;
 use super::SharedStripeMeta;
 use super::SortedStripeBounds;
 use super::extract_ordered_i128_bounds;
@@ -393,69 +393,37 @@ impl GooseTableSource {
                     .ok_or_else(|| IoError::invalid_sql("Invalid Goose scan projection"))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (i, lp) in length_projections.iter().enumerate() {
-            let src = self
-                .schema
-                .fields
-                .get(lp.column)
-                .ok_or_else(|| IoError::invalid_sql("Invalid Goose length projection"))?;
-            let valid = match (&src.data_type, lp.kind) {
-                (DataType::Utf8, LengthKind::Byte | LengthKind::Char) => true,
-                (DataType::Binary, LengthKind::Byte) => true,
-                _ => false,
-            };
-            if !valid {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Goose length projection is incompatible with column '{}'",
-                    src.name
-                )));
-            }
+        let length_plan =
+            LengthReadPlan::resolve(&self.schema, &self.files, length_projections)?;
+        for (i, entry) in length_plan.entries().iter().enumerate() {
             output_fields.push(
-                Field::new(format!("__goose_len_{i}"), DataType::Int32, src.nullable)
-                    .with_id(lp.id),
+                Field::new(format!("__goose_len_{i}"), DataType::Int32, entry.nullable)
+                    .with_id(entry.id),
             );
         }
         let output_schema = Arc::new(Schema::new(output_fields));
-        // A column without a length region on any stripe falls back to decoding the raw column
-        // and deriving lengths from it.
-        let mut length_fallbacks = Vec::with_capacity(length_projections.len());
-        for lp in length_projections {
-            let mut has_region = true;
-            'files: for f in &self.files {
-                for s_idx in 0..f.file.num_stripes() {
-                    let sv = f.file.stripe(s_idx)?;
-                    let cv = sv.column(lp.column)?;
-                    cv.validate_for_field(self.schema.field(lp.column))?;
-                    if cv.paged_meta()?.length.is_none() {
-                        has_region = false;
-                        break 'files;
-                    }
-                }
-            }
-            length_fallbacks.push(!has_region);
-        }
         let mut needed = raw_projection.clone();
         needed.extend(predicates.iter().map(|(idx, _)| *idx));
-        for (i, lp) in length_projections.iter().enumerate() {
-            if length_fallbacks[i] {
-                needed.push(lp.column);
-            }
-        }
+        needed.extend(length_plan.fallback_columns());
         needed.sort_unstable();
         needed.dedup();
         // A pure length-only scan still needs one column's page index to learn the page layout.
-        if needed.is_empty() && !length_projections.is_empty() {
-            needed.push(length_projections[0].column);
+        if needed.is_empty() && !length_plan.is_empty() {
+            needed.push(length_plan.entries()[0].column);
         }
         let local = |i: &usize| needed.binary_search(i).expect("planned column");
         let projection = raw_projection.iter().map(local).collect::<Vec<_>>();
         for (i, _) in &mut predicates {
             *i = local(i);
         }
-        let fallback_local_cols: Vec<Option<usize>> = length_projections
+        let predicate_cols: Vec<usize> = predicates
             .iter()
-            .enumerate()
-            .map(|(i, lp)| length_fallbacks[i].then(|| local(&lp.column)))
+            .map(|(local_col, _)| needed[*local_col])
+            .collect();
+        let fallback_local_cols: Vec<Option<usize>> = length_plan
+            .entries()
+            .iter()
+            .map(|entry| entry.fallback.then(|| local(&entry.column)))
             .collect();
         let schema = Arc::new(Schema::new(
             needed
@@ -493,6 +461,7 @@ impl GooseTableSource {
             stripe_row_offset: u64,
             num_rows: usize,
             est_bytes: u64,
+            length_spans: Vec<Option<BlockSpan>>,
             /// Common page count across all needed columns when every needed column uses `Paged`
             /// layout with `>= 2` pages (eligible for sub-stripe page-range morsel splitting).
             split_pages: Option<usize>,
@@ -618,41 +587,15 @@ impl GooseTableSource {
                 }
                 continue;
             }
-            let mut est_bytes = 0u64;
+            let (stripe_lengths, est_bytes) = length_plan.stripe_scan_bytes(
+                &sv,
+                &raw_projection,
+                &predicate_cols,
+            )?;
             let mut split_pages: Option<usize> = None;
             let mut all_paged_splittable = !needed.is_empty();
-            let mut length_spans_seen: Vec<(u64, u32)> = Vec::new();
-            for (i, lp) in length_projections.iter().enumerate() {
-                if length_fallbacks[i] {
-                    continue;
-                }
-                if let Some(span) = sv.column(lp.column)?.paged_meta()?.length {
-                    let key = (span.offset, span.compressed_len);
-                    if !length_spans_seen.contains(&key) {
-                        length_spans_seen.push(key);
-                        est_bytes = est_bytes.saturating_add(u64::from(span.compressed_len));
-                    }
-                }
-            }
-            let fallback_cols: Vec<usize> = length_projections
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| length_fallbacks[*i])
-                .map(|(_, lp)| lp.column)
-                .collect();
             for &col_i in &needed {
                 let col_v = sv.column(col_i)?;
-                let data_needed = raw_projection.contains(&col_i)
-                    || predicates
-                        .iter()
-                        .any(|(local_col, _)| needed[*local_col] == col_i)
-                    || fallback_cols.contains(&col_i);
-                if data_needed {
-                    est_bytes = est_bytes.saturating_add(col_v.scan_storage_bytes());
-                } else if let Ok(p) = col_v.paged_meta() {
-                    // Pure length-only scans read only the dummy column's page index.
-                    est_bytes = est_bytes.saturating_add(u64::from(p.page_index.compressed_len));
-                }
                 if all_paged_splittable {
                     if let Ok(p) = col_v.paged_meta() {
                         let pc = p.page_count as usize;
@@ -678,6 +621,7 @@ impl GooseTableSource {
                 stripe_row_offset,
                 num_rows: sv.num_rows() as usize,
                 est_bytes,
+                length_spans: stripe_lengths.spans,
                 split_pages: all_paged_splittable.then_some(split_pages).flatten(),
             });
         }
@@ -790,18 +734,13 @@ impl GooseTableSource {
                     .then_with(|| a.orig_col.cmp(&b.orig_col))
             });
 
-            let mut length_outputs = Vec::with_capacity(length_projections.len());
-            for (i, lp) in length_projections.iter().enumerate() {
-                let span = if length_fallbacks[i] {
-                    None
-                } else {
-                    sv.column(lp.column)?.paged_meta()?.length
-                };
+            let mut length_outputs = Vec::with_capacity(length_plan.entries().len());
+            for (i, entry) in length_plan.entries().iter().enumerate() {
                 length_outputs.push(LengthOutput {
-                    kind: lp.kind,
-                    span,
+                    kind: entry.kind,
+                    span: s.length_spans[i],
                     fallback_local_col: fallback_local_cols[i],
-                    nullable: self.schema.field(lp.column).nullable,
+                    nullable: entry.nullable,
                 });
             }
             let morsel_count = match (split_stride, s.split_pages) {
@@ -834,7 +773,7 @@ impl GooseTableSource {
                     .iter()
                     .filter(|&&lc| !stripe_stages.iter().any(|st| st.local_col == lc))
                     .filter_map(|&lc| sv.column(needed[lc]).ok()?.paged_meta().ok())
-                    .map(|p| p.storage_bytes())
+                    .map(|p| p.scan_storage_bytes())
                     .fold(0u64, u64::saturating_add);
                 let large_payload =
                     payload_bytes > self.scan_options.coalesce.max_coalesced_bytes as u64;

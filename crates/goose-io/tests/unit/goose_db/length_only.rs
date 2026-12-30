@@ -273,6 +273,93 @@ fn goose_scan_length_projection_reads_less_than_raw_string_scan() {
 }
 
 #[test]
+fn goose_scan_estimators_use_normal_scan_bytes_and_shared_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lengths_estimate.goose");
+    write_length_file(&path);
+    let db = inspect(&path);
+    let view = db.view();
+    let summary = &view.column_summaries[1];
+    let mut length_bytes = 0u64;
+    for s_idx in 0..view.num_stripes() {
+        let sv = view.stripe(s_idx).unwrap();
+        let meta = sv.column(1).unwrap().paged_meta().unwrap();
+        length_bytes += u64::from(meta.length.unwrap().compressed_len);
+    }
+    assert!(length_bytes > 0);
+    assert_eq!(
+        summary.storage_bytes - summary.scan_storage_bytes,
+        length_bytes
+    );
+
+    let source = db.open_table("t");
+    let expected_raw: u64 = (0..view.num_stripes())
+        .map(|s_idx| {
+            let sv = view.stripe(s_idx).unwrap();
+            (0..3)
+                .map(|col| sv.column(col).unwrap().scan_storage_bytes())
+                .sum::<u64>()
+        })
+        .sum();
+    assert_eq!(
+        source.estimated_scan_input_bytes(Some(&[0, 1, 2]), &[]),
+        Some(expected_raw)
+    );
+    // The striped fallback path (used when filters are present) must use the same footprint.
+    let tautology = goose_ir::col("id").gte(Expr::Literal(ScalarValue::Int64(0)));
+    assert_eq!(
+        source.estimated_scan_input_bytes(Some(&[0, 1, 2]), std::slice::from_ref(&tautology)),
+        Some(expected_raw)
+    );
+
+    let lengths = [LengthProjection {
+        column: 1,
+        kind: LengthKind::Char,
+        id: ColumnId::UNBOUND,
+    }];
+    let expected_length_only: u64 = (0..view.num_stripes())
+        .map(|s_idx| {
+            let sv = view.stripe(s_idx).unwrap();
+            let meta = sv.column(1).unwrap().paged_meta().unwrap();
+            u64::from(meta.length.unwrap().compressed_len)
+                + u64::from(meta.page_index.compressed_len)
+        })
+        .sum();
+    let length_est = source
+        .estimated_scan_input_bytes_with_lengths(Some(&[]), &lengths, &[])
+        .unwrap();
+    assert_eq!(length_est, expected_length_only);
+    assert!(length_est < expected_raw);
+
+    // A file without length regions must make both the planner and estimator fall back to
+    // decoding the raw column, rather than estimating a region read.
+    let fallback_path = dir.path().join("lengths_estimate_fallback.goose");
+    write_length_file(&fallback_path);
+    rewrite_v3_footer(&fallback_path, |state| {
+        for stripe in &mut state.stripes {
+            for col in &mut stripe.columns {
+                col.paged.length = None;
+            }
+        }
+    });
+    let fallback_db = inspect(&fallback_path);
+    let fallback_view = fallback_db.view();
+    let fallback_summary = &fallback_view.column_summaries[1];
+    assert_eq!(fallback_summary.storage_bytes, fallback_summary.scan_storage_bytes);
+    let fallback_source = fallback_db.open_table("t");
+    let fallback_expected: u64 = (0..fallback_view.num_stripes())
+        .map(|s_idx| {
+            let sv = fallback_view.stripe(s_idx).unwrap();
+            sv.column(1).unwrap().scan_storage_bytes()
+        })
+        .sum();
+    assert_eq!(
+        fallback_source.estimated_scan_input_bytes_with_lengths(Some(&[]), &lengths, &[]),
+        Some(fallback_expected)
+    );
+}
+
+#[test]
 fn goose_pure_length_scan_splits_pages_with_multiple_drivers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lengths_split.goose");

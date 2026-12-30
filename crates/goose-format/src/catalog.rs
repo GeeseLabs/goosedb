@@ -325,7 +325,10 @@ impl SummaryBound {
 #[derive(Clone, Debug, Default)]
 pub struct MergedColumnSummary {
     pub null_count: u64,
+    /// On-disk bytes of the column, including its optional length region.
     pub storage_bytes: u64,
+    /// Bytes a normal scan reads for the column, excluding the optional length region.
+    pub scan_storage_bytes: u64,
     pub logical_bytes: u64,
     pub min: SummaryBound,
     pub max: SummaryBound,
@@ -368,6 +371,7 @@ impl MergedColumnSummary {
         s: &ArchivedTableColumnSummary,
         data_type: &DataType,
         total_rows: u64,
+        length_region_bytes: u64,
     ) -> Result<Self, IoError> {
         let null_count = s.null_count.to_native();
         if null_count > total_rows {
@@ -385,9 +389,11 @@ impl MergedColumnSummary {
             .as_ref()
             .map(|v| v.to_native())
             .filter(|&v| v != 0 || !has_non_null);
+        let storage_bytes = s.storage_bytes.to_native();
         Ok(Self {
             null_count,
-            storage_bytes: s.storage_bytes.to_native(),
+            storage_bytes,
+            scan_storage_bytes: storage_bytes.saturating_sub(length_region_bytes),
             logical_bytes: s.logical_bytes.to_native(),
             min: SummaryBound::from_archived(min, has_non_null),
             max: SummaryBound::from_archived(max, has_non_null),
@@ -405,6 +411,9 @@ impl MergedColumnSummary {
             !other.has_non_null && other.null_count == 0 && other.recorded_stripes == 0;
         self.null_count = self.null_count.saturating_add(other.null_count);
         self.storage_bytes = self.storage_bytes.saturating_add(other.storage_bytes);
+        self.scan_storage_bytes = self
+            .scan_storage_bytes
+            .saturating_add(other.scan_storage_bytes);
         self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
         self.has_non_null |= other.has_non_null;
         self.recorded_stripes = self.recorded_stripes.saturating_add(other.recorded_stripes);
@@ -433,6 +442,9 @@ impl MergedColumnSummary {
         self.recorded_stripes = self.recorded_stripes.saturating_add(1);
         self.null_count = self.null_count.saturating_add(col.null_count);
         self.storage_bytes = self.storage_bytes.saturating_add(col.storage_bytes());
+        self.scan_storage_bytes = self
+            .scan_storage_bytes
+            .saturating_add(col.scan_storage_bytes());
         self.logical_bytes = self.logical_bytes.saturating_add(col.logical_bytes);
         let stripe_has_non_null = stripe_rows > col.null_count;
         self.has_non_null |= stripe_has_non_null;
@@ -1052,8 +1064,54 @@ pub(crate) fn validate_stripe_batch(
     Ok((s, rows))
 }
 
+/// Length-region bytes per column, derived from a validated archived stripe batch. Chunks are
+/// stored column-major (`chunk_idx = column * stripes + stripe`).
+fn length_region_bytes_by_column(
+    batch: &ArchivedStripeBatch,
+    num_columns: usize,
+) -> Result<Vec<u64>, IoError> {
+    let mut bytes = vec![0u64; num_columns];
+    let num_stripes = batch.stripe_ids.len();
+    if num_stripes == 0 {
+        return Ok(bytes);
+    }
+    for kv in batch.extensions.iter() {
+        if kv.0.as_str() != LENGTH_SPANS_EXTENSION {
+            continue;
+        }
+        let raw = kv.1.as_slice();
+        let Some((&count_bytes, rest)) = raw.split_first_chunk::<4>() else {
+            exn::bail!(IoError::data_corruption(
+                "Truncated Goose length span extension"
+            ));
+        };
+        let count = u32::from_le_bytes(count_bytes) as usize;
+        if count
+            .checked_mul(LENGTH_SPAN_ENTRY_BYTES)
+            .is_none_or(|n| n != rest.len())
+        {
+            exn::bail!(IoError::data_corruption(
+                "Invalid Goose length span extension length"
+            ));
+        }
+        for entry in rest.chunks_exact(LENGTH_SPAN_ENTRY_BYTES) {
+            let chunk_idx = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+            let col = chunk_idx / num_stripes;
+            if col >= num_columns {
+                exn::bail!(IoError::data_corruption(
+                    "Goose length span chunk index out of range"
+                ));
+            }
+            let compressed_len = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+            bytes[col] = bytes[col].saturating_add(u64::from(compressed_len));
+        }
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn decode_summaries(
     summaries: &[ArchivedTableColumnSummary],
+    batch: &ArchivedStripeBatch,
     schema: &Schema,
     rows: u64,
 ) -> Result<Vec<MergedColumnSummary>, IoError> {
@@ -1062,10 +1120,14 @@ pub(crate) fn decode_summaries(
             "Goose table column summaries length mismatch"
         ));
     }
+    let length_region_bytes = length_region_bytes_by_column(batch, schema.len())?;
     summaries
         .iter()
         .zip(&schema.fields)
-        .map(|(s, f)| MergedColumnSummary::from_archive(s, &f.data_type, rows))
+        .zip(length_region_bytes)
+        .map(|((s, f), length_region_bytes)| {
+            MergedColumnSummary::from_archive(s, &f.data_type, rows, length_region_bytes)
+        })
         .collect()
 }
 

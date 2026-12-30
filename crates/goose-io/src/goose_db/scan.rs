@@ -16,6 +16,7 @@ pub(crate) mod coalesce;
 pub(crate) mod cursor;
 use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
+pub(crate) mod length_plan;
 mod local_uring;
 pub(crate) mod planning;
 pub(crate) mod prefetch;
