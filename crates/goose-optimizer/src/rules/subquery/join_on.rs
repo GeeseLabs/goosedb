@@ -28,13 +28,14 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 
-use super::Rewrite;
-use super::is_subquery;
-use super::restore;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::is_subquery;
+use crate::rules::subquery::refers_to_left;
+use crate::rules::subquery::restore;
 use crate::support::bindings::wrap_filter;
 
 impl Rewrite {
-    pub(super) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
+    pub(crate) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
         let field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
         let mut schema = plan.schema();
         schema.fields.push(field.clone());
@@ -80,7 +81,7 @@ impl Rewrite {
         }
     }
 
-    pub(super) fn lift_join_on(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+    pub(crate) fn lift_join_on(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         let LogicalPlan::Join {
             left,
             right,
@@ -145,7 +146,7 @@ impl Rewrite {
         };
         // The right input of LATERAL is evaluated for each left row before ON
         // decides which candidate pairs satisfy the outer join.
-        if super::refers_to_left(right, left) {
+        if refers_to_left(right, left) {
             pairs = self.lateral(pairs)?;
         }
         let mut iter = staged.into_iter();

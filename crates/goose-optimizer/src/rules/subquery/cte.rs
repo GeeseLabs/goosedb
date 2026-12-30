@@ -24,9 +24,10 @@ use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
 
-use super::Rewrite;
-use super::dependent::DependentJoin;
-use super::has_parent_reference;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::dependent::DependentJoin;
+use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::refers_to_left;
 use crate::support::bindings::wrap_filter;
 
 #[derive(Clone)]
@@ -49,7 +50,7 @@ fn bind_consumers(
     // Pass its captured columns through the left tuple explicitly so removing
     // the lateral join binds only columns that this tuple actually provides.
     if let LogicalPlan::Join { left, right, .. } = &mut plan {
-        if super::refers_to_left(right, left) {
+        if refers_to_left(right, left) {
             **left = bind_consumers(rewrite, left.take(), bound, depth)?;
             let mut nested = bound.clone();
             let mut slots = HashMap::new();
@@ -150,7 +151,7 @@ fn bind_consumers(
 }
 
 impl Rewrite {
-    pub(super) fn lift_subquery_ctes(
+    pub(crate) fn lift_subquery_ctes(
         &mut self,
         plan: LogicalPlan,
         outer: &mut LogicalPlan,

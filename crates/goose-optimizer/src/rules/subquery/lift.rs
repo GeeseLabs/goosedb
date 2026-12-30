@@ -45,23 +45,28 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
 use goose_ir::unary;
 
-use super::InnerColumns;
-use super::Kind;
-use super::Pulled;
-use super::Rewrite;
-use super::bind_outer_in;
-use super::conditional;
-use super::guard_tree::not_false_expr;
-use super::has_outer;
-use super::has_parent_reference;
-use super::is_subquery;
-use super::project;
-use super::restore;
-use super::split_correlation_predicates_in;
 use crate::algebra::Scope;
 use crate::algebra::expr_is_infallible_folded;
 use crate::algebra::expr_with_subqueries_infallible;
 use crate::algebra::plan_is_infallible_subquery_mut;
+use crate::rules::constant_folding::fold_expr;
+use crate::rules::inline_cte::topo_sort_ctes;
+use crate::rules::subquery::InnerColumns;
+use crate::rules::subquery::Kind;
+use crate::rules::subquery::Pulled;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::bind_outer_in;
+use crate::rules::subquery::conditional;
+use crate::rules::subquery::dependent::DependentJoin;
+use crate::rules::subquery::dependent::has_deep_binding;
+use crate::rules::subquery::guard_tree::not_false_expr;
+use crate::rules::subquery::has_outer;
+use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::is_subquery;
+use crate::rules::subquery::project;
+use crate::rules::subquery::refers_to_left;
+use crate::rules::subquery::restore;
+use crate::rules::subquery::split_correlation_predicates_in;
 use crate::support::bindings::wrap_filter;
 
 // Structural equality omits qualifiers, bound spellings and some literal
@@ -428,8 +433,7 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
         } else {
             &when
         };
-        let guard =
-            super::super::constant_folding::fold_expr(guard.clone(), &Schema::empty())?.data;
+        let guard = fold_expr(guard.clone(), &Schema::empty())?.data;
         match guard {
             Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_)) => changed = true,
             Expr::Literal(ScalarValue::Boolean(true)) => {
@@ -455,7 +459,7 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
 }
 
 impl Rewrite {
-    pub(super) fn lift_filter_conjunct(
+    pub(crate) fn lift_filter_conjunct(
         &mut self,
         mut base: LogicalPlan,
         mut expr: Expr,
@@ -497,7 +501,7 @@ impl Rewrite {
     }
 
     /// Plans a subquery body, whose scalar aggregates have no siblings here.
-    pub(super) fn plan_unshared(&mut self, node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+    pub(crate) fn plan_unshared(&mut self, node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         self.with_shared_scalar_agg_sources(HashSet::new(), |this| this.plan(node))
     }
 
@@ -506,7 +510,7 @@ impl Rewrite {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn plan(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+    pub(crate) fn plan(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         // Keep CTEs lifted inside a WITH block scoped to that WITH block so they can
         // legally reference its local CTE definitions in topological order.
         if let LogicalPlan::WithCtes { ctes, body } = &mut node {
@@ -528,7 +532,7 @@ impl Rewrite {
                 let body_lifted = std::mem::take(&mut self.lifted_ctes);
                 **body = body_plan;
                 out_ctes.extend(body_lifted);
-                *ctes = super::super::inline_cte::topo_sort_ctes(out_ctes);
+                *ctes = topo_sort_ctes(out_ctes);
                 Ok(())
             })();
             self.lifted_ctes = saved;
@@ -543,7 +547,7 @@ impl Rewrite {
             ..
         } = &node
             && right.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }) || is_subquery(e))
-            && super::dependent::has_deep_binding(right, &left.schema_ref())
+            && has_deep_binding(right, &left.schema_ref())
         {
             node = self.bind_deep_lateral(node)?;
         }
@@ -571,8 +575,7 @@ impl Rewrite {
         let left_schema = left.schema();
         let Pulled {
             plan, predicates, ..
-        } = super::dependent::DependentJoin::new((**left).clone(), right, self)?
-            .eliminate(right.take(), self)?;
+        } = DependentJoin::new((**left).clone(), right, self)?.eliminate(right.take(), self)?;
         **right = plan;
         let mut conditions = predicates
             .into_iter()
@@ -625,7 +628,7 @@ impl Rewrite {
             } if matches!(
                 join_type,
                 JoinType::Cross | JoinType::Inner | JoinType::Left
-            ) && super::refers_to_left(right, left) =>
+            ) && refers_to_left(right, left) =>
             {
                 self.lateral(node)?
             }
@@ -905,7 +908,7 @@ impl Rewrite {
         Ok(result)
     }
 
-    pub(super) fn expr(&mut self, e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
+    pub(crate) fn expr(&mut self, e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
         self.guarded_expr(e, input, None)
     }
 
@@ -958,7 +961,7 @@ impl Rewrite {
         Ok(true)
     }
 
-    pub(super) fn guard_slot(
+    pub(crate) fn guard_slot(
         &mut self,
         input: &mut LogicalPlan,
         value: Expr,
@@ -980,7 +983,7 @@ impl Rewrite {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn guarded_expr(
+    pub(crate) fn guarded_expr(
         &mut self,
         e: Expr,
         input: &mut LogicalPlan,
@@ -1184,7 +1187,7 @@ impl Rewrite {
         Ok(value)
     }
 
-    pub(super) fn attach(
+    pub(crate) fn attach(
         &mut self,
         left: LogicalPlan,
         inner: LogicalPlan,
@@ -1219,10 +1222,10 @@ impl Rewrite {
             }
         }
         let original = inner.schema();
-        let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner, &left.schema()) {
+        let (inner, deep_keys) = if has_deep_binding(&inner, &left.schema()) {
             self.share_outer(&mut left);
             let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
-            let binding = super::dependent::DependentJoin::new(source, &inner, self)?;
+            let binding = DependentJoin::new(source, &inner, self)?;
             let lowered = binding.eliminate(inner, self)?;
             (lowered.plan, Some(lowered.predicates))
         } else {
@@ -1498,7 +1501,7 @@ impl Rewrite {
         ))
     }
 
-    pub(super) fn rename_subquery_fields(
+    pub(crate) fn rename_subquery_fields(
         &mut self,
         plan: LogicalPlan,
         slots: BTreeSet<usize>,

@@ -34,11 +34,11 @@ use goose_ir::min;
 use goose_ir::next_column_id;
 use goose_ir::unary;
 
-use super::Rewrite;
-use super::conditional;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::conditional;
 
 impl Rewrite {
-    pub(super) fn summarize_quantified(
+    pub(crate) fn summarize_quantified(
         &mut self,
         input: &mut LogicalPlan,
         mut probe: Expr,

@@ -33,10 +33,13 @@ use goose_ir::next_column_id;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 
-use super::Pulled;
-use super::Rewrite;
-use super::conditional;
-use super::has_parent_reference;
+use crate::rules::subquery::Pulled;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::conditional;
+use crate::rules::subquery::has_outer;
+use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::refers_to_left;
+use crate::rules::subquery::restore;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::substitute_by_id;
@@ -94,7 +97,7 @@ fn visit_references(plan: &LogicalPlan, scope: Scope, visit: &mut dyn FnMut(&Exp
         false
     });
     if let LogicalPlan::Join { left, right, .. } = plan
-        && super::refers_to_left(right, left)
+        && refers_to_left(right, left)
     {
         visit_references(left, scope, visit);
         visit_references(right, scope.lateral(), visit);
@@ -122,7 +125,7 @@ fn collect_bindings(plan: &LogicalPlan) -> Vec<Expr> {
 
 /// Whether `plan` reads `source` from a nested query or lateral input, which predicate lifting
 /// cannot reach, or from the probe of an `IN` predicate.
-pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
+pub(crate) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     let binds = |e: &Expr| {
         matches!(e, Expr::OuterColumn { id, qualifier, name, .. }
             if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
@@ -176,7 +179,7 @@ fn join_requires_domain(plan: &LogicalPlan) -> bool {
         Some(_) => {
             yields_row_per_binding(left)
                 || has_parent_reference(right)
-                || plan.any_direct_expr(&mut super::has_outer)
+                || plan.any_direct_expr(&mut has_outer)
         }
     }
 }
@@ -191,19 +194,19 @@ impl DependentJoin {
             grouping_sets,
             ..
         } = plan
-            && (group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
+            && (group_exprs.iter().chain(aggr_exprs).any(has_outer)
                 || (!grouping_sets.is_empty() && has_parent_reference(plan)))
         {
             return true;
         }
-        if matches!(plan, LogicalPlan::Sort { exprs, .. } if exprs.iter().any(|key| super::has_outer(&key.expr)))
+        if matches!(plan, LogicalPlan::Sort { exprs, .. } if exprs.iter().any(|key| has_outer(&key.expr)))
         {
             return true;
         }
-        if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
+        if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(has_outer)) {
             return true;
         }
-        if matches!(plan, LogicalPlan::Filter { input, predicate } if super::has_outer(predicate) && yields_row_per_binding(input))
+        if matches!(plan, LogicalPlan::Filter { input, predicate } if has_outer(predicate) && yields_row_per_binding(input))
             || join_requires_domain(plan)
         {
             return true;
@@ -329,7 +332,7 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     fn rebind_plan(&self, mut plan: LogicalPlan, scope: Scope) -> Result<LogicalPlan, IrError> {
         if let LogicalPlan::Join { left, right, .. } = &mut plan
-            && super::refers_to_left(right, left)
+            && refers_to_left(right, left)
         {
             **left = self.rebind_plan(left.take(), scope)?;
             **right = self.rebind_plan(right.take(), scope.lateral())?;
@@ -373,7 +376,7 @@ impl DependentJoin {
                 schema: self.extended(original),
             });
         }
-        let reads_binding = plan.any_direct_expr(&mut super::has_outer);
+        let reads_binding = plan.any_direct_expr(&mut has_outer);
         let mut plan =
             transform_plan_exprs(plan, &mut |expr| self.rebind(expr, Scope::default()))?.data;
         match &mut plan {
@@ -448,7 +451,7 @@ impl DependentJoin {
                 let join_type = kind.schema_join_type();
                 // An uncorrelated input is the same for every binding. Carry the bindings on
                 // the other input alone unless this input has unmatched rows to pad per binding.
-                let bound_input = if super::refers_to_left(right, left) {
+                let bound_input = if refers_to_left(right, left) {
                     // A lateral input reads the bindings from the left row it is evaluated for.
                     **right = self.rebind_plan(right.take(), Scope::default().lateral())?;
                     Some(&mut *left)
@@ -479,7 +482,7 @@ impl DependentJoin {
                         fields.extend(original.fields.last().cloned());
                     }
                     *schema = Schema::new(fields);
-                    return Ok(super::restore(plan, self.extended(original)));
+                    return Ok(restore(plan, self.extended(original)));
                 }
                 let right_visible = right.schema();
                 let numbered = kind.is_asof().then(|| self.numbered(rewrite)).transpose()?;
@@ -578,7 +581,7 @@ impl DependentJoin {
                 let mut fields = input.schema().fields.into_vec();
                 fields.extend_from_slice(&original.fields[original.len() - window_exprs.len()..]);
                 *schema = Schema::new(fields);
-                return Ok(super::restore(plan, self.extended(original)));
+                return Ok(restore(plan, self.extended(original)));
             }
             LogicalPlan::Aggregate {
                 input,
@@ -629,7 +632,7 @@ impl DependentJoin {
                         .collect();
                     return Ok(self.restore_missing_groups(plan, original, &counts, rewrite));
                 }
-                return Ok(super::restore(plan, self.extended(original)));
+                return Ok(restore(plan, self.extended(original)));
             }
             _ => {
                 return Err(IrError::invalid_sql(
@@ -648,7 +651,7 @@ impl DependentJoin {
         rewrite: &mut Rewrite,
     ) -> LogicalPlan {
         let schema = self.extended(original);
-        let mut actual = super::restore(plan, schema.clone());
+        let mut actual = restore(plan, schema.clone());
         rewrite.share_outer(&mut actual);
         let mut fields = Vec::new();
         let mut exprs = Vec::new();

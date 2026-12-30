@@ -34,16 +34,17 @@ use goose_ir::lit;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_up;
 
-use super::Rewrite;
-use super::conditional;
-use super::has_parent_reference;
-use super::is_subquery;
-use super::restore;
 use crate::algebra::Scope;
 use crate::algebra::expr_is_infallible_folded;
 use crate::algebra::expr_with_subqueries_infallible;
 use crate::algebra::is_guaranteed_single_row;
 use crate::algebra::plan_is_infallible_subquery_mut;
+use crate::rules::inline_cte::wrap_or_merge_ctes;
+use crate::rules::subquery::Rewrite;
+use crate::rules::subquery::conditional;
+use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::is_subquery;
+use crate::rules::subquery::restore;
 use crate::support::bindings::wrap_filter;
 
 type JoinEdge = (usize, Vec<(ColumnId, ColumnId)>);
@@ -135,7 +136,7 @@ fn referenced_leaves(expr: &Expr, col_to_leaf: &HashMap<ColumnId, usize>) -> Opt
     ok.then_some(leaves)
 }
 
-pub(super) fn not_false_expr(expr: Expr, schema: &Schema) -> Expr {
+pub(crate) fn not_false_expr(expr: Expr, schema: &Schema) -> Expr {
     if !expr.nullable(schema) {
         expr
     } else {
@@ -1598,7 +1599,7 @@ impl Rewrite {
         let perm_ctes = std::mem::replace(&mut self.lifted_ctes, saved_lifted);
         Ok(perm_opt.map(|mut permission| {
             if !perm_ctes.is_empty() {
-                permission = super::super::inline_cte::wrap_or_merge_ctes(permission, perm_ctes);
+                permission = wrap_or_merge_ctes(permission, perm_ctes);
             }
             permission
         }))
@@ -2007,7 +2008,7 @@ impl Rewrite {
     /// scalar/IN/EXISTS subquery conjuncts (and any remaining infallible conjuncts) without
     /// introducing a multi-table `Cross` join.
     #[stacksafe::stacksafe]
-    pub(super) fn try_lift_with_non_cross_guard(
+    pub(crate) fn try_lift_with_non_cross_guard(
         &mut self,
         input: &mut LogicalPlan,
         conjuncts: &[Expr],
