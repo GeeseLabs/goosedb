@@ -13,18 +13,22 @@
 // limitations under the License.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use fastant::Instant;
 use goose_ir::GlobalContext;
+use goose_ir::runtime::GlobalService;
+use goose_ir::runtime::GlobalServices;
+use goose_ir::runtime::RuntimeLimits;
+use goose_ir::runtime::Slot;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use reqwest::Client;
@@ -46,10 +50,11 @@ pub fn is_io_runtime_thread() -> bool {
 /// One I/O worker per pair of cores on large hosts. Reserve enough room
 /// for in-flight reads and uploads on memory-constrained containers.
 pub(crate) fn io_worker_count(host: &GlobalContext) -> usize {
-    let cores = host.available_parallelism();
-    let memory_slots = host
-        .memory_capacity_bytes()
-        .map_or(32, |bytes| bytes / (128 << 20));
+    workers_for(host.available_parallelism(), host.memory_capacity_bytes())
+}
+
+fn workers_for(cores: usize, memory: Option<usize>) -> usize {
+    let memory_slots = memory.map_or(32, |bytes| bytes / (128 << 20));
     cores.div_ceil(2).max(cores.min(4)).min(memory_slots.max(1))
 }
 
@@ -149,10 +154,63 @@ pub struct DeferredSegmentAbort {
     next_retry_ns: u64,
 }
 
-/// I/O services attached to a host context. Custom contexts share the default
-/// executor and own their cache, HTTP connection pools, and prefetch budget.
-pub struct IoGlobalContext {
+/// Resources shared by database instances derived from one host.
+pub(crate) struct IoGlobalServices {
+    workers: usize,
     io_runtime: OnceLock<Arc<IoRuntime>>,
+    spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
+    pub(crate) descriptors: Arc<Mutex<crate::pread::FdPool>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) rings: Arc<crate::uring::linux::LinuxUringPool>,
+    pub(crate) s3_probes: Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>>,
+    pub(crate) cas_shards: [Mutex<()>; 256],
+    pub(crate) baselines: crate::sink::lock::Baselines,
+}
+
+impl GlobalService for IoGlobalServices {
+    const SLOT: fn(&GlobalServices) -> &Slot = |s| &s.io;
+
+    fn new(limits: &RuntimeLimits) -> Self {
+        Self {
+            workers: workers_for(limits.cores, limits.memory),
+            io_runtime: OnceLock::new(),
+            spill_io_pool: OnceLock::new(),
+            descriptors: Arc::new(Mutex::new(crate::pread::FdPool::for_limit(
+                limits.open_files,
+            ))),
+            #[cfg(target_os = "linux")]
+            rings: Arc::new(crate::uring::linux::LinuxUringPool::new(limits.cores)),
+            s3_probes: Default::default(),
+            cas_shards: std::array::from_fn(|_| Mutex::new(())),
+            baselines: Default::default(),
+        }
+    }
+}
+
+impl goose_ir::runtime::Service for IoGlobalContext {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.io;
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct S3CasProbeKey {
+    pub(crate) endpoint: String,
+    pub(crate) bucket: String,
+    pub(crate) catalog_root: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum S3CasProbeOutcome {
+    Supported,
+    Unsupported(String),
+}
+
+/// Caches, admission and publication state for one database instance.
+pub struct IoGlobalContext {
+    pub(crate) services: Arc<IoGlobalServices>,
+    custom_runtime: Option<Arc<IoRuntime>>,
+    pub(crate) decoded: crate::decoded_cache::DecodedCaches,
+    pub(crate) pins: crate::iceberg::compact::Pins,
+    pub(crate) layouts: crate::sink::memory::IcebergWriteLayouts,
     pub shuffle_metrics: Arc<crate::ObjectStoreMetrics>,
     pub wire_reads: Arc<crate::object_store::WireReads>,
     pub(crate) shuffle_hedge: Arc<Semaphore>,
@@ -168,12 +226,10 @@ pub struct IoGlobalContext {
     pub(crate) object_cache: RwLock<Option<Arc<CachingObjectStore>>>,
     format_registry: Arc<crate::FormatRegistry>,
     pub(crate) shared_provider: Arc<IoStorageProvider>,
-    run_counter: AtomicU64,
     pub(crate) uncertain_publishes: Mutex<UncertainPublishes>,
     deferred_segment_aborts: Mutex<VecDeque<DeferredSegmentAbort>>,
     reconcile_aborts_in_flight: AtomicBool,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
-    spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
 }
 
@@ -188,7 +244,7 @@ impl Default for IoGlobalContext {
 impl IoGlobalContext {
     fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
-            &host.extension_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
+            &host.service_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
             host,
         )
     }
@@ -197,7 +253,11 @@ impl IoGlobalContext {
         host: &GlobalContext,
     ) -> Self {
         Self {
-            io_runtime: OnceLock::new(),
+            services: host.runtime_service(),
+            custom_runtime: None,
+            decoded: crate::decoded_cache::DecodedCaches::for_host(host),
+            pins: Default::default(),
+            layouts: Default::default(),
             shuffle_metrics: Default::default(),
             wire_reads: Default::default(),
             shuffle_hedge: Arc::new(Semaphore::new(1)),
@@ -213,12 +273,10 @@ impl IoGlobalContext {
             object_cache: RwLock::new(None),
             format_registry: Arc::default(),
             shared_provider: Arc::new(IoStorageProvider::default()),
-            run_counter: AtomicU64::new(1),
             uncertain_publishes: Mutex::default(),
             deferred_segment_aborts: Mutex::default(),
             reconcile_aborts_in_flight: AtomicBool::new(false),
             spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
-            spill_io_pool: OnceLock::new(),
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
                 crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
@@ -228,7 +286,7 @@ impl IoGlobalContext {
 
 impl IoGlobalContext {
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().extension_or_init(Self::for_host)
+        GlobalContext::current().service_or_init(Self::for_host)
     }
 
     /// Live queues for this host, including devices kept alive by open readers or writers.
@@ -330,15 +388,9 @@ impl IoGlobalContext {
     }
 
     pub(crate) fn spill_io_pool(&self) -> Arc<crate::spill::async_writer::SpillIoPool> {
-        self.spill_io_pool
-            .get_or_init(|| {
-                let global = GlobalContext::global();
-                let process = global.extension_or_init(Self::for_host);
-                if !std::ptr::eq(self, process.as_ref()) {
-                    return process.spill_io_pool();
-                }
-                Arc::new(crate::spill::async_writer::SpillIoPool::new())
-            })
+        self.services
+            .spill_io_pool
+            .get_or_init(|| Arc::new(crate::spill::async_writer::SpillIoPool::new()))
             .clone()
     }
 
@@ -348,16 +400,9 @@ impl IoGlobalContext {
 
     pub fn with_runtime(runtime: Runtime) -> Self {
         Self {
-            io_runtime: OnceLock::from(Arc::new(IoRuntime::new(runtime))),
+            custom_runtime: Some(Arc::new(IoRuntime::new(runtime))),
             ..Self::default()
         }
-    }
-
-    pub(crate) fn next_run_sequence() -> u64 {
-        GlobalContext::global()
-            .extension_or_init(Self::for_host)
-            .run_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn retain_uncertain_prefix(&self, prefix: &str) {
@@ -416,15 +461,14 @@ impl IoGlobalContext {
     }
 
     pub(crate) fn runtime(&self) -> Arc<IoRuntime> {
-        self.io_runtime
+        if let Some(runtime) = &self.custom_runtime {
+            return runtime.clone();
+        }
+        self.services
+            .io_runtime
             .get_or_init(|| {
-                let global = GlobalContext::global();
-                let process = global.extension_or_init(Self::for_host);
-                if !std::ptr::eq(self, process.as_ref()) {
-                    return process.runtime();
-                }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(io_worker_count(global))
+                    .worker_threads(self.services.workers)
                     .thread_name("goose-io")
                     .on_thread_start(|| IS_IO_RUNTIME_THREAD.set(true))
                     .on_thread_stop(|| IS_IO_RUNTIME_THREAD.set(false))

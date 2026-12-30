@@ -777,7 +777,7 @@ impl SnapshotFileIndex {
 
 // Group tasks cross a serialization boundary. Keep the index alive only
 // while its plan is live, and never share it across storage grants.
-struct SnapshotPin {
+pub(crate) struct SnapshotPin {
     uuid: String,
     location: String,
     snapshot: i64,
@@ -794,7 +794,7 @@ impl std::fmt::Debug for SnapshotPin {
     }
 }
 
-type Pins = parking_lot::Mutex<Vec<std::sync::Weak<SnapshotPin>>>;
+pub(crate) type Pins = parking_lot::Mutex<Vec<std::sync::Weak<SnapshotPin>>>;
 
 impl SnapshotPin {
     fn register(
@@ -811,9 +811,8 @@ impl SnapshotPin {
             credentials: credentials.clone(),
             index,
         });
-        let registry =
-            goose_ir::GlobalContext::current().extension_or_init::<Pins>(|_| Pins::default());
-        let mut pins = registry.lock();
+        let io = crate::IoGlobalContext::current();
+        let mut pins = io.pins.lock();
         pins.retain(|p| p.strong_count() != 0);
         pins.push(std::sync::Arc::downgrade(&pin));
         pin
@@ -824,9 +823,9 @@ impl SnapshotPin {
         snapshot: i64,
         credentials: &StorageCredentials,
     ) -> Option<std::sync::Arc<Self>> {
-        let registry = goose_ir::GlobalContext::current().extension::<Pins>()?;
+        let io = crate::IoGlobalContext::current();
         let snap = meta.resolve_snapshot(Some(snapshot)).ok()??;
-        registry
+        io.pins
             .lock()
             .iter()
             .rev()

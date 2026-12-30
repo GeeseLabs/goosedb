@@ -138,6 +138,14 @@ pub struct ContainerMemory {
     charged: Arc<ProcessCharges>,
 }
 
+impl goose_ir::runtime::Service for ContextBudget {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.memory;
+}
+
+impl goose_ir::runtime::Service for crate::io_scheduler::HostIoScheduler {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.scheduler;
+}
+
 impl ContainerMemory {
     fn for_host(host: &GlobalContext) -> Arc<ContextBudget> {
         host.extension_or_init(|ctx| {
@@ -185,7 +193,7 @@ impl ContainerMemory {
     /// envelope of the host that opened it. Independent hosts own independent budgets.
     pub fn fork_database_host(parent: &GlobalContext) -> Arc<GlobalContext> {
         let budget = Self::for_host(parent);
-        let child = parent.fork_extensions();
+        let child = parent.fork_instance();
         child.set_extension(budget);
         child
     }

@@ -141,6 +141,14 @@ pub trait WireChunkCompression: Send + Sync {
 
 struct WireCodec(Arc<dyn WireChunkCompression>);
 
+impl goose_ir::runtime::Service for WireCodec {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.wire_chunks;
+}
+
+impl goose_ir::runtime::Service for WireColumnCodecSlot {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.wire_columns;
+}
+
 /// Installs the codec in the current context and supplies a process default.
 pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
     let current = goose_ir::GlobalContext::current();

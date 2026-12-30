@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use crate::distributed::protocol::WireMessage;
 
 struct Sessions<T> {
-    queued: VecDeque<T>,
+    queued: VecDeque<(Arc<goose_ir::GlobalContext>, T)>,
     live: usize,
     idle: usize,
     stopped: bool,
@@ -118,11 +118,10 @@ impl<T: Send + 'static> StageSessions<T> {
                 return Err(QueuePushError::Full(item));
             }
             let sessions = self.clone();
-            let context = goose_ir::GlobalContext::current();
-            let handle = match Builder::new().name("goose-stage".into()).spawn(move || {
-                let _context = context.enter();
-                sessions.serve();
-            }) {
+            let handle = match Builder::new()
+                .name("goose-stage".into())
+                .spawn(move || sessions.serve())
+            {
                 Ok(handle) => handle,
                 Err(source) => return Err(QueuePushError::SpawnFailed { item, source }),
             };
@@ -130,7 +129,9 @@ impl<T: Send + 'static> StageSessions<T> {
             state.handles.retain(|h| !h.is_finished());
             state.handles.push(handle);
         }
-        state.queued.push_back(item);
+        state
+            .queued
+            .push_back((goose_ir::GlobalContext::current(), item));
         self.changed.notify_one();
         Ok(())
     }
@@ -141,11 +142,14 @@ impl<T: Send + 'static> StageSessions<T> {
             if state.stopped {
                 break;
             }
-            if let Some(item) = state.queued.pop_front() {
+            if let Some((host, item)) = state.queued.pop_front() {
                 drop(state);
-                // An unwinding stage closes its reply handle. Retire its stack without
-                // leaking admission capacity for subsequent requests.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.run)(item)));
+                // An idle worker must neither pin the first host nor run another instance's
+                // work under it. Release the host before locking the queue again.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _context = host.enter();
+                    (self.run)(item);
+                }));
                 state = self.state.lock();
             } else if state.idle >= self.warm {
                 break;
@@ -158,14 +162,18 @@ impl<T: Send + 'static> StageSessions<T> {
         state.live -= 1;
     }
 
+    pub(crate) fn stop(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.changed.notify_all();
+        let queued = std::mem::take(&mut state.queued);
+        drop(state);
+        drop(queued);
+    }
+
     pub fn close(&self) {
-        let handles = {
-            let mut state = self.state.lock();
-            state.stopped = true;
-            state.queued.clear();
-            self.changed.notify_all();
-            std::mem::take(&mut state.handles)
-        };
+        self.stop();
+        let handles = std::mem::take(&mut self.state.lock().handles);
         for handle in handles {
             let _ = handle.join();
         }

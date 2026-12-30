@@ -36,7 +36,6 @@ use goose_iceberg_catalog::ObjectIO;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
 use goose_ir::ErrorCode;
-use parking_lot::Mutex;
 
 use super::io_to_anyhow;
 use super::is_s3_warehouse_uri;
@@ -631,11 +630,8 @@ fn same_catalog_path(path: &Path, resolved: &Path) -> bool {
     path == resolved
 }
 
-static LOCAL_CAS_SHARDS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
-
-fn local_cas_shard_guard(path: &Path) -> parking_lot::MutexGuard<'static, ()> {
-    LOCAL_CAS_SHARDS[digest(&SHA256, path.as_os_str().as_encoded_bytes()).as_ref()[0] as usize]
-        .lock()
+fn local_cas_shard(path: &Path) -> usize {
+    digest(&SHA256, path.as_os_str().as_encoded_bytes()).as_ref()[0] as usize
 }
 
 /// Acquires an exclusive advisory lock on `lock_path`, retrying on Unix if the locked inode was
@@ -728,7 +724,8 @@ pub(super) fn cleanup_local_pointer_lock(path: &Path) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    let _guard = local_cas_shard_guard(path);
+    let io = crate::IoGlobalContext::current();
+    let _guard = io.services.cas_shards[local_cas_shard(path)].lock();
     let lock_path = parent.join(format!(".{name}.lock"));
     try_cleanup_local_lock_file(path, &lock_path);
 }
@@ -746,7 +743,8 @@ pub(super) fn with_local_pointer_lock<T>(
     let Some(name) = pointer_path.file_name().and_then(|n| n.to_str()) else {
         return f(None);
     };
-    let _guard = local_cas_shard_guard(pointer_path);
+    let io = crate::IoGlobalContext::current();
+    let _guard = io.services.cas_shards[local_cas_shard(pointer_path)].lock();
     if !parent.exists() {
         return f(None);
     }
@@ -843,7 +841,8 @@ impl LocalFsCasStore {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow::anyhow!("invalid filename"))?;
-        let _guard = local_cas_shard_guard(&path);
+        let io = crate::IoGlobalContext::current();
+        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
         let lock = acquire_local_cas_lock(&lock_path)?;
@@ -900,7 +899,8 @@ impl LocalFsCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
-        let _guard = local_cas_shard_guard(&path);
+        let io = crate::IoGlobalContext::current();
+        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(bytes)?;
@@ -1005,7 +1005,8 @@ impl LocalFsCasStore {
         } else {
             policy.check_write_path(key).map_err(io_to_anyhow)?;
         }
-        let _guard = local_cas_shard_guard(&path);
+        let io = crate::IoGlobalContext::current();
+        let _guard = io.services.cas_shards[local_cas_shard(&path)].lock();
         let is_table_pointer = key
             .strip_prefix(&self.catalog_uri)
             .and_then(|tail| tail.strip_prefix("tables/"))

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded process cache for immutable decode results. Local reads are keyed by
+//! Bounded instance cache for immutable decode results. Local reads are keyed by
 //! the open descriptor's identity. For remote data use the version of the
 //! complete input slice we just fetched, avoiding extra HEAD requests. Never
 //! substitute a URI and length alone for an object version.
@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 use goose_vector::Vector;
 use parking_lot::Mutex;
+use parquet::file::metadata::ParquetMetaData;
+
+use crate::goose_db::GooseFileView;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) struct Key(blake3::Hash);
@@ -55,22 +58,56 @@ pub(crate) struct Cache<T> {
     capacity: usize,
 }
 
-impl<T: Clone + Send + Sync + 'static> Cache<T> {
+pub(crate) struct DecodedCaches {
+    metadata: Arc<Cache<Arc<ParquetMetaData>>>,
+    views: Arc<Cache<Arc<GooseFileView>>>,
+    dictionaries: Arc<Cache<Vector>>,
+}
+
+impl DecodedCaches {
+    pub(crate) fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        // Reserve a quarter for each kind, including symbol tables.
+        let budget = host
+            .memory_capacity_bytes()
+            .map_or(64 << 20, |m| (m / 32).min(2 << 30));
+        Self {
+            metadata: Cache::new(budget / 4),
+            views: Cache::new(budget / 4),
+            dictionaries: Cache::new(budget / 4),
+        }
+    }
+}
+
+impl Cache<Arc<ParquetMetaData>> {
     pub(crate) fn current() -> Arc<Self> {
-        goose_ir::GlobalContext::current().extension_or_init(|host| {
-            // Divide the budget among Parquet metadata, Goose views,
-            // dictionary vectors and symbol tables.
-            let budget = host
-                .memory_capacity_bytes()
-                .map_or(64 << 20, |m| (m / 32).min(2 << 30));
-            Self {
-                entries: Mutex::new(Entries {
-                    map: HashMap::new(),
-                    order: VecDeque::new(),
-                    bytes: 0,
-                }),
-                capacity: budget / 4,
-            }
+        crate::IoGlobalContext::current().decoded.metadata.clone()
+    }
+}
+
+impl Cache<Arc<GooseFileView>> {
+    pub(crate) fn current() -> Arc<Self> {
+        crate::IoGlobalContext::current().decoded.views.clone()
+    }
+}
+
+impl Cache<Vector> {
+    pub(crate) fn current() -> Arc<Self> {
+        crate::IoGlobalContext::current()
+            .decoded
+            .dictionaries
+            .clone()
+    }
+}
+
+impl<T: Clone> Cache<T> {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Entries {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+            }),
+            capacity,
         })
     }
 
@@ -107,5 +144,5 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
 pub(crate) fn insert_dictionary(key: Key, vector: &Vector) {
     let mut bytes = 0usize;
     vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
-    Cache::current().insert(key, vector.clone(), bytes);
+    Cache::<Vector>::current().insert(key, vector.clone(), bytes);
 }

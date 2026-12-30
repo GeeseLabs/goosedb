@@ -62,6 +62,10 @@ struct Sample {
 #[derive(Default)]
 struct Samples(Mutex<VecDeque<(SampleKey, Sample)>>);
 
+impl goose_ir::runtime::Service for Samples {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.text_samples;
+}
+
 const CACHE_ENTRIES: usize = 16;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 
@@ -128,7 +132,7 @@ pub(super) fn sample_file(
         });
     let cache = cache_key
         .as_ref()
-        .map(|_| goose_ir::GlobalContext::current().extension_or_init(|_| Samples::default()));
+        .map(|_| goose_ir::GlobalContext::current().service_or_init(|_| Samples::default()));
     if let (Some(cache), Some(key)) = (&cache, &cache_key) {
         let entries = cache.0.lock();
         if let Some((_, sample)) = entries.iter().rev().find(|(k, _)| k == key) {

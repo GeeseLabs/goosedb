@@ -113,6 +113,10 @@ const MAX_CONCURRENT_TABLES: usize = 16;
 /// free refreshes its tables on its own thread.
 const MAX_REFRESH_HELPERS: usize = 64;
 
+impl goose_ir::runtime::Service for RefreshHelpers {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.refresh_helpers;
+}
+
 struct RefreshHelpers(Arc<Semaphore>);
 
 thread_local! {

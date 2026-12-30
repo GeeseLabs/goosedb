@@ -16,9 +16,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_ir::GlobalContext;
+use goose_ir::runtime::GlobalService;
+use goose_ir::runtime::GlobalServices;
+use goose_ir::runtime::RuntimeLimits;
+use goose_ir::runtime::Slot;
 use parking_lot::Mutex;
 
 use crate::distributed::stage_sessions::StageSessions;
@@ -44,19 +49,59 @@ struct PendingShuffleCleanup {
     next_retry_ns: u64,
 }
 
-/// Execution services attached to a host context. Registries belong to the context;
-/// default worker threads and pooled TCP connections can be shared across contexts.
-#[derive(Default)]
-pub struct ExecGlobalContext {
+/// Workers and connections shared by instances derived from one runtime.
+struct ExecGlobalServices {
+    cpus: usize,
     morsel_pool: OnceLock<Arc<MorselThreadPool>>,
-    /// The cooperative pool for the simulation runtime of the context that owns this
-    /// extension. It is separate from `morsel_pool`, so a preconfigured host pool never
-    /// runs simulated work.
+    rpc_pool: OnceLock<Arc<ConnectionPool>>,
+    pull_prefetch_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
+    shuffle_drain_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
+}
+
+impl GlobalService for ExecGlobalServices {
+    const SLOT: fn(&GlobalServices) -> &Slot = |s| &s.exec;
+
+    fn new(limits: &RuntimeLimits) -> Self {
+        Self {
+            cpus: limits.cores,
+            morsel_pool: OnceLock::new(),
+            rpc_pool: OnceLock::new(),
+            pull_prefetch_pool: OnceLock::new(),
+            shuffle_drain_pool: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for ExecGlobalServices {
+    fn drop(&mut self) {
+        // The final reference can be released by a job on one of these threads.
+        for pool in [&self.pull_prefetch_pool, &self.shuffle_drain_pool] {
+            if let Some(pool) = pool.get() {
+                pool.stop();
+            }
+        }
+    }
+}
+
+impl goose_ir::runtime::Service for ExecGlobalContext {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.exec;
+}
+
+impl goose_ir::runtime::Service for crate::engine::result_worker::ResultWorkers {
+    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.result_workers;
+}
+
+/// Instance metrics, admission and explicit overrides of the runtime pools.
+pub struct ExecGlobalContext {
+    services: Arc<ExecGlobalServices>,
+    morsel_pool: OnceLock<Arc<MorselThreadPool>>,
+    /// A configured host pool must never run simulated work.
     simulated_pool: OnceLock<Arc<MorselThreadPool>>,
     rpc_pool: OnceLock<Arc<ConnectionPool>>,
     receive_pool: OnceLock<Arc<crate::MemoryPool>>,
-    pull_prefetch_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
-    shuffle_drain_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
+    pub(crate) active_samplers: AtomicUsize,
+    #[cfg(feature = "test-utils")]
+    pub(crate) level2_in_memory_joins: AtomicUsize,
     /// Totals across the queries that this context coordinated.
     speculation: Mutex<SpeculationCounters>,
     shuffle_reservoir_metrics: Arc<ShuffleReservoirMetrics>,
@@ -64,13 +109,29 @@ pub struct ExecGlobalContext {
     reconcile_shuffle_in_flight: AtomicBool,
 }
 
+impl Default for ExecGlobalContext {
+    fn default() -> Self {
+        let host = GlobalContext::current();
+        Self {
+            services: host.runtime_service(),
+            morsel_pool: OnceLock::new(),
+            simulated_pool: OnceLock::new(),
+            rpc_pool: OnceLock::new(),
+            receive_pool: OnceLock::new(),
+            active_samplers: AtomicUsize::new(0),
+            #[cfg(feature = "test-utils")]
+            level2_in_memory_joins: AtomicUsize::new(0),
+            speculation: Mutex::default(),
+            shuffle_reservoir_metrics: Arc::default(),
+            pending_shuffle_cleanups: Mutex::default(),
+            reconcile_shuffle_in_flight: AtomicBool::new(false),
+        }
+    }
+}
+
 impl ExecGlobalContext {
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().extension_or_init(|_| Self::default())
-    }
-
-    fn process() -> Arc<Self> {
-        GlobalContext::global().extension_or_init(|_| Self::default())
+        GlobalContext::current().service_or_init(|_| Self::default())
     }
 
     pub fn with_morsel_threads(threads: usize) -> Self {
@@ -236,17 +297,13 @@ impl ExecGlobalContext {
     }
 
     pub(crate) fn shuffle_drain_pool(&self) -> Arc<StageSessions<PullPrefetchTask>> {
-        self.shuffle_drain_pool
+        let services = &self.services;
+        services
+            .shuffle_drain_pool
             .get_or_init(|| {
-                let process = Self::process();
-                if std::ptr::eq(self, process.as_ref()) {
-                    let cpus = GlobalContext::global().available_parallelism();
-                    let threads = cpus.saturating_mul(2).clamp(4, 64);
-                    let max_sessions = threads.saturating_mul(16).clamp(128, 4096);
-                    StageSessions::new(max_sessions, threads, |job: PullPrefetchTask| job(true))
-                } else {
-                    process.shuffle_drain_pool()
-                }
+                let threads = services.cpus.saturating_mul(2).clamp(4, 64);
+                let max_sessions = threads.saturating_mul(16).clamp(128, 4096);
+                StageSessions::new(max_sessions, threads, |job: PullPrefetchTask| job(true))
             })
             .clone()
     }
@@ -254,12 +311,10 @@ impl ExecGlobalContext {
     /// Runs a background maintenance closure (such as deferred spill/shuffle cleanup
     /// reconciliation) off the caller's async runtime threads on the shared shuffle drain pool.
     pub fn spawn_background_reconcile(&self, work: impl FnOnce() + Send + 'static) {
-        let host = GlobalContext::current();
         let task: PullPrefetchTask = Box::new(move |execute: bool| {
             if !execute {
                 return;
             }
-            let _host = host.enter();
             work();
         });
         let _ = self.shuffle_drain_pool().push(task);
@@ -276,7 +331,7 @@ impl ExecGlobalContext {
                     ))
                 };
                 let pool = self.simulated_pool.get_or_init(simulated);
-                // An extension shared with a context under another runtime gets a pool
+                // A pool shared with a context under another runtime gets a pool
                 // of its own runtime rather than a cached one.
                 return if pool.simulates(runtime) {
                     pool.clone()
@@ -287,14 +342,10 @@ impl ExecGlobalContext {
         }
         self.morsel_pool
             .get_or_init(|| {
-                let process = Self::process();
-                if std::ptr::eq(self, process.as_ref()) {
-                    Arc::new(MorselThreadPool::new(
-                        GlobalContext::global().available_parallelism(),
-                    ))
-                } else {
-                    process.morsel_pool()
-                }
+                self.services
+                    .morsel_pool
+                    .get_or_init(|| Arc::new(MorselThreadPool::new(self.services.cpus)))
+                    .clone()
             })
             .clone()
     }
@@ -320,28 +371,22 @@ impl ExecGlobalContext {
     pub(crate) fn rpc_pool(&self) -> Arc<ConnectionPool> {
         self.rpc_pool
             .get_or_init(|| {
-                let process = Self::process();
-                if std::ptr::eq(self, process.as_ref()) {
-                    Arc::new(ConnectionPool::default())
-                } else {
-                    process.rpc_pool()
-                }
+                self.services
+                    .rpc_pool
+                    .get_or_init(|| Arc::new(ConnectionPool::default()))
+                    .clone()
             })
             .clone()
     }
 
     pub(crate) fn pull_prefetch_pool(&self) -> Arc<StageSessions<PullPrefetchTask>> {
-        self.pull_prefetch_pool
+        let services = &self.services;
+        services
+            .pull_prefetch_pool
             .get_or_init(|| {
-                let process = Self::process();
-                if std::ptr::eq(self, process.as_ref()) {
-                    let cpus = GlobalContext::global().available_parallelism();
-                    let warm = cpus.clamp(1, 32);
-                    let max_sessions = cpus.saturating_mul(16).clamp(64, 2048);
-                    StageSessions::new(max_sessions, warm, |job: PullPrefetchTask| job(true))
-                } else {
-                    process.pull_prefetch_pool()
-                }
+                let warm = services.cpus.clamp(1, 32);
+                let max_sessions = services.cpus.saturating_mul(16).clamp(64, 2048);
+                StageSessions::new(max_sessions, warm, |job: PullPrefetchTask| job(true))
             })
             .clone()
     }

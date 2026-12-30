@@ -14,9 +14,8 @@
 
 // The build scripts also load global.rs by path, which changes the child module directory.
 #[path = "runtime/mod.rs"]
-pub mod runtime;
+mod simulation;
 use std::any::Any;
-use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -487,7 +486,7 @@ pub struct GlobalContext {
     cached_parallelism: OnceLock<usize>,
     cached_cgroup_limit: OnceLock<Option<usize>>,
     cached_memory_capacity: OnceLock<Option<usize>>,
-    extensions: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    services: runtime::InstanceServices,
 }
 
 thread_local! {
@@ -511,11 +510,22 @@ impl GlobalContext {
     /// Default process context.
     pub fn global() -> &'static Arc<Self> {
         static DEFAULT: OnceLock<Arc<GlobalContext>> = OnceLock::new();
-        DEFAULT.get_or_init(|| Self::builder_from_host().build())
+        DEFAULT
+            .get_or_init(|| GlobalContextBuilder::new(HostMode::System, Default::default()).build())
     }
 
-    /// Shares the host configuration while starting an independent set of runtime services.
-    pub fn fork_extensions(&self) -> Arc<Self> {
+    /// Process-unique even when independent hosts use identical clocks and entropy.
+    pub fn next_opaque_id() -> u64 {
+        Self::global()
+            .services
+            .runtime
+            .next_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Derives a database instance with fresh caches and metrics under this runtime.
+    pub fn fork_instance(&self) -> Arc<Self> {
         Arc::new(Self {
             host: self.host,
             env: self.env.clone(),
@@ -534,7 +544,7 @@ impl GlobalContext {
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
             cached_memory_capacity: OnceLock::new(),
-            extensions: RwLock::default(),
+            services: self.services.fork(),
         })
     }
 
@@ -566,12 +576,12 @@ impl GlobalContext {
 
     /// Uses the host unless a setting is explicitly overridden.
     pub fn builder_from_host() -> GlobalContextBuilder {
-        GlobalContextBuilder::new(HostMode::System)
+        GlobalContextBuilder::new(HostMode::System, Self::current().services.fork())
     }
 
     /// Uses only configured host inputs and fixed defaults.
     pub fn isolated() -> GlobalContextBuilder {
-        GlobalContextBuilder::new(HostMode::Hermetic)
+        GlobalContextBuilder::new(HostMode::Hermetic, Self::current().services.fork())
     }
 
     /// Returns true when this context was constructed with [`GlobalContext::isolated`]
@@ -1164,47 +1174,133 @@ impl GlobalContext {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.extensions
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&TypeId::of::<T>())
-            .cloned()
-            .map(downcast_extension)
+    /// Shared pools see the root's sizing facts, never another instance's host inputs.
+    pub fn runtime_service<T: runtime::GlobalService>(&self) -> Arc<T> {
+        let root = &self.services.runtime;
+        let slot = (T::SLOT)(root);
+        slot.get_or_init(|| T::new(root.limits.get().expect("runtime initialized at build")))
     }
 
-    pub fn extension_or_init<T: Send + Sync + 'static>(
-        &self,
-        init: impl FnOnce(&Self) -> T,
-    ) -> Arc<T> {
-        if let Some(value) = self.extension() {
-            return value;
-        }
-        let mut value = Some(Arc::new(init(self)));
-        let selected = self
-            .extensions
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| value.take().expect("extension was initialized"))
-            .clone();
-        downcast_extension(selected)
+    /// Compatibility name for callers deriving an instance.
+    pub fn fork_extensions(&self) -> Arc<Self> {
+        self.fork_instance()
     }
 
-    pub fn set_extension<T: Send + Sync + 'static>(&self, value: Arc<T>) {
-        let previous = self
-            .extensions
+    pub fn extension<T: runtime::Service>(&self) -> Option<Arc<T>> {
+        (T::SLOT)(&self.services).get()
+    }
+
+    pub fn extension_or_init<T: runtime::Service>(&self, init: impl FnOnce(&Self) -> T) -> Arc<T> {
+        self.service_or_init(init)
+    }
+
+    pub fn service_or_init<T: runtime::Service>(&self, init: impl FnOnce(&Self) -> T) -> Arc<T> {
+        (T::SLOT)(&self.services).get_or_init(|| init(self))
+    }
+
+    pub fn set_extension<T: runtime::Service>(&self, value: Arc<T>) {
+        let slot = (T::SLOT)(&self.services);
+        let previous = slot
+            .0
             .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(TypeId::of::<T>(), value);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(value);
         drop(previous);
     }
 }
 
-fn downcast_extension<T: Send + Sync + 'static>(value: Arc<dyn Any + Send + Sync>) -> Arc<T> {
-    value
-        .downcast::<T>()
-        .expect("extension keyed by its concrete type")
+/// Host runtime and the fixed service bindings implemented by downstream crates.
+pub mod runtime {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+
+    pub use super::Slot;
+    pub use super::simulation::*;
+
+    /// Each downstream type selects one field at compile time. The host cannot
+    /// depend on the crates that define those concrete types.
+    pub type ServiceSlot = fn(&InstanceServices) -> &Slot;
+
+    pub trait Service: Send + Sync + 'static {
+        const SLOT: ServiceSlot;
+    }
+
+    pub struct RuntimeLimits {
+        pub cores: usize,
+        pub memory: Option<usize>,
+        pub open_files: Option<usize>,
+    }
+
+    pub trait GlobalService: Send + Sync + 'static {
+        const SLOT: fn(&GlobalServices) -> &Slot;
+        fn new(limits: &RuntimeLimits) -> Self;
+    }
+
+    #[derive(Default)]
+    pub struct GlobalServices {
+        pub(super) limits: OnceLock<RuntimeLimits>,
+        pub io: Slot,
+        pub exec: Slot,
+        pub(super) next_id: AtomicU64,
+    }
+
+    #[derive(Default)]
+    pub struct InstanceServices {
+        pub(super) runtime: Arc<GlobalServices>,
+        pub io: Slot,
+        pub exec: Slot,
+        pub scheduler: Slot,
+        pub memory: Slot,
+        pub wire_chunks: Slot,
+        pub wire_columns: Slot,
+        pub flow_sink: Slot,
+        pub result_workers: Slot,
+        pub text_samples: Slot,
+        pub admission: Slot,
+        pub refresh_helpers: Slot,
+        pub worker_cpu: Slot,
+        pub planning_totals: Slot,
+    }
+
+    impl InstanceServices {
+        pub(super) fn fork(&self) -> Self {
+            Self {
+                runtime: self.runtime.clone(),
+                ..Self::default()
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Slot(RwLock<Option<Arc<dyn Any + Send + Sync>>>);
+
+impl Slot {
+    fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        // Constructors can request other services. Run them outside the lock.
+        let value = Arc::new(init());
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected = guard.get_or_insert_with(|| value.clone()).clone();
+        selected
+            .downcast()
+            .expect("service slot has a single owner")
+    }
+
+    fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let value = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        Some(value.downcast().expect("service slot has a single owner"))
+    }
 }
 
 fn normalized_path(path: &Path) -> PathBuf {
@@ -1246,7 +1342,7 @@ impl<F: Future> Future for WithGlobalContext<F> {
 pub struct GlobalContextBuilder(GlobalContext);
 
 impl GlobalContextBuilder {
-    fn new(host: HostMode) -> Self {
+    fn new(host: HostMode, services: runtime::InstanceServices) -> Self {
         Self(GlobalContext {
             host,
             env: HashMap::new(),
@@ -1265,8 +1361,14 @@ impl GlobalContextBuilder {
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
             cached_memory_capacity: OnceLock::new(),
-            extensions: RwLock::new(HashMap::new()),
+            services,
         })
+    }
+
+    /// Own the runtime pools instead of inheriting them from the enclosing host.
+    pub fn independent_runtime(mut self) -> Self {
+        self.0.services = runtime::InstanceServices::default();
+        self
     }
 
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -1354,6 +1456,15 @@ impl GlobalContextBuilder {
     }
 
     pub fn build(self) -> Arc<GlobalContext> {
+        self.0
+            .services
+            .runtime
+            .limits
+            .get_or_init(|| runtime::RuntimeLimits {
+                cores: self.0.available_parallelism(),
+                memory: self.0.memory_capacity_bytes(),
+                open_files: self.0.open_file_limit(),
+            });
         Arc::new(self.0)
     }
 }
