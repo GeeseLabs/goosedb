@@ -668,7 +668,7 @@ impl FlatVector {
         self.take_impl(indices, false)
     }
 
-    pub(super) fn take_impl(&self, indices: &[u32], repack: bool) -> Self {
+    pub(crate) fn take_impl(&self, indices: &[u32], repack: bool) -> Self {
         let nulls = self.nulls().map(|n| n.take(indices));
         macroweave::splice!(
             Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use super::ScanByteBudget;
+use crate::scan_budget::ScanByteBudget;
 
 /// A scan contributes once even when pruning leaves no ranges for this shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -90,7 +90,7 @@ impl Shard {
 }
 
 #[derive(Debug)]
-pub(super) struct ShardAttempt {
+pub(crate) struct ShardAttempt {
     current: AtomicU64,
     plan: Mutex<ScanInventory>,
     shared: Arc<Shard>,
@@ -157,7 +157,7 @@ enum ExpectedWork {
 // A new physical execution gets a distinct ID, including fallback from pipelined to batch.
 // Equivalent retries within that execution keep their stage and logical shard identifiers.
 #[derive(Debug, Default)]
-pub(super) struct ScanWork {
+pub(crate) struct ScanWork {
     expected: ExpectedWork,
     planned_bytes: Option<u64>,
     local: ScanInventory,
@@ -187,7 +187,7 @@ impl ScanWork {
             .fetch_max(snapshot.completed, Ordering::Relaxed);
     }
 
-    pub(super) fn checkpoint(&self) -> Self {
+    pub(crate) fn checkpoint(&self) -> Self {
         let mut copy = Self {
             expected: self.expected,
             planned_bytes: self.planned_bytes,
@@ -347,7 +347,7 @@ impl ScanByteBudget {
         }
     }
 
-    pub(super) fn merge_shards(&self, execution: u64, shards: &[ShardSnapshot]) {
+    pub(crate) fn merge_shards(&self, execution: u64, shards: &[ShardSnapshot]) {
         if let Some(p) = &self.progress {
             let mut work = p.work.lock().expect("query scan work");
             for &shard in shards {

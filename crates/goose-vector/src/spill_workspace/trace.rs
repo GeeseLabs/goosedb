@@ -14,12 +14,12 @@
 
 use std::fmt::Write as _;
 
-use super::core::SpillAction;
-use super::core::SpillEvent;
-use super::core::SpillWorkspaceSnapshot;
-use super::core::TicketId;
-use super::core::TraceFrame;
-use super::core::WaiterEntry;
+use crate::spill_workspace::core::SpillAction;
+use crate::spill_workspace::core::SpillEvent;
+use crate::spill_workspace::core::SpillWorkspaceSnapshot;
+use crate::spill_workspace::core::TicketId;
+use crate::spill_workspace::core::TraceFrame;
+use crate::spill_workspace::core::WaiterEntry;
 
 /// Typed error reported by [`check_trace`] and [`check_trace_quiescent`] when a trace
 /// violates safety, FIFO fairness, capacity, or data-pool isolation invariants.
@@ -44,8 +44,8 @@ impl std::fmt::Display for TraceViolation {
 
 impl std::error::Error for TraceViolation {}
 
-/// Validates a recorded [`super::core::SpillWorkspaceCore`] trace against the formal safety,
-/// FIFO fairness, and data-pool isolation invariants.
+/// Validates a recorded [`crate::spill_workspace::core::SpillWorkspaceCore`] trace against the
+/// formal safety, FIFO fairness, and data-pool isolation invariants.
 pub fn check_trace(frames: &[TraceFrame]) -> Result<(), TraceViolation> {
     fn check_state(
         label: &str,

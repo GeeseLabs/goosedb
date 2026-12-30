@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
-use super::ScanByteBudget;
+use crate::scan_budget::ScanByteBudget;
 
 /// Sentinel value indicating no active flow-plan operator on the current thread.
 pub const NO_FLOW_OP: u32 = 0;
@@ -56,7 +56,7 @@ struct ThreadCpuEntry {
 }
 
 #[derive(Default, Debug)]
-pub(super) struct CpuState {
+pub(crate) struct CpuState {
     retired_ns: u64,
     supported: bool,
     capacity: u64,

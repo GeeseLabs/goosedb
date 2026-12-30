@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
-/// Minimum default number of concurrent scratch permits allowed in a [`super::SpillWorkspace`].
+/// Minimum default number of concurrent scratch permits allowed in a
+/// [`crate::spill_workspace::SpillWorkspace`].
 pub const DEFAULT_SPILL_SLOTS: usize = 8;
 
 /// Upper bound on host-adaptive concurrent scratch permits for process-global spill workspaces.

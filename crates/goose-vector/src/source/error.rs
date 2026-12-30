@@ -143,9 +143,10 @@ impl fmt::Display for IoError {
 
 impl std::error::Error for IoError {}
 
-/// Wire tag for `EncodedStageScan` carrying a native [`super::MemoryTableSource`] payload.
+/// Wire tag for `EncodedStageScan` carrying a native [`crate::source::MemoryTableSource`] payload.
 pub const STAGE_SOURCE_KIND_MEMORY: u8 = 1;
-/// Wire tag for `EncodedStageScan` carrying a [`super::WorkerStorageProvider`]-decoded I/O payload.
+/// Wire tag for `EncodedStageScan` carrying a [`crate::source::WorkerStorageProvider`]-decoded I/O
+/// payload.
 pub const STAGE_SOURCE_KIND_IO: u8 = 2;
 
 /// Strips credentials (userinfo), query strings, and fragments from a wire URI or grant prefix
