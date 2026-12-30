@@ -187,6 +187,8 @@ pub enum LaneInst {
         ty: LaneType,
         check_div_zero: bool,
     },
+    /// True division of integer inputs with a single rounding to Float64.
+    IntegerRatio { dst: Reg, lhs: Reg, rhs: Reg },
     /// 64-bit remainder (`I64`, `U64`). Records div-by-zero in `err_bits`.
     Rem64 {
         dst: Reg,

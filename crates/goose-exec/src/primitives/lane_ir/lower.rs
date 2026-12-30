@@ -829,6 +829,27 @@ impl LaneLowerer {
             return self.lower_cmp_vals(&lv, cmp_op, &rv);
         }
 
+        // Integer true division rounds the exact ratio once. Div64 converts
+        // both inputs to f64 first, which can round a wide integer too early.
+        if op == BinaryOp::Div
+            && *out_dt == DataType::Float64
+            && let (Some(left), Some(right)) =
+                (lv.data_type.integer_bits(), rv.data_type.integer_bits())
+            && left.max(right) > f64::MANTISSA_DIGITS
+        {
+            let dst = self.alloc_reg(LaneType::F64)?;
+            self.emit(LaneInst::IntegerRatio {
+                dst,
+                lhs: lv.reg,
+                rhs: rv.reg,
+            });
+            return Some(LoweredVal {
+                reg: dst,
+                lane_ty: LaneType::F64,
+                data_type: DataType::Float64,
+            });
+        }
+
         // Arithmetic operators
         match out_dt {
             DataType::Decimal(p, s) => {

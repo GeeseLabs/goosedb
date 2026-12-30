@@ -101,3 +101,73 @@ fn shared_decimal_widening_keeps_selection_and_division_compacts() {
     assert_eq!(empty_selected.num_rows, 0);
     assert_eq!(empty_selected.schema, out_schema);
 }
+
+#[test]
+fn true_division_rounds_wide_integers_only_once() {
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Arc::new(Schema::from_fields([
+        Field::new("x", DataType::Int64, false),
+        Field::new("y", DataType::UInt64, false),
+    ]));
+    let large = (1i64 << 53) + 1;
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Vector::new_constant(large.into(), 1),
+            Vector::new_constant((large as u64).into(), 1),
+        ],
+    )
+    .unwrap();
+    let x = goose_ir::col_ref(schema.field(0));
+    let y = goose_ir::col_ref(schema.field(1));
+    let project = ProjectOp::new_compiled(
+        vec![
+            binary(x.clone(), BinaryOp::Div, lit(3i64)),
+            binary(lit(1i64), BinaryOp::Div, y),
+            binary(x, BinaryOp::Div, lit(3f64)),
+        ],
+        &schema,
+        Arc::new(Schema::from_fields(
+            ["left", "right", "float"].map(|name| Field::new(name, DataType::Float64, false)),
+        )),
+        OperatorMetrics::new_arc(),
+    );
+    let out = project.process(batch).unwrap();
+    assert_eq!(
+        out.get_row(0),
+        [
+            ScalarValue::Float64(3_002_399_751_580_331.0),
+            ScalarValue::Float64(goose_ir::decimal::integer_division(1, large.into()).unwrap()),
+            ScalarValue::Float64(3_002_399_751_580_330.5),
+        ]
+    );
+
+    // Reuse the tile with a masked zero divisor. Neither the previous quotient
+    // nor a dead-lane error should appear in the next dense projection.
+    let selected = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[0i64.into(), i64::MIN.into()]).unwrap(),
+            Vector::from_scalars(&DataType::UInt64, &[0u64.into(), u64::MAX.into()]).unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+        false, true,
+    ])));
+    let cols = eval_lane_outputs(&project, &selected)
+        .expect("lane ratio")
+        .unwrap();
+    assert_eq!(cols[0].get_scalar(0), ScalarValue::Float64(0.0));
+    assert_eq!(
+        cols[0].get_scalar(1),
+        ScalarValue::Float64(i64::MIN as f64 / 3.0)
+    );
+    assert_eq!(
+        cols[1].get_scalar(1),
+        ScalarValue::Float64(1.0 / u64::MAX as f64)
+    );
+}

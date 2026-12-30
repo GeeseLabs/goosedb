@@ -550,6 +550,7 @@ fn inst_reads_reg(inst: &LaneInst, reg: Reg) -> bool {
         | LaneInst::Sub64 { lhs, rhs, .. }
         | LaneInst::Mul64 { lhs, rhs, .. }
         | LaneInst::Div64 { lhs, rhs, .. }
+        | LaneInst::IntegerRatio { lhs, rhs, .. }
         | LaneInst::Rem64 { lhs, rhs, .. }
         | LaneInst::Add128 { lhs, rhs, .. }
         | LaneInst::Sub128 { lhs, rhs, .. }
