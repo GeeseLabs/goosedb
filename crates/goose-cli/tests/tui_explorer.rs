@@ -38,10 +38,11 @@ fn ctrl(ch: char) -> KeyEvent {
 }
 
 fn new_app() -> (WorkbenchApp, Arc<LocalSql>) {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let app = WorkbenchApp::new(
         "local:memory/default".to_owned(),
@@ -56,8 +57,9 @@ fn new_app() -> (WorkbenchApp, Arc<LocalSql>) {
 
 #[test]
 fn read_only_sql_verbs_preserve_catalog_cache_while_ddl_invalidates() {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let cancel = AtomicBool::new(false);
 
     local
@@ -500,13 +502,12 @@ fn ai_subprocess_schema_only_json_and_line_repl_never_auto_execute() {
         .env("GOOSE_AI_CMD", &cmd)
         .build();
     {
-        let _guard = ctx.enter();
         let mut out = Vec::new();
         let mut exec_calls = 0usize;
         api::repl::run(
             &b"? top orders\n"[..],
             &mut out,
-            ReplSettings::new(OutputFormat::Table, false, false, false),
+            ReplSettings::new(&ctx, OutputFormat::Table, false, false, false),
             |_, _, _| {
                 exec_calls += 1;
                 Ok(None)
@@ -522,13 +523,12 @@ fn ai_subprocess_schema_only_json_and_line_repl_never_auto_execute() {
     // 6. Line REPL with unset GOOSE_AI_CMD prints setup hint cleanly without error.
     let unset_ctx = goose_ir::GlobalContext::isolated().build();
     {
-        let _guard = unset_ctx.enter();
         let mut out = Vec::new();
         let mut exec_calls = 0usize;
         api::repl::run(
             &b"? top orders\n"[..],
             &mut out,
-            ReplSettings::new(OutputFormat::Table, false, false, false),
+            ReplSettings::new(&unset_ctx, OutputFormat::Table, false, false, false),
             |_, _, _| {
                 exec_calls += 1;
                 Ok(None)

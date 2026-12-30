@@ -14,6 +14,8 @@
 
 //! Keyboard, mouse, and bracketed-paste input handlers for the TUI workbench.
 
+use std::sync::Arc;
+
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -338,7 +340,7 @@ impl WorkbenchApp {
     }
 
     fn cycle_theme(&mut self) {
-        let color = self.session.settings.editor.color && crate::repl::color_enabled();
+        let color = self.session.settings.editor.color && crate::repl::color_enabled(self.ctx());
         self.theme_kind = self.theme_kind.next(color);
         self.status_detail = format!("Theme: {}", self.theme_kind.name());
     }
@@ -553,7 +555,7 @@ impl WorkbenchApp {
                         *error = Some("Output path cannot be empty".to_owned());
                         true
                     } else {
-                        let expanded = expand_path(trimmed);
+                        let expanded = expand_path(self.ctx(), trimmed);
                         let fmt = EXPORT_FORMATS[*format_idx];
                         match self
                             .grid
@@ -748,6 +750,7 @@ impl WorkbenchApp {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        let ctx = Arc::clone(self.ctx());
         if let Some(popup) = &mut self.editor.completion {
             match key.code {
                 KeyCode::Esc => {
@@ -763,12 +766,18 @@ impl WorkbenchApp {
                     return;
                 }
                 KeyCode::Right if !ctrl && !alt => {
-                    if self.editor.accept_completion(&self.catalog_snapshot, true) {
+                    if self
+                        .editor
+                        .accept_completion(&ctx, &self.catalog_snapshot, true)
+                    {
                         return;
                     }
                 }
                 KeyCode::Left if !ctrl && !alt => {
-                    if self.editor.step_back_completion(&self.catalog_snapshot) {
+                    if self
+                        .editor
+                        .step_back_completion(&ctx, &self.catalog_snapshot)
+                    {
                         return;
                     }
                     self.editor.dismiss_completion();
@@ -777,7 +786,8 @@ impl WorkbenchApp {
                     if self.editor.completion_is_exact_match() && is_complete(&self.editor.text()) {
                         self.editor.dismiss_completion();
                     } else {
-                        self.editor.accept_completion(&self.catalog_snapshot, false);
+                        self.editor
+                            .accept_completion(&ctx, &self.catalog_snapshot, false);
                         return;
                     }
                 }
@@ -790,16 +800,17 @@ impl WorkbenchApp {
                 if self.editor.is_empty() && self.catalog.visible {
                     self.focus = FocusPane::Catalog;
                 } else {
-                    self.editor.trigger_completion(&self.catalog_snapshot);
+                    self.editor.trigger_completion(&ctx, &self.catalog_snapshot);
                     if let Some(popup) = &self.editor.completion
                         && popup.items.len() == 1
                     {
-                        self.editor.accept_completion(&self.catalog_snapshot, false);
+                        self.editor
+                            .accept_completion(&ctx, &self.catalog_snapshot, false);
                     }
                 }
             }
             KeyCode::Char(' ') if ctrl => {
-                self.editor.trigger_completion(&self.catalog_snapshot);
+                self.editor.trigger_completion(&ctx, &self.catalog_snapshot);
             }
             KeyCode::Enter if shift || alt => {
                 self.editor.insert_newline();
@@ -821,17 +832,17 @@ impl WorkbenchApp {
             KeyCode::Backspace if alt => {
                 self.editor.delete_word_backward();
                 self.editor
-                    .refresh_completion_if_open(&self.catalog_snapshot);
+                    .refresh_completion_if_open(&ctx, &self.catalog_snapshot);
             }
             KeyCode::Backspace => {
                 self.editor.backspace();
                 self.editor
-                    .refresh_completion_if_open(&self.catalog_snapshot);
+                    .refresh_completion_if_open(&ctx, &self.catalog_snapshot);
             }
             KeyCode::Delete => {
                 self.editor.delete_forward();
                 self.editor
-                    .refresh_completion_if_open(&self.catalog_snapshot);
+                    .refresh_completion_if_open(&ctx, &self.catalog_snapshot);
             }
             KeyCode::Left if ctrl || alt => self.editor.move_word_left(),
             KeyCode::Right if ctrl || alt => self.editor.move_word_right(),
@@ -890,7 +901,7 @@ impl WorkbenchApp {
             KeyCode::Char(ch) if !ctrl && !alt => {
                 self.editor.insert_char(ch);
                 self.editor
-                    .auto_trigger_completion(ch, &self.catalog_snapshot);
+                    .auto_trigger_completion(&ctx, ch, &self.catalog_snapshot);
             }
             _ => {}
         }

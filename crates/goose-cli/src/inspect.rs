@@ -717,7 +717,10 @@ fn write_report(report: &Report, format: OutputFormat) -> exn::Result<(), CliErr
     .map_err(Into::into)
 }
 
-pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    mut args: Inspect,
+) -> exn::Result<(), CliError> {
     args.target = dataset::normalize_file_uri(&args.target)?;
     let format = args.format.unwrap_or(if args.agent {
         OutputFormat::Json
@@ -760,7 +763,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
         let is_local_target = args.target == "-" || local_exists;
         let remote_target =
             if args.remote.connect.is_some() || (!is_local_target && args.workspace.is_none()) {
-                crate::config::client::resolve_coordinator_target(&args.remote)?
+                crate::config::client::resolve_coordinator_target_in(ctx, &args.remote)?
             } else {
                 if args.remote.token.is_some() || args.remote.token_file.is_some() {
                     exn::bail!(CliError::invalid_arg(
@@ -771,7 +774,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
             };
 
         if let Some(coord_target) = remote_target {
-            let client = selection.connect(&coord_target).await?;
+            let client = selection.connect_in(ctx, &coord_target).await?;
 
             let mut _staged_stdin = None;
             let mut _packed_upload = None;
@@ -960,7 +963,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                 format_show_sql(&source, args.sample, max_scan_rows)
             ));
         }
-        let opts = selection.local_options(true).await?;
+        let opts = selection.local_options_in(ctx, true).await?;
         let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
         let mut runner = QueryRunner::Local(db);
         let display_target = if is_remote {

@@ -990,7 +990,10 @@ async fn execute_diff(
     })
 }
 
-pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    mut args: DiffArgs,
+) -> exn::Result<DiffOutcome, CliError> {
     args.left = dataset::normalize_file_uri(&args.left)?;
     args.right = dataset::normalize_file_uri(&args.right)?;
     let keys: Vec<String> = args
@@ -1006,7 +1009,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
 
     let remote_target =
         if args.remote.connect.is_some() || (!both_local_files && args.workspace.is_none()) {
-            crate::config::client::resolve_coordinator_target(&args.remote)?
+            crate::config::client::resolve_coordinator_target_in(ctx, &args.remote)?
         } else {
             if args.remote.token.is_some() || args.remote.token_file.is_some() {
                 exn::bail!(CliError::invalid_arg(
@@ -1027,7 +1030,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
         let left = resolve_source(&args.left, true, remote_target.is_some())?;
         let right = resolve_source(&args.right, true, remote_target.is_some())?;
         let shared = if let Some(target) = remote_target {
-            let client = selection.connect(&target).await?;
+            let client = selection.connect_in(ctx, &target).await?;
             let mut remote_runner = QueryRunner::Remote {
                 client: Box::new(client),
                 inputs: crate::sql::InputBindings::default(),
@@ -1060,7 +1063,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
             validate_key_columns(&keys, &left, &right, &l_cols, &r_cols)?;
             compute_schema_diff(&l_cols, &r_cols).shared
         } else {
-            let opts = selection.local_options(!both_local_files).await?;
+            let opts = selection.local_options_in(ctx, !both_local_files).await?;
             let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
             let mut runner = QueryRunner::Local(db);
             let l_res = describe_columns(&mut runner, &left).await;
@@ -1083,7 +1086,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
     }
 
     if let Some(target) = remote_target {
-        let client = selection.connect(&target).await?;
+        let client = selection.connect_in(ctx, &target).await?;
         let mut inputs = crate::sql::InputBindings::default();
         let mut packed = Vec::new();
         let left =
@@ -1133,7 +1136,7 @@ pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError
 
     let left = resolve_source(&args.left, false, false)?;
     let right = resolve_source(&args.right, false, false)?;
-    let opts = selection.local_options(!both_local_files).await?;
+    let opts = selection.local_options_in(ctx, !both_local_files).await?;
     let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
     let mut runner = QueryRunner::Local(db);
     execute_diff(

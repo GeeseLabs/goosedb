@@ -113,6 +113,7 @@ impl SamplerThreadProbe {
 }
 
 pub struct Sampler {
+    ctx: Arc<goose_ir::GlobalContext>,
     origin_ns: u64,
     interval_ms: u64,
     prof_active: bool,
@@ -144,22 +145,22 @@ impl Sampler {
         SamplerThreadProbe(Arc::downgrade(&self.stop))
     }
 
-    pub fn start(origin_ns: u64) -> io::Result<Option<Self>> {
-        let global = goose_ir::GlobalContext::current();
-        if global.env_var(ENABLE_ENV).as_deref() != Some("1") {
+    pub fn start(ctx: &Arc<goose_ir::GlobalContext>, origin_ns: u64) -> io::Result<Option<Self>> {
+        if ctx.env_var(ENABLE_ENV).as_deref() != Some("1") {
             return Ok(None);
         }
-        let interval_ms = global
+        let interval_ms = ctx
             .env_var(INTERVAL_MS_ENV)
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_INTERVAL_MS)
             .clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
-        let capture_dir = crate::profile::capture_path();
+        let capture_dir = crate::profile::capture_path(ctx);
         let prof_enabled = prof_enable();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
-        let initial = sample_now(origin_ns);
+        let initial = sample_now(ctx, origin_ns);
         let interval = Duration::from_millis(interval_ms);
+        let bg_ctx = Arc::clone(ctx);
         let handle = match std::thread::Builder::new()
             .name("goose-mem-sampler".into())
             .spawn(move || {
@@ -176,7 +177,7 @@ impl Sampler {
                         break;
                     }
                     drop(stopped);
-                    let s = sample_now(origin_ns);
+                    let s = sample_now(&bg_ctx, origin_ns);
                     if prof_enabled
                         && let Some(dir) = capture_dir.as_deref()
                         && let Some(info) = maybe_dump_peak_heap(
@@ -204,6 +205,7 @@ impl Sampler {
             }
         };
         Ok(Some(Self {
+            ctx: Arc::clone(ctx),
             origin_ns,
             interval_ms,
             prof_active: prof_enabled,
@@ -226,7 +228,7 @@ impl Sampler {
         let (mut samples, mut heap_dump) = handle
             .join()
             .map_err(|_| io::Error::other("memory sampler thread panicked"))?;
-        let final_sample = sample_now(self.origin_ns);
+        let final_sample = sample_now(&self.ctx, self.origin_ns);
         if heap_dump.is_none() {
             heap_dump = force_dump_heap(dir, &final_sample);
         }
@@ -250,10 +252,8 @@ impl Sampler {
     }
 }
 
-fn sample_now(origin_ns: u64) -> MemorySample {
-    let t_ns = goose_ir::GlobalContext::current()
-        .monotonic_ns()
-        .saturating_sub(origin_ns);
+fn sample_now(ctx: &goose_ir::GlobalContext, origin_ns: u64) -> MemorySample {
+    let t_ns = ctx.monotonic_ns().saturating_sub(origin_ns);
     let rss_bytes = read_rss_bytes();
     let jem = read_jemalloc_stats();
     MemorySample {

@@ -63,7 +63,10 @@ use crate::platform::prepare_local_warehouse;
 use crate::repl::ident::quote_string_literal;
 use crate::stdin_sniff;
 
-pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    mut args: CopyArgs,
+) -> exn::Result<(), CliError> {
     args.source = crate::dataset::normalize_file_uri(&args.source)?;
     args.target = crate::dataset::normalize_file_uri(&args.target)?;
     reject_query_source(&args.source)?;
@@ -75,14 +78,15 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
         exn::bail!(CliError::invalid_arg("--idempotency-key cannot be empty"));
     }
     let text_opts = CopyTextFormatOptions::from_args(&args)?;
-    let settings = config::layers::Settings::load(&args.remote.files, false)?.file;
+    let settings = config::layers::Settings::load_in(ctx, &args.remote.files, false)?.file;
     let has_remote_connect = args.remote.connect.is_some()
-        || config::non_empty_env("GOOSE_CONNECT").is_some()
+        || config::non_empty_env_in(ctx, "GOOSE_CONNECT").is_some()
         || settings.client.connect.is_some();
     let has_catalog = args.catalog.is_some()
-        || config::non_empty_env("GOOSE_CATALOG").is_some()
+        || config::non_empty_env_in(ctx, "GOOSE_CATALOG").is_some()
         || settings.client.catalog.is_some();
-    let has_workspace = crate::workspace::location(
+    let has_workspace = crate::workspace::location_in(
+        ctx,
         args.workspace.clone(),
         settings.client.workspace.clone(),
         crate::workspace::Fallback::new(args.no_workspace, true),
@@ -93,14 +97,14 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
     let dest = classify_destination(&args, has_table_context)?;
 
     match dest {
-        CopyDest::Table { quoted } => run_copy_to_table(args, quoted, text_opts).await,
+        CopyDest::Table { quoted } => run_copy_to_table(ctx, args, quoted, text_opts).await,
         CopyDest::Stdout(format) => {
             let target = CopyFileTarget {
                 location: None,
                 format,
                 is_remote: false,
             };
-            run_copy_to_file_or_stdout(args, target, text_opts).await
+            run_copy_to_file_or_stdout(ctx, args, target, text_opts).await
         }
         CopyDest::File {
             location,
@@ -112,12 +116,13 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
                 format,
                 is_remote,
             };
-            run_copy_to_file_or_stdout(args, target, text_opts).await
+            run_copy_to_file_or_stdout(ctx, args, target, text_opts).await
         }
     }
 }
 
 async fn run_copy_to_table(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     mut args: CopyArgs,
     quoted_target: String,
     text_opts: CopyTextFormatOptions,
@@ -133,7 +138,7 @@ async fn run_copy_to_table(
         ));
     }
     let prefix = table_dml_prefix(&quoted_target, args.append, args.overwrite);
-    let remote_target = resolve_copy_coordinator_target(&args)?;
+    let remote_target = resolve_copy_coordinator_target(ctx, &args)?;
     let source_bias = if remote_target.is_some() {
         CopySourceBias::Remote
     } else {
@@ -210,7 +215,7 @@ async fn run_copy_to_table(
                 _staged_stdin = Some(staged);
                 expr
             } else {
-                let abs = goose_ir::GlobalContext::current()
+                let abs = ctx
                     .absolute_path(Path::new(&args.source))
                     .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
                 args.source = abs.to_string_lossy().into_owned();
@@ -231,7 +236,7 @@ async fn run_copy_to_table(
                 },
                 ..Default::default()
             };
-            return crate::sql::run_sql_with_upload(sql, None, None).await;
+            return crate::sql::run_sql_with_upload(ctx, sql, None, None).await;
         }
 
         let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
@@ -296,6 +301,7 @@ async fn run_copy_to_table(
             ..Default::default()
         };
         return crate::sql::run_sql_with_upload(
+            ctx,
             sql,
             Some(fmt),
             args.append.then_some(quoted_target.as_str()),
@@ -324,10 +330,11 @@ async fn run_copy_to_table(
         },
         ..Default::default()
     };
-    crate::sql::run_sql_with_upload(sql, None, None).await
+    crate::sql::run_sql_with_upload(ctx, sql, None, None).await
 }
 
 async fn run_copy_to_file_or_stdout(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: CopyArgs,
     dst: CopyFileTarget,
     text_opts: CopyTextFormatOptions,
@@ -353,14 +360,14 @@ async fn run_copy_to_file_or_stdout(
     // file/URI copies stay local even when GOOSE_CONNECT or [client].connect is set unless
     // `--connect` is explicitly passed on the command line.
     let remote_target = if args.remote.connect.is_some() {
-        resolve_copy_coordinator_target(&args)?
+        resolve_copy_coordinator_target(ctx, &args)?
     } else {
         let ambient_src_is_local = matches!(
             classify_copy_source(&args, CopySourceBias::AmbientRemoteProbe),
             CopySourceKind::Stdin | CopySourceKind::LocalFile | CopySourceKind::LocalDir
         );
         if !ambient_src_is_local {
-            resolve_copy_coordinator_target(&args)?
+            resolve_copy_coordinator_target(ctx, &args)?
         } else {
             if args.remote.token.is_some() || args.remote.token_file.is_some() {
                 exn::bail!(CliError::invalid_arg(
@@ -411,7 +418,7 @@ async fn run_copy_to_file_or_stdout(
     }
 
     if let Some(target) = remote_target {
-        return run_remote_copy_to_file(args, target, dst, text_opts).await;
+        return run_remote_copy_to_file(ctx, args, target, dst, text_opts).await;
     }
 
     if args.idempotency_key.is_some() {
@@ -430,7 +437,9 @@ async fn run_copy_to_file_or_stdout(
         no_workspace: args.no_workspace,
         profile: args.profile.as_deref(),
     };
-    let opts = selection.local_options(!pure_local_file_or_stdio).await?;
+    let opts = selection
+        .local_options_in(ctx, !pure_local_file_or_stdio)
+        .await?;
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
     let source_expr = match source_kind {
@@ -484,11 +493,11 @@ async fn run_copy_to_file_or_stdout(
         CopySourceKind::Table => RelationSource::table(&args.source)?,
     };
 
-    let settings_file = config::layers::Settings::load(&args.remote.files, false)?.file;
+    let settings_file = config::layers::Settings::load_in(ctx, &args.remote.files, false)?.file;
     let warehouse = args
         .catalog
         .clone()
-        .or_else(|| config::non_empty_env("GOOSE_CATALOG"))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_CATALOG"))
         .or(settings_file.client.catalog);
     prepare_local_warehouse(warehouse.as_deref(), true)?;
 
@@ -499,6 +508,7 @@ async fn run_copy_to_file_or_stdout(
 }
 
 async fn run_remote_copy_to_file(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: CopyArgs,
     target: config::CoordinatorTarget,
     dst: CopyFileTarget,
@@ -510,13 +520,14 @@ async fn run_remote_copy_to_file(
         no_workspace: args.no_workspace,
         profile: args.profile.as_deref(),
     };
-    let mut remote = selection
-        .connect(&target)
-        .await?
-        .with_job_options(client::JobOptions {
-            write_origin: args.write_origin.clone(),
-            idempotency_key: args.idempotency_key.clone(),
-        });
+    let mut remote =
+        selection
+            .connect_in(ctx, &target)
+            .await?
+            .with_job_options(client::JobOptions {
+                write_origin: args.write_origin.clone(),
+                idempotency_key: args.idempotency_key.clone(),
+            });
 
     let source_kind = classify_copy_source(&args, CopySourceBias::Remote);
     if matches!(
@@ -595,7 +606,7 @@ async fn run_remote_copy_to_file(
         .prefix(".goose-copy-remote-")
         .tempdir()
         .map_err(crate::repl::output_error)?;
-    crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
+    crate::drilldown::save(ctx, tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
     let staged_goose = tmp_dir.path().join(format!("{}.goose", output.query_id));
     let staged_src = RelationSource::file(&staged_goose.to_string_lossy(), Some("read_goose"));
     let db =

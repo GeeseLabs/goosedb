@@ -64,12 +64,14 @@ fn cli_parses_serve_and_worker_grants_without_adding_top_level_verbs() {
 
 #[test]
 fn resolve_grants_enforces_precedence_and_rejects_malformed_specs() {
-    let from_file = resolve_grants(&[], &["r:s3://bucket/raw/*".to_owned()]).unwrap();
+    let clean = goose_ir::GlobalContext::isolated().build();
+    let from_file = resolve_grants(&clean, &[], &["r:s3://bucket/raw/*".to_owned()]).unwrap();
     assert_eq!(from_file.len(), 1);
     assert_eq!(from_file[0].mode, GrantMode::Read);
 
     // Explicit CLI grants override config file grants.
     let from_cli = resolve_grants(
+        &clean,
         &["rw:s3://bucket/out/*".to_owned()],
         &["r:s3://bucket/raw/*".to_owned()],
     )
@@ -78,17 +80,14 @@ fn resolve_grants_enforces_precedence_and_rejects_malformed_specs() {
     assert_eq!(from_cli[0].mode, GrantMode::ReadWrite);
 
     // Malformed grant spec fails fast.
-    assert!(resolve_grants(&["bad-grant".to_owned()], &[]).is_err());
-    assert!(resolve_grants(&["x:s3://bucket/*".to_owned()], &[]).is_err());
+    assert!(resolve_grants(&clean, &["bad-grant".to_owned()], &[]).is_err());
+    assert!(resolve_grants(&clean, &["x:s3://bucket/*".to_owned()], &[]).is_err());
 
     // P1-1: Separator-only GOOSE_GRANTS must fail closed instead of silently clearing file grants.
     let bad_env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_GRANTS", " , \n , ")
         .build();
-    {
-        let _guard = bad_env.enter();
-        assert!(resolve_grants(&[], &["r:s3://restricted/*".to_owned()]).is_err());
-    }
+    assert!(resolve_grants(&bad_env, &[], &["r:s3://restricted/*".to_owned()]).is_err());
 
     // P1-2: worker_location_policy blocks user query access to scratch_dir and remote_spill_uri
     // while honoring explicit --grant prefixes.
@@ -109,9 +108,12 @@ fn resolve_grants_enforces_precedence_and_rejects_malformed_specs() {
     else {
         panic!("expected Worker command");
     };
-    let resolved =
-        api::worker::resolve_worker_config(&worker_args, &api::config::ServerConfigFile::default())
-            .unwrap();
+    let resolved = api::worker::resolve_worker_config(
+        &clean,
+        &worker_args,
+        &api::config::ServerConfigFile::default(),
+    )
+    .unwrap();
     let policy = api::worker::worker_location_policy(&resolved);
     assert!(
         policy

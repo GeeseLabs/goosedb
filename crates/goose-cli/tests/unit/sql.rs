@@ -22,8 +22,9 @@ use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
 
 fn local(warehouse: &str) -> LocalSql {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
-    Arc::into_inner(LocalSql::new(&db).unwrap()).unwrap()
+    Arc::into_inner(LocalSql::new(&ctx, &db).unwrap()).unwrap()
 }
 
 #[test]
@@ -608,7 +609,8 @@ fn connect_cancels_inflight_remote_http_check_immediately() {
 
     let join = std::thread::spawn(move || {
         let _guard = handle.enter();
-        let res = open_connection_cancellable(&target, &cancel_bg, &notify_bg);
+        let ctx = goose_ir::GlobalContext::isolated().build();
+        let res = open_connection_cancellable(&ctx, &target, &cancel_bg, &notify_bg);
         let _ = done_tx.send(res);
     });
 

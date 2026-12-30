@@ -56,7 +56,7 @@ fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
     }
 }
 
-pub(crate) fn init(path: &Path) -> exn::Result<(), CliError> {
+pub(crate) fn init(ctx: &goose_ir::GlobalContext, path: &Path) -> exn::Result<(), CliError> {
     const STARTER: &str = r#"# Goose workspace. Validate with `goose workspace check`.
 [defaults]
 catalog = "lake"
@@ -87,8 +87,7 @@ read_only = true
 # uri = "s3://bucket/lake"
 "#;
     let _format = output_format(path)?;
-    goose_ir::GlobalContext::current()
-        .create_host_file(path, STARTER.as_bytes())
+    ctx.create_host_file(path, STARTER.as_bytes())
         .map_err(|error| {
             CliError::invalid_arg(format!(
                 "Cannot create workspace {}: {error}",
@@ -130,11 +129,13 @@ pub(crate) struct WorkspaceSelection<'a> {
 impl WorkspaceSelection<'_> {
     /// Opens local database options for the selected Goosefile. `discover` allows an untrusted
     /// Goosefile in the working directory.
-    pub async fn local_options(
+    pub async fn local_options_in(
         &self,
+        ctx: &goose_ir::GlobalContext,
         discover: bool,
     ) -> exn::Result<goose_dataframe::DatabaseOptions, CliError> {
         let (loc, explicit) = crate::config::client::resolve_workspace_only(
+            ctx,
             self.files,
             self.workspace.map(str::to_owned),
             Fallback::new(self.no_workspace, discover),
@@ -142,7 +143,7 @@ impl WorkspaceSelection<'_> {
         let posture = crate::sql::local_workspace_posture(loc.is_some(), explicit)?;
         let mut options =
             goose_dataframe::DatabaseOptions::default().with_trust_posture(posture.clone());
-        let spec = load_with_profile(loc.as_deref(), self.profile, posture).await?;
+        let spec = load_with_profile(ctx, loc.as_deref(), self.profile, posture).await?;
         if loc.is_some() {
             options.workspace = Some(spec);
         }
@@ -151,29 +152,33 @@ impl WorkspaceSelection<'_> {
 
     /// Connects a remote client whose jobs carry the selected Goosefile. Remote commands never
     /// auto-discover a Goosefile in the working directory.
-    pub async fn connect(
+    pub async fn connect_in(
         &self,
+        ctx: &Arc<goose_ir::GlobalContext>,
         target: &crate::config::CoordinatorTarget,
     ) -> exn::Result<crate::client::Remote, CliError> {
-        let settings = crate::config::layers::Settings::load(self.files, false)?.file;
-        let loc = location(
+        let settings = crate::config::layers::Settings::load_in(ctx, self.files, false)?.file;
+        let loc = location_in(
+            ctx,
             self.workspace.map(str::to_owned),
             settings.client.workspace,
             Fallback::new(self.no_workspace, false),
         )?;
         let spec = load_with_profile(
+            ctx,
             loc.as_deref(),
             self.profile,
             WorkspacePosture::RemoteUntrusted,
         )
         .await?;
-        crate::client::Remote::from_target(target)?
+        crate::client::Remote::from_target(ctx, target)?
             .with_stage_execution_mode(settings.execution.stage_execution_mode)
             .with_workspace(spec)
     }
 }
 
-pub fn location(
+pub fn location_in(
+    ctx: &goose_ir::GlobalContext,
     flag: Option<String>,
     configured: Option<String>,
     fallback: Fallback,
@@ -181,7 +186,7 @@ pub fn location(
     if flag.is_some() || fallback == Fallback::Nothing {
         return Ok(flag);
     }
-    let explicit = crate::config::non_empty_env("GOOSE_WORKSPACE").or(configured);
+    let explicit = crate::config::non_empty_env_in(ctx, "GOOSE_WORKSPACE").or(configured);
     if explicit.is_some() || fallback == Fallback::Configured {
         return Ok(explicit);
     }
@@ -190,11 +195,11 @@ pub fn location(
         .map(|p| p.to_string_lossy().into_owned()))
 }
 
-pub(crate) fn profile(flag: Option<&str>) -> Option<String> {
+pub(crate) fn profile(ctx: &goose_ir::GlobalContext, flag: Option<&str>) -> Option<String> {
     flag.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| crate::config::non_empty_env("GOOSE_PROFILE"))
+        .or_else(|| crate::config::non_empty_env_in(ctx, "GOOSE_PROFILE"))
 }
 
 /// Keep the startup snapshot paired with the source used for editing and polling.
@@ -205,7 +210,10 @@ pub(crate) struct ServerWorkspace {
 }
 
 impl ServerWorkspace {
-    pub async fn open(location: Option<&str>) -> exn::Result<Self, CliError> {
+    pub async fn open(
+        ctx: &goose_ir::GlobalContext,
+        location: Option<&str>,
+    ) -> exn::Result<Self, CliError> {
         let Some(uri) = location else {
             return Ok(Self::default());
         };
@@ -218,7 +226,7 @@ impl ServerWorkspace {
                 document: Some(doc),
             });
         }
-        let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost)?;
+        let credentials = remote_script_credentials(ctx, uri, WorkspacePosture::TrustedHost)?;
         let source =
             Arc::new(RemoteWorkspaceSource::new(uri, credentials).map_err(CliError::from_control)?);
         let WorkspaceLoad::Loaded(doc) = source
@@ -255,29 +263,32 @@ impl ServerWorkspace {
 }
 
 pub(crate) fn parse_remote(
+    ctx: &goose_ir::GlobalContext,
     text: &str,
     selected: Option<&str>,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     parse_text_with_profile(
         text,
-        profile(selected).as_deref(),
+        profile(ctx, selected).as_deref(),
         WorkspacePosture::RemoteUntrusted,
     )
 }
 
 pub(crate) async fn load_server_with_console(
+    ctx: &goose_ir::GlobalContext,
     location: Option<&str>,
     selected: Option<&str>,
     remote: Option<&str>,
     console: ConsoleLog,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     match remote {
-        Some(text) => parse_remote(text, selected),
+        Some(text) => parse_remote(ctx, text, selected),
         None if location.is_some_and(goose_io::is_remote_uri) => exn::bail!(CliError::invalid_arg(
             "Changing the workspace source requires a restart"
         )),
         None => {
             load_with_profile_with_console(
+                ctx,
                 location,
                 selected,
                 WorkspacePosture::TrustedHost,
@@ -290,21 +301,31 @@ pub(crate) async fn load_server_with_console(
 
 #[cfg(feature = "test-utils")]
 pub async fn load(
+    ctx: &goose_ir::GlobalContext,
     location: Option<&str>,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
-    load_with_profile(location, None, posture).await
+    load_with_profile(ctx, location, None, posture).await
 }
 
 pub async fn load_with_profile(
+    ctx: &goose_ir::GlobalContext,
     location: Option<&str>,
     selected_profile: Option<&str>,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
-    load_with_profile_with_console(location, selected_profile, posture, ConsoleLog::default()).await
+    load_with_profile_with_console(
+        ctx,
+        location,
+        selected_profile,
+        posture,
+        ConsoleLog::default(),
+    )
+    .await
 }
 
 pub(crate) async fn load_with_profile_with_console(
+    ctx: &goose_ir::GlobalContext,
     location: Option<&str>,
     selected_profile: Option<&str>,
     posture: WorkspacePosture,
@@ -319,9 +340,9 @@ pub(crate) async fn load_with_profile_with_console(
         }
         return Ok(WorkspaceSpec::default());
     };
-    let selected = profile(explicit_profile);
+    let selected = profile(ctx, explicit_profile);
     if goose_io::is_remote_uri(location) {
-        let credentials = remote_script_credentials(location, posture.clone())?;
+        let credentials = remote_script_credentials(ctx, location, posture.clone())?;
         let source = read_remote_script(location, credentials)
             .await
             .map_err(from_workspace_io)?;
@@ -332,19 +353,21 @@ pub(crate) async fn load_with_profile_with_console(
         )
     } else {
         let path = goose_io::local_path_from_location(location).map_err(from_workspace_io)?;
-        parse_local_file_with_console(&path, selected.as_deref(), posture, console)
+        parse_local_file_with_console(ctx, &path, selected.as_deref(), posture, console)
     }
 }
 
 pub(crate) fn parse_local_file(
+    ctx: &goose_ir::GlobalContext,
     path: &Path,
     profile: Option<&str>,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
-    parse_local_file_with_console(path, profile, posture, ConsoleLog::default())
+    parse_local_file_with_console(ctx, path, profile, posture, ConsoleLog::default())
 }
 
 pub(crate) fn parse_local_file_with_console(
+    ctx: &goose_ir::GlobalContext,
     path: &Path,
     profile: Option<&str>,
     posture: WorkspacePosture,
@@ -352,7 +375,7 @@ pub(crate) fn parse_local_file_with_console(
 ) -> exn::Result<WorkspaceSpec, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
         let format = WorkspaceFormat::from_path(path).map_err(from_workspace_io)?;
-        let spec = workspace::parse_str(&read_local_script(path)?, format)
+        let spec = workspace::parse_str(&read_local_script(ctx, path)?, format)
             .map_err(from_workspace_io)?
             .resolve_profile(profile)
             .map_err(from_workspace_io)?;
@@ -366,6 +389,7 @@ pub(crate) fn parse_local_file_with_console(
         for warning in &loaded.warnings {
             if console.is_json() {
                 console.notice(
+                    ctx,
                     log::Level::Warn,
                     format_args!("warning: {}", warning.message),
                 );
@@ -388,6 +412,7 @@ pub(crate) fn parse_local_file_with_console(
             .unwrap_or("no catalog");
         if console.is_json() {
             console.notice(
+                ctx,
                 log::Level::Info,
                 format_args!("workspace: {} ({name})", path.display()),
             );
@@ -475,7 +500,11 @@ pub(crate) fn is_use_statement(stmt: &str) -> bool {
 
 /// Save only reusable configuration. A literal must never become a file
 /// on disk or be silently replaced by a nonfunctional redaction marker.
-pub(crate) fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
+pub(crate) fn save(
+    ctx: &goose_ir::GlobalContext,
+    path: &Path,
+    spec: &WorkspaceSpec,
+) -> exn::Result<(), CliError> {
     if spec
         .auth
         .values()
@@ -490,11 +519,9 @@ pub(crate) fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliErro
         .validate_workspace(spec, &WorkspacePosture::TrustedHost)
         .map_err(CliError::from_dataframe)?;
     let text = workspace::to_string(spec, format).map_err(CliError::from_io)?;
-    goose_ir::GlobalContext::current()
-        .create_host_file(path, text.as_bytes())
-        .map_err(|e| {
-            CliError::invalid_arg(format!("Cannot save workspace {}: {e}", path.display())).into()
-        })
+    ctx.create_host_file(path, text.as_bytes()).map_err(|e| {
+        CliError::invalid_arg(format!("Cannot save workspace {}: {e}", path.display())).into()
+    })
 }
 
 fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
@@ -502,7 +529,11 @@ fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     first.eq_ignore_ascii_case(word).then(|| rest.trim_start())
 }
 
-fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, CliError> {
+fn change_catalog(
+    ctx: &goose_ir::GlobalContext,
+    text: &str,
+    next: &mut WorkspaceSpec,
+) -> exn::Result<bool, CliError> {
     if let Some(args) = keyword(text, "attach") {
         let words = crate::sql::connection_words(args)?;
         let [uri, delimiter, name] = words.as_slice() else {
@@ -521,7 +552,7 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
         } else {
             let absolute = std::path::absolute(uri)
                 .map_err(|_| CliError::invalid_arg("Invalid catalog path"))?;
-            if goose_ir::GlobalContext::current().host_file_is_regular(&absolute) {
+            if ctx.host_file_is_regular(&absolute) {
                 let display = absolute.to_string_lossy();
                 exn::bail!(CliError::invalid_arg(format!(
                     "ATTACH expects a catalog directory or URI, not a single file ('{display}'). Query the file directly or run CREATE VIEW {name} AS SELECT * FROM '{display}'."
@@ -618,15 +649,26 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
     Ok(true)
 }
 
+pub struct WorkspaceEditState<'a> {
+    pub current: &'a WorkspaceSpec,
+    pub baseline: &'a WorkspaceSpec,
+    pub layers: &'a mut SessionSettings,
+    pub posture: WorkspacePosture,
+}
+
 pub fn edit(
+    ctx: &goose_ir::GlobalContext,
     text: &str,
-    current: &WorkspaceSpec,
-    baseline: &WorkspaceSpec,
-    layers: &mut SessionSettings,
-    posture: WorkspacePosture,
+    state: WorkspaceEditState<'_>,
     out: &mut dyn Write,
     apply: impl FnOnce(WorkspaceSpec) -> exn::Result<(), CliError>,
 ) -> exn::Result<bool, CliError> {
+    let WorkspaceEditState {
+        current,
+        baseline,
+        layers,
+        posture,
+    } = state;
     let text = text.trim().trim_end_matches(';').trim_end();
     // Dot commands match without regard to case, as the REPL dispatcher does.
     let command_args = |name: &str| {
@@ -710,21 +752,27 @@ pub fn edit(
             )
             .map_err(crate::repl::output_error)?,
             ("init", path) => {
-                let path = crate::repl::expand_path(if path.is_empty() {
-                    "Goosefile.toml"
-                } else {
-                    path
-                });
-                init(&path)?;
+                let path = crate::repl::expand_path(
+                    ctx,
+                    if path.is_empty() {
+                        "Goosefile.toml"
+                    } else {
+                        path
+                    },
+                );
+                init(ctx, &path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
             ("save", path) => {
-                let path = crate::repl::expand_path(if path.is_empty() {
-                    "Goosefile.toml"
-                } else {
-                    path
-                });
-                save(&path, current)?;
+                let path = crate::repl::expand_path(
+                    ctx,
+                    if path.is_empty() {
+                        "Goosefile.toml"
+                    } else {
+                        path
+                    },
+                );
+                save(ctx, &path, current)?;
                 writeln!(out, "Saved {}", path.display()).map_err(crate::repl::output_error)?;
             }
             ("reset", "") => {
@@ -735,9 +783,9 @@ pub fn edit(
                 };
             }
             ("load", path) if !path.is_empty() => {
-                let path = crate::repl::expand_path(path);
-                let selected = profile(None);
-                let spec = parse_local_file(&path, selected.as_deref(), posture)?;
+                let path = crate::repl::expand_path(ctx, path);
+                let selected = profile(ctx, None);
+                let spec = parse_local_file(ctx, &path, selected.as_deref(), posture)?;
                 let base = spec.defaults.clone();
                 apply(spec)?;
                 *layers = SessionSettings {
@@ -755,7 +803,7 @@ pub fn edit(
             .any(|word| keyword(text, word).is_some())
     {
         let mut next = current.clone();
-        if !change_catalog(text, &mut next)? {
+        if !change_catalog(ctx, text, &mut next)? {
             return Ok(false);
         }
         next.validate_resources(posture)
@@ -767,8 +815,10 @@ pub fn edit(
     Ok(true)
 }
 
-pub(crate) fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
-    let host = goose_ir::GlobalContext::current();
+pub(crate) fn read_local_script(
+    host: &goose_ir::GlobalContext,
+    path: &Path,
+) -> exn::Result<String, CliError> {
     if goose_io::is_stdin_location(&path.to_string_lossy()) || !host.host_file_is_regular(path) {
         exn::bail!(CliError::invalid_arg(format!(
             "Workspace is not a regular file: {}",
@@ -792,16 +842,17 @@ pub(crate) fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
 }
 
 pub fn remote_script_credentials(
+    ctx: &goose_ir::GlobalContext,
     location: &str,
     posture: WorkspacePosture,
 ) -> exn::Result<StorageCredentials, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
         return Ok(StorageCredentials::default());
     }
-    let Some(path) = crate::config::non_empty_env("GOOSE_WORKSPACE_AUTH_FILE") else {
+    let Some(path) = crate::config::non_empty_env_in(ctx, "GOOSE_WORKSPACE_AUTH_FILE") else {
         return Ok(StorageCredentials::default());
     };
-    let spec = parse_text(&read_local_script(Path::new(&path))?, posture.clone())?;
+    let spec = parse_text(&read_local_script(ctx, Path::new(&path))?, posture.clone())?;
     let mut registry = SecretRegistry::default();
     for (name, definition) in &spec.auth {
         if let Some(secret) =

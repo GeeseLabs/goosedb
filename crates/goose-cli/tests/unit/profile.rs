@@ -92,9 +92,8 @@ fn memory_sampler_drop_stops_and_joins_background_thread() {
         .env("GOOSE_PROFILE_MEMORY", "1")
         .env("GOOSE_PROFILE_MEMORY_INTERVAL_MS", "5")
         .build();
-    let _guard = ctx.enter();
     let origin_ns = ctx.monotonic_ns();
-    let sampler = api::profile::memory::Sampler::start(origin_ns)
+    let sampler = api::profile::memory::Sampler::start(&ctx, origin_ns)
         .unwrap()
         .expect("sampler enabled");
     let probe = sampler.thread_probe();

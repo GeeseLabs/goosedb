@@ -379,9 +379,12 @@ struct TerminalSession {
 }
 
 impl TerminalSession {
-    fn enter(color_enabled: bool) -> exn::Result<(Self, theme::ThemeKind), CliError> {
+    fn enter(
+        ctx: &goose_ir::GlobalContext,
+        color_enabled: bool,
+    ) -> exn::Result<(Self, theme::ThemeKind), CliError> {
         enable_raw_mode().map_err(term_error)?;
-        let probe = theme::probe_terminal(color_enabled);
+        let probe = theme::probe_terminal(ctx, color_enabled);
 
         if let Err(err) = execute!(io::stdout(), EnableBracketedPaste) {
             let _ = disable_raw_mode();
@@ -550,10 +553,6 @@ fn term_error(error: io::Error) -> CliError {
     CliError::transport(format!("Terminal workbench error: {error}"))
 }
 
-fn now_ns() -> u64 {
-    goose_ir::GlobalContext::current().monotonic_ns()
-}
-
 /// Initial interaction mode when entering the terminal workbench.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TuiStartupMode {
@@ -581,18 +580,19 @@ pub(crate) fn run_with_startup(
     settings: ReplSettings,
     startup: TuiStartupMode,
 ) -> exn::Result<(), CliError> {
+    let ctx = Arc::clone(settings.ctx());
     let initial_label = driver.label();
     let initial_catalogs = driver.catalogs();
     let initial_snapshot = driver.catalog_snapshot();
     let cwd = std::env::current_dir().ok();
-    let color_enabled = settings.editor.color && crate::repl::color_enabled();
+    let color_enabled = settings.editor.color && crate::repl::color_enabled(&ctx);
 
     // Declare guards before entering raw mode so LIFO drop order restores terminal state first,
     // then signal dispositions, and finally the exact previous panic hook even on early errors.
     let _panic_guard = PanicHookGuard::install(restore_terminal_raw);
     let _signal_guard = TerminationSignalGuard::install();
 
-    let (mut session, detected_theme) = TerminalSession::enter(color_enabled)?;
+    let (mut session, detected_theme) = TerminalSession::enter(&ctx, color_enabled)?;
     let mut app = WorkbenchApp::with_theme(
         initial_label,
         connection_origin.to_owned(),
@@ -602,7 +602,7 @@ pub(crate) fn run_with_startup(
         cwd.as_deref(),
         detected_theme,
     );
-    app.apply_startup_mode(startup, now_ns());
+    app.apply_startup_mode(startup, ctx.monotonic_ns());
     for req in app.drain_requests() {
         driver.dispatch(req);
     }
@@ -613,7 +613,7 @@ pub(crate) fn run_with_startup(
             break 'main Ok(());
         }
 
-        let now = now_ns();
+        let now = ctx.monotonic_ns();
         app.tick(now);
 
         for ev in driver.poll_events() {
@@ -715,10 +715,10 @@ pub(crate) fn run_with_startup(
             }
             match event::read() {
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                    app.handle_key(key, now_ns());
+                    app.handle_key(key, ctx.monotonic_ns());
                 }
                 Ok(Event::Mouse(mouse)) => {
-                    app.handle_mouse(mouse, now_ns());
+                    app.handle_mouse(mouse, ctx.monotonic_ns());
                 }
                 Ok(Event::Paste(text)) => {
                     app.handle_paste(&text);

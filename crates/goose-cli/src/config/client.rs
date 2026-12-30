@@ -25,7 +25,7 @@ use crate::config::DurationSecs;
 use crate::config::StageExecutionModeArg;
 use crate::config::layers::Layer;
 use crate::config::layers::Settings;
-use crate::config::non_empty_env;
+use crate::config::non_empty_env_in;
 use crate::error::CliError;
 use crate::platform;
 use crate::workspace::Fallback;
@@ -93,11 +93,13 @@ fn is_http_target(target: &str) -> bool {
 /// Resolve a remote `--connect` / `.connect` target (`http(s)://...`, `flock://<name>`, or
 /// `[connection.<name>]`) into a `CoordinatorTarget`.
 pub(crate) fn resolve_remote_target(
+    ctx: &goose_ir::GlobalContext,
     target: &str,
     explicit_token: Option<String>,
     files: &crate::cli::ConfigFiles,
 ) -> exn::Result<Option<crate::config::CoordinatorTarget>, CliError> {
     resolve_remote_target_with_console(
+        ctx,
         target,
         explicit_token,
         files,
@@ -106,6 +108,7 @@ pub(crate) fn resolve_remote_target(
 }
 
 pub(crate) fn resolve_remote_target_with_console(
+    ctx: &goose_ir::GlobalContext,
     target: &str,
     explicit_token: Option<String>,
     files: &crate::cli::ConfigFiles,
@@ -118,26 +121,27 @@ pub(crate) fn resolve_remote_target_with_console(
         }));
     }
     if let Some(flock_name) = target.strip_prefix("flock://") {
-        let Some((endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
-            exn::bail!(crate::flock::not_running(flock_name));
+        let Some((endpoint, token_file)) = crate::flock::lookup_live(ctx, flock_name) else {
+            exn::bail!(crate::flock::not_running(ctx, flock_name));
         };
         let token = match explicit_token {
             Some(t) => Some(t),
             None => Some(crate::config::read_token_with_console(
+                ctx,
                 &token_file,
                 console,
             )?),
         };
         return Ok(Some(crate::config::CoordinatorTarget { endpoint, token }));
     }
-    let settings = Settings::load(files, false)?;
+    let settings = Settings::load_in(ctx, files, false)?;
     if let Some(conn) = settings.file.connection.get(target) {
         let token = match explicit_token {
             Some(t) => Some(t),
             None => conn
                 .token_file
                 .as_deref()
-                .map(|path| crate::config::read_token_with_console(path, console))
+                .map(|path| crate::config::read_token_with_console(ctx, path, console))
                 .transpose()?,
         };
         return Ok(Some(crate::config::CoordinatorTarget {
@@ -158,6 +162,7 @@ struct ResolvedConnection {
 impl ResolvedConnection {
     fn into_target_with_console(
         self,
+        ctx: &goose_ir::GlobalContext,
         console: crate::execution_log::ConsoleLog,
     ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
         let Some(endpoint) = self.endpoint else {
@@ -166,7 +171,7 @@ impl ResolvedConnection {
         let token = match self.credential.map(|v| v.value) {
             Some(Credential::Inline(token)) => Some(token),
             Some(Credential::File(path)) => {
-                Some(crate::config::read_token_with_console(&path, console)?)
+                Some(crate::config::read_token_with_console(ctx, &path, console)?)
             }
             None => None,
         };
@@ -178,6 +183,7 @@ impl ResolvedConnection {
 }
 
 fn resolve_connection_state(
+    ctx: &goose_ir::GlobalContext,
     settings: &Settings,
     remote: &crate::cli::ConnectionArgs,
     has_local_catalog: bool,
@@ -185,7 +191,7 @@ fn resolve_connection_state(
 ) -> exn::Result<ResolvedConnection, CliError> {
     let file = &settings.file;
     let configured = |section, key| settings.source(section, key).map_or("default", Layer::name);
-    let env_connect = non_empty_env("GOOSE_CONNECT");
+    let env_connect = non_empty_env_in(ctx, "GOOSE_CONNECT");
     // Choose local catalog or remote target (`http(s)://...`, `flock://<name>`, or
     // `[connection.<name>]`) at each precedence level.
     let connect_target = if let Some(target) = &remote.connect {
@@ -208,12 +214,12 @@ fn resolve_connection_state(
             endpoint = Some(target.clone());
         } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
             let lookup = if flock_admin {
-                crate::flock::lookup_live_admin(flock_name)
+                crate::flock::lookup_live_admin(ctx, flock_name)
             } else {
-                crate::flock::lookup_live(flock_name)
+                crate::flock::lookup_live(ctx, flock_name)
             };
             let Some((flock_endpoint, token_file)) = lookup else {
-                exn::bail!(crate::flock::not_running(flock_name));
+                exn::bail!(crate::flock::not_running(ctx, flock_name));
             };
             named = Some(target.clone());
             endpoint = Some(Value::new(flock_endpoint, "local flock"));
@@ -226,7 +232,7 @@ fn resolve_connection_state(
                 .token_file
                 .clone()
                 .map(|p| Value::new(Credential::File(p), origin));
-        } else if crate::flock::lookup_live(&target.value).is_some() {
+        } else if crate::flock::lookup_live(ctx, &target.value).is_some() {
             exn::bail!(CliError::invalid_arg(format!(
                 "Unknown connection '{}' (use flock://{} to connect to the running local Flock)",
                 target.value, target.value
@@ -268,10 +274,11 @@ fn resolve_connection_state(
                 if !same_env_endpoint {
                     return None;
                 }
-                non_empty_env("GOOSE_TOKEN")
+                non_empty_env_in(ctx, "GOOSE_TOKEN")
                     .map(Credential::Inline)
                     .or_else(|| {
-                        non_empty_env("GOOSE_TOKEN_FILE").map(|p| Credential::File(p.into()))
+                        non_empty_env_in(ctx, "GOOSE_TOKEN_FILE")
+                            .map(|p| Credential::File(p.into()))
                     })
                     .map(|cred| Value::new(cred, "environment"))
             })
@@ -287,68 +294,79 @@ fn resolve_connection_state(
 
 /// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
 /// same target/credential precedence as [`ClientSettings::resolve`].
-pub(crate) fn resolve_coordinator_target(
+pub(crate) fn resolve_coordinator_target_in(
+    ctx: &goose_ir::GlobalContext,
     remote: &crate::cli::ConnectionArgs,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    resolve_coordinator_target_with_console(remote, crate::execution_log::ConsoleLog::default())
+    resolve_coordinator_target_with_console(
+        ctx,
+        remote,
+        crate::execution_log::ConsoleLog::default(),
+    )
 }
 
 /// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
 /// same target/credential precedence as [`ClientSettings::resolve`].
 pub(crate) fn resolve_coordinator_target_with_console(
+    ctx: &goose_ir::GlobalContext,
     remote: &crate::cli::ConnectionArgs,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false, false)?.into_target_with_console(console)
+    let settings = Settings::load_in(ctx, &remote.files, false)?;
+    resolve_connection_state(ctx, &settings, remote, false, false)?
+        .into_target_with_console(ctx, console)
 }
 
 /// Resolves a coordinator target for cluster-admin management commands (`goose worker
 /// list|drain|undrain` and `goose workspace reload`), selecting `admin.token` on local
 /// `flock://<name>` targets unless an explicit `--token*` or `GOOSE_TOKEN*` override was passed.
 pub(crate) fn resolve_admin_coordinator_target(
+    ctx: &goose_ir::GlobalContext,
     remote: &crate::cli::ConnectionArgs,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false, true)?.into_target_with_console(console)
+    let settings = Settings::load_in(ctx, &remote.files, false)?;
+    resolve_connection_state(ctx, &settings, remote, false, true)?
+        .into_target_with_console(ctx, console)
 }
 
 /// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
 pub(crate) fn resolve_workspace_only(
+    ctx: &goose_ir::GlobalContext,
     files: &crate::cli::ConfigFiles,
     workspace: Option<String>,
     fallback: Fallback,
 ) -> exn::Result<(Option<String>, bool), CliError> {
-    let settings = Settings::load(files, false)?;
+    let settings = Settings::load_in(ctx, files, false)?;
     let configured = settings.file.client.workspace.clone();
     let explicit = workspace.is_some()
         || (fallback != Fallback::Nothing
-            && (non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some()));
-    let location = crate::workspace::location(workspace, configured, fallback)?;
+            && (non_empty_env_in(ctx, "GOOSE_WORKSPACE").is_some() || configured.is_some()));
+    let location = crate::workspace::location_in(ctx, workspace, configured, fallback)?;
     Ok((location, explicit))
 }
 
 impl ClientSettings {
     pub fn resolve(
+        ctx: &goose_ir::GlobalContext,
         opts: &SqlOptions,
         interactive: bool,
         describe: bool,
     ) -> exn::Result<Self, CliError> {
-        let settings = Settings::load(&opts.remote.files, false)?;
+        let settings = Settings::load_in(ctx, &opts.remote.files, false)?;
         let file = &settings.file;
         let configured =
             |section, key| settings.source(section, key).map_or("default", Layer::name);
         let source = |explicit, env, section, key| {
             if explicit {
                 "command line"
-            } else if non_empty_env(env).is_some() {
+            } else if non_empty_env_in(ctx, env).is_some() {
                 "environment"
             } else {
                 configured(section, key)
             }
         };
-        let env_catalog = non_empty_env("GOOSE_CATALOG");
+        let env_catalog = non_empty_env_in(ctx, "GOOSE_CATALOG");
         let catalog = opts
             .catalog
             .clone()
@@ -360,6 +378,7 @@ impl ClientSettings {
             named,
             credential,
         } = resolve_connection_state(
+            ctx,
             &settings,
             &opts.remote,
             opts.catalog.is_some() || env_catalog.is_some(),
@@ -367,9 +386,9 @@ impl ClientSettings {
         )?;
 
         let (agent_mode, agent_mode_source) =
-            crate::cli::resolve_agent_mode(opts.agent, opts.no_agent, interactive)?;
+            crate::cli::resolve_agent_mode(ctx, opts.agent, opts.no_agent, interactive)?;
         let explicit_agent = crate::cli::agent_mode_is_explicit(agent_mode, &agent_mode_source);
-        let env_format = non_empty_env("GOOSE_FORMAT");
+        let env_format = non_empty_env_in(ctx, "GOOSE_FORMAT");
         let env_format = env_format.as_deref().map(OutputFormat::parse).transpose()?;
         let configured_format = opts.format.or(env_format).or(file.client.format);
         // Precedence: --agent / --format, GOOSE_FORMAT, [client].format, then agent mode inferred
@@ -383,18 +402,19 @@ impl ClientSettings {
         } else {
             (file.client.format.unwrap_or(OutputFormat::Table), false)
         };
-        let log_json = non_empty_env("GOOSE_LOG_FORMAT")
+        let log_json = non_empty_env_in(ctx, "GOOSE_LOG_FORMAT")
             .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"));
         let json_errors =
             crate::cli::decide_json_errors(explicit_agent, configured_format, log_json);
         let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
         let max_rows = opts.max_rows.or(file.client.max_rows);
         let null_value = file.client.null_value.clone();
-        let ai_cmd = non_empty_env("GOOSE_AI_CMD").or_else(|| file.client.ai_cmd.clone());
+        let ai_cmd = non_empty_env_in(ctx, "GOOSE_AI_CMD").or_else(|| file.client.ai_cmd.clone());
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
             crate::config::parse_bool_env(
+                ctx,
                 "GOOSE_TIMING",
                 false,
                 "GOOSE_TIMING expects true, false, 1 or 0",
@@ -406,12 +426,12 @@ impl ClientSettings {
             edit_mode: file.client.edit_mode.unwrap_or_default(),
             completion: file.client.completion.unwrap_or_default(),
             // Resolve against the starting directory so `.cd` cannot move the history file.
-            history_file: crate::repl::history::resolve_path(file.client.history_file.clone()),
+            history_file: crate::repl::history::resolve_path(ctx, file.client.history_file.clone()),
             history_size: file
                 .client
                 .history_size
                 .unwrap_or(crate::repl::DEFAULT_HISTORY_SIZE),
-            color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(),
+            color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(ctx),
         };
         let expanded = if opts.expanded {
             crate::config::ExpandedMode::On
@@ -421,26 +441,33 @@ impl ClientSettings {
         let show_types = file.client.show_types.unwrap_or(true);
         let max_col_width = file.client.max_col_width.filter(|&n| n > 0);
         let float_digits = file.client.float_digits.map(|n| n.min(15));
-        let threads = platform::resolve_threads(opts.common.threads, file.execution.threads)?;
+        let threads = platform::resolve_threads(ctx, opts.common.threads, file.execution.threads)?;
         let memory_limit = platform::resolve_memory_limit_bytes(
+            ctx,
             opts.common.memory_limit,
             file.execution.memory_limit,
             1,
         )?;
         let scratch = platform::resolve_scratch_dir(
+            ctx,
             opts.common.scratch_dir.as_deref(),
             file.execution.scratch_dir.as_deref(),
         );
-        let cache =
-            platform::resolve_cache_settings(&opts.cache, &file.execution, scratch.as_deref())?;
-        let timeout = platform::resolve_default_timeout(None, file.execution.timeout)?
+        let cache = platform::resolve_cache_settings(
+            ctx,
+            &opts.cache,
+            &file.execution,
+            scratch.as_deref(),
+        )?;
+        let timeout = platform::resolve_default_timeout(ctx, None, file.execution.timeout)?
             .map(DurationSecs::as_duration);
         let max_scan_bytes =
-            platform::resolve_size(None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
+            platform::resolve_size(ctx, None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
                 .map(ByteSize::as_u64);
         let stage_execution_mode = file.execution.stage_execution_mode;
         let workspace_fallback = Fallback::new(opts.no_workspace, endpoint.is_none());
-        let workspace = crate::workspace::location(
+        let workspace = crate::workspace::location_in(
+            ctx,
             opts.workspace.clone(),
             file.client.workspace.clone(),
             workspace_fallback,
@@ -591,7 +618,7 @@ impl ClientSettings {
             add(
                 "client.color",
                 editor.color.to_string(),
-                if crate::repl::color_enabled() {
+                if crate::repl::color_enabled(ctx) {
                     configured("client", "color")
                 } else {
                     "environment"
@@ -674,7 +701,8 @@ impl ClientSettings {
         // activate host credentials. Opt in with an explicit workspace (-w).
         let workspace_explicit = opts.workspace.is_some()
             || (!opts.no_workspace
-                && (non_empty_env("GOOSE_WORKSPACE").is_some() || file.client.workspace.is_some()));
+                && (non_empty_env_in(ctx, "GOOSE_WORKSPACE").is_some()
+                    || file.client.workspace.is_some()));
         Ok(Self {
             workspace_explicit,
             catalog,
@@ -710,12 +738,16 @@ impl ClientSettings {
         })
     }
 
-    pub fn target(&self) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-        self.target_with_console(crate::execution_log::ConsoleLog::default())
+    pub fn target(
+        &self,
+        ctx: &goose_ir::GlobalContext,
+    ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+        self.target_with_console(ctx, crate::execution_log::ConsoleLog::default())
     }
 
     pub(crate) fn target_with_console(
         &self,
+        ctx: &goose_ir::GlobalContext,
         console: crate::execution_log::ConsoleLog,
     ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
         let Some(endpoint) = &self.endpoint else {
@@ -724,7 +756,7 @@ impl ClientSettings {
         let token = match &self.credential {
             Some(Credential::Inline(token)) => Some(token.clone()),
             Some(Credential::File(path)) => {
-                Some(crate::config::read_token_with_console(path, console)?)
+                Some(crate::config::read_token_with_console(ctx, path, console)?)
             }
             None => None,
         };

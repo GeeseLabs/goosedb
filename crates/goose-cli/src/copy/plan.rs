@@ -385,10 +385,11 @@ pub(crate) fn reject_overlapping_dir_destination(
 /// Resolves the remote coordinator target using the same `--catalog` / `GOOSE_CATALOG`
 /// precedence as `ClientSettings::resolve`.
 pub(crate) fn resolve_copy_coordinator_target(
+    ctx: &goose_ir::GlobalContext,
     args: &CopyArgs,
 ) -> exn::Result<Option<config::CoordinatorTarget>, CliError> {
     let has_explicit_local_catalog =
-        args.catalog.is_some() || config::non_empty_env("GOOSE_CATALOG").is_some();
+        args.catalog.is_some() || config::non_empty_env_in(ctx, "GOOSE_CATALOG").is_some();
     if has_explicit_local_catalog && args.remote.connect.is_none() {
         if args.remote.token.is_some() || args.remote.token_file.is_some() {
             exn::bail!(CliError::invalid_arg(
@@ -397,7 +398,7 @@ pub(crate) fn resolve_copy_coordinator_target(
         }
         return Ok(None);
     }
-    config::client::resolve_coordinator_target(&args.remote)
+    config::client::resolve_coordinator_target_in(ctx, &args.remote)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

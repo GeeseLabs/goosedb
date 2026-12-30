@@ -61,24 +61,19 @@ fn history_persists_multiline_entries_with_private_permissions() {
     let global = goose_ir::GlobalContext::isolated()
         .home_dir(home.clone())
         .build();
-    {
-        let _context = global.enter();
-        assert_eq!(path(), Some(home.join(".goose_history")));
-    }
+    assert_eq!(path(&global), Some(home.join(".goose_history")));
     let global = goose_ir::GlobalContext::isolated()
         .home_dir(home.clone())
         .env("GOOSE_HISTORY", explicit.as_os_str())
         .build();
-    let _context = global.enter();
-    assert_eq!(path(), Some(explicit.clone()));
+    assert_eq!(path(&global), Some(explicit.clone()));
 
     for off in ["off", "OFF", "none", "False", "0"] {
         let global = goose_ir::GlobalContext::isolated()
             .home_dir(home.clone())
             .env("GOOSE_HISTORY", off)
             .build();
-        let _context = global.enter();
-        assert_eq!(path(), None, "{off}");
+        assert_eq!(path(&global), None, "{off}");
     }
 
     let mut history = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);

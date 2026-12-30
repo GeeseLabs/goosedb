@@ -65,11 +65,15 @@ use crate::repl;
 use crate::stdin_sniff;
 use crate::workspace;
 
-pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
-    run_sql_with_upload(args, None, None).await
+pub(crate) async fn run(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    args: SqlArgs,
+) -> exn::Result<(), CliError> {
+    run_sql_with_upload(ctx, args, None, None).await
 }
 
 pub(crate) async fn run_sql_with_upload(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
     format: Option<CopyFormat>,
     copy_append_target: Option<&str>,
@@ -135,8 +139,8 @@ pub(crate) async fn run_sql_with_upload(
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = io::stdout().is_terminal();
     let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
-    let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
-    let target = settings.target()?;
+    let settings = config::client::ClientSettings::resolve(ctx, &args.options, interactive, false)?;
+    let target = settings.target(ctx)?;
     if job_options.idempotency_key.is_some() {
         if target.is_none() && !args.detach {
             exn::bail!(CliError::invalid_arg(
@@ -179,8 +183,12 @@ pub(crate) async fn run_sql_with_upload(
         }
     }
     let remote_inputs = args.detach || target.is_some();
-    let mut parsed_inputs =
-        parse_inputs(&args.inputs, remote_inputs, copy_append_target.is_some())?;
+    let mut parsed_inputs = parse_inputs(
+        ctx,
+        &args.inputs,
+        remote_inputs,
+        copy_append_target.is_some(),
+    )?;
     let mut coordinator_id = args.coordinator_id.clone();
     if args.detach {
         let sql = match script {
@@ -200,13 +208,14 @@ pub(crate) async fn run_sql_with_upload(
         };
         let (remote, submit_sql) = if let Some(target) = target {
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
             (
-                client::Remote::from_target(&target)?
+                client::Remote::from_target(ctx, &target)?
                     .with_stage_execution_mode(settings.stage_execution_mode)
                     .with_job_options(job_options.clone())
                     .with_workspace(spec)?,
@@ -216,6 +225,7 @@ pub(crate) async fn run_sql_with_upload(
             let posture =
                 local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 posture.clone(),
@@ -228,7 +238,7 @@ pub(crate) async fn run_sql_with_upload(
                     .with_trust_posture(posture.clone()),
             )
             .map_err(CliError::from_dataframe)?;
-            let local = LocalSql::new_with_posture(&db, posture)?;
+            let local = LocalSql::new_with_posture(ctx, &db, posture)?;
             let (remote, submit_sql) =
                 local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                     CliError::invalid_arg(
@@ -280,7 +290,8 @@ pub(crate) async fn run_sql_with_upload(
             state_id: state_id.clone(),
             submitted_at_ms: 0,
         };
-        if let Err(e) = crate::job_ref::record(&crate::job_ref::recent_jobs_path(), recent.clone())
+        if let Err(e) =
+            crate::job_ref::record(ctx, &crate::job_ref::recent_jobs_path(ctx), recent.clone())
         {
             crate::output::stderr_line(format_args!(
                 "warning: cannot record the job in local history: {e}"
@@ -299,7 +310,8 @@ pub(crate) async fn run_sql_with_upload(
         }
         return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
-    let mut mode = repl::ReplSettings::new(settings.format, args.explain, args.perf, interactive);
+    let mut mode =
+        repl::ReplSettings::new(ctx, settings.format, args.explain, args.perf, interactive);
     mode.render.ascii = settings.ascii;
     mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
@@ -313,8 +325,10 @@ pub(crate) async fn run_sql_with_upload(
         mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
     if let Some(dir) = &args.options.common.scratch_dir {
-        mode.render.drafts =
-            Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
+        mode.render.drafts = Some(
+            crate::drilldown::prepare(ctx, dir)
+                .map_err(|e| CliError::invalid_arg(e.to_string()))?,
+        );
     }
     mode.timer = settings.timing;
     mode.ai_cmd = settings.ai_cmd.clone();
@@ -335,7 +349,7 @@ pub(crate) async fn run_sql_with_upload(
         } else if stdout_is_tty && explicit_format.is_none() {
             // Keep interactive TTY preview responsive when a parent process leaves an idle
             // `stdin=PIPE` open without writing.
-            !stdin_has_queued_input()
+            !stdin_has_queued_input(ctx)
         } else {
             // Non-TTY stdout or explicit `--format` expects deterministic piped SQL or EOF:
             // block for the first byte instead of timing out slow upstream pipelines.
@@ -359,7 +373,7 @@ pub(crate) async fn run_sql_with_upload(
     }
 
     if let Some(target) = target {
-        if crate::profile::capture_path().is_some()
+        if crate::profile::capture_path(ctx).is_some()
             && script
                 .as_deref()
                 .is_none_or(|s| split_sql_statement_ranges(s).len() != 1)
@@ -382,12 +396,13 @@ pub(crate) async fn run_sql_with_upload(
                 ));
             }
             let spec = workspace::load_with_profile(
+                ctx,
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
-            let mut remote = client::Remote::from_target(&target)?
+            let mut remote = client::Remote::from_target(ctx, &target)?
                 .with_stage_execution_mode(settings.stage_execution_mode)
                 .with_job_options(job_options.clone())
                 .with_workspace(spec)?;
@@ -405,7 +420,7 @@ pub(crate) async fn run_sql_with_upload(
                         describe_remote_column_types(&mut remote, quoted_target).await?;
                     let source_is_dir = std::path::Path::new(&source_path).is_dir();
                     if !column_types.is_empty() || source_is_dir {
-                        let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(move || {
+                        let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(ctx, move || {
                             stage_typed_csv_as_parquet(&source_path, fmt, column_types)
                         })
                         .await
@@ -479,12 +494,13 @@ pub(crate) async fn run_sql_with_upload(
             return crate::output::stdout_line(format_args!("{placement}"));
         }
         let spec = workspace::load_with_profile(
+            ctx,
             settings.workspace.as_deref(),
             args.options.profile.as_deref(),
             WorkspacePosture::RemoteUntrusted,
         )
         .await?;
-        let remote = client::Remote::from_target(&target)?
+        let remote = client::Remote::from_target(ctx, &target)?
             .with_stage_execution_mode(settings.stage_execution_mode)
             .with_job_options(job_options)
             .with_workspace(spec)?;
@@ -506,12 +522,13 @@ pub(crate) async fn run_sql_with_upload(
     let posture =
         local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
     let mut spec = workspace::load_with_profile(
+        ctx,
         settings.workspace.as_deref(),
         args.options.profile.as_deref(),
         posture.clone(),
     )
     .await?;
-    let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
+    let job_cache = crate::job_ref::ResultCache::new(ctx, &settings.cache);
     let files = &args.options.remote.files;
     let mut staged = Vec::new();
     for input in parsed_inputs.local_sources_mut() {
@@ -531,7 +548,7 @@ pub(crate) async fn run_sql_with_upload(
         if crate::job_ref::JobSpec::is_reference_syntax(input)
             && !std::path::Path::new(input).is_file()
         {
-            let path = crate::job::local_result_file(input, files, &job_cache).await?;
+            let path = crate::job::local_result_file(ctx, input, files, &job_cache).await?;
             *input = path.to_string_lossy().into_owned();
         }
     }
@@ -539,7 +556,7 @@ pub(crate) async fn run_sql_with_upload(
         && let Some(fmt @ (CopyFormat::Csv | CopyFormat::Tsv)) = format
         && let Some(input) = parsed_inputs.remove_local("__goose_upload")
     {
-        let path = goose_ir::GlobalContext::current()
+        let path = ctx
             .absolute_path(std::path::Path::new(&input))
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let source = RelationSource::file(&path.to_string_lossy(), Some(fmt.reader_fn()));
@@ -550,10 +567,10 @@ pub(crate) async fn run_sql_with_upload(
             _ => format!("INSERT INTO {quoted_target} BY NAME {select}"),
         });
     }
-    crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
-    crate::job::bind_job_tables(&mut spec, files, &job_cache).await?;
+    crate::drilldown::add_inputs(ctx, &mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
+    crate::job::bind_job_tables(ctx, &mut spec, files, &job_cache).await?;
     if let Some(sql) = script.take() {
-        script = Some(crate::job::bind_job_functions(sql, files, &job_cache).await?);
+        script = Some(crate::job::bind_job_functions(ctx, sql, files, &job_cache).await?);
     }
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
@@ -565,9 +582,7 @@ pub(crate) async fn run_sql_with_upload(
 
     if let Some(ref path) = args.shorthand_file {
         warehouse = None;
-        let abs = goose_ir::GlobalContext::current()
-            .absolute_path(path)
-            .unwrap_or_else(|_| path.clone());
+        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
         let source_sql = crate::cli::file_source_sql(&abs);
         crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
     }
@@ -582,9 +597,7 @@ pub(crate) async fn run_sql_with_upload(
             )));
         }
         warehouse = None;
-        let abs = goose_ir::GlobalContext::current()
-            .absolute_path(path)
-            .unwrap_or_else(|_| path.clone());
+        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
         let source_sql = crate::cli::file_source_sql(&abs);
         crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
         let run_preview = !stdin_is_tty || !stdout_is_tty;
@@ -660,9 +673,7 @@ pub(crate) async fn run_sql_with_upload(
                     None => format!("FROM {}", staged.source_sql),
                 };
                 if args.options.format.is_none()
-                    && goose_ir::GlobalContext::current()
-                        .non_empty_env("GOOSE_FORMAT")
-                        .is_none()
+                    && ctx.non_empty_env("GOOSE_FORMAT").is_none()
                     && !settings.agent_mode
                     && stdout_is_tty
                 {
@@ -681,6 +692,7 @@ pub(crate) async fn run_sql_with_upload(
     }
 
     run_local_sql(LocalSqlConfig {
+        ctx: std::sync::Arc::clone(ctx),
         posture,
         warehouse,
         spec,
@@ -739,12 +751,15 @@ fn is_explain_placement_only(script: &str) -> bool {
     !rest.trim().is_empty()
 }
 
-pub(crate) fn spawn_blocking_in_context<F, T>(f: F) -> tokio::task::JoinHandle<T>
+pub(crate) fn spawn_blocking_in_context<F, T>(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    f: F,
+) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let global = goose_ir::GlobalContext::current();
+    let global = std::sync::Arc::clone(ctx);
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         f()
@@ -767,7 +782,8 @@ pub(crate) async fn run_remote_sql(
         }
         return Ok(());
     }
-    spawn_blocking_in_context(move || {
+    let ctx = std::sync::Arc::clone(&remote.ctx);
+    spawn_blocking_in_context(&ctx, move || {
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
     .await
@@ -775,6 +791,7 @@ pub(crate) async fn run_remote_sql(
 }
 
 struct LocalSqlConfig {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
     posture: WorkspacePosture,
     warehouse: Option<String>,
     spec: WorkspaceSpec,
@@ -809,8 +826,9 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         exn::bail!(CliError::invalid_arg("cache_dir must be a directory"));
     }
     cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
-    spawn_blocking_in_context(move || {
-        let global = goose_ir::GlobalContext::current();
+    let ctx = std::sync::Arc::clone(&cfg.ctx);
+    spawn_blocking_in_context(&ctx, move || {
+        let global = cfg.ctx;
         let mut db_opts = DatabaseOptions::new()
             .with_workspace_spec(cfg.spec)
             .with_trust_posture(cfg.posture.clone())
@@ -821,6 +839,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         let db = Database::open(cfg.warehouse.as_deref().unwrap_or(":memory:"), db_opts)
             .map_err(CliError::from_dataframe)?;
         let local = LocalSql::new_with_posture_timeout_and_origin(
+            &global,
             &db,
             cfg.posture,
             cfg.timeout,
@@ -839,7 +858,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
             let statements = split_sql_statement_ranges(&script);
-            let env_capture = crate::profile::capture_path();
+            let env_capture = crate::profile::capture_path(&global);
             if env_capture.is_some() && statements.len() != 1 {
                 exn::bail!(CliError::invalid_arg(
                     "profiling requires one SQL statement"
@@ -893,7 +912,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     .as_deref()
                     .or_else(|| inline_capture_dir.as_ref().map(|d| d.path()));
                 let started_capture = if active_capture.is_some() {
-                    crate::profile::start().is_ok()
+                    crate::profile::start(&global).is_ok()
                 } else {
                     false
                 };
@@ -1036,7 +1055,7 @@ fn read_first_stdin_byte() -> exn::Result<Option<u8>, CliError> {
 /// `0 ms`. Non-regular open pipes wait up to a short `50 ms` budget so concurrent pipeline writers
 /// (`cat script.sql | goose ./warehouse`) do not race startup under CPU load, while open idle
 /// subprocess pipes (`stdin=PIPE`) finish promptly without hanging.
-fn stdin_has_queued_input() -> bool {
+fn stdin_has_queued_input(ctx: &goose_ir::GlobalContext) -> bool {
     const PIPE_PROBE_BUDGET_NS: u64 = 50_000_000;
 
     #[cfg(unix)]
@@ -1049,10 +1068,9 @@ fn stdin_has_queued_input() -> bool {
         {
             return st.st_size > 0;
         }
-        let clock = goose_ir::GlobalContext::current();
-        let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+        let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
         let ready = loop {
-            let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+            let remaining_ns = deadline_ns.saturating_sub(ctx.monotonic_ns());
             let timeout_ms =
                 (remaining_ns.saturating_add(999_999) / 1_000_000).min(50) as libc::c_int;
             let mut pfd = libc::pollfd {
@@ -1107,8 +1125,7 @@ fn stdin_has_queued_input() -> bool {
                 unsafe { GetFileSizeEx(handle, &mut size) != 0 && size > 0 }
             }
             FILE_TYPE_PIPE => {
-                let clock = goose_ir::GlobalContext::current();
-                let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+                let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
                 loop {
                     let mut avail: u32 = 0;
                     // SAFETY: null buffer with size 0 queries `avail` without reading or blocking.
@@ -1128,7 +1145,7 @@ fn stdin_has_queued_input() -> bool {
                     if avail > 0 {
                         return true;
                     }
-                    if clock.monotonic_ns() >= deadline_ns {
+                    if ctx.monotonic_ns() >= deadline_ns {
                         return false;
                     }
                     // SAFETY: sleeps the calling thread for 1 ms within the 50 ms startup budget.
@@ -1140,7 +1157,7 @@ fn stdin_has_queued_input() -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = PIPE_PROBE_BUDGET_NS;
+        let _ = (ctx, PIPE_PROBE_BUDGET_NS);
         false
     }
 }

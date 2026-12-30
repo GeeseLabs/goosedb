@@ -450,7 +450,8 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         self.done_rx = Some(done_rx);
         self.progress_rx = Some(prog_rx);
 
-        drop(spawn_blocking_in_context(move || {
+        let spawn_ctx = Arc::clone(conn.ctx());
+        drop(spawn_blocking_in_context(&spawn_ctx, move || {
             let event = match request {
                 crate::tui::app::BackendRequest::Execute {
                     sql,
@@ -474,7 +475,9 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     },
                 ),
                 crate::tui::app::BackendRequest::Connect { args } => {
+                    let ctx = Arc::clone(conn.ctx());
                     match Connection::open(
+                        &ctx,
                         &args,
                         ConnectCancel::Flag {
                             flag: &cancel,
@@ -518,6 +521,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     catalog,
                     snapshot,
                 } => match run_configured_ai_cmd(
+                    conn.ctx(),
                     ai_cmd.as_deref(),
                     &prompt,
                     &catalog,
@@ -646,7 +650,8 @@ pub(crate) fn run_interactive_repl_with_startup(
 ) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
-    let dumb_term = goose_ir::GlobalContext::current()
+    let dumb_term = settings
+        .ctx()
         .env_var("TERM")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {

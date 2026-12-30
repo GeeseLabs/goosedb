@@ -126,16 +126,17 @@ fn resolution_prefers_the_newest_matching_submission() {
 
 #[test]
 fn history_appends_skips_unknown_lines_and_compacts() {
+    let host = goose_ir::GlobalContext::isolated().build();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state").join("recent_jobs.jsonl");
-    record(&path, job("job_1", Some("sg"), None)).unwrap();
+    record(&host, &path, job("job_1", Some("sg"), None)).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap()
         .write_all(b"not json\n{\"job_id\":\"bad/id\"}\n")
         .unwrap();
-    record(&path, job("job_2", None, Some("t"))).unwrap();
+    record(&host, &path, job("job_2", None, Some("t"))).unwrap();
     let loaded = load(&path).unwrap();
     assert_eq!(
         loaded.iter().map(|j| j.job_id.as_str()).collect::<Vec<_>>(),
@@ -148,7 +149,7 @@ fn history_appends_skips_unknown_lines_and_compacts() {
         assert_eq!(mode & 0o077, 0);
     }
     for i in 0..2000 {
-        record(&path, job(&format!("job_n{i}"), None, None)).unwrap();
+        record(&host, &path, job(&format!("job_n{i}"), None, None)).unwrap();
     }
     let loaded = load(&path).unwrap();
     assert!(loaded.len() <= 2000 && loaded.len() >= 1000);
@@ -214,17 +215,18 @@ fn job_function_calls_ignore_qualified_names() {
 
 #[test]
 fn result_cache_publishes_atomically_and_evicts_least_recently_used() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     let dir = tempfile::tempdir().unwrap();
     let schema = std::sync::Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
     let rows: Vec<_> = (1..=3).map(ScalarValue::Int64).collect();
     let column = Vector::from_scalars(&DataType::Int64, &rows).unwrap();
     let batches = vec![RowVector::new(schema.clone(), vec![column]).unwrap()];
-    let probe = ResultCache::with_root(dir.path().join("probe"), u64::MAX);
+    let probe = ResultCache::with_root(&host, dir.path().join("probe"), u64::MAX);
     let size = std::fs::metadata(probe.put("s", "job_0", &schema, &batches).unwrap())
         .unwrap()
         .len();
     // Room for two results: the third evicts the least recently used one.
-    let cache = ResultCache::with_root(dir.path().join("jobs"), size * 2 + size / 2);
+    let cache = ResultCache::with_root(&host, dir.path().join("jobs"), size * 2 + size / 2);
     let first = cache.put("state-a", "job_1", &schema, &batches).unwrap();
     let mut scoped = job("job_1", None, None);
     scoped.state_id = Some("state-a".into());
@@ -305,6 +307,7 @@ fn sanitize_endpoint_and_record_redact_credentials_and_keep_adhoc_reference_bare
         assert_eq!(sanitize_endpoint(rejected), None, "{rejected:?}");
     }
 
+    let host = goose_ir::GlobalContext::isolated().build();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recent_jobs.jsonl");
     let adhoc = RecentJob {
@@ -317,7 +320,7 @@ fn sanitize_endpoint_and_record_redact_credentials_and_keep_adhoc_reference_bare
         submitted_at_ms: 42,
     };
     assert_eq!(adhoc.reference(), "job_01ADHOC");
-    record(&path, adhoc).unwrap();
+    record(&host, &path, adhoc).unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(!raw.contains("topsecret") && !raw.contains("leak"), "{raw}");
     let loaded = load(&path).unwrap();

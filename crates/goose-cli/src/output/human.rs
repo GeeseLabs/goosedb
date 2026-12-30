@@ -249,7 +249,7 @@ fn terminal_width(options: &RenderOptions) -> usize {
         // Preserve complete values in the default format for scripts and redirected output.
         return usize::MAX;
     }
-    tty_columns(options.terminal, false, 120)
+    tty_columns(&options.ctx, options.terminal, false, 120)
 }
 
 struct GridStyle<'a> {
@@ -398,7 +398,7 @@ fn render_expanded(
     } else {
         usize::MAX
     });
-    let color = options.terminal && options.color && crate::repl::color_enabled();
+    let color = options.terminal && options.color && crate::repl::color_enabled(&options.ctx);
     let bold = if color { "\x1b[1m" } else { "" };
     let dim = if color { "\x1b[2m" } else { "" };
     let cyan = if color { "\x1b[36m" } else { "" };
@@ -537,7 +537,8 @@ pub fn render_human(
     let is_box = format == OutputFormat::Table && options.terminal && !options.ascii;
     let markdown = format == OutputFormat::Markdown;
     let limit = terminal_width(options);
-    let color = options.terminal && options.color && !markdown && crate::repl::color_enabled();
+    let color =
+        options.terminal && options.color && !markdown && crate::repl::color_enabled(&options.ctx);
     let bold = if color { "\x1b[1m" } else { "" };
     let dim = if color { "\x1b[2m" } else { "" };
     let cyan = if color { "\x1b[36m" } else { "" };

@@ -40,13 +40,13 @@ fn service_and_client_load_independent_settings() {
         .build();
     let _scope = context.enter();
     let flags = ConfigFiles::default();
-    let client = Settings::load(&flags, false).unwrap();
+    let client = Settings::load_in(&context, &flags, false).unwrap();
     assert_eq!(client.file.client.catalog, None);
     // Project-local `./goose.toml` is not implicitly loaded; user config is.
     assert_eq!(client.file.client.format, None);
     assert_eq!(client.file.client.timing, Some(true));
     assert_eq!(client.file.execution.threads, Some(2));
-    let server = Settings::load(&flags, true).unwrap();
+    let server = Settings::load_in(&context, &flags, true).unwrap();
     assert_eq!(server.file.server.catalog.as_deref(), Some("deployment"));
     assert_eq!(server.file.client.timing, Some(true));
     assert_eq!(server.file.execution.threads, Some(3));
@@ -54,7 +54,7 @@ fn service_and_client_load_independent_settings() {
         config: Some("/common".into()),
         no_config: true,
     };
-    let server = Settings::load(&flags, true).unwrap();
+    let server = Settings::load_in(&context, &flags, true).unwrap();
     assert_eq!(server.file.server.catalog, None);
     assert_eq!(server.file.execution.threads, Some(2));
 }
@@ -108,7 +108,7 @@ fn relative_history_file_resolves_against_the_starting_directory() {
         let Command::Sql(sql) = cli.command else {
             panic!("expected SQL")
         };
-        let settings = ClientSettings::resolve(&sql.options, true, false).unwrap();
+        let settings = ClientSettings::resolve(&host, &sql.options, true, false).unwrap();
         assert_eq!(
             settings.editor.history_file.as_deref(),
             Some(std::path::Path::new(expected)),
@@ -170,7 +170,7 @@ fn configuration_reports_each_winning_layer() {
             panic!("expected SQL")
         };
         let mut output = Vec::new();
-        ClientSettings::resolve(&sql.options, false, true)
+        ClientSettings::resolve(&host, &sql.options, false, true)
             .unwrap()
             .show(&mut output)
             .unwrap();

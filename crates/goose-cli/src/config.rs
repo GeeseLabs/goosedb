@@ -544,15 +544,23 @@ impl std::fmt::Debug for ServerSection {
 
 impl ServerConfigFile {
     #[cfg(feature = "test-utils")]
-    pub fn load_from_path(path: &Path) -> exn::Result<Self, CliError> {
-        Ok(layers::Settings::from_paths(vec![(layers::Layer::Explicit, path.to_owned())])?.file)
+    pub fn load_from_path(
+        ctx: &goose_ir::GlobalContext,
+        path: &Path,
+    ) -> exn::Result<Self, CliError> {
+        Ok(
+            layers::Settings::from_paths(ctx, vec![(layers::Layer::Explicit, path.to_owned())])?
+                .file,
+        )
     }
 
     pub(crate) fn auth_credential_with_console(
         &self,
+        ctx: &goose_ir::GlobalContext,
         console: crate::execution_log::ConsoleLog,
     ) -> exn::Result<Option<String>, CliError> {
         resolve_explicit_credential_with_console(
+            ctx,
             self.auth.token.as_deref(),
             self.auth.token_file.as_deref(),
             console,
@@ -560,9 +568,13 @@ impl ServerConfigFile {
     }
 }
 
-pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliError> {
+pub(crate) fn resolve_config_path(
+    ctx: &goose_ir::GlobalContext,
+    p: &Path,
+    base_dir: &Path,
+) -> exn::Result<PathBuf, CliError> {
     if let Ok(tail) = p.strip_prefix("~") {
-        let home = goose_ir::GlobalContext::current()
+        let home = ctx
             .home_dir()
             .ok_or_else(|| CliError::internal("Cannot resolve home directory"))?;
         Ok(home.join(tail))
@@ -573,16 +585,17 @@ pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<Path
     }
 }
 
-pub(crate) fn non_empty_env(key: &str) -> Option<String> {
-    goose_ir::GlobalContext::current().non_empty_env(key)
+pub(crate) fn non_empty_env_in(ctx: &goose_ir::GlobalContext, key: &str) -> Option<String> {
+    ctx.non_empty_env(key)
 }
 
 pub(crate) fn parse_bool_env(
+    ctx: &goose_ir::GlobalContext,
     key: &str,
     accept_yes_no: bool,
     error_message: &str,
 ) -> exn::Result<Option<bool>, CliError> {
-    let Some(raw) = non_empty_env(key) else {
+    let Some(raw) = non_empty_env_in(ctx, key) else {
         return Ok(None);
     };
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -594,8 +607,12 @@ pub(crate) fn parse_bool_env(
     }
 }
 
-pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
+pub(crate) fn insecure_no_auth(
+    ctx: &goose_ir::GlobalContext,
+    flag: bool,
+) -> exn::Result<bool, CliError> {
     let env_enabled = parse_bool_env(
+        ctx,
         "GOOSE_INSECURE_NO_AUTH",
         false,
         "GOOSE_INSECURE_NO_AUTH must be true or false",
@@ -604,26 +621,39 @@ pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
     Ok(flag || env_enabled)
 }
 
-pub fn resolve_bool_env(flag: bool, key: &str, fallback: bool) -> exn::Result<bool, CliError> {
+pub fn resolve_bool_env(
+    ctx: &goose_ir::GlobalContext,
+    flag: bool,
+    key: &str,
+    fallback: bool,
+) -> exn::Result<bool, CliError> {
     if flag {
         return Ok(true);
     }
-    Ok(parse_bool_env(key, false, &format!("{key} must be true or false"))?.unwrap_or(fallback))
+    Ok(
+        parse_bool_env(ctx, key, false, &format!("{key} must be true or false"))?
+            .unwrap_or(fallback),
+    )
 }
 
-pub(crate) fn resolve_allow_local_paths(flag: bool, fallback: bool) -> exn::Result<bool, CliError> {
-    resolve_bool_env(flag, "GOOSE_ALLOW_LOCAL_PATHS", fallback)
+pub(crate) fn resolve_allow_local_paths(
+    ctx: &goose_ir::GlobalContext,
+    flag: bool,
+    fallback: bool,
+) -> exn::Result<bool, CliError> {
+    resolve_bool_env(ctx, flag, "GOOSE_ALLOW_LOCAL_PATHS", fallback)
 }
 
 /// Resolves explicit `--grant` entries from CLI flags, `GOOSE_GRANTS`, or `[server].grants`
 /// (CLI overrides env overrides config file, matching `cors_allow_origin` precedence).
 pub fn resolve_grants(
+    ctx: &goose_ir::GlobalContext,
     cli_grants: &[String],
     file_grants: &[String],
 ) -> exn::Result<Vec<goose_io::policy::LocationGrant>, CliError> {
     let raw: Vec<String> = if !cli_grants.is_empty() {
         cli_grants.to_vec()
-    } else if let Some(env_val) = non_empty_env("GOOSE_GRANTS") {
+    } else if let Some(env_val) = non_empty_env_in(ctx, "GOOSE_GRANTS") {
         let entries: Vec<String> = env_val
             .split([',', '\n'])
             .map(str::trim)
@@ -644,8 +674,11 @@ pub fn resolve_grants(
         .collect()
 }
 
-pub(crate) fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {
-    match non_empty_env(key) {
+pub(crate) fn parse_env_size(
+    ctx: &goose_ir::GlobalContext,
+    key: &str,
+) -> exn::Result<Option<ByteSize>, CliError> {
+    match non_empty_env_in(ctx, key) {
         Some(raw) => ByteSize::from_str(&raw)
             .map(Some)
             .map_err(|e| CliError::invalid_arg(format!("Invalid {key}='{raw}': {e}")).into()),
@@ -653,8 +686,11 @@ pub(crate) fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliErro
     }
 }
 
-pub(crate) fn parse_env_duration_secs(key: &str) -> exn::Result<Option<DurationSecs>, CliError> {
-    match non_empty_env(key) {
+pub(crate) fn parse_env_duration_secs(
+    ctx: &goose_ir::GlobalContext,
+    key: &str,
+) -> exn::Result<Option<DurationSecs>, CliError> {
+    match non_empty_env_in(ctx, key) {
         Some(raw) => DurationSecs::from_str(&raw)
             .map(Some)
             .map_err(|e| CliError::invalid_arg(format!("Invalid {key}='{raw}': {e}")).into()),
@@ -662,8 +698,11 @@ pub(crate) fn parse_env_duration_secs(key: &str) -> exn::Result<Option<DurationS
     }
 }
 
-fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliError> {
-    match non_empty_env(key) {
+fn parse_env_int<T: std::str::FromStr>(
+    ctx: &goose_ir::GlobalContext,
+    key: &str,
+) -> exn::Result<Option<T>, CliError> {
+    match non_empty_env_in(ctx, key) {
         Some(raw) => raw.trim().parse::<T>().map(Some).map_err(|_| {
             CliError::invalid_arg(format!("Invalid {key} value '{raw}': expected integer")).into()
         }),
@@ -671,16 +710,21 @@ fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliE
     }
 }
 
-pub(crate) fn parse_env_usize(key: &str) -> exn::Result<Option<usize>, CliError> {
-    parse_env_int(key)
+pub(crate) fn parse_env_usize(
+    ctx: &goose_ir::GlobalContext,
+    key: &str,
+) -> exn::Result<Option<usize>, CliError> {
+    parse_env_int(ctx, key)
 }
 
 pub(crate) fn resolve_bearer_credential(
+    ctx: &goose_ir::GlobalContext,
     token: Option<&str>,
     token_file: Option<&Path>,
     fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
 ) -> exn::Result<Option<String>, CliError> {
     resolve_bearer_credential_with_console(
+        ctx,
         token,
         token_file,
         fallback,
@@ -689,21 +733,24 @@ pub(crate) fn resolve_bearer_credential(
 }
 
 pub(crate) fn resolve_bearer_credential_with_console(
+    ctx: &goose_ir::GlobalContext,
     token: Option<&str>,
     token_file: Option<&Path>,
     fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<String>, CliError> {
-    if let Some(token) = resolve_explicit_credential_with_console(token, token_file, console)? {
+    if let Some(token) = resolve_explicit_credential_with_console(ctx, token, token_file, console)?
+    {
         return Ok(Some(token));
     }
-    if let Some(token) = env_credential_with_console(console)? {
+    if let Some(token) = env_credential_with_console(ctx, console)? {
         return Ok(Some(token));
     }
     fallback()
 }
 
 fn resolve_explicit_credential_with_console(
+    ctx: &goose_ir::GlobalContext,
     token: Option<&str>,
     token_file: Option<&Path>,
     console: crate::execution_log::ConsoleLog,
@@ -717,17 +764,17 @@ fn resolve_explicit_credential_with_console(
         return Ok(Some(t.to_string()));
     }
     if let Some(path) = token_file {
-        return read_token_with_console(path, console).map(Some);
+        return read_token_with_console(ctx, path, console).map(Some);
     }
     Ok(None)
 }
 
 fn env_credential_with_console(
+    ctx: &goose_ir::GlobalContext,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<String>, CliError> {
     let credential = |key: &str| {
-        goose_ir::GlobalContext::current()
-            .env_var_os(key)
+        ctx.env_var_os(key)
             .map(|value| {
                 value
                     .into_string()
@@ -741,25 +788,32 @@ fn env_credential_with_console(
         return Ok(Some(t));
     }
     if let Some(file) = credential("GOOSE_TOKEN_FILE")? {
-        return read_token_with_console(Path::new(&file), console).map(Some);
+        return read_token_with_console(ctx, Path::new(&file), console).map(Some);
     }
     Ok(None)
 }
 
 #[cfg(feature = "test-utils")]
 pub fn cluster_credentials(
+    ctx: &goose_ir::GlobalContext,
     explicit: Option<&Path>,
     file: &AuthSection,
 ) -> exn::Result<Vec<String>, CliError> {
-    cluster_credentials_with_console(explicit, file, crate::execution_log::ConsoleLog::default())
+    cluster_credentials_with_console(
+        ctx,
+        explicit,
+        file,
+        crate::execution_log::ConsoleLog::default(),
+    )
 }
 
 pub(crate) fn cluster_credentials_with_console(
+    ctx: &goose_ir::GlobalContext,
     explicit: Option<&Path>,
     file: &AuthSection,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Vec<String>, CliError> {
-    let env_path = non_empty_env("GOOSE_CLUSTER_TOKEN_FILE").map(PathBuf::from);
+    let env_path = non_empty_env_in(ctx, "GOOSE_CLUSTER_TOKEN_FILE").map(PathBuf::from);
     let paths = if let Some(path) = explicit.or(env_path.as_deref()) {
         vec![path]
     } else if let Some(path) = file.cluster_token_file.as_deref() {
@@ -777,7 +831,7 @@ pub(crate) fn cluster_credentials_with_console(
     };
     let mut tokens = Vec::new();
     for path in paths {
-        let text = read_credential_file(path, console)?;
+        let text = read_credential_file(ctx, path, console)?;
         let start = tokens.len();
         for line in text.lines() {
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -795,15 +849,19 @@ pub(crate) fn cluster_credentials_with_console(
     Ok(tokens)
 }
 
-pub(crate) fn read_token(path: &Path) -> exn::Result<String, CliError> {
-    read_token_with_console(path, crate::execution_log::ConsoleLog::default())
+pub(crate) fn read_token(
+    ctx: &goose_ir::GlobalContext,
+    path: &Path,
+) -> exn::Result<String, CliError> {
+    read_token_with_console(ctx, path, crate::execution_log::ConsoleLog::default())
 }
 
 pub(crate) fn read_token_with_console(
+    ctx: &goose_ir::GlobalContext,
     path: &Path,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
-    let value = read_credential_file(path, console)?;
+    let value = read_credential_file(ctx, path, console)?;
     if !goose_io::auth::valid_bearer(&value) {
         return Err(CliError::auth_required("Invalid credential file").into());
     }
@@ -811,6 +869,7 @@ pub(crate) fn read_token_with_console(
 }
 
 fn read_credential_file(
+    ctx: &goose_ir::GlobalContext,
     path: &Path,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
@@ -819,6 +878,7 @@ fn read_credential_file(
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0) {
             console.notice(
+                ctx,
                 log::Level::Warn,
                 format_args!(
                     "Warning: credential file {} can be read by other users; use chmod 600.",
@@ -830,11 +890,9 @@ fn read_credential_file(
     #[cfg(not(unix))]
     let _ = console;
     const MAX: usize = 32 * 1024;
-    let bytes = goose_ir::GlobalContext::current()
-        .read_host_file_limited(path, MAX + 3)
-        .map_err(|_| {
-            CliError::auth_required(format!("Cannot read token file '{}'", path.display()))
-        })?;
+    let bytes = ctx.read_host_file_limited(path, MAX + 3).map_err(|_| {
+        CliError::auth_required(format!("Cannot read token file '{}'", path.display()))
+    })?;
     if bytes.len() > MAX + 2 {
         return Err(CliError::auth_required("Credential file exceeds size limit").into());
     }

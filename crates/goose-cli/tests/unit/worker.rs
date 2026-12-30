@@ -198,29 +198,24 @@ fn log_config_precedence_and_json_layout() {
         .env("GOOSE_LOG_LEVEL", "debug")
         .env("GOOSE_LOG_FORMAT", "json")
         .build();
-    {
-        let _guard = ctx.enter();
-        let (lvl, fmt) = api::execution_log::resolve_log_config(None, None).unwrap();
-        assert_eq!(lvl, Some(api::cli::LogLevelArg::Debug));
-        assert_eq!(fmt, api::cli::LogFormatArg::Json);
+    let (lvl, fmt) = api::execution_log::resolve_log_config(&ctx, None, None).unwrap();
+    assert_eq!(lvl, Some(api::cli::LogLevelArg::Debug));
+    assert_eq!(fmt, api::cli::LogFormatArg::Json);
 
-        // Explicit CLI flags override env vars.
-        let (lvl, fmt) = api::execution_log::resolve_log_config(
-            Some(api::cli::LogLevelArg::Error),
-            Some(api::cli::LogFormatArg::Text),
-        )
-        .unwrap();
-        assert_eq!(lvl, Some(api::cli::LogLevelArg::Error));
-        assert_eq!(fmt, api::cli::LogFormatArg::Text);
-    }
+    // Explicit CLI flags override env vars.
+    let (lvl, fmt) = api::execution_log::resolve_log_config(
+        &ctx,
+        Some(api::cli::LogLevelArg::Error),
+        Some(api::cli::LogFormatArg::Text),
+    )
+    .unwrap();
+    assert_eq!(lvl, Some(api::cli::LogLevelArg::Error));
+    assert_eq!(fmt, api::cli::LogFormatArg::Text);
 
     let bad_ctx = goose_ir::GlobalContext::isolated()
         .env("GOOSE_LOG_LEVEL", "verbose")
         .build();
-    {
-        let _guard = bad_ctx.enter();
-        assert!(api::execution_log::resolve_log_config(None, None).is_err());
-    }
+    assert!(api::execution_log::resolve_log_config(&bad_ctx, None, None).is_err());
 
     let formatted = api::execution_log::format_log_record_json(
         "WARN",
@@ -237,12 +232,13 @@ fn log_config_precedence_and_json_layout() {
 
 #[test]
 fn standalone_worker_defaults_to_confined_empty_local_roots() {
+    let host = goose_ir::GlobalContext::isolated().build();
     let parsed =
         api::cli::parse_cli_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
     let api::cli::Command::Worker(args) = parsed.command else {
         panic!("expected Worker command");
     };
-    let resolved = api::worker::resolve_worker_config(&args, &Default::default()).unwrap();
+    let resolved = api::worker::resolve_worker_config(&host, &args, &Default::default()).unwrap();
     assert!(
         !resolved.allow_local_paths,
         "standalone worker must deny host local paths by default"

@@ -160,10 +160,10 @@ pub(crate) fn unquote(value: &str) -> &str {
     value
 }
 
-pub(crate) fn expand_path(value: &str) -> PathBuf {
+pub(crate) fn expand_path(ctx: &goose_ir::GlobalContext, value: &str) -> PathBuf {
     let inner = unquote(value);
     let quote = (inner.len() != value.len()).then(|| value.chars().next().unwrap());
-    resolve_path(&unescape_path(inner, quote))
+    resolve_path(ctx, &unescape_path(inner, quote))
 }
 
 pub(crate) fn unescape_path(value: &str, quote: Option<char>) -> Cow<'_, str> {
@@ -175,8 +175,8 @@ pub(crate) fn unescape_path(value: &str, quote: Option<char>) -> Cow<'_, str> {
     }
 }
 
-pub(crate) fn resolve_path(value: &str) -> PathBuf {
-    if let Some(home) = goose_ir::GlobalContext::current().home_dir() {
+pub(crate) fn resolve_path(ctx: &goose_ir::GlobalContext, value: &str) -> PathBuf {
+    if let Some(home) = ctx.home_dir() {
         if value == "~" {
             return home;
         }

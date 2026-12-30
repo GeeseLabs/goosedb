@@ -33,6 +33,7 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(crate) use catalog::CatalogSnapshot;
 pub(crate) use catalog::REMOTE_DISCOVERY_SQL;
@@ -64,15 +65,15 @@ pub struct EditorSettings {
     pub color: bool,
 }
 
-impl Default for EditorSettings {
-    fn default() -> Self {
+impl EditorSettings {
+    pub fn for_context(ctx: &goose_ir::GlobalContext) -> Self {
         Self {
             hints: true,
             edit_mode: Default::default(),
             completion: Default::default(),
-            history_file: history_path(),
+            history_file: history_path(ctx),
             history_size: DEFAULT_HISTORY_SIZE,
-            color: color_enabled(),
+            color: color_enabled(ctx),
         }
     }
 }
@@ -89,6 +90,10 @@ pub struct ReplSettings {
 }
 
 impl ReplSettings {
+    pub(crate) fn ctx(&self) -> &Arc<goose_ir::GlobalContext> {
+        &self.render.ctx
+    }
+
     pub(crate) fn report_time(&self, elapsed: Option<f64>) -> exn::Result<(), CliError> {
         if let Some(ms) = elapsed.filter(|_| self.timer) {
             crate::output::stderr_line(format_args!("Time: {ms:.3} ms"))?;
@@ -96,8 +101,14 @@ impl ReplSettings {
         Ok(())
     }
 
-    pub fn new(format: OutputFormat, explain: bool, profile: bool, is_tty: bool) -> Self {
-        let mut render = RenderOptions::new(format);
+    pub fn new(
+        ctx: &Arc<goose_ir::GlobalContext>,
+        format: OutputFormat,
+        explain: bool,
+        profile: bool,
+        is_tty: bool,
+    ) -> Self {
+        let mut render = RenderOptions::new(ctx, format);
         render.max_rows = if is_tty { 40 } else { 0 };
         render.terminal = is_tty;
         Self {
@@ -105,7 +116,7 @@ impl ReplSettings {
             explain,
             profile,
             timer: false,
-            editor: Default::default(),
+            editor: EditorSettings::for_context(ctx),
             echo: false,
             ai_cmd: None,
         }
@@ -167,9 +178,8 @@ impl Interrupt {
     }
 }
 
-pub fn color_enabled() -> bool {
-    goose_ir::GlobalContext::current()
-        .env_var_os("NO_COLOR")
+pub fn color_enabled(ctx: &goose_ir::GlobalContext) -> bool {
+    ctx.env_var_os("NO_COLOR")
         .is_none_or(|value| value.is_empty())
 }
 
@@ -223,6 +233,7 @@ pub(crate) fn run_with_ai_context(
         {
             pending.clear();
             handle_repl_ai_prompt(
+                session.settings.ctx(),
                 prompt,
                 session.settings.ai_cmd.as_deref(),
                 &mut ai_context,
@@ -290,6 +301,7 @@ pub(crate) fn run_with_ai_context(
 }
 
 fn handle_repl_ai_prompt(
+    ctx: &goose_ir::GlobalContext,
     prompt: &str,
     ai_cmd: Option<&str>,
     ai_context: &mut impl FnMut() -> (String, CatalogSnapshot),
@@ -299,13 +311,13 @@ fn handle_repl_ai_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(crate::tui::ai::configured_ai_cmd);
+        .or_else(|| crate::tui::ai::configured_ai_cmd(ctx));
     if prompt.is_empty() {
         return write_message(
             out,
             &format!(
                 "{}\n",
-                crate::tui::ai::usage_or_setup_hint_for(resolved.as_deref())
+                crate::tui::ai::usage_or_setup_hint_for(ctx, resolved.as_deref())
             ),
         );
     }
@@ -383,8 +395,8 @@ pub struct OutputFile {
 }
 
 impl OutputFile {
-    fn open(value: &str) -> exn::Result<Self, CliError> {
-        let path = ident::expand_path(value);
+    fn open(ctx: &goose_ir::GlobalContext, value: &str) -> exn::Result<Self, CliError> {
+        let path = ident::expand_path(ctx, value);
         let file = File::create(&path).map_err(|err| {
             CliError::invalid_arg(format!(
                 "Could not open output file '{}': {err}",
@@ -770,7 +782,7 @@ impl Session {
                     return Err(missing().into());
                 }
                 Ok(MetaPlan::ReadScript {
-                    path: ident::expand_path(value),
+                    path: ident::expand_path(self.settings.ctx(), value),
                     display_arg: value.to_owned(),
                 })
             }
@@ -842,7 +854,7 @@ impl Session {
                     if ident::unquote(path).is_empty() {
                         exn::bail!(CliError::invalid_arg(".perf export requires a file path"));
                     }
-                    let path = ident::expand_path(path);
+                    let path = ident::expand_path(self.settings.ctx(), path);
                     crate::profile::export::validate_html_path(&path)
                         .map_err(CliError::invalid_arg)?;
                     Ok(MetaPlan::PerfExport { path, no_sql })
@@ -874,7 +886,7 @@ impl Session {
                     self.output = None;
                     Ok(updated(false))
                 } else {
-                    self.output = Some(OutputFile::open(value)?);
+                    self.output = Some(OutputFile::open(self.settings.ctx(), value)?);
                     Ok(updated(false))
                 }
             }
@@ -882,7 +894,7 @@ impl Session {
                 if value.is_empty() {
                     return Err(missing().into());
                 }
-                self.once = Some(OutputFile::open(value)?);
+                self.once = Some(OutputFile::open(self.settings.ctx(), value)?);
                 Ok(updated(false))
             }
             registry::CommandId::History => {
@@ -910,11 +922,12 @@ impl Session {
             }
             registry::CommandId::Cd => {
                 let path = if value.is_empty() {
-                    goose_ir::GlobalContext::current()
+                    self.settings
+                        .ctx()
                         .home_dir()
                         .ok_or_else(|| CliError::invalid_arg("Home directory is unavailable"))?
                 } else {
-                    ident::expand_path(value)
+                    ident::expand_path(self.settings.ctx(), value)
                 };
                 std::env::set_current_dir(&path).map_err(|err| {
                     CliError::invalid_arg(format!(
@@ -1104,7 +1117,8 @@ impl Session {
         raw_value: &str,
         history: &mut history::ReplHistory,
     ) -> exn::Result<(), CliError> {
-        match settings::apply_setting(&mut self.settings, key, raw_value, color_enabled())? {
+        let color_ok = color_enabled(self.settings.ctx());
+        match settings::apply_setting(&mut self.settings, key, raw_value, color_ok)? {
             settings::SettingMutation::Applied => {}
             settings::SettingMutation::HistorySize(size) => {
                 history.set_max_len(size);

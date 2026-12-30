@@ -35,10 +35,8 @@ pub(crate) use recorder::start;
 
 const CAPTURE_DIR: &str = "GOOSE_PROFILE_CAPTURE_DIR";
 
-pub(crate) fn capture_path() -> Option<PathBuf> {
-    goose_ir::GlobalContext::current()
-        .env_var_os(CAPTURE_DIR)
-        .map(PathBuf::from)
+pub(crate) fn capture_path(ctx: &goose_ir::GlobalContext) -> Option<PathBuf> {
+    ctx.env_var_os(CAPTURE_DIR).map(PathBuf::from)
 }
 
 #[cfg(feature = "test-utils")]

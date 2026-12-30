@@ -100,6 +100,7 @@ pub struct LocalFlockSpec {
 
 impl LocalFlockSpec {
     pub fn resolve(
+        host: &goose_ir::GlobalContext,
         profile: Option<&str>,
         threads: Option<usize>,
         memory_limit: Option<ByteSize>,
@@ -122,7 +123,6 @@ impl LocalFlockSpec {
             exn::bail!(CliError::invalid_arg("thread count must be at least 1"));
         }
 
-        let host = goose_ir::GlobalContext::current();
         let cores = host.available_parallelism();
         let host_mem = host.memory_capacity_bytes();
         let total_nodes = workers.saturating_add(1);
@@ -152,19 +152,20 @@ impl LocalFlockSpec {
 }
 
 pub(crate) fn show_profiles(
+    host: &goose_ir::GlobalContext,
     json: bool,
     profile: Option<&str>,
     threads: Option<usize>,
     memory_limit: Option<ByteSize>,
     workers: usize,
 ) -> exn::Result<(), CliError> {
-    let host = goose_ir::GlobalContext::current();
     let cores = host.available_parallelism();
     let host_mem = host.memory_capacity_bytes();
     let has_request =
         profile.is_some() || threads.is_some() || memory_limit.is_some() || workers > 0;
     let resolved = if has_request {
         Some(LocalFlockSpec::resolve(
+            host,
             profile,
             threads,
             memory_limit,

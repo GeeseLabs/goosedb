@@ -86,14 +86,14 @@ fn validate_name(name: &str) -> exn::Result<(), CliError> {
     Ok(())
 }
 
-fn flocks_root() -> PathBuf {
-    if let Some(dir) = config::non_empty_env("GOOSE_FLOCK_DIR") {
+fn flocks_root(ctx: &goose_ir::GlobalContext) -> PathBuf {
+    if let Some(dir) = config::non_empty_env_in(ctx, "GOOSE_FLOCK_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(state) = config::non_empty_env("XDG_STATE_HOME") {
+    if let Some(state) = config::non_empty_env_in(ctx, "XDG_STATE_HOME") {
         return PathBuf::from(state).join("goose").join("flocks");
     }
-    if let Some(home) = config::non_empty_env("HOME") {
+    if let Some(home) = config::non_empty_env_in(ctx, "HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
@@ -103,18 +103,18 @@ fn flocks_root() -> PathBuf {
     std::env::temp_dir().join("goose-flocks")
 }
 
-fn flock_dir(name: &str) -> PathBuf {
-    flocks_root().join(name)
+fn flock_dir(ctx: &goose_ir::GlobalContext, name: &str) -> PathBuf {
+    flocks_root(ctx).join(name)
 }
 
 /// Logs sit beside the state directory, which is removed when the Flock exits.
-fn log_path(name: &str) -> PathBuf {
-    flocks_root().join(format!("{name}.log"))
+fn log_path(ctx: &goose_ir::GlobalContext, name: &str) -> PathBuf {
+    flocks_root(ctx).join(format!("{name}.log"))
 }
 
 /// Start a new log, keeping the previous run's as `<name>.log.1`.
-fn open_log(name: &str) -> exn::Result<fs::File, CliError> {
-    let path = log_path(name);
+fn open_log(ctx: &goose_ir::GlobalContext, name: &str) -> exn::Result<fs::File, CliError> {
+    let path = log_path(ctx, name);
     let _ = fs::rename(&path, path.with_extension("log.1"));
     write_private_file(&path, "")?;
     fs::OpenOptions::new()
@@ -123,10 +123,10 @@ fn open_log(name: &str) -> exn::Result<fs::File, CliError> {
         .map_err(|e| CliError::from_output(e).into())
 }
 
-pub(crate) fn not_running(name: &str) -> CliError {
+pub(crate) fn not_running(ctx: &goose_ir::GlobalContext, name: &str) -> CliError {
     let log = Some(name)
         .filter(|name| validate_name(name).is_ok())
-        .map(log_path)
+        .map(|n| log_path(ctx, n))
         .filter(|path| path.is_file())
         .map(|path| format!(" Log of the last run: {}", path.display()))
         .unwrap_or_default();
@@ -164,8 +164,8 @@ fn endpoint_reachable(endpoint: &str) -> bool {
 }
 
 // The lock must survive removal and recreation of the state directory.
-fn lock_flock(name: &str) -> exn::Result<fs::File, CliError> {
-    let root = flocks_root();
+fn lock_flock(ctx: &goose_ir::GlobalContext, name: &str) -> exn::Result<fs::File, CliError> {
+    let root = flocks_root(ctx);
     fs::create_dir_all(&root).map_err(CliError::from_output)?;
     let lock = fs::File::options()
         .create(true)
@@ -177,11 +177,11 @@ fn lock_flock(name: &str) -> exn::Result<fs::File, CliError> {
     Ok(lock)
 }
 
-fn read_live_record(name: &str) -> Option<FlockRecord> {
+fn read_live_record(ctx: &goose_ir::GlobalContext, name: &str) -> Option<FlockRecord> {
     if validate_name(name).is_err() {
         return None;
     }
-    let dir = flock_dir(name);
+    let dir = flock_dir(ctx, name);
     let state_path = dir.join("state.json");
     let raw = fs::read_to_string(&state_path).ok()?;
     let record: FlockRecord = serde_json::from_str(&raw).ok()?;
@@ -190,15 +190,18 @@ fn read_live_record(name: &str) -> Option<FlockRecord> {
 
 /// Look up a running local managed Flock by name for `--connect flock://<name>` and Goosefile
 /// mounts.
-pub(crate) fn lookup_live(name: &str) -> Option<(String, PathBuf)> {
-    let record = read_live_record(name)?;
+pub(crate) fn lookup_live(ctx: &goose_ir::GlobalContext, name: &str) -> Option<(String, PathBuf)> {
+    let record = read_live_record(ctx, name)?;
     Some((record.endpoint, record.reader_token_file))
 }
 
 /// Look up a running local managed Flock's admin credential for management commands such as
 /// `goose workspace reload`.
-pub(crate) fn lookup_live_admin(name: &str) -> Option<(String, PathBuf)> {
-    let record = read_live_record(name)?;
+pub(crate) fn lookup_live_admin(
+    ctx: &goose_ir::GlobalContext,
+    name: &str,
+) -> Option<(String, PathBuf)> {
+    let record = read_live_record(ctx, name)?;
     Some((record.endpoint, record.admin_token_file))
 }
 
@@ -207,6 +210,7 @@ fn wants_json(format: Option<TableJsonFormat>) -> bool {
 }
 
 pub(crate) async fn handle_command(
+    ctx: &Arc<goose_ir::GlobalContext>,
     cmd: FlockCommand,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
@@ -218,6 +222,7 @@ pub(crate) async fn handle_command(
             workers,
             format,
         } => show_profiles(
+            ctx,
             wants_json(format),
             node_size.as_deref(),
             threads,
@@ -236,25 +241,30 @@ pub(crate) async fn handle_command(
             pg_port,
             format,
         } => {
-            start_flock(StartFlockArgs {
-                name,
-                profile: node_size,
-                threads,
-                memory_limit,
-                workers,
-                idle_secs: idle_exit.as_secs(),
-                workspace,
-                watch,
-                pg_port,
-                json: wants_json(format),
-            })
+            start_flock(
+                ctx,
+                StartFlockArgs {
+                    name,
+                    profile: node_size,
+                    threads,
+                    memory_limit,
+                    workers,
+                    idle_secs: idle_exit.as_secs(),
+                    workspace,
+                    watch,
+                    pg_port,
+                    json: wants_json(format),
+                },
+            )
             .await
         }
-        FlockCommand::Ls { format } => list_flocks(wants_json(format)),
+        FlockCommand::Ls { format } => list_flocks(ctx, wants_json(format)),
         FlockCommand::Status { name, format } => {
-            status_flock(&name, wants_json(format), console).await
+            status_flock(ctx, &name, wants_json(format), console).await
         }
-        FlockCommand::Down { name, format } => stop_flock(&name, wants_json(format), console).await,
+        FlockCommand::Down { name, format } => {
+            stop_flock(ctx, &name, wants_json(format), console).await
+        }
         FlockCommand::ServeInternal {
             name,
             node_size,
@@ -267,19 +277,22 @@ pub(crate) async fn handle_command(
             watch,
             pg_port,
         } => {
-            serve_internal(ServeFlockArgs {
-                name,
-                profile: node_size,
-                threads,
-                memory_bytes,
-                workers,
-                idle_secs: idle_exit,
-                state_dir,
-                workspace,
-                watch,
-                pg_port,
-                console,
-            })
+            serve_internal(
+                ctx,
+                ServeFlockArgs {
+                    name,
+                    profile: node_size,
+                    threads,
+                    memory_bytes,
+                    workers,
+                    idle_secs: idle_exit,
+                    state_dir,
+                    workspace,
+                    watch,
+                    pg_port,
+                    console,
+                },
+            )
             .await
         }
     }
@@ -298,7 +311,10 @@ struct StartFlockArgs {
     json: bool,
 }
 
-async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
+async fn start_flock(
+    ctx: &goose_ir::GlobalContext,
+    args: StartFlockArgs,
+) -> exn::Result<(), CliError> {
     let StartFlockArgs {
         name,
         profile,
@@ -312,14 +328,14 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         json,
     } = args;
     validate_name(&name)?;
-    let spec = LocalFlockSpec::resolve(profile.as_deref(), threads, memory_limit, workers)?;
-    let _lock = lock_flock(&name)?;
-    if read_live_record(&name).is_some() {
+    let spec = LocalFlockSpec::resolve(ctx, profile.as_deref(), threads, memory_limit, workers)?;
+    let _lock = lock_flock(ctx, &name)?;
+    if read_live_record(ctx, &name).is_some() {
         exn::bail!(CliError::invalid_arg(format!(
             "Local Flock '{name}' is already running. Use 'goose flock status {name}' or 'goose flock down {name}'."
         )));
     }
-    let dir = flock_dir(&name);
+    let dir = flock_dir(ctx, &name);
     let _ = fs::remove_dir_all(&dir);
     create_private_dir(&dir)?;
 
@@ -358,7 +374,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(open_log(&name)?);
+        .stderr(open_log(ctx, &name)?);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -370,8 +386,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
 
     let state_path = dir.join("state.json");
     let err_path = dir.join("startup.err");
-    let clock = goose_ir::GlobalContext::current();
-    let deadline_ns = clock.monotonic_ns().saturating_add(15_000_000_000);
+    let deadline_ns = ctx.monotonic_ns().saturating_add(15_000_000_000);
     loop {
         if let Ok(raw) = fs::read_to_string(&state_path)
             && let Ok(record) = serde_json::from_str::<FlockRecord>(&raw)
@@ -436,7 +451,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
                 "Failed to start local Flock '{name}': {detail}"
             )));
         }
-        if clock.monotonic_ns() >= deadline_ns {
+        if ctx.monotonic_ns() >= deadline_ns {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_dir_all(&dir);
@@ -448,15 +463,15 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     }
 }
 
-fn list_flocks(json: bool) -> exn::Result<(), CliError> {
-    let root = flocks_root();
+fn list_flocks(ctx: &goose_ir::GlobalContext, json: bool) -> exn::Result<(), CliError> {
+    let root = flocks_root(ctx);
     let mut records = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if let Some(record) = read_live_record(&name) {
+            if let Some(record) = read_live_record(ctx, &name) {
                 records.push(record);
             }
         }
@@ -508,16 +523,24 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
     Ok(())
 }
 
-async fn status_flock(name: &str, json: bool, console: ConsoleLog) -> exn::Result<(), CliError> {
+async fn status_flock(
+    ctx: &Arc<goose_ir::GlobalContext>,
+    name: &str,
+    json: bool,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
     validate_name(name)?;
-    let Some(record) = read_live_record(name) else {
-        exn::bail!(not_running(name));
+    let Some(record) = read_live_record(ctx, name) else {
+        exn::bail!(not_running(ctx, name));
     };
-    let admin = config::read_token_with_console(&record.admin_token_file, console)?;
-    let remote = Remote::from_target(&CoordinatorTarget {
-        endpoint: record.endpoint.clone(),
-        token: Some(admin),
-    })?;
+    let admin = config::read_token_with_console(ctx, &record.admin_token_file, console)?;
+    let remote = Remote::from_target(
+        ctx,
+        &CoordinatorTarget {
+            endpoint: record.endpoint.clone(),
+            token: Some(admin),
+        },
+    )?;
     let cluster = remote
         .call_on(
             Method::GET,
@@ -568,31 +591,36 @@ async fn status_flock(name: &str, json: bool, console: ConsoleLog) -> exn::Resul
     ))
 }
 
-async fn stop_flock(name: &str, json: bool, console: ConsoleLog) -> exn::Result<(), CliError> {
+async fn stop_flock(
+    ctx: &goose_ir::GlobalContext,
+    name: &str,
+    json: bool,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
     validate_name(name)?;
-    let _lock = lock_flock(name)?;
-    let dir = flock_dir(name);
-    let Some(record) = read_live_record(name) else {
-        exn::bail!(not_running(name));
+    let _lock = lock_flock(ctx, name)?;
+    let dir = flock_dir(ctx, name);
+    let Some(record) = read_live_record(ctx, name) else {
+        exn::bail!(not_running(ctx, name));
     };
     write_private_file(&dir.join("stop"), "stop\n")?;
-    let clock = goose_ir::GlobalContext::current();
-    let started_ns = clock.monotonic_ns();
+    let started_ns = ctx.monotonic_ns();
     let deadline = DRAIN_TIMEOUT + Duration::from_secs(10);
     let mut announced = false;
     while endpoint_reachable(&record.endpoint) {
-        let elapsed = Duration::from_nanos(clock.monotonic_ns().saturating_sub(started_ns));
+        let elapsed = Duration::from_nanos(ctx.monotonic_ns().saturating_sub(started_ns));
         if elapsed >= deadline {
             exn::bail!(CliError::transport(format!(
                 "Local Flock '{name}' (pid {}) is still running after {}s. See {}",
                 record.pid,
                 deadline.as_secs(),
-                log_path(name).display()
+                log_path(ctx, name).display()
             )));
         }
         if !announced && elapsed >= Duration::from_secs(1) {
             announced = true;
             console.notice(
+                ctx,
                 log::Level::Info,
                 format_args!(
                     "Waiting up to {}s for running queries to finish...",
@@ -644,16 +672,19 @@ struct ServeFlockArgs {
     console: ConsoleLog,
 }
 
-async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
+async fn serve_internal(
+    ctx: &Arc<goose_ir::GlobalContext>,
+    args: ServeFlockArgs,
+) -> exn::Result<(), CliError> {
     let state_dir = args.state_dir.clone();
     let name = args.name.clone();
     validate_name(&name)?;
-    let generation = config::non_empty_env("GOOSE_FLOCK_GENERATION")
+    let generation = config::non_empty_env_in(ctx, "GOOSE_FLOCK_GENERATION")
         .ok_or_else(|| CliError::invalid_arg("Missing Flock generation"))?;
-    let result = serve_internal_inner(args, &generation).await;
+    let result = serve_internal_inner(ctx, args, &generation).await;
     if let Err(ref err) = result {
         let _ = fs::write(state_dir.join("startup.err"), err.to_string());
-    } else if let Ok(_lock) = lock_flock(&name)
+    } else if let Ok(_lock) = lock_flock(ctx, &name)
         && let Ok(raw) = fs::read(state_dir.join("state.json"))
         && let Ok(record) = serde_json::from_slice::<FlockRecord>(&raw)
         && record.generation == generation
@@ -663,7 +694,11 @@ async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
     result
 }
 
-async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Result<(), CliError> {
+async fn serve_internal_inner(
+    ctx: &Arc<goose_ir::GlobalContext>,
+    args: ServeFlockArgs,
+    generation: &str,
+) -> exn::Result<(), CliError> {
     let ServeFlockArgs {
         name,
         profile,
@@ -682,8 +717,9 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         threads,
         memory_bytes,
     };
-    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
+    let binding = crate::workspace::ServerWorkspace::open(ctx, workspace_path.as_deref()).await?;
     let workspace = crate::workspace::load_server_with_console(
+        ctx,
         workspace_path.as_deref(),
         None,
         binding.text(),
@@ -752,6 +788,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
 
     let reload_ws_path = workspace_path.clone();
     let reload_rt = tokio::runtime::Handle::current();
+    let reload_ctx = Arc::clone(ctx);
     let control = crate::serve::reload::attach_simple_reloader(
         control,
         crate::serve::reload::SimpleReloaderConfig {
@@ -760,6 +797,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         },
         move |remote| {
             let spec = reload_rt.block_on(crate::workspace::load_server_with_console(
+                &reload_ctx,
                 reload_ws_path.as_deref(),
                 None,
                 remote,
@@ -805,6 +843,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let watch = guard.watch();
     let mut server_task = tokio::spawn(serve_listeners(server, pg_server, watch));
     let reload_task = crate::serve::spawn_reloader_task(
+        ctx,
         control.clone(),
         #[cfg(unix)]
         hup,
@@ -864,6 +903,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let idle_exit = async {
         if idle_secs > 0 {
             crate::serve::wait_for_coordinator_idle(
+                ctx,
                 Some(std::time::Duration::from_secs(idle_secs)),
                 control.clone(),
             )
@@ -880,7 +920,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     };
     goose_io::execution_log::event("shutdown", || serde_json::json!({"reason": reason}));
     if early_server_result.is_none() {
-        crate::serve::drain_coordinator(&control, DRAIN_TIMEOUT).await;
+        crate::serve::drain_coordinator(ctx, &control, DRAIN_TIMEOUT).await;
     } else {
         control.jobs.cancel_all();
     }
@@ -891,9 +931,10 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         Some(result) => result,
         None => server_task.await,
     };
-    crate::sql::spawn_blocking_in_context(move || {
+    let shutdown_ctx = Arc::clone(ctx);
+    crate::sql::spawn_blocking_in_context(ctx, move || {
         local_workers.stop_all();
-        crate::platform::reconcile_shutdown();
+        crate::platform::reconcile_shutdown(&shutdown_ctx);
     })
     .await
     .map_err(|e| CliError::internal(format!("Local Flock worker shutdown failed: {e}")))?;

@@ -23,13 +23,10 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    pub(crate) fn now() -> Self {
+    pub(crate) fn now(ctx: &goose_ir::GlobalContext) -> Self {
         Self {
             monotonic_ns: monotonic_ns(),
-            unix_ns: goose_ir::GlobalContext::current()
-                .now_unix_nanos()
-                .try_into()
-                .unwrap_or_default(),
+            unix_ns: ctx.now_unix_nanos().try_into().unwrap_or_default(),
         }
     }
 }

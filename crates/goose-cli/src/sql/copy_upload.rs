@@ -321,6 +321,7 @@ pub(super) fn upload_commit_idempotency_key(
 }
 
 pub(super) fn parse_inputs(
+    ctx: &goose_ir::GlobalContext,
     raw: &[String],
     remote: bool,
     allow_dir_inputs: bool,
@@ -339,7 +340,7 @@ pub(super) fn parse_inputs(
             || std::path::Path::new(id_str).is_file()
             || (allow_dir_inputs && std::path::Path::new(id_str).is_dir());
         let id_str = if remote && !local && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
-            crate::job_ref::lookup(id_str)?.job_id
+            crate::job_ref::lookup(ctx, id_str)?.job_id
         } else {
             id_str.to_owned()
         };

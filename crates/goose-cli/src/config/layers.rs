@@ -24,7 +24,7 @@ use toml::Value;
 
 use crate::cli::ConfigFiles;
 use crate::config::ServerConfigFile;
-use crate::config::non_empty_env;
+use crate::config::non_empty_env_in;
 use crate::config::resolve_config_path;
 use crate::error::CliError;
 
@@ -55,24 +55,25 @@ impl Settings {
             .copied()
     }
 
-    pub fn load(flags: &ConfigFiles, server: bool) -> exn::Result<Self, CliError> {
+    pub fn load_in(
+        ctx: &GlobalContext,
+        flags: &ConfigFiles,
+        server: bool,
+    ) -> exn::Result<Self, CliError> {
         let mut paths = Vec::new();
         let disabled = flags.no_config
             || crate::config::parse_bool_env(
+                ctx,
                 "GOOSE_NO_CONFIG",
                 false,
                 "GOOSE_NO_CONFIG must be 0, 1, false or true",
             )?
             .unwrap_or(false);
         if !disabled {
-            let user = non_empty_env("XDG_CONFIG_HOME")
+            let user = non_empty_env_in(ctx, "XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-                .or_else(|| {
-                    GlobalContext::current()
-                        .home_dir()
-                        .map(|p| p.join(".config"))
-                });
+                .or_else(|| ctx.home_dir().map(|p| p.join(".config")));
             if let Some(user) = user {
                 paths.push((Layer::User, user.join("goose/goose.toml")));
             }
@@ -82,23 +83,26 @@ impl Settings {
             .clone()
             .or_else(|| {
                 server
-                    .then(|| non_empty_env("GOOSE_SERVER_CONFIG"))
+                    .then(|| non_empty_env_in(ctx, "GOOSE_SERVER_CONFIG"))
                     .flatten()
                     .map(PathBuf::from)
             })
-            .or_else(|| non_empty_env("GOOSE_CONFIG").map(PathBuf::from));
+            .or_else(|| non_empty_env_in(ctx, "GOOSE_CONFIG").map(PathBuf::from));
         if let Some(path) = explicit {
             paths.push((Layer::Explicit, path));
         }
-        Self::from_paths(paths)
+        Self::from_paths(ctx, paths)
     }
 
-    pub fn from_paths(paths: Vec<(Layer, PathBuf)>) -> exn::Result<Self, CliError> {
+    pub fn from_paths(
+        ctx: &GlobalContext,
+        paths: Vec<(Layer, PathBuf)>,
+    ) -> exn::Result<Self, CliError> {
         let mut merged = BTreeMap::<String, Table>::new();
         let mut auth_locations = BTreeMap::new();
         let mut sources = BTreeMap::new();
         for (layer, path) in paths {
-            let text = match GlobalContext::current().read_host_to_string(&path) {
+            let text = match ctx.read_host_to_string(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && layer != Layer::Explicit => {
                     continue;
@@ -129,17 +133,17 @@ impl Settings {
                         ))
                         || (section == "client" && name == "history_file")
                     {
-                        qualify(value, base)?;
+                        qualify(ctx, value, base)?;
                     } else if section == "auth" && name == "cluster_token_files" {
                         let files = value.as_array_mut().ok_or_else(|| {
                             CliError::invalid_arg("Expected cluster token file paths")
                         })?;
                         for path in files {
-                            qualify(path, base)?;
+                            qualify(ctx, path, base)?;
                         }
                     } else if section == "connection" {
                         if let Some(file) = value.get_mut("token_file") {
-                            qualify(file, base)?;
+                            qualify(ctx, file, base)?;
                         }
                     } else if matches!(section.as_str(), "client" | "server")
                         && name == "workspace"
@@ -197,12 +201,12 @@ impl Settings {
     }
 }
 
-fn qualify(value: &mut Value, base: &Path) -> exn::Result<(), CliError> {
+fn qualify(ctx: &GlobalContext, value: &mut Value, base: &Path) -> exn::Result<(), CliError> {
     let path = value
         .as_str()
         .ok_or_else(|| CliError::invalid_arg("Expected a file path"))?;
     *value = Value::String(
-        resolve_config_path(Path::new(path), base)?
+        resolve_config_path(ctx, Path::new(path), base)?
             .to_string_lossy()
             .into_owned(),
     );

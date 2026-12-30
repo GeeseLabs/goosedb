@@ -57,10 +57,15 @@ fn render_text(app: &mut WorkbenchApp, width: u16, height: u16) -> String {
 }
 
 fn sample_app() -> (WorkbenchApp, Arc<LocalSql>) {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
+    sample_app_in(&ctx)
+}
+
+fn sample_app_in(ctx: &Arc<goose_ir::GlobalContext>) -> (WorkbenchApp, Arc<LocalSql>) {
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut settings = ReplSettings::new(ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let app = WorkbenchApp::new(
         "local:memory/default".to_owned(),
@@ -321,7 +326,8 @@ fn catalog_drawer_filters_and_previews_into_repl_stream() {
             vec!["order_id".to_owned(), "amount".to_owned()],
         )],
     );
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut app = WorkbenchApp::new(
         "local:memory/default".to_owned(),
@@ -449,9 +455,10 @@ fn terminal_theme_auto_detection_parses_osc11_and_colorfgbg() {
     assert_eq!(parse_colorfgbg("15;default;0"), Some(ThemeKind::StudioDark));
     assert_eq!(parse_colorfgbg("invalid"), None);
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let local = LocalSql::new(&ctx, &db).unwrap();
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut light_app = WorkbenchApp::with_theme(
         "local:memory/default".to_owned(),
@@ -2239,10 +2246,11 @@ fn tui_startup_explore_dir_focuses_local_files_and_ignores_empty_dirs() {
     std::fs::create_dir_all(&empty_dir).unwrap();
     std::fs::write(dir.join("orders.csv"), "id,region\n1,US\n2,EU\n").unwrap();
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
 
     // Directory with loose data files opens Catalog focused on local file -> Enter previews.
@@ -2528,8 +2536,7 @@ fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
     // 1. Unset GOOSE_AI_CMD prints concise setup hint with zero error and zero backend requests.
     let unset_ctx = goose_ir::GlobalContext::isolated().build();
     {
-        let _guard = unset_ctx.enter();
-        let (mut app, _) = sample_app();
+        let (mut app, _) = sample_app_in(&unset_ctx);
         let _ = app.take_pending_scrollback(120);
         app.editor.set_text("? top 5 nations");
         app.handle_key(key(KeyCode::Enter), 10);
@@ -2588,8 +2595,7 @@ fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
         .env("GOOSE_AI_CMD", "mock-ai-helper")
         .build();
     {
-        let _guard = set_ctx.enter();
-        let (mut app, _) = sample_app();
+        let (mut app, _) = sample_app_in(&set_ctx);
         app.editor.set_text("? count nations");
         app.handle_key(key(KeyCode::Enter), 20);
         assert!(app.editor.is_empty());
@@ -2671,10 +2677,11 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
         .unwrap();
     }
 
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
 
     // 1. Default hidden catalog must NEVER scan the working directory at startup or on DDL catalog
@@ -2802,7 +2809,7 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
         "local".to_owned(),
         vec!["sample".to_owned()],
         snapshot.clone(),
-        ReplSettings::new(OutputFormat::Table, false, false, true),
+        ReplSettings::new(&ctx, OutputFormat::Table, false, false, true),
         Some(&small_dir),
     );
     cd_app.editor.set_text(&format!(".cd {}", dir_b.display()));
@@ -3046,14 +3053,15 @@ fn tui_perf_export_handles_one_shot_arming_immediate_post_query_export_and_error
 
 #[test]
 fn inline_tui_honors_configured_max_rows_without_20_row_cap() {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let cancel = AtomicBool::new(false);
     let sql = "SELECT i AS n FROM range(35) t(i)";
     let out = Arc::new(local.execute(sql, false, &cancel).unwrap());
 
     let run_with_max_rows = |override_max_rows: Option<usize>| -> String {
-        let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+        let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
         settings.editor.history_file = None;
         let mut app = WorkbenchApp::new(
             "local:memory/default".to_owned(),

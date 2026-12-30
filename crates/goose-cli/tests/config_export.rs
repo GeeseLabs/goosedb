@@ -68,7 +68,8 @@ tenant = "default"
     )
     .unwrap();
 
-    let file = ServerConfigFile::load_from_path(&cfg_path).unwrap();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let file = ServerConfigFile::load_from_path(&host, &cfg_path).unwrap();
     let exported_toml =
         export::render_redacted_config(&file, export::ConfigExportFormat::Toml).unwrap();
     for forbidden in [
@@ -150,10 +151,13 @@ tenant = "default"
     .unwrap();
     let overlay_path = dir.join("user_config.toml");
     std::fs::write(&overlay_path, &client_toml).unwrap();
-    let layered = api::config::layers::Settings::from_paths(vec![
-        (api::config::layers::Layer::User, overlay_path),
-        (api::config::layers::Layer::Explicit, explicit_srv),
-    ])
+    let layered = api::config::layers::Settings::from_paths(
+        &host,
+        vec![
+            (api::config::layers::Layer::User, overlay_path),
+            (api::config::layers::Layer::Explicit, explicit_srv),
+        ],
+    )
     .unwrap();
     assert_eq!(
         layered.file.server.grants,
@@ -170,7 +174,8 @@ fn repl_dot_config_export_writes_round_trippable_toml_and_json() {
     let out_toml = dir.join("exported.toml");
     let out_json = dir.join("exported.json");
 
-    let mut settings = ReplSettings::new(OutputFormat::Markdown, false, false, false);
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Markdown, false, false, false);
     settings.render.show_types = false;
 
     let script = format!(

@@ -68,7 +68,7 @@ pub(crate) fn check_value(value: &Value) -> io::Result<()> {
     }
 }
 
-pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn local_path(host: &GlobalContext, path: &Path) -> io::Result<PathBuf> {
     if path.file_name().is_none()
         || path.components().any(|c| c == Component::ParentDir)
         || path.to_string_lossy().contains("://")
@@ -78,7 +78,6 @@ pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
             "Expected a local path without parent traversal",
         ));
     }
-    let host = GlobalContext::current();
     // Strip a trailing slash or dot so metadata checks the final link itself.
     let dest: PathBuf = host.absolute_path(path)?.components().collect();
     let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -133,8 +132,8 @@ fn system_alias(_link: &Path) -> bool {
     false
 }
 
-fn validate_dest(path: &Path) -> io::Result<PathBuf> {
-    let dest = local_path(path)?;
+fn validate_dest(ctx: &GlobalContext, path: &Path) -> io::Result<PathBuf> {
+    let dest = local_path(ctx, path)?;
     match fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dest),
         Err(e) => Err(e),
@@ -185,8 +184,8 @@ pub(crate) fn bind(script: &str, params: &[String]) -> exn::Result<String, CliEr
     goose_control::jobs::bind_params(script, &values).map_err(CliError::from_control)
 }
 
-pub(crate) fn prepare(dir: &Path) -> io::Result<PathBuf> {
-    let dir = local_path(dir)?;
+pub(crate) fn prepare(ctx: &GlobalContext, dir: &Path) -> io::Result<PathBuf> {
+    let dir = local_path(ctx, dir)?;
     if !dir.try_exists()? {
         crate::platform::create_private_dir(&dir, false)?;
     }
@@ -202,6 +201,7 @@ pub(crate) fn prepare(dir: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn add_inputs(
+    ctx: &GlobalContext,
     spec: &mut WorkspaceSpec,
     inputs: crate::sql::InputBindings,
     scratch: Option<&Path>,
@@ -244,8 +244,8 @@ pub(crate) fn add_inputs(
                 ));
             }
         };
-        let path =
-            local_path(&path).map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
+        let path = local_path(ctx, &path)
+            .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let name = path
             .to_str()
             .filter(|name| !goose_io::contains_glob(name) && path.is_file())
@@ -272,11 +272,11 @@ pub(crate) fn check_result(sql: &str, result: &QueryOutput) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn save(dir: &Path, result: &QueryOutput) -> io::Result<()> {
+pub(crate) fn save(ctx: &GlobalContext, dir: &Path, result: &QueryOutput) -> io::Result<()> {
     if !goose_control::jobs::is_valid_job_id(&result.query_id) {
         return Err(io::Error::other("Invalid query ID"));
     }
-    let dest = validate_dest(&dir.join(format!("{}.goose", result.query_id)))?;
+    let dest = validate_dest(ctx, &dir.join(format!("{}.goose", result.query_id)))?;
     let stage = staging_dir(dir, ".draft-")?;
     let file = stage.path().join("result.goose");
     goose_io::write_goose_file(

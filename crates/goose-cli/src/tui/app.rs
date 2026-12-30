@@ -275,6 +275,10 @@ struct QueryOutputRecord {
 }
 
 impl WorkbenchApp {
+    pub(crate) fn ctx(&self) -> &Arc<goose_ir::GlobalContext> {
+        self.session.settings.ctx()
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn new(
         connection_label: String,
@@ -284,7 +288,7 @@ impl WorkbenchApp {
         settings: ReplSettings,
         cwd: Option<&std::path::Path>,
     ) -> Self {
-        let color = settings.editor.color && crate::repl::color_enabled();
+        let color = settings.editor.color && crate::repl::color_enabled(settings.ctx());
         let theme_kind = if color {
             ThemeKind::StudioDark
         } else {
@@ -312,7 +316,7 @@ impl WorkbenchApp {
     ) -> Self {
         let history_path = settings.editor.history_file.clone();
         let history_size = settings.editor.history_size;
-        let color = settings.editor.color && crate::repl::color_enabled();
+        let color = settings.editor.color && crate::repl::color_enabled(settings.ctx());
         let theme_kind = if color { theme_kind } else { ThemeKind::Mono };
         let mut history = ReplHistory::with_limit(history_size);
         let mut transcript = Transcript::new(
@@ -425,11 +429,12 @@ impl WorkbenchApp {
     }
 
     pub(crate) fn theme(&self) -> Theme {
-        let effective = if self.session.settings.editor.color && crate::repl::color_enabled() {
-            self.theme_kind
-        } else {
-            ThemeKind::Mono
-        };
+        let effective =
+            if self.session.settings.editor.color && crate::repl::color_enabled(self.ctx()) {
+                self.theme_kind
+            } else {
+                ThemeKind::Mono
+            };
         Theme::from_kind(effective)
     }
 

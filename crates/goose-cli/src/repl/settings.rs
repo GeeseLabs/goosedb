@@ -191,7 +191,7 @@ pub(crate) fn apply_setting(
                     "history_file requires an interactive terminal and a path"
                 ));
             }
-            let path = std::path::absolute(expand_path(value))
+            let path = std::path::absolute(expand_path(settings.ctx(), value))
                 .map_err(|err| CliError::invalid_arg(format!("Invalid history path: {err}")))?;
             return Ok(SettingMutation::HistoryFile(path));
         }
@@ -311,7 +311,7 @@ pub fn dispatch_repl_config(
     }
     let rendered = render_repl_config(settings, format)?;
     if let Some(raw_path) = path_arg {
-        let dest = expand_path(&raw_path);
+        let dest = expand_path(settings.ctx(), &raw_path);
         write_exported_file(&dest, &rendered)?;
         Ok(format!("Exported configuration to {}\n", dest.display()))
     } else {

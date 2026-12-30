@@ -91,7 +91,7 @@ impl Snapshot {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn read() -> Self {
+    pub(crate) fn read(_ctx: &goose_ir::GlobalContext) -> Self {
         Self::default()
     }
 }
@@ -138,17 +138,13 @@ pub(crate) mod linux {
         }
     }
 
-    fn threads() -> Option<BTreeMap<u64, Thread>> {
+    fn threads(ctx: &GlobalContext) -> Option<BTreeMap<u64, Thread>> {
         let mut collected = BTreeMap::new();
         for entry in std::fs::read_dir("/proc/self/task").ok()? {
             let entry = entry.ok()?;
             let tid = entry.file_name().to_str()?.parse().ok()?;
             let dir = entry.path();
-            let read = |name: &str| {
-                GlobalContext::current()
-                    .read_host_to_string(dir.join(name))
-                    .unwrap_or_default()
-            };
+            let read = |name: &str| ctx.read_host_to_string(dir.join(name)).unwrap_or_default();
             collected.insert(
                 tid,
                 thread(&read("stat"), &read("status"), &read("schedstat")),
@@ -192,15 +188,15 @@ pub(crate) mod linux {
     }
 
     impl Snapshot {
-        pub(crate) fn read() -> Self {
-            let read = |path: &str| GlobalContext::current().read_host_to_string(path).ok();
+        pub(crate) fn read(ctx: &GlobalContext) -> Self {
+            let read = |path: &str| ctx.read_host_to_string(path).ok();
             let steal_ticks = read("/proc/self/status")
                 .zip(read("/proc/stat"))
                 .and_then(|(status, stat)| steal(&status, &stat));
             // SAFETY: sysconf reads a process configuration value without pointers.
             let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
             Self {
-                threads: threads(),
+                threads: threads(ctx),
                 steal_ticks,
                 ticks_per_second: u64::try_from(hz).ok().filter(|v| *v > 0),
             }

@@ -23,10 +23,8 @@ fn nested_pool_work_inherits_only_the_submitting_operator() {
 
     // The CLI recorder and scheduler observer live for one process.
     const CHILD: &str = "GOOSE_TEST_PARALLEL_PROFILE";
-    if goose_ir::GlobalContext::current()
-        .env_var_os(CHILD)
-        .is_none()
-    {
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
+    if ctx.env_var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -38,7 +36,7 @@ fn nested_pool_work_inherits_only_the_submitting_operator() {
         assert!(status.success());
         return;
     }
-    start().unwrap();
+    start(&ctx).unwrap();
     let pool = MorselThreadPool::global();
     {
         let _build = timeline::enter(|| Activity::Compute {

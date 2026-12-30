@@ -25,17 +25,21 @@ fn dot_commands_match_without_regard_to_case() {
         posture.clone(),
     )
     .unwrap();
+    let host = goose_ir::GlobalContext::isolated().build();
     let baseline = WorkspaceSpec::default();
     let run = |command: &str| {
         let mut layers = SessionSettings::default();
         let mut out = Vec::new();
         let mut applied = false;
         let handled = edit(
+            &host,
             command,
-            &current,
-            &baseline,
-            &mut layers,
-            posture.clone(),
+            WorkspaceEditState {
+                current: &current,
+                baseline: &baseline,
+                layers: &mut layers,
+                posture: posture.clone(),
+            },
             &mut out,
             |_| {
                 applied = true;
@@ -85,17 +89,21 @@ secret_access_key={literal="fixture-key"}"#,
         .build();
     let _guard = host.enter();
     let uri = "s3://config/workspaces/production";
-    let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost).unwrap();
+    let credentials = remote_script_credentials(&host, uri, WorkspacePosture::TrustedHost).unwrap();
     assert_eq!(
         credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
         "fixture-id"
     );
     assert!(
-        remote_script_credentials("s3://other/workspaces/file", WorkspacePosture::TrustedHost)
-            .is_err()
+        remote_script_credentials(
+            &host,
+            "s3://other/workspaces/file",
+            WorkspacePosture::TrustedHost
+        )
+        .is_err()
     );
     assert!(
-        remote_script_credentials(uri, WorkspacePosture::RemoteUntrusted)
+        remote_script_credentials(&host, uri, WorkspacePosture::RemoteUntrusted)
             .unwrap()
             .for_location_now(uri)
             .is_none()
@@ -134,9 +142,14 @@ read_only = false
             .host_file(loc, content)
             .build();
         let _guard = host.enter();
-        let spec = load_with_profile(Some(loc), Some("prod"), WorkspacePosture::TrustedHost)
-            .await
-            .unwrap();
+        let spec = load_with_profile(
+            &host,
+            Some(loc),
+            Some("prod"),
+            WorkspacePosture::TrustedHost,
+        )
+        .await
+        .unwrap();
         assert_eq!(curated_uri(&spec), "s3://lakehouse/curated");
     }
 
@@ -146,24 +159,28 @@ read_only = false
         .host_file(loc, content)
         .build();
     let _guard = host.enter();
-    let env_spec = load_with_profile(Some(loc), None, WorkspacePosture::TrustedHost)
+    let env_spec = load_with_profile(&host, Some(loc), None, WorkspacePosture::TrustedHost)
         .await
         .unwrap();
     assert_eq!(curated_uri(&env_spec), "s3://lakehouse/curated");
 
-    let override_spec =
-        load_with_profile(Some(loc), Some("staging"), WorkspacePosture::TrustedHost)
-            .await
-            .unwrap();
+    let override_spec = load_with_profile(
+        &host,
+        Some(loc),
+        Some("staging"),
+        WorkspacePosture::TrustedHost,
+    )
+    .await
+    .unwrap();
     assert_eq!(curated_uri(&override_spec), "s3://staging/curated");
 
     // GOOSE_PROFILE without a workspace succeeds (e.g., --no-workspace), whereas an explicit
     // --profile flag without a workspace fails closed.
-    let empty = load_with_profile(None, None, WorkspacePosture::TrustedHost)
+    let empty = load_with_profile(&host, None, None, WorkspacePosture::TrustedHost)
         .await
         .unwrap();
     assert!(empty.catalogs.is_empty());
-    let err = load_with_profile(None, Some("prod"), WorkspacePosture::TrustedHost)
+    let err = load_with_profile(&host, None, Some("prod"), WorkspacePosture::TrustedHost)
         .await
         .unwrap_err();
     assert!(
@@ -175,6 +192,7 @@ read_only = false
 
 #[test]
 fn writable_default_routes_create_view_to_sql() {
+    let host = goose_ir::GlobalContext::isolated().build();
     let posture = WorkspacePosture::TrustedHost;
     let current = parse_text(
         "[defaults]\ncatalog = 'lake.default'\n[catalogs.lake]\ntype = 'iceberg'\nuri = './warehouse'\nread_only = false",
@@ -182,11 +200,14 @@ fn writable_default_routes_create_view_to_sql() {
     ).unwrap();
     assert!(
         !edit(
+            &host,
             "CREATE VIEW v AS SELECT 1 AS i",
-            &current,
-            &current,
-            &mut SessionSettings::default(),
-            posture.clone(),
+            WorkspaceEditState {
+                current: &current,
+                baseline: &current,
+                layers: &mut SessionSettings::default(),
+                posture: posture.clone(),
+            },
             &mut Vec::new(),
             |_| panic!("catalog view became a session view"),
         )
@@ -201,11 +222,14 @@ fn writable_default_routes_create_view_to_sql() {
     let mut saved = false;
     assert!(
         edit(
+            &host,
             "CREATE VIEW v AS SELECT 1 AS i",
-            &directory,
-            &directory,
-            &mut SessionSettings::default(),
-            posture,
+            WorkspaceEditState {
+                current: &directory,
+                baseline: &directory,
+                layers: &mut SessionSettings::default(),
+                posture,
+            },
             &mut Vec::new(),
             |spec| {
                 saved = spec.views.contains_key("v");
@@ -228,16 +252,20 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
             description: None,
         },
     );
+    let host = goose_ir::GlobalContext::isolated().build();
     let baseline = WorkspaceSpec::default();
     let mut layers = SessionSettings::default();
     let mut out = Vec::new();
     let mut saved = None;
     let handled = edit(
+        &host,
         "DROP VIEW IF EXISTS existing",
-        &current,
-        &baseline,
-        &mut layers,
-        posture.clone(),
+        WorkspaceEditState {
+            current: &current,
+            baseline: &baseline,
+            layers: &mut layers,
+            posture: posture.clone(),
+        },
         &mut out,
         |next| {
             saved = Some(next);
@@ -250,11 +278,14 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
 
     let mut applied = false;
     let handled_missing = edit(
+        &host,
         "DROP VIEW IF EXISTS nonexistent_v",
-        &current,
-        &baseline,
-        &mut layers,
-        posture,
+        WorkspaceEditState {
+            current: &current,
+            baseline: &baseline,
+            layers: &mut layers,
+            posture,
+        },
         &mut out,
         |_| {
             applied = true;
@@ -273,10 +304,10 @@ fn location_honors_fallback_precedence() {
     let host = goose_ir::GlobalContext::isolated()
         .env("GOOSE_WORKSPACE", "/env/Goosefile.toml")
         .build();
-    let _guard = host.enter();
 
     assert_eq!(
         location(
+            &host,
             Some("/flag.toml".into()),
             Some("/cfg.toml".into()),
             Fallback::Nothing,
@@ -286,24 +317,34 @@ fn location_honors_fallback_precedence() {
         Some("/flag.toml")
     );
     assert_eq!(
-        location(None, Some("/cfg.toml".into()), Fallback::Nothing).unwrap(),
+        location(&host, None, Some("/cfg.toml".into()), Fallback::Nothing).unwrap(),
         None
     );
     assert_eq!(
-        location(None, Some("/cfg.toml".into()), Fallback::Configured)
+        location(&host, None, Some("/cfg.toml".into()), Fallback::Configured)
             .unwrap()
             .as_deref(),
         Some("/env/Goosefile.toml")
     );
 
     let no_env = goose_ir::GlobalContext::isolated().build();
-    let _guard = no_env.enter();
     assert_eq!(
-        location(None, Some("/cfg.toml".into()), Fallback::Configured)
-            .unwrap()
-            .as_deref(),
+        location(
+            &no_env,
+            None,
+            Some("/cfg.toml".into()),
+            Fallback::Configured
+        )
+        .unwrap()
+        .as_deref(),
         Some("/cfg.toml")
     );
-    assert_eq!(location(None, None, Fallback::Configured).unwrap(), None);
-    assert_eq!(location(None, None, Fallback::Nothing).unwrap(), None);
+    assert_eq!(
+        location(&no_env, None, None, Fallback::Configured).unwrap(),
+        None
+    );
+    assert_eq!(
+        location(&no_env, None, None, Fallback::Nothing).unwrap(),
+        None
+    );
 }

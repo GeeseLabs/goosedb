@@ -27,11 +27,13 @@ use crate::execution_log::ConsoleLog;
 use crate::platform::resolve_string;
 
 pub(crate) fn cluster_tokens(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     auth: &config::AuthSection,
     console: ConsoleLog,
 ) -> exn::Result<ClusterTokens, CliError> {
     let tokens = config::cluster_credentials_with_console(
+        ctx,
         args.cluster_token_file.as_deref(),
         auth,
         console,
@@ -50,6 +52,7 @@ pub(crate) struct ServerAuth {
 }
 
 pub(crate) fn server_auth(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     auth: &config::AuthSection,
     has_bearer_token: bool,
@@ -62,10 +65,10 @@ pub(crate) fn server_auth(
     use goose_io::auth::Principal;
     use goose_io::auth::StaticTokens;
 
-    let string = |name, value: &Option<String>| resolve_string(None, name, value.as_deref());
-    let insecure = config::insecure_no_auth(args.insecure_no_auth)?;
-    let env_key = config::non_empty_env("GOOSE_HMAC_SECRET");
-    let env_file = config::non_empty_env("GOOSE_HMAC_SECRET_FILE").map(PathBuf::from);
+    let string = |name, value: &Option<String>| resolve_string(ctx, None, name, value.as_deref());
+    let insecure = config::insecure_no_auth(ctx, args.insecure_no_auth)?;
+    let env_key = config::non_empty_env_in(ctx, "GOOSE_HMAC_SECRET");
+    let env_file = config::non_empty_env_in(ctx, "GOOSE_HMAC_SECRET_FILE").map(PathBuf::from);
     let (hmac_secret, hmac_file) = if env_key.is_some() || env_file.is_some() {
         (env_key, env_file)
     } else {
@@ -121,7 +124,7 @@ pub(crate) fn server_auth(
     let authenticator = if hmac_mode {
         let secret = match (hmac_secret, hmac_file) {
             (Some(secret), None) => secret,
-            (None, Some(file)) => config::read_token_with_console(&file, console)?,
+            (None, Some(file)) => config::read_token_with_console(ctx, &file, console)?,
             _ => {
                 return Err(CliError::invalid_arg(
                     "Configure one of hmac_secret or hmac_secret_file",

@@ -23,8 +23,19 @@ fn render(
     rows: &HumanRows<'_>,
     options: impl FnOnce(&mut RenderOptions),
 ) -> String {
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    render_in(&ctx, format, columns, rows, options)
+}
+
+fn render_in(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    format: OutputFormat,
+    columns: &[OutputColumn],
+    rows: &HumanRows<'_>,
+    options: impl FnOnce(&mut RenderOptions),
+) -> String {
     let mut out = Vec::new();
-    let mut settings = RenderOptions::new(format);
+    let mut settings = RenderOptions::new(ctx, format);
     options(&mut settings);
     render_human(&mut out, columns, rows, &settings, Some(1.84)).unwrap();
     String::from_utf8(out).unwrap()
@@ -77,8 +88,7 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
         }
     }
     let enabled = goose_ir::GlobalContext::isolated().build();
-    let _global = enabled.enter();
-    let grid = render(OutputFormat::Table, &columns, &rows, |opts| {
+    let grid = render_in(&enabled, OutputFormat::Table, &columns, &rows, |opts| {
         opts.terminal = true;
         opts.max_width = 80;
     });
@@ -88,13 +98,11 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
     let empty_no_color = goose_ir::GlobalContext::isolated()
         .env("NO_COLOR", "")
         .build();
-    let _global = empty_no_color.enter();
-    assert!(api::repl::color_enabled());
+    assert!(api::repl::color_enabled(&empty_no_color));
     let no_color = goose_ir::GlobalContext::isolated()
         .env("NO_COLOR", "1")
         .build();
-    let _global = no_color.enter();
-    let plain = render(OutputFormat::Table, &columns, &rows, |opts| {
+    let plain = render_in(&no_color, OutputFormat::Table, &columns, &rows, |opts| {
         opts.terminal = true
     });
     assert!(!plain.contains('\x1b'));

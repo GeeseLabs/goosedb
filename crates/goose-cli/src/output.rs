@@ -79,6 +79,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 
 #[derive(Clone)]
 pub struct RenderOptions {
+    pub(crate) ctx: std::sync::Arc<goose_ir::GlobalContext>,
     pub(crate) no_sql: bool,
     pub(crate) drafts: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
@@ -160,7 +161,7 @@ impl RenderOptions {
         if let Some(error) = refusal {
             writeln!(err_out, "warning: scratch result skipped: {error}")?;
         } else if let Some(dir) = drafts {
-            crate::drilldown::save(dir, result)?;
+            crate::drilldown::save(&self.ctx, dir, result)?;
             if !self.agent_mode {
                 writeln!(err_out, "scratch: {}.goose", result.query_id)?;
             }
@@ -176,8 +177,9 @@ impl RenderOptions {
         Ok(exported_profile)
     }
 
-    pub fn new(format: OutputFormat) -> Self {
+    pub fn new(ctx: &std::sync::Arc<goose_ir::GlobalContext>, format: OutputFormat) -> Self {
         Self {
+            ctx: std::sync::Arc::clone(ctx),
             drafts: None,
             profile_export: None,
             no_sql: false,
@@ -227,7 +229,12 @@ pub(crate) fn stderr_line(
     Ok(())
 }
 
-pub(crate) fn tty_columns(tty: bool, stderr: bool, fallback: usize) -> usize {
+pub(crate) fn tty_columns(
+    ctx: &goose_ir::GlobalContext,
+    tty: bool,
+    stderr: bool,
+    fallback: usize,
+) -> usize {
     #[cfg(not(unix))]
     let _ = (tty, stderr);
     #[cfg(unix)]
@@ -255,8 +262,7 @@ pub(crate) fn tty_columns(tty: bool, stderr: bool, fallback: usize) -> usize {
             return usize::from(size.ws_col);
         }
     }
-    goose_ir::GlobalContext::current()
-        .env_var("COLUMNS")
+    ctx.env_var("COLUMNS")
         .and_then(|width| width.parse::<usize>().ok())
         .filter(|width| *width > 0)
         .unwrap_or(fallback)

@@ -37,8 +37,15 @@ impl logforth::Layout for DaemonLayout {
     }
 }
 
-#[derive(Debug)]
-struct JsonLogLayout;
+struct JsonLogLayout {
+    ctx: std::sync::Arc<goose_ir::GlobalContext>,
+}
+
+impl std::fmt::Debug for JsonLogLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonLogLayout").finish()
+    }
+}
 
 pub fn format_log_record_json(
     level: &str,
@@ -58,9 +65,8 @@ pub fn format_log_record_json(
     .unwrap_or_else(|_| message.as_bytes().to_vec())
 }
 
-fn now_ms() -> u64 {
-    goose_ir::GlobalContext::current()
-        .now_system_time()
+fn now_ms(ctx: &goose_ir::GlobalContext) -> u64 {
+    ctx.now_system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
@@ -77,7 +83,7 @@ impl logforth::Layout for JsonLogLayout {
             &level_str,
             record.target(),
             &record.payload().to_string(),
-            now_ms(),
+            now_ms(&self.ctx),
         ))
     }
 }
@@ -113,20 +119,20 @@ fn to_logforth_level(level: LogLevelArg) -> logforth::record::Level {
 }
 
 pub fn resolve_log_config(
+    ctx: &goose_ir::GlobalContext,
     level: Option<LogLevelArg>,
     format: Option<LogFormatArg>,
 ) -> exn::Result<(Option<LogLevelArg>, LogFormatArg), CliError> {
-    let host = goose_ir::GlobalContext::current();
     let resolved_level = match level {
         Some(lvl) => Some(lvl),
-        None => match host.env_var("GOOSE_LOG_LEVEL") {
+        None => match ctx.env_var("GOOSE_LOG_LEVEL") {
             Some(raw) if !raw.trim().is_empty() => Some(LogLevelArg::parse_env(&raw)?),
             _ => None,
         },
     };
     let resolved_format = match format {
         Some(fmt) => fmt,
-        None => match host.env_var("GOOSE_LOG_FORMAT") {
+        None => match ctx.env_var("GOOSE_LOG_FORMAT") {
             Some(raw) if !raw.trim().is_empty() => LogFormatArg::parse_env(&raw)?,
             _ => LogFormatArg::Text,
         },
@@ -170,13 +176,19 @@ impl ConsoleLog {
 
     /// Tells the operator about a lifecycle change, as a JSON log object when `--log-format json`
     /// is active and as a plain line on stderr otherwise.
-    pub(crate) fn notice(self, level: log::Level, text: std::fmt::Arguments<'_>) {
+    pub(crate) fn notice(
+        self,
+        ctx: &goose_ir::GlobalContext,
+        level: log::Level,
+        text: std::fmt::Arguments<'_>,
+    ) {
         if !self.admits_level(level) {
             return;
         }
         if self.is_json() {
             let message = text.to_string();
-            let line = format_log_record_json(level.as_str(), module_path!(), &message, now_ms());
+            let line =
+                format_log_record_json(level.as_str(), module_path!(), &message, now_ms(ctx));
             let _ = crate::output::stderr_line(format_args!("{}", String::from_utf8_lossy(&line)));
         } else {
             let _ = crate::output::stderr_line(text);
@@ -184,9 +196,9 @@ impl ConsoleLog {
     }
 
     /// Prints a line that the operator asked for, whatever the log level.
-    pub(crate) fn answer(self, text: &str) {
+    pub(crate) fn answer(self, ctx: &goose_ir::GlobalContext, text: &str) {
         if self.is_json() {
-            let line = format_log_record_json("INFO", module_path!(), text, now_ms());
+            let line = format_log_record_json("INFO", module_path!(), text, now_ms(ctx));
             let _ = crate::output::stderr_line(format_args!("{}", String::from_utf8_lossy(&line)));
         } else {
             let _ = crate::output::stderr_line(format_args!("{text}"));
@@ -195,11 +207,12 @@ impl ConsoleLog {
 }
 
 pub(crate) fn install(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     level: Option<LogLevelArg>,
     format: Option<LogFormatArg>,
     daemon: bool,
 ) -> exn::Result<ConsoleLog, CliError> {
-    let (level, format) = resolve_log_config(level, format)?;
+    let (level, format) = resolve_log_config(ctx, level, format)?;
     let console = ConsoleLog { format, level };
     let default_spec = if daemon {
         "warn,goose_execution=info"
@@ -209,7 +222,9 @@ pub(crate) fn install(
     match (format, level) {
         (LogFormatArg::Json, Some(lvl)) => {
             let _ = logforth::starter_log::stderr()
-                .layout(JsonLogLayout)
+                .layout(JsonLogLayout {
+                    ctx: std::sync::Arc::clone(ctx),
+                })
                 .filter(ExplicitLevelFilter {
                     min_level: to_logforth_level(lvl),
                 })
@@ -217,7 +232,9 @@ pub(crate) fn install(
         }
         (LogFormatArg::Json, None) => {
             let _ = logforth::starter_log::stderr()
-                .layout(JsonLogLayout)
+                .layout(JsonLogLayout {
+                    ctx: std::sync::Arc::clone(ctx),
+                })
                 .filter(RustLogFilterBuilder::from_default_env_or(default_spec).build())
                 .try_apply();
         }
@@ -343,8 +360,9 @@ fn count_fds() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn start_fd_sampler()
--> std::io::Result<std::sync::mpsc::Sender<std::sync::Weak<std::sync::atomic::AtomicU64>>> {
+fn start_fd_sampler(
+    clock: std::sync::Arc<goose_ir::GlobalContext>,
+) -> std::io::Result<std::sync::mpsc::Sender<std::sync::Weak<std::sync::atomic::AtomicU64>>> {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::RecvTimeoutError;
     use std::sync::mpsc::channel;
@@ -358,7 +376,6 @@ fn start_fd_sampler()
                     let Ok(peak) = receiver.recv() else { return };
                     active.push(peak);
                 }
-                let clock = goose_ir::GlobalContext::current();
                 let until = clock.monotonic_ns().saturating_add(100_000_000);
                 loop {
                     let remaining = until.saturating_sub(clock.monotonic_ns());
@@ -385,13 +402,17 @@ fn start_fd_sampler()
     Ok(sender)
 }
 
-pub(crate) fn observe(worker: String) -> goose_exec::distributed::cluster::FragmentObserver {
+pub(crate) fn observe(
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
+    worker: String,
+) -> goose_exec::distributed::cluster::FragmentObserver {
     use goose_exec::distributed::protocol::WireMessage;
     #[cfg(target_os = "linux")]
-    let samples = start_fd_sampler().ok();
+    let samples = start_fd_sampler(std::sync::Arc::clone(ctx)).ok();
+    let clock = std::sync::Arc::clone(ctx);
     Box::new(move |execution, stage, fragment, attempt| {
         let worker = worker.clone();
-        let clock = goose_ir::GlobalContext::current();
+        let clock = std::sync::Arc::clone(&clock);
         let start_ns = clock.monotonic_ns();
         #[cfg(target_os = "linux")]
         let fd = samples.as_ref().and_then(|sender| {

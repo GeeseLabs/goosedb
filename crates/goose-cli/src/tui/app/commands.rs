@@ -163,15 +163,14 @@ impl WorkbenchApp {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if prompt.is_empty() {
-            self.transcript.push_completed(
-                submitted.to_owned(),
-                TurnBody::Message(ai::usage_or_setup_hint_for(configured)),
-            );
+            let hint = ai::usage_or_setup_hint_for(self.ctx(), configured);
+            self.transcript
+                .push_completed(submitted.to_owned(), TurnBody::Message(hint));
             self.status = StatusKind::Ready;
             self.status_detail = "Ready".to_owned();
             return;
         }
-        if configured.is_none() && ai::configured_ai_cmd().is_none() {
+        if configured.is_none() && ai::configured_ai_cmd(self.ctx()).is_none() {
             self.transcript
                 .push_completed(submitted.to_owned(), TurnBody::Message(ai::setup_hint()));
             self.status = StatusKind::Ready;
@@ -198,7 +197,7 @@ impl WorkbenchApp {
     fn sync_theme_from_settings(&mut self) {
         if !self.session.settings.editor.color {
             self.theme_kind = ThemeKind::Mono;
-        } else if self.theme_kind == ThemeKind::Mono && crate::repl::color_enabled() {
+        } else if self.theme_kind == ThemeKind::Mono && crate::repl::color_enabled(self.ctx()) {
             self.theme_kind = ThemeKind::StudioDark;
         }
     }

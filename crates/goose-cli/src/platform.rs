@@ -76,26 +76,31 @@ pub(crate) fn ignore_hangup() {
 #[cfg(not(unix))]
 pub(crate) fn ignore_hangup() {}
 
-pub(crate) fn default_threads() -> usize {
-    goose_ir::GlobalContext::current().available_parallelism()
+pub(crate) fn default_threads(ctx: &goose_ir::GlobalContext) -> usize {
+    ctx.available_parallelism()
 }
 
-pub fn resolve_threads(cli: Option<usize>, toml: Option<usize>) -> exn::Result<usize, CliError> {
-    resolve_optional_threads(cli, toml).map(|n| n.unwrap_or_else(default_threads))
+pub fn resolve_threads(
+    ctx: &goose_ir::GlobalContext,
+    cli: Option<usize>,
+    toml: Option<usize>,
+) -> exn::Result<usize, CliError> {
+    resolve_optional_threads(ctx, cli, toml).map(|n| n.unwrap_or_else(|| default_threads(ctx)))
 }
 
 pub fn resolve_optional_threads(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<usize>,
     toml: Option<usize>,
 ) -> exn::Result<Option<usize>, CliError> {
-    match resolve_usize(cli, "GOOSE_THREADS", toml)? {
+    match resolve_usize(ctx, cli, "GOOSE_THREADS", toml)? {
         Some(0) => exn::bail!(CliError::invalid_arg("thread count must be at least 1")),
         other => Ok(other),
     }
 }
 
-pub(crate) fn detect_memory_capacity_bytes() -> Option<usize> {
-    goose_ir::GlobalContext::current().memory_capacity_bytes()
+pub(crate) fn detect_memory_capacity_bytes(ctx: &goose_ir::GlobalContext) -> Option<usize> {
+    ctx.memory_capacity_bytes()
 }
 
 pub fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
@@ -104,62 +109,72 @@ pub fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
 }
 
 pub fn resolve_memory_limit_bytes(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<ByteSize>,
     toml: Option<ByteSize>,
     concurrent_slots: usize,
 ) -> exn::Result<Option<usize>, CliError> {
-    Ok(resolve_size(cli, "GOOSE_MEMORY_LIMIT", toml)?
+    Ok(resolve_size(ctx, cli, "GOOSE_MEMORY_LIMIT", toml)?
         .map(ByteSize::as_usize)
         .transpose()?
         .or_else(|| {
-            detect_memory_capacity_bytes()
+            detect_memory_capacity_bytes(ctx)
                 .map(|b| derive_memory_envelope(b).0 / concurrent_slots.max(1))
         }))
 }
 
-pub(crate) fn resolve_scratch_dir(cli: Option<&Path>, toml: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_scratch_dir(
+    ctx: &goose_ir::GlobalContext,
+    cli: Option<&Path>,
+    toml: Option<&Path>,
+) -> Option<PathBuf> {
     cli.map(Path::to_path_buf)
-        .or_else(|| config::non_empty_env("GOOSE_SCRATCH_DIR").map(PathBuf::from))
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_SCRATCH_DIR").map(PathBuf::from))
         .or_else(|| toml.map(Path::to_path_buf))
 }
 
 fn resolve_with<T>(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<T>,
     env_key: &str,
     toml: Option<T>,
-    parse: fn(&str) -> exn::Result<Option<T>, CliError>,
+    parse: fn(&goose_ir::GlobalContext, &str) -> exn::Result<Option<T>, CliError>,
 ) -> exn::Result<Option<T>, CliError> {
     if let Some(v) = cli {
         return Ok(Some(v));
     }
-    Ok(parse(env_key)?.or(toml))
+    Ok(parse(ctx, env_key)?.or(toml))
 }
 
 pub(crate) fn resolve_usize(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<usize>,
     env_key: &str,
     toml: Option<usize>,
 ) -> exn::Result<Option<usize>, CliError> {
-    resolve_with(cli, env_key, toml, config::parse_env_usize)
+    resolve_with(ctx, cli, env_key, toml, config::parse_env_usize)
 }
 
 pub(crate) fn resolve_size(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<ByteSize>,
     env_key: &str,
     toml: Option<ByteSize>,
 ) -> exn::Result<Option<ByteSize>, CliError> {
-    resolve_with(cli, env_key, toml, config::parse_env_size)
+    resolve_with(ctx, cli, env_key, toml, config::parse_env_size)
 }
 
 pub(crate) fn resolve_duration_secs(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<DurationSecs>,
     env_key: &str,
     toml: Option<DurationSecs>,
 ) -> exn::Result<Option<DurationSecs>, CliError> {
-    resolve_with(cli, env_key, toml, config::parse_env_duration_secs)
+    resolve_with(ctx, cli, env_key, toml, config::parse_env_duration_secs)
 }
 
 fn resolve_duration_secs_with_alias(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<DurationSecs>,
     primary_env: &str,
     legacy_env: &str,
@@ -168,17 +183,19 @@ fn resolve_duration_secs_with_alias(
     if let Some(v) = cli {
         return Ok(Some(v));
     }
-    if let Some(v) = config::parse_env_duration_secs(primary_env)? {
+    if let Some(v) = config::parse_env_duration_secs(ctx, primary_env)? {
         return Ok(Some(v));
     }
-    resolve_duration_secs(None, legacy_env, toml)
+    resolve_duration_secs(ctx, None, legacy_env, toml)
 }
 
 pub(crate) fn resolve_default_timeout(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<DurationSecs>,
     toml: Option<DurationSecs>,
 ) -> exn::Result<Option<DurationSecs>, CliError> {
     resolve_duration_secs_with_alias(
+        ctx,
         cli,
         "GOOSE_DEFAULT_TIMEOUT",
         "GOOSE_DEFAULT_TIMEOUT_SECS",
@@ -187,10 +204,12 @@ pub(crate) fn resolve_default_timeout(
 }
 
 pub(crate) fn resolve_drain_timeout(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<DurationSecs>,
     toml: Option<DurationSecs>,
 ) -> exn::Result<std::time::Duration, CliError> {
     Ok(resolve_duration_secs_with_alias(
+        ctx,
         cli,
         "GOOSE_DRAIN_TIMEOUT",
         "GOOSE_DRAIN_TIMEOUT_SECS",
@@ -201,32 +220,41 @@ pub(crate) fn resolve_drain_timeout(
 }
 
 pub(crate) fn resolve_idle_exit(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<DurationSecs>,
     toml: Option<DurationSecs>,
 ) -> exn::Result<Option<std::time::Duration>, CliError> {
     Ok(
-        resolve_duration_secs_with_alias(cli, "GOOSE_IDLE_EXIT", "GOOSE_IDLE_EXIT_SECS", toml)?
-            .map(DurationSecs::as_duration),
+        resolve_duration_secs_with_alias(
+            ctx,
+            cli,
+            "GOOSE_IDLE_EXIT",
+            "GOOSE_IDLE_EXIT_SECS",
+            toml,
+        )?
+        .map(DurationSecs::as_duration),
     )
 }
 
 pub(crate) fn resolve_string(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<&str>,
     env_key: &str,
     toml: Option<&str>,
 ) -> Option<String> {
     cli.map(str::to_owned)
-        .or_else(|| config::non_empty_env(env_key))
+        .or_else(|| config::non_empty_env_in(ctx, env_key))
         .or_else(|| toml.map(str::to_owned))
 }
 
 pub(crate) fn resolve_path(
+    ctx: &goose_ir::GlobalContext,
     cli: Option<&Path>,
     env_key: &str,
     toml: Option<&Path>,
 ) -> Option<PathBuf> {
     cli.map(Path::to_path_buf)
-        .or_else(|| config::non_empty_env(env_key).map(PathBuf::from))
+        .or_else(|| config::non_empty_env_in(ctx, env_key).map(PathBuf::from))
         .or_else(|| toml.map(Path::to_path_buf))
 }
 
@@ -238,21 +266,28 @@ const AUTO_CACHE_DIR: &str = "auto";
 /// 2. An explicit cache directory wins. `auto` stands for detected instance storage.
 /// 3. A scratch directory provides `<scratch>/cache`.
 pub fn resolve_cache_settings(
+    ctx: &goose_ir::GlobalContext,
     cli: &ObjectCacheArgs,
     toml: &config::ExecutionSection,
     scratch_dir: Option<&Path>,
 ) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
     let mut settings = goose_io::caching::CacheSettings::default();
-    if let Some(sz) = resolve_size(cli.cache_disk, "GOOSE_CACHE_DISK", toml.cache_disk)? {
+    if let Some(sz) = resolve_size(ctx, cli.cache_disk, "GOOSE_CACHE_DISK", toml.cache_disk)? {
         settings.cache_disk_bytes = sz.as_u64();
     }
-    if let Some(sz) = resolve_size(cli.cache_memory, "GOOSE_CACHE_MEMORY", toml.cache_memory)? {
+    if let Some(sz) = resolve_size(
+        ctx,
+        cli.cache_memory,
+        "GOOSE_CACHE_MEMORY",
+        toml.cache_memory,
+    )? {
         settings.set_memory_budget(sz.as_usize()?);
     }
     if settings.cache_disk_bytes == 0 {
         return Ok(settings);
     }
     settings.cache_dir = resolve_path(
+        ctx,
         cli.cache_dir.as_deref(),
         "GOOSE_CACHE_DIR",
         toml.cache_dir.as_deref(),
@@ -271,11 +306,12 @@ pub fn resolve_cache_settings(
 /// detected instance storage when nothing names a directory. One-shot commands do not, since
 /// they would compete for the volume with the node they run next to.
 pub fn resolve_node_cache_settings(
+    ctx: &goose_ir::GlobalContext,
     cli: &ObjectCacheArgs,
     toml: &config::ExecutionSection,
     scratch_dir: Option<&Path>,
 ) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
-    let mut settings = resolve_cache_settings(cli, toml, scratch_dir)?;
+    let mut settings = resolve_cache_settings(ctx, cli, toml, scratch_dir)?;
     // A memory-backed scratch directory declines the cache. Do not look elsewhere then.
     if scratch_dir.is_none() {
         settings.detect_cache_dir();
@@ -398,21 +434,29 @@ impl BackgroundReconciler {
 
     /// Spawns a single background reconciliation pass if spill reconciliation is due or pending
     /// upload/shuffle cleanups exist and no pass is currently running.
-    pub(crate) fn maybe_spawn(&self, spill_due: bool, _owner_label: Option<&str>) {
+    pub(crate) fn maybe_spawn(
+        &self,
+        ctx: &goose_ir::GlobalContext,
+        spill_due: bool,
+        _owner_label: Option<&str>,
+    ) {
         if let Some(task) = goose_control::background_reconcile_task(&self.inflight, spill_due) {
-            goose_exec::ExecGlobalContext::current().spawn_background_reconcile(task);
+            ctx.service_or_init(goose_exec::ExecGlobalContext::for_host)
+                .spawn_background_reconcile(task);
         }
     }
 }
 
 /// Synchronously reconciles deferred spill files, aborted uploads, and remote shuffle cleanups
 /// during daemon shutdown.
-pub(crate) fn reconcile_shutdown() {
-    goose_io::IoGlobalContext::current()
-        .spill_governor()
-        .drain_cleanup();
-    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
-    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+pub(crate) fn reconcile_shutdown(ctx: &goose_ir::GlobalContext) {
+    if let Some(io) = ctx.extension::<goose_io::IoGlobalContext>() {
+        io.spill_governor().drain_cleanup();
+        let _ = io.reconcile_aborted_uploads();
+    }
+    if let Some(exec) = ctx.extension::<goose_exec::ExecGlobalContext>() {
+        let _ = exec.reconcile_shuffle_cleanup();
+    }
 }
 
 /// The Goose writer already synced the contents. Only the Unix mode change
@@ -427,6 +471,7 @@ pub(crate) fn set_private_result_permissions(path: &Path) -> std::io::Result<()>
 }
 
 pub(crate) async fn open_cache(
+    ctx: &goose_ir::GlobalContext,
     c: &goose_io::caching::CacheSettings,
     scope: &str,
     console: ConsoleLog,
@@ -451,6 +496,7 @@ pub(crate) async fn open_cache(
             // back to the backing store.
             Err(error) => {
                 console.notice(
+                    ctx,
                     log::Level::Warn,
                     format_args!(
                         "warning: object cache at {} skipped: {}",
@@ -463,6 +509,7 @@ pub(crate) async fn open_cache(
         };
         if c.cache_dir_detected {
             console.notice(
+                ctx,
                 log::Level::Info,
                 format_args!(
                     "Object cache: using instance storage {} (--cache-disk 0 disables it)",
@@ -475,12 +522,19 @@ pub(crate) async fn open_cache(
     Ok(())
 }
 
-pub(crate) async fn close_cache(console: ConsoleLog) -> exn::Result<(), CliError> {
+pub(crate) async fn close_cache(
+    ctx: &goose_ir::GlobalContext,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
     if goose_io::caching::process_cache().is_some() {
         goose_io::caching::close_process_cache()
             .await
             .map_err(CliError::from_io)?;
-        console.notice(log::Level::Info, format_args!("Object cache closed warm."));
+        console.notice(
+            ctx,
+            log::Level::Info,
+            format_args!("Object cache closed warm."),
+        );
     }
     Ok(())
 }

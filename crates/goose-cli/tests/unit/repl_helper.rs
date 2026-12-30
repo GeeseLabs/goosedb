@@ -67,7 +67,16 @@ fn validator_keeps_multiline_sql_until_all_statements_are_complete() {
 }
 
 fn replacements(catalog: &CatalogSnapshot, text: &str) -> Vec<String> {
-    complete_sql(text, catalog)
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    replacements_in(&ctx, catalog, text)
+}
+
+fn replacements_in(
+    ctx: &goose_ir::GlobalContext,
+    catalog: &CatalogSnapshot,
+    text: &str,
+) -> Vec<String> {
+    complete_sql(ctx, text, catalog)
         .1
         .into_iter()
         .map(|pair| pair.replacement)
@@ -195,20 +204,25 @@ fn completion_expands_home_for_sql_strings_and_meta_paths() {
     let global = goose_ir::GlobalContext::isolated()
         .home_dir(home.clone())
         .build();
-    let _context = global.enter();
     let catalog = CatalogSnapshot::default();
     let sql = "SELECT * FROM READ_CSV('~/fi";
-    let (start, candidates) = complete_sql(sql, &catalog);
+    let (start, candidates) = complete_sql(&global, sql, &catalog);
     assert_eq!(&sql[start..], "~/fi");
     assert_eq!(candidates[0].replacement, "~/file.sql");
-    assert_eq!(replacements(&catalog, "\\i ~/fol"), ["~/folder/"]);
+    assert_eq!(
+        replacements_in(&global, &catalog, "\\i ~/fol"),
+        ["~/folder/"]
+    );
     std::fs::create_dir(home.join("it's here")).unwrap();
     std::fs::write(home.join("it's here/test.sql"), "SELECT 2;").unwrap();
     assert_eq!(
-        replacements(&catalog, ".read '~/it''s here/te"),
+        replacements_in(&global, &catalog, ".read '~/it''s here/te"),
         ["~/it''s here/test.sql"]
     );
-    assert_eq!(replacements(&catalog, ".output stdo"), ["stdout"]);
+    assert_eq!(
+        replacements_in(&global, &catalog, ".output stdo"),
+        ["stdout"]
+    );
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -296,8 +310,9 @@ fn expanded_terminator_and_context_aware_completion_work() {
     let from_cands = replacements(&catalog, "SELECT * FROM ord");
     assert_eq!(from_cands, ["orders"]);
 
+    let ctx = goose_ir::GlobalContext::isolated().build();
     let multiline = "SELECT *\nFROM lake.orders o\nWHERE o.tot";
-    let (start, items) = complete_sql(multiline, &catalog);
+    let (start, items) = complete_sql(&ctx, multiline, &catalog);
     assert_eq!(&multiline[start..], "o.tot");
     assert_eq!(
         items.into_iter().map(|p| p.replacement).collect::<Vec<_>>(),
@@ -321,10 +336,11 @@ fn path_completion_caps_large_directories_but_still_finds_matching_prefix() {
     }
     std::fs::write(dir.join("zzz_target.sql"), "SELECT 1;").unwrap();
 
+    let ctx = goose_ir::GlobalContext::isolated().build();
     let catalog = CatalogSnapshot::default();
     let dir_path = format!("{}/", dir.display().to_string().replace('\\', "/"));
     let dir_prefix = format!(".read {dir_path}");
-    let (_, all_items) = complete_sql(&dir_prefix, &catalog);
+    let (_, all_items) = complete_sql(&ctx, &dir_prefix, &catalog);
     assert_eq!(all_items.len(), 256);
 
     let specific_prefix = format!("{dir_prefix}zzz_");
@@ -354,9 +370,10 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
         ],
     );
 
+    let ctx = goose_ir::GlobalContext::isolated().build();
     // Level 1: FROM shows top-level namespaces (`sample.`) and unqualified tables, not flattened
     // leaves.
-    let (_, top_items) = complete_sql("SELECT * FROM ", &catalog);
+    let (_, top_items) = complete_sql(&ctx, "SELECT * FROM ", &catalog);
     assert!(
         top_items.iter().any(|c| c.replacement == "sample."
             && c.kind == CompletionKind::Namespace
@@ -375,7 +392,7 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     );
 
     // Level 2: `sample.` expands only direct child namespaces (`nyc.`, `tpch.`), not leaf tables.
-    let (_, level2) = complete_sql("SELECT * FROM sample.", &catalog);
+    let (_, level2) = complete_sql(&ctx, "SELECT * FROM sample.", &catalog);
     let level2_reps: Vec<&str> = level2.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(level2_reps, ["sample.nyc.", "sample.tpch."]);
     assert!(
@@ -387,14 +404,14 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     assert_eq!(level2[1].display, "tpch.");
 
     // Level 3: `sample.tpch.` expands direct child tables with short display labels.
-    let (_, level3) = complete_sql("SELECT * FROM sample.tpch.", &catalog);
+    let (_, level3) = complete_sql(&ctx, "SELECT * FROM sample.tpch.", &catalog);
     let level3_reps: Vec<&str> = level3.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(level3_reps, ["sample.tpch.lineitem", "sample.tpch.nation"]);
     assert_eq!(level3[0].display, "lineitem");
     assert_eq!(level3[1].display, "nation");
 
     // Level 4: `sample.tpch.nation.` expands columns with short display labels.
-    let (_, level4) = complete_sql("SELECT sample.tpch.nation.", &catalog);
+    let (_, level4) = complete_sql(&ctx, "SELECT sample.tpch.nation.", &catalog);
     let level4_reps: Vec<&str> = level4.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(
         level4_reps,
@@ -409,7 +426,7 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     assert_eq!(replacements(&catalog, "SELECT * FROM nat"), ["nation"]);
 
     // `.set` marks setting keys with option lists as expandable.
-    let (_, set_keys) = complete_sql(".set for", &catalog);
+    let (_, set_keys) = complete_sql(&ctx, ".set for", &catalog);
     assert_eq!(set_keys.len(), 1);
     assert_eq!(set_keys[0].replacement, "format");
     assert!(set_keys[0].expandable);
@@ -531,10 +548,11 @@ fn scope_pipeline_completion_tracks_columns_and_highlights_keywords() {
 
     // TUI editor auto-triggers completion after ScopeQL pipeline clauses (`GROUP BY `, `AGGREGATE
     // `).
+    let ctx = goose_ir::GlobalContext::builder_from_host().build();
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let local = LocalSql::new(&db).unwrap();
+    let local = LocalSql::new(&ctx, &db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut app = WorkbenchApp::new(
         "local:memory/default".to_owned(),

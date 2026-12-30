@@ -53,12 +53,15 @@ pub(crate) fn register_hangup() -> exn::Result<tokio::signal::unix::Signal, CliE
     })
 }
 
-pub(crate) fn watch_extra_paths(files: &ConfigFiles) -> Vec<PathBuf> {
+pub(crate) fn watch_extra_paths(
+    ctx: &goose_ir::GlobalContext,
+    files: &ConfigFiles,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(cfg) = &files.config {
         paths.push(cfg.clone());
-    } else if let Some(cfg) = config::non_empty_env("GOOSE_SERVER_CONFIG")
-        .or_else(|| config::non_empty_env("GOOSE_CONFIG"))
+    } else if let Some(cfg) = config::non_empty_env_in(ctx, "GOOSE_SERVER_CONFIG")
+        .or_else(|| config::non_empty_env_in(ctx, "GOOSE_CONFIG"))
     {
         paths.push(PathBuf::from(cfg));
     }
@@ -132,11 +135,13 @@ pub(crate) async fn reload_workspace_blocking(
         .map_err(CliError::from_control)
 }
 
-pub(super) async fn reconcile_shutdown_blocking() -> exn::Result<(), CliError> {
-    let host = goose_ir::GlobalContext::current();
+pub(crate) async fn reconcile_shutdown_blocking(
+    ctx: &Arc<goose_ir::GlobalContext>,
+) -> exn::Result<(), CliError> {
+    let host = Arc::clone(ctx);
     tokio::task::spawn_blocking(move || {
         let _host = host.enter();
-        crate::platform::reconcile_shutdown();
+        crate::platform::reconcile_shutdown(&host);
     })
     .await
     .map_err(|e| CliError::internal(format!("Spill cleanup failed: {e}")).into())
@@ -200,11 +205,13 @@ fn extra_files_fingerprint(paths: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> 
 /// Poll object storage at most once every five seconds. Local configuration
 /// files keep their shorter interval even alongside a remote workspace.
 pub(crate) fn spawn_reloader_task(
+    ctx: &Arc<goose_ir::GlobalContext>,
     control: ControlPlane,
     #[cfg(unix)] mut hup: tokio::signal::unix::Signal,
     watch_spec: ReloadWatchSpec,
     shutdown: async_shutdown::ShutdownWatch,
 ) -> tokio::task::JoinHandle<()> {
+    let clock = Arc::clone(ctx);
     tokio::spawn(async move {
         let watch_active = watch_spec.enabled
             && (control.workspace_source().is_some() || !watch_spec.extra_paths.is_empty());
@@ -216,7 +223,6 @@ pub(crate) fn spawn_reloader_task(
         } else {
             Vec::new()
         };
-        let clock = goose_ir::GlobalContext::current();
         let mut last_poll = clock.monotonic_ns();
         let mut last_spill_reconcile = clock.monotonic_ns();
         let spill_reconcile_interval = Duration::from_secs(SPILL_RECONCILE_INTERVAL_SECS);
@@ -226,9 +232,12 @@ pub(crate) fn spawn_reloader_task(
             let signal = hup.recv();
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
-            let has_pending_shuffle =
-                goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0
-                    || goose_io::IoGlobalContext::current().pending_segment_aborts() > 0;
+            let has_pending_shuffle = clock
+                .extension::<goose_exec::ExecGlobalContext>()
+                .is_some_and(|exec| exec.pending_shuffle_cleanups() > 0)
+                || clock
+                    .extension::<goose_io::IoGlobalContext>()
+                    .is_some_and(|io| io.pending_segment_aborts() > 0);
             let poll_delay = if watch_active || has_pending_shuffle {
                 WATCH_POLL_INTERVAL
             } else {
@@ -252,7 +261,7 @@ pub(crate) fn spawn_reloader_task(
             if spill_due {
                 last_spill_reconcile = now;
             }
-            reconciler.maybe_spawn(spill_due, None);
+            reconciler.maybe_spawn(&clock, spill_due, None);
             if reason == "spill_reconcile" {
                 continue;
             }
@@ -309,6 +318,7 @@ pub(crate) fn spawn_reloader_task(
 /// Strips server-only `[limits].memory` from a local TOML workspace document when initial loading
 /// rejects it as an unknown workspace field, then reloads the document with host includes/profiles.
 fn extract_workspace_memory_limit(
+    ctx: &goose_ir::GlobalContext,
     source: &str,
     path: &Path,
     args: &ServeArgs,
@@ -334,11 +344,11 @@ fn extract_workspace_memory_limit(
     }
     let document = toml::to_string(&doc)
         .map_err(|_| CliError::invalid_arg("Cannot encode server workspace"))?;
-    let selected = workspace::profile(args.profile.as_deref());
-    let _context = goose_ir::GlobalContext::builder_from_host()
+    let selected = workspace::profile(ctx, args.profile.as_deref());
+    let overlay = goose_ir::GlobalContext::builder_from_host()
         .host_file(path, document)
-        .build()
-        .enter();
+        .build();
+    let _context = overlay.enter();
     let spec = goose_io::workspace::load_from_path(
         path,
         selected.as_deref(),
@@ -347,6 +357,7 @@ fn extract_workspace_memory_limit(
     .map_err(CliError::from_io)?
     .spec;
     let server_memory_configured = resolve_size(
+        ctx,
         args.common.memory_limit,
         "GOOSE_MEMORY_LIMIT",
         file_memory_limit,
@@ -357,7 +368,8 @@ fn extract_workspace_memory_limit(
 
 // Memory is a server execution setting. Extract it from the root TOML
 // document, then let the workspace loader resolve includes, paths and profiles.
-pub(super) async fn serve_workspace(
+pub(crate) async fn serve_workspace(
+    ctx: &goose_ir::GlobalContext,
     snapshot: Option<(&Arc<dyn goose_control::WorkspaceSource>, &str)>,
     args: &ServeArgs,
     file_memory_limit: Option<ByteSize>,
@@ -369,17 +381,22 @@ pub(super) async fn serve_workspace(
     let Some((path, source)) = local else {
         let remote = snapshot.map(|(_, text)| text);
         return Ok((
-            workspace::load_server_with_console(None, profile, remote, console).await?,
+            workspace::load_server_with_console(ctx, None, profile, remote, console).await?,
             None,
         ));
     };
-    let selected = workspace::profile(profile);
-    let _context = goose_ir::GlobalContext::builder_from_host()
+    let selected = workspace::profile(ctx, profile);
+    let overlay = goose_ir::GlobalContext::builder_from_host()
         .host_file(path, source)
-        .build()
-        .enter();
-    let loaded =
-        workspace::parse_local_file_with_console(path, selected.as_deref(), posture, console);
+        .build();
+    let _context = overlay.enter();
+    let loaded = workspace::parse_local_file_with_console(
+        &overlay,
+        path,
+        selected.as_deref(),
+        posture,
+        console,
+    );
     let error = match loaded {
         Ok(spec) => return Ok((spec, None)),
         Err(error) => error,
@@ -390,7 +407,7 @@ pub(super) async fn serve_workspace(
     ) {
         return Err(error);
     }
-    extract_workspace_memory_limit(source, path, args, file_memory_limit, error)
+    extract_workspace_memory_limit(ctx, source, path, args, file_memory_limit, error)
 }
 
 struct ServeReloadConfig {
@@ -401,26 +418,28 @@ struct ServeReloadConfig {
 }
 
 fn load_serve_reload_config(
+    ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
     dev_secret: Option<&str>,
     console: ConsoleLog,
 ) -> exn::Result<ServeReloadConfig, CliError> {
-    let file = config::layers::Settings::load(&args.files, true)?.file;
-    let resolved = resolve_serve_config_with_console(args, &file, console)?;
+    let file = config::layers::Settings::load_in(ctx, &args.files, true)?.file;
+    let resolved = resolve_serve_config_with_console(ctx, args, &file, console)?;
     let bearer = config::resolve_bearer_credential_with_console(
+        ctx,
         args.token.as_deref(),
         args.token_file.as_deref(),
-        || file.auth_credential_with_console(console),
+        || file.auth_credential_with_console(ctx, console),
         console,
     )?;
-    let server = server_auth(args, &file.auth, bearer.is_some(), dev_secret, console)?;
+    let server = server_auth(ctx, args, &file.auth, bearer.is_some(), dev_secret, console)?;
     let auth = AuthState {
         auth: bearer
             .map(BearerToken::new)
             .transpose()
             .map_err(CliError::from_control)?,
         authenticator: server.authenticator,
-        cluster_auth: cluster_tokens(args, &file.auth, console)?,
+        cluster_auth: cluster_tokens(ctx, args, &file.auth, console)?,
     };
     let access = config::load_access_policy(&file.auth)?;
     Ok(ServeReloadConfig {
@@ -431,7 +450,8 @@ fn load_serve_reload_config(
     })
 }
 
-pub(super) fn attach_reloader(
+pub(crate) fn attach_reloader(
+    ctx: &Arc<goose_ir::GlobalContext>,
     control: ControlPlane,
     args: Arc<ServeArgs>,
     warehouse: Option<String>,
@@ -442,21 +462,24 @@ pub(super) fn attach_reloader(
     // Capture the facade before installing callbacks to avoid reference cycles.
     let target = control.clone();
     let runtime = tokio::runtime::Handle::current();
+    let ctx = Arc::clone(ctx);
 
     control.with_server_reloader(Arc::new(move |snapshot| {
         let load = || -> exn::Result<_, CliError> {
-            let reloaded = load_serve_reload_config(&args, dev_secret.as_deref(), console)?;
+            let reloaded = load_serve_reload_config(&ctx, &args, dev_secret.as_deref(), console)?;
             let binding = if snapshot.is_none() {
-                let path = workspace::location(
+                let path = workspace::location_in(
+                    &ctx,
                     args.workspace.clone(),
                     reloaded.file.server.workspace,
                     workspace::Fallback::Configured,
                 )?;
-                runtime.block_on(workspace::ServerWorkspace::open(path.as_deref()))?
+                runtime.block_on(workspace::ServerWorkspace::open(&ctx, path.as_deref()))?
             } else {
                 workspace::ServerWorkspace::default()
             };
             let (spec, memory) = runtime.block_on(serve_workspace(
+                &ctx,
                 snapshot.or_else(|| binding.snapshot()),
                 &args,
                 reloaded.file.execution.memory_limit,
