@@ -96,6 +96,20 @@ pub(crate) fn resolve_remote_target(
     explicit_token: Option<String>,
     files: &crate::cli::ConfigFiles,
 ) -> exn::Result<Option<crate::config::CoordinatorTarget>, CliError> {
+    resolve_remote_target_with_console(
+        target,
+        explicit_token,
+        files,
+        crate::execution_log::ConsoleLog::default(),
+    )
+}
+
+pub(crate) fn resolve_remote_target_with_console(
+    target: &str,
+    explicit_token: Option<String>,
+    files: &crate::cli::ConfigFiles,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<Option<crate::config::CoordinatorTarget>, CliError> {
     if is_http_target(target) {
         return Ok(Some(crate::config::CoordinatorTarget {
             endpoint: target.to_owned(),
@@ -108,7 +122,7 @@ pub(crate) fn resolve_remote_target(
         };
         let token = match explicit_token {
             Some(t) => Some(t),
-            None => Some(super::read_token(&token_file)?),
+            None => Some(super::read_token_with_console(&token_file, console)?),
         };
         return Ok(Some(crate::config::CoordinatorTarget { endpoint, token }));
     }
@@ -119,7 +133,7 @@ pub(crate) fn resolve_remote_target(
             None => conn
                 .token_file
                 .as_deref()
-                .map(super::read_token)
+                .map(|path| super::read_token_with_console(path, console))
                 .transpose()?,
         };
         return Ok(Some(crate::config::CoordinatorTarget {
@@ -138,13 +152,16 @@ struct ResolvedConnection {
 }
 
 impl ResolvedConnection {
-    fn into_target(self) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+    fn into_target_with_console(
+        self,
+        console: crate::execution_log::ConsoleLog,
+    ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
         let Some(endpoint) = self.endpoint else {
             return Ok(None);
         };
         let token = match self.credential.map(|v| v.value) {
             Some(Credential::Inline(token)) => Some(token),
-            Some(Credential::File(path)) => Some(super::read_token(&path)?),
+            Some(Credential::File(path)) => Some(super::read_token_with_console(&path, console)?),
             None => None,
         };
         Ok(Some(CoordinatorTarget {
@@ -267,8 +284,17 @@ fn resolve_connection_state(
 pub(crate) fn resolve_coordinator_target(
     remote: &crate::cli::ConnectionArgs,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+    resolve_coordinator_target_with_console(remote, crate::execution_log::ConsoleLog::default())
+}
+
+/// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
+/// same target/credential precedence as [`ClientSettings::resolve`].
+pub(crate) fn resolve_coordinator_target_with_console(
+    remote: &crate::cli::ConnectionArgs,
+    console: crate::execution_log::ConsoleLog,
+) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false, false)?.into_target()
+    resolve_connection_state(&settings, remote, false, false)?.into_target_with_console(console)
 }
 
 /// Resolves a coordinator target for cluster-admin management commands (`goose worker
@@ -276,9 +302,10 @@ pub(crate) fn resolve_coordinator_target(
 /// `flock://<name>` targets unless an explicit `--token*` or `GOOSE_TOKEN*` override was passed.
 pub(crate) fn resolve_admin_coordinator_target(
     remote: &crate::cli::ConnectionArgs,
+    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false, true)?.into_target()
+    resolve_connection_state(&settings, remote, false, true)?.into_target_with_console(console)
 }
 
 /// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
@@ -289,8 +316,8 @@ pub(crate) fn resolve_workspace_only(
 ) -> exn::Result<(Option<String>, bool), CliError> {
     let settings = Settings::load(files, false)?;
     let configured = settings.file.client.workspace.clone();
-    let explicit =
-        workspace.is_some() || non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some();
+    let explicit = workspace.is_some()
+        || (!no_workspace && (non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some()));
     let location = crate::workspace::location(workspace, configured, !no_workspace)?;
     Ok((location, explicit))
 }
@@ -405,11 +432,15 @@ impl ClientSettings {
             platform::resolve_size(None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
                 .map(ByteSize::as_u64);
         let stage_execution_mode = file.execution.stage_execution_mode;
-        let workspace = crate::workspace::location(
-            opts.workspace.clone(),
-            file.client.workspace.clone(),
-            endpoint.is_none() && !opts.no_workspace,
-        )?;
+        let workspace = if opts.no_workspace {
+            None
+        } else {
+            crate::workspace::location(
+                opts.workspace.clone(),
+                file.client.workspace.clone(),
+                endpoint.is_none(),
+            )?
+        };
         let name = named.as_ref().map_or("none", |v| v.value.as_str());
         let name_source = named.as_ref().map_or("default", |v| v.source.as_str());
         #[cfg(not(feature = "test-utils"))]
@@ -466,12 +497,16 @@ impl ClientSettings {
                 workspace
                     .as_deref()
                     .map_or_else(|| "none".into(), goose_io::redact_uri),
-                source(
-                    opts.workspace.is_some(),
-                    "GOOSE_WORKSPACE",
-                    "client",
-                    "workspace",
-                ),
+                if opts.no_workspace && opts.workspace.is_none() {
+                    "command line"
+                } else {
+                    source(
+                        opts.workspace.is_some(),
+                        "GOOSE_WORKSPACE",
+                        "client",
+                        "workspace",
+                    )
+                },
             );
             add("agent_mode", agent_mode.to_string(), &agent_mode_source);
             let (format_name, format_origin) = if agent_table {
@@ -634,8 +669,8 @@ impl ClientSettings {
         // An auto-discovered project cannot redirect SQL to a remote catalog or
         // activate host credentials. Opt in with an explicit workspace (-w).
         let workspace_explicit = opts.workspace.is_some()
-            || non_empty_env("GOOSE_WORKSPACE").is_some()
-            || file.client.workspace.is_some();
+            || (!opts.no_workspace
+                && (non_empty_env("GOOSE_WORKSPACE").is_some() || file.client.workspace.is_some()));
         Ok(Self {
             workspace_explicit,
             catalog,
@@ -672,12 +707,19 @@ impl ClientSettings {
     }
 
     pub fn target(&self) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+        self.target_with_console(crate::execution_log::ConsoleLog::default())
+    }
+
+    pub(crate) fn target_with_console(
+        &self,
+        console: crate::execution_log::ConsoleLog,
+    ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
         let Some(endpoint) = &self.endpoint else {
             return Ok(None);
         };
         let token = match &self.credential {
             Some(Credential::Inline(token)) => Some(token.clone()),
-            Some(Credential::File(path)) => Some(super::read_token(path)?),
+            Some(Credential::File(path)) => Some(super::read_token_with_console(path, console)?),
             None => None,
         };
         Ok(Some(CoordinatorTarget {

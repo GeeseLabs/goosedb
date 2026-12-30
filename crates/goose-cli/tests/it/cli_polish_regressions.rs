@@ -1345,60 +1345,119 @@ read_only = false
         "{j404_json}"
     );
 
-    // --- C. Structured JSON log purity (`raise_file_limit`), `GOOSE_LOG_LEVEL` `CliError`,
-    // `workspace check`, & `--threads 0` ---
-    // 1. `goose serve --log-format json --log-level error` never leaks raw `File descriptor
-    //    limit:`.
+    // --- C. Structured JSON log purity (`raise_file_limit` & `-w ./Goosefile.toml`),
+    // `GOOSE_LOG_LEVEL` `CliError`, `workspace check`, & `--threads 0` ---
+    // 1. `goose serve -w ./Goosefile.toml --log-format json --log-level error` never leaks raw
+    //    `File descriptor limit:` or `workspace:` lines.
+    fs::create_dir_all(root.join("data")).unwrap();
+    let check_ws = root.join("Goosefile.toml");
+    fs::write(
+        &check_ws,
+        "[catalogs.lake]\ntype = \"directory\"\nuri = \"./data\"\nread_only = false\n",
+    )
+    .unwrap();
+    let quiet = goose(root)
+        .args([
+            "serve",
+            "-w",
+            "./Goosefile.toml",
+            "--http",
+            "127.0.0.1:0",
+            "--token",
+            "tok-json-purity",
+        ])
+        .args(["--log-format", "json", "--log-level", "error"])
+        .args(["--drain-timeout-secs", "2", "--idle-exit", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        quiet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    assert!(
+        quiet.stdout.is_empty(),
+        "serve leaked stdout under --log-format json --log-level error: {}",
+        String::from_utf8_lossy(&quiet.stdout)
+    );
+    let lines = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        !lines.contains("File descriptor limit:") && !lines.contains("workspace:"),
+        "plain text leaked under --log-format json --log-level error: {lines}"
+    );
+    for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+        let _: Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("non-JSON line under --log-format json --log-level error: {line:?} ({e})")
+        });
+    }
+
+    // `goose ui --no-open --log-format json` emits pure JSON readiness & shutdown records.
+    #[cfg(unix)]
     {
         use std::io::BufRead;
-        let mut srv = goose(root)
-            .args([
-                "serve",
-                "--http",
-                "127.0.0.1:0",
-                "--token",
-                "tok-json-purity",
-                "--log-format",
-                "json",
-                "--log-level",
-                "error",
-                "--drain-timeout-secs",
-                "2",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = srv.stderr.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let collector = std::thread::spawn(move || {
-            let mut lines = Vec::new();
-            let mut notified = false;
-            for line in std::io::BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if !notified && line.contains("Console & HTTP API :") {
-                    notified = true;
-                    let _ = tx.send(());
-                }
-                lines.push(line);
-            }
-            lines
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(srv.id() as libc::pid_t, libc::SIGTERM);
-        }
-        #[cfg(not(unix))]
-        let _ = srv.kill();
-        let _ = srv.wait();
-        let lines = collector.join().unwrap();
-        assert!(
-            !lines.iter().any(|l| l.contains("File descriptor limit:")),
-            "raw File descriptor limit leaked under --log-level error: {lines:?}"
+        use std::io::BufReader;
+        use std::sync::mpsc;
+
+        let mut ui_guard = crate::common::ServerGuard(
+            goose(root)
+                .env_remove("RUST_LOG")
+                .env_remove("GOOSE_LOG_LEVEL")
+                .env_remove("GOOSE_LOG_FORMAT")
+                .args([
+                    "--log-format",
+                    "json",
+                    "ui",
+                    "--no-open",
+                    "--port",
+                    "0",
+                    "data",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn goose ui"),
         );
+        let ui_stderr = ui_guard.0.stderr.take().expect("ui stderr");
+        let (tx, rx) = mpsc::channel();
+        let reader_handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(ui_stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(std::mem::take(&mut line)).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready_line = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("timed out waiting for goose ui JSON readiness line");
+        let ready_json: Value = serde_json::from_str(ready_line.trim())
+            .unwrap_or_else(|e| panic!("non-JSON ui readiness line {ready_line:?}: {e}"));
+        assert!(
+            ready_json["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("http://127.0.0.1:")),
+            "unexpected ui readiness payload: {ready_json}"
+        );
+        // SAFETY: sending SIGTERM to our own child process PID.
+        unsafe {
+            libc::kill(ui_guard.0.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = ui_guard.0.wait().expect("wait goose ui");
+        assert!(
+            status.success(),
+            "goose ui failed graceful exit: {status:?}"
+        );
+        let _ = reader_handle.join();
+        while let Ok(line) = rx.try_recv() {
+            if !line.trim().is_empty() {
+                let _: Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("non-JSON ui shutdown line {line:?}: {e}"));
+            }
+        }
     }
 
     // 2. Invalid `GOOSE_LOG_LEVEL` formats through `CliError` in both human and JSON modes.
@@ -1426,12 +1485,6 @@ read_only = false
     // 3. `goose workspace check`: auto-discovery prints `-w` trust note, explicit `-w` or `FILE`
     //    suppresses it, errors use `error [invalid_request]: ...`, and `.goose` catalog hints are
     //    gone.
-    let check_ws = root.join("Goosefile.toml");
-    fs::write(
-        &check_ws,
-        "[catalogs.lake]\ntype = \"directory\"\nuri = \"./data\"\nread_only = false\n",
-    )
-    .unwrap();
     let auto_chk = goose(root).args(["workspace", "check"]).output().unwrap();
     assert!(auto_chk.status.success());
     assert!(

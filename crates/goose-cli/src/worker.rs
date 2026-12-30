@@ -40,6 +40,7 @@ use crate::cli::WorkerCommand;
 use crate::cli::WorkerTransportArg;
 use crate::config as cli_config;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::platform::BackgroundReconciler;
 use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
@@ -91,15 +92,20 @@ struct WorkerRunContext {
     seed_urls: Vec<String>,
     coord_url: String,
     coord_token: Option<String>,
+    console: ConsoleLog,
 }
 
-pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(mut args: WorkerArgs, console: ConsoleLog) -> exn::Result<(), CliError> {
     if let Some(command) = args.command.take() {
         return match command {
-            WorkerCommand::List(list_args) => run_worker_list(&args.files, list_args).await,
-            WorkerCommand::Drain(drain_args) => run_worker_drain(&args.files, drain_args).await,
+            WorkerCommand::List(list_args) => {
+                run_worker_list(&args.files, list_args, console).await
+            }
+            WorkerCommand::Drain(drain_args) => {
+                run_worker_drain(&args.files, drain_args, console).await
+            }
             WorkerCommand::Undrain(undrain_args) => {
-                run_worker_undrain(&args.files, undrain_args).await
+                run_worker_undrain(&args.files, undrain_args, console).await
             }
         };
     }
@@ -127,10 +133,13 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
 
     let wid = resolve_worker_id(args.id.as_deref());
     let scope = goose_io::caching::worker_cache_scope(&wid);
-    open_cache(&resolved.cache, &scope).await?;
+    open_cache(&resolved.cache, &scope, console).await?;
 
-    let cluster_tokens =
-        cli_config::cluster_credentials(args.cluster_token_file.as_deref(), &server_file.auth)?;
+    let cluster_tokens = cli_config::cluster_credentials_with_console(
+        args.cluster_token_file.as_deref(),
+        &server_file.auth,
+        console,
+    )?;
     let coord_token = cluster_tokens.first().cloned();
     let rpc_auth = cluster_tokens.split_first().map(|(primary, additional)| {
         goose_exec::distributed::transport::RpcAuthToken::new(primary.as_str())
@@ -275,6 +284,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         seed_urls,
         coord_url,
         coord_token,
+        console,
     })
     .await
 }
@@ -288,6 +298,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         seed_urls,
         mut coord_url,
         coord_token,
+        console,
     } = ctx;
 
     let cpu_cores = worker.cpu_cores();
@@ -297,6 +308,11 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     let safe_coord_url = goose_io::redact_uri(&coord_url);
     let rpc_addr = transport.rpc_addr().to_owned();
     let transport_name = transport.kind_name();
+
+    // Install SIGTERM handler before emitting readiness logs or banners so callers that
+    // signal immediately after observing startup trigger graceful drain instead of hitting
+    // the default termination action.
+    let shutdown_signal = ShutdownSignal::install();
 
     crate::execution_log::startup(
         "worker",
@@ -332,11 +348,8 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         resolved.memory_limit_bytes,
         worker_pool_budget,
     );
-    // Install SIGTERM handler before printing the readiness banner so callers that
-    // signal immediately after observing stdout trigger graceful drain instead of
-    // hitting the default termination action.
-    let shutdown_signal = ShutdownSignal::install();
     match &transport {
+        _ if !console.shows_text(log::Level::Info) => {}
         WorkerTransport::Direct { .. } => {
             crate::output::stdout_line(format_args!(
                 "Goose worker '{wid}' started (version={}, rpc={rpc_addr}, cores={}, memory={}), joined {safe_coord_url}",
@@ -400,11 +413,13 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
                 } else if let Some(ttl) = resolved.idle_exit
                     && Duration::from_nanos(now_ns.saturating_sub(last_active_ns)) >= ttl
                 {
-                    log::info!(
-                        "Worker '{wid}' idle for {}s; draining and exiting cleanly.",
-                        ttl.as_secs()
+                    console.notice(
+                        log::Level::Info,
+                        format_args!(
+                            "Worker '{wid}' idle for {}s; exiting cleanly.",
+                            ttl.as_secs()
+                        ),
                     );
-                    eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                     break;
                 }
                 match &mut transport {
@@ -580,6 +595,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         &coord_url,
         coord_token.as_deref(),
         resolved.drain_timeout,
+        console,
     )
     .await;
     let is_tunnel = matches!(transport, WorkerTransport::Tunnel { .. });
@@ -594,8 +610,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     })
     .await
     .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
-    close_cache().await?;
-    log::info!("Worker '{wid}' stopped cleanly.");
+    close_cache(console).await?;
     goose_io::execution_log::event("worker_stopped", || {
         let mut ev = json!({"worker_id": wid});
         if is_tunnel {
@@ -603,7 +618,7 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
         }
         ev
     });
-    eprintln!("Worker '{wid}' stopped.");
+    console.notice(log::Level::Info, format_args!("Worker '{wid}' stopped."));
     Ok(())
 }
 
@@ -702,17 +717,20 @@ async fn drain_worker(
     coordinator: &str,
     token: Option<&str>,
     timeout: Duration,
+    console: ConsoleLog,
 ) {
     let initial_active = worker.active_tasks();
-    log::info!(
-        "Draining worker '{id}' (active_tasks={initial_active}, timeout={}s)...",
-        timeout.as_secs()
+    console.notice(
+        log::Level::Info,
+        format_args!(
+            "Draining worker '{id}' (active_tasks={initial_active}, timeout={}s)...",
+            timeout.as_secs()
+        ),
     );
     goose_io::execution_log::event(
         "worker_drain_started",
         || json!({"worker_id": id, "active_tasks": initial_active, "timeout_secs": timeout.as_secs()}),
     );
-    eprintln!("Draining worker '{id}'...");
     let base = coordinator.trim_end_matches('/');
     let url = format!("{base}/api/v1/internal/worker/{id}/drain");
     // The coordinator fences new leases before we close local admission.
@@ -754,12 +772,14 @@ async fn drain_worker(
     if tokio::time::timeout(timeout, wait).await.is_err() {
         worker.begin_drain();
         let remaining = worker.active_tasks();
-        log::warn!("Worker '{id}' drain timed out with {remaining} active stages");
+        console.notice(
+            log::Level::Warn,
+            format_args!("Worker '{id}' drain timed out with {remaining} active stages"),
+        );
         goose_io::execution_log::warning(
             "worker_drain_timeout",
             || json!({"worker_id": id, "active_tasks": remaining}),
         );
-        eprintln!("Worker '{id}' drain timed out with {remaining} active stages");
     } else {
         log::info!("Worker '{id}' drained cleanly (active_tasks=0)");
         goose_io::execution_log::event(

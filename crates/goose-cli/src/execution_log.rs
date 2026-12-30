@@ -58,23 +58,26 @@ pub fn format_log_record_json(
     .unwrap_or_else(|_| message.as_bytes().to_vec())
 }
 
+fn now_ms() -> u64 {
+    goose_ir::GlobalContext::current()
+        .now_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 impl logforth::Layout for JsonLogLayout {
     fn format(
         &self,
         record: &logforth::record::Record,
         _diags: &[Box<dyn logforth::Diagnostic>],
     ) -> Result<Vec<u8>, logforth::Error> {
-        let timestamp_ms = goose_ir::GlobalContext::current()
-            .now_system_time()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         let level_str = record.level().to_string();
         Ok(format_log_record_json(
             &level_str,
             record.target(),
             &record.payload().to_string(),
-            timestamp_ms,
+            now_ms(),
         ))
     }
 }
@@ -131,12 +134,73 @@ pub fn resolve_log_config(
     Ok((resolved_level, resolved_format))
 }
 
+/// Console output configuration resolved from `--log-format` / `--log-level` (and env vars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleLog {
+    pub(crate) format: LogFormatArg,
+    pub(crate) level: Option<LogLevelArg>,
+}
+
+impl Default for ConsoleLog {
+    fn default() -> Self {
+        Self {
+            format: LogFormatArg::Text,
+            level: None,
+        }
+    }
+}
+
+impl ConsoleLog {
+    pub(crate) fn is_json(self) -> bool {
+        self.format == LogFormatArg::Json
+    }
+
+    fn admits_level(self, level: log::Level) -> bool {
+        match self.level {
+            Some(limit) => LogLevelArg::from(level) <= limit,
+            None => true,
+        }
+    }
+
+    /// Whether plain text of this importance may go to the terminal. JSON logs admit none, so that
+    /// every line parses.
+    pub(crate) fn shows_text(self, level: log::Level) -> bool {
+        !self.is_json() && self.admits_level(level)
+    }
+
+    /// Tells the operator about a lifecycle change, as a JSON log object when `--log-format json`
+    /// is active and as a plain line on stderr otherwise.
+    pub(crate) fn notice(self, level: log::Level, text: std::fmt::Arguments<'_>) {
+        if !self.admits_level(level) {
+            return;
+        }
+        if self.is_json() {
+            let message = text.to_string();
+            let line = format_log_record_json(level.as_str(), module_path!(), &message, now_ms());
+            let _ = crate::output::stderr_line(format_args!("{}", String::from_utf8_lossy(&line)));
+        } else {
+            let _ = crate::output::stderr_line(text);
+        }
+    }
+
+    /// Prints a line that the operator asked for, whatever the log level.
+    pub(crate) fn answer(self, text: &str) {
+        if self.is_json() {
+            let line = format_log_record_json("INFO", module_path!(), text, now_ms());
+            let _ = crate::output::stderr_line(format_args!("{}", String::from_utf8_lossy(&line)));
+        } else {
+            let _ = crate::output::stderr_line(format_args!("{text}"));
+        }
+    }
+}
+
 pub(super) fn install(
     level: Option<LogLevelArg>,
     format: Option<LogFormatArg>,
     daemon: bool,
-) -> exn::Result<(), CliError> {
+) -> exn::Result<ConsoleLog, CliError> {
     let (level, format) = resolve_log_config(level, format)?;
+    let console = ConsoleLog { format, level };
     let default_spec = if daemon {
         "warn,goose_execution=info"
     } else {
@@ -172,7 +236,7 @@ pub(super) fn install(
                 .try_apply();
         }
     }
-    Ok(())
+    Ok(console)
 }
 
 pub(super) struct StartupMemory {

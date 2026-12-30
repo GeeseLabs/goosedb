@@ -49,6 +49,7 @@ use crate::config;
 use crate::config::ByteSize;
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
+use crate::execution_log::ConsoleLog;
 use crate::output::stdout_line;
 use crate::platform::ShutdownSignal;
 
@@ -205,7 +206,10 @@ fn wants_json(format: Option<TableJsonFormat>) -> bool {
     matches!(format, Some(TableJsonFormat::Json))
 }
 
-pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliError> {
+pub(crate) async fn handle_command(
+    cmd: FlockCommand,
+    console: ConsoleLog,
+) -> exn::Result<(), CliError> {
     match cmd {
         FlockCommand::Profiles {
             node_size,
@@ -247,8 +251,10 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             .await
         }
         FlockCommand::Ls { format } => list_flocks(wants_json(format)),
-        FlockCommand::Status { name, format } => status_flock(&name, wants_json(format)).await,
-        FlockCommand::Down { name, format } => stop_flock(&name, wants_json(format)).await,
+        FlockCommand::Status { name, format } => {
+            status_flock(&name, wants_json(format), console).await
+        }
+        FlockCommand::Down { name, format } => stop_flock(&name, wants_json(format), console).await,
         FlockCommand::ServeInternal {
             name,
             node_size,
@@ -272,6 +278,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 workspace,
                 watch,
                 pg_port,
+                console,
             })
             .await
         }
@@ -501,12 +508,12 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
     Ok(())
 }
 
-async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
+async fn status_flock(name: &str, json: bool, console: ConsoleLog) -> exn::Result<(), CliError> {
     validate_name(name)?;
     let Some(record) = read_live_record(name) else {
         exn::bail!(not_running(name));
     };
-    let admin = config::read_token(&record.admin_token_file)?;
+    let admin = config::read_token_with_console(&record.admin_token_file, console)?;
     let remote = Remote::from_target(&CoordinatorTarget {
         endpoint: record.endpoint.clone(),
         token: Some(admin),
@@ -561,7 +568,7 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     ))
 }
 
-async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
+async fn stop_flock(name: &str, json: bool, console: ConsoleLog) -> exn::Result<(), CliError> {
     validate_name(name)?;
     let _lock = lock_flock(name)?;
     let dir = flock_dir(name);
@@ -585,9 +592,12 @@ async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
         }
         if !announced && elapsed >= Duration::from_secs(1) {
             announced = true;
-            eprintln!(
-                "Waiting up to {}s for running queries to finish...",
-                DRAIN_TIMEOUT.as_secs()
+            console.notice(
+                log::Level::Info,
+                format_args!(
+                    "Waiting up to {}s for running queries to finish...",
+                    DRAIN_TIMEOUT.as_secs()
+                ),
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -631,6 +641,7 @@ struct ServeFlockArgs {
     workspace: Option<String>,
     watch: bool,
     pg_port: Option<u16>,
+    console: ConsoleLog,
 }
 
 async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
@@ -664,6 +675,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         workspace: workspace_path,
         watch: watch_enabled,
         pg_port,
+        console,
     } = args;
     let state_dir = state_dir.as_path();
     let limits = NodeLimits {
@@ -671,8 +683,13 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         memory_bytes,
     };
     let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
-    let workspace =
-        crate::workspace::load_server(workspace_path.as_deref(), None, binding.text()).await?;
+    let workspace = crate::workspace::load_server_with_console(
+        workspace_path.as_deref(),
+        None,
+        binding.text(),
+        console,
+    )
+    .await?;
     let startup_cell_rows = goose_control::DEFAULT_MAX_INPUT_ROWS;
     let startup_cell_bytes = goose_control::DEFAULT_MAX_INPUT_BYTES;
     #[cfg(unix)]
@@ -742,10 +759,11 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
             warehouse: None,
         },
         move |remote| {
-            let spec = reload_rt.block_on(crate::workspace::load_server(
+            let spec = reload_rt.block_on(crate::workspace::load_server_with_console(
                 reload_ws_path.as_deref(),
                 None,
                 remote,
+                console,
             ))?;
             Ok((spec, Vec::new()))
         },

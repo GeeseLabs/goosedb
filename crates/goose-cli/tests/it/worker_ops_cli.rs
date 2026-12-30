@@ -16,29 +16,76 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use fastant::Instant;
 use serde_json::Value;
 
 use crate::common::CliFixture;
+use crate::common::ServerGuard;
 
-fn wait_for_line(reader: &mut BufReader<impl std::io::Read>, needle: &str, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let mut line = String::new();
-    while Instant::now() < deadline {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if line.contains(needle) {
-                    return;
+struct LineStream {
+    rx: mpsc::Receiver<String>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LineStream {
+    fn spawn<R: std::io::Read + Send + 'static>(reader: R) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(std::mem::take(&mut line)).is_err() {
+                    break;
                 }
             }
-            Err(_) => break,
+        });
+        Self {
+            rx,
+            handle: Some(handle),
         }
     }
-    panic!("timed out waiting for '{needle}' in process output");
+
+    fn next_line(&self, deadline: Instant) -> Option<String> {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        self.rx.recv_timeout(remaining).ok()
+    }
+
+    fn drain_in_background(
+        mut self,
+        mut collected: Vec<String>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let reader_handle = self.handle.take();
+        let rx = self.rx;
+        std::thread::spawn(move || {
+            while let Ok(line) = rx.recv() {
+                collected.push(line);
+            }
+            if let Some(handle) = reader_handle {
+                let _ = handle.join();
+            }
+            collected
+        })
+    }
+}
+
+/// Returns the lines up to the first one that contains `needle`, failing after a real timeout.
+fn wait_for_line(stream: &LineStream, needle: &str, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    let mut lines = Vec::new();
+    while let Some(line) = stream.next_line(deadline) {
+        let found = line.contains(needle);
+        lines.push(line);
+        if found {
+            return lines;
+        }
+    }
+    panic!("timed out waiting for '{needle}' in process output: {lines:?}");
 }
 
 #[test]
@@ -97,42 +144,38 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
             "--drain-timeout-secs",
             "5",
         ])
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut server = server_cmd.spawn().expect("spawn goose serve");
-    let mut server_stderr = BufReader::new(server.stderr.take().expect("server stderr"));
+    let mut server_guard = ServerGuard(server_cmd.spawn().expect("spawn goose serve"));
+    let server = &mut server_guard.0;
+    let mut server_stdout = server.stdout.take().expect("server stdout");
+    let server_stdout_handle = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut server_stdout, &mut out);
+        out
+    });
+    let server_stderr = LineStream::spawn(server.stderr.take().expect("server stderr"));
 
     let mut coord_url = String::new();
     let mut server_log_lines = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        let mut line = String::new();
-        let n = server_stderr
-            .read_line(&mut line)
-            .expect("read server stderr");
-        assert!(n > 0, "server exited early: {server_log_lines:?}");
-        if let Some(url) = line.trim_start().strip_prefix("Console & HTTP API : ") {
-            coord_url = url.trim().trim_end_matches('/').to_owned();
+    while let Some(line) = server_stderr.next_line(deadline) {
+        let event: Value = serde_json::from_str(&line).expect("every log line is JSON");
+        if event["event"] == "startup" {
+            coord_url = format!("http://{}", event["listen_addr"].as_str().unwrap());
         }
         server_log_lines.push(line);
         if !coord_url.is_empty() {
             break;
         }
     }
-    assert!(!coord_url.is_empty(), "failed to find coordinator URL");
+    assert!(
+        !coord_url.is_empty(),
+        "failed to find coordinator URL before timeout: {server_log_lines:?}"
+    );
 
     // Drain remaining server stderr asynchronously so the pipe never blocks.
-    let server_stderr_handle = std::thread::spawn(move || {
-        let mut lines = server_log_lines;
-        let mut line = String::new();
-        while let Ok(n) = server_stderr.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            lines.push(std::mem::take(&mut line));
-        }
-        lines
-    });
+    let server_stderr_handle = server_stderr.drain_in_background(server_log_lines);
 
     // Start worker with JSON logs via env vars.
     let mut worker_cmd = Command::new(bin);
@@ -156,27 +199,21 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut worker = worker_cmd.spawn().expect("spawn goose worker");
-    let mut worker_stdout = BufReader::new(worker.stdout.take().expect("worker stdout"));
-    let worker_stderr = BufReader::new(worker.stderr.take().expect("worker stderr"));
-    let worker_stderr_handle = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        let mut reader = worker_stderr;
-        let mut line = String::new();
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            lines.push(std::mem::take(&mut line));
-        }
-        lines
+    let mut worker_guard = ServerGuard(worker_cmd.spawn().expect("spawn goose worker"));
+    let worker = &mut worker_guard.0;
+    let mut worker_stdout = worker.stdout.take().expect("worker stdout");
+    let worker_stdout_handle = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut worker_stdout, &mut out);
+        out
     });
-
-    wait_for_line(
-        &mut worker_stdout,
-        "Goose worker 'ops-worker-1' started",
+    let worker_stderr = LineStream::spawn(worker.stderr.take().expect("worker stderr"));
+    let started = wait_for_line(
+        &worker_stderr,
+        "Goose worker started: worker_id=ops-worker-1",
         Duration::from_secs(15),
     );
+    let worker_stderr_handle = worker_stderr.drain_in_background(started);
 
     // 1. `goose worker list --format json`
     let list_json = Command::new(bin)
@@ -425,6 +462,17 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         let _ = server.wait();
     }
 
+    let worker_stdout = worker_stdout_handle.join().unwrap();
+    let server_stdout = server_stdout_handle.join().unwrap();
+    assert!(
+        worker_stdout.is_empty(),
+        "worker leaked plain stdout under --log-format json: {worker_stdout:?}"
+    );
+    assert!(
+        server_stdout.is_empty(),
+        "coordinator leaked plain stdout under --log-format json: {server_stdout:?}"
+    );
+
     let worker_logs = worker_stderr_handle.join().unwrap();
     let server_logs = server_stderr_handle.join().unwrap();
 
@@ -456,10 +504,15 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         "SQL literal leaked in server job lifecycle logs"
     );
 
-    // Verify structured JSON log records from worker & coordinator.
+    // Verify EVERY non-empty stderr line from worker & coordinator parses as valid JSON.
     let worker_json_events: Vec<Value> = worker_logs
         .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("worker emitted non-JSON stderr line {l:?}: {e}"))
+        })
         .collect();
     assert!(
         worker_json_events
@@ -491,7 +544,12 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
 
     let server_json_events: Vec<Value> = server_logs
         .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("coordinator emitted non-JSON stderr line {l:?}: {e}"))
+        })
         .collect();
     assert!(
         server_json_events
@@ -602,10 +660,12 @@ fn worker_readiness_banner_redacts_coordinator_credentials() {
 
     let fixture = CliFixture::new();
     let join_url = format!("http://{addr}/?token=query-secret");
-    let mut worker = crate::common::ServerGuard(
+    let mut worker = ServerGuard(
         Command::new(env!("CARGO_BIN_EXE_goose"))
             .env("HOME", &fixture.0)
             .env_remove("RUST_LOG")
+            .env_remove("GOOSE_LOG_LEVEL")
+            .env_remove("GOOSE_LOG_FORMAT")
             .env_remove("GOOSE_TOKEN")
             .env_remove("GOOSE_CLUSTER_TOKEN_FILE")
             .args([
@@ -625,17 +685,13 @@ fn worker_readiness_banner_redacts_coordinator_credentials() {
             .expect("spawn goose worker"),
     );
 
-    let mut stdout = BufReader::new(worker.0.stdout.take().expect("worker stdout"));
-    let mut banner = String::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        banner.clear();
-        let n = stdout.read_line(&mut banner).expect("read worker stdout");
-        assert!(n > 0, "worker exited before printing readiness banner");
-        if banner.contains("Goose worker 'redacted-banner' started") {
-            break;
-        }
-    }
+    let stdout = LineStream::spawn(worker.0.stdout.take().expect("worker stdout"));
+    let lines = wait_for_line(
+        &stdout,
+        "Goose worker 'redacted-banner' started",
+        Duration::from_secs(15),
+    );
+    let banner = lines.last().cloned().unwrap_or_default();
     assert!(
         banner.contains("Goose worker 'redacted-banner' started"),
         "missing readiness banner: {banner}"
