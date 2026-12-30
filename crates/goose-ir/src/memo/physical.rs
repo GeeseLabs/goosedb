@@ -32,10 +32,6 @@ use crate::TableScanSpec;
 use crate::WindowExpr;
 use crate::WindowFrame;
 
-pub(super) fn physical_scalar_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
-    crate::expr::literal_identity_eq(a, b)
-}
-
 fn physical_scalar_hash<H: Hasher>(v: &ScalarValue, state: &mut H) {
     crate::expr::literal_identity_hash(v, state);
 }
@@ -264,7 +260,7 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
                 depth: db,
             },
         ) => ia == ib && qa == qb && na == nb && ta == tb && nla == nlb && da == db,
-        (Expr::Literal(x), Expr::Literal(y)) => physical_scalar_eq(x, y),
+        (Expr::Literal(x), Expr::Literal(y)) => x.structural_eq(y),
         (
             Expr::BinaryExpr {
                 left: la,
@@ -700,7 +696,7 @@ fn physical_scan_hash<H: Hasher>(s: &TableScanSpec, state: &mut H) {
 pub(super) fn physical_rows_eq(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(ra, rb)| {
-            ra.len() == rb.len() && ra.iter().zip(rb).all(|(x, y)| physical_scalar_eq(x, y))
+            ra.len() == rb.len() && ra.iter().zip(rb).all(|(x, y)| x.structural_eq(y))
         })
 }
 

@@ -411,6 +411,46 @@ mod tests {
     }
 
     #[test]
+    fn narrow_decimal_predicates_compare_scaled_values_before_projection() {
+        let field = Field::new("v", DataType::Decimal(12, 2), false);
+        let values = [125, 12_500].map(|v| ScalarValue::Decimal128(v, 12, 2));
+        let dict =
+            SharedDict::from_vector(Vector::from_scalars(&field.data_type, &values).unwrap());
+        let ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: true,
+            emit_narrow_i64: true,
+            dict: Some(&dict),
+            fsst: None,
+        };
+        let preds = [EarlyPredicate::Cmp {
+            op: BinaryOp::Eq,
+            lit: values[0].clone(),
+        }];
+        let mask = precompute_dict_pred_mask(dict.vector(), &preds).unwrap();
+        let (entry, raw) = dict_bitpack_page(&[1, 0, 1, 1, 1, 1, 1, 1], 1, None);
+        let sparse = SelectivityVector::from_sorted_u32_indices(8, &[1]);
+        let mut scratch = PageDecodeScratch::new();
+        for dict_match_mask in [None, mask.as_deref()] {
+            for need_output_vector in [false, true] {
+                let eval = PagePredicates {
+                    preds: &preds,
+                    dict_match_mask,
+                    initial_active: Some(&sparse),
+                    need_output_vector,
+                };
+                let (sel, out) =
+                    eval_page_predicates(&raw, &entry, ctx, eval, &mut scratch).unwrap();
+                assert_eq!(sel.to_indices(), [1]);
+                assert_eq!(
+                    out.map(|v| v.get_scalar(1)),
+                    need_output_vector.then_some(ScalarValue::Int64(125))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dict_mask_selection_matches_rows_for_every_code_width() {
         let field = Field::new("k", DataType::Int64, true);
         let mut scratch = PageDecodeScratch::new();

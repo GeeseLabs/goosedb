@@ -21,9 +21,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
+use goose_ir::map_expr_children;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
-use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 
 use crate::BuiltinRuleId;
@@ -80,48 +80,85 @@ impl OptimizerRule for ConstantFolding {
     }
 }
 
-fn fold_bounded(reg: &FuncRegistry, node: &Expr) -> Option<ScalarValue> {
-    let children: &[&Expr] = match node {
-        Expr::BinaryExpr { left, right, .. } => &[left, right],
-        Expr::UnaryExpr { expr, .. } | Expr::Cast { expr, .. } | Expr::TryCast { expr, .. } => {
-            &[expr]
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => &[expr, low, high],
-        Expr::ScalarFunction { args, .. } => {
-            let safe = args
-                .iter()
-                .all(|arg| matches!(arg, Expr::Literal(value) if is_small_literal(value)));
-            return safe
-                .then(|| reg.eval_constant_expr(node).filter(is_small_literal))
-                .flatten();
-        }
-        Expr::InList { expr, list, .. } => {
-            let safe = matches!(expr.as_ref(), Expr::Literal(value) if is_small_literal(value))
-                && list
-                    .iter()
-                    .all(|item| matches!(item, Expr::Literal(value) if is_small_literal(value)));
-            return safe
-                .then(|| reg.eval_constant_expr(node).filter(is_small_literal))
-                .flatten();
-        }
-        _ => &[],
+fn fold_bounded(node: &Expr) -> Option<Expr> {
+    let mut oversized = |e: &Expr| matches!(e, Expr::Literal(value) if !is_small_literal(value));
+    let too_large = match node {
+        Expr::Case { .. } | Expr::Try(_) => node.any_expr(&mut oversized),
+        _ => node.any_child(oversized),
     };
-    if children
-        .iter()
-        .all(|child| matches!(child, Expr::Literal(value) if is_small_literal(value)))
-    {
-        reg.eval_constant_expr(node).filter(is_small_literal)
-    } else {
-        None
+    if too_large {
+        return None;
     }
+    FuncRegistry::get()
+        .eval_constant_expr(node)
+        .filter(is_small_literal)
+        .map(Expr::Literal)
 }
 
-fn try_fold_literal_node(reg: &FuncRegistry, node: &Expr, all_literals: bool) -> Option<Expr> {
-    all_literals
-        .then(|| fold_bounded(reg, node).map(Expr::Literal))
-        .flatten()
+#[stacksafe::stacksafe]
+fn fold_tree(
+    mut expr: Expr,
+    fold: &mut impl FnMut(Expr) -> Result<Transformed<Expr>, goose_ir::IrError>,
+) -> Result<Transformed<Expr>, goose_ir::IrError> {
+    // Let the registry select the arm before visiting any results.
+    if matches!(expr, Expr::Case { .. }) {
+        if let Some(value) = fold_bounded(&expr) {
+            return Ok(Transformed::yes(value));
+        }
+        if expr.intrinsic_properties().can_constant_fold() {
+            // Preserve a failing constant and its guards for runtime evaluation.
+            return Ok(Transformed::no(expr));
+        }
+    }
+    let mut changed = false;
+    if let Expr::Case {
+        operand,
+        when_then,
+        else_expr,
+        ..
+    } = &mut expr
+    {
+        let mut visit = |child: &mut Expr| {
+            let result = fold_tree(child.take(), fold)?;
+            changed |= result.transformed;
+            *child = result.data;
+            Ok::<_, goose_ir::IrError>(())
+        };
+        // A row-dependent CASE can still contain unreachable arms.
+        if let Some(base) = operand {
+            visit(base)?;
+        }
+        let mut fallback = else_expr.as_deref_mut();
+        for (when, then) in when_then {
+            visit(when)?;
+            let guard = match (operand.as_deref(), &*when) {
+                (None, Expr::Literal(v)) => Some(*v == ScalarValue::Boolean(true)),
+                (Some(base @ Expr::Literal(_)), Expr::Literal(_)) => {
+                    fold_bounded(&base.clone().eq(when.clone()))
+                        .map(|e| matches!(e, Expr::Literal(ScalarValue::Boolean(true))))
+                }
+                _ => None,
+            };
+            match guard {
+                Some(false) => continue,
+                Some(true) => {
+                    fallback = Some(then);
+                    break;
+                }
+                None => visit(then)?,
+            }
+        }
+        if let Some(value) = fallback {
+            visit(value)?;
+        }
+    } else {
+        let children = map_expr_children(expr, |child| fold_tree(child, fold))?;
+        changed = children.transformed;
+        expr = children.data;
+    }
+    let mut result = fold(expr)?;
+    result.transformed |= changed;
+    Ok(result)
 }
 
 /// Folds `x AND TRUE`, `x OR FALSE` and their absorbing counterparts. AND and OR
@@ -232,7 +269,6 @@ pub(crate) fn simplify(
     schema: &Schema,
     normalize_not: bool,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {
-    let reg = FuncRegistry::get();
     let effective_type = |e: &Expr| match e.get_type() {
         goose_ir::DataType::Null => e.data_type(schema).unwrap_or(goose_ir::DataType::Null),
         ty => ty,
@@ -242,35 +278,21 @@ pub(crate) fn simplify(
     let original = expr
         .any_child(|e| e.any_child(|_| true))
         .then(|| expr.clone());
-    let result = transform_expr_up(expr, &mut |mut node| {
+    let result = fold_tree(expr, &mut |mut node| {
         let all_lit = match &node {
-            Expr::BinaryExpr { left, right, .. } => matches!(
-                (left.as_ref(), right.as_ref()),
-                (Expr::Literal(_), Expr::Literal(_))
-            ),
-            Expr::UnaryExpr { expr: inner, .. }
-            | Expr::Cast { expr: inner, .. }
-            | Expr::TryCast { expr: inner, .. } => matches!(inner.as_ref(), Expr::Literal(_)),
-            Expr::Try(inner) => !inner.any_expr(
-                &mut |expr| matches!(expr, Expr::Literal(value) if !is_small_literal(value)),
-            ),
-            Expr::Between {
-                expr, low, high, ..
-            } => matches!(
-                (expr.as_ref(), low.as_ref(), high.as_ref()),
-                (Expr::Literal(_), Expr::Literal(_), Expr::Literal(_))
-            ),
-            Expr::ScalarFunction { args, .. } => {
-                !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Literal(_)))
-            }
-            Expr::InList { expr, list, .. } => {
-                !list.is_empty()
-                    && matches!(expr.as_ref(), Expr::Literal(_))
-                    && list.iter().all(|item| matches!(item, Expr::Literal(_)))
-            }
+            Expr::Try(_) => true,
+            Expr::ScalarFunction { args, .. } if args.is_empty() => false,
+            Expr::InList { list, .. } if list.is_empty() => false,
+            Expr::BinaryExpr { .. }
+            | Expr::UnaryExpr { .. }
+            | Expr::Cast { .. }
+            | Expr::TryCast { .. }
+            | Expr::Between { .. }
+            | Expr::ScalarFunction { .. }
+            | Expr::InList { .. } => !node.any_child(|e| !matches!(e, Expr::Literal(_))),
             _ => false,
         };
-        if let Some(folded) = try_fold_literal_node(reg, &node, all_lit) {
+        if all_lit && let Some(folded) = fold_bounded(&node) {
             return Ok(Transformed::yes(folded));
         }
         match &mut node {

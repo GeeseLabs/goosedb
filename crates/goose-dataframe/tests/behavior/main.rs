@@ -19,6 +19,7 @@ mod eager_distinct;
 mod fast_path_switches;
 mod iceberg;
 mod optimizer_plans;
+mod pivot_and_temp_view;
 mod plan_verification;
 mod real_stats_plans;
 #[path = "../common/rows.rs"]

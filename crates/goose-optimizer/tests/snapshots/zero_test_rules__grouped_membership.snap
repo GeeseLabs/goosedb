@@ -1,0 +1,45 @@
+---
+source: crates/goose-optimizer/tests/zero_test_rules.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[region]], aggr=[[SUM(qty) AS total]]
+│ facts: fallible, unique=[(region)]
+└─ Join (Inner): on=[k = id]
+   │ facts: fallible, not_null=[k, id], equiv=[[k, id]]
+   ├─ TableScan: fact projection=[*]
+   └─ Join (LeftSemi): on=[id = k]
+      │ facts: fallible, not_null=[id]
+      ├─ TableScan: dim projection=[*]
+      └─ Filter: (s > 10)
+         │ facts: fallible, unique=[(k)], not_null=[s], bounds={s: [11, 9223372036854775807]}
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty) AS s]]
+            │ facts: fallible, unique=[(k)]
+            └─ TableScan: fact projection=[*]
+
+== Optimization Passes ==
+[pre-reorder iter 2] GroupedMembership (APPLIED) [verify: ok]
+Aggregate: groupBy=[[region]], aggr=[[SUM(s) AS total]]
+│ facts: fallible, unique=[(region)]
+└─ Join (Inner): on=[k = id]
+   │ facts: fallible, not_null=[k, s, id], bounds={s: [11, 9223372036854775807]}, equiv=[[k, id]]
+   ├─ Filter: (s > 10)
+   │  │ facts: fallible, unique=[(k)], not_null=[s], bounds={s: [11, 9223372036854775807]}
+   │  └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty) AS s]]
+   │     │ facts: fallible, unique=[(k)]
+   │     └─ TableScan: fact projection=[*]
+   └─ TableScan: dim projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[region]], aggr=[[SUM(s) AS total]]
+│ facts: fallible, unique=[(region)]
+└─ Project: [s, region]
+   │ facts: fallible, not_null=[s], bounds={s: [11, 9223372036854775807]}
+   └─ Join (Inner): on=[id = k]
+      │ facts: fallible, not_null=[id, k, s], bounds={s: [11, 9223372036854775807]}, equiv=[[id, k]]
+      ├─ TableScan: dim projection=[*]
+      └─ Filter: (s > 10)
+         │ facts: fallible, unique=[(k)], not_null=[s], bounds={s: [11, 9223372036854775807]}
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty) AS s]]
+            │ facts: fallible, unique=[(k)]
+            └─ TableScan: fact projection=[*]

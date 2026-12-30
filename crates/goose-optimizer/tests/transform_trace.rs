@@ -39,6 +39,7 @@ use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::TraceOptions;
 use goose_optimizer::VerifyStatus;
+use goose_optimizer::rules::ConstantFolding;
 use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::rules::ProjectionPruning;
 use goose_optimizer::rules::SubqueryDecorrelation;
@@ -62,6 +63,41 @@ fn fresh_scan(table: &str, cols: &[(&str, DataType, bool)]) -> LogicalPlan {
         })
         .collect();
     LogicalPlan::TableScan(TableScanSpec::new(table, Schema::new(fields)))
+}
+
+#[test]
+fn constant_case_folds_only_the_selected_arm() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("ConstantFolding");
+    for (name, hit) in [("case_hit", true), ("case_error", false)] {
+        let fail = || binary(lit(1i64), BinaryOp::Mod, lit(0i64));
+        let expr = Expr::Case {
+            operand: Some(Box::new(lit(hit))),
+            when_then: vec![(lit(false), fail()), (lit(true), lit(7i64))],
+            else_expr: Some(Box::new(fail())),
+            data_type: DataType::Int64,
+        };
+        let plan = LogicalPlan::Project {
+            input: Box::new(bound_scan("t", &[(1, "x", DataType::Int64, false)])),
+            exprs: vec![expr],
+            schema: Schema::new(vec![
+                Field::new("v", DataType::Int64, true).with_id(ColumnId(2)),
+            ]),
+        };
+        let result = Optimizer::with_rules(vec![Box::new(ConstantFolding)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(
+            !result.has_verify_errors(),
+            "{:?}",
+            result.first_verify_error()
+        );
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), hit);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
 }
 
 #[test]

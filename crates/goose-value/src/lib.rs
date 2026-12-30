@@ -64,6 +64,18 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
+    /// Whether substitution preserves the exact type and representation, including
+    /// signed zeros, NaN payloads, decimal metadata and Variant encodings.
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Float32(a), Self::Float32(b)) => a.to_bits() == b.to_bits(),
+            (Self::Float64(a), Self::Float64(b)) => a.to_bits() == b.to_bits(),
+            (Self::Decimal128(a, p, s), Self::Decimal128(b, q, t)) => (a, p, s) == (b, q, t),
+            (Self::Variant(a), Self::Variant(b)) => a.as_bytes() == b.as_bytes(),
+            _ => self == other,
+        }
+    }
+
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Decimal128(_, p, s) => DataType::Decimal(*p, *s),

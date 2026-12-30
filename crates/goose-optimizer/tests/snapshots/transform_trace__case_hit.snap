@@ -1,0 +1,19 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [CASE true WHEN false THEN (1 % 0) WHEN true THEN 7 ELSE (1 % 0) END AS v]
+│ facts: fallible
+└─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ConstantFolding (APPLIED) [verify: ok]
+Project: [7 AS v]
+│ facts: const={v=7}, not_null=[v]
+└─ TableScan: t projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Project: [7 AS v]
+│ facts: const={v=7}, not_null=[v]
+└─ TableScan: t projection=[*]

@@ -855,7 +855,7 @@ impl<'a> SqlBinder<'a> {
                 if_exists,
                 temporary,
             } => Ok(SqlStatement::DropView {
-                name: expr::object_name_str(&name),
+                name: alter::declared_parts(&name)?.join("."),
                 if_exists,
                 temporary,
             }),
@@ -880,13 +880,7 @@ impl<'a> SqlBinder<'a> {
                 )?;
                 let span = view.query_sql_span;
                 let query_sql = sql[span.start..span.end].trim().to_owned();
-                let name = view
-                    .name
-                    .0
-                    .iter()
-                    .map(declared_name)
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let name = alter::declared_parts(&view.name)?.join(".");
                 let columns = view
                     .columns
                     .map(|cols| cols.iter().map(declared_name).collect::<Vec<_>>());

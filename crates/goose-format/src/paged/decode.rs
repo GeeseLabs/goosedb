@@ -957,7 +957,7 @@ pub fn decode_page(
             ));
         }
         let column = one.columns.remove(0);
-        if ctx.emit_narrow_i64 {
+        if ctx.narrow_decimal_i64 && ctx.emit_narrow_i64 {
             return column
                 .try_narrow_decimal_to_i64()
                 .map_err(IoError::from_vector);
@@ -1005,6 +1005,19 @@ pub fn eval_page_predicates(
     eval: PagePredicates<'_>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
+    // Filter with the decimal scale intact. Narrow only the projected output.
+    if ctx.narrow_decimal_i64 && ctx.emit_narrow_i64 {
+        let logical = ColumnDecodeContext {
+            emit_narrow_i64: false,
+            ..ctx
+        };
+        let (sel, output) = eval_page_predicates(raw, entry, logical, eval, scratch)?;
+        let output = output
+            .map(|v| v.try_narrow_decimal_to_i64())
+            .transpose()
+            .map_err(IoError::from_vector)?;
+        return Ok((sel, output));
+    }
     let num_rows = entry.num_rows as usize;
     let encoding = entry.encoding();
     let PagePredicates {

@@ -21,6 +21,8 @@ mod tests {
     use goose_format::paged::page_pruned_by_predicates;
     use goose_function::predicate::EarlyPredicate;
     use goose_ir::DataType;
+    use goose_ir::ScalarValue::Float32;
+    use goose_ir::ScalarValue::Float64;
     use goose_vector::RuntimeFilter;
 
     fn int_page(lo: i64, hi: i64) -> PageEntry {
@@ -36,6 +38,27 @@ mod tests {
                 codec: PageCodec::None,
             },
             min_max: PageMinMax::I64(lo, hi),
+        }
+    }
+
+    #[test]
+    fn float_between_prunes_only_disjoint_closed_ranges() {
+        let page = PageEntry {
+            min_max: PageMinMax::F64(1.0, 2.0),
+            ..int_page(1, 2)
+        };
+        for (low, high, pruned) in [
+            (Float32(3.0), Float32(4.0), true),
+            (Float64(-1.0), Float32(0.0), true),
+            (Float32(2.0), Float64(3.0), false),
+            (Float32(f32::NAN), Float32(0.0), false),
+            (Float32(3.0), Float64(f64::NAN), false),
+        ] {
+            let pred = EarlyPredicate::Between { low, high };
+            assert_eq!(
+                page_pruned_by_predicates(&page, &DataType::Float32, &[pred]),
+                pruned
+            );
         }
     }
 

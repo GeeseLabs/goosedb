@@ -260,6 +260,13 @@ fn timestamp_precision_matches_storage_in_every_declaration() {
 }
 
 #[test]
+fn pivot_rejects_incomparable_keys() {
+    let sql = "SELECT * FROM (SELECT 1 AS k) t PIVOT (COUNT(*) FOR k IN (TRUE))";
+    let err = sql_to_plan(sql, &test_catalog()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TypeMismatch, "{err}");
+}
+
+#[test]
 fn variadic_numeric_types_are_independent_of_input_order() {
     let catalog = test_catalog();
     for (types, expected) in [
@@ -292,6 +299,10 @@ fn variadic_numeric_types_are_independent_of_input_order() {
                 format!("SELECT COALESCE({a}, {b}, {c})"),
                 format!("VALUES ({a}), ({b}), ({c})"),
                 format!("SELECT {a} UNION ALL SELECT {b} UNION ALL SELECT {c}"),
+                format!(
+                    "SELECT v FROM (SELECT {a} AS a, {b} AS b, {c} AS c) t \
+                     UNPIVOT (v FOR k IN (a, b, c))"
+                ),
                 format!("SELECT {a} EXCEPT SELECT {b} INTERSECT SELECT {c}"),
             ] {
                 let SqlStatement::Query(plan) = sql_to_plan(&sql, &catalog).unwrap() else {
@@ -330,6 +341,7 @@ fn variadic_type_errors_identify_the_input_that_breaks_the_rule() {
             format!("SELECT CASE {a} WHEN NULL THEN 0 WHEN {b} THEN 1 END"),
             format!("SELECT {a} IN (NULL, {b})"),
             format!("VALUES ({a}), ({b})"),
+            format!("SELECT * FROM (SELECT 1 AS id) t UNPIVOT (v FOR k IN ({a}, {b}))"),
             format!("SELECT {a} UNION ALL (SELECT NULL INTERSECT SELECT {b})"),
         ] {
             let error = sql_to_plan(&sql, &catalog).unwrap_err();
@@ -376,6 +388,10 @@ fn variadic_type_errors_identify_the_input_that_breaks_the_rule() {
         ),
         (
             "SELECT x IN (y) FROM (SELECT 1::DECIMAL(10,2) x, 2::DOUBLE y) t",
+            "y",
+        ),
+        (
+            "SELECT * FROM (SELECT 9007199254740993 x, 2::DOUBLE y) t UNPIVOT (v FOR k IN (x, y))",
             "y",
         ),
     ] {
@@ -1770,6 +1786,17 @@ fn sql_error_formats_source_snippets_and_suggestions() {
 fn view_statements_and_dependencies() {
     use goose_sql::StatementSource;
     let catalog = test_catalog();
+    for sql in [
+        r#"CREATE OR REPLACE VIEW Db."Foo" AS SELECT 1"#,
+        r#"DROP VIEW IF EXISTS Db."Foo""#,
+    ] {
+        match sql_to_plan(sql, &catalog).unwrap() {
+            SqlStatement::CreateView { name, .. } | SqlStatement::DropView { name, .. } => {
+                assert_eq!(name, "db.Foo");
+            }
+            _ => panic!("expected view statement: {sql}"),
+        }
+    }
     for sql in ["SHOW VIEWS", "SHOW VIEWS IN db.ns"] {
         goose_sql::validate_read_only_sql(sql).unwrap();
         assert!(goose_sql::statement_sources(sql).unwrap().read_only);
