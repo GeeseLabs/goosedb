@@ -304,7 +304,10 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         })
     };
 
-    let exact_scan_filters = goose_ir::split_conjunction(pred_exact.clone());
+    let exact_scan_filters: Vec<_> = goose_ir::split_conjunction_ref(&pred_exact)
+        .into_iter()
+        .cloned()
+        .collect();
     let phys_pq = PhysicalPlanner::new(&cfg, &cat)
         .plan(&make_plan(
             "items_pq",

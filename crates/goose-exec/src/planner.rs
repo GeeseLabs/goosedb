@@ -52,7 +52,7 @@ use goose_ir::SinkFormat;
 use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_vector::TableSource;
 pub(crate) use join::build_side;
 pub use join::build_side::BuildSide;
@@ -502,13 +502,13 @@ impl<'a> PhysicalPlanner<'a> {
         }
         let mut residual = Vec::new();
         let mut elided_any = false;
-        for c in split_conjunction(predicate.clone()) {
-            let covered = scan_slots_match(&c)
-                && normalize_in_scan(&c).is_some_and(|norm| exact_pushed.contains(&norm));
+        for c in split_conjunction_ref(predicate) {
+            let covered = scan_slots_match(c)
+                && normalize_in_scan(c).is_some_and(|norm| exact_pushed.contains(&norm));
             if covered {
                 elided_any = true;
             } else {
-                residual.push(c);
+                residual.push(c.clone());
             }
         }
         if !elided_any {

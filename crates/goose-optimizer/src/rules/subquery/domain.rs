@@ -399,8 +399,8 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
         );
     if per_binding {
         let needs = |predicate: &Expr| {
-            split_conjunction(predicate.clone())
-                .iter()
+            goose_ir::split_conjunction_ref(predicate)
+                .into_iter()
                 .any(|p| has_outer(p) && correlation_key(p).is_none())
         };
         match plan {

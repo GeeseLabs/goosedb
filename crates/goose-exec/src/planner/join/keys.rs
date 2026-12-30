@@ -23,7 +23,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::combine_conjunction;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::config::JoinDistribution;
 use crate::error::ExecError;
@@ -112,14 +112,14 @@ pub(crate) fn extract_null_join_keys(
             && !column_side(right, left_schema)
     };
     let mut keys = Vec::new();
-    let mut residual = Vec::new();
-    for term in split_conjunction(filter.clone()) {
+    let mut residual_refs = Vec::new();
+    for term in split_conjunction_ref(filter) {
         if let Expr::BinaryExpr {
             left,
             op: goose_ir::BinaryOp::IsNotDistinctFrom,
             right,
             ..
-        } = &term
+        } = term
         {
             if is_oriented(left, right) {
                 keys.push((left.as_ref().clone(), right.as_ref().clone()));
@@ -130,11 +130,12 @@ pub(crate) fn extract_null_join_keys(
                 continue;
             }
         }
-        residual.push(term);
+        residual_refs.push(term);
     }
     if keys.is_empty() {
         return None;
     }
+    let residual: Vec<Expr> = residual_refs.into_iter().cloned().collect();
     if join_type == JoinType::LeftMarkIn {
         // LeftMarkIn reserves the last key slot for the IN membership key; insert
         // null-safe correlation domain keys before it so the membership slot stays last.
