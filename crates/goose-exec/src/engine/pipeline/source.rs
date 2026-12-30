@@ -208,28 +208,6 @@ fn fold_elided_join_projections(
     Ok((!needed.iter().copied().eq(0..spec.schema.len())).then_some(needed))
 }
 
-/// A whole file of a scan, placed like a storage range before the file is opened.
-#[derive(Debug)]
-struct WholeFile {
-    index: usize,
-    name: String,
-    bytes: u64,
-}
-
-impl goose_vector::CustomMorsel for WholeFile {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn estimated_storage_bytes(&self) -> Option<u64> {
-        Some(self.bytes)
-    }
-
-    fn locality_key(&self) -> Option<&str> {
-        Some(&self.name)
-    }
-}
-
 /// A whole file holds at most this multiple of one worker's average bytes. Placement fills
 /// owners to 125% of the average before any overflows, so an owner exceeds that by at most
 /// one such file, while every worker opens only its own files instead of every footer.
@@ -255,30 +233,8 @@ pub fn owned_whole_files(
     {
         return Ok(None);
     }
-    let mut units: Vec<IoMorsel> = files
-        .iter()
-        .enumerate()
-        .map(|(index, &(name, bytes))| {
-            IoMorsel::custom(WholeFile {
-                index,
-                name: name.to_owned(),
-                bytes,
-            })
-        })
-        .collect();
-    let Some(placements) =
-        crate::engine::affinity::Placements::inventory(&units, 1, ring.len(), false, pool)?
-    else {
-        return Ok(None);
-    };
-    placements.retain(&mut units, ring, shard, shared_cache)?;
-    let mut owned = vec![false; files.len()];
-    for unit in &units {
-        if let Some(file) = unit.downcast_custom::<WholeFile>() {
-            owned[file.index] = true;
-        }
-    }
-    Ok(Some(owned))
+    crate::engine::affinity::Placements::owned_files(files, ring, shard, shared_cache, pool)
+        .map(Some)
 }
 
 /// The scan column carrying a global TopN's primary key, with the cutoff its drivers share.
@@ -608,7 +564,7 @@ pub fn build_scan_source(
             fetcher,
             cancelled,
         );
-        let is_memory_source = ts.as_any().is::<goose_vector::MemoryTableSource>();
+        let is_memory_source = matches!(ts.storage(), goose_vector::source::TableStorage::Memory);
         let mut needs_stream_rf =
             !runtime_filters.is_empty() && (!ts.supports_unprojected_filters() || is_memory_source);
         let (morsels, scan_stats) = match lease.unit_kind {

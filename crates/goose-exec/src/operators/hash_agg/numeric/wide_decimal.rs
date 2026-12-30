@@ -19,7 +19,6 @@ use goose_vector::Bitmap;
 use crate::error::ExecError;
 
 /// The sum of at most u64::MAX signed i128 coefficients fits in 192 bits.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WideDecimal {
     low: u128,

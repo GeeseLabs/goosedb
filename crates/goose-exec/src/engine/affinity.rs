@@ -26,9 +26,13 @@ pub fn path_hash(path: &str) -> u64 {
     goose_ir::hash::hash_bytes(path.as_bytes())
 }
 
+pub(crate) fn object_key(object: &str, range: u64) -> u64 {
+    hash_u64(path_hash(object) ^ hash_u64(range))
+}
+
 pub fn key(split: &IoMorsel, subdivide: bool) -> Option<u64> {
     let (object, range) = split.locality_key()?;
-    let unit = hash_u64(path_hash(object) ^ hash_u64(range));
+    let unit = object_key(object, range);
     if let IoMorsel::Custom(m) = split
         && subdivide
     {
@@ -37,13 +41,55 @@ pub fn key(split: &IoMorsel, subdivide: bool) -> Option<u64> {
     Some(unit)
 }
 
-pub(super) struct Placements {
+pub(crate) struct Placements {
     ranges: Vec<(u64, u128)>,
     subdivide: bool,
     _charge: MemoryReservation,
 }
 
 impl Placements {
+    pub(crate) fn owned_files(
+        files: &[(&str, u64)],
+        ring: &[u64],
+        shard: usize,
+        shared_cache: bool,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> exn::Result<Vec<bool>, ExecError> {
+        let mut charge = MemoryReservation::new(pool, "Scan affinity");
+        charge.try_resize(
+            files
+                .len()
+                .saturating_mul(size_of::<(u64, u128)>())
+                .saturating_add(ring.len().saturating_mul(size_of::<u128>())),
+        )?;
+        let mut ranges: Vec<(u64, u128)> = files
+            .iter()
+            .map(|&(name, size)| (object_key(name, 0), u128::from(size.max(1))))
+            .collect();
+        ranges.sort_unstable_by_key(|&(key, _)| key);
+        ranges.dedup_by(|next, first| {
+            if next.0 != first.0 {
+                return false;
+            }
+            first.1 += next.1;
+            true
+        });
+        assign(&mut ranges, ring, shared_cache);
+        ranges.sort_unstable_by_key(|&(key, _)| key);
+        let owned = files
+            .iter()
+            .map(|&(name, _)| {
+                let key = object_key(name, 0);
+                let idx = ranges
+                    .binary_search_by_key(&key, |&(k, _)| k)
+                    .expect("file key is present in affinity inventory");
+                ranges[idx].1 == shard as u128
+            })
+            .collect();
+        charge.clear();
+        Ok(owned)
+    }
+
     pub(super) fn inventory(
         splits: &[IoMorsel],
         row_bytes: usize,

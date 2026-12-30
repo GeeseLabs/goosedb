@@ -42,7 +42,6 @@ pub struct Driver {
 
 impl HashAggMode {
     /// Replay a single grouping component without adaptive promotion or parallel scheduling.
-    #[doc(hidden)]
     pub fn utf8_aggregation(
         self,
         schema: &Arc<Schema>,
