@@ -37,7 +37,7 @@ use crate::ExecError;
 
 /// Admit the decoded concat peak before materializing any branch. Reordering
 /// shares its slabs and arena, so only their retained payload outlives concat.
-fn assemble_case(
+pub(super) fn assemble_case(
     target: &DataType,
     parts: &[Vector],
     order: &[u32],
