@@ -33,11 +33,13 @@ use crate::pool::MorselThreadPool;
 use crate::pool::NodePoolScope;
 use crate::pool::QuantumBudget;
 use crate::pool::QuantumStep;
+use crate::pool::active_driver_host;
 use crate::pool::nested_ns;
 use crate::pool::node_pool_clone;
 use crate::pool::profiling;
 use crate::pool::replace_current_driver;
 use crate::pool::replace_current_pipeline_driver;
+use crate::pool::replace_driver_host;
 
 pub(crate) type ErasedFn =
     *const (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync + 'static);
@@ -166,20 +168,37 @@ impl QueryExecutionScope {
     // Simulation and credit continuations run on the query's bound pool.
     pub(crate) fn capture() -> Self {
         let node = node_pool_clone();
+        let host = node
+            .as_ref()
+            .and_then(|p| p.host().cloned())
+            .unwrap_or_else(active_driver_host);
+        Self::capture_for_host(host)
+    }
+
+    pub(crate) fn capture_for_host(context: Arc<goose_ir::GlobalContext>) -> Self {
+        let node = node_pool_clone();
         let tenant = node
             .as_ref()
             .map_or_else(Default::default, |p| p.tenant().clone());
-        Self::new(tenant, node)
+        Self::for_host(context, tenant, node)
     }
 
-    pub(crate) fn new(tenant: goose_ir::TenantTag, node: Option<Arc<MorselThreadPool>>) -> Self {
+    pub(crate) fn for_host(
+        context: Arc<goose_ir::GlobalContext>,
+        tenant: goose_ir::TenantTag,
+        node: Option<Arc<MorselThreadPool>>,
+    ) -> Self {
         Self {
-            context: goose_ir::GlobalContext::current(),
+            context,
             tenant,
             node,
             deadline: goose_vector::QueryDeadline::current(),
             scan_budget: goose_vector::ScanByteBudget::current(),
         }
+    }
+
+    pub(crate) fn host(&self) -> &Arc<goose_ir::GlobalContext> {
+        &self.context
     }
 
     /// Install the submitting query for synchronous APIs that still read ambient state.
@@ -379,16 +398,19 @@ pub(crate) fn with_driver<T>(
     let _query_cpu = query.scan_budget.enter_query_cpu();
     struct Restore(
         Option<(*const PoolState, goose_ir::TenantTag)>,
+        Option<Arc<goose_ir::GlobalContext>>,
         Option<(usize, usize)>,
     );
     impl Drop for Restore {
         fn drop(&mut self) {
-            replace_current_pipeline_driver(self.1);
+            replace_current_pipeline_driver(self.2);
+            replace_driver_host(self.1.take());
             replace_current_driver(self.0.take());
         }
     }
     let _guard = Restore(
         replace_current_driver(Some((std::ptr::from_ref(pool), query.tenant.clone()))),
+        replace_driver_host(Some(Arc::clone(&query.context))),
         replace_current_pipeline_driver(Some((pipeline, driver))),
     );
     run()
@@ -431,7 +453,9 @@ pub(crate) fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize
         nested_ns: nested_ns(),
         sim: None,
     };
-    let cpu = task.worker_node.then(CpuCharge::start);
+    let cpu = task
+        .worker_node
+        .then(|| CpuCharge::start_for_host(task.query.host()));
     // Safety: the caller observes both remaining and in_flight under completion.lock().
     let result = catch_unwind(AssertUnwindSafe(|| {
         let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
@@ -456,7 +480,10 @@ pub(crate) fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize
         None
     };
     let elapsed = cpu
-        .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
+        .map_or_else(
+            || budget.elapsed_ns(),
+            |c| c.elapsed_for_host(task.query.host()),
+        )
         .max(1);
     let mut next = match result {
         Ok(step) => step,

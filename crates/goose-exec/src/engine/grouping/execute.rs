@@ -707,7 +707,12 @@ fn execute_ordered_agg_branch<'plan>(
     metrics: Arc<OperatorMetrics>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
-    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    let host = ctx
+        .memory_pool
+        .as_ref()
+        .and_then(|pool| pool.host().cloned())
+        .unwrap_or_else(crate::pool::active_driver_host);
+    let start_ns = host.monotonic_ns();
     let ordered_ctx = ctx.with_require_merge_join_order(true);
     let (input_stream, child_prof) =
         crate::engine::execute_node_stream(req.input, &ordered_ctx, &mut None)?;
@@ -732,11 +737,7 @@ fn execute_ordered_agg_branch<'plan>(
         Arc::clone(&metrics),
         &|| ctx.check_cancelled(),
     )?;
-    metrics.add_wall_ns(
-        goose_ir::GlobalContext::current()
-            .monotonic_ns()
-            .saturating_sub(start_ns),
-    );
+    metrics.add_wall_ns(host.monotonic_ns().saturating_sub(start_ns));
     let node = ExecutionProfileNode {
         kind: agg_kind,
         rf_meta: Default::default(),

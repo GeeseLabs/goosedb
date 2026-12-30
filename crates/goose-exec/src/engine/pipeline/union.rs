@@ -47,9 +47,14 @@ use crate::pool::MorselThreadPool;
 const UNION_PARALLEL_EXTRA_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum extra working memory for concurrent branches beyond the largest branch.
-pub(crate) fn union_parallel_extra_budget_cap() -> u64 {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
+pub(crate) fn union_parallel_extra_budget_cap(ctx: &ExecutionContext<'_>) -> u64 {
+    let memory_bytes = ctx.config.host_memory_bytes.or_else(|| {
+        ctx.memory_pool
+            .as_ref()
+            .and_then(|pool| pool.host())
+            .and_then(|host| host.memory_capacity_bytes())
+    });
+    memory_bytes
         .map(|bytes| ((bytes / 64) as u64).clamp(32 << 20, 256 << 20))
         .unwrap_or(UNION_PARALLEL_EXTRA_BUDGET_BYTES)
 }
@@ -70,7 +75,7 @@ pub struct UnionSchedule {
 
 /// Computes the extra working-memory budget available for overlapping `UnionExec` branches.
 pub fn union_extra_budget(ctx: &ExecutionContext<'_>) -> u64 {
-    let cap = union_parallel_extra_budget_cap();
+    let cap = union_parallel_extra_budget_cap(ctx);
     match ctx.memory_pool.as_ref().filter(|pool| pool.is_bounded()) {
         Some(pool) => cap.min((pool.limit_bytes() / 4) as u64),
         None => cap,
@@ -226,7 +231,7 @@ pub(crate) fn should_flush_before(
 
 pub(crate) fn tight_branch_budget(ctx: &ExecutionContext<'_>) -> bool {
     ctx.memory_pool.as_ref().is_some_and(|pool| {
-        let threshold = union_parallel_extra_budget_cap().min(64 << 20) * 4;
+        let threshold = union_parallel_extra_budget_cap(ctx).min(64 << 20) * 4;
         pool.is_constrained() && (pool.available_bytes() as u64) < threshold
     })
 }

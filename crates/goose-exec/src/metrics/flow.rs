@@ -81,16 +81,32 @@ impl goose_ir::runtime::Service for FlowSink {
 /// Gates decoded-byte accounting on sampling in the active instance.
 #[inline]
 pub fn is_active() -> bool {
-    crate::ExecGlobalContext::current()
-        .active_samplers
-        .load(Ordering::Relaxed)
-        != 0
+    let host = crate::pool::active_driver_host();
+    is_active_for_host(&host)
+}
+
+#[inline]
+pub fn is_active_for_host(host: &GlobalContext) -> bool {
+    host.extension::<crate::ExecGlobalContext>()
+        .is_some_and(|exec| exec.active_samplers.load(Ordering::Relaxed) != 0)
 }
 
 /// Record the active flow operator on the current OS thread for the duration of the guard.
 #[inline]
 pub(crate) fn enter_op(metrics: &OperatorMetrics) -> Option<goose_vector::ThreadFlowOpGuard> {
     if !is_active() {
+        return None;
+    }
+    let op = metrics.flow_op();
+    (op != goose_vector::NO_FLOW_OP).then(|| goose_vector::enter_thread_flow_op(op))
+}
+
+#[inline]
+pub fn enter_op_for_host(
+    host: &GlobalContext,
+    metrics: &OperatorMetrics,
+) -> Option<goose_vector::ThreadFlowOpGuard> {
+    if !is_active_for_host(host) {
         return None;
     }
     let op = metrics.flow_op();
@@ -114,7 +130,11 @@ pub enum FlowSampleConfigResolution {
 /// [`FlowSampleConfigResolution::Invalid`] when `GOOSE_FLOW_SAMPLE_MS` is malformed or missing
 /// `GOOSE_FLOW_SAMPLE_OUT`.
 pub fn resolve_config_checked() -> FlowSampleConfigResolution {
-    let host = GlobalContext::current();
+    let host = crate::pool::active_driver_host();
+    resolve_config_checked_for_host(&host)
+}
+
+pub fn resolve_config_checked_for_host(host: &GlobalContext) -> FlowSampleConfigResolution {
     let Some(raw_ms) = host.env_var(FLOW_SAMPLE_MS_ENV) else {
         return FlowSampleConfigResolution::Disabled;
     };
@@ -151,6 +171,13 @@ pub fn resolve_config_checked() -> FlowSampleConfigResolution {
 /// `GOOSE_FLOW_SAMPLE_OUT`), never writing to an implicit path in the current working directory.
 pub fn resolve_config() -> Option<FlowSampleConfig> {
     match resolve_config_checked() {
+        FlowSampleConfigResolution::Enabled(cfg) => Some(cfg),
+        FlowSampleConfigResolution::Disabled | FlowSampleConfigResolution::Invalid(_) => None,
+    }
+}
+
+pub fn resolve_config_for_host(host: &GlobalContext) -> Option<FlowSampleConfig> {
+    match resolve_config_checked_for_host(host) {
         FlowSampleConfigResolution::Enabled(cfg) => Some(cfg),
         FlowSampleConfigResolution::Disabled | FlowSampleConfigResolution::Invalid(_) => None,
     }
@@ -703,7 +730,24 @@ impl FlowSampler {
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
+        let host = pool
+            .host()
+            .cloned()
+            .unwrap_or_else(crate::pool::active_driver_host);
+        Self::start_local_for_host(host, plan, pool, spill, budget, query_hash, build_commit)
+    }
+
+    pub fn start_local_for_host(
+        host: Arc<GlobalContext>,
+        plan: &PhysicalPlan,
+        pool: Arc<MemoryPool>,
+        spill: Option<Arc<dyn SpillRuntime>>,
+        budget: ScanByteBudget,
+        query_hash: Option<&str>,
+        build_commit: Option<&str>,
+    ) -> Option<Self> {
         Self::start_with_source(
+            host,
             plan,
             WorkerSource::Local {
                 pool,
@@ -722,8 +766,25 @@ impl FlowSampler {
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
+        Self::start_distributed_for_host(
+            crate::pool::active_driver_host(),
+            plan,
+            workers,
+            query_hash,
+            build_commit,
+        )
+    }
+
+    pub fn start_distributed_for_host(
+        host: Arc<GlobalContext>,
+        plan: &PhysicalPlan,
+        workers: Arc<DistributedFlowWorkers>,
+        query_hash: Option<&str>,
+        build_commit: Option<&str>,
+    ) -> Option<Self> {
         let worker_ids = workers.worker_ids();
         Self::start_with_source(
+            host,
             plan,
             WorkerSource::Distributed { workers },
             worker_ids,
@@ -733,13 +794,14 @@ impl FlowSampler {
     }
 
     fn start_with_source(
+        host: Arc<GlobalContext>,
         plan: &PhysicalPlan,
         source: WorkerSource,
         worker_ids: Vec<String>,
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
-        let cfg = resolve_config()?;
+        let cfg = resolve_config_for_host(&host)?;
         let registry = FlowRegistry::from_plan(plan);
         let query_hash = query_hash
             .map(ToOwned::to_owned)
@@ -747,10 +809,11 @@ impl FlowSampler {
         let commit = build_commit
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| default_build_commit().to_owned());
-        Self::spawn(cfg, registry, source, worker_ids, query_hash, commit)
+        Self::spawn(host, cfg, registry, source, worker_ids, query_hash, commit)
     }
 
     fn spawn(
+        host: Arc<GlobalContext>,
         cfg: FlowSampleConfig,
         registry: Arc<FlowRegistry>,
         source: WorkerSource,
@@ -758,8 +821,8 @@ impl FlowSampler {
         query_hash: String,
         commit: String,
     ) -> Option<Self> {
-        let host = GlobalContext::current();
         let sink = host.extension::<FlowSink>()?;
+        let owner = host.service_or_init(crate::ExecGlobalContext::for_host);
         let mut writer = (sink.open)(&cfg.output_path).ok()?;
         let mut line = String::with_capacity(1024);
         write_header(
@@ -823,7 +886,6 @@ impl FlowSampler {
 
         match handle {
             Ok(handle) => {
-                let owner = crate::ExecGlobalContext::current();
                 owner.active_samplers.fetch_add(1, Ordering::Relaxed);
                 Some(Self {
                     owner,
