@@ -133,8 +133,9 @@ pub(super) fn load_remote_files_with_known_sizes(
         },
         |(key, listed_len), raw| {
             interrupt()?;
+            let file_version = raw.file_version;
             let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, *listed_len, raw)?;
-            build_cached_parquet_file_with(
+            let mut file = build_cached_parquet_file_with(
                 ParquetFileInput {
                     path: PathBuf::from(key),
                     key: key.clone(),
@@ -145,7 +146,9 @@ pub(super) fn load_remote_files_with_known_sizes(
                 },
                 table_schema,
                 interrupt,
-            )
+            )?;
+            file.file_version = file_version;
+            Ok(file)
         },
     )
 }
@@ -560,6 +563,10 @@ fn build_cached_parquet_file_with(
         }
         Schema::new(fields)
     });
+    let file_version = pread
+        .as_ref()
+        .and_then(|p| p.version().ok())
+        .map(|(_, version)| version);
     let mut file = CachedParquetFile {
         path,
         key,
@@ -579,6 +586,7 @@ fn build_cached_parquet_file_with(
         col_rg_stats: Arc::from([]),
         total_rows,
         file_size,
+        file_version,
     };
     align_file_schema(&mut file, table_schema);
     Ok(file)
@@ -700,6 +708,7 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
 pub(crate) struct RawParquetFooter {
     reservation: ReadReservation,
     pub(crate) file_len: u64,
+    pub(crate) file_version: Option<u64>,
     pub(crate) footer_start: u64,
     pub(crate) raw_footer: Bytes,
     pub(crate) tail: Bytes,
@@ -769,6 +778,7 @@ pub(crate) fn decode_parquet_footer_metadata(
     let RawParquetFooter {
         reservation: _reservation,
         file_len,
+        file_version: _,
         footer_start,
         raw_footer,
         tail,
@@ -819,18 +829,23 @@ async fn fetch_parquet_footer_bytes_inner(
         ))
     };
     // A recorded length addresses the tail directly. Otherwise a suffix read returns the
-    // length and the tail in one request, and stores without one take a size probe first.
+    // length and the tail in one request, and stores without one take a metadata probe first.
     let suffix = if listed_len.is_none() {
-        store.try_read_suffix(key, limit as usize).await?
+        store
+            .try_read_suffix_with_metadata(key, limit as usize)
+            .await?
     } else {
         None
     };
-    let (file_len, tail) = match suffix {
-        Some(suffix) => suffix,
+    let (file_len, file_version, tail) = match suffix {
+        Some((meta, tail)) => (meta.length, meta.version, tail),
         None => {
-            let len = match listed_len {
-                Some(len) => len,
-                None => store.file_len(key).await?,
+            let (len, version) = match listed_len {
+                Some(len) => (len, None),
+                None => {
+                    let meta = store.file_metadata(key).await?;
+                    (meta.length, meta.version)
+                }
             };
             if len < PARQUET_MIN_FILE_BYTES {
                 exn::bail!(too_small(len));
@@ -839,7 +854,7 @@ async fn fetch_parquet_footer_bytes_inner(
             let bytes = store
                 .get_with_hint(key, len - n, n as usize, crate::CacheHint::HotMetadata)
                 .await?;
-            (len, bytes)
+            (len, version, bytes)
         }
     };
     if file_len < PARQUET_MIN_FILE_BYTES {
@@ -904,6 +919,7 @@ async fn fetch_parquet_footer_bytes_inner(
     Ok(RawParquetFooter {
         reservation,
         file_len,
+        file_version,
         footer_start,
         raw_footer,
         tail,

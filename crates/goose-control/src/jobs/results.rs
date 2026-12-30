@@ -370,12 +370,15 @@ impl ResultWriter {
             // Ephemeral jobs have no durable record from which to recover a remote spill.
             let dir =
                 std::env::temp_dir().join(format!("goose-results-{}", goose_io::new_run_id()));
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
             builder
                 .create(&dir)
                 .map_err(|e| ControlError::internal(e.to_string()))?;

@@ -128,6 +128,16 @@ pub struct CachedParquetFile {
     exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
     pub total_rows: u64,
     pub file_size: u64,
+    pub(crate) file_version: Option<u64>,
+}
+
+fn initial_revision(files: &[CachedParquetFile]) -> Option<crate::object_store::FileStamps> {
+    let mut stamps = Vec::with_capacity(files.len());
+    for file in files {
+        let version = file.file_version?;
+        stamps.push((file.key.clone(), file.file_size, version));
+    }
+    Some(stamps.into())
 }
 
 /// Polled during long metadata work; its error ends the work and is returned.
@@ -525,6 +535,7 @@ impl ParquetTableSource {
         let mut files = metadata::load_local_files_parallel(&keys, None)?;
         let total_rows: u64 = files.iter().map(|cf| cf.total_rows).sum();
         let total_bytes: u64 = files.iter().map(|cf| cf.file_size).sum();
+        let revision = initial_revision(&files);
         let schema = unify_file_schemas(&mut files)?;
         let partition_layout = footer_partition_layout(&files, &[], None);
 
@@ -549,7 +560,7 @@ impl ParquetTableSource {
             object_store_opts: ObjectStoreScanOptions::default(),
             storage_credentials: Default::default(),
             hive_partitioning: true,
-            revision: None,
+            revision,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }
@@ -703,6 +714,7 @@ impl ParquetTableSource {
             .collect();
         let mut schema = physical_schema.clone();
         schema.fields.extend(hive.fields.iter().cloned());
+        let revision = initial_revision(&files);
         Ok(Self {
             name: name.into(),
             paths: files.iter().map(|f| f.path.clone()).collect(),
@@ -724,7 +736,7 @@ impl ParquetTableSource {
             object_store_opts: opts,
             storage_credentials: credentials,
             hive_partitioning,
-            revision: None,
+            revision,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }
@@ -772,6 +784,7 @@ impl ParquetTableSource {
         let paths = files.iter().map(|file| file.path.clone()).collect();
         let total_rows = files.iter().map(|file| file.total_rows).sum();
         let total_bytes = files.iter().map(|file| file.file_size).sum();
+        let revision = initial_revision(&files);
         let schema = unify_file_schemas(&mut files)?;
         let partition_layout = footer_partition_layout(&files, &[], None);
         Ok(Self {
@@ -795,7 +808,7 @@ impl ParquetTableSource {
             object_store_opts: opts,
             storage_credentials: Default::default(),
             hive_partitioning: true,
-            revision: None,
+            revision,
             pre_pruned_files: 0,
             file_slots: OnceLock::new(),
         }

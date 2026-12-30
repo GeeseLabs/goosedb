@@ -211,7 +211,11 @@ impl SessionContext {
         let Some(arc) = self.inspect_adhoc_location(name)? else {
             return Ok(None);
         };
-        let arc = self.adhoc_reader(name, arc)?;
+        let arc = if arc.snapshot_files().is_some() {
+            arc
+        } else {
+            self.adhoc_reader(name, arc)?
+        };
         let mut guard = self.adhoc_sources.write();
         if always_refresh {
             if guard.len() >= MAX_ADHOC_SOURCES && !guard.contains_key(name) {
@@ -271,6 +275,9 @@ impl SessionContext {
         source: Arc<dyn TableSource>,
     ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
         let name = self.resolve_registered_key(name).unwrap_or(name);
+        if self.pending_tables.read().contains_key(name) {
+            return Ok(source);
+        }
         let epoch = self
             .statement_epoch
             .load(std::sync::atomic::Ordering::Acquire);
