@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! [`TableSource`] implementation for [`super::ParquetTableSource`].
+//! [`TableSource`] implementation for [`crate::parquet_reader::ParquetTableSource`].
 
 use std::sync::Arc;
 
@@ -29,19 +29,19 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use goose_vector::source::TableStorage;
 
-use super::MAX_STAGE_INLINE_FOOTER_BYTES;
-use super::ParquetFiles;
-use super::ParquetLocalPrefetcher;
-use super::ParquetTableSource;
-use super::arm_parquet_prefetch;
-use super::indexed_morsel;
-use super::open_scan_cursor;
-use super::parquet_supports_exact_runtime_filter;
-use super::plan_parquet_prefetch;
-use super::stream_parquet_or_hive;
-use super::tail_morsel;
 use crate::IoError;
 use crate::local_scan::LocalUringDriver;
+use crate::parquet_reader::MAX_STAGE_INLINE_FOOTER_BYTES;
+use crate::parquet_reader::ParquetFiles;
+use crate::parquet_reader::ParquetLocalPrefetcher;
+use crate::parquet_reader::ParquetTableSource;
+use crate::parquet_reader::arm_parquet_prefetch;
+use crate::parquet_reader::indexed_morsel;
+use crate::parquet_reader::open_scan_cursor;
+use crate::parquet_reader::parquet_supports_exact_runtime_filter;
+use crate::parquet_reader::plan_parquet_prefetch;
+use crate::parquet_reader::stream_parquet_or_hive;
+use crate::parquet_reader::tail_morsel;
 use crate::stage_scan::IoStageScanPayload;
 use crate::stage_scan::ParquetStageFile;
 use crate::stage_scan::ParquetStageScan;
@@ -61,7 +61,8 @@ impl TableSource for ParquetTableSource {
         roots: Option<&[String]>,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, IoError> {
         let Some(roots) = roots else { return Ok(None) };
-        let listing = super::ParquetListing::expand(roots, &self.storage_credentials)?;
+        let listing =
+            crate::parquet_reader::ParquetListing::expand(roots, &self.storage_credentials)?;
         let keys = listing
             .files
             .iter()

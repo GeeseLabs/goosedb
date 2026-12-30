@@ -29,11 +29,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use super::SinkCommitSummary;
-use super::SinkConfig;
-use super::SinkFormat;
-use super::SinkWriteMode;
-use super::StagedDataFile;
 use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
@@ -42,10 +37,15 @@ use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
+use crate::sink::SinkCommitSummary;
+use crate::sink::SinkConfig;
+use crate::sink::SinkFormat;
+use crate::sink::SinkWriteMode;
+use crate::sink::StagedDataFile;
 #[cfg(windows)]
 use crate::windows_file::file_handle_identity;
 
-pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
+pub(crate) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
@@ -149,9 +149,9 @@ fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
 }
 
 /// Recheck the resolved destination after acquiring the publication lock.
-pub(super) fn lock_dataset_target(
+pub(crate) fn lock_dataset_target(
     config: &SinkConfig,
-    outcomes: &[super::DriverSinkOutcome],
+    outcomes: &[crate::sink::DriverSinkOutcome],
 ) -> exn::Result<SinkTargetLock, IoError> {
     let guard = lock_sink_target(&config.target_path)?;
     config.validate_dataset_target(&config.target_location())?;
@@ -315,7 +315,7 @@ fn reject_target_symlink(target: &Path) -> exn::Result<(), IoError> {
 /// mount point for atomic rename) or a remote object-storage URI (`s3://`, `gs://`, `az://`)
 /// using a purely logical virtual path (remote sinks encode 100% in memory with zero local
 /// filesystem touches).
-pub(super) fn raw_staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf {
+pub(crate) fn raw_staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf {
     if is_remote_uri(target_location) {
         return PathBuf::from("remote-staging").join(format!("{STAGING_DIR_PREFIX}{run_id}"));
     }
@@ -406,7 +406,7 @@ pub fn cleanup_staging_dir(staging_dir: &Path) {
     }
 }
 
-pub(super) fn remote_single_file_staging_prefix(
+pub(crate) fn remote_single_file_staging_prefix(
     target: &str,
     run_id: &str,
 ) -> exn::Result<String, IoError> {
@@ -467,7 +467,7 @@ pub(crate) fn delete_remote_objects(
     Ok(())
 }
 
-pub(super) fn publish_remote_single_file(
+pub(crate) fn publish_remote_single_file(
     store: &OpenDalObjectStore,
     mode: SinkWriteMode,
     target: &str,
@@ -564,13 +564,13 @@ fn publish_single_file(mode: SinkWriteMode, src: &Path, dst: &Path) -> exn::Resu
     })
 }
 
-pub(super) fn dir_is_empty(path: &Path) -> exn::Result<bool, IoError> {
+pub(crate) fn dir_is_empty(path: &Path) -> exn::Result<bool, IoError> {
     let mut rd = crate::local_io::read_dir(path)
         .map_err(|e| IoError::internal(format!("Failed to read dir {}: {e}", path.display())))?;
     Ok(rd.next().is_none())
 }
 
-pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::Result<(), IoError> {
+pub(crate) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::Result<(), IoError> {
     let target = crate::policy::absolute_write_path(&config.target_path)?;
     match target.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => {}
@@ -967,7 +967,7 @@ impl Drop for SingleFileCleanup<'_> {
     }
 }
 
-pub(super) fn commit_local_single_file(
+pub(crate) fn commit_local_single_file(
     config: &SinkConfig,
     staged_files: Vec<StagedDataFile>,
     single_label: &str,
@@ -1034,16 +1034,16 @@ pub(super) fn commit_local_single_file(
     ))
 }
 
-pub(super) struct RemoteSingleFileCommit<'a> {
-    pub(super) store: &'a OpenDalObjectStore,
-    pub(super) target_location: &'a str,
-    pub(super) trimmed: &'a str,
-    pub(super) single_label: &'a str,
-    pub(super) staged_files: Vec<StagedDataFile>,
-    pub(super) remote_artifacts: RemoteCommitArtifacts,
+pub(crate) struct RemoteSingleFileCommit<'a> {
+    pub(crate) store: &'a OpenDalObjectStore,
+    pub(crate) target_location: &'a str,
+    pub(crate) trimmed: &'a str,
+    pub(crate) single_label: &'a str,
+    pub(crate) staged_files: Vec<StagedDataFile>,
+    pub(crate) remote_artifacts: RemoteCommitArtifacts,
 }
 
-pub(super) fn commit_remote_single_file(
+pub(crate) fn commit_remote_single_file(
     config: &SinkConfig,
     mut ctx: RemoteSingleFileCommit<'_>,
     write_empty: impl FnOnce() -> exn::Result<(Vec<u8>, Vec<ParquetEncodeReport>), IoError>,
@@ -1098,7 +1098,7 @@ impl Drop for CommitStagingDirectory<'_> {
     }
 }
 
-pub(super) fn commit_local_dir_atomic(
+pub(crate) fn commit_local_dir_atomic(
     config: &SinkConfig,
     staged_files: Vec<StagedDataFile>,
     allow_empty_part_on_empty: bool,
@@ -1283,18 +1283,18 @@ fn publish_windows_append_fallback(
     Ok(())
 }
 
-pub(super) struct RemoteDatasetCommit<'a> {
-    pub(super) store: &'a OpenDalObjectStore,
-    pub(super) trimmed: &'a str,
-    pub(super) staged_files: Vec<StagedDataFile>,
-    pub(super) existing_keys: Vec<String>,
-    pub(super) remote_artifacts: RemoteCommitArtifacts,
-    pub(super) allow_empty_part_on_empty: bool,
-    pub(super) keep_encode_reports: bool,
-    pub(super) keep_existing: bool,
+pub(crate) struct RemoteDatasetCommit<'a> {
+    pub(crate) store: &'a OpenDalObjectStore,
+    pub(crate) trimmed: &'a str,
+    pub(crate) staged_files: Vec<StagedDataFile>,
+    pub(crate) existing_keys: Vec<String>,
+    pub(crate) remote_artifacts: RemoteCommitArtifacts,
+    pub(crate) allow_empty_part_on_empty: bool,
+    pub(crate) keep_encode_reports: bool,
+    pub(crate) keep_existing: bool,
 }
 
-pub(super) fn commit_remote_dataset_files(
+pub(crate) fn commit_remote_dataset_files(
     config: &SinkConfig,
     mut ctx: RemoteDatasetCommit<'_>,
     write_empty: impl FnOnce() -> exn::Result<(Vec<u8>, Option<ParquetEncodeReport>), IoError>,

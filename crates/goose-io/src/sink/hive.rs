@@ -20,15 +20,15 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
 
-use super::SinkConfig;
-use super::SinkFormat;
-use super::StagedDataFile;
 use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::glob_hive::HIVE_DEFAULT_PARTITION;
 use crate::iceberg::writer::IcebergStagedFile;
+use crate::sink::SinkConfig;
+use crate::sink::SinkFormat;
+use crate::sink::StagedDataFile;
 
-pub(super) fn partition_column(schema: &Schema, name: &str) -> exn::Result<usize, IoError> {
+pub(crate) fn partition_column(schema: &Schema, name: &str) -> exn::Result<usize, IoError> {
     if !crate::dataset_layout::is_valid_partition_column_name(name) {
         exn::bail!(IoError::invalid_sql(format!(
             "PARTITION BY column '{name}' would create an empty or hidden Hive partition key"
@@ -39,7 +39,7 @@ pub(super) fn partition_column(schema: &Schema, name: &str) -> exn::Result<usize
     })
 }
 
-pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
+pub(crate) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
     match sv {
         ScalarValue::Null(_) => None,
         ScalarValue::Boolean(b) => Some(b.to_string()),
@@ -170,22 +170,22 @@ pub(crate) fn parse_partition_string_to_scalar(
     }
 }
 
-pub(super) fn escape_hive_partition_value(raw: &str) -> String {
+pub(crate) fn escape_hive_partition_value(raw: &str) -> String {
     crate::dataset_layout::escape_hive_partition_value(Some(raw))
 }
 
-pub(super) fn escape_hive_component(raw: &str) -> String {
+pub(crate) fn escape_hive_component(raw: &str) -> String {
     crate::dataset_layout::escape_hive_path_name(raw)
 }
 
-pub(super) struct PartitionColumn {
+pub(crate) struct PartitionColumn {
     pub source: usize,
     pub transform: PartitionTransform,
     name: String,
     data_type: DataType,
 }
 
-pub(super) fn partition_columns(
+pub(crate) fn partition_columns(
     config: &SinkConfig,
     schema: &Schema,
 ) -> exn::Result<Vec<PartitionColumn>, IoError> {
@@ -246,7 +246,7 @@ fn bound_iceberg_component(encoded: String) -> String {
     format!("{}{suffix}", &encoded[..prefix_len])
 }
 
-pub(super) fn format_hive_relative_path(
+pub(crate) fn format_hive_relative_path(
     partition_by: &[PartitionColumn],
     key: &[Option<String>],
     filename: String,
@@ -273,7 +273,7 @@ pub(super) fn format_hive_relative_path(
     (rel_parts.join("/"), partition_values)
 }
 
-pub(super) fn staged_files_to_iceberg(
+pub(crate) fn staged_files_to_iceberg(
     partitions: &[PartitionColumn],
     staged_files: Vec<StagedDataFile>,
     remote_mode: bool,

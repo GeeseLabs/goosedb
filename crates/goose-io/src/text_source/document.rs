@@ -16,11 +16,11 @@ use std::io::BufRead;
 
 use bytes::Buf;
 
-use super::jsonl::line_len;
 use crate::IoError;
+use crate::text_source::jsonl::line_len;
 use crate::text_stream::text_read_error;
 
-pub(super) fn detect(sample: &[u8]) -> bool {
+pub(crate) fn detect(sample: &[u8]) -> bool {
     let sample = sample.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(sample);
     let sample = sample.trim_ascii_start();
     if sample.starts_with(b"[") {
@@ -79,7 +79,7 @@ fn sequence_len(bytes: &[u8], more: bool, adjacent_objects: bool) -> Option<usiz
     }
 }
 
-pub(super) fn sequence(mut bytes: &[u8], truncated: bool) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn sequence(mut bytes: &[u8], truncated: bool) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;
@@ -102,7 +102,7 @@ enum State {
 
 /// Frames one object at a time from a top-level array or sequence. Object syntax,
 /// field conversion and projection are shared with the newline-delimited reader.
-pub(super) struct DocumentRecords<R> {
+pub(crate) struct DocumentRecords<R> {
     reader: R,
     state: State,
     pending: bytes::BytesMut,
@@ -111,7 +111,7 @@ pub(super) struct DocumentRecords<R> {
 }
 
 impl<R: BufRead> DocumentRecords<R> {
-    pub(super) fn new(reader: R, adjacent_objects: bool) -> Self {
+    pub(crate) fn new(reader: R, adjacent_objects: bool) -> Self {
         Self {
             reader,
             state: State::Start,
@@ -194,7 +194,7 @@ impl<R: BufRead> DocumentRecords<R> {
         }
     }
 
-    pub(super) fn next(
+    pub(crate) fn next(
         &mut self,
         out: &mut Vec<u8>,
         limit: usize,

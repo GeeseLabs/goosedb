@@ -19,13 +19,13 @@ use http::HeaderMap;
 use crate::IoError;
 
 #[derive(Clone, Copy)]
-pub(super) struct RangeReply {
+pub(crate) struct RangeReply {
     first: u64,
     end: u64,
-    pub(super) total: Option<u64>,
+    pub(crate) total: Option<u64>,
 }
 impl RangeReply {
-    pub(super) fn parse(headers: &HeaderMap) -> exn::Result<Self, IoError> {
+    pub(crate) fn parse(headers: &HeaderMap) -> exn::Result<Self, IoError> {
         let invalid = || IoError::transport("Missing or invalid HTTP Content-Range");
         let mut fields = headers.get_all(http::header::CONTENT_RANGE).iter();
         let (unit, value) = fields
@@ -63,7 +63,7 @@ impl RangeReply {
         }
         Ok(Self { first, end, total })
     }
-    pub(super) fn require_span(self, start: u64, end: u64) -> exn::Result<(), IoError> {
+    pub(crate) fn require_span(self, start: u64, end: u64) -> exn::Result<(), IoError> {
         if self.first != start || self.end != end {
             exn::bail!(IoError::transport(
                 "HTTP Content-Range does not match requested bytes"
@@ -71,7 +71,7 @@ impl RangeReply {
         }
         Ok(())
     }
-    pub(super) fn require_from(self, start: u64) -> exn::Result<(), IoError> {
+    pub(crate) fn require_from(self, start: u64) -> exn::Result<(), IoError> {
         if self.first != start || self.total.is_some_and(|n| self.end != n) {
             exn::bail!(IoError::transport(
                 "HTTP Content-Range does not match open-ended request"

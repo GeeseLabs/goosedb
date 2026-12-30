@@ -34,27 +34,27 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::schema::types::ColumnDescPtr;
 
-use super::filter::FilterStage;
-use super::filter::collect_early_stages;
-use super::filter::reorder_stages_with_feedback;
-use super::page_index::PageScanPlan;
-use super::page_index::dictionary_bytes;
 use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::parquet_decoder::is_all_dictionary_encoded;
 use crate::parquet_decoder::supports_native_col;
+use crate::parquet_reader::filter::FilterStage;
+use crate::parquet_reader::filter::collect_early_stages;
+use crate::parquet_reader::filter::reorder_stages_with_feedback;
+use crate::parquet_reader::page_index::PageScanPlan;
+use crate::parquet_reader::page_index::dictionary_bytes;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
 use crate::table_source::ParquetMorsel;
 
-pub(super) struct ColSlot {
-    pub(super) reader: ColumnReader,
-    pub(super) descr: ColumnDescPtr,
-    pub(super) dt: DataType,
-    pub(super) pending_skip: usize,
+pub(crate) struct ColSlot {
+    pub(crate) reader: ColumnReader,
+    pub(crate) descr: ColumnDescPtr,
+    pub(crate) dt: DataType,
+    pub(crate) pending_skip: usize,
 }
 
-pub(super) fn window_rows_for_budget(
+pub(crate) fn window_rows_for_budget(
     max_bytes: usize,
     rg: &RowGroupMetaData,
     indices: &[usize],
@@ -79,7 +79,7 @@ pub(super) fn window_rows_for_budget(
     (max_bytes / width.max(1)).max(1)
 }
 
-pub(super) enum PayloadColumn {
+pub(crate) enum PayloadColumn {
     Cached(Vector),
     Native {
         chunk: ColumnChunkSlice,
@@ -90,22 +90,22 @@ pub(super) enum PayloadColumn {
     Sequential(Box<ColumnReader>),
 }
 
-pub(super) struct WindowColumnSpec<'a> {
-    pub(super) group: &'a RowGroupMetaData,
-    pub(super) has_pages: bool,
-    pub(super) morsel_rows: usize,
-    pub(super) col: usize,
-    pub(super) dt: &'a DataType,
-    pub(super) active: Option<&'a [u32]>,
+pub(crate) struct WindowColumnSpec<'a> {
+    pub(crate) group: &'a RowGroupMetaData,
+    pub(crate) has_pages: bool,
+    pub(crate) morsel_rows: usize,
+    pub(crate) col: usize,
+    pub(crate) dt: &'a DataType,
+    pub(crate) active: Option<&'a [u32]>,
 }
 
-pub(super) struct WindowBudget {
-    pub(super) column: usize,
-    pub(super) scratch: usize,
-    pub(super) batch_size: usize,
+pub(crate) struct WindowBudget {
+    pub(crate) column: usize,
+    pub(crate) scratch: usize,
+    pub(crate) batch_size: usize,
 }
 
-pub(super) fn try_build_native_window_column(
+pub(crate) fn try_build_native_window_column(
     spec: &WindowColumnSpec<'_>,
     budget: WindowBudget,
     load: impl FnOnce(u64, usize) -> exn::Result<ColumnChunkSlice, IoError>,
@@ -161,7 +161,7 @@ fn delete_span_cardinality(del_set: &roaring::RoaringTreemap, start: u64, len: u
     }
 }
 
-pub(super) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
+pub(crate) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
     let Some(del_set) = &morsel.delete_positions else {
         return ControlFlow::Continue(None);
     };
@@ -182,7 +182,7 @@ pub(super) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Opti
     ControlFlow::Continue(Some(kept))
 }
 
-pub(super) fn can_use_native_morsel(
+pub(crate) fn can_use_native_morsel(
     stages: &[FilterStage],
     rg_meta: &RowGroupMetaData,
     proj_indices: &[usize],
@@ -199,7 +199,7 @@ pub(super) fn can_use_native_morsel(
                 .any(|&ci| supports_native_col(rg_meta, ci, &full_schema.field(ci).data_type)))
 }
 
-pub(super) fn flatten_decimal_dictionaries(batch: &mut RowVector) -> exn::Result<(), IoError> {
+pub(crate) fn flatten_decimal_dictionaries(batch: &mut RowVector) -> exn::Result<(), IoError> {
     for column in &mut batch.columns {
         if matches!(column, Vector::Dictionary(dict)
             if matches!(dict.values.as_ref(), FlatVector::Decimal128 { .. }))
@@ -210,12 +210,12 @@ pub(super) fn flatten_decimal_dictionaries(batch: &mut RowVector) -> exn::Result
     Ok(())
 }
 
-pub(super) fn validate_morsel_projection(
+pub(crate) fn validate_morsel_projection(
     morsel: &ParquetMorsel,
     proj_indices: &[usize],
     meta: &ParquetMetaData,
 ) -> exn::Result<(), IoError> {
-    let requested = super::requested_columns(
+    let requested = crate::parquet_reader::requested_columns(
         &morsel.full_schema,
         proj_indices,
         &morsel.scan_filters,
@@ -238,7 +238,7 @@ pub(super) fn validate_morsel_projection(
                 .columns()
                 .get(leaf)
                 .ok_or_else(|| IoError::data_corruption("Invalid Parquet leaf column index"))?;
-            super::map_parquet_type(descr)?;
+            crate::parquet_reader::map_parquet_type(descr)?;
         }
     }
     Ok(())
@@ -270,7 +270,7 @@ fn supports_native_dictionary(column: &parquet::file::metadata::ColumnChunkMetaD
     )
 }
 
-pub(super) fn join_page_bytes(
+pub(crate) fn join_page_bytes(
     mut buffers: Vec<bytes::Bytes>,
 ) -> exn::Result<bytes::Bytes, IoError> {
     if buffers.len() == 1 {
@@ -289,7 +289,7 @@ pub(super) fn join_page_bytes(
 
 /// Selects the column byte ranges to prefetch for a local Parquet row group using both
 /// static stage estimates and empirical `AdaptiveFilterFeedback` pass rates.
-pub(super) fn select_local_prefetch_ranges(
+pub(crate) fn select_local_prefetch_ranges(
     rg_meta: &RowGroupMetaData,
     proj_indices: &[usize],
     stages: &[FilterStage],
@@ -386,7 +386,7 @@ pub(crate) fn stream_planned_parquet_morsel(
     max_window_bytes: usize,
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    let cursor = super::cursor::open_planned_parquet_cursor(
+    let cursor = crate::parquet_reader::cursor::open_planned_parquet_cursor(
         morsel.clone(),
         pages,
         arrow_cache,

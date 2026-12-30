@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Text scan options, format detection, stdin helpers, and byte-range readers for
-//! [`super::TextTableSource`].
+//! [`crate::text_source::TextTableSource`].
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -27,19 +27,19 @@ use std::sync::OnceLock;
 use goose_ir::DataType;
 use goose_ir::Schema;
 
-use super::SCHEMA_INFER_MAX_RECORDS;
 use crate::CachedObjectReader;
 use crate::CachedObjectStream;
 use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
+use crate::text_source::SCHEMA_INFER_MAX_RECORDS;
 use crate::text_stream::read_prefix;
 
 /// Input captured once for an explicitly stdin-enabled SQL session.
 #[derive(Default)]
 pub struct StdinBuffer {
-    pub(super) bytes: OnceLock<exn::Result<Arc<[u8]>, IoError>>,
+    pub(crate) bytes: OnceLock<exn::Result<Arc<[u8]>, IoError>>,
 }
 
 fn is_stdin_path(path: &Path) -> bool {
@@ -201,15 +201,15 @@ impl TextScanOptions {
         Self::parse_sql_type(s)
     }
 
-    pub(super) fn delimiter_for(&self, format: TextFormat) -> u8 {
+    pub(crate) fn delimiter_for(&self, format: TextFormat) -> u8 {
         self.delimiter.or(format.delimiter()).unwrap_or(b',')
     }
 
-    pub(super) fn has_header(&self) -> bool {
+    pub(crate) fn has_header(&self) -> bool {
         self.has_header.unwrap_or(true)
     }
 
-    pub(super) fn column_type_override(&self, name: &str, position: usize) -> Option<DataType> {
+    pub(crate) fn column_type_override(&self, name: &str, position: usize) -> Option<DataType> {
         if let Some(dt) = self.positional_column_types.get(position) {
             return Some(dt.clone());
         }
@@ -225,7 +225,7 @@ impl TextScanOptions {
             .map(|(_, dt)| dt.clone())
     }
 
-    pub(super) fn validate_column_types(&self, schema: &Schema) -> exn::Result<(), IoError> {
+    pub(crate) fn validate_column_types(&self, schema: &Schema) -> exn::Result<(), IoError> {
         if self.allow_unmatched_column_types || self.column_types.is_empty() {
             return Ok(());
         }
@@ -268,7 +268,7 @@ mod column_types_serde {
         encoded
             .into_iter()
             .map(|(k, v)| {
-                super::TextScanOptions::parse_canonical_type(&v)
+                crate::text_source::options::TextScanOptions::parse_canonical_type(&v)
                     .map(|dt| (k, dt))
                     .map_err(serde::de::Error::custom)
             })
@@ -292,7 +292,8 @@ mod positional_column_types_serde {
         encoded
             .into_iter()
             .map(|v| {
-                super::TextScanOptions::parse_canonical_type(&v).map_err(serde::de::Error::custom)
+                crate::text_source::options::TextScanOptions::parse_canonical_type(&v)
+                    .map_err(serde::de::Error::custom)
             })
             .collect()
     }
@@ -324,14 +325,14 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
-pub(super) fn format_csv_error(file_key: &str, line: Option<usize>, detail: &str) -> String {
+pub(crate) fn format_csv_error(file_key: &str, line: Option<usize>, detail: &str) -> String {
     match line {
         Some(line) => format!("CSV error in '{file_key}' at line {line}: {detail}"),
         None => format!("CSV error in '{file_key}': {detail}"),
     }
 }
 
-pub(super) fn wrap_csv_error(
+pub(crate) fn wrap_csv_error(
     file_key: &str,
     line: Option<usize>,
     error: exn::Exn<IoError>,
@@ -411,7 +412,7 @@ pub(crate) fn open_text_file(
     }
 }
 
-pub(super) fn read_sample_prefix(
+pub(crate) fn read_sample_prefix(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     file_len: u64,

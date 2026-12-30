@@ -26,33 +26,33 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::RowGroupMetaData;
 
-use super::CachedParquetFile;
-use super::ParquetAlignment;
-use super::ParquetMorselPlan;
-use super::ParquetTableSource;
-use super::filter::SparseRowGroups;
-use super::filter::collect_early_stages;
-use super::filter::collect_table_early_predicates;
-use super::filter::expr_only_uses_schema;
-use super::filter::select_prefetch_columns;
-use super::morsel;
-use super::page_index::BloomProbeState;
-use super::page_index::IndexFile;
-use super::page_index::PageIndexProbeState;
-use super::page_index::PagePlanRequest;
-use super::page_index::bloom_excludes_leaves;
-use super::parallel_row_group_threshold;
-use super::requested_columns;
-use super::row_group_stride;
 use crate::IoError;
 use crate::object_store::ObjectStore;
 use crate::object_store::memory::MemoryBytesStore;
 use crate::object_store::meta_pipeline::local_metadata_threads;
 use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_reader::CachedParquetFile;
+use crate::parquet_reader::ParquetAlignment;
+use crate::parquet_reader::ParquetMorselPlan;
+use crate::parquet_reader::ParquetTableSource;
+use crate::parquet_reader::filter::SparseRowGroups;
+use crate::parquet_reader::filter::collect_early_stages;
+use crate::parquet_reader::filter::collect_table_early_predicates;
+use crate::parquet_reader::filter::expr_only_uses_schema;
+use crate::parquet_reader::filter::select_prefetch_columns;
+use crate::parquet_reader::morsel;
+use crate::parquet_reader::page_index::BloomProbeState;
+use crate::parquet_reader::page_index::IndexFile;
+use crate::parquet_reader::page_index::PageIndexProbeState;
+use crate::parquet_reader::page_index::PagePlanRequest;
+use crate::parquet_reader::page_index::bloom_excludes_leaves;
+use crate::parquet_reader::parallel_row_group_threshold;
 use crate::parquet_reader::prefetch::MorselPrefetchHub;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::parquet_reader::prefetch::RgPrefetchPlan;
+use crate::parquet_reader::requested_columns;
+use crate::parquet_reader::row_group_stride;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
@@ -82,7 +82,7 @@ impl ParquetTableSource {
     /// Plans the scan's splits, of only the files that `owned` marks, by position across
     /// `files` or `lazy_files`, when it is given. File counts then cover only the owned
     /// files, without the files pruned before planning.
-    pub(super) fn plan_files(
+    pub(crate) fn plan_files(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -230,7 +230,7 @@ impl ParquetTableSource {
                 whole_groups,
                 file_prefetch: false,
             };
-            let planned = super::metadata::try_map(
+            let planned = crate::parquet_reader::metadata::try_map(
                 &files,
                 parallel_workers,
                 || (PageIndexProbeState::default(), Vec::new(), HashMap::new()),
@@ -406,8 +406,8 @@ impl ParquetTableSource {
             .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
         for file_idx in surviving_indices {
             let cf = match &self.files {
-                super::ParquetFiles::Lazy(_) => self.ensure_lazy_file(file_idx)?,
-                super::ParquetFiles::Eager(files) => &files[file_idx],
+                crate::parquet_reader::ParquetFiles::Lazy(_) => self.ensure_lazy_file(file_idx)?,
+                crate::parquet_reader::ParquetFiles::Eager(files) => &files[file_idx],
             };
             cf.validate_selected(&self.physical_schema, &requested)?;
             let missing_hive = self.physical_hive_values.get(file_idx);
@@ -697,7 +697,8 @@ impl ParquetTableSource {
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
             let rg_meta = meta.row_group(rg_idx);
-            let (rg_offset, rg_rows) = super::row_group_span(rg_meta, &mut file_row_offset)?;
+            let (rg_offset, rg_rows) =
+                crate::parquet_reader::row_group_span(rg_meta, &mut file_row_offset)?;
 
             if let Some(store) = remote
                 && rg_idx == wave_end
@@ -980,13 +981,13 @@ impl IndexFile<'_> {
             .0)
     }
 
-    pub(super) fn build_rg_prefetch_plan_with_pages(
+    pub(crate) fn build_rg_prefetch_plan_with_pages(
         &self,
         rg_meta: &RowGroupMetaData,
         rg_rows: usize,
         num_morsels_in_rg: usize,
         spec: &RgPrefetchSpec<'_>,
-        pages: Option<&super::page_index::PageScanPlan>,
+        pages: Option<&crate::parquet_reader::page_index::PageScanPlan>,
     ) -> exn::Result<
         (
             RgPrefetchPlan,
@@ -1053,7 +1054,7 @@ impl IndexFile<'_> {
                 // Use sparse page prefetch inside `MorselPrefetchHub` only when coalesced
                 // surviving pages save at least 25% of the column chunk's wire bytes;
                 // otherwise prefetch the whole chunk cleanly in one contiguous span.
-                if super::filter::sparse_meets_savings_threshold(
+                if crate::parquet_reader::filter::sparse_meets_savings_threshold(
                     col_len as u64,
                     coalesced_bytes as u64,
                 ) {
@@ -1157,7 +1158,7 @@ fn make_os_morsel_ctx(
 }
 
 fn collect_index_ranges(
-    index_cache: &super::page_index::PageIndexCache,
+    index_cache: &crate::parquet_reader::page_index::PageIndexCache,
     file: &IndexFile<'_>,
     rg_idx: usize,
     predicates: &[(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],

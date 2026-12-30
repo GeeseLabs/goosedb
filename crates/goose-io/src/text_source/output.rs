@@ -23,17 +23,17 @@ use goose_vector::ConstantVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::CsvColumns;
-use super::TextMorsel;
-use super::column;
-use super::csv;
-use super::csv::CsvCursor;
-use super::csv::CsvRecord;
-use super::format_csv_error;
-use super::infer;
-use super::jsonl;
-use super::wrap_csv_error;
 use crate::IoError;
+use crate::text_source::CsvColumns;
+use crate::text_source::TextMorsel;
+use crate::text_source::column;
+use crate::text_source::csv;
+use crate::text_source::csv::CsvCursor;
+use crate::text_source::csv::CsvRecord;
+use crate::text_source::format_csv_error;
+use crate::text_source::infer;
+use crate::text_source::jsonl;
+use crate::text_source::wrap_csv_error;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
 /// A physical column whose value the path of the file also states.
@@ -45,7 +45,7 @@ struct PathColumn<'a> {
     omitted: Vec<bool>,
 }
 
-pub(super) struct TextOutput<'a> {
+pub(crate) struct TextOutput<'a> {
     morsel: &'a TextMorsel,
     schema: Arc<Schema>,
     projection: Vec<usize>,
@@ -71,7 +71,7 @@ pub(super) struct TextOutput<'a> {
 }
 
 impl<'a> TextOutput<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         morsel: &'a TextMorsel,
         batch_size: usize,
         batch_bytes: usize,
@@ -247,14 +247,14 @@ impl<'a> TextOutput<'a> {
         })
     }
 
-    pub(super) fn advance_csv_lines(&mut self, bytes: &[u8]) {
+    pub(crate) fn advance_csv_lines(&mut self, bytes: &[u8]) {
         let delta = csv::count_newlines(bytes, &mut self.csv_prev_cr);
         if let Some(line) = &mut self.csv_line {
             *line += delta;
         }
     }
 
-    pub(super) fn csv_records(
+    pub(crate) fn csv_records(
         &mut self,
         data: &[u8],
         fields: &mut CsvRecord,
@@ -425,8 +425,8 @@ impl<'a> TextOutput<'a> {
         self.finish_row(bytes)
     }
 
-    pub(super) fn json_records(&mut self, records: &[u8]) -> exn::Result<bool, IoError> {
-        let mut lines = super::jsonl_records(records);
+    pub(crate) fn json_records(&mut self, records: &[u8]) -> exn::Result<bool, IoError> {
+        let mut lines = crate::text_source::jsonl_records(records);
         // Deferred scans have already consumed the prefix before buffering records.
         if self.morsel.stripe_idx == 0 && self.morsel.buffered_text.is_none() {
             for _ in 0..self.morsel.options.skip_leading_records {
@@ -438,7 +438,7 @@ impl<'a> TextOutput<'a> {
         self.json_lines(lines.map(|raw| (raw.len(), std::str::from_utf8(raw))))
     }
 
-    pub(super) fn json_lines<'r>(
+    pub(crate) fn json_lines<'r>(
         &mut self,
         lines: impl Iterator<Item = (usize, Result<&'r str, std::str::Utf8Error>)>,
     ) -> exn::Result<bool, IoError> {
@@ -557,7 +557,7 @@ impl<'a> TextOutput<'a> {
         }
     }
 
-    pub(super) fn flush(&mut self) -> exn::Result<bool, IoError> {
+    pub(crate) fn flush(&mut self) -> exn::Result<bool, IoError> {
         if self.buffered_rows == 0 {
             return Ok(true);
         }

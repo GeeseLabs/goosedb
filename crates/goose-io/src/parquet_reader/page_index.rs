@@ -22,7 +22,6 @@ pub use page_index::PageScanPlan;
 pub(crate) use page_index::dictionary_bytes;
 use parquet::file::reader::ChunkReader;
 
-use super::CachedParquetFile;
 use crate::CacheHint;
 use crate::IoError;
 use crate::object_store::ByteRange;
@@ -34,6 +33,7 @@ use crate::object_store::reassemble_span_into_outputs;
 use crate::object_store::run_io;
 use crate::object_store::validate_range_batch;
 use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_reader::CachedParquetFile;
 
 #[derive(Debug, Default)]
 pub struct PageIndexCache(page_index::PageIndexCache);
@@ -144,7 +144,7 @@ impl PageIndexCache {
     }
 }
 
-pub(super) fn read_metadata_ranges(
+pub(crate) fn read_metadata_ranges(
     file: &IndexFile<'_>,
     store: Option<&Arc<dyn ObjectStore>>,
     ranges: &[ByteRange],
@@ -247,7 +247,7 @@ impl IndexFile<'_> {
     /// Gaps up to `MAX_METADATA_GAP_BYTES` (bounded by `options.max_gap_bytes`) are
     /// coalesced so contiguous page-index sections collapse into a handful of range GETs
     /// instead of thousands of tiny per-column requests.
-    pub(super) fn prefetch_wave(
+    pub(crate) fn prefetch_wave(
         &mut self,
         store: &Arc<dyn ObjectStore>,
         wave_start: usize,
@@ -372,7 +372,7 @@ pub use goose_parquet::pruning::bloom::BloomProbeState;
 /// predicates can be tested. Any failure to obtain a filter keeps the group.
 #[cfg(feature = "test-utils")]
 pub fn bloom_excludes(
-    file: &super::CachedParquetFile,
+    file: &crate::parquet_reader::CachedParquetFile,
     group: usize,
     predicates: &[(usize, Vec<EarlyPredicate>)],
     store: Option<&Arc<dyn ObjectStore>>,

@@ -22,15 +22,6 @@ use goose_parquet::pruning::page_index::decode_pages;
 use goose_parquet::pruning::page_index::offset_range;
 use goose_vector::MorselPoll;
 
-use super::CursorBackend;
-use super::CursorPhase;
-use super::ParquetMorselCursor;
-use super::object_fetch::FetchedPayloadCol;
-use super::object_fetch::PayloadRequest;
-use super::object_fetch::PendingPayloadIo;
-use super::object_fetch::spawn_object_chunk_fetch;
-use super::object_fetch::spawn_object_ranges_fetch;
-use super::object_fetch::spawn_payload_fetch;
 use crate::IoError;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
@@ -40,6 +31,15 @@ use crate::parquet_decoder::MorselWindow;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
 use crate::parquet_decoder::supports_native_col;
+use crate::parquet_reader::cursor::CursorBackend;
+use crate::parquet_reader::cursor::CursorPhase;
+use crate::parquet_reader::cursor::ParquetMorselCursor;
+use crate::parquet_reader::cursor::object_fetch::FetchedPayloadCol;
+use crate::parquet_reader::cursor::object_fetch::PayloadRequest;
+use crate::parquet_reader::cursor::object_fetch::PendingPayloadIo;
+use crate::parquet_reader::cursor::object_fetch::spawn_object_chunk_fetch;
+use crate::parquet_reader::cursor::object_fetch::spawn_object_ranges_fetch;
+use crate::parquet_reader::cursor::object_fetch::spawn_payload_fetch;
 use crate::parquet_reader::filter::defer_sparse_stage;
 use crate::parquet_reader::filter::is_unprojected_advisory_stage;
 use crate::parquet_reader::morsel::dictionary_first_range;
@@ -52,7 +52,7 @@ use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 use crate::pread::ColumnChunkSlice;
 use crate::table_source::ParquetMorsel;
 
-pub(super) enum PendingFilterIo {
+pub(crate) enum PendingFilterIo {
     Offsets {
         cols: Vec<usize>,
         slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
@@ -68,18 +68,18 @@ pub(super) enum PendingFilterIo {
     },
 }
 
-pub(super) struct FilterPhaseState {
-    pub(super) stage_idx: usize,
-    pub(super) outcome_recorded: bool,
-    pub(super) active: Option<Vec<u32>>,
-    pub(super) cached_cols: Vec<Option<CachedFilterCol>>,
-    pub(super) checked_dict: bool,
-    pub(super) stage_sparse_slice: Option<ColumnChunkSlice>,
-    pub(super) stage_start: Option<fastant::Instant>,
-    pub(super) pending_io: Option<PendingFilterIo>,
+pub(crate) struct FilterPhaseState {
+    pub(crate) stage_idx: usize,
+    pub(crate) outcome_recorded: bool,
+    pub(crate) active: Option<Vec<u32>>,
+    pub(crate) cached_cols: Vec<Option<CachedFilterCol>>,
+    pub(crate) checked_dict: bool,
+    pub(crate) stage_sparse_slice: Option<ColumnChunkSlice>,
+    pub(crate) stage_start: Option<fastant::Instant>,
+    pub(crate) pending_io: Option<PendingFilterIo>,
 }
 
-pub(super) fn init_filter_phase(
+pub(crate) fn init_filter_phase(
     morsel: &ParquetMorsel,
     pages: Option<&PageScanPlan>,
     proj_len: usize,
@@ -141,7 +141,7 @@ impl ParquetMorselCursor {
             }
         }
     }
-    pub(super) fn step_filter_stages(
+    pub(crate) fn step_filter_stages(
         &mut self,
         mut fp: FilterPhaseState,
     ) -> exn::Result<Option<MorselPoll>, IoError> {
@@ -412,7 +412,7 @@ impl ParquetMorselCursor {
         Ok(None)
     }
 
-    pub(super) fn step_prefetch_payload(
+    pub(crate) fn step_prefetch_payload(
         &mut self,
         active: Option<Vec<u32>>,
         cached: Vec<Option<CachedFilterCol>>,

@@ -17,12 +17,12 @@ use std::collections::BTreeMap;
 use goose_iceberg_workspace as shared;
 use goose_ir::GlobalContext;
 
-use super::codec::map_workspace_error;
 use crate::IoError;
 use crate::secrets::SecretSpec;
 use crate::workspace::AuthSpec;
 use crate::workspace::SecretValue;
 use crate::workspace::TrustPosture;
+use crate::workspace::codec::map_workspace_error;
 
 fn resolve(
     auth_name: &str,

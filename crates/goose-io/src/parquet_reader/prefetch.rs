@@ -405,7 +405,7 @@ enum SlotState {
     Released,
 }
 
-struct RgSlot {
+pub(crate) struct RgSlot {
     state: Mutex<SlotState>,
     cvar: Condvar,
     remaining_morsels: AtomicUsize,
@@ -436,34 +436,34 @@ impl RgSlot {
 
 pub(crate) mod test_internal {
     pub struct MorselPrefetchHubInner {
-        pub(super) request: std::sync::Arc<crate::object_store::IoRequestContext>,
-        pub(super) memory: Option<goose_vector::ContainerMemory>,
-        pub(super) io: std::sync::Arc<crate::IoGlobalContext>,
-        pub(super) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
-        pub(crate) opts: super::ObjectStoreScanOptions,
-        pub plans: Vec<super::RgPrefetchPlan>,
-        pub(super) sparse_pages: std::collections::HashMap<
+        pub(crate) request: std::sync::Arc<crate::object_store::IoRequestContext>,
+        pub(crate) memory: Option<goose_vector::ContainerMemory>,
+        pub(crate) io: std::sync::Arc<crate::IoGlobalContext>,
+        pub(crate) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
+        pub(crate) opts: crate::parquet_reader::prefetch::ObjectStoreScanOptions,
+        pub plans: Vec<crate::parquet_reader::prefetch::RgPrefetchPlan>,
+        pub(crate) sparse_pages: std::collections::HashMap<
             usize,
-            std::collections::HashMap<usize, super::SparsePrefetchColumn>,
+            std::collections::HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
         >,
         pub planned_bytes: std::sync::atomic::AtomicU64,
         pub full_planned_bytes: std::sync::atomic::AtomicU64,
-        pub(super) slots: Vec<super::RgSlot>,
-        pub(super) cancelled: std::sync::atomic::AtomicBool,
+        pub(crate) slots: Vec<crate::parquet_reader::prefetch::RgSlot>,
+        pub(crate) cancelled: std::sync::atomic::AtomicBool,
         pub speculative_stopped: std::sync::atomic::AtomicBool,
         pub window_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
-        pub(super) held_window_permits: std::sync::atomic::AtomicUsize,
-        pub(super) byte_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
-        pub(super) demand_bypass: std::sync::Arc<asyncband::semaphore::Semaphore>,
-        pub(super) byte_unit: usize,
-        pub(super) byte_cap: usize,
+        pub(crate) held_window_permits: std::sync::atomic::AtomicUsize,
+        pub(crate) byte_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(crate) demand_bypass: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(crate) byte_unit: usize,
+        pub(crate) byte_cap: usize,
         pub io_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
-        pub(super) global_io_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(crate) global_io_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
         /// Position in the speculative order of the next slot to read ahead.
         pub next_speculative_slot: parking_lot::Mutex<usize>,
         pub speculative_plan: std::sync::OnceLock<SpeculativePlan>,
-        pub(super) wake_signal: std::sync::Arc<crate::io_channel::AsyncIoSignal>,
-        pub(super) in_flight_fetches: (parking_lot::Mutex<usize>, parking_lot::Condvar),
+        pub(crate) wake_signal: std::sync::Arc<crate::io_channel::AsyncIoSignal>,
+        pub(crate) in_flight_fetches: (parking_lot::Mutex<usize>, parking_lot::Condvar),
         pub driver_handle: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
     }
 
@@ -854,7 +854,7 @@ impl MorselPrefetchHubInner {
                 Some(sparse) => {
                     let page_bufs: Vec<bytes::Bytes> =
                         buffers.by_ref().take(sparse.ranges.len()).collect();
-                    let data = wrap(super::morsel::join_page_bytes(page_bufs)?);
+                    let data = wrap(crate::parquet_reader::morsel::join_page_bytes(page_bufs)?);
                     ColumnChunkSlice::from_bytes(data, 0, plan.file_len)
                         .with_indexed_rows(sparse.rows.clone())
                 }

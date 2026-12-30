@@ -18,11 +18,11 @@ use std::sync::Arc;
 use goose_ir::TenantTag;
 use parking_lot::Mutex;
 
-use super::ExpandedFile;
-use super::IoError;
-use super::ParquetListing;
-use super::ParquetTableSource;
 use crate::credentials::StorageCredentials;
+use crate::parquet_reader::ExpandedFile;
+use crate::parquet_reader::IoError;
+use crate::parquet_reader::ParquetListing;
+use crate::parquet_reader::ParquetTableSource;
 
 // GlobalContext owns these open-file snapshots. They contain file metadata and handles,
 // never decoded rows. Fresh listings, authorization and format selection precede lookup.
@@ -59,7 +59,7 @@ struct Snapshot {
     source: Arc<ParquetTableSource>,
 }
 
-pub(super) const MAX_FILES: usize = 1024;
+pub(crate) const MAX_FILES: usize = 1024;
 const MAX_ENTRIES: usize = 16;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 
@@ -145,11 +145,11 @@ impl ParquetListing {
                 let mut unchanged = true;
                 for file in source.files.eager_slice() {
                     let pread = file.pread.as_ref().expect("cached local file");
-                    let (metadata, _) = super::metadata::read_local_with_exactness(
+                    let (metadata, _) = crate::parquet_reader::metadata::read_local_with_exactness(
                         pread,
                         &file.path,
                         &mut scratch,
-                        &super::uninterrupted,
+                        &crate::parquet_reader::uninterrupted,
                     )?;
                     if !Arc::ptr_eq(&metadata, &file.metadata) {
                         unchanged = false;
@@ -175,7 +175,7 @@ impl ParquetListing {
         )?;
         source.object_store_opts.tenant = tenant.clone();
         if !tenant.is_default()
-            && let super::ParquetFiles::Eager(files) = &mut source.files
+            && let crate::parquet_reader::ParquetFiles::Eager(files) = &mut source.files
         {
             for file in files {
                 file.pread = file

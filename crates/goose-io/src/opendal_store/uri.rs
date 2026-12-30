@@ -397,7 +397,7 @@ pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
     })
 }
 
-pub(super) fn remote_uri_from_key(base: &str, key: &str) -> String {
+pub(crate) fn remote_uri_from_key(base: &str, key: &str) -> String {
     let mut uri = format!("{base}/");
     for c in key.chars() {
         match c {
@@ -788,7 +788,7 @@ pub(crate) fn map_opendal_error_with_context(
     exn::Exn::new(io_err)
 }
 
-pub(super) fn map_http_status_error(status: StatusCode, op: &str, url: &str) -> exn::Exn<IoError> {
+pub(crate) fn map_http_status_error(status: StatusCode, op: &str, url: &str) -> exn::Exn<IoError> {
     let safe_url = redact_uri(url);
     let msg = format!("HTTP {op} failed for '{safe_url}': status {status}");
     let io_err = match status {
@@ -801,7 +801,7 @@ pub(super) fn map_http_status_error(status: StatusCode, op: &str, url: &str) -> 
     exn::Exn::new(io_err)
 }
 
-pub(super) fn transient_direct_status(status: StatusCode) -> bool {
+pub(crate) fn transient_direct_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
 }
 

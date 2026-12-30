@@ -16,16 +16,16 @@ use std::sync::Arc;
 
 use serde::de::DeserializeSeed;
 
-use super::read_byte_range;
 use crate::IoError;
 use crate::object_store::ObjectStore;
+use crate::text_source::read_byte_range;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
 /// Length including the newline if present. The same 8-byte scan handles
 /// both range alignment and ordinary JSONL framing.
 #[inline]
-pub(super) fn line_len(bytes: &[u8]) -> usize {
-    super::csv::visit_separators(bytes, [b'\n'; 3], std::ops::ControlFlow::Break)
+pub(crate) fn line_len(bytes: &[u8]) -> usize {
+    crate::text_source::csv::visit_separators(bytes, [b'\n'; 3], std::ops::ControlFlow::Break)
         .break_value()
         .map_or(bytes.len(), |offset| offset + 1)
 }
@@ -53,7 +53,7 @@ fn sequence_cut(data: &[u8], eof: bool) -> Option<usize> {
     eof.then_some(data.len())
 }
 
-pub(super) fn read_jsonl_aligned_stripe(
+pub(crate) fn read_jsonl_aligned_stripe(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     byte_start: u64,
@@ -66,7 +66,7 @@ pub(super) fn read_jsonl_aligned_stripe(
     }
     let len = (byte_end - byte_start) as usize;
     let read = |offset, count| {
-        if !super::is_remote_uri(key) {
+        if !crate::text_source::is_remote_uri(key) {
             goose_vector::ScanByteBudget::current().charge(count)?;
         }
         read_byte_range(key, store, offset, count)
@@ -113,7 +113,7 @@ pub(super) fn read_jsonl_aligned_stripe(
     }
 }
 
-pub(super) fn format_jsonl_error(
+pub(crate) fn format_jsonl_error(
     prefix: &str,
     line_number: Option<usize>,
     err: &serde_json::Error,
@@ -130,7 +130,7 @@ pub(super) fn format_jsonl_error(
 }
 
 #[derive(Debug)]
-pub(super) struct JsonObject(pub(super) Vec<(String, super::infer::InferredType)>);
+pub(crate) struct JsonObject(pub(crate) Vec<(String, crate::text_source::infer::InferredType)>);
 
 impl<'de> serde::Deserialize<'de> for JsonObject {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -147,11 +147,11 @@ impl<'de> serde::Deserialize<'de> for JsonObject {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
-                let mut fields: Vec<(String, super::infer::InferredType)> =
+                let mut fields: Vec<(String, crate::text_source::infer::InferredType)> =
                     Vec::with_capacity(map.size_hint().unwrap_or(0).min(64));
                 let mut index: Option<std::collections::HashMap<String, usize>> = None;
                 while let Some((key, ty)) =
-                    map.next_entry::<String, super::infer::InferredType>()?
+                    map.next_entry::<String, crate::text_source::infer::InferredType>()?
                 {
                     if let Some(idx_map) = &mut index {
                         if let Some(&pos) = idx_map.get(&key) {
@@ -183,12 +183,12 @@ impl<'de> serde::Deserialize<'de> for JsonObject {
     }
 }
 
-pub(super) fn json_objects(
+pub(crate) fn json_objects(
     data: &[u8],
     ignore_errors: bool,
     truncated: bool,
 ) -> impl Iterator<Item = exn::Result<JsonObject, IoError>> + '_ {
-    super::document::sequence(
+    crate::text_source::document::sequence(
         data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data),
         truncated,
     )
@@ -237,12 +237,12 @@ impl<'a> Cell<'a> {
     ) -> Result<(), M::Error> {
         if capture {
             if let Some(previous) = self.value.replace(map.next_value()?) {
-                super::infer::JsonTypeVisitor::VALIDATE
+                crate::text_source::infer::JsonTypeVisitor::VALIDATE
                     .deserialize(&mut serde_json::Deserializer::from_str(previous.get()))
                     .map_err(serde::de::Error::custom)?;
             }
         } else {
-            map.next_value_seed(super::infer::JsonTypeVisitor::VALIDATE)?;
+            map.next_value_seed(crate::text_source::infer::JsonTypeVisitor::VALIDATE)?;
         }
         Ok(())
     }
@@ -250,7 +250,7 @@ impl<'a> Cell<'a> {
 
 pub struct Projection {
     capture: usize,
-    pub(super) cells: usize,
+    pub(crate) cells: usize,
     exact: std::collections::HashMap<String, usize>,
     folded: std::collections::HashMap<String, usize>,
 }
@@ -290,7 +290,7 @@ impl Projection {
         self.read_at(line, None, cells, lower)
     }
 
-    pub(super) fn read_at<'a>(
+    pub(crate) fn read_at<'a>(
         &self,
         line: &'a str,
         line_number: Option<usize>,
@@ -353,7 +353,7 @@ impl<'de> serde::de::Visitor<'de> for ProjectedRow<'_, 'de> {
                     continue;
                 }
             }
-            map.next_value_seed(super::infer::JsonTypeVisitor::VALIDATE)?;
+            map.next_value_seed(crate::text_source::infer::JsonTypeVisitor::VALIDATE)?;
         }
         if self.cells.iter().any(|cell| cell.ambiguous && !cell.exact) {
             return Err(serde::de::Error::custom(

@@ -24,14 +24,14 @@ use serde::Serialize;
 #[cfg(feature = "workspace-schema")]
 use serde_json::Value;
 
-use super::LintWarning;
-use super::TrustPosture;
-use super::WorkspaceDefaults;
-use super::WorkspaceLimits;
-use super::WorkspaceSpec;
-use super::codec::map_workspace_error;
 use crate::IoError;
 use crate::LocalPathPolicy;
+use crate::workspace::LintWarning;
+use crate::workspace::TrustPosture;
+use crate::workspace::WorkspaceDefaults;
+use crate::workspace::WorkspaceLimits;
+use crate::workspace::WorkspaceSpec;
+use crate::workspace::codec::map_workspace_error;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
@@ -118,7 +118,7 @@ impl WorkspaceSpec {
         cas.retain(|name| {
             matches!(
                 resolved.catalogs.get(name),
-                Some(super::CatalogSpec::Iceberg { .. })
+                Some(crate::workspace::CatalogSpec::Iceberg { .. })
             )
         });
         resolved.cas_catalogs = cas;
@@ -184,7 +184,7 @@ fn load(
         validate: false,
     };
     let hook_err: std::cell::RefCell<Option<exn::Exn<IoError>>> = std::cell::RefCell::new(None);
-    let read_docs: std::cell::RefCell<Vec<(super::WorkspaceFormat, String)>> =
+    let read_docs: std::cell::RefCell<Vec<(crate::workspace::WorkspaceFormat, String)>> =
         std::cell::RefCell::new(Vec::new());
     let mut read_file = |file: &Path| -> shared::Result<String> {
         let bytes = GlobalContext::current()
@@ -200,7 +200,7 @@ fn load(
         }
         let text = String::from_utf8(bytes)
             .map_err(|_| shared::WorkspaceError::invalid("Goosefile must be UTF-8"))?;
-        if let Ok(fmt) = super::WorkspaceFormat::from_path(file) {
+        if let Ok(fmt) = crate::workspace::WorkspaceFormat::from_path(file) {
             read_docs.borrow_mut().push((fmt, text.clone()));
         }
         Ok(text)
@@ -242,10 +242,10 @@ fn load(
     let parsed_docs: Vec<serde_json::Value> = read_docs
         .into_inner()
         .into_iter()
-        .filter_map(|(fmt, text)| super::codec::parse_raw_document(&text, fmt))
+        .filter_map(|(fmt, text)| crate::workspace::codec::parse_raw_document(&text, fmt))
         .collect();
     for doc in &parsed_docs {
-        cas.extend(super::codec::declared_cas_catalogs_in_doc(doc));
+        cas.extend(crate::workspace::codec::declared_cas_catalogs_in_doc(doc));
     }
     if let Some(prof_name) = profile {
         for doc in &parsed_docs {
@@ -272,7 +272,7 @@ fn load(
     cas.retain(|name| {
         matches!(
             spec.catalogs.get(name),
-            Some(super::CatalogSpec::Iceberg { .. })
+            Some(crate::workspace::CatalogSpec::Iceberg { .. })
         )
     });
     spec.cas_catalogs = cas;

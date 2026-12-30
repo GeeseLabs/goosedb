@@ -26,14 +26,6 @@ use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 
-use super::CommitOutcome;
-use super::DriverSinkOutcome;
-use super::SinkCommitSummary;
-use super::SinkConfig;
-use super::SinkWriteMode;
-use super::dataset::PublishRules;
-use super::lock;
-use super::lock::lock_sink_target;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::StorageLocation;
@@ -42,14 +34,22 @@ use crate::iceberg::s3_cas_catalog::LoadedGenericTable;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::is_remote_uri;
 use crate::location::DatasetInventory;
+use crate::sink::CommitOutcome;
+use crate::sink::DriverSinkOutcome;
+use crate::sink::SinkCommitSummary;
+use crate::sink::SinkConfig;
+use crate::sink::SinkWriteMode;
+use crate::sink::dataset::PublishRules;
+use crate::sink::lock;
+use crate::sink::lock::lock_sink_target;
 
-pub(super) struct GenericCatalogSink<'a> {
-    pub(super) config: &'a SinkConfig,
-    pub(super) cas: &'a CasGenericCatalogWrite,
-    pub(super) catalog: &'a S3CasCatalogAdapter,
-    pub(super) schema: &'a Schema,
-    pub(super) target: &'a str,
-    pub(super) run_ids: Vec<String>,
+pub(crate) struct GenericCatalogSink<'a> {
+    pub(crate) config: &'a SinkConfig,
+    pub(crate) cas: &'a CasGenericCatalogWrite,
+    pub(crate) catalog: &'a S3CasCatalogAdapter,
+    pub(crate) schema: &'a Schema,
+    pub(crate) target: &'a str,
+    pub(crate) run_ids: Vec<String>,
 }
 
 impl SinkConfig {
@@ -61,7 +61,7 @@ impl SinkConfig {
             .unwrap_or_else(|| self.target_location())
     }
 
-    pub(super) fn versioned_target(&self, run_id: &str) -> Option<String> {
+    pub(crate) fn versioned_target(&self, run_id: &str) -> Option<String> {
         let target = self.versioned_owned_target()?;
         Some(target.next_version(run_id).into())
     }
@@ -105,7 +105,7 @@ impl SinkConfig {
 /// warehouse root (never under `_catalog`), matching the catalog's namespace parent, and carrying
 /// a generated `-<uuid_v4>` directory suffix (ignoring any `-v-<run_id>` version suffix).
 /// User-specified `LOCATION` directories lack a catalog-generated UUID suffix and stay in place.
-pub(super) fn catalog_owned_location(
+pub(crate) fn catalog_owned_location(
     cas: &CasGenericCatalogWrite,
     location: &str,
 ) -> Option<StorageLocation> {
@@ -135,8 +135,8 @@ pub(super) fn catalog_owned_location(
 
 /// The marker that keeps the cleanup of an aborted run away from uploads whose commit may have
 /// taken effect.
-pub(super) fn uncertain_run_marker(write_location: &str, run_id: &str) -> String {
-    super::child_uri(
+pub(crate) fn uncertain_run_marker(write_location: &str, run_id: &str) -> String {
+    crate::sink::child_uri(
         write_location.trim_end_matches('/'),
         &format!("part-{run_id}"),
     )
@@ -145,7 +145,7 @@ pub(super) fn uncertain_run_marker(write_location: &str, run_id: &str) -> String
 impl GenericCatalogSink<'_> {
     /// Fails while the statement has published nothing. Later, the outcome says what is known,
     /// and the files of an unpublished commit are already gone.
-    pub(super) fn commit(
+    pub(crate) fn commit(
         &self,
         outcomes: Vec<DriverSinkOutcome>,
     ) -> exn::Result<CommitOutcome<SinkCommitSummary>, IoError> {
@@ -154,7 +154,7 @@ impl GenericCatalogSink<'_> {
         let run_id = match self.run_ids.first() {
             Some(run_id) => run_id,
             None => {
-                fresh = super::new_run_id();
+                fresh = crate::sink::new_run_id();
                 &fresh
             }
         };
@@ -176,7 +176,7 @@ impl GenericCatalogSink<'_> {
             catalog,
             ..
         } = self;
-        super::validate_partition_columns(config, self.schema)?;
+        crate::sink::validate_partition_columns(config, self.schema)?;
         let base = cas.base.as_ref().expect("versioned writes replace a table");
         let current = catalog
             .load_generic_table(&cas.namespace, &cas.name)?
@@ -248,13 +248,14 @@ impl GenericCatalogSink<'_> {
             exn::bail!(self.conflict("has a leftover directory of this run"));
         }
 
-        let files = super::collect_and_validate_staged_files(config, self.target, next, outcomes)?;
+        let files =
+            crate::sink::collect_and_validate_staged_files(config, self.target, next, outcomes)?;
         let rules = PublishRules {
             keep_existing: true,
             declared: None,
             staged_layouts: &[],
         };
-        let published = super::publish_dataset(&staged, next, self.schema, files, rules);
+        let published = crate::sink::publish_dataset(&staged, next, self.schema, files, rules);
         let run_outputs = published
             .as_ref()
             .ok()
@@ -302,7 +303,11 @@ impl GenericCatalogSink<'_> {
                     // or touch any concurrent bystander/foreign objects.
                     self.remove_published_files(next, target_path, outputs, false);
                 } else if remote {
-                    super::sweep_uncommitted_remote_run_objects(config, run_id, &BTreeSet::new());
+                    crate::sink::sweep_uncommitted_remote_run_objects(
+                        config,
+                        run_id,
+                        &BTreeSet::new(),
+                    );
                 }
                 // On local publication failure before verified `run_outputs` exist, rely on
                 // staging cleanup rather than re-listing `next`, which could delete a concurrent
@@ -427,17 +432,18 @@ impl GenericCatalogSink<'_> {
             .transpose()?;
 
         let summary = if custom {
-            super::commit_custom(config, self.schema, target, outcomes)?
+            crate::sink::commit_custom(config, self.schema, target, outcomes)?
         } else {
-            super::validate_partition_columns(config, self.schema)?;
-            let staged_layouts = super::collect_staged_layouts(config, &outcomes)?;
-            let files = super::collect_and_validate_staged_files(config, target, target, outcomes)?;
+            crate::sink::validate_partition_columns(config, self.schema)?;
+            let staged_layouts = crate::sink::collect_staged_layouts(config, &outcomes)?;
+            let files =
+                crate::sink::collect_and_validate_staged_files(config, target, target, outcomes)?;
             let rules = PublishRules {
                 keep_existing,
                 declared: declared.as_ref(),
                 staged_layouts: &staged_layouts,
             };
-            super::publish_dataset(&local, target, self.schema, files, rules)?
+            crate::sink::publish_dataset(&local, target, self.schema, files, rules)?
         };
         let outcome = if cas.is_dml_write {
             match self.check_current_location() {

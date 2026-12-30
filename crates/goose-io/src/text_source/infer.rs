@@ -21,18 +21,18 @@ use goose_ir::Schema;
 use goose_ir::parse_date32;
 use serde::de::DeserializeSeed;
 
-use super::TextFormat;
-use super::TextScanOptions;
-use super::csv::CsvCursor;
-use super::csv::CsvRecord;
-use super::csv::csv_columns;
-use super::csv::valid_csv_width;
-use super::jsonl::JsonObject;
-use super::jsonl::json_objects;
 use crate::IoError;
+use crate::text_source::TextFormat;
+use crate::text_source::TextScanOptions;
+use crate::text_source::csv::CsvCursor;
+use crate::text_source::csv::CsvRecord;
+use crate::text_source::csv::csv_columns;
+use crate::text_source::csv::valid_csv_width;
+use crate::text_source::jsonl::JsonObject;
+use crate::text_source::jsonl::json_objects;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum InferredType {
+pub(crate) enum InferredType {
     Null,
     Boolean,
     Int64,
@@ -46,7 +46,7 @@ pub(super) enum InferredType {
 }
 
 impl InferredType {
-    pub(super) fn merge_for(self, other: Self, json_mode: bool) -> Self {
+    pub(crate) fn merge_for(self, other: Self, json_mode: bool) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
@@ -71,7 +71,7 @@ impl InferredType {
     }
 
     /// Like [`Self::to_data_type`], but a column without values stays `Null`.
-    pub(super) fn known_type(self) -> DataType {
+    pub(crate) fn known_type(self) -> DataType {
         match self {
             Self::Null => DataType::Null,
             known => known.to_data_type(),
@@ -94,13 +94,13 @@ impl InferredType {
 }
 
 #[derive(Clone)]
-pub(super) struct SampleField {
-    pub(super) name: String,
-    pub(super) ty: InferredType,
-    pub(super) nullable: bool,
+pub(crate) struct SampleField {
+    pub(crate) name: String,
+    pub(crate) ty: InferredType,
+    pub(crate) nullable: bool,
 }
 
-pub(super) fn sample_schema(
+pub(crate) fn sample_schema(
     fields: Vec<SampleField>,
     _incomplete: bool,
     options: &TextScanOptions,
@@ -124,7 +124,7 @@ pub(super) fn sample_schema(
     ))
 }
 
-pub(super) fn infer_schema_from_sample(
+pub(crate) fn infer_schema_from_sample(
     format: TextFormat,
     sample: &[u8],
     options: &TextScanOptions,
@@ -138,15 +138,20 @@ pub(super) fn infer_schema_from_sample(
             let mut cursor = CsvCursor::new(sample, options.delimiter_for(format), options);
             cursor
                 .skip_records(options.skip_leading_records, options.ignore_errors)
-                .map_err(|e| super::wrap_csv_error(file_key, Some(cursor.record_line), e))?;
-            let headers = csv_columns(&mut cursor, options)
-                .map_err(|e| super::wrap_csv_error(file_key, Some(cursor.record_line), e))?;
+                .map_err(|e| {
+                    crate::text_source::wrap_csv_error(file_key, Some(cursor.record_line), e)
+                })?;
+            let headers = csv_columns(&mut cursor, options).map_err(|e| {
+                crate::text_source::wrap_csv_error(file_key, Some(cursor.record_line), e)
+            })?;
             if truncated && cursor.pos == sample.len() {
-                exn::bail!(IoError::data_corruption(super::format_csv_error(
-                    file_key,
-                    Some(cursor.record_line),
-                    "CSV header exceeds schema sample budget",
-                )));
+                exn::bail!(IoError::data_corruption(
+                    crate::text_source::format_csv_error(
+                        file_key,
+                        Some(cursor.record_line),
+                        "CSV header exceeds schema sample budget",
+                    )
+                ));
             }
             let num_cols = headers.len();
             let overridden: Vec<bool> = headers
@@ -168,7 +173,11 @@ pub(super) fn infer_schema_from_sample(
                             && fields
                                 .get(sample, 0)
                                 .map_err(|e| {
-                                    super::wrap_csv_error(file_key, Some(cursor.record_line), e)
+                                    crate::text_source::wrap_csv_error(
+                                        file_key,
+                                        Some(cursor.record_line),
+                                        e,
+                                    )
                                 })?
                                 .is_empty()
                         {
@@ -189,7 +198,11 @@ pub(super) fn infer_schema_from_sample(
                             }
                             if i < fields.len() {
                                 let raw = fields.get(sample, i).map_err(|e| {
-                                    super::wrap_csv_error(file_key, Some(cursor.record_line), e)
+                                    crate::text_source::wrap_csv_error(
+                                        file_key,
+                                        Some(cursor.record_line),
+                                        e,
+                                    )
                                 })?;
                                 if fields.quoted(i) {
                                     *t_slot = t_slot.merge_for(InferredType::Utf8, false);
@@ -217,7 +230,11 @@ pub(super) fn infer_schema_from_sample(
                         break;
                     }
                     Err(e) => {
-                        return Err(super::wrap_csv_error(file_key, Some(cursor.record_line), e));
+                        return Err(crate::text_source::wrap_csv_error(
+                            file_key,
+                            Some(cursor.record_line),
+                            e,
+                        ));
                     }
                 }
             }
@@ -248,7 +265,8 @@ pub(super) fn infer_schema_from_sample(
             let mut records_seen = 0usize;
 
             let sample = sample.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(sample);
-            let mut document = super::document::DocumentRecords::new(sample, json_document);
+            let mut document =
+                crate::text_source::document::DocumentRecords::new(sample, json_document);
             let mut bytes = Vec::new();
             let objects: Box<dyn Iterator<Item = exn::Result<JsonObject, IoError>>> =
                 if json_document || options.skip_leading_records > 0 {
@@ -326,7 +344,7 @@ pub(super) fn infer_schema_from_sample(
     }
 }
 
-pub(super) fn is_null_text_with(raw: &str, options: &TextScanOptions) -> bool {
+pub(crate) fn is_null_text_with(raw: &str, options: &TextScanOptions) -> bool {
     raw.is_empty()
         || raw.eq_ignore_ascii_case("null")
         || options
@@ -356,7 +374,7 @@ fn infer_temporal_or_utf8(s: &str) -> InferredType {
     }
 }
 
-pub(super) fn is_leading_plus_or_zero_code(s: &str) -> bool {
+pub(crate) fn is_leading_plus_or_zero_code(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -402,12 +420,12 @@ fn infer_text_value_type(raw: &str) -> InferredType {
 // Nested JSON is always Variant. Visit its scalar values to preserve normal JSON
 // validation (including numeric overflow and UTF-8) without constructing a DOM.
 #[derive(Clone, Copy)]
-pub(super) struct JsonTypeVisitor {
+pub(crate) struct JsonTypeVisitor {
     classify_string: bool,
 }
 
 impl JsonTypeVisitor {
-    pub(super) const VALIDATE: Self = Self {
+    pub(crate) const VALIDATE: Self = Self {
         classify_string: false,
     };
 }
@@ -613,7 +631,7 @@ pub fn csv_word(
     csv_word_with_column(raw, dt, options, None, binary)
 }
 
-pub(super) fn csv_word_with_column(
+pub(crate) fn csv_word_with_column(
     raw: &str,
     dt: &DataType,
     options: &TextScanOptions,
@@ -646,7 +664,7 @@ pub(super) fn csv_word_with_column(
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct JsonText<'a>(#[serde(borrow)] pub(super) Cow<'a, str>);
+pub(crate) struct JsonText<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
 
 pub fn json_word(
     raw: &str,

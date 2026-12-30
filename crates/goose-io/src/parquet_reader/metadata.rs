@@ -39,13 +39,13 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
-use super::CachedParquetFile;
 use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
 use crate::object_store::ObjectStore;
 use crate::object_store::meta_pipeline::local_metadata_threads;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
+use crate::parquet_reader::CachedParquetFile;
 use crate::pread::PreadFile;
 
 pub fn load_remote_files<'a>(
@@ -64,17 +64,17 @@ pub fn load_remote_files<'a>(
         options,
         footer_only,
         None,
-        &super::uninterrupted,
+        &crate::parquet_reader::uninterrupted,
     )
 }
 
-pub(super) fn load_remote_files_with_known_sizes(
+pub(crate) fn load_remote_files_with_known_sizes(
     store: &Arc<dyn ObjectStore>,
     entries: Vec<(&str, Option<u64>)>,
     options: &crate::ObjectStoreScanOptions,
     footer_only: bool,
     table_schema: Option<&Schema>,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -161,11 +161,11 @@ pub(super) fn load_remote_files_with_known_sizes(
 const LOCAL_FOOTER_PREFETCH_BYTES: usize = 128 * 1024;
 const LOCAL_PARALLEL_OPEN_MIN_FILES: usize = 4;
 
-pub(super) fn load_local_files_parallel(
+pub(crate) fn load_local_files_parallel(
     keys: &[String],
     table_schema: Option<&Schema>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-    load_local_files_parallel_with(keys, table_schema, &super::uninterrupted)
+    load_local_files_parallel_with(keys, table_schema, &crate::parquet_reader::uninterrupted)
 }
 
 /// Maps `items` in order on at most `workers` threads, the caller's among them, giving each
@@ -229,10 +229,10 @@ pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
 }
 
 /// Opens local footers, polling `interrupt` before each file and while decoding it.
-pub(super) fn load_local_files_parallel_with(
+pub(crate) fn load_local_files_parallel_with(
     keys: &[String],
     table_schema: Option<&Schema>,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
     let workers = if keys.len() < LOCAL_PARALLEL_OPEN_MIN_FILES {
         1
@@ -297,7 +297,7 @@ impl<'a> ByteDomain<'a> {
 /// Reads local Parquet metadata into a reusable scratch buffer using a single tail `pread`
 /// when the footer fits within `LOCAL_FOOTER_PREFETCH_BYTES`, or one exact prefix read for
 /// larger footers, avoiding per-file chunk pool allocations and extra `ParquetMetaData` clones.
-pub(super) fn read_local_parquet_metadata(
+pub(crate) fn read_local_parquet_metadata(
     pread: &PreadFile,
     path: &Path,
 ) -> exn::Result<Arc<ParquetMetaData>, IoError> {
@@ -310,7 +310,7 @@ fn read_local_parquet_metadata_with_scratch(
     path: &Path,
     scratch: &mut Vec<u8>,
 ) -> exn::Result<Arc<ParquetMetaData>, IoError> {
-    Ok(read_local_with_exactness(pread, path, scratch, &super::uninterrupted)?.0)
+    Ok(read_local_with_exactness(pread, path, scratch, &crate::parquet_reader::uninterrupted)?.0)
 }
 
 #[cfg(feature = "test-utils")]
@@ -339,7 +339,7 @@ pub(crate) fn read_local_with_exactness(
     pread: &PreadFile,
     path: &Path,
     scratch: &mut Vec<u8>,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<ParsedFooter, IoError> {
     // A file can be rewritten in one filesystem timestamp tick. Bind the
     // metadata to the complete footer even for a still-open descriptor.
@@ -395,7 +395,7 @@ fn load_local_parquet_file(
     key: &str,
     table_schema: Option<&Schema>,
     scratch: &mut Vec<u8>,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<CachedParquetFile, IoError> {
     let path = crate::local_path_from_location(key)?;
     let pread = PreadFile::open(&path)?;
@@ -431,20 +431,20 @@ pub fn load_single_parquet_file(
         known_size,
         table_schema,
         footer_only,
-        &super::uninterrupted,
+        &crate::parquet_reader::uninterrupted,
     )
 }
 
 /// Loads one file's footer, polling `interrupt` while decoding it. With a store, a
 /// `known_size` recorded by planning addresses the tail directly, so the read needs no size
 /// probe.
-pub(super) fn load_single_parquet_file_with(
+pub(crate) fn load_single_parquet_file_with(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     known_size: Option<u64>,
     table_schema: Option<&Schema>,
     footer_only: bool,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<CachedParquetFile, IoError> {
     if let Some(st) = store {
         let (file_size, meta, raw_footer, tail) =
@@ -471,7 +471,7 @@ pub(super) fn load_single_parquet_file_with(
 /// metadata was decoded from.
 pub(crate) fn footer_exactness(
     footer: &[u8],
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<Option<goose_parquet::endpoints::FooterExactness>, IoError> {
     let Some(trailer) = footer.len().checked_sub(8) else {
         return Ok(None);
@@ -501,7 +501,7 @@ pub fn build_cached_parquet_file(
     input: ParquetFileInput,
     table_schema: Option<&Schema>,
 ) -> exn::Result<CachedParquetFile, IoError> {
-    build_cached_parquet_file_with(input, table_schema, &super::uninterrupted)
+    build_cached_parquet_file_with(input, table_schema, &crate::parquet_reader::uninterrupted)
 }
 
 /// [`build_cached_parquet_file`] polling `interrupt` while the retained footer's exactness
@@ -509,7 +509,7 @@ pub fn build_cached_parquet_file(
 fn build_cached_parquet_file_with(
     input: ParquetFileInput,
     table_schema: Option<&Schema>,
-    interrupt: super::Interrupt<'_>,
+    interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<CachedParquetFile, IoError> {
     let ParquetFileInput {
         path,
@@ -594,7 +594,7 @@ fn build_cached_parquet_file_with(
     Ok(file)
 }
 
-pub(super) fn align_file_schema(file: &mut CachedParquetFile, table_schema: Option<&Schema>) {
+pub(crate) fn align_file_schema(file: &mut CachedParquetFile, table_schema: Option<&Schema>) {
     let table_schema = table_schema.unwrap_or(&file.file_schema);
     let table_names = std::cell::OnceCell::new();
     let file_names = std::cell::OnceCell::new();

@@ -22,8 +22,6 @@ use goose_ir::DataType;
 use goose_vector::Vector;
 use parquet::column::reader::ColumnReader;
 
-use super::CursorBackend;
-use super::ParquetMorselCursor;
 use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
@@ -32,6 +30,8 @@ use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::validate_range_batch;
 use crate::object_store::validate_range_len;
+use crate::parquet_reader::cursor::CursorBackend;
+use crate::parquet_reader::cursor::ParquetMorselCursor;
 use crate::parquet_reader::morsel::join_page_bytes;
 use crate::parquet_reader::morsel::open_slice_column_reader;
 use crate::parquet_reader::morsel::skip_column_records;
@@ -46,10 +46,10 @@ use crate::table_source::ObjectStoreMorselContext;
 /// hashing and mutex contention across scan threads dominate).
 const MIN_CACHED_DICT_BYTES: usize = 4096;
 
-pub(super) struct PayloadDictionary<'a> {
-    pub(super) cursor: &'a ParquetMorselCursor,
-    pub(super) col: usize,
-    pub(super) dt: &'a DataType,
+pub(crate) struct PayloadDictionary<'a> {
+    pub(crate) cursor: &'a ParquetMorselCursor,
+    pub(crate) col: usize,
+    pub(crate) dt: &'a DataType,
 }
 
 impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
@@ -90,7 +90,7 @@ impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
     }
 }
 
-pub(super) enum PayloadRequest {
+pub(crate) enum PayloadRequest {
     Whole {
         col_idx: usize,
         start: u64,
@@ -104,21 +104,21 @@ pub(super) enum PayloadRequest {
 }
 
 impl PayloadRequest {
-    pub(super) fn column(&self) -> usize {
+    pub(crate) fn column(&self) -> usize {
         match self {
             Self::Whole { col_idx, .. } | Self::Sparse { col_idx, .. } => *col_idx,
         }
     }
 }
 
-pub(super) enum FetchedPayloadCol {
+pub(crate) enum FetchedPayloadCol {
     Whole(usize, ColumnChunkSlice),
     Sparse(usize, ColumnChunkSlice),
 }
 
-pub(super) type PendingPayloadIo = AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>;
+pub(crate) type PendingPayloadIo = AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>;
 
-pub(super) enum PendingIndexedWindowIo {
+pub(crate) enum PendingIndexedWindowIo {
     Page {
         col_idx: usize,
         page_start: u64,
@@ -131,7 +131,7 @@ pub(super) enum PendingIndexedWindowIo {
 }
 
 impl ParquetMorselCursor {
-    pub(super) fn has_whole_chunk(&self, col_idx: usize) -> bool {
+    pub(crate) fn has_whole_chunk(&self, col_idx: usize) -> bool {
         if self.whole_fetched.contains_key(&col_idx) {
             return true;
         }
@@ -147,7 +147,7 @@ impl ParquetMorselCursor {
         }
     }
 
-    pub(super) fn get_whole_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
+    pub(crate) fn get_whole_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
         let pref = match &self.backend {
             CursorBackend::Local { prefetched, .. } => prefetched
                 .as_ref()
@@ -161,7 +161,7 @@ impl ParquetMorselCursor {
         pref.or_else(|| self.whole_fetched.get(&col_idx)).cloned()
     }
 
-    pub(super) fn get_prefetched_sparse_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
+    pub(crate) fn get_prefetched_sparse_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
         match &self.backend {
             CursorBackend::Local { prefetched, .. } => prefetched
                 .as_ref()
@@ -176,11 +176,11 @@ impl ParquetMorselCursor {
         }
     }
 
-    pub(super) fn has_prefetched_chunk(&self, col_idx: usize) -> bool {
+    pub(crate) fn has_prefetched_chunk(&self, col_idx: usize) -> bool {
         self.has_whole_chunk(col_idx) || self.get_prefetched_sparse_chunk(col_idx).is_some()
     }
 
-    pub(super) fn load_resident_or_local(
+    pub(crate) fn load_resident_or_local(
         &self,
         col_idx: usize,
         active: Option<&[u32]>,
@@ -240,7 +240,7 @@ impl ParquetMorselCursor {
         }
     }
 
-    pub(super) fn open_column_reader(&self, col_idx: usize) -> exn::Result<ColumnReader, IoError> {
+    pub(crate) fn open_column_reader(&self, col_idx: usize) -> exn::Result<ColumnReader, IoError> {
         let rg = self.rg_meta();
         goose_parquet::decoder::fallback::charge_column(rg, col_idx)?;
         if let Some(chunk) = self.get_whole_chunk(col_idx) {
@@ -269,7 +269,7 @@ impl ParquetMorselCursor {
         }
     }
 
-    pub(super) fn open_column_reader_at(
+    pub(crate) fn open_column_reader_at(
         &self,
         col_idx: usize,
         row: usize,
@@ -281,7 +281,7 @@ impl ParquetMorselCursor {
         Ok(reader)
     }
 
-    pub(super) fn checked_col_byte_range(
+    pub(crate) fn checked_col_byte_range(
         &self,
         col_idx: usize,
     ) -> exn::Result<(u64, usize), IoError> {
@@ -376,7 +376,7 @@ async fn fetch_object_chunk_async(
     Ok(ColumnChunkSlice::from_bytes(bytes, start, file_len))
 }
 
-pub(super) fn spawn_object_ranges_fetch(
+pub(crate) fn spawn_object_ranges_fetch(
     ctx: &ObjectStoreMorselContext,
     key: &str,
     ranges: Vec<ByteRange>,
@@ -398,7 +398,7 @@ pub(super) fn spawn_object_ranges_fetch(
     }))
 }
 
-pub(super) fn spawn_object_chunk_fetch(
+pub(crate) fn spawn_object_chunk_fetch(
     ctx: &ObjectStoreMorselContext,
     key: &str,
     start: u64,
@@ -421,7 +421,7 @@ pub(super) fn spawn_object_chunk_fetch(
     }))
 }
 
-pub(super) fn spawn_payload_fetch(
+pub(crate) fn spawn_payload_fetch(
     ctx: &ObjectStoreMorselContext,
     key: &str,
     reqs: Vec<PayloadRequest>,

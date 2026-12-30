@@ -64,7 +64,7 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
 
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
-pub(super) struct ScheduledTransport {
+pub(crate) struct ScheduledTransport {
     staged_upload: bool,
     staged_cancel: Option<Arc<AtomicBool>>,
     shuffle_observer: Option<goose_vector::source::ShuffleRequestObserver>,
@@ -93,7 +93,7 @@ impl ScheduledTransport {
     pub fn new(
         request: &IoRequestContext,
         inner: HttpTransporter,
-        store: &super::OpenDalObjectStore,
+        store: &crate::opendal_store::OpenDalObjectStore,
         store_scope: &str,
         probe_allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
         expiry: Option<i64>,
@@ -319,7 +319,7 @@ impl HttpTransport for ScheduledTransport {
                 cancel_message,
                 None,
                 goose_vector::QueryDeadline::after_ms(Some(
-                    super::DEFAULT_OP_TIMEOUT.as_millis() as u64
+                    crate::opendal_store::DEFAULT_OP_TIMEOUT.as_millis() as u64,
                 )),
             );
         }
@@ -352,9 +352,9 @@ impl HttpTransport for ScheduledTransport {
             && (multipart || (self.upload.is_none() && self.staged_upload));
         let retry_safe = is_head || is_get || upload_part;
         let timeout = if is_get {
-            super::DEFAULT_IO_TIMEOUT
+            crate::opendal_store::DEFAULT_IO_TIMEOUT
         } else {
-            super::DEFAULT_OP_TIMEOUT
+            crate::opendal_store::DEFAULT_OP_TIMEOUT
         };
         if retry_safe {
             let counter = match self
@@ -419,14 +419,15 @@ impl HttpTransport for ScheduledTransport {
             // Retry-After would consume the fragment budget across replacements.
             let delay = retry_after(response.headers()).unwrap_or_default();
             let status = response.status();
-            let detail = super::write_error_detail(response.into_body()).await;
+            let detail = crate::opendal_store::write_error_detail(response.into_body()).await;
             drop(permit);
             let error = write_failure(status, detail, delay, deadline, &mut stop).await;
             return Err(error);
         }
         if is_get && response.status() == http::StatusCode::PARTIAL_CONTENT {
             let validate = || -> exn::Result<(), crate::IoError> {
-                let reply = super::http_range::RangeReply::parse(response.headers())?;
+                let reply =
+                    crate::opendal_store::http_range::RangeReply::parse(response.headers())?;
                 match bounds {
                     Some((lo, Some(hi))) => reply.require_span(lo, hi),
                     Some((lo, None)) => reply.require_from(lo),
@@ -465,7 +466,7 @@ impl HttpTransport for ScheduledTransport {
                 return Err(deadline_expired());
             }
             let until = Instant::now().checked_add(delay);
-            if deadline.remaining_ms().is_none() && delay > super::DEFAULT_OP_TIMEOUT
+            if deadline.remaining_ms().is_none() && delay > crate::opendal_store::DEFAULT_OP_TIMEOUT
                 || until.is_none()
             {
                 *wait = Some(RetryWindow::Exhausted);

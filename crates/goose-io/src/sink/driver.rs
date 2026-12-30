@@ -32,23 +32,6 @@ use goose_ir::SinkWriteMode;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 
-use super::DriverSinkOutcome;
-use super::SinkConfig;
-use super::StagedDataFile;
-use super::hive;
-use super::hive::format_hive_relative_path;
-use super::hive::partition_columns;
-use super::hive::scalar_to_partition_string;
-use super::lock::STAGING_DIR_PREFIX;
-use super::lock::delete_remote_objects;
-use super::lock::ensure_directories;
-use super::lock::new_run_id;
-use super::lock::remote_single_file_staging_prefix;
-use super::lock::validate_staging_dir_location;
-use super::memory::GooseMemory;
-use super::memory::IcebergLayoutKey;
-use super::memory::shared_iceberg_write_layout;
-use super::text::TextPartWriter;
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::adaptive_encoder::ParquetMemory;
@@ -62,6 +45,23 @@ use crate::iceberg::stored_type::transform_stored_value;
 use crate::iceberg::writer::resolve_iceberg_write_layout_location;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
+use crate::sink::DriverSinkOutcome;
+use crate::sink::SinkConfig;
+use crate::sink::StagedDataFile;
+use crate::sink::hive;
+use crate::sink::hive::format_hive_relative_path;
+use crate::sink::hive::partition_columns;
+use crate::sink::hive::scalar_to_partition_string;
+use crate::sink::lock::STAGING_DIR_PREFIX;
+use crate::sink::lock::delete_remote_objects;
+use crate::sink::lock::ensure_directories;
+use crate::sink::lock::new_run_id;
+use crate::sink::lock::remote_single_file_staging_prefix;
+use crate::sink::lock::validate_staging_dir_location;
+use crate::sink::memory::GooseMemory;
+use crate::sink::memory::IcebergLayoutKey;
+use crate::sink::memory::shared_iceberg_write_layout;
+use crate::sink::text::TextPartWriter;
 
 enum PartWriterInner {
     Parquet {
@@ -166,7 +166,7 @@ impl DriverSinkWriter {
         if custom_driver.is_none()
             && !single_file_target
             && let Some(decision) =
-                super::dataset::resolve_dataset_existing_layout(&config, &schema)?
+                crate::sink::dataset::resolve_dataset_existing_layout(&config, &schema)?
         {
             if config.partition_by.is_empty() && !decision.effective_partition_by.is_empty() {
                 config.partition_by = decision.effective_partition_by.clone();

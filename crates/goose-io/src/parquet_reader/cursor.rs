@@ -49,21 +49,21 @@ use windows::FallbackState;
 use windows::NativeWindowState;
 use windows::take_window_rows;
 
-use super::ParquetAlignment;
-use super::align_parquet_batch;
-use super::filter::FilterStage;
-use super::filter::collect_early_stages;
-use super::filter::reorder_stages_with_feedback;
-use super::morsel::build_delete_selectivity;
-use super::morsel::can_use_native_morsel;
-use super::morsel::flatten_decimal_dictionaries;
-use super::morsel::select_local_prefetch_ranges;
-use super::morsel::validate_morsel_projection;
-use super::page_index::PageScanPlan;
 use crate::IoError;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
 use crate::parquet_decoder::CachedFilterCol;
+use crate::parquet_reader::ParquetAlignment;
+use crate::parquet_reader::align_parquet_batch;
+use crate::parquet_reader::filter::FilterStage;
+use crate::parquet_reader::filter::collect_early_stages;
+use crate::parquet_reader::filter::reorder_stages_with_feedback;
+use crate::parquet_reader::morsel::build_delete_selectivity;
+use crate::parquet_reader::morsel::can_use_native_morsel;
+use crate::parquet_reader::morsel::flatten_decimal_dictionaries;
+use crate::parquet_reader::morsel::select_local_prefetch_ranges;
+use crate::parquet_reader::morsel::validate_morsel_projection;
+use crate::parquet_reader::page_index::PageScanPlan;
 use crate::parquet_reader::prefetch::PrefetchMorselTicket;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
@@ -218,7 +218,7 @@ pub(crate) fn open_parquet_or_hive_cursor(
     batch_size: usize,
     max_window_bytes: usize,
 ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
-    if let Some(row) = morsel.downcast_custom::<super::aggregates::FooterRow>() {
+    if let Some(row) = morsel.downcast_custom::<crate::parquet_reader::aggregates::FooterRow>() {
         return Ok(Some(Box::new(VecBatchCursor {
             batches: VecDeque::from([row.0.clone()]),
             _release: TicketReleaseOnDrop(None),
@@ -257,7 +257,7 @@ pub(crate) fn open_parquet_or_hive_cursor(
     Ok(Some(inner))
 }
 
-pub(super) fn open_planned_parquet_cursor(
+pub(crate) fn open_planned_parquet_cursor(
     morsel: ParquetMorsel,
     pages: Option<Arc<PageScanPlan>>,
     arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,
@@ -312,7 +312,10 @@ pub(super) fn open_planned_parquet_cursor(
         let meta = if let Some(meta) = &morsel.cached_metadata {
             Arc::clone(meta)
         } else {
-            super::metadata::read_local_parquet_metadata(&pread, Path::new(&*morsel.file_key))?
+            crate::parquet_reader::metadata::read_local_parquet_metadata(
+                &pread,
+                Path::new(&*morsel.file_key),
+            )?
         };
         (meta, Some(pread))
     };
@@ -503,30 +506,30 @@ enum CursorPhase {
 }
 
 struct ParquetMorselCursor {
-    pub(super) morsel: ParquetMorsel,
-    pub(super) meta: Arc<ParquetMetaData>,
-    pub(super) pages: Option<Arc<PageScanPlan>>,
-    pub(super) late_offset_probed: bool,
-    pub(super) proj_indices: Vec<usize>,
-    pub(super) proj_schema: Arc<Schema>,
-    pub(super) stages: Vec<FilterStage>,
-    pub(super) use_native: bool,
-    pub(super) b_size: usize,
-    pub(super) max_window_bytes: usize,
-    pub(super) backend: CursorBackend,
-    pub(super) whole_fetched: HashMap<usize, ColumnChunkSlice>,
-    pub(super) sparse_payload_fetched: HashMap<usize, ColumnChunkSlice>,
-    pub(super) indexed_page_fetched: HashMap<(usize, u64), ColumnChunkSlice>,
-    pub(super) phase: CursorPhase,
+    pub(crate) morsel: ParquetMorsel,
+    pub(crate) meta: Arc<ParquetMetaData>,
+    pub(crate) pages: Option<Arc<PageScanPlan>>,
+    pub(crate) late_offset_probed: bool,
+    pub(crate) proj_indices: Vec<usize>,
+    pub(crate) proj_schema: Arc<Schema>,
+    pub(crate) stages: Vec<FilterStage>,
+    pub(crate) use_native: bool,
+    pub(crate) b_size: usize,
+    pub(crate) max_window_bytes: usize,
+    pub(crate) backend: CursorBackend,
+    pub(crate) whole_fetched: HashMap<usize, ColumnChunkSlice>,
+    pub(crate) sparse_payload_fetched: HashMap<usize, ColumnChunkSlice>,
+    pub(crate) indexed_page_fetched: HashMap<(usize, u64), ColumnChunkSlice>,
+    pub(crate) phase: CursorPhase,
     release: TicketReleaseOnDrop,
 }
 
 impl ParquetMorselCursor {
-    pub(super) fn rg_meta(&self) -> &RowGroupMetaData {
+    pub(crate) fn rg_meta(&self) -> &RowGroupMetaData {
         self.meta.row_group(self.morsel.row_group_idx)
     }
 
-    pub(super) fn finish_done(&mut self) -> MorselPoll {
+    pub(crate) fn finish_done(&mut self) -> MorselPoll {
         self.release.release_now();
         self.phase = CursorPhase::Done;
         MorselPoll::Done

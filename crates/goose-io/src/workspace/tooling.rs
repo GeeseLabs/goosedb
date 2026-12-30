@@ -27,10 +27,10 @@ use serde_json::Value;
 use serde_json::json;
 
 #[cfg(feature = "workspace-schema")]
-use super::SampleDataset;
+use crate::workspace::SampleDataset;
 #[cfg(feature = "workspace-schema")]
-use super::TableFormatSpec;
-use super::WorkspaceSpec;
+use crate::workspace::TableFormatSpec;
+use crate::workspace::WorkspaceSpec;
 
 impl WorkspaceSpec {
     /// Include profile credentials in the redaction, even before profile selection.
@@ -61,22 +61,22 @@ pub fn diff(old: &WorkspaceSpec, new: &WorkspaceSpec) -> WorkspaceDiff {
 }
 
 #[cfg(feature = "workspace-schema")]
-pub(super) fn dataset_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn dataset_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type":"string","enum":SampleDataset::ALL})
 }
 
 #[cfg(feature = "workspace-schema")]
-pub(super) fn format_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(crate) fn format_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[generator.subschema_for::<TableFormatSpec>(),{"enum":["auto","parquet","csv","tsv","jsonl","avro","iceberg","goose"]}]})
 }
 
 #[cfg(feature = "workspace-schema")]
-pub(super) fn byte_size_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn byte_size_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[{"type":"integer","minimum":1,"maximum":u64::MAX},{"type":"string","pattern":r"^\s*[0-9]+(?:\.[0-9]+)?\s*(?:[bB]|[kKmMgGtTpPeE](?:[iI]?[bB])?)?\s*$"},{"type":"null"}]})
 }
 
 #[cfg(feature = "workspace-schema")]
-pub(super) fn duration_ms_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn duration_ms_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[{"type":"string","pattern":r"^\s*[0-9]+\s*(?:[mM][sS]|[mM][sS][eE][cC][sS]?|[sS]|[sS][eE][cC][sS]?|[mM]|[mM][iI][nN][sS]?|[hH]|[hH][rR][sS]?|[dD]|[dD][aA][yY][sS]?)\s*$"},{"type":"null"}]})
 }
 
