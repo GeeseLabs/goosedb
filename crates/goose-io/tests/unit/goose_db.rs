@@ -27,6 +27,7 @@ use goose_io::test_utils::goose_db::GooseFragment;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 mod format_bounds;
+mod length_only;
 mod pages;
 mod remote;
 mod selective_scan;

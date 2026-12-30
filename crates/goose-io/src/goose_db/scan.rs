@@ -35,6 +35,7 @@ use exn::Result;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::stats::can_prune_with_filters;
 use goose_ir::Expr;
+use goose_ir::LengthKind;
 use goose_ir::Schema;
 use goose_vector::CustomMorsel;
 use goose_vector::IoMorsel;
@@ -55,6 +56,7 @@ use super::paged::PageIndex;
 use super::paged::SharedDict;
 use super::paged::StripeDecomp;
 use super::root::LocationReader;
+use super::stripe::BlockSpan;
 use super::write::GooseWriteOptions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -407,6 +409,17 @@ pub(super) struct GoosePushedAggPlan {
     pub(super) partial_schema: Arc<Schema>,
 }
 
+/// One virtual length output of a [`GooseMorsel`].
+#[derive(Clone, Debug)]
+pub(super) struct LengthOutput {
+    pub(super) kind: LengthKind,
+    /// Span of the chunk's length region, or `None` when this chunk has no sidecar.
+    pub(super) span: Option<BlockSpan>,
+    /// Local column (index into `needed_cols`) decoded as a fallback when `span` is `None`.
+    pub(super) fallback_local_col: Option<usize>,
+    pub(super) nullable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct GooseMorsel {
     pub(super) source_ctx: Arc<GooseMorselSourceCtx>,
@@ -437,6 +450,8 @@ pub struct GooseMorsel {
     pub(super) narrow_decimal_cols: Vec<bool>,
     /// Optional compressed-domain pushed morsel aggregate specification.
     pub(super) pushed_agg: Option<Arc<GoosePushedAggPlan>>,
+    /// Virtual length columns appended after the raw projected columns.
+    pub(super) length_outputs: Vec<LengthOutput>,
 }
 
 impl GooseMorsel {
@@ -458,6 +473,7 @@ impl GooseMorsel {
     pub(super) fn is_instant_count_star(&self) -> bool {
         self.stages.is_empty()
             && self.page_range.is_none()
+            && self.length_outputs.is_empty()
             && self.pushed_agg.as_ref().is_some_and(|p| {
                 p.aggs
                     .iter()
@@ -492,6 +508,11 @@ impl GooseMorsel {
             }
         } else {
             for &lc in &self.projection {
+                push(lc);
+            }
+        }
+        for out in &self.length_outputs {
+            if let Some(lc) = out.fallback_local_col {
                 push(lc);
             }
         }

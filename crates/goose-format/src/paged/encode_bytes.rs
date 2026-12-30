@@ -532,6 +532,12 @@ pub fn write_bytes_column<'a>(
         dict_sidecar = None;
     }
 
+    // The length region precedes the column data so it never sits between metadata sidecars
+    // and the page index, whose contiguous span unfiltered scans fetch in one range read.
+    let length_span = Some(write_block_span(
+        out,
+        &encode_length_region(num_rows, page_rows, nulls, is_utf8, &get_row)?,
+    )?);
     let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut zstd_dict_pages = zstd_dict
         .as_deref()
@@ -784,11 +790,6 @@ pub fn write_bytes_column<'a>(
         .as_deref()
         .map(|d| write_block_span(out, d))
         .transpose()?;
-    let length_span = Some(write_block_span(
-        out,
-        &encode_length_region(num_rows, page_rows, nulls, is_utf8, &get_row)?,
-    )?);
-
     let summary = sink.finish(out)?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
         if is_utf8 {

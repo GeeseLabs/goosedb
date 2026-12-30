@@ -987,9 +987,14 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     );
     assert!(span.offset + u64::from(span.compressed_len) <= v.paged.data_offset);
     assert!(span.offset + u64::from(span.compressed_len) <= tv.trailer.footer_offset);
+    let length_bytes = cat
+        .paged
+        .length
+        .as_ref()
+        .map_or(0, |s| u64::from(s.compressed_len));
     assert_eq!(
         check_coalesce_whole_col(&cat.paged),
-        usize::try_from(cat.paged.storage_bytes()).ok()
+        usize::try_from(cat.paged.storage_bytes() - length_bytes).ok()
     );
     assert_eq!(
         cat.storage_bytes(),

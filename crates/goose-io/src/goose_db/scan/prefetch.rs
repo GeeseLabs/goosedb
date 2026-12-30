@@ -77,7 +77,8 @@ pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
         .offset
         .checked_add(u64::from(p.page_index.compressed_len))?;
     let contiguous_len = end.checked_sub(p.data_offset)?;
-    if end == index_end && contiguous_len == p.storage_bytes() {
+    let length_bytes = p.length.as_ref().map_or(0, |s| u64::from(s.compressed_len));
+    if end == index_end && contiguous_len.saturating_add(length_bytes) == p.storage_bytes() {
         usize::try_from(contiguous_len).ok()
     } else {
         None

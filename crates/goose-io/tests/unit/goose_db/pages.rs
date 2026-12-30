@@ -302,9 +302,15 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
         .collect();
     let good = columns[0].paged.clone();
     assert!(good.dict.is_some());
+    // The optional length region is a separate sidecar before the chunk data and is not part
+    // of the contiguous whole-column coalesced window.
+    let length_bytes = good
+        .length
+        .as_ref()
+        .map_or(0, |s| u64::from(s.compressed_len));
     assert_eq!(
         check_coalesce_whole_col(&good),
-        usize::try_from(good.storage_bytes()).ok()
+        usize::try_from(good.storage_bytes() - length_bytes).ok()
     );
     let src = db.open_table("d");
     let load = |columns: &[ColumnChunkMeta]| {

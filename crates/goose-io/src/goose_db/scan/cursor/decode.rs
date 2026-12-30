@@ -19,9 +19,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
+use goose_ir::LengthKind;
 use goose_ir::ScalarValue;
 use goose_vector::ConstantVector;
+use goose_vector::FlatVector;
 use goose_vector::MorselPoll;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -34,6 +37,7 @@ use super::aggregate;
 use super::take_retained_slots;
 use crate::IoError;
 use crate::goose_db::paged::ColumnDecodeContext;
+use crate::goose_db::paged::LengthRegion;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
@@ -314,6 +318,50 @@ impl GooseMorselCursor {
         }
     }
 
+    /// Decodes one virtual length output for `p_idx`; sparse selections return dense values.
+    pub(super) fn decode_length_output_page(
+        &self,
+        out_idx: usize,
+        p_idx: usize,
+        p_rows: usize,
+        sparse_indices: Option<&[u32]>,
+        decoded_cols: &[Option<Vector>],
+    ) -> Result<Vector, IoError> {
+        let out = self
+            .morsel
+            .length_outputs
+            .get(out_idx)
+            .ok_or_else(|| IoError::internal("Missing Goose length output"))?;
+        let vec = if let Some(bytes) = &self.length_loaded[out_idx] {
+            let region = LengthRegion::parse(bytes)?;
+            let decoded = match sparse_indices {
+                Some(active_rows) => {
+                    region.decode_page_selected(p_idx, p_rows, active_rows, out.kind)?
+                }
+                None => region.decode_page(p_idx, p_rows, out.kind)?,
+            };
+            Vector::Flat(FlatVector::Int32 {
+                values: decoded.values,
+                nulls: decoded.nulls,
+            })
+        } else {
+            let local = out.fallback_local_col.ok_or_else(|| {
+                IoError::internal("Goose length output has neither a length region nor a fallback")
+            })?;
+            let raw = decoded_cols
+                .get(local)
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| IoError::internal("Missing Goose fallback length column"))?;
+            lengths_from_string_vector(raw, out.kind)?
+        };
+        if !out.nullable && vec.may_have_nulls() && (0..vec.len()).any(|r| vec.is_null(r)) {
+            exn::bail!(IoError::data_corruption(
+                "Invalid null in a nonnullable Goose length column"
+            ));
+        }
+        Ok(vec)
+    }
+
     pub(super) fn step_emit_pages(
         &mut self,
         payload_cols: Vec<usize>,
@@ -368,9 +416,25 @@ impl GooseMorselCursor {
                     }
                 }
             }
+            let mut length_cols = Vec::with_capacity(self.morsel.length_outputs.len());
+            for out_idx in 0..self.morsel.length_outputs.len() {
+                match self.decode_length_output_page(
+                    out_idx,
+                    p_idx,
+                    p_rows,
+                    sparse_indices.as_deref(),
+                    &decoded_cols,
+                ) {
+                    Ok(v) => length_cols.push(v),
+                    Err(err) => {
+                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
+                        return Err(err);
+                    }
+                }
+            }
 
             let (page_batch, emit_direct) = if let Some(active_rows) = sparse_indices.as_deref() {
-                let cols = self
+                let mut cols: Vec<Vector> = self
                     .morsel
                     .projection
                     .iter()
@@ -383,6 +447,7 @@ impl GooseMorselCursor {
                         }
                     })
                     .collect();
+                cols.extend(length_cols);
                 let dense = RowVector::new_with_rows(
                     Arc::clone(&self.morsel.output_schema),
                     cols,
@@ -397,12 +462,13 @@ impl GooseMorselCursor {
                     }
                 }
             } else {
-                let cols = self
+                let mut cols: Vec<Vector> = self
                     .morsel
                     .projection
                     .iter()
                     .map(|&i| decoded_cols[i].as_ref().expect("decoded column").clone())
                     .collect();
+                cols.extend(length_cols);
                 let res =
                     RowVector::new_with_rows(Arc::clone(&self.morsel.output_schema), cols, p_rows)
                         .map_err(IoError::from_vector);
@@ -494,4 +560,78 @@ impl GooseMorselCursor {
         };
         Ok(MorselPoll::Batch(first))
     }
+}
+
+fn char_count(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        bytes.len()
+    } else {
+        bytes.iter().filter(|b| *b & 0xC0 != 0x80).count()
+    }
+}
+
+/// Derives an `Int32` length vector from a decoded `Utf8`/`Binary` vector (fallback path).
+fn lengths_from_string_vector(vec: &Vector, kind: LengthKind) -> Result<Vector, IoError> {
+    let flat = vec.to_flat();
+    let n = flat.len();
+    let mut out = MutableBuffer::<i32>::with_capacity(n);
+    out.resize(n, 0);
+    let nulls = match &flat {
+        FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+            is_ascii,
+        } => {
+            for (i, dst) in out.as_mut_slice().iter_mut().enumerate() {
+                if nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                    continue;
+                }
+                let view = &views.as_slice()[i];
+                let len = match kind {
+                    LengthKind::Byte => view.len,
+                    LengthKind::Char => {
+                        if *is_ascii {
+                            view.len
+                        } else {
+                            char_count(view.as_bytes(buffers)) as u32
+                        }
+                    }
+                };
+                *dst = i32::try_from(len)
+                    .map_err(|_| IoError::overflow("String length exceeds INT"))?;
+            }
+            nulls.clone()
+        }
+        FlatVector::Binary {
+            views,
+            buffers: _,
+            nulls,
+        } => {
+            if kind == LengthKind::Char {
+                exn::bail!(IoError::internal(
+                    "Character length requested for a binary fallback column"
+                ));
+            }
+            for (i, dst) in out.as_mut_slice().iter_mut().enumerate() {
+                if nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                    continue;
+                }
+                let len = views.as_slice()[i].0.len;
+                *dst = i32::try_from(len)
+                    .map_err(|_| IoError::overflow("String length exceeds INT"))?;
+            }
+            nulls.clone()
+        }
+        other => {
+            exn::bail!(IoError::internal(format!(
+                "Cannot derive string lengths from {:?}",
+                other.data_type()
+            )));
+        }
+    };
+    Ok(Vector::Flat(FlatVector::Int32 {
+        values: out.freeze(),
+        nulls,
+    }))
 }

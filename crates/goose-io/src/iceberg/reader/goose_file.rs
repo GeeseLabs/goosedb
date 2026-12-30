@@ -515,6 +515,7 @@ impl IcebergTableSource {
             let (inner, inner_stats) = source.plan_morsels_with_shared_state(
                 crate::goose_db::scan::GooseScanPlanInput {
                     projection: request.projection,
+                    length_projections: &[],
                     filters: request.filters,
                     runtime_filters: request.runtime_filters,
                     drivers: request.drivers,
@@ -632,6 +633,7 @@ impl IcebergTableSource {
         let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
             crate::goose_db::scan::GooseScanPlanInput {
                 projection: Some(&plan.file_columns),
+                length_projections: &[],
                 filters: &file_filters,
                 runtime_filters: &file_runtime_filters,
                 drivers: if positional { 1 } else { request.drivers },
@@ -763,6 +765,7 @@ impl IcebergTableSource {
         let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
             crate::goose_db::scan::GooseScanPlanInput {
                 projection: Some(&plan.file_columns),
+                length_projections: &[],
                 filters: &[],
                 runtime_filters: &[],
                 drivers: 1,

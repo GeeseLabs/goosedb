@@ -23,6 +23,7 @@ pub use goose_vector::CustomMorsel;
 pub use goose_vector::IoMorsel;
 use goose_vector::IoSignalWaker;
 use goose_vector::IoWakeSignal;
+pub use goose_vector::LengthProjection;
 pub use goose_vector::MemoryMorsel;
 use goose_vector::MorselBatchCursor;
 use goose_vector::MorselPoll;

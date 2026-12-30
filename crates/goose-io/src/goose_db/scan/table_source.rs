@@ -307,6 +307,7 @@ impl TableSource for GooseTableSource {
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         self.plan_owned_stripes(
             req.projection,
+            req.length_projections,
             req.filters,
             req.runtime_filters,
             req.drivers.unwrap_or(1),
@@ -378,6 +379,7 @@ impl TableSource for GooseTableSource {
         }
         let (morsels, mut stats) = self.plan_owned_stripes(
             req.projection,
+            req.length_projections,
             req.filters,
             req.runtime_filters,
             req.drivers.unwrap_or(1),

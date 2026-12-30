@@ -35,6 +35,7 @@ pub use scan::FileOwners;
 pub use scan::IoMorsel;
 pub use scan::IoSignalWaker;
 pub use scan::IoWakeSignal;
+pub use scan::LengthProjection;
 pub use scan::LocalScanPrefetcher;
 pub use scan::MemoryMorsel;
 pub use scan::MemoryTableSource;

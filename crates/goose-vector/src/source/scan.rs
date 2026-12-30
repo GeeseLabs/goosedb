@@ -437,10 +437,20 @@ pub enum ScanMorsels {
 /// pairs: whether the worker owns each one, or `None` to decline the listing.
 pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
 
+/// A virtual scan output returning the length of one variable-width column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LengthProjection {
+    /// Column index in the table schema.
+    pub column: usize,
+    pub kind: goose_ir::LengthKind,
+}
+
 /// Parameters controlling scan split planning, pruning, and driver sizing.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanPlanRequest<'a> {
     pub projection: Option<&'a [usize]>,
+    /// Virtual length columns appended after the projected raw columns.
+    pub length_projections: &'a [LengthProjection],
     pub filters: &'a [Expr],
     pub runtime_filters: &'a [RuntimeFilter],
     pub morsel_size: usize,
@@ -455,11 +465,20 @@ impl<'a> ScanPlanRequest<'a> {
     ) -> Self {
         Self {
             projection,
+            length_projections: &[],
             filters,
             runtime_filters: &[],
             morsel_size,
             drivers: None,
         }
+    }
+
+    pub const fn with_length_projections(
+        mut self,
+        length_projections: &'a [LengthProjection],
+    ) -> Self {
+        self.length_projections = length_projections;
+        self
     }
 
     pub const fn with_runtime_filters(mut self, runtime_filters: &'a [RuntimeFilter]) -> Self {

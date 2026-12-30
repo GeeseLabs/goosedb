@@ -165,6 +165,7 @@ pub use source::IoError;
 pub use source::IoMorsel;
 pub use source::IoSignalWaker;
 pub use source::IoWakeSignal;
+pub use source::LengthProjection;
 pub use source::LocalScanPrefetcher;
 pub use source::MemoryMorsel;
 pub use source::MemoryTableSource;

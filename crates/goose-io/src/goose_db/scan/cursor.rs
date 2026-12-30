@@ -60,6 +60,7 @@ use crate::goose_db::paged::PagePredicates;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_sub_blocks;
 use crate::goose_db::paged::eval_page_predicates;
+use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
@@ -221,6 +222,10 @@ pub(super) enum GooseCursorPhase {
         stage_started: Option<Instant>,
         pending: Option<PendingAsyncRanges>,
     },
+    LoadLengthRegions {
+        targets: Vec<(usize, BlockSpan)>,
+        pending: Option<PendingAsyncRanges>,
+    },
     LoadPayloadMetas {
         payload_cols: Vec<usize>,
         meta_slots: Vec<MetaSlotSpec>,
@@ -300,6 +305,7 @@ pub(crate) fn open_goose_morsel_cursor(
         && gm.stages.is_empty()
         && gm.pushed_agg.is_none()
         && gm.page_range.is_none()
+        && gm.length_outputs.is_empty()
     {
         return Ok(Some(Box::new(ZeroColGooseCursor {
             morsel: gm.clone(),
@@ -360,6 +366,7 @@ pub(crate) fn open_goose_morsel_cursor(
         max_window_bytes,
         charged_window: 0,
         phase: initial_phase,
+        length_loaded: vec![None; gm.length_outputs.len()],
         lease,
     })))
 }
@@ -406,6 +413,8 @@ struct GooseMorselCursor {
     max_window_bytes: usize,
     charged_window: usize,
     phase: GooseCursorPhase,
+    /// Raw length-region bytes for each `morsel.length_outputs` entry (`None` = raw fallback).
+    length_loaded: Vec<Option<Bytes>>,
     lease: LeaseGuard,
 }
 
@@ -594,10 +603,17 @@ impl MorselBatchCursor for GooseMorselCursor {
                             if self.active_pages.is_empty() {
                                 self.finish_empty_scan();
                             } else if is_unfiltered {
-                                self.phase = GooseCursorPhase::LoadPayloadMetas {
-                                    payload_cols: Vec::new(),
-                                    meta_slots: Vec::new(),
-                                    pending: None,
+                                self.phase = if self.morsel.length_outputs.is_empty() {
+                                    GooseCursorPhase::LoadPayloadMetas {
+                                        payload_cols: Vec::new(),
+                                        meta_slots: Vec::new(),
+                                        pending: None,
+                                    }
+                                } else {
+                                    GooseCursorPhase::LoadLengthRegions {
+                                        targets: Vec::new(),
+                                        pending: None,
+                                    }
                                 };
                             } else {
                                 self.phase = GooseCursorPhase::FilterStage {
@@ -624,10 +640,17 @@ impl MorselBatchCursor for GooseMorselCursor {
                     };
 
                     if stage_pos >= self.stages.len() {
-                        self.phase = GooseCursorPhase::LoadPayloadMetas {
-                            payload_cols: Vec::new(),
-                            meta_slots: Vec::new(),
-                            pending: None,
+                        self.phase = if self.morsel.length_outputs.is_empty() {
+                            GooseCursorPhase::LoadPayloadMetas {
+                                payload_cols: Vec::new(),
+                                meta_slots: Vec::new(),
+                                pending: None,
+                            }
+                        } else {
+                            GooseCursorPhase::LoadLengthRegions {
+                                targets: Vec::new(),
+                                pending: None,
+                            }
                         };
                         continue;
                     }
@@ -917,6 +940,54 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 read_page_indices: Vec::new(),
                                 dict_mask: None,
                                 stage_started: None,
+                                pending: None,
+                            };
+                        }
+                    }
+                }
+                GooseCursorPhase::LoadLengthRegions { .. } => {
+                    let GooseCursorPhase::LoadLengthRegions {
+                        mut targets,
+                        mut pending,
+                    } = std::mem::replace(&mut self.phase, GooseCursorPhase::Done)
+                    else {
+                        unreachable!()
+                    };
+                    let ranges = if pending.is_none() && targets.is_empty() {
+                        let mut ranges = Vec::new();
+                        for (i, out) in self.morsel.length_outputs.iter().enumerate() {
+                            if self.length_loaded[i].is_some() {
+                                continue;
+                            }
+                            if let Some(span) = out.span {
+                                ranges.push((span.offset, span.compressed_len as usize));
+                                targets.push((i, span));
+                            }
+                        }
+                        ranges
+                    } else {
+                        Vec::new()
+                    };
+                    let split_morsel = self.morsel.page_range.is_some();
+                    match self.fetch_ranges(&ranges, split_morsel, &mut pending)? {
+                        FetchStep::Pending { signal, observed } => {
+                            self.phase = GooseCursorPhase::LoadLengthRegions { targets, pending };
+                            return Ok(MorselPoll::PendingIo { signal, observed });
+                        }
+                        FetchStep::Ready(bytes_list) => {
+                            for ((i, span), bytes) in targets.into_iter().zip(bytes_list) {
+                                span.verify(&bytes)?;
+                                let region = crate::goose_db::paged::LengthRegion::parse(&bytes)?;
+                                if region.page_count() != self.page_row_starts.len() {
+                                    exn::bail!(IoError::data_corruption(
+                                        "Goose length region page count mismatch"
+                                    ));
+                                }
+                                self.length_loaded[i] = Some(bytes);
+                            }
+                            self.phase = GooseCursorPhase::LoadPayloadMetas {
+                                payload_cols: Vec::new(),
+                                meta_slots: Vec::new(),
                                 pending: None,
                             };
                         }
