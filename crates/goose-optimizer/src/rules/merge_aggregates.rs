@@ -35,7 +35,7 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
@@ -407,15 +407,17 @@ fn fused(
     let scan_schema = scan.schema();
     let contains =
         |terms: &[Expr], pred: &Expr| terms.iter().any(|e| same_in_schema(e, pred, &scan_schema));
+    let contains_ref =
+        |terms: &[&Expr], pred: &Expr| terms.iter().any(|e| same_in_schema(e, pred, &scan_schema));
     let mut common = Vec::new();
     if leaves.iter().all(|b| b.predicate.is_some()) {
-        let split: Vec<Vec<Expr>> = leaves
+        let split: Vec<Vec<&Expr>> = leaves
             .iter()
             .map(|b| {
                 let mut unique = Vec::new();
                 if let Some(p) = &b.predicate {
-                    for c in split_conjunction(p.clone()) {
-                        if !contains(&unique, &c) {
+                    for c in split_conjunction_ref(p) {
+                        if !contains_ref(&unique, c) {
                             unique.push(c);
                         }
                     }
@@ -423,15 +425,25 @@ fn fused(
                 unique
             })
             .collect();
-        for c in &split[0] {
-            if split[1..].iter().all(|other| contains(other, c)) {
+        for &c in &split[0] {
+            if split[1..].iter().all(|other| contains_ref(other, c)) {
                 common.push(c.clone());
             }
         }
         if !common.is_empty() {
-            for (b, cs) in leaves.iter_mut().zip(split) {
-                let diff = cs.into_iter().filter(|c| !contains(&common, c)).collect();
-                b.predicate = combine_conjunction(diff);
+            let updated: Vec<Option<Expr>> = split
+                .into_iter()
+                .map(|cs| {
+                    let diff = cs
+                        .into_iter()
+                        .filter(|c| !contains(&common, c))
+                        .cloned()
+                        .collect();
+                    combine_conjunction(diff)
+                })
+                .collect();
+            for (b, pred) in leaves.iter_mut().zip(updated) {
+                b.predicate = pred;
             }
         }
     }

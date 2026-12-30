@@ -73,17 +73,17 @@ pub(crate) struct PropagateFlags {
 /// Properties of the inputs to a connected inner-join region. Filters are transparent.
 #[derive(Clone)]
 pub(crate) enum Region {
-    Input(Option<Rc<LogicalProperties>>),
+    Input(Option<Arc<LogicalProperties>>),
     Join(Rc<(Region, Region)>),
 }
 
 impl Region {
-    fn input(plan: &LogicalPlan, flags: PropagateFlags, props: &LogicalProperties) -> Self {
+    fn input(plan: &LogicalPlan, flags: PropagateFlags, props: &Arc<LogicalProperties>) -> Self {
         // Scan filters are advisory. Literal rows gain nothing from another filter check.
         let known = flags.in_region
             && !in_region(plan)
             && !matches!(plan, LogicalPlan::TableScan(_) | LogicalPlan::Values { .. });
-        Self::Input(known.then(|| Rc::new(props.clone())))
+        Self::Input(known.then(|| Arc::clone(props)))
     }
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn in_region(p: &LogicalPlan) -> bool {
 pub(crate) struct PropagateOut {
     pub(crate) plan: Transformed<LogicalPlan>,
     safe: bool,
-    props: LogicalProperties,
+    props: Arc<LogicalProperties>,
     schema: Arc<Schema>,
     region: Region,
     direct_consts: DirectConsts,
@@ -117,21 +117,21 @@ struct RegionCtx<'a> {
 
 fn derive_rewritten_props(
     rewritten: &LogicalPlan,
-    orig_props: LogicalProperties,
+    orig_props: &Arc<LogicalProperties>,
     orig_schema: &Schema,
     scope: &mut Scope,
-) -> LogicalProperties {
-    match rewritten {
+) -> Arc<LogicalProperties> {
+    Arc::new(match rewritten {
         LogicalPlan::Values { rows, .. } if rows.is_empty() => {
             LogicalProperties::from_children(rewritten, vec![])
         }
-        LogicalPlan::Filter { .. } => LogicalProperties::from_children_with_schemas(
+        LogicalPlan::Filter { .. } => LogicalProperties::from_shared_with_schemas(
             rewritten,
-            vec![orig_props],
+            std::slice::from_ref(orig_props),
             &[orig_schema],
         ),
         _ => LogicalProperties::in_scope_mut(rewritten, scope),
-    }
+    })
 }
 
 pub(crate) struct PropagateCtx<'a> {
@@ -172,26 +172,26 @@ impl PropagateCtx<'_> {
     fn derive_or_cache_props(
         &mut self,
         plan: &LogicalPlan,
-        child_props: Vec<LogicalProperties>,
+        child_props: &[Arc<LogicalProperties>],
         child_schemas: &[Arc<Schema>],
         cache: PropCacheTarget,
-    ) -> LogicalProperties {
+    ) -> Arc<LogicalProperties> {
         if !cache.transformed
             && let Some(id) = cache.id
             && let Some(cached) = self.memo.cached_properties(id, cache.scope)
         {
-            return (*cached).clone();
+            return cached;
         }
         let out_schema = (!cache.transformed)
             .then(|| cache.id.map(|id| self.memo.schema_of(id)))
             .flatten();
-        let derived = derive_node_props_with_output_schema(
+        let derived = Arc::new(derive_node_props_with_output_schema(
             plan,
             self.scope,
             child_props,
             child_schemas,
             out_schema,
-        );
+        ));
         if cache.store_if_absent
             && !cache.transformed
             && let Some(id) = cache.id
@@ -236,9 +236,9 @@ impl PropagateCtx<'_> {
                     .get_bool_fact(id, scope_id, crate::MemoFactTag::EquivSafeInv as u8)
         {
             let (props, schema) = if flags.need_props {
-                let mut props = (*self.memo.properties_with_env(&plan, id, scope_id, env)).clone();
-                if matches!(&plan, LogicalPlan::WithCtes { .. }) {
-                    props.infallible &= safe;
+                let mut props = self.memo.properties_with_env(&plan, id, scope_id, env);
+                if matches!(&plan, LogicalPlan::WithCtes { .. }) && props.infallible && !safe {
+                    Arc::make_mut(&mut props).infallible = false;
                 }
                 let schema = props
                     .schema
@@ -246,7 +246,10 @@ impl PropagateCtx<'_> {
                     .unwrap_or_else(|| self.memo.schema_of(id));
                 (props, schema)
             } else {
-                (LogicalProperties::default(), self.memo.schema_of(id))
+                (
+                    Arc::new(LogicalProperties::default()),
+                    self.memo.schema_of(id),
+                )
             };
             return Ok(PropagateOut {
                 region: Region::input(&plan, flags, &props),
@@ -263,7 +266,7 @@ impl PropagateCtx<'_> {
             let (props, schema) = if flags.need_props {
                 let props = self.derive_or_cache_props(
                     &plan,
-                    Vec::new(),
+                    &[],
                     &[],
                     PropCacheTarget::new(orig_id, scope_id, false),
                 );
@@ -273,7 +276,7 @@ impl PropagateCtx<'_> {
                 let schema = orig_id
                     .map(|id| self.memo.schema_of(id))
                     .unwrap_or_else(|| Arc::new(plan.schema()));
-                (LogicalProperties::default(), schema)
+                (Arc::new(LogicalProperties::default()), schema)
             };
             if flags.allow_ineq {
                 self.mark_equiv_fixed(orig_id, scope_id, safe);
@@ -332,7 +335,7 @@ impl PropagateCtx<'_> {
                         self.memo
                             .extend_scope(cur_scope_id, def.id, def_new_id, def_scope_id);
                     env_defs.push((def.id, def_new_id, def_scope_id, &def.plan));
-                    let mut def_props = out.props;
+                    let mut def_props = Arc::unwrap_or_clone(out.props);
                     def_props.infallible |= out.safe;
                     self.scope.insert(def.id, def_props);
                 }
@@ -350,7 +353,9 @@ impl PropagateCtx<'_> {
                 )?;
                 **body = out.plan.data.take();
                 out.plan.transformed |= changed;
-                out.props.infallible &= safe;
+                if out.props.infallible && !safe {
+                    Arc::make_mut(&mut out.props).infallible = false;
+                }
                 out.safe &= safe;
                 Ok(out)
             })();
@@ -502,11 +507,11 @@ impl PropagateCtx<'_> {
                 } else {
                     Arc::new(result.data.schema())
                 };
-                (LogicalProperties::default(), schema)
+                (Arc::new(LogicalProperties::default()), schema)
             } else {
                 let props = self.derive_or_cache_props(
                     &result.data,
-                    child_props,
+                    &child_props,
                     &[l_out.schema, r_out.schema],
                     PropCacheTarget::new(orig_id, scope_id, result.transformed),
                 );
@@ -590,7 +595,7 @@ impl PropagateCtx<'_> {
             let (props, schema) = if flags.need_props {
                 let props = self.derive_or_cache_props(
                     &children.data,
-                    child_out.props,
+                    &child_out.props,
                     &child_out.schemas,
                     PropCacheTarget::read_only(orig_id, scope_id, children.transformed),
                 );
@@ -604,7 +609,7 @@ impl PropagateCtx<'_> {
                 } else {
                     Arc::new(children.data.schema())
                 };
-                (LogicalProperties::default(), schema)
+                (Arc::new(LogicalProperties::default()), schema)
             };
             let direct_consts =
                 derive_direct_if_needed(&children.data, child_out.directs, flags.allow_ineq);
@@ -670,7 +675,7 @@ impl PropagateCtx<'_> {
                 if out.transformed {
                     children.props[i] = derive_rewritten_props(
                         &out.data,
-                        std::mem::take(&mut children.props[i]),
+                        &children.props[i],
                         &children.schemas[i],
                         self.scope,
                     );
@@ -706,7 +711,7 @@ impl PropagateCtx<'_> {
         let first_input_safe = children.safes.first() == Some(&true);
         let mut props = self.derive_or_cache_props(
             &node.data,
-            children.props,
+            &children.props,
             &children.schemas,
             PropCacheTarget::new(orig_id, scope_id, node.transformed),
         );
@@ -729,7 +734,7 @@ impl PropagateCtx<'_> {
                 transformed: node.transformed || rewritten,
             };
             if rewritten && flags.need_props {
-                props = derive_rewritten_props(&node.data, props, &schema, self.scope);
+                props = derive_rewritten_props(&node.data, &props, &schema, self.scope);
             }
         }
         let direct_consts =
@@ -751,7 +756,7 @@ impl PropagateCtx<'_> {
 /// Restrict the null-extended or probed side of a join by the bounds of the preserved keys.
 fn propagate_outer_keys(
     plan: &mut LogicalPlan,
-    props: &mut [LogicalProperties],
+    props: &mut [Arc<LogicalProperties>],
     allow_ineq: bool,
     [left_safe, right_safe]: [bool; 2],
 ) -> Result<bool, goose_ir::IrError> {

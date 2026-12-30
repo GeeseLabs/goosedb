@@ -27,7 +27,7 @@ use goose_ir::combine_conjunction;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_supports_numeric_bound;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::RowEstimate;
 use goose_ir::stats::estimate_predicate_selectivity;
@@ -283,14 +283,15 @@ fn region_candidate(
         });
         let mut through = 0;
         for residual in raw_filter_refs {
-            let parts = split_conjunction(residual.predicate.clone());
-            if !parts.iter().all(supported_filter) {
+            let part_refs = split_conjunction_ref(&residual.predicate);
+            if !part_refs.iter().copied().all(supported_filter) {
                 if residual.node == root {
                     final_filter = Some(residual.predicate);
                     continue;
                 }
                 return reject("fallible join expression");
             }
+            let parts: Vec<Expr> = part_refs.into_iter().cloned().collect();
             if residual.node != root {
                 // Postorder edges from earlier siblings are disjoint. This prefix
                 // includes the current join's edges but no ancestor equalities.

@@ -29,7 +29,7 @@ use goose_ir::lit;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::algebra::join_exprs_safe;
 use crate::rules::equivalence::DirectConsts;
@@ -92,8 +92,8 @@ pub(crate) fn derive_direct_consts(
             let mut out = children.pop().unwrap_or_default();
             let schema = input.schema_ref();
             let mut domains = HashMap::<usize, ProvenDomain>::new();
-            for c in split_conjunction(predicate.clone()) {
-                if let Some(bound_c) = bound(&c, &schema)
+            for c in split_conjunction_ref(predicate) {
+                if let Some(bound_c) = bound(c, &schema)
                     && let Some((slot, d)) = ProvenDomain::from_predicate(&bound_c, &schema)
                 {
                     let d = compact(d);
@@ -286,14 +286,14 @@ pub(crate) fn drop_redundant_const_join_keys(
 pub(crate) struct ConstRewriteCustom {
     pub(crate) plan: LogicalPlan,
     pub(crate) safe: bool,
-    pub(crate) props: LogicalProperties,
+    pub(crate) props: Arc<LogicalProperties>,
     pub(crate) schema: Arc<Schema>,
     pub(crate) direct_consts: DirectConsts,
 }
 
 #[derive(Default)]
 pub(crate) struct ChildOutputs {
-    pub(crate) props: Vec<LogicalProperties>,
+    pub(crate) props: Vec<Arc<LogicalProperties>>,
     pub(crate) schemas: Vec<Arc<Schema>>,
     pub(crate) safes: Vec<bool>,
     pub(crate) directs: Vec<DirectConsts>,
@@ -325,7 +325,7 @@ pub(crate) fn apply_constant_rewrites(
                         prop.infallible || *safe
                     }) =>
         {
-            if !child_props.iter().any(LogicalProperties::is_contradictory) {
+            if !child_props.iter().any(|p| p.is_contradictory()) {
                 return Ok((false, None));
             }
             let mut kept_inputs = Vec::with_capacity(inputs.len());
@@ -347,7 +347,7 @@ pub(crate) fn apply_constant_rewrites(
             }
             if kept_inputs.is_empty() {
                 let empty = LogicalPlan::empty(schema.clone());
-                let props = LogicalProperties::from_children(&empty, vec![]);
+                let props = Arc::new(LogicalProperties::from_children(&empty, vec![]));
                 let out_schema = props.schema.clone().expect("derived schema");
                 return Ok((
                     true,
@@ -388,7 +388,7 @@ pub(crate) fn apply_constant_rewrites(
             }
             *inputs = kept_inputs;
             let union_plan = std::mem::replace(plan, LogicalPlan::empty(Schema::empty()));
-            let props = LogicalProperties::from_children(&union_plan, kept_props);
+            let props = Arc::new(LogicalProperties::from_shared(&union_plan, &kept_props));
             let out_schema = props.schema.clone().expect("derived schema");
             Ok((
                 true,
@@ -494,7 +494,10 @@ pub(crate) fn apply_constant_rewrites(
                     default_groups: vec![],
                     schema: Schema::new(kept_fields),
                 };
-                let agg_props = LogicalProperties::from_children(&agg, std::mem::take(child_props));
+                let agg_props = Arc::new(LogicalProperties::from_shared(
+                    &agg,
+                    &std::mem::take(child_props),
+                ));
                 let agg_direct =
                     derive_direct_if_needed(&agg, std::mem::take(child_directs), allow_ineq);
                 let proj = LogicalPlan::Project {
@@ -502,7 +505,7 @@ pub(crate) fn apply_constant_rewrites(
                     exprs: proj_exprs,
                     schema: orig_schema,
                 };
-                let proj_props = LogicalProperties::from_children(&proj, vec![agg_props]);
+                let proj_props = Arc::new(LogicalProperties::from_shared(&proj, &[agg_props]));
                 let proj_schema = proj_props.schema.clone().expect("derived schema");
                 let proj_direct = derive_direct_if_needed(&proj, vec![agg_direct], allow_ineq);
                 Ok((
@@ -532,7 +535,7 @@ pub(crate) struct KeyBoundFlags {
 
 pub(crate) fn propagate_key_bounds(
     (source, source_props): (&LogicalPlan, &LogicalProperties),
-    (target, target_props): (&mut LogicalPlan, &mut LogicalProperties),
+    (target, target_props): (&mut LogicalPlan, &mut Arc<LogicalProperties>),
     condition: Option<&Expr>,
     asof_edge: Option<(&Expr, &Expr, BinaryOp)>,
     flags: KeyBoundFlags,
@@ -570,14 +573,14 @@ pub(crate) fn propagate_key_bounds(
         }
     }
     if allow_ineq && target_infallible {
-        if let Some(res) = residual {
-            for term in split_conjunction(res) {
+        if let Some(res) = &residual {
+            for term in split_conjunction_ref(res) {
                 if let Expr::BinaryExpr {
                     left,
                     op: op @ (BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq),
                     right,
                     ..
-                } = &term
+                } = term
                 {
                     if let (Some(li), Some(ri)) = (
                         resolved_slot(left, &src_schema),
@@ -672,8 +675,9 @@ pub(crate) fn propagate_key_bounds(
         return Ok(false);
     }
     if target.is_empty_values() {
-        *target_props = LogicalProperties::from_children(target, vec![]);
+        *target_props = Arc::new(LogicalProperties::from_children(target, vec![]));
     } else {
+        let target_props = Arc::make_mut(target_props);
         target_props.min_rows = 0;
         target_props.apply_filter_predicate(&bounds, &dst_schema);
         target_props.infallible &= bounds.is_infallible();

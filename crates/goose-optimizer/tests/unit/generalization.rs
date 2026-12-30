@@ -231,7 +231,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
         goose_ir::Transformed::no(p)
     });
     assert_eq!(filter_preds.len(), 1);
-    let top_conjuncts = goose_ir::split_conjunction(filter_preds[0].clone());
+    let top_conjuncts = goose_ir::split_conjunction_ref(&filter_preds[0]);
     let partial_flag_str = format!("{}", col("s").eq(lit(1i64)));
     assert_eq!(
         top_conjuncts.len(),

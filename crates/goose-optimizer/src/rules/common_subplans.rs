@@ -237,9 +237,10 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
             return None;
         }
     }
-    let mut terms = goose_ir::split_conjunction(predicate.clone());
+    let terms = goose_ir::split_conjunction_ref(predicate);
     let keys: std::collections::HashSet<_> = terms
         .iter()
+        .copied()
         .filter_map(|e| crate::support::bindings::ExprKey::new(e, &schema))
         .collect();
     if !terms
@@ -248,10 +249,9 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
         || !scan
             .filters
             .iter()
-            .cloned()
-            .flat_map(goose_ir::split_conjunction)
+            .flat_map(goose_ir::split_conjunction_ref)
             .all(|e| {
-                crate::support::bindings::ExprKey::new(&e, &schema)
+                crate::support::bindings::ExprKey::new(e, &schema)
                     .is_some_and(|k| keys.contains(&k))
             })
     {
@@ -259,15 +259,22 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
     }
     let i = terms
         .iter()
+        .copied()
         .position(crate::rules::inline_cte::has_computed_filter_expr)?;
-    let predicate = terms.remove(i);
+    let predicate = terms[i].clone();
+    let other_terms = terms
+        .into_iter()
+        .enumerate()
+        .filter(|&(idx, _)| idx != i)
+        .map(|(_, e)| e.clone())
+        .collect();
     let mut scan = scan.clone();
     scan.filters.clear();
     let (key, cols) = join_lineage(&LogicalPlan::Filter {
         input: Box::new(LogicalPlan::TableScan(scan)),
         predicate,
     })?;
-    Some((canonical(&key)?, cols, terms))
+    Some((canonical(&key)?, cols, other_terms))
 }
 
 struct Consumer<'a> {

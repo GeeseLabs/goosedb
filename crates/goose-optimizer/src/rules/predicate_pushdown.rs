@@ -21,6 +21,7 @@ pub(crate) mod safety;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
@@ -38,6 +39,7 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
@@ -166,7 +168,7 @@ pub(crate) struct PushInScopeOut {
     pub(crate) plan: Transformed<LogicalPlan>,
     pub(crate) safe: bool,
     pub(crate) struct_safe: bool,
-    pub(crate) props: Option<LogicalProperties>,
+    pub(crate) props: Option<Arc<LogicalProperties>>,
     pub(crate) out_id: Option<PlanId>,
 }
 
@@ -208,9 +210,9 @@ pub(crate) fn push_in_scope(
             let struct_safe =
                 plan_is_structurally_infallible_memo(&plan, id, scope_id, env, ctx.memo);
             let props = need_props.then(|| {
-                let mut p = (*ctx.memo.properties_with_env(&plan, id, scope_id, env)).clone();
-                if matches!(&plan, LogicalPlan::WithCtes { .. }) {
-                    p.infallible &= safe;
+                let mut p = ctx.memo.properties_with_env(&plan, id, scope_id, env);
+                if matches!(&plan, LogicalPlan::WithCtes { .. }) && p.infallible && !safe {
+                    Arc::make_mut(&mut p).infallible = false;
                 }
                 p
             });
@@ -233,7 +235,7 @@ pub(crate) fn push_in_scope(
             bool,
             bool,
             bool,
-            Option<LogicalProperties>,
+            Option<Arc<LogicalProperties>>,
             Option<Vec<PlanId>>,
         );
         let outcome = (|| -> Result<WithCtesOutcome, IrError> {
@@ -309,7 +311,7 @@ pub(crate) fn push_in_scope(
                     allow_inverse: cte_inv,
                 });
                 definitions.insert(def.id, &def.plan);
-                let mut props = out.props.expect("producer facts");
+                let mut props = Arc::unwrap_or_clone(out.props.expect("producer facts"));
                 props.infallible |= out.safe;
                 if out.struct_safe {
                     ctx.structural_scope
@@ -358,7 +360,9 @@ pub(crate) fn push_in_scope(
             let total_safe = safe && body_out.safe;
             let total_struct_safe = struct_safe_all && body_out.struct_safe;
             let body_props = body_out.props.map(|mut p| {
-                p.infallible &= total_safe;
+                if p.infallible && !total_safe {
+                    Arc::make_mut(&mut p).infallible = false;
+                }
                 p
             });
             Ok((
@@ -547,13 +551,13 @@ pub(crate) fn push_in_scope(
                 None => node_is_structurally_infallible(&result.data, ctx.structural_scope),
             };
         let props = need_props.then(|| {
-            LogicalProperties::from_children(
+            Arc::new(LogicalProperties::from_shared(
                 &result.data,
-                vec![
+                &[
                     l_out.props.expect("left facts"),
                     r_out.props.expect("right facts"),
                 ],
-            )
+            ))
         });
         let out_id = if !result.transformed {
             if known_child_nodes.is_none()
@@ -656,7 +660,8 @@ pub(crate) fn push_in_scope(
             ),
             None => node_is_structurally_infallible(&children.data, ctx.structural_scope),
         };
-    let props = need_props.then(|| derive_node_props(&children.data, ctx.scope, child_props));
+    let props =
+        need_props.then(|| Arc::new(derive_node_props(&children.data, ctx.scope, &child_props)));
     let out_id = if !children.transformed {
         if known_child_nodes.is_none()
             && let Some(id) = orig_id
@@ -800,10 +805,11 @@ fn push_node(
                     Cow::Borrowed(rs.as_ref()),
                     None,
                 );
-                let mut updated = Vec::new();
-                for c in split_conjunction(p.clone()) {
+                let terms = split_conjunction_ref(p);
+                let mut updated: Vec<Expr> = Vec::new();
+                for (idx, c) in terms.iter().copied().enumerate() {
                     if let Some(separated) = offset::separate_additive_equality(
-                        &c,
+                        c,
                         left,
                         right,
                         &columns,
@@ -811,10 +817,14 @@ fn push_node(
                         ctx.stats,
                         &mut ctx.analysis.bounds,
                     ) {
+                        if !normalized {
+                            updated.reserve(terms.len());
+                            updated.extend(terms[..idx].iter().copied().cloned());
+                            normalized = true;
+                        }
                         updated.push(separated);
-                        normalized = true;
-                    } else {
-                        updated.push(c);
+                    } else if normalized {
+                        updated.push(c.clone());
                     }
                 }
                 if normalized {

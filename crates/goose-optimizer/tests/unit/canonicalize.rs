@@ -527,7 +527,7 @@ fn large_and_chain_canonicalizes_and_verifies_in_near_linear_time() {
     let LogicalPlan::Filter { predicate, .. } = &out else {
         panic!("expected Filter");
     };
-    assert_eq!(goose_ir::split_conjunction(predicate.clone()).len(), 1024);
+    assert_eq!(goose_ir::split_conjunction_ref(predicate).len(), 1024);
 }
 
 #[test]
@@ -670,7 +670,7 @@ fn non_deterministic_scalar_predicates_are_not_deduplicated() {
         panic!("expected Filter");
     };
     assert_eq!(
-        goose_ir::split_conjunction(predicate.clone()).len(),
+        goose_ir::split_conjunction_ref(predicate).len(),
         2,
         "duplicate RANDOM() conjuncts must not be deduplicated: {predicate}"
     );
@@ -690,7 +690,7 @@ fn non_deterministic_scalar_predicates_are_not_deduplicated() {
         panic!("expected Filter");
     };
     assert_eq!(
-        goose_ir::split_conjunction(predicate.clone()).len(),
+        goose_ir::split_conjunction_ref(predicate).len(),
         2,
         "duplicate UUID() conjuncts must not be deduplicated: {predicate}"
     );

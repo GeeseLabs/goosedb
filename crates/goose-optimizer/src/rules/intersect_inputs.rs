@@ -24,7 +24,7 @@ use goose_ir::Transformed;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::cardinality::estimate_cardinality;
 
@@ -43,7 +43,7 @@ fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
     else {
         return false;
     };
-    split_conjunction(condition.clone()).iter().all(|term| {
+    split_conjunction_ref(condition).into_iter().all(|term| {
         matches!(
             term,
             Expr::BinaryExpr {

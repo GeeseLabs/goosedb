@@ -1745,7 +1745,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     assert_eq!(on.len(), 1, "must not duplicate existing equijoin key");
     let filt_conj = join_filter
         .as_ref()
-        .map(|f| goose_ir::split_conjunction(f.clone()).len())
+        .map(|f| goose_ir::split_conjunction_ref(f).len())
         .unwrap_or(0);
     assert_eq!(filt_conj, 1, "must not duplicate promoted join residual");
     assert!(

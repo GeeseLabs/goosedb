@@ -207,7 +207,7 @@ fn push_node(
                     let cond_infallible = condition
                         .as_ref()
                         .is_none_or(|c| goose_function::expr_is_infallible(c, Some(schema)));
-                    if cond_infallible && memo.properties(nullable, scope).infallible {
+                    if cond_infallible && memo.properties_ref(nullable, scope).infallible {
                         bound_branch(preserved, bound, None, memo, scope)
                     } else {
                         false
@@ -336,7 +336,7 @@ fn push_order(
                 // rows require at most the top `fetch` preserved rows regardless of nullable-side
                 // fan-out. The outer Sort + Limit remains above the join to re-order and truncate
                 // fan-out duplicates and apply any outer OFFSET.
-                if !memo.properties(nullable, scope).infallible {
+                if !memo.properties_ref(nullable, scope).infallible {
                     return false;
                 }
                 return bound_branch(preserved, fetch, Some(mapped_keys), memo, scope);
@@ -356,7 +356,7 @@ fn bound_branch(
     scope: ScopeId,
 ) -> bool {
     if memo
-        .properties(branch, scope)
+        .properties_ref(branch, scope)
         .max_rows
         .is_some_and(|n| n <= fetch)
     {

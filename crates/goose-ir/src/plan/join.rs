@@ -412,15 +412,15 @@ pub fn split_join_condition_with(
     let mut on = Vec::new();
     let mut residuals = Vec::new();
     let mut can_extract = true;
-    for conjunct in crate::split_conjunction(cond.clone()) {
-        can_extract &= is_safe(&conjunct);
+    for conjunct in crate::split_conjunction_ref(cond) {
+        can_extract &= is_safe(conjunct);
         if can_extract
             && let Expr::BinaryExpr {
                 left,
                 op: crate::BinaryOp::Eq,
                 right,
                 ..
-            } = &conjunct
+            } = conjunct
         {
             match (
                 expr_join_side(left, &left_index, &right_index),
@@ -437,7 +437,7 @@ pub fn split_join_condition_with(
                 _ => {}
             }
         }
-        residuals.push(conjunct);
+        residuals.push(conjunct.clone());
     }
     (on, crate::combine_conjunction(residuals))
 }

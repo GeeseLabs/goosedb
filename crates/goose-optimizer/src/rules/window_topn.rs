@@ -24,7 +24,7 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::transform_plan_up;
 
 use crate::BuiltinRuleId;
@@ -50,11 +50,23 @@ impl OptimizerRule for WindowTopNPushdown {
         let result = transform_plan_up(plan, &mut |mut node| {
             let mut changed = false;
             if let LogicalPlan::Filter { input, predicate } = &mut node {
+                let mut probe = input.as_ref();
+                while let LogicalPlan::Project { input: child, .. } = probe {
+                    probe = child;
+                }
+                if !matches!(
+                    probe,
+                    LogicalPlan::Window { window_exprs, .. }
+                        if WindowExpr::supports_prefix(window_exprs)
+                ) {
+                    return Ok(Transformed::no(node));
+                }
                 let mut input = input.as_mut();
-                let mut predicates = split_conjunction(predicate.clone());
-                let conjuncts = predicates.len();
+                let initial = split_conjunction_ref(predicate);
+                let conjuncts = initial.len();
                 let filter_safe =
                     goose_function::expr_is_infallible(predicate, Some(&input.schema_ref()));
+                let mut mapped_owned: Option<Vec<Expr>> = None;
                 while let LogicalPlan::Project {
                     input: child,
                     exprs,
@@ -68,16 +80,17 @@ impl OptimizerRule for WindowTopNPushdown {
                     {
                         return Ok(Transformed::no(node));
                     }
-                    predicates = predicates
-                        .iter()
-                        .filter_map(|p| {
-                            crate::support::bindings::map_columns(p, |column| {
-                                let expr =
-                                    exprs.get(crate::support::bindings::slot(column, schema)?)?;
-                                matches!(expr, Expr::Column { .. }).then(|| expr.clone())
-                            })
+                    let remap = |p: &Expr| {
+                        crate::support::bindings::map_columns(p, |column| {
+                            let expr =
+                                exprs.get(crate::support::bindings::slot(column, schema)?)?;
+                            matches!(expr, Expr::Column { .. }).then(|| expr.clone())
                         })
-                        .collect();
+                    };
+                    mapped_owned = Some(match &mapped_owned {
+                        Some(prev) => prev.iter().filter_map(remap).collect(),
+                        None => initial.iter().copied().filter_map(remap).collect(),
+                    });
                     input = child;
                 }
                 if let LogicalPlan::Window {
@@ -102,18 +115,23 @@ impl OptimizerRule for WindowTopNPushdown {
                         })
                     });
                     let base_len = schema.len().saturating_sub(window_exprs.len());
-                    let predicates = predicates
-                        .iter()
-                        .filter_map(|p| {
-                            crate::support::bindings::map_columns(p, |c| {
-                                Some(goose_ir::col_ref(
-                                    schema
-                                        .fields
-                                        .get(crate::support::bindings::slot(c, schema)?)?,
-                                ))
-                            })
+                    let bind_window = |p: &Expr| {
+                        crate::support::bindings::map_columns(p, |c| {
+                            Some(goose_ir::col_ref(
+                                schema
+                                    .fields
+                                    .get(crate::support::bindings::slot(c, schema)?)?,
+                            ))
                         })
-                        .collect::<Vec<_>>();
+                    };
+                    let predicates = match &mapped_owned {
+                        Some(prev) => prev.iter().filter_map(bind_window).collect::<Vec<_>>(),
+                        None => initial
+                            .iter()
+                            .copied()
+                            .filter_map(bind_window)
+                            .collect::<Vec<_>>(),
+                    };
                     // Dropping rows must not hide an error in another arm of the
                     // filter. A narrow integer cast needs a proof for every rank,
                     // including those beyond the requested prefix.

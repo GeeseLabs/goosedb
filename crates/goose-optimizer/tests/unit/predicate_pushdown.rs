@@ -19,7 +19,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_optimizer::test_utils::bindings::positional_key;
 use goose_optimizer::test_utils::bindings::same_physical_expr;
 use goose_optimizer::test_utils::bindings::slot;
@@ -97,9 +97,10 @@ fn mapped_and_stacked_filters_index_each_resolved_slot_once() {
     let LogicalPlan::TableScan(scan) = input.as_ref() else {
         panic!()
     };
-    for parts in [split_conjunction(predicate.clone()), scan.filters.clone()] {
+    let scan_refs: Vec<&Expr> = scan.filters.iter().collect();
+    for parts in [split_conjunction_ref(predicate), scan_refs] {
         let slots: Vec<_> = parts
-            .iter()
+            .into_iter()
             .map(|p| goose_optimizer::test_utils::bindings::single_slot(p, |e| slot(e, &schema)))
             .collect();
         assert_eq!(slots, [Some(0), Some(1)]);
@@ -220,7 +221,7 @@ fn single_join_derives_right_cardinality_once_for_many_conjuncts() {
     let LogicalPlan::Filter { predicate, .. } = &out else {
         panic!()
     };
-    assert_eq!(split_conjunction(predicate.clone()).len(), N as usize);
+    assert_eq!(split_conjunction_ref(predicate).len(), N as usize);
 }
 
 #[test]

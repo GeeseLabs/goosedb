@@ -34,7 +34,7 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::min;
 use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
 
@@ -150,8 +150,8 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
     }
     let mut value = None;
     let mut restrictions = vec![];
-    for conjunct in split_conjunction(filter.clone()) {
-        if let Some(e) = map_columns(&conjunct, |c| {
+    for conjunct in split_conjunction_ref(&filter) {
+        if let Some(e) = map_columns(conjunct, |c| {
             let i = slot(c, &joined)?;
             output_keys
                 .iter()
@@ -169,7 +169,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
             op: BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt,
             right: b,
             ..
-        } = &conjunct
+        } = conjunct
         else {
             return None;
         };

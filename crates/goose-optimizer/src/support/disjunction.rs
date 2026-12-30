@@ -24,7 +24,7 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
 use goose_ir::lit;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
 
@@ -51,9 +51,10 @@ pub(crate) fn side_predicate_by(
     let mut projected = Vec::new();
     let mut seen = HashSet::new();
     for arm in branches {
-        let conjuncts = split_conjunction(arm.clone())
+        let conjuncts = split_conjunction_ref(arm)
             .into_iter()
             .filter(|c| total(c, schema) && on_side(c))
+            .cloned()
             .collect();
         let projection = combine_conjunction(conjuncts)?;
         if seen.insert(ExprKey::new(&projection, schema)?) {
@@ -78,21 +79,21 @@ pub(crate) fn column_side_predicates(
     let mut work = 0usize;
     let mut candidates: BTreeMap<usize, Vec<Expr>> = BTreeMap::new();
     for (arm_idx, arm) in branches.into_iter().enumerate() {
-        let conjuncts = split_conjunction(arm.clone());
+        let conjuncts = split_conjunction_ref(arm);
         work += conjuncts.len();
         if work > max_work {
             return Vec::new();
         }
         let mut per_key: BTreeMap<usize, Vec<Expr>> = BTreeMap::new();
         for c in conjuncts {
-            let Some(key) = single_slot(&c, |e| slot(e, schema)) else {
+            let Some(key) = single_slot(c, |e| slot(e, schema)) else {
                 continue;
             };
             if arm_idx > 0 && !candidates.contains_key(&key) {
                 continue;
             }
-            if goose_function::expr_is_infallible(&c, use_types.then_some(schema)) {
-                per_key.entry(key).or_default().push(c);
+            if goose_function::expr_is_infallible(c, use_types.then_some(schema)) {
+                per_key.entry(key).or_default().push(c.clone());
             }
         }
         if arm_idx == 0 {

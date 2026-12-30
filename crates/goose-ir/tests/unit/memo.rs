@@ -415,3 +415,46 @@ fn diamond_cte_20_stays_linear_in_memo() {
         s1.prop_hits
     );
 }
+
+#[test]
+fn borrowed_and_shared_property_accessors_preserve_arc_identity() {
+    let f = Field::non_null("k", DataType::Int64).with_id(ColumnId(1));
+    let schema = Schema::new(vec![f.clone()]);
+    let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
+    let filter = LogicalPlan::Filter {
+        input: Box::new(scan.clone()),
+        predicate: goose_ir::col_ref(&f).eq(goose_ir::lit(7_i64)),
+    };
+
+    let mut memo = PlanMemo::new();
+    let scan_id = memo.intern(&scan);
+    assert!(
+        memo.cached_properties_ref(scan_id, ScopeId::EMPTY)
+            .is_none()
+    );
+
+    let seeded = Arc::new(LogicalProperties::derive(&scan));
+    memo.cache_properties_if_absent(scan_id, ScopeId::EMPTY, &seeded);
+    let cached_arc = memo.cached_properties(scan_id, ScopeId::EMPTY).unwrap();
+    assert!(Arc::ptr_eq(&seeded, &cached_arc));
+    assert!(std::ptr::eq(
+        memo.cached_properties_ref(scan_id, ScopeId::EMPTY).unwrap(),
+        seeded.as_ref()
+    ));
+
+    let filter_ref = memo.properties_ref(&filter, ScopeId::EMPTY);
+    assert_eq!(filter_ref.constants.get(&0), Some(&ScalarValue::Int64(7)));
+    let filter_ptr = std::ptr::from_ref(filter_ref);
+    let filter_arc = memo.properties(&filter, ScopeId::EMPTY);
+    assert!(std::ptr::eq(filter_ptr, filter_arc.as_ref()));
+
+    let proj = LogicalPlan::Project {
+        input: Box::new(filter),
+        exprs: vec![goose_ir::col_ref(&f)],
+        schema,
+    };
+    let shared_derived = LogicalProperties::from_shared(&proj, std::slice::from_ref(&filter_arc));
+    let owned_derived = LogicalProperties::from_children(&proj, vec![(*filter_arc).clone()]);
+    assert_eq!(shared_derived.constants, owned_derived.constants);
+    assert_eq!(shared_derived.infallible, owned_derived.infallible);
+}

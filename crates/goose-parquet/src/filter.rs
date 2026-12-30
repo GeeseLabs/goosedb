@@ -36,7 +36,7 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_vector::runtime_filter::IntFilterWidth;
 use goose_vector::runtime_filter::IntMembership;
 use goose_vector::runtime_filter::RuntimeFilter;
@@ -255,10 +255,10 @@ fn for_each_early_predicate<'a>(
         }
     }
     for f in scan_filters {
-        for conj in split_conjunction(f.clone()) {
-            if let Some((idx, predicate)) = column_predicate(schema, &conj) {
+        for conj in split_conjunction_ref(f) {
+            if let Some((idx, predicate)) = column_predicate(schema, conj) {
                 predicate.for_each_early(|pred| on_pred(idx, pred));
-            } else if let Some((idx, predicate)) = derived(&conj) {
+            } else if let Some((idx, predicate)) = derived(conj) {
                 on_pred(idx, predicate);
             }
         }

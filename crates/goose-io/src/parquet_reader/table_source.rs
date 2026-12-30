@@ -472,8 +472,8 @@ impl TableSource for ParquetTableSource {
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {
-        goose_ir::split_conjunction(expr.clone())
-            .iter()
+        goose_ir::split_conjunction_ref(expr)
+            .into_iter()
             .all(|e| filter::column_predicate(&self.schema, e).is_some())
     }
 

@@ -22,7 +22,7 @@ use crate::Schema;
 use crate::domain::ProvenDomain;
 use crate::properties::MAX_DOMAIN_RANGES;
 use crate::properties::widen_domain;
-use crate::split_conjunction;
+use crate::split_conjunction_ref;
 
 #[stacksafe]
 fn arms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -60,16 +60,31 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
     let mut common: Option<BTreeMap<usize, ProvenDomain>> = None;
     for arm in disjunction_arms(expr) {
         let mut ranges = BTreeMap::<usize, ProvenDomain>::new();
-        for mut term in split_conjunction(arm.clone()) {
+        for term in split_conjunction_ref(arm) {
             // Keep inclusive scan hints at the original literal, even for strict cuts.
-            if let Expr::BinaryExpr { op, .. } = &mut term {
-                *op = match op {
-                    BinaryOp::Gt => BinaryOp::GtEq,
-                    BinaryOp::Lt => BinaryOp::LtEq,
-                    _ => *op,
-                };
-            }
-            if let Some((i, d)) = ProvenDomain::from_predicate(&term, schema) {
+            let adjusted;
+            let pred = match term {
+                Expr::BinaryExpr {
+                    left,
+                    op: op @ (BinaryOp::Gt | BinaryOp::Lt),
+                    right,
+                    data_type,
+                } => {
+                    adjusted = Expr::BinaryExpr {
+                        left: left.clone(),
+                        op: if *op == BinaryOp::Gt {
+                            BinaryOp::GtEq
+                        } else {
+                            BinaryOp::LtEq
+                        },
+                        right: right.clone(),
+                        data_type: data_type.clone(),
+                    };
+                    &adjusted
+                }
+                _ => term,
+            };
+            if let Some((i, d)) = ProvenDomain::from_predicate(pred, schema) {
                 let d = widen_domain(d, MAX_DOMAIN_RANGES);
                 ranges
                     .entry(i)
