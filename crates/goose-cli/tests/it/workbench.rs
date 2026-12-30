@@ -691,7 +691,13 @@ def respond(fd, chunk):
     for _ in range(chunk.count(b"\x1b[6n")):
         os.write(fd, b"\x1b[1;1R")
 
-def wait_for(fd, marker, transcript, start, timeout=20, after=None):
+# The progress line can contain the same digits as a result, e.g. 988k rows/s.
+def find_cell(output, value):
+    edge = "│".encode()
+    match = re.search(edge + rb" *" + re.escape(value) + rb" *" + edge, output)
+    return match.start() if match else -1
+
+def wait_for(fd, marker, transcript, start, timeout=20, after=None, find=bytes.find):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         haystack = strip_ansi(bytes(transcript[start:]))
@@ -699,7 +705,7 @@ def wait_for(fd, marker, transcript, start, timeout=20, after=None):
         if after is not None:
             pos = haystack.find(after)
             search = haystack[pos + len(after):] if pos >= 0 else b""
-        if marker in search:
+        if find(search, marker) >= 0:
             return haystack
         if select.select([fd], [], [], 0.05)[0]:
             try:
@@ -742,15 +748,15 @@ try:
     # 1. Single-line multi-statement submission renders every result in order.
     mark1 = len(transcript)
     os.write(master, b"select 100+11 as a; select 200+22 as b; select 300+33 as c;\r")
-    out1 = wait_for(master, b"333", transcript, mark1)
-    p1, p2, p3 = out1.find(b"111"), out1.find(b"222"), out1.find(b"333")
+    out1 = wait_for(master, b"333", transcript, mark1, find=find_cell)
+    p1, p2, p3 = find_cell(out1, b"111"), find_cell(out1, b"222"), find_cell(out1, b"333")
     assert 0 <= p1 < p2 < p3, f"expected 111 < 222 < 333, got:\n{out1.decode('utf-8', errors='replace')}"
 
     # 2. Multi-line bracketed paste renders every statement in order.
     mark2 = len(transcript)
     os.write(master, b"\x1b[200~select 400+44 as p1;\nselect 500+55 as p2;\x1b[201~\r")
-    out2 = wait_for(master, b"555", transcript, mark2)
-    p4, p5 = out2.find(b"444"), out2.find(b"555")
+    out2 = wait_for(master, b"555", transcript, mark2, find=find_cell)
+    p4, p5 = find_cell(out2, b"444"), find_cell(out2, b"555")
     assert 0 <= p4 < p5, f"expected 444 < 555, got:\n{out2.decode('utf-8', errors='replace')}"
 
     # 3. Quotes, dollar quotes, nested comments, and per-statement \G stay intact.
@@ -759,9 +765,9 @@ try:
         master,
         b"select 'a;b' as q, $$c\\Gd$$ as d /* /* ; */ */\\G select 600+66 as box_after;\r",
     )
-    out3 = wait_for(master, b"666", transcript, mark3)
+    out3 = wait_for(master, b"666", transcript, mark3, find=find_cell)
     p_rec = out3.find(b"Row 1")
-    p_666 = out3.find(b"666")
+    p_666 = find_cell(out3, b"666")
     assert 0 <= p_rec < p_666 and b"a;b" in out3 and b"c\\Gd" in out3, (
         f"expected expanded card before box table:\n{out3.decode('utf-8', errors='replace')}"
     )
@@ -770,8 +776,8 @@ try:
     mark4 = len(transcript)
     os.write(master, b"select 700+77 as ok_first; select 1/0; select 800+88 as skipped_after;\r")
     out4 = wait_for(master, b"Division by zero", transcript, mark4)
-    assert b"777" in out4, f"expected 777 before error:\n{out4.decode('utf-8', errors='replace')}"
-    assert b"888" not in out4, f"statement after error must not run:\n{out4.decode('utf-8', errors='replace')}"
+    assert find_cell(out4, b"777") >= 0, f"expected 777 before error:\n{out4.decode('utf-8', errors='replace')}"
+    assert find_cell(out4, b"888") == -1, f"statement after error must not run:\n{out4.decode('utf-8', errors='replace')}"
 
     # 5. DDL + INSERT + SELECT in one multi-statement submission.
     mark5 = len(transcript)
@@ -779,8 +785,7 @@ try:
         master,
         b"CREATE TEMP TABLE t_multi(x INT); INSERT INTO t_multi VALUES (900+9); SELECT x FROM t_multi;\r",
     )
-    out5 = wait_for(master, b"909", transcript, mark5)
-    assert b"909" in out5
+    wait_for(master, b"909", transcript, mark5, find=find_cell)
 
     # 6. Ctrl+C mid-batch preserves completed earlier output and skips remaining statements.
     mark6 = len(transcript)
@@ -790,12 +795,12 @@ try:
         b"select sum((a.v + b.v) % 7) from generate_series(1, 50000) a(v) cross join generate_series(1, 50000) b(v); "
         b"select 980+8 as skipped_after_cancel;\r",
     )
-    wait_for(master, b"955", transcript, mark6)
+    wait_for(master, b"955", transcript, mark6, find=find_cell)
     os.write(master, b"\x03")
     wait_for(master, b"Query cancelled.", transcript, mark6)
     out6 = wait_for(master, b"goose>", transcript, mark6, after=b"Query cancelled.")
-    assert b"955" in out6, f"expected 955 before cancel:\n{out6.decode('utf-8', errors='replace')}"
-    assert b"988" not in out6, f"statement after Ctrl+C must not run:\n{out6.decode('utf-8', errors='replace')}"
+    assert find_cell(out6, b"955") >= 0, f"expected 955 before cancel:\n{out6.decode('utf-8', errors='replace')}"
+    assert find_cell(out6, b"988") == -1, f"statement after Ctrl+C must not run:\n{out6.decode('utf-8', errors='replace')}"
 
     os.write(master, b".quit\r")
     deadline = time.monotonic() + 10
