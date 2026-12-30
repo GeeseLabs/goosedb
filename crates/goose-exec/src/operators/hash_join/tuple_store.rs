@@ -46,11 +46,14 @@ use self::pack::pack_column_into_page;
 use self::pack::rebase_local_page_heaps;
 use self::pack::register_shared_var_buffers;
 use crate::error::ExecError;
+use crate::memory_pool::SharedSlabs;
 use crate::operators::row_layout::PagedRowGeometry;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
 use crate::pool::MorselThreadPool;
+use crate::primitives::tuple_arena::PagedRowBlocks;
 use crate::primitives::tuple_arena::bitmap_bytes;
 use crate::primitives::tuple_arena::buffer_bytes;
+use crate::primitives::tuple_arena::paged_bytes_allocated;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
 
 /// Sparse dictionary slabs above this size are repacked instead of retained whole.
@@ -66,10 +69,7 @@ pub(crate) struct TupleLayout {
     pub(crate) schema: Arc<Schema>,
     pub(crate) kinds: Vec<ColKind>,
     pub(crate) col_offsets: Vec<usize>,
-    pub(crate) row_width: usize,
-    pub(crate) rows_per_page: usize,
-    pub(crate) page_shift: u32,
-    pub(crate) page_mask: usize,
+    pub(crate) geom: PagedRowGeometry,
     pub(crate) has_var_cols: bool,
     pub(crate) has_variant_cols: bool,
 }
@@ -99,10 +99,7 @@ impl TupleLayout {
             schema,
             kinds,
             col_offsets,
-            row_width: geom.row_width,
-            rows_per_page: geom.rows_per_page,
-            page_shift: geom.page_shift,
-            page_mask: geom.page_mask,
+            geom,
             has_var_cols,
             has_variant_cols,
         }
@@ -110,14 +107,44 @@ impl TupleLayout {
 
     /// Exact byte size of the fixed-width row pages for `num_rows`.
     pub(crate) fn fixed_bytes(&self, num_rows: usize) -> usize {
-        num_rows.saturating_mul(self.row_width)
+        num_rows.saturating_mul(self.geom.row_width)
+    }
+}
+
+/// Returns the backing `StringBuffer` slice when `col` is eligible for zero-copy slab sharing
+/// rather than repacking (single source of truth for both estimation and buffer registration).
+pub(crate) fn shareable_var_buffers(
+    col: &Vector,
+    active: usize,
+    filtered_sparse: bool,
+) -> Option<&[StringBuffer]> {
+    match col {
+        Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) => {
+            let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+            (!(filtered_sparse && slab_bytes > SPARSE_DICT_SLAB_LIMIT))
+                .then_some(buffers.as_slice())
+        }
+        Vector::Dictionary(dict) => match dict.values.as_ref() {
+            FlatVector::Utf8 { views, buffers, .. } => {
+                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+                (!(slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len()))
+                    .then_some(buffers.as_slice())
+            }
+            FlatVector::Binary { views, buffers, .. } => {
+                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+                (!(slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len()))
+                    .then_some(buffers.as_slice())
+            }
+            _ => None,
+        },
+        Vector::Constant(_) | Vector::Flat(_) => None,
     }
 }
 
 /// Paged row-oriented build tuple store.
 pub(crate) struct TupleContainer {
     pub(crate) layout: TupleLayout,
-    pub(crate) pages: Vec<Vec<u8>>,
+    pub(crate) rows: PagedRowBlocks,
     pub(crate) var_buffers: Arc<Vec<StringBuffer>>,
     /// Prefix of `var_buffers` zero-copy shared from input batches (for accurate
     /// memory accounting when the caller retains input batches for Grace fallback).
@@ -139,7 +166,7 @@ pub(crate) fn estimate_tuple_container_bytes(
     if !layout.has_var_cols && !layout.has_variant_cols {
         return bytes;
     }
-    let mut seen_var = goose_ir::hash::TableSet::default();
+    let mut seen_slabs = SharedSlabs::default();
     for batch in batches {
         let active = batch.active_rows();
         if active == 0 {
@@ -149,46 +176,41 @@ pub(crate) fn estimate_tuple_container_bytes(
             batch.selection.is_some() && active.saturating_mul(4) < batch.num_rows;
         for (slot, &orig) in kept_orig.iter().enumerate() {
             match layout.kinds[slot] {
-                ColKind::Utf8 | ColKind::Binary => match &batch.columns[orig] {
-                    Vector::Flat(
-                        FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
-                    ) => {
-                        let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                        let shared = !(filtered_sparse && slab_bytes > SPARSE_DICT_SLAB_LIMIT);
-                        if !(exclude_shared_strings && shared) {
-                            for buf in buffers.iter() {
-                                buf.visit_allocation(&mut |id, b| {
-                                    if seen_var.insert(id) {
-                                        bytes = bytes.saturating_add(b);
-                                    }
-                                });
+                ColKind::Utf8 | ColKind::Binary => {
+                    let col = &batch.columns[orig];
+                    let shared = shareable_var_buffers(col, active, filtered_sparse).is_some();
+                    match col {
+                        Vector::Flat(
+                            FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
+                        ) => {
+                            if !(exclude_shared_strings && shared) {
+                                bytes =
+                                    bytes.saturating_add(buffer_bytes(buffers, &mut seen_slabs));
                             }
                         }
-                    }
-                    Vector::Dictionary(dict) => {
-                        if let FlatVector::Utf8 { buffers, .. }
-                        | FlatVector::Binary { buffers, .. } = dict.values.as_ref()
-                        {
-                            let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                            let shared = !(slab_bytes > SPARSE_DICT_SLAB_LIMIT
-                                && active < dict.values.len());
-                            if !(exclude_shared_strings && shared) && !dict.values.is_empty() {
+                        Vector::Dictionary(dict) => {
+                            if let FlatVector::Utf8 { buffers, .. }
+                            | FlatVector::Binary { buffers, .. } = dict.values.as_ref()
+                                && !(exclude_shared_strings && shared)
+                                && !dict.values.is_empty()
+                            {
+                                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
                                 let avg = slab_bytes.div_ceil(dict.values.len());
                                 bytes = bytes.saturating_add(active.saturating_mul(avg));
                             }
                         }
-                    }
-                    Vector::Constant(cv) => match cv.value() {
-                        ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => {
-                            bytes = bytes.saturating_add(s.len());
-                        }
-                        ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => {
-                            bytes = bytes.saturating_add(b.len());
-                        }
+                        Vector::Constant(cv) => match cv.value() {
+                            ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => {
+                                bytes = bytes.saturating_add(s.len());
+                            }
+                            ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => {
+                                bytes = bytes.saturating_add(b.len());
+                            }
+                            _ => {}
+                        },
                         _ => {}
-                    },
-                    _ => {}
-                },
+                    }
+                }
                 ColKind::Variant => {
                     if let Vector::Flat(FlatVector::Variant { arena, .. }) = &batch.columns[orig] {
                         bytes = bytes.saturating_add(arena.len());
@@ -221,6 +243,89 @@ impl SharedBatchSlot {
     }
 }
 
+fn append_extracted_key_cols(
+    batch: &RowVector,
+    active_indices: Option<&[usize]>,
+    extract_keys: &[usize],
+    key_cols: &mut [Vec<Vector>],
+) {
+    if extract_keys.is_empty() {
+        return;
+    }
+    let sel_u32: Option<Vec<u32>> = active_indices.map(|v| v.iter().map(|&r| r as u32).collect());
+    for (ki, &orig) in extract_keys.iter().enumerate() {
+        let col = match &sel_u32 {
+            Some(idxs) => batch.columns[orig].take_shared(idxs),
+            None => batch.columns[orig].clone(),
+        };
+        key_cols[ki].push(col);
+    }
+}
+
+struct BatchPackState<'a> {
+    layout: &'a TupleLayout,
+    kept_orig: &'a [usize],
+    batch_var_maps: Option<&'a [Option<SharedVarMap>]>,
+    page_base: usize,
+    total_rows: usize,
+    var_heap: &'a mut VarHeapBuilder,
+    variant_heap: &'a mut VariantHeapBuilder,
+    col_has_nulls: &'a mut [bool],
+}
+
+fn pack_batch_range_into_pages(
+    batch: &RowVector,
+    active_indices: Option<&[usize]>,
+    batch_rows: std::ops::Range<usize>,
+    cur_row: &mut usize,
+    pages: &mut Vec<Vec<u8>>,
+    state: &mut BatchPackState<'_>,
+) -> exn::Result<(), ExecError> {
+    let geom = state.layout.geom;
+    let mut b_pos = batch_rows.start;
+    let b_end = batch_rows.end;
+    while b_pos < b_end {
+        let page_idx = *cur_row >> geom.page_shift;
+        let dst_row = *cur_row & geom.page_mask;
+        let local_idx = page_idx - state.page_base;
+        if local_idx == pages.len() {
+            let p_rows = (state.total_rows - page_idx * geom.rows_per_page).min(geom.rows_per_page);
+            pages.push(vec![0u8; p_rows * geom.row_width]);
+        }
+        let step = (b_end - b_pos).min(geom.rows_per_page - dst_row);
+        let src_rows = match active_indices {
+            Some(active) => SrcRows::Indexed(&active[b_pos..b_pos + step]),
+            None => SrcRows::Contiguous(b_pos..b_pos + step),
+        };
+        let dst_page = &mut pages[local_idx];
+        for (slot, &orig) in state.kept_orig.iter().enumerate() {
+            let sv_map = state.batch_var_maps.and_then(|m| m[slot].as_ref());
+            pack_column_into_page(
+                &batch.columns[orig],
+                PackColSpec {
+                    kind: state.layout.kinds[slot],
+                    col_idx: slot,
+                    col_offset: state.layout.col_offsets[slot],
+                    row_width: geom.row_width,
+                    tag_local_var: true,
+                },
+                &src_rows,
+                &mut PagePackDest {
+                    dst_page,
+                    dst_row_start: dst_row,
+                    shared_var: sv_map,
+                    var_heap: state.var_heap,
+                    variant_heap: state.variant_heap,
+                    has_null: &mut state.col_has_nulls[slot],
+                },
+            )?;
+        }
+        b_pos += step;
+        *cur_row += step;
+    }
+    Ok(())
+}
+
 impl TupleContainer {
     /// Streams `batches` directly into bounded paged row-store blocks, sharing non-sparse
     /// `StringBuffer`s zero-copy and dropping each input batch as soon as its rows are packed.
@@ -248,11 +353,12 @@ impl TupleContainer {
         let total_rows = batch_starts[num_batches];
         if total_rows == 0 {
             let empty_keys = vec![Vec::new(); extract_keys.len()];
+            let rows = PagedRowBlocks::new(layout.geom);
             return Ok((
                 Self {
                     col_has_nulls: vec![false; layout.kinds.len()],
                     layout,
-                    pages: Vec::new(),
+                    rows,
                     var_buffers: Arc::new(Vec::new()),
                     shared_var_count: 0,
                     variant_buffers: Vec::new(),
@@ -265,9 +371,10 @@ impl TupleContainer {
             register_shared_var_buffers(&non_empty, kept_orig, &layout)?;
         let shared_var_count = shared_var_buffers.len();
 
-        let num_pages = total_rows.div_ceil(layout.rows_per_page);
-        let workers = MorselThreadPool::effective_workers(total_rows, layout.row_width, drivers)
-            .min(num_pages);
+        let num_pages = total_rows.div_ceil(layout.geom.rows_per_page);
+        let workers =
+            MorselThreadPool::effective_workers(total_rows, layout.geom.row_width, drivers)
+                .min(num_pages);
         if workers <= 1 || total_rows < PARALLEL_PACK_MIN_ROWS {
             return Self::build_serial(
                 non_empty,
@@ -288,17 +395,11 @@ impl TupleContainer {
             .collect();
         if !extract_keys.is_empty() {
             for b in &non_empty {
-                let sel_indices: Option<Vec<u32>> = b
+                let active: Option<Vec<usize>> = b
                     .selection
                     .as_ref()
-                    .map(|sel| sel.iter_selected().map(|r| r as u32).collect());
-                for (ki, &orig) in extract_keys.iter().enumerate() {
-                    let col = match &sel_indices {
-                        Some(idxs) => b.columns[orig].take_shared(idxs),
-                        None => b.columns[orig].clone(),
-                    };
-                    key_cols[ki].push(col);
-                }
+                    .map(|sel| sel.iter_selected().collect());
+                append_extracted_key_cols(b, active.as_deref(), extract_keys, &mut key_cols);
             }
         }
 
@@ -314,8 +415,8 @@ impl TupleContainer {
         let actual_workers = worker_ranges.len();
         let mut batch_readers = vec![0usize; num_batches];
         for &(p_start, p_end) in &worker_ranges {
-            let row_start = p_start * layout.rows_per_page;
-            let row_end = (p_end * layout.rows_per_page).min(total_rows);
+            let row_start = p_start * layout.geom.rows_per_page;
+            let row_end = (p_end * layout.geom.rows_per_page).min(total_rows);
             let first_b = batch_starts.partition_point(|&s| s <= row_start) - 1;
             let mut bi = first_b;
             while bi < num_batches && batch_starts[bi] < row_end {
@@ -333,14 +434,10 @@ impl TupleContainer {
         let results: Vec<exn::Result<WorkerPackResult, ExecError>> = MorselThreadPool::global()
             .map(actual_workers, actual_workers, |wid| {
                 let (p_start, p_end) = worker_ranges[wid];
-                let row_start = p_start * layout.rows_per_page;
-                let row_end = (p_end * layout.rows_per_page).min(total_rows);
-                let mut local_pages = Vec::with_capacity(p_end - p_start);
-                for page_idx in p_start..p_end {
-                    let p_rows =
-                        (total_rows - page_idx * layout.rows_per_page).min(layout.rows_per_page);
-                    local_pages.push(vec![0u8; p_rows * layout.row_width]);
-                }
+                let row_start = p_start * layout.geom.rows_per_page;
+                let row_end = (p_end * layout.geom.rows_per_page).min(total_rows);
+                let mut local_pages =
+                    PagedRowBlocks::alloc_page_range(layout.geom, p_start, p_end, total_rows);
                 let mut var_heap = VarHeapBuilder::new();
                 let mut variant_heap = VariantHeapBuilder::new();
                 let mut local_nulls = vec![false; layout.kinds.len()];
@@ -351,8 +448,8 @@ impl TupleContainer {
                 while cur_row < row_end && bi < num_batches {
                     let b_start = batch_starts[bi];
                     let b_end = batch_starts[bi + 1];
-                    let take_start_in_batch = cur_row - b_start;
-                    let take_end_in_batch = row_end.min(b_end) - b_start;
+                    let take_start = cur_row - b_start;
+                    let take_end = row_end.min(b_end) - b_start;
                     {
                         let guard = shared_batches[bi].batch.read();
                         let batch = guard.as_ref().expect("batch alive for assigned worker");
@@ -360,44 +457,24 @@ impl TupleContainer {
                             .selection
                             .as_ref()
                             .map(|sel| sel.iter_selected().collect());
-                        let batch_var_maps = var_maps.get(bi);
-                        let mut b_pos = take_start_in_batch;
-                        while b_pos < take_end_in_batch {
-                            let page_idx = cur_row >> layout.page_shift;
-                            let local_page = page_idx - p_start;
-                            let dst_row = cur_row & layout.page_mask;
-                            let page_cap = layout.rows_per_page - dst_row;
-                            let step = (take_end_in_batch - b_pos).min(page_cap);
-                            let src_rows = match &all_active {
-                                Some(active) => SrcRows::Indexed(&active[b_pos..b_pos + step]),
-                                None => SrcRows::Contiguous(b_pos..b_pos + step),
-                            };
-                            let dst_page = &mut local_pages[local_page];
-                            for (slot, &orig) in kept_orig.iter().enumerate() {
-                                let sv_map = batch_var_maps.and_then(|m| m[slot].as_ref());
-                                pack_column_into_page(
-                                    &batch.columns[orig],
-                                    PackColSpec {
-                                        kind: layout.kinds[slot],
-                                        col_idx: slot,
-                                        col_offset: layout.col_offsets[slot],
-                                        row_width: layout.row_width,
-                                        tag_local_var: true,
-                                    },
-                                    &src_rows,
-                                    &mut PagePackDest {
-                                        dst_page,
-                                        dst_row_start: dst_row,
-                                        shared_var: sv_map,
-                                        var_heap: &mut var_heap,
-                                        variant_heap: &mut variant_heap,
-                                        has_null: &mut local_nulls[slot],
-                                    },
-                                )?;
-                            }
-                            b_pos += step;
-                            cur_row += step;
-                        }
+                        let mut state = BatchPackState {
+                            layout: &layout,
+                            kept_orig,
+                            batch_var_maps: var_maps.get(bi).map(Vec::as_slice),
+                            page_base: p_start,
+                            total_rows,
+                            var_heap: &mut var_heap,
+                            variant_heap: &mut variant_heap,
+                            col_has_nulls: &mut local_nulls,
+                        };
+                        pack_batch_range_into_pages(
+                            batch,
+                            all_active.as_deref(),
+                            take_start..take_end,
+                            &mut cur_row,
+                            &mut local_pages,
+                            &mut state,
+                        )?;
                     }
                     shared_batches[bi].release_reader();
                     bi += 1;
@@ -434,10 +511,11 @@ impl TupleContainer {
                 *dst |= src;
             }
         }
+        let rows = PagedRowBlocks::from_pages(layout.geom, pages, total_rows);
         Ok((
             Self {
                 layout,
-                pages,
+                rows,
                 var_buffers: Arc::new(shared_var_buffers),
                 shared_var_count,
                 variant_buffers,
@@ -457,7 +535,7 @@ impl TupleContainer {
         var_maps: Vec<Vec<Option<SharedVarMap>>>,
     ) -> exn::Result<(Self, Vec<Vec<Vector>>), ExecError> {
         let shared_var_count = shared_var_buffers.len();
-        let num_pages = total_rows.div_ceil(layout.rows_per_page);
+        let num_pages = total_rows.div_ceil(layout.geom.rows_per_page);
         let mut pages = Vec::with_capacity(num_pages);
         let mut var_heap = VarHeapBuilder::new();
         let mut variant_heap = VariantHeapBuilder::new();
@@ -473,61 +551,31 @@ impl TupleContainer {
                 .selection
                 .as_ref()
                 .map(|sel| sel.iter_selected().collect());
-            if !extract_keys.is_empty() {
-                let sel_u32: Option<Vec<u32>> = active_indices
-                    .as_ref()
-                    .map(|v| v.iter().map(|&r| r as u32).collect());
-                for (ki, &orig) in extract_keys.iter().enumerate() {
-                    let col = match &sel_u32 {
-                        Some(idxs) => batch.columns[orig].take_shared(idxs),
-                        None => batch.columns[orig].clone(),
-                    };
-                    key_cols[ki].push(col);
-                }
-            }
-            let batch_var_maps = var_maps.get(bi);
+            append_extracted_key_cols(
+                &batch,
+                active_indices.as_deref(),
+                extract_keys,
+                &mut key_cols,
+            );
             let active = active_indices.as_ref().map_or(batch.num_rows, Vec::len);
-            let mut b_pos = 0usize;
-            while b_pos < active {
-                let page_idx = cur_row >> layout.page_shift;
-                let dst_row = cur_row & layout.page_mask;
-                if page_idx == pages.len() {
-                    let p_rows =
-                        (total_rows - page_idx * layout.rows_per_page).min(layout.rows_per_page);
-                    pages.push(vec![0u8; p_rows * layout.row_width]);
-                }
-                let page_cap = layout.rows_per_page - dst_row;
-                let step = (active - b_pos).min(page_cap);
-                let src_rows = match &active_indices {
-                    Some(v) => SrcRows::Indexed(&v[b_pos..b_pos + step]),
-                    None => SrcRows::Contiguous(b_pos..b_pos + step),
-                };
-                let dst_page = &mut pages[page_idx];
-                for (slot, &orig) in kept_orig.iter().enumerate() {
-                    let sv_map = batch_var_maps.and_then(|m| m[slot].as_ref());
-                    pack_column_into_page(
-                        &batch.columns[orig],
-                        PackColSpec {
-                            kind: layout.kinds[slot],
-                            col_idx: slot,
-                            col_offset: layout.col_offsets[slot],
-                            row_width: layout.row_width,
-                            tag_local_var: true,
-                        },
-                        &src_rows,
-                        &mut PagePackDest {
-                            dst_page,
-                            dst_row_start: dst_row,
-                            shared_var: sv_map,
-                            var_heap: &mut var_heap,
-                            variant_heap: &mut variant_heap,
-                            has_null: &mut col_has_nulls[slot],
-                        },
-                    )?;
-                }
-                b_pos += step;
-                cur_row += step;
-            }
+            let mut state = BatchPackState {
+                layout: &layout,
+                kept_orig,
+                batch_var_maps: var_maps.get(bi).map(Vec::as_slice),
+                page_base: 0,
+                total_rows,
+                var_heap: &mut var_heap,
+                variant_heap: &mut variant_heap,
+                col_has_nulls: &mut col_has_nulls,
+            };
+            pack_batch_range_into_pages(
+                &batch,
+                active_indices.as_deref(),
+                0..active,
+                &mut cur_row,
+                &mut pages,
+                &mut state,
+            )?;
         }
         debug_assert_eq!(cur_row, total_rows);
         let local_var = var_heap.finish();
@@ -537,10 +585,11 @@ impl TupleContainer {
             rebase_local_page_heaps(&mut pages, &layout, true, var_base, 0);
             shared_var_buffers.extend(local_var);
         }
+        let rows = PagedRowBlocks::from_pages(layout.geom, pages, total_rows);
         Ok((
             Self {
                 layout,
-                pages,
+                rows,
                 var_buffers: Arc::new(shared_var_buffers),
                 shared_var_count,
                 variant_buffers: variant_heap.finish(),
@@ -551,16 +600,11 @@ impl TupleContainer {
     }
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {
-        let fixed: usize = self.pages.iter().map(Vec::capacity).sum();
-        let var = buffer_bytes(&self.var_buffers, &mut Default::default());
-        let variant: usize = self.variant_buffers.iter().map(Vec::capacity).sum();
-        let directories = (self.pages.capacity() + self.variant_buffers.capacity())
-            * size_of::<Vec<u8>>()
-            + self.var_buffers.capacity() * size_of::<StringBuffer>();
-        fixed
-            .saturating_add(var)
-            .saturating_add(variant)
-            .saturating_add(directories)
+        let fixed = self.rows.allocated_bytes();
+        let var = buffer_bytes(&self.var_buffers, &mut Default::default())
+            .saturating_add(self.var_buffers.capacity() * size_of::<StringBuffer>());
+        let variant = paged_bytes_allocated(&self.variant_buffers, self.variant_buffers.capacity());
+        fixed.saturating_add(var).saturating_add(variant)
     }
 
     /// Visits all zero-copy shared `StringBuffer` allocations owned by this container
@@ -582,22 +626,20 @@ impl TupleContainer {
             return None;
         }
         let off = self.layout.col_offsets[slot];
-        let rw = self.layout.row_width;
+        let rw = self.layout.geom.row_width;
         let has_nulls = self.col_has_nulls[slot];
         let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-        for page in &self.pages {
-            let rows = page.len() / rw;
-            for r in 0..rows {
-                let row = &page[r * rw..(r + 1) * rw];
+        for page in self.rows.pages() {
+            for row in page.chunks_exact(rw) {
                 if has_nulls && !is_valid_bit(row, slot) {
                     continue;
                 }
                 let v = match kind {
                     ColKind::Int32 | ColKind::Date32 => {
-                        i64::from(i32::from_ne_bytes(row[off..off + 4].try_into().unwrap()))
+                        i64::from(i32::from_le_bytes(row[off..off + 4].try_into().unwrap()))
                     }
                     ColKind::Int64 | ColKind::TimestampMicros => {
-                        i64::from_ne_bytes(row[off..off + 8].try_into().unwrap())
+                        i64::from_le_bytes(row[off..off + 8].try_into().unwrap())
                     }
                     _ => unreachable!(),
                 };

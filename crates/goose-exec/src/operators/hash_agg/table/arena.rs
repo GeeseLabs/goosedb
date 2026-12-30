@@ -24,7 +24,13 @@ use crate::operators::hash_agg::table::VariantRef;
 use crate::operators::hash_agg::table::Weak;
 pub use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
 pub use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES;
+#[cfg(feature = "test-utils")]
+pub use crate::primitives::tuple_arena::PagedRowBlocks;
 pub use crate::primitives::tuple_arena::TupleArena;
+use crate::primitives::tuple_arena::eq_view_against_buffers;
+pub(crate) use crate::primitives::tuple_arena::rebase_string_view as rebase;
+use crate::primitives::tuple_arena::shared_arc_buffers_bytes;
+use crate::primitives::tuple_arena::string_buffers_total_bytes;
 
 #[derive(Default)]
 pub struct StringArena {
@@ -82,14 +88,7 @@ impl StringArena {
             .chain(self.active_batch.iter())
             .map(|(arc, _)| arc)
         {
-            let size =
-                size_of::<Vec<StringBuffer>>() + input.capacity() * size_of::<StringBuffer>();
-            if slabs
-                .insert((Arc::as_ptr(input) as usize, size), size)
-                .is_none()
-            {
-                bytes += size;
-            }
+            bytes += shared_arc_buffers_bytes(input, slabs);
         }
         bytes
     }
@@ -169,8 +168,7 @@ impl StringArena {
     /// views from `input_buffers` can be stored via `rebase(view, base)` with zero
     /// byte copies.
     pub(crate) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
-        pool.filter(|p| p.is_bounded())
-            .map_or(usize::MAX, |p| p.available_bytes() / 4)
+        TupleArena::<StringBuffer>::headroom(pool)
     }
 
     pub fn adopt_from_other_column(&mut self, other: &mut Self) {
@@ -260,10 +258,7 @@ impl StringArena {
         if large_slab_headroom == 0 {
             return None;
         }
-        let mut bytes = 0usize;
-        for buffer in input_buffers.iter() {
-            buffer.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
-        }
+        let bytes = string_buffers_total_bytes(input_buffers);
         if bytes > large_slab_headroom
             || self.retained_input_bytes.saturating_add(bytes)
                 > large_slab_headroom.saturating_mul(2)
@@ -320,44 +315,6 @@ impl StringArena {
     }
 }
 
-#[inline]
-pub(crate) fn rebase(mut view: StringView, base: u32) -> StringView {
-    if !view.is_inline() {
-        let index = view
-            .out_of_line_loc()
-            .0
-            .checked_add(base)
-            .expect("too many string buffers");
-        view.set_buf_idx(index);
-    }
-    view
-}
-
-#[inline(always)]
-pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len();
-    debug_assert_eq!(len, b.len());
-    debug_assert!(len >= 8);
-    if a.as_ptr() == b.as_ptr() {
-        return true;
-    }
-    if len <= 16 {
-        let a0 = u64::from_ne_bytes(a[..8].try_into().unwrap());
-        let b0 = u64::from_ne_bytes(b[..8].try_into().unwrap());
-        let a1 = u64::from_ne_bytes(a[len - 8..].try_into().unwrap());
-        let b1 = u64::from_ne_bytes(b[len - 8..].try_into().unwrap());
-        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-    }
-    if len <= 32 {
-        let a0 = u128::from_ne_bytes(a[..16].try_into().unwrap());
-        let b0 = u128::from_ne_bytes(b[..16].try_into().unwrap());
-        let a1 = u128::from_ne_bytes(a[len - 16..].try_into().unwrap());
-        let b1 = u128::from_ne_bytes(b[len - 16..].try_into().unwrap());
-        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-    }
-    a == b
-}
-
 #[inline(always)]
 pub(crate) fn eq_stored_str_view(
     stored: StringView,
@@ -365,18 +322,7 @@ pub(crate) fn eq_stored_str_view(
     input: StringView,
     buffers: &[StringBuffer],
 ) -> bool {
-    if stored.len != input.len {
-        return false;
-    }
-    if stored.is_inline() {
-        stored.eq_inline(&input)
-    } else if stored.prefix_bytes() != input.prefix_bytes() {
-        false
-    } else {
-        let a = stored_view_bytes(&stored, arena);
-        let b = input.as_bytes(buffers);
-        eq_bytes_fast(a, b)
-    }
+    eq_view_against_buffers(stored, arena, input, buffers)
 }
 
 #[inline]
@@ -436,10 +382,7 @@ pub fn store_str_view_with_base_paged(
                 && let Some(active) = weak.upgrade()
                 && std::ptr::eq(active.as_slice(), buffers)
             {
-                let mut bytes = 0usize;
-                for slab in active.iter() {
-                    slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
-                }
+                let bytes = string_buffers_total_bytes(&active);
                 return rebase(input, arena.adopt_batch(&active, bytes));
             }
             *copied = copied.saturating_add(input.len as usize);

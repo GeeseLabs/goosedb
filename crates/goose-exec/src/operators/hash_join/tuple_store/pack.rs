@@ -25,15 +25,17 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
-use crate::operators::hash_join::tuple_store::SPARSE_DICT_SLAB_LIMIT;
 use crate::operators::hash_join::tuple_store::TupleLayout;
+use crate::operators::hash_join::tuple_store::shareable_var_buffers;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
 use crate::operators::row_layout::read_string_view_at;
 use crate::operators::row_layout::write_string_view_at;
 use crate::primitives::tuple_arena::TupleArena;
 use crate::primitives::tuple_arena::bit_location;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::rebase_variant_ref;
 use crate::primitives::tuple_arena::set_bit as set_valid_bit;
+use crate::primitives::tuple_arena::write_variant_ref;
 
 /// Target companion heap page size for freshly materialized variable-length payloads (~256 KiB).
 const VAR_HEAP_PAGE_BYTES: usize = 256 * 1024;
@@ -54,16 +56,6 @@ pub(crate) struct SharedVarMap {
 /// Sentinel flag in the top bit of `buf_idx` while worker-local freshly materialized
 /// buffers are pending rebase after `shared_var_count`.
 const LOCAL_VAR_BUF_FLAG: u32 = 1u32 << 31;
-
-#[inline(always)]
-pub(crate) fn write_string_view(dst: &mut [u8], view: StringView) {
-    write_string_view_at(dst, 0, view);
-}
-
-#[inline(always)]
-pub(crate) fn read_string_view(src: &[u8]) -> StringView {
-    read_string_view_at(src, 0)
-}
 
 /// Row-index range inside a source `RowVector` batch.
 pub(crate) enum SrcRows<'a> {
@@ -135,38 +127,9 @@ pub(crate) fn register_shared_var_buffers(
                 row_maps.push(None);
                 continue;
             }
-            let entry = match &batch.columns[orig] {
-                Vector::Flat(
-                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
-                ) => {
-                    let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                    if filtered_sparse && slab_bytes > SPARSE_DICT_SLAB_LIMIT {
-                        None
-                    } else {
-                        Some(register(buffers)?)
-                    }
-                }
-                Vector::Dictionary(dict) => match dict.values.as_ref() {
-                    FlatVector::Utf8 { views, buffers, .. } => {
-                        let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                        if slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len() {
-                            None
-                        } else {
-                            Some(register(buffers)?)
-                        }
-                    }
-                    FlatVector::Binary { views, buffers, .. } => {
-                        let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                        if slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len() {
-                            None
-                        } else {
-                            Some(register(buffers)?)
-                        }
-                    }
-                    _ => None,
-                },
-                Vector::Constant(_) | Vector::Flat(_) => None,
-            };
+            let entry = shareable_var_buffers(&batch.columns[orig], active, filtered_sparse)
+                .map(&mut register)
+                .transpose()?;
             row_maps.push(entry);
         }
         maps.push(row_maps);
@@ -241,140 +204,66 @@ pub(crate) fn pack_column_into_page(
                 return Ok(());
             }
             let base = dst_row_start * row_width;
+            let tag_mask = if tag_local_var { LOCAL_VAR_BUF_FLAG } else { 0 };
+            macro_rules! pack_const_bytes {
+                ($bytes:expr) => {{
+                    let bytes = $bytes;
+                    let w = bytes.len();
+                    for k in 0..count {
+                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
+                        set_valid_bit(slot, col_idx);
+                        slot[col_offset..col_offset + w].copy_from_slice(&bytes);
+                    }
+                }};
+            }
             match (kind, val) {
                 (ColKind::Null, _) => {
                     *has_null = true;
                 }
                 (ColKind::Boolean, ScalarValue::Boolean(v)) => {
-                    let b = u8::from(*v);
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset] = b;
-                    }
+                    pack_const_bytes!([u8::from(*v)]);
                 }
-                (ColKind::Int8, ScalarValue::Int8(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 1].copy_from_slice(&bytes);
-                    }
-                }
-                (ColKind::Int16, ScalarValue::Int16(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 2].copy_from_slice(&bytes);
-                    }
-                }
+                (ColKind::Int8, ScalarValue::Int8(v)) => pack_const_bytes!(v.to_le_bytes()),
+                (ColKind::Int16, ScalarValue::Int16(v)) => pack_const_bytes!(v.to_le_bytes()),
                 (ColKind::Int32, ScalarValue::Int32(v))
-                | (ColKind::Date32, ScalarValue::Date32(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 4].copy_from_slice(&bytes);
-                    }
-                }
+                | (ColKind::Date32, ScalarValue::Date32(v)) => pack_const_bytes!(v.to_le_bytes()),
                 (ColKind::Int64, ScalarValue::Int64(v))
                 | (ColKind::TimestampMicros, ScalarValue::TimestampMicros(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 8].copy_from_slice(&bytes);
-                    }
+                    pack_const_bytes!(v.to_le_bytes());
                 }
-                (ColKind::UInt8, ScalarValue::UInt8(v)) => {
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset] = *v;
-                    }
-                }
-                (ColKind::UInt16, ScalarValue::UInt16(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 2].copy_from_slice(&bytes);
-                    }
-                }
-                (ColKind::UInt32, ScalarValue::UInt32(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 4].copy_from_slice(&bytes);
-                    }
-                }
-                (ColKind::UInt64, ScalarValue::UInt64(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 8].copy_from_slice(&bytes);
-                    }
-                }
-                (ColKind::Float32, ScalarValue::Float32(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 4].copy_from_slice(&bytes);
-                    }
-                }
-                (ColKind::Float64, ScalarValue::Float64(v)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 8].copy_from_slice(&bytes);
-                    }
-                }
+                (ColKind::UInt8, ScalarValue::UInt8(v)) => pack_const_bytes!([*v]),
+                (ColKind::UInt16, ScalarValue::UInt16(v)) => pack_const_bytes!(v.to_le_bytes()),
+                (ColKind::UInt32, ScalarValue::UInt32(v)) => pack_const_bytes!(v.to_le_bytes()),
+                (ColKind::UInt64, ScalarValue::UInt64(v)) => pack_const_bytes!(v.to_le_bytes()),
+                (ColKind::Float32, ScalarValue::Float32(v)) => pack_const_bytes!(v.to_le_bytes()),
+                (ColKind::Float64, ScalarValue::Float64(v)) => pack_const_bytes!(v.to_le_bytes()),
                 (ColKind::Decimal128 { .. }, ScalarValue::Decimal128(v, ..)) => {
-                    let bytes = v.to_ne_bytes();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 16].copy_from_slice(&bytes);
-                    }
+                    pack_const_bytes!(v.to_le_bytes());
                 }
                 (ColKind::Utf8, ScalarValue::Utf8(s)) => {
-                    let mut view = var_heap.push_view(s.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
-                    if tag_local_var && !view.is_inline() {
-                        let (b, _) = view.out_of_line_loc();
-                        view.set_buf_idx(b | LOCAL_VAR_BUF_FLAG);
-                    }
+                    let view =
+                        var_heap.push_tagged_view(s.as_bytes(), VAR_HEAP_PAGE_BYTES, tag_mask)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
                         set_valid_bit(slot, col_idx);
-                        write_string_view(&mut slot[col_offset..col_offset + 16], view);
+                        write_string_view_at(slot, col_offset, view);
                     }
                 }
                 (ColKind::Binary, ScalarValue::Binary(b)) => {
-                    let mut view = var_heap.push_view(b.as_slice(), VAR_HEAP_PAGE_BYTES)?;
-                    if tag_local_var && !view.is_inline() {
-                        let (id, _) = view.out_of_line_loc();
-                        view.set_buf_idx(id | LOCAL_VAR_BUF_FLAG);
-                    }
+                    let view =
+                        var_heap.push_tagged_view(b.as_slice(), VAR_HEAP_PAGE_BYTES, tag_mask)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
                         set_valid_bit(slot, col_idx);
-                        write_string_view(&mut slot[col_offset..col_offset + 16], view);
+                        write_string_view_at(slot, col_offset, view);
                     }
                 }
                 (ColKind::Variant, ScalarValue::Variant(v)) => {
-                    let (buf_idx, off, len) =
-                        variant_heap.push_bytes(v.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
+                    let loc = variant_heap.push_bytes(v.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
                         set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + 4].copy_from_slice(&buf_idx.to_ne_bytes());
-                        slot[col_offset + 4..col_offset + 8].copy_from_slice(&off.to_ne_bytes());
-                        slot[col_offset + 8..col_offset + 12].copy_from_slice(&len.to_ne_bytes());
+                        write_variant_ref(slot, col_offset, loc);
                     }
                 }
                 _ => {
@@ -420,6 +309,7 @@ fn pack_flat_into_page(
     let val_nulls = flat.nulls();
     let any_null_mask = dict_nulls.is_some() || val_nulls.is_some();
     let (bit_byte, bit_mask) = bit_location(col_idx);
+    let tag_mask = if tag_local_var { LOCAL_VAR_BUF_FLAG } else { 0 };
 
     macro_rules! for_each_src_row {
         (|$k:ident, $r:ident| $body:block) => {
@@ -452,7 +342,7 @@ fn pack_flat_into_page(
                         for &v in sub {
                             dst_page[pos + bit_byte] |= bit_mask;
                             dst_page[pos + col_offset..pos + col_offset + $width]
-                                .copy_from_slice(&v.to_ne_bytes());
+                                .copy_from_slice(&v.to_le_bytes());
                             pos += row_width;
                         }
                     }
@@ -461,7 +351,7 @@ fn pack_flat_into_page(
                         for &r in *rows {
                             dst_page[pos + bit_byte] |= bit_mask;
                             dst_page[pos + col_offset..pos + col_offset + $width]
-                                .copy_from_slice(&s[r].to_ne_bytes());
+                                .copy_from_slice(&s[r].to_le_bytes());
                             pos += row_width;
                         }
                     }
@@ -470,7 +360,7 @@ fn pack_flat_into_page(
                         for_each_src_row!(|_k, r| {
                             dst_page[pos + bit_byte] |= bit_mask;
                             dst_page[pos + col_offset..pos + col_offset + $width]
-                                .copy_from_slice(&s[idxs[r] as usize].to_ne_bytes());
+                                .copy_from_slice(&s[idxs[r] as usize].to_le_bytes());
                             pos += row_width;
                         });
                     }
@@ -491,7 +381,7 @@ fn pack_flat_into_page(
                     }
                     dst_page[pos + bit_byte] |= bit_mask;
                     dst_page[pos + col_offset..pos + col_offset + $width]
-                        .copy_from_slice(&s[vi].to_ne_bytes());
+                        .copy_from_slice(&s[vi].to_le_bytes());
                     pos += row_width;
                 });
             }
@@ -508,10 +398,7 @@ fn pack_flat_into_page(
                     if sv_map.identity {
                         for_each_src_row!(|_k, r| {
                             dst_page[pos + bit_byte] |= bit_mask;
-                            write_string_view(
-                                &mut dst_page[pos + col_offset..pos + col_offset + 16],
-                                $extract(vslice[r]),
-                            );
+                            write_string_view_at(dst_page, pos + col_offset, $extract(vslice[r]));
                             pos += row_width;
                         });
                     } else {
@@ -523,10 +410,7 @@ fn pack_flat_into_page(
                                 view.set_buf_idx(mapping[id as usize]);
                             }
                             dst_page[pos + bit_byte] |= bit_mask;
-                            write_string_view(
-                                &mut dst_page[pos + col_offset..pos + col_offset + 16],
-                                view,
-                            );
+                            write_string_view_at(dst_page, pos + col_offset, view);
                             pos += row_width;
                         });
                     }
@@ -551,10 +435,7 @@ fn pack_flat_into_page(
                             view.set_buf_idx(mapping[id as usize]);
                         }
                         dst_page[pos + bit_byte] |= bit_mask;
-                        write_string_view(
-                            &mut dst_page[pos + col_offset..pos + col_offset + 16],
-                            view,
-                        );
+                        write_string_view_at(dst_page, pos + col_offset, view);
                         pos += row_width;
                     });
                 }
@@ -572,20 +453,17 @@ fn pack_flat_into_page(
                         continue;
                     }
                     let src_view: StringView = $extract(vslice[vi]);
-                    let mut dst_view = if src_view.is_inline() {
+                    let dst_view = if src_view.is_inline() {
                         src_view
                     } else {
-                        var_heap.push_view(src_view.as_bytes(bufs), VAR_HEAP_PAGE_BYTES)?
+                        var_heap.push_tagged_view(
+                            src_view.as_bytes(bufs),
+                            VAR_HEAP_PAGE_BYTES,
+                            tag_mask,
+                        )?
                     };
-                    if tag_local_var && !dst_view.is_inline() {
-                        let (id, _) = dst_view.out_of_line_loc();
-                        dst_view.set_buf_idx(id | LOCAL_VAR_BUF_FLAG);
-                    }
                     dst_page[pos + bit_byte] |= bit_mask;
-                    write_string_view(
-                        &mut dst_page[pos + col_offset..pos + col_offset + 16],
-                        dst_view,
-                    );
+                    write_string_view_at(dst_page, pos + col_offset, dst_view);
                     pos += row_width;
                 });
             }
@@ -672,15 +550,10 @@ fn pack_flat_into_page(
                     pos += row_width;
                     continue;
                 }
-                let (buf_idx, off, len) = variant_heap
+                let loc = variant_heap
                     .push_bytes(sslice[vi].as_bytes(arena_bytes), VAR_HEAP_PAGE_BYTES)?;
                 dst_page[pos + bit_byte] |= bit_mask;
-                dst_page[pos + col_offset..pos + col_offset + 4]
-                    .copy_from_slice(&buf_idx.to_ne_bytes());
-                dst_page[pos + col_offset + 4..pos + col_offset + 8]
-                    .copy_from_slice(&off.to_ne_bytes());
-                dst_page[pos + col_offset + 8..pos + col_offset + 12]
-                    .copy_from_slice(&len.to_ne_bytes());
+                write_variant_ref(dst_page, pos + col_offset, loc);
                 pos += row_width;
             });
         }
@@ -729,27 +602,24 @@ pub(crate) fn rebase_local_page_heaps(
     } else {
         Vec::new()
     };
-    let rw = layout.row_width;
+    let rw = layout.geom.row_width;
     for page in pages {
-        let rows = page.len() / rw;
-        for r in 0..rows {
-            let slot = &mut page[r * rw..(r + 1) * rw];
+        for slot in page.chunks_exact_mut(rw) {
             for &(col, off) in &var_cols {
                 if is_valid_bit(slot, col) {
-                    let mut view = read_string_view(&slot[off..off + 16]);
+                    let mut view = read_string_view_at(slot, off);
                     if !view.is_inline() {
                         let (buf_idx, _) = view.out_of_line_loc();
                         if (buf_idx & LOCAL_VAR_BUF_FLAG) != 0 {
                             view.set_buf_idx((buf_idx & !LOCAL_VAR_BUF_FLAG) + var_base);
-                            write_string_view(&mut slot[off..off + 16], view);
+                            write_string_view_at(slot, off, view);
                         }
                     }
                 }
             }
             for &(col, off) in &variant_cols {
                 if is_valid_bit(slot, col) {
-                    let buf_idx = u32::from_ne_bytes(slot[off..off + 4].try_into().unwrap());
-                    slot[off..off + 4].copy_from_slice(&(buf_idx + variant_base).to_ne_bytes());
+                    rebase_variant_ref(slot, off, variant_base);
                 }
             }
         }
