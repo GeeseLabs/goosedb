@@ -315,4 +315,257 @@ mod tests {
             assert_eq!(empty_dom.complement(), all_lex);
         }
     }
+
+    #[test]
+    fn from_predicate_unwraps_lossless_widening_integer_casts() {
+        let day = Field::nullable("day", DataType::Int32).with_id(ColumnId(1));
+        let small = Field::nullable("small", DataType::Int16).with_id(ColumnId(2));
+        let unsigned = Field::non_null("unsigned", DataType::UInt32).with_id(ColumnId(3));
+        let big = Field::nullable("big", DataType::Int64).with_id(ColumnId(4));
+        let schema = Schema::new(vec![day.clone(), small.clone(), unsigned.clone(), big]);
+        let index = properties::SchemaSlotIndex::new(&schema);
+
+        let i32_closed = |lo: i32, hi: i32| {
+            domain(
+                DataType::Int32,
+                vec![ValueRange::closed(ScalarValue::Int32(lo), ScalarValue::Int32(hi)).unwrap()],
+            )
+        };
+
+        // Unbound and bound CAST(day AS Int64) BETWEEN 58 AND 73 resolve to exact Int32 [58, 73].
+        for day_expr in [col("day"), col_ref(&day)] {
+            let widened = Expr::Cast {
+                expr: Box::new(day_expr),
+                data_type: DataType::Int64,
+            };
+            let between = Expr::Between {
+                expr: Box::new(widened.clone()),
+                low: Box::new(lit(58_i64)),
+                high: Box::new(lit(73_i64)),
+                negated: false,
+            };
+            let expected = i32_closed(58, 73);
+            assert_eq!(
+                ProvenDomain::from_predicate(&between, &schema),
+                Some((0, expected.clone()))
+            );
+            assert_eq!(
+                ProvenDomain::from_predicate_with_index(&between, &index),
+                Some((0, expected.clone()))
+            );
+
+            // Flipped comparison (`73 >= CAST(day AS Int64)`) and conjunction (`>= 58 AND <= 73`).
+            let conj = widened
+                .clone()
+                .gte(lit(58_i64))
+                .and(lit(73_i64).gte(widened.clone()));
+            assert_eq!(
+                ProvenDomain::from_predicate(&conj, &schema),
+                Some((0, expected))
+            );
+
+            // NOT BETWEEN excludes [58, 73] AND excludes NULL.
+            let not_between = Expr::Between {
+                expr: Box::new(widened.clone()),
+                low: Box::new(lit(58_i64)),
+                high: Box::new(lit(73_i64)),
+                negated: true,
+            };
+            let (_, neg_dom) = ProvenDomain::from_predicate(&not_between, &schema).unwrap();
+            assert!(!neg_dom.may_be_null());
+            assert_eq!(
+                neg_dom,
+                i32_closed(i32::MIN, 57).union(&i32_closed(74, i32::MAX))
+            );
+
+            // IN list, NOT IN with NULL, IS NULL, and IS NOT NULL preserve 3VL semantics.
+            let in_list = Expr::InList {
+                expr: Box::new(widened.clone()),
+                list: vec![lit(10_i64), lit(12_i64)],
+                negated: false,
+            };
+            assert_eq!(
+                ProvenDomain::from_predicate(&in_list, &schema),
+                Some((
+                    0,
+                    point(ScalarValue::Int32(10)).union(&point(ScalarValue::Int32(12)))
+                ))
+            );
+            let not_in_with_null = Expr::InList {
+                expr: Box::new(widened.clone()),
+                list: vec![
+                    lit(10_i64),
+                    Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                ],
+                negated: true,
+            };
+            assert_eq!(
+                ProvenDomain::from_predicate(&not_in_with_null, &schema),
+                Some((0, ProvenDomain::empty(DataType::Int32)))
+            );
+            assert_eq!(
+                ProvenDomain::from_predicate(&is_null(widened.clone()), &schema),
+                Some((0, ProvenDomain::null_only(DataType::Int32)))
+            );
+            assert_eq!(
+                ProvenDomain::from_predicate(&is_not_null(widened), &schema),
+                Some((0, ProvenDomain::null_only(DataType::Int32).complement()))
+            );
+        }
+
+        // Nested lossless widening chain (Int16 -> Int32 -> Int64) and unsigned -> wider signed
+        // (UInt32 -> Int64).
+        let nested = Expr::Cast {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(col_ref(&small)),
+                data_type: DataType::Int32,
+            }),
+            data_type: DataType::Int64,
+        };
+        assert_eq!(
+            ProvenDomain::from_predicate(&nested.eq(lit(42_i64)), &schema),
+            Some((1, point(ScalarValue::Int16(42))))
+        );
+        let u32_to_i64 = Expr::Cast {
+            expr: Box::new(col_ref(&unsigned)),
+            data_type: DataType::Int64,
+        };
+        assert_eq!(
+            ProvenDomain::from_predicate(&u32_to_i64.clone().eq(lit(100_i64)), &schema),
+            Some((2, point(ScalarValue::UInt32(100))))
+        );
+
+        // Negative cases: out-of-range literals, narrowing casts, signedness-losing casts,
+        // float casts, TryCast, and column-to-column comparisons must fail closed (`None`).
+        for rejected in [
+            // Out-of-range Int64 literal for Int32 / UInt32
+            Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }
+            .lt(lit(i64::from(i32::MAX) + 1)),
+            Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }
+            .eq(lit(i64::from(i32::MIN) - 1)),
+            u32_to_i64.eq(lit(-1_i64)),
+            Expr::InList {
+                expr: Box::new(Expr::Cast {
+                    expr: Box::new(col_ref(&small)),
+                    data_type: DataType::Int64,
+                }),
+                list: vec![lit(1_i64), lit(100_000_i64)],
+                negated: false,
+            },
+            // Narrowing Int64 -> Int32
+            Expr::Cast {
+                expr: Box::new(col("big")),
+                data_type: DataType::Int32,
+            }
+            .eq(lit(10_i32)),
+            // Signed -> Unsigned (Int32 -> UInt64) and same-width Unsigned -> Signed (UInt32 ->
+            // Int32)
+            Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::UInt64,
+            }
+            .eq(Expr::Literal(ScalarValue::UInt64(10))),
+            Expr::Cast {
+                expr: Box::new(col_ref(&unsigned)),
+                data_type: DataType::Int32,
+            }
+            .eq(lit(10_i32)),
+            // Non-integer target (Int32 -> Float64) and TryCast
+            Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Float64,
+            }
+            .eq(lit(10.0_f64)),
+            Expr::TryCast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }
+            .eq(lit(10_i64)),
+            // Column-to-column comparison
+            Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }
+            .eq(col("big")),
+        ] {
+            assert_eq!(
+                ProvenDomain::from_predicate(&rejected, &schema),
+                None,
+                "expected None for {rejected:?}"
+            );
+        }
+
+        // Scan range selectivity and closed-range merging use exact Int32 bounds under widening
+        // Cast rather than falling back to default 0.15 selectivity.
+        struct DayStats;
+        impl StatisticsProvider for DayStats {
+            fn table_stats(&self, _: &str) -> Option<TableStatistics> {
+                Some(TableStatistics {
+                    num_rows: Some(stats::Estimate::Exact {
+                        value: 32_768,
+                        source: stats::Provenance::ParquetFooter,
+                    }),
+                    total_byte_size: None,
+                })
+            }
+            fn column_stats(&self, _: &str, col: &str) -> Option<ColumnStatistics> {
+                (col == "day").then_some(ColumnStatistics {
+                    min_value: Some(ScalarValue::Int32(0)),
+                    max_value: Some(ScalarValue::Int32(255)),
+                    null_count: Some(0),
+                    nan_count: None,
+                    distinct_count: None,
+                })
+            }
+        }
+
+        let spec = TableScanSpec::new("facts", Schema::new(vec![day.clone()]));
+        let filter = Expr::Between {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }),
+            low: Box::new(lit(58_i64)),
+            high: Box::new(lit(73_i64)),
+            negated: false,
+        };
+        let card = stats::scan_cardinality(
+            &spec,
+            std::slice::from_ref(&filter),
+            Some(&DayStats),
+            None,
+            None,
+        )
+        .unwrap()
+        .cardinality();
+        assert!(
+            (card.est_rows - 2_048.0).abs() < 1e-6,
+            "expected 16/256 * 32768 = 2048 rows, got {}",
+            card.est_rows
+        );
+        let overlap = Expr::Between {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(col_ref(&day)),
+                data_type: DataType::Int64,
+            }),
+            low: Box::new(lit(70_i64)),
+            high: Box::new(lit(80_i64)),
+            negated: false,
+        };
+        assert_eq!(
+            stats::merge_closed_ranges(&filter, &overlap, &spec.schema),
+            Some(Expr::Between {
+                expr: Box::new(col_ref(&day)),
+                low: Box::new(Expr::Literal(ScalarValue::Int32(58))),
+                high: Box::new(Expr::Literal(ScalarValue::Int32(80))),
+                negated: false,
+            })
+        );
+    }
 }
