@@ -73,7 +73,6 @@ pub use sink::SinkRuntime;
 pub use sink::WireChunkCompression;
 pub use sink::WireColumnCodec;
 pub use sink::WireColumnEncoding;
-pub use spill::PrefetchLimit;
 pub use spill::SpillFileReader;
 pub use spill::SpillFileWriter;
 pub use spill::SpillRuntime;

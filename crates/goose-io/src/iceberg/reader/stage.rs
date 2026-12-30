@@ -275,7 +275,14 @@ impl IcebergTableSource {
         &self,
         filters: &[Expr],
     ) -> exn::Result<Option<Vec<u8>>, IoError> {
-        self.prefetch_staged_manifests_and_footers(filters, false, true, false, None)?;
+        self.prefetch_staged_manifests_and_footers(
+            filters,
+            false,
+            true,
+            false,
+            None,
+            &self.object_store_opts,
+        )?;
         let (surviving_manifests, mut stats) = self.prune_data_manifests(filters, false, None)?;
         let PrunedManifestScan {
             surviving: surviving_data,

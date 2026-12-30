@@ -690,13 +690,22 @@ impl ParquetTableSource {
     }
 
     pub(crate) fn prefetch_lazy_files(&self, indices: &[usize]) -> exn::Result<(), IoError> {
-        self.prefetch_lazy_files_with(indices, &uninterrupted)
+        self.prefetch_lazy_files_with_opts(indices, &self.object_store_opts, &uninterrupted)
     }
 
     /// Loads deferred footers, polling `interrupt` for every file and while decoding it.
     pub(crate) fn prefetch_lazy_files_with(
         &self,
         indices: &[usize],
+        interrupt: Interrupt<'_>,
+    ) -> exn::Result<(), IoError> {
+        self.prefetch_lazy_files_with_opts(indices, &self.object_store_opts, interrupt)
+    }
+
+    pub(crate) fn prefetch_lazy_files_with_opts(
+        &self,
+        indices: &[usize],
+        scan_opts: &ObjectStoreScanOptions,
         interrupt: Interrupt<'_>,
     ) -> exn::Result<(), IoError> {
         let ParquetFiles::Lazy(lazy_files) = &self.files else {
@@ -723,7 +732,7 @@ impl ParquetTableSource {
                 &self.io,
                 store,
                 entries,
-                &self.object_store_opts,
+                scan_opts,
                 false,
                 Some(&self.physical_schema),
                 interrupt,
@@ -897,16 +906,13 @@ impl ParquetTableSource {
 
     pub(crate) fn plan_filtered_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let mut tests = Vec::new();
         let mut expanded = None;
-        for expr in filters
+        for expr in req
+            .filters
             .iter()
             .cloned()
             .flat_map(goose_ir::split_conjunction)
@@ -915,7 +921,8 @@ impl ParquetTableSource {
                 && !pred.is_early()
             {
                 let cols = expanded.get_or_insert_with(|| {
-                    projection.map_or_else(|| (0..self.schema().len()).collect(), <[usize]>::to_vec)
+                    req.projection
+                        .map_or_else(|| (0..self.schema().len()).collect(), <[usize]>::to_vec)
                 });
                 let pos = cols.iter().position(|c| *c == idx).unwrap_or_else(|| {
                     cols.push(idx);
@@ -924,16 +931,13 @@ impl ParquetTableSource {
                 tests.push((pos, pred));
             }
         }
-        let (mut morsels, stats) = self.plan_files(
-            expanded.as_deref().or(projection),
-            filters,
-            runtime,
-            morsel_size,
-            drivers,
-            owned,
-        )?;
+        let plan_req = goose_vector::ScanPlanRequest {
+            projection: expanded.as_deref().or(req.projection),
+            ..req
+        };
+        let (mut morsels, stats) = self.plan_files(plan_req, owned)?;
         if !tests.is_empty() {
-            let output = match projection {
+            let output = match req.projection {
                 Some(cols) => self.schema.project(cols).map_err(IoError::from)?,
                 None => self.schema().clone(),
             };

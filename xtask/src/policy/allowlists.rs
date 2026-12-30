@@ -529,7 +529,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-vector/src/scan_budget.rs", 1),
     ("crates/goose-vector/src/scan_budget/cpu.rs", 2),
     ("crates/goose-vector/src/serialize.rs", 1),
-    ("crates/goose-vector/src/source/spill.rs", 1),
     ("crates/goose-vector/src/vector.rs", 1),
 ];
 

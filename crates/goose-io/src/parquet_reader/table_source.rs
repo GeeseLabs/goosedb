@@ -497,17 +497,9 @@ impl TableSource for ParquetTableSource {
         &self,
         req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let drivers = req.drivers.unwrap_or(usize::MAX);
         let tests = self.partition_tests(req.filters, req.runtime_filters);
         if tests.is_empty() {
-            return self.plan_filtered_files(
-                req.projection,
-                req.filters,
-                req.runtime_filters,
-                req.morsel_size,
-                drivers,
-                None,
-            );
+            return self.plan_filtered_files(req, None);
         }
         // Select files before the lazy planner issues footer reads. Passing a file
         // mask transfers accounting for omitted files to this caller.
@@ -516,14 +508,7 @@ impl TableSource for ParquetTableSource {
         for i in 0..count {
             keep.push(!self.partition_rejected(i, &tests)?);
         }
-        let (morsels, mut stats) = self.plan_filtered_files(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.morsel_size,
-            drivers,
-            Some(&keep),
-        )?;
+        let (morsels, mut stats) = self.plan_filtered_files(req, Some(&keep))?;
         let skipped = self.pre_pruned_files + keep.iter().filter(|&&v| !v).count();
         stats.total_files += skipped;
         stats.pruned_files += skipped;
@@ -596,14 +581,7 @@ impl TableSource for ParquetTableSource {
                 owned[idx] = own;
             }
         }
-        let (morsels, mut stats) = self.plan_filtered_files(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.morsel_size,
-            req.drivers.unwrap_or(usize::MAX),
-            Some(&owned),
-        )?;
+        let (morsels, mut stats) = self.plan_filtered_files(req, Some(&owned))?;
         stats.total_files += local_skipped;
         stats.pruned_files += local_skipped;
         // The owner of the first listed file also reports the files pruned before listing.

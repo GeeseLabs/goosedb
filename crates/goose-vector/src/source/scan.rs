@@ -446,6 +446,7 @@ pub struct ScanPlanRequest<'a> {
     pub runtime_filters: &'a [RuntimeFilter],
     pub morsel_size: usize,
     pub drivers: Option<usize>,
+    pub prefetch_limit: Option<usize>,
 }
 
 impl<'a> ScanPlanRequest<'a> {
@@ -460,6 +461,7 @@ impl<'a> ScanPlanRequest<'a> {
             runtime_filters: &[],
             morsel_size,
             drivers: None,
+            prefetch_limit: None,
         }
     }
 
@@ -470,6 +472,11 @@ impl<'a> ScanPlanRequest<'a> {
 
     pub const fn with_drivers(mut self, drivers: usize) -> Self {
         self.drivers = Some(drivers);
+        self
+    }
+
+    pub const fn with_prefetch_limit(mut self, prefetch_limit: Option<usize>) -> Self {
+        self.prefetch_limit = prefetch_limit;
         self
     }
 

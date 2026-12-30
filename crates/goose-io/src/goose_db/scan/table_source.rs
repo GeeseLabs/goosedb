@@ -314,13 +314,7 @@ impl TableSource for GooseTableSource {
         &self,
         req: goose_vector::ScanPlanRequest<'_>,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_owned_stripes(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.drivers.unwrap_or(1),
-            None,
-        )
+        self.plan_owned_stripes(req, None)
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {
@@ -385,13 +379,7 @@ impl TableSource for GooseTableSource {
         for (&s_idx, &own) in listed.iter().zip(&owners) {
             owned[s_idx] = own;
         }
-        let (morsels, mut stats) = self.plan_owned_stripes(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.drivers.unwrap_or(1),
-            Some(&owned),
-        )?;
+        let (morsels, mut stats) = self.plan_owned_stripes(req, Some(&owned))?;
         // The owner of the first listed stripe also reports the stripes pruned before listing.
         if owners[0] {
             let unlisted = self.pre_pruned + (num_stripes - listed.len());

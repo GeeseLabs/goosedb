@@ -62,6 +62,7 @@ pub(crate) struct GooseScanPlanInput<'a> {
     pub(crate) filters: &'a [Expr],
     pub(crate) runtime_filters: &'a [RuntimeFilter],
     pub(crate) drivers: usize,
+    pub(crate) prefetch_limit: Option<usize>,
 }
 
 /// Shared per-scan planning accumulators and stripe skip predicate.
@@ -292,19 +293,17 @@ impl GooseTableSource {
     /// is given, and serves their remote prefetch plans from one hub.
     pub(crate) fn plan_owned_stripes(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
         owned: Option<&[bool]>,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let mut prefetch_plans = Vec::new();
         let (planned, stats) = self.plan_stripes(
             GooseScanPlanInput {
-                projection,
-                filters,
-                runtime_filters,
-                drivers,
+                projection: req.projection,
+                filters: req.filters,
+                runtime_filters: req.runtime_filters,
+                drivers: req.drivers.unwrap_or(1),
+                prefetch_limit: req.prefetch_limit,
             },
             StripePlanContext {
                 filter_feedback: None,
@@ -313,11 +312,12 @@ impl GooseTableSource {
             },
             owned,
         )?;
+        let scan_opts = self.scan_options.with_prefetch_limit(req.prefetch_limit);
         let hub = self.files.first().and_then(|f| match &f.reader {
             LocationReader::Remote(store) if !prefetch_plans.is_empty() => {
                 Some(MorselPrefetchHub::new_deferred(
                     Arc::clone(store),
-                    self.scan_options.clone(),
+                    scan_opts.clone(),
                     prefetch_plans,
                 ))
             }
@@ -351,6 +351,7 @@ impl GooseTableSource {
             filters,
             runtime_filters,
             drivers,
+            prefetch_limit,
         } = input;
         let StripePlanContext {
             filter_feedback,
@@ -644,22 +645,21 @@ impl GooseTableSource {
                 Arc::clone,
             )
         });
+        let scan_opts = self.scan_options.with_prefetch_limit(prefetch_limit);
         let source_ctxs: Vec<Arc<GooseMorselSourceCtx>> = self
             .files
             .iter()
             .map(|f| {
                 Arc::new(GooseMorselSourceCtx {
                     reader: f.reader.clone(),
-                    scan_options: self.scan_options.clone(),
+                    scan_options: scan_opts.clone(),
                     scan_metrics: Arc::clone(&self.scan_metrics),
                     scratch_pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 })
             })
             .collect();
         let memory = goose_vector::ContainerMemory::current_for_host(&self.host);
-        let max_col_prefetch_bytes = self
-            .scan_options
-            .effective_max_prefetch_bytes(memory.as_ref());
+        let max_col_prefetch_bytes = scan_opts.effective_max_prefetch_bytes(memory.as_ref());
 
         for s in surviving {
             let opened = &self.files[s.file_idx];

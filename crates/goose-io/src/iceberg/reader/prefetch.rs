@@ -35,6 +35,7 @@ use crate::parquet_reader::metadata::RawParquetFooter;
 use crate::parquet_reader::metadata::decode_parquet_footer_metadata;
 use crate::parquet_reader::metadata::fetch_parquet_footer_bytes;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 
 impl IcebergTableSource {
     /// Runs zero-barrier staged async fetch + parallel CPU decoding across
@@ -51,6 +52,7 @@ impl IcebergTableSource {
         include_delete_manifests: bool,
         include_footers: bool,
         owned: Option<&HashSet<String>>,
+        scan_opts: &ObjectStoreScanOptions,
     ) -> exn::Result<Vec<Arc<GooseDataFile>>, IoError> {
         if has_empty_rf {
             return Ok(Vec::new());
@@ -149,9 +151,9 @@ impl IcebergTableSource {
         }
 
         if let Some(ref store) = self.store {
-            let width = match self.object_store_opts.mode {
+            let width = match scan_opts.mode {
                 ObjectStoreScanMode::NaiveSerial => 1,
-                _ => self.object_store_opts.io_concurrency.max(1),
+                _ => scan_opts.io_concurrency.max(1),
             };
             if width <= 1 {
                 return Ok(goose_files.into_inner());
@@ -228,9 +230,7 @@ impl IcebergTableSource {
             }
 
             let memory = goose_vector::ContainerMemory::current();
-            let capacity = self
-                .object_store_opts
-                .effective_max_prefetch_bytes(memory.as_ref());
+            let capacity = scan_opts.effective_max_prefetch_bytes(memory.as_ref());
             let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
             let io = Arc::clone(&self.io);
 

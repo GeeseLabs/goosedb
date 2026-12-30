@@ -321,11 +321,16 @@ impl IcebergDiffTableSource {
 
     fn plan_diff_scan(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let projection = req.projection;
+        let filters = req.filters;
+        let runtime_filters = req.runtime_filters;
+        let morsel_size = req.morsel_size;
+        let scan_opts = self
+            .to_source
+            .object_store_opts
+            .with_prefetch_limit(req.prefetch_limit);
         let mut stats = ScanPlanStats::default();
         if self.tasks.is_empty()
             || runtime_filters
@@ -373,6 +378,7 @@ impl IcebergDiffTableSource {
                         filters,
                         runtime_filters,
                         rf_arc: &rf_arc,
+                        prefetch_limit: req.prefetch_limit,
                     },
                     crate::iceberg::reader::goose_file::GooseDiffFileInput {
                         resolved_key: &resolved_key,
@@ -455,7 +461,7 @@ impl IcebergDiffTableSource {
                         file_metadata: Arc::clone(&footer.metadata),
                         file_len: footer.file_len,
                         store: Arc::clone(store),
-                        opts: self.to_source.object_store_opts.clone(),
+                        opts: scan_opts.clone(),
                         prefetch_ticket: None,
                     })
                 }),
@@ -508,10 +514,7 @@ impl IcebergDiffTableSource {
             }
         }
 
-        let goose_morsels = goose_planner.finish(
-            self.to_source.store.as_ref(),
-            &self.to_source.object_store_opts,
-        )?;
+        let goose_morsels = goose_planner.finish(self.to_source.store.as_ref(), &scan_opts)?;
         parquet_morsels.extend(goose_morsels);
         Ok((parquet_morsels, stats))
     }
@@ -724,12 +727,7 @@ impl TableSource for IcebergDiffTableSource {
         &self,
         req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_diff_scan(
-            req.projection,
-            req.filters,
-            req.runtime_filters,
-            req.morsel_size,
-        )
+        self.plan_diff_scan(req)
     }
 
     fn read_morsel(
