@@ -556,6 +556,7 @@ impl SessionContext {
                 .cloned()
                 .unwrap_or_default(),
         };
+        runtime.set_current_user(self.runtime.current_user().map(str::to_owned));
         let binding = Binding {
             spec,
             posture,

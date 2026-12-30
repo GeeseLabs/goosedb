@@ -140,10 +140,12 @@ All temporal types store UTC instants or calendar days and support compound inte
 | `BASE64_DECODE(s)` / `TRY_BASE64_DECODE(s)` | `Binary` | Decodes Base64 text (`TRY_BASE64_DECODE` returns `NULL` on malformed input). |
 | `UUID()` / `UUID_V7()` | `Utf8` | Per-row RFC 9562 v4 random or v7 time-ordered UUID text. |
 | `TYPEOF(expr)` | `Utf8` | Bound SQL type name of `expr`. |
-| `CURRENT_DATABASE()` | `Utf8` | Active session catalog name (`'memory'` when unqualified). |
+| `CURRENT_DATABASE()` / `CURRENT_CATALOG` | `Utf8` | Active session catalog name (`'memory'` when unqualified). |
 | `CURRENT_SCHEMA` / `CURRENT_SCHEMA()` | `Utf8` | Active session schema/namespace name (`'default'` when unqualified). |
 | `CURRENT_SCHEMAS(include_implicit)` | `Variant` | `Variant` string array of active search-path schemas (prepends `'pg_catalog'` when `include_implicit` is `TRUE`). |
 | `CURRENT_SETTING(name[, missing_ok])` | `Utf8` | Effective session or compatibility setting value (`NULL` when unknown and `missing_ok` is `TRUE`). |
+| `CURRENT_USER` / `SESSION_USER` / `USER` | `Utf8` | Active session user name. |
+| `VERSION()` | `Utf8` | Server compatibility version banner. |
 | `GROUPING(c1, ...)` | `Int64` | Bitmask (`1..=63` columns) identifying super-aggregate rows in `ROLLUP` / `CUBE` / `GROUPING SETS`. |
 
 ## Array, Map & Variant

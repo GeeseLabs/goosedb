@@ -434,6 +434,16 @@ impl JobManager {
                     namespace: ns,
                 });
             }
+            let effective_user = req
+                .session_user
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    let subj = control.principal.subject.as_str();
+                    (!subj.is_empty()).then_some(subj)
+                })
+                .map(str::to_owned);
+            session.set_current_user(effective_user);
             session.set_write_origin(req.write_origin.clone());
             session.set_commit_idempotency_key(
                 req.idempotency_key
