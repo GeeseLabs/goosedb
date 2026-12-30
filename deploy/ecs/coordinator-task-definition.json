@@ -89,6 +89,10 @@
       ],
       "environment": [
         {
+          "name": "GOOSE_ADVERTISE_HOST",
+          "value": "goose-coordinator.goose.local"
+        },
+        {
           "name": "GOOSE_LOG_LEVEL",
           "value": "info"
         }

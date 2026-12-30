@@ -18,7 +18,9 @@ kind: Deployment
 metadata:
   name: {{ $name }}-worker
 spec:
-  {{- if not .Values.keda.enabled }}
+  {{- if eq (int .Values.coordinator.replicas) 0 }}
+  replicas: 0
+  {{- else if not .Values.keda.enabled }}
   replicas: {{ .Values.worker.replicas }}
   {{- end }}
   selector:

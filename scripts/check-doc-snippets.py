@@ -51,7 +51,7 @@ MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 # Blog posts under docs/blog/ and docs/zh/blog/ are historical write-ups and exempt
 # from prose deprecation checks (though TOML blocks and links are still checked).
 FORBIDDEN_LIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bgoose\s+sql\s+--perf\s+--export\b"), "nonexistent flag `goose sql --perf --export`; use `goose perf` + `goose perf export`"),
+    (re.compile(r"\bgoose\s+sql\s+--perf\s+--export\b"), "nonexistent flag `goose sql --perf --export`; use `goose sql --perf --perf-out <PATH>`"),
     (re.compile(r"\bgoose:local\b"), "unpublished image tag `goose:local`; use `ghcr.io/geeselabs/goosedb:<tag>`"),
     (re.compile(r"play\.goosedb\.org/query\b"), "deprecated playground URL `/query`; use `https://play.goosedb.org/api/v1/query`"),
     (re.compile(r"\bSET\s+timezone\s*=", re.IGNORECASE), "unsupported `SET timezone =` session setting"),

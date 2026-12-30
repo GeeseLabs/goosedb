@@ -71,7 +71,8 @@ The worker checks the coordinator's `/readyz` endpoint from inside its Pod befor
 The Kubernetes manifests mount `ConfigMap/goose-workspace` (`Goosefile`) at `/etc/goose/Goosefile` passed via `--workspace /etc/goose/Goosefile`, mount `Secret/goose-auth` (`0400`) with isolated `token` and `cluster-token` keys, enforce Pod Security Standards (`restricted`: non-root UID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `RuntimeDefault` seccomp), use `strategy: type: Recreate` on `goose-coordinator` so `--state-uri` object-store leases are never preempted by a surging pod during rollouts, configure `preStop` drains (`terminationGracePeriodSeconds: 40`), let workers inherit container cgroup CPU/memory limits automatically, and isolate worker RPC port `9001` via `networkpolicy.yaml`:
 
 ```sh
-# Quick local Docker run using a published release tag (default CMD fails closed without auth)
+# The image defaults to 127.0.0.1:8080 inside the container.
+# To publish the port locally, bind all container interfaces with client auth.
 export GOOSE_VERSION=v1.0.0-rc1
 docker run --rm -p 127.0.0.1:8080:8080 "ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}" serve --http 0.0.0.0:8080 --dev-token
 
@@ -115,6 +116,8 @@ goose validates client credentials statelessly per request into a verified `Prin
 - **Compute-layer AuthZ & Quotas**: `JobRecord` binds `owner_subject` and `tenant_id`, `idempotency_key` namespaces by `(tenant_id, owner_subject, idempotency_key)`, `X-Goose-Tenant` overrides require `cluster:admin` (`403` otherwise), `PATCH /api/v1/workers/{id}` with `{"state":"draining"}` lets `cluster:admin` clients and the Web Console drain workers without touching cluster secrets, and `PrincipalQuota` clamps per-job `max_memory`, `max_timeout`, `max_scan`, and `max_concurrency` (`429 Too Many Requests`).
 - **Health & Console**: `/healthz`, `/readyz`, and `GET /` (Web Console shell) stay unauthenticated; on `401`, the Web Console opens a tab-scoped `sessionStorage` Bearer token unlock modal that verifies the credential before saving.
 
-Keep `svc/goose-coordinator` private. Terminate HTTPS at an Ingress or gateway in front of port `8080`, and restrict network access to the proxy-to-coordinator path and worker-to-worker / coordinator-to-worker RPC port `9001`.
+Keep `svc/goose-coordinator` private. Terminate HTTPS at an Ingress or gateway in front of port `8080`, and restrict worker RPC port `9001` to the coordinator and peer workers. Workers also connect directly to the coordinator Pod IP on TCP ports `1024–65535` for HTTP registration, scan credits and work leases.
+
+For a shared local warehouse, enable the volume, mount and `--grant rw:/warehouse` together in `worker.yaml`. Use `--grant r:/warehouse` with a read-only mount for read-only workers.
 
 For local warehouses or Parquet/Iceberg directories, mount a persistent volume at an explicit path (such as `/warehouse`) on the coordinator and any workers that scan it, and declare it via positional `<WAREHOUSE>` or `-w /etc/goose/Goosefile` (set `read_only = true` under `[catalogs.<name>]` and a read-only volume mount for read-only workloads). `goose serve` validates per-job `workspace` JSON under `WorkspacePosture::RemoteUntrusted`, confines runtime HTTP sessions to startup local roots (`--allow-local-paths` opens local paths only while preserving remote session SSRF and credential confinement), rejects `.env` / `credential_file` / `type = "aws_chain"` host credential sources (`400` `InvalidSql`), rejects `token_file`/`credential_path`, local catalog paths, operator-secret binding, and loopback/private/CGNAT/ULA/link-local/metadata URLs (`403` `AccessDenied`), and rejects cross-request `TEMP TABLE` DDL (`400` `InvalidSql`); avoid `--allow-local-paths` in production.

@@ -55,6 +55,9 @@ def main():
     process_ns = {pid: (after[pid][1] - before[pid][1]) * 1_000_000_000 // rate for pid in args.pid}
     profile = json.loads((args.capture / "profile.json").read_text())
     result = json.loads((args.capture / "result.json").read_text())
+    wall_ms = result.get("wall_ms")
+    if wall_ms is None:
+        wall_ms = profile["query_wall_ns"] / 1_000_000.0
     shuffle = profile.get("shuffle")
     counters = collections.Counter()
     if shuffle is not None:
@@ -66,7 +69,7 @@ def main():
     has_cpu = complete and not counters["unavailable_cpu_samples"]
     total = sum(process_ns.values())
     print(json.dumps({
-        "wall_ms": result["wall_ms"], "command_elapsed_ns": elapsed,
+        "wall_ms": wall_ms, "command_elapsed_ns": elapsed,
         "process_cpu_ns": process_ns, "clock_ticks_per_second": rate,
         "shuffle_profile_present": shuffle is not None, "complete": complete,
         "missing_workers": None if shuffle is None else shuffle["missing_workers"],
