@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 
-use goose_dataframe::SessionContext;
 use goose_exec::DistributedError;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::ProfileOperatorKind;
@@ -58,6 +57,7 @@ use goose_ir::SinkWriteMode;
 use goose_ir::col_typed;
 use goose_ir::lit;
 use goose_ir::runtime::SimClock;
+use goose_session::SessionContext;
 use goose_vector::QueryDeadline;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;

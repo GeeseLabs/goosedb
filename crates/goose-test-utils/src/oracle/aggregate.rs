@@ -14,13 +14,13 @@
 
 use std::collections::HashSet;
 
-use goose_dataframe::SessionContext;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilderExt;
+use goose_session::SessionContext;
 
 use super::compare_order_keys;
 use super::expr::eval_expr;

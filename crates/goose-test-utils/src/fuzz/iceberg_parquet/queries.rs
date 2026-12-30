@@ -21,7 +21,6 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::ParquetTableSource;
 use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
@@ -42,6 +41,7 @@ use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::runtime::SplitMix64;
 use goose_ir::scalar_fn;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::runtime_filter::RuntimeFilter;

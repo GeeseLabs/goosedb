@@ -42,8 +42,7 @@ exn = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
-goose-optimizer = { workspace = true }
-goose-sample = { workspace = true }
+goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }
@@ -64,6 +63,9 @@ goose-io = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
 ] }
+goose-optimizer = { workspace = true }
+goose-sample = { workspace = true }
+goose-session = { workspace = true, features = ["test-utils"] }
 goose-test-kit = { workspace = true }
 insta.workspace = true
 proptest = { workspace = true }

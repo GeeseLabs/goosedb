@@ -40,16 +40,16 @@ use crate::DataFrameError;
 use crate::context::same_columns;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedRemoteSources {
-    pub(crate) endpoint: String,
-    pub(crate) auth: Option<String>,
-    pub(crate) read_only_catalog: Option<String>,
+pub struct ResolvedRemoteSources {
+    pub endpoint: String,
+    pub auth: Option<String>,
+    pub read_only_catalog: Option<String>,
 }
 
 /// Classifies a statement's or view's referenced sources into either local execution (`Ok(None)`)
 /// or a single remote compute target (`Ok(Some(..))`), rejecting cross-target or local+remote
 /// mixes.
-pub(crate) fn resolve_remote_sources(
+pub fn resolve_remote_sources(
     spec: &WorkspaceSpec,
     sources: &[StatementSource],
     remote_views: &[RemoteView],

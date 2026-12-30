@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
@@ -34,6 +33,7 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
 use goose_ir::lit;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 use goose_vector::Vector;

@@ -42,11 +42,12 @@ use goose_ir::Schema;
 use goose_sql::ContextStatement;
 pub(in crate::context) use iceberg_target::IcebergTargetMode;
 pub(in crate::context) use iceberg_target::ResolvedIcebergTarget;
+pub use mounts::CatalogMetadata;
 pub(in crate::context) use mounts::MetadataScanKind;
 pub use mounts::MountedTable;
 pub use workspace::RemoteView;
-pub(crate) use workspace::ResolvedRemoteSources;
-pub(crate) use workspace::resolve_remote_sources;
+pub use workspace::ResolvedRemoteSources;
+pub use workspace::resolve_remote_sources;
 pub use workspace::workspace_limits;
 
 use super::SessionContext;
@@ -207,7 +208,7 @@ impl SessionContext {
         self
     }
 
-    pub(crate) fn install_database_mount(&mut self, mount: MountSpec) {
+    pub fn install_database_mount(&mut self, mount: MountSpec) {
         Arc::make_mut(&mut self.runtime).mounts.insert(mount);
     }
 

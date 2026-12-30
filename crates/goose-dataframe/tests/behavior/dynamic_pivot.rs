@@ -34,15 +34,13 @@ fn dynamic_pivot_explain_does_not_read_data() {
         table: goose_io::MemoryTableSource::new("counted", schema, vec![batch]),
         reads: 0.into(),
     });
-    let mut ctx = goose_dataframe::SessionContext::new();
+    let mut ctx = goose_session::SessionContext::new();
     ctx.register_table("counted", source.clone());
     for sql in [
         "EXPLAIN PIVOT counted ON n USING COUNT(*)",
         "EXPLAIN SELECT * FROM counted PIVOT(COUNT(*) FOR n IN (ANY))",
     ] {
-        let goose_dataframe::internal::SqlOutput::Explain(explain) =
-            ctx.fixture_output(sql).unwrap()
-        else {
+        let goose_session::SqlOutput::Explain(explain) = ctx.fixture_output(sql).unwrap() else {
             panic!("expected an explain plan")
         };
         assert!(explain.contains("pivot_value"), "{explain}");
@@ -52,7 +50,7 @@ fn dynamic_pivot_explain_does_not_read_data() {
 
 #[test]
 fn parameterized_pivot_uses_bound_label_as_column_name() {
-    let db = goose_dataframe::Database::from_context(goose_dataframe::SessionContext::new());
+    let db = goose_dataframe::Database::from_context(goose_session::SessionContext::new());
     let mut stream = db
         .query(
             "WITH t AS MATERIALIZED (SELECT $label AS k) PIVOT t ON k USING COUNT(*) LIMIT 1",

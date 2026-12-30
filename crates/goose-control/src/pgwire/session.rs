@@ -200,7 +200,7 @@ pub(super) struct Session<'a> {
     /// Authorization for the current request, dropped when the session becomes ready.
     plane: Option<ControlPlane>,
     /// Connection-level monotonic session sandbox (never relaxed by ROLLBACK/RESET/DISCARD).
-    sandbox: goose_dataframe::context::SessionSandbox,
+    sandbox: goose_session::context::SessionSandbox,
     /// Stateful `(catalog, schema)` selected via SQL `USE` in this PGWire session.
     session_use: Option<SessionNamespace>,
     pub(super) statements: HashMap<String, Prepared>,
@@ -218,7 +218,7 @@ impl<'a> Session<'a> {
             registration: shared.register(),
             transaction: TransactionState::Idle,
             plane: None,
-            sandbox: goose_dataframe::context::SessionSandbox::default(),
+            sandbox: goose_session::context::SessionSandbox::default(),
             session_use: None,
             statements: HashMap::new(),
             portals: HashMap::new(),
@@ -826,7 +826,7 @@ impl<'a> Session<'a> {
 
     fn freeze_persistent_settings_into(
         &self,
-        sandbox: &mut goose_dataframe::context::SessionSandbox,
+        sandbox: &mut goose_session::context::SessionSandbox,
     ) {
         sandbox.read_only |= self.client.settings.read_only;
         sandbox.timeout_ms = sandbox
@@ -928,7 +928,7 @@ impl<'a> Session<'a> {
         self.client.settings.clear_explicit("search_path");
     }
 
-    fn absorb_sandbox(&mut self, updated: goose_dataframe::context::SessionSandbox) {
+    fn absorb_sandbox(&mut self, updated: goose_session::context::SessionSandbox) {
         self.sandbox.merge(updated);
         if self.sandbox.locked {
             let mut frozen = self.sandbox;

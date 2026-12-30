@@ -33,7 +33,7 @@ flowchart LR
 
 ## Crates and why the boundaries are where they are
 
-The rule behind the split: **the engine core depends on no async runtimes and no external storage SDKs.** Pure data, parsing, and logical rewrite crates work in memory; host OS primitives live behind an explicit boundary in `goose-common`, and storage/object-store I/O sits at the edge in `goose-io` and is passed into the engine through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x policy` (run by `cargo x lint`) enforces exact dependency allowlists for all 24 workspace packages, shipping-crate feature hygiene, and zero dev-dependency cycles (`xtask/src/policy/`).
+The rule behind the split: **the engine core depends on no async runtimes and no external storage SDKs.** Pure data, parsing, and logical rewrite crates work in memory; host OS primitives live behind an explicit boundary in `goose-common`, and storage/object-store I/O sits at the edge in `goose-io` and is passed into the engine through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x policy` (run by `cargo x lint`) enforces exact dependency allowlists for all 25 workspace packages, shipping-crate feature hygiene, and zero dev-dependency cycles (`xtask/src/policy/`).
 
 **Core (no async runtimes or external storage SDKs):**
 
@@ -53,9 +53,10 @@ The rule behind the split: **the engine core depends on no async runtimes and no
 - **`goose-parquet`**: reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
 - **`goose-sample`**: bundled sample datasets and sample URI resolution.
 - **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON/Avro and the native `.goose` format; object stores through OpenDAL; the cache and spill runtime; credentials and authentication; the workspace file (`Goosefile`, with JSON Schema generation gated behind optional `workspace-schema`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, codecs, and `goose-sample`, but never the parser, planner, or executor.
-- **`goose-dataframe`**: the embeddable API: databases, sessions, streaming results and the C ABI (`goose.h`). It wires the core to `goose-io`. → [Embedding API](docs/architecture/embedding.md)
+- **`goose-session`**: shared SQL session, catalog runtime, DDL/DML/maintenance orchestration, and pull-based stream wiring connecting the zero-I/O engine core to `goose-io`. Both `goose-dataframe` and `goose-control` build directly on `goose-session`.
+- **`goose-dataframe`**: the embeddable API: `Database`, copy-on-write `Session`, `QueryStream`, allocator hooks, and the C11 ABI (`goose.h`). Built on `goose-session`. → [Embedding API](docs/architecture/embedding.md)
 - **`goosedb`**: thin public Rust facade re-exporting `goose-dataframe`.
-- **`goose-control`**: the coordinator service — HTTP job API, PGWire, worker WebSocket channels, cluster membership, metrics, and the web console. → [Coordinator service and CLI](docs/architecture/coordinator.md)
+- **`goose-control`**: the coordinator service — HTTP job API, PGWire, worker WebSocket channels, cluster membership, metrics, and the web console. Depends on `goose-session` directly (never on `goose-dataframe`). → [Coordinator service and CLI](docs/architecture/coordinator.md)
 - **`goose-cli`**: the single `goose` binary and its subcommands.
 
 **Testing and benchmarks:** → [Testing](docs/architecture/testing.md)

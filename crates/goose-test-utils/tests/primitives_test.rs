@@ -16,8 +16,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::test_utils::primitives::hash::hash_mix64;
@@ -53,6 +51,8 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;

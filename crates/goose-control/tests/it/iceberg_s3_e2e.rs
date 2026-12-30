@@ -19,13 +19,13 @@ use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::OptimizeOptions;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
+use goose_session::context::OptimizeOptions;
 use serde_json::json;
 
 use crate::common;

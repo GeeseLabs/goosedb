@@ -18,12 +18,12 @@
 
 use std::collections::HashSet;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 #[path = "common/rows.rs"]
 mod rows;

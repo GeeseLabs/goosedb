@@ -18,11 +18,11 @@ mod schema_provider;
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::SinkFormat;
 use goose_ir::display::ExplainNode;
+use goose_session::SessionContext;
 use goose_sql::ExplainOptions;
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
@@ -256,7 +256,7 @@ impl ControlPlane {
         state: &CatalogState,
         spec: &goose_sql::SampleLoadSpec,
         create_namespaces: bool,
-    ) -> exn::Result<Vec<goose_dataframe::internal::SampleLoadTable>, ControlError> {
+    ) -> exn::Result<Vec<goose_session::SampleLoadTable>, ControlError> {
         let mut provider = self.schema_provider(state, PivotDiscovery::Reject);
         provider.create_namespaces = create_namespaces;
         let tables = state

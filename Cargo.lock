@@ -1457,6 +1457,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-sample",
+ "goose-session",
  "goose-test-utils",
  "goose-vector",
  "parking_lot 0.13.0",
@@ -1480,6 +1481,7 @@ dependencies = [
  "goose-exec",
  "goose-io",
  "goose-ir",
+ "goose-session",
  "goose-vector",
  "libc",
  "log",
@@ -1521,6 +1523,7 @@ dependencies = [
  "goose-ir",
  "goose-optimizer",
  "goose-sample",
+ "goose-session",
  "goose-sql",
  "goose-test-utils",
  "goose-vector",
@@ -1546,6 +1549,7 @@ dependencies = [
  "goose-ir",
  "goose-optimizer",
  "goose-sample",
+ "goose-session",
  "goose-sql",
  "goose-test-kit",
  "goose-vector",
@@ -1788,6 +1792,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-session"
+version = "0.1.0"
+dependencies = [
+ "exn",
+ "goose-exec",
+ "goose-io",
+ "goose-ir",
+ "goose-optimizer",
+ "goose-sample",
+ "goose-sql",
+ "goose-vector",
+ "parking_lot 0.13.0",
+]
+
+[[package]]
 name = "goose-sql"
 version = "0.1.0"
 dependencies = [
@@ -1834,6 +1853,7 @@ dependencies = [
  "goose-ir",
  "goose-optimizer",
  "goose-sample",
+ "goose-session",
  "goose-sql",
  "goose-test-kit",
  "goose-test-utils",

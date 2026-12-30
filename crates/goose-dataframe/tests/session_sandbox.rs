@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_io::LocationPolicy;
 use goose_io::policy::LocationGrant;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn show_sandbox_map(
     ctx: &mut SessionContext,

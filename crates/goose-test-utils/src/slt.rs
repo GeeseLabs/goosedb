@@ -14,11 +14,11 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 use crate::TestUtilError;
 use crate::comparison::ColumnPolicy;

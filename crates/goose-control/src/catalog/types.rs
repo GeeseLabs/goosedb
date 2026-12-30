@@ -14,10 +14,10 @@
 
 //! Catalog metadata records and registration descriptors.
 
-pub use goose_dataframe::internal::format_ir_data_type as format_data_type;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
+pub use goose_session::context::format_ir_data_type as format_data_type;
 use goose_vector::source::TableStorage;
 use serde::Deserialize;
 use serde::Serialize;
@@ -257,11 +257,11 @@ impl TableRecord {
         name: String,
         namespace: String,
         mount: &goose_io::mounts::MountSpec,
-        resolved: goose_dataframe::context::MountedTable,
+        resolved: goose_session::context::MountedTable,
     ) -> Self {
         use goose_io::mounts::MountKind;
 
-        let goose_dataframe::context::MountedTable {
+        let goose_session::context::MountedTable {
             source,
             location,
             credentials,

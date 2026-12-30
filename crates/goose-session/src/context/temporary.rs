@@ -29,7 +29,7 @@ use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 
 impl SessionContext {
-    pub(crate) fn validate_memory_batch(
+    pub fn validate_memory_batch(
         batch: &RowVector,
         schema: &Schema,
     ) -> exn::Result<(), DataFrameError> {
@@ -106,7 +106,7 @@ impl SessionContext {
         Ok(canonical)
     }
 
-    pub(crate) fn check_memory_table_size(
+    pub fn check_memory_table_size(
         &self,
         name: &str,
         batches: &[RowVector],
@@ -138,13 +138,13 @@ impl SessionContext {
         (used, seen)
     }
 
-    pub(crate) fn remaining_table_bytes(&self) -> Option<usize> {
+    pub fn remaining_table_bytes(&self) -> Option<usize> {
         self.config
             .memory_limit_bytes
             .map(|limit| limit.saturating_sub(self.retained_table_allocations("").0))
     }
 
-    pub(crate) fn memory_table_budget(
+    pub fn memory_table_budget(
         &self,
         name: &str,
     ) -> impl FnMut(&RowVector) -> exn::Result<(), goose_io::IoError> + use<> {

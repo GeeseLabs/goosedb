@@ -16,11 +16,11 @@
 
 use std::path::Path;
 
-use goose_dataframe::SessionContext;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_session::SessionContext;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkTableTarget;
 

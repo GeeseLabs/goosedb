@@ -20,11 +20,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod allocator;
-#[doc(hidden)]
-pub mod context;
 mod database;
-#[doc(hidden)]
-pub mod error;
 pub mod ffi;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -54,23 +50,10 @@ pub mod internal {
     pub use goose_vector::RowVector;
     pub use goose_vector::Vector;
 
-    pub use crate::context::RuntimeContext;
-    pub use crate::context::SampleLoadTable;
-    pub use crate::context::SessionContext;
-    pub use crate::context::SqlOutput;
-    pub use crate::context::format_ir_data_type;
-    pub use crate::database::CatalogMetadata;
     #[cfg(feature = "test-utils")]
     pub use crate::database::bind_params_for_test;
-    #[cfg(feature = "test-utils")]
-    pub use crate::stream::RecordBatchStream;
 }
-#[doc(hidden)]
-mod stream;
 
-// Kept hidden at root so external test crates that stay untouched compile unchanged.
-#[doc(hidden)]
-pub use context::SessionContext;
 pub use database::Database;
 pub use database::DatabaseOptions;
 pub use database::ExecutionProgressSnapshot;
@@ -78,4 +61,4 @@ pub use database::QueryCancelHandle;
 pub use database::QueryStream;
 pub use database::Session;
 pub use database::SessionOptions;
-pub use error::DataFrameError;
+pub use goose_session::SessionError as DataFrameError;

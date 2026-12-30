@@ -14,14 +14,14 @@
 
 use std::collections::BTreeMap;
 
-use goose_dataframe::internal::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_io::IcebergTableMetadata;
 use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn collect_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
     match ctx.execute_etl_sql(sql).unwrap() {

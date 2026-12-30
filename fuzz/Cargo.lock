@@ -1035,12 +1035,12 @@ dependencies = [
  "bytes",
  "exn",
  "fastant",
- "goose-dataframe",
  "goose-exec",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
  "goose-sample",
+ "goose-session",
  "goose-sql",
  "goose-vector",
  "libc",
@@ -1059,8 +1059,7 @@ dependencies = [
  "goose-exec",
  "goose-io",
  "goose-ir",
- "goose-optimizer",
- "goose-sample",
+ "goose-session",
  "goose-sql",
  "goose-vector",
  "parking_lot",
@@ -1278,6 +1277,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-session"
+version = "0.1.0"
+dependencies = [
+ "exn",
+ "goose-exec",
+ "goose-io",
+ "goose-ir",
+ "goose-optimizer",
+ "goose-sample",
+ "goose-sql",
+ "goose-vector",
+ "parking_lot",
+]
+
+[[package]]
 name = "goose-sql"
 version = "0.1.0"
 dependencies = [
@@ -1308,6 +1322,7 @@ dependencies = [
  "goose-function",
  "goose-io",
  "goose-ir",
+ "goose-session",
  "goose-sql",
  "goose-test-kit",
  "goose-vector",

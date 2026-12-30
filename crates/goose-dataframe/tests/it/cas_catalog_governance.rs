@@ -16,12 +16,12 @@
 //! `CommitGovernance` (`expected_version`, `commit.*`, `WriteOrigin`, `goose.managed_by`) and
 //! format-general built-in CAS catalogs (`type = "cas"` / `_catalog/`).
 
-use goose_dataframe::SessionContext;
 use goose_io::governance::MANAGED_BY_PROPERTY;
 use goose_io::governance::WriteOriginWire;
 use goose_io::workspace::TrustPosture;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 use crate::query_rows;
 

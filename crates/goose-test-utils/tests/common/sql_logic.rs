@@ -15,7 +15,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableWriter;
 use goose_io::PartitionConfig;
@@ -27,6 +26,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::register_tpch_memory;

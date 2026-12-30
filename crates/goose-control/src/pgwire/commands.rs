@@ -752,7 +752,7 @@ impl Settings {
         self.set_with_sandbox(
             name,
             value,
-            &goose_dataframe::context::SessionSandbox::default(),
+            &goose_session::context::SessionSandbox::default(),
         )
     }
 
@@ -761,7 +761,7 @@ impl Settings {
         &mut self,
         name: &str,
         value: Option<&str>,
-        sandbox: &goose_dataframe::context::SessionSandbox,
+        sandbox: &goose_session::context::SessionSandbox,
     ) -> Result<Option<&'static str>, PgError> {
         let Some(definition) = definition(name) else {
             return Ok(None);
@@ -944,7 +944,7 @@ impl Settings {
 
     /// Re-applies monotonic sandbox restrictions so `ROLLBACK`, `RESET ALL`, and `DISCARD ALL`
     /// can never relax connection-level sandbox bounds.
-    pub fn clamp_to_sandbox(&mut self, sandbox: &goose_dataframe::context::SessionSandbox) {
+    pub fn clamp_to_sandbox(&mut self, sandbox: &goose_session::context::SessionSandbox) {
         if sandbox.read_only {
             self.read_only = true;
             self.changed

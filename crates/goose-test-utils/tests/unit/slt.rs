@@ -13,8 +13,8 @@
 // limitations under the License.
 
 mod tests {
-    use goose_dataframe::SessionContext;
     use goose_ir::ErrorCode;
+    use goose_session::SessionContext;
     use goose_test_utils::TestUtilError;
     use goose_test_utils::run_slt_str;
     use goose_test_utils::test_utils::error_matches;

@@ -56,6 +56,7 @@ pub const LIBRARIES: &[&str] = &[
     "goose-parquet",
     "goose-sample",
     "goose-exec",
+    "goose-session",
     "goose-dataframe",
     "goosedb",
     "goose-control",
@@ -140,6 +141,7 @@ pub const MANAGED_CRATES: &[&str] = &[
     "goose-parquet",
     "goose-sample",
     "goose-exec",
+    "goose-session",
     "goose-dataframe",
     "goosedb",
     "goose-control",
@@ -185,8 +187,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-control/src/pgwire.rs", 0, 0, 1),
     ("crates/goose-control/src/worker_channel/client.rs", 0, 0, 1),
     ("crates/goose-control/src/worker_channel/queue.rs", 2, 0, 1),
-    ("crates/goose-dataframe/src/context/optimize.rs", 0, 0, 1),
-    ("crates/goose-dataframe/src/stream.rs", 0, 0, 1),
     ("crates/goose-exec/src/distributed/cluster.rs", 1, 1, 1),
     (
         "crates/goose-exec/src/distributed/cluster/coordinator.rs",
@@ -405,6 +405,8 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-io/src/parquet_reader/metadata.rs", 0, 0, 2),
     ("crates/goose-io/src/shuffle_store.rs", 4, 0, 1),
     ("crates/goose-io/src/sink/lock.rs", 2, 0, 0),
+    ("crates/goose-session/src/context/optimize.rs", 0, 0, 1),
+    ("crates/goose-session/src/stream.rs", 0, 0, 1),
 ];
 
 /// Call sites in `crates/*/src/**/*.rs` that may silently discard a
@@ -586,9 +588,6 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-common/src/simd.rs", 1),
     ("crates/goose-common/src/timeline.rs", 2),
     ("crates/goose-control/src/jobs/id.rs", 2),
-    ("crates/goose-dataframe/src/context.rs", 1),
-    ("crates/goose-dataframe/src/context/runtime.rs", 1),
-    ("crates/goose-dataframe/src/context/runtime/sql_views.rs", 1),
     ("crates/goose-exec/src/distributed/cluster.rs", 1),
     (
         "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
@@ -605,6 +604,9 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-io/src/uring/linux.rs", 1),
     ("crates/goose-ir/src/plan.rs", 1),
     ("crates/goose-parquet/src/decoder.rs", 1),
+    ("crates/goose-session/src/context.rs", 1),
+    ("crates/goose-session/src/context/runtime.rs", 1),
+    ("crates/goose-session/src/context/runtime/sql_views.rs", 1),
     ("crates/goose-test-utils/src/fuzz/goose_file.rs", 1),
     ("crates/goose-test-utils/src/fuzz/sql.rs", 1),
     ("crates/goose-test-utils/src/fuzz/wire.rs", 2),

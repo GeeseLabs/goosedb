@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
@@ -31,6 +30,7 @@ use goose_ir::Schema;
 use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::collect_formatted;
 use goose_test_utils::fixtures::concat_batches_to_rows;
@@ -235,9 +235,7 @@ fn execute(
         .plan_for_workers(plan, workers)
         .unwrap();
     let (batches, _) = ctx
-        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
-            &physical,
-        ))
+        .execute_physical(goose_session::context::StatementPlan::standalone(&physical))
         .map_err(|e| e.code)?;
     let mut rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
     rows.sort();
@@ -455,7 +453,7 @@ fn alias_and_sibling_keep_distinct_values_by_column_id() {
     ];
     assert_eq!(execute(&ctx, &root, 1).unwrap(), expected);
     let optimized = ctx
-        .optimize_logical(goose_dataframe::context::StatementPlan::standalone(&root))
+        .optimize_logical(goose_session::context::StatementPlan::standalone(&root))
         .unwrap();
     assert_eq!(optimized.schema(), root.schema());
     assert_eq!(

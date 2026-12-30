@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 fn query_rows(db: &Arc<Database>, sql: &str) -> Vec<Vec<ScalarValue>> {
     let (batches, _) = db

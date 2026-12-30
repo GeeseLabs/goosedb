@@ -26,11 +26,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_test_utils::comparison::canonical_text;
 use serde_json::json;
 

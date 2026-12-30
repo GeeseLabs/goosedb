@@ -88,11 +88,9 @@ async fn remote_hive_partition_value() {
     let (addr, shutdown, handle) =
         common::mock_s3::start(Arc::new(MockS3Server::new(objects)), BUCKET, None).await;
     let rows = tokio::task::spawn_blocking(move || {
-        let mut ctx =
-            goose_dataframe::SessionContext::new().with_storage_credentials(s3_creds(addr));
+        let mut ctx = goose_session::SessionContext::new().with_storage_credentials(s3_creds(addr));
         let sql = format!("SELECT city FROM 's3://{BUCKET}/cities/city=*/*.parquet'");
-        let goose_dataframe::internal::SqlOutput::Rows { batches, .. } =
-            ctx.execute_etl_sql(&sql).unwrap()
+        let goose_session::SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(&sql).unwrap()
         else {
             panic!("expected rows")
         };

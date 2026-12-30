@@ -18,10 +18,10 @@
 //! exactly as the engine executes them.
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 fn collect(config: &ExecutionConfig, sql: &str) -> Result<Vec<ScalarValue>, (ErrorCode, String)> {
     let db = Database::from_context(SessionContext::with_config(config.clone()));

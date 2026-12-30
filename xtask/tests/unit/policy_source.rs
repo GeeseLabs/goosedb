@@ -491,7 +491,7 @@ fn core_io_is_confined_to_edges_and_tests() {
         assert!(check_source(&path, "use std::io::Write; // std::net").is_ok());
     }
     for path in [
-        "crates/goose-dataframe/src/context.rs",
+        "crates/goose-session/src/context.rs",
         "crates/goose-exec/tests/io.rs",
     ] {
         assert!(check_source(path, "use std::{fs, net};").is_ok());

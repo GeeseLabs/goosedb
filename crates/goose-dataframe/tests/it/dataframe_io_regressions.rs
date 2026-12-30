@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::DataType;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 #[test]
 fn relative_copy_and_timestamp_extrema_use_session_paths_and_micros() {

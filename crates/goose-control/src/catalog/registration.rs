@@ -446,7 +446,7 @@ impl ControlCatalog {
 
     pub(crate) fn refresh_optimized_target(
         &self,
-        target: &goose_dataframe::context::OptimizeLocation,
+        target: &goose_session::context::OptimizeLocation,
     ) -> exn::Result<(), ControlError> {
         let mut state = self.state.write();
         state

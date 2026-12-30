@@ -14,8 +14,6 @@
 
 use std::path::Path;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableMetadata;
 use goose_io::IcebergTableSource;
@@ -34,6 +32,8 @@ use goose_ir::ScalarValue::*;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::plan::IcebergTemporalType;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn rows(ctx: &mut SessionContext, query: &str) -> Vec<Vec<ScalarValue>> {
     let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(query).unwrap() else {
@@ -715,7 +715,7 @@ fn unicode_truncate_key_bounds_directory_component_and_explain_shows_transforms(
          PARTITION BY (truncate(30, label), bucket(8, id)) \
          AS SELECT 1 AS id, '{thirty_snow}' AS label"
     );
-    let goose_dataframe::internal::SqlOutput::Explain(plan_text) =
+    let goose_session::SqlOutput::Explain(plan_text) =
         ctx.execute_etl_sql(&format!("EXPLAIN {ctas}")).unwrap()
     else {
         panic!("expected EXPLAIN output");

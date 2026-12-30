@@ -23,7 +23,6 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
 use goose_ir::BinaryOp;
@@ -34,6 +33,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::compare_with_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
@@ -211,9 +211,7 @@ impl Input {
         let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
         let physical = planner.plan(plan).map_err(|e| e.code)?;
         let (batches, _) = ctx
-            .execute_physical(goose_dataframe::context::StatementPlan::standalone(
-                &physical,
-            ))
+            .execute_physical(goose_session::context::StatementPlan::standalone(&physical))
             .map_err(|e| e.code)?;
         Ok(self.checked(
             concat_batches_to_rows(Arc::new(plan.schema()), &batches),

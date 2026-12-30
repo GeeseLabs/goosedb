@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::MemoryPool;
 use goose_exec::MemoryReservation;
@@ -37,6 +36,7 @@ use goose_ir::runtime::FaultPoint;
 use goose_ir::runtime::SimConfig;
 use goose_ir::runtime::SimEvent;
 use goose_ir::runtime::SimRuntime;
+use goose_session::SessionContext;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 

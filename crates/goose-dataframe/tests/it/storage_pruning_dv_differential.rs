@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use goose_dataframe::Database;
 use goose_dataframe::Session;
-use goose_dataframe::SessionContext;
 use goose_io::AdaptiveEncoderConfig;
 use goose_io::AdaptiveParquetWriter;
 use goose_io::GooseTableSource;
@@ -44,6 +43,7 @@ use goose_ir::ScalarValue::Utf8;
 use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

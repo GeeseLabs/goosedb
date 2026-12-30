@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::io_storage_provider_with_spill_dir;
@@ -26,6 +25,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 
 use crate::common::test_dir::TestDir;

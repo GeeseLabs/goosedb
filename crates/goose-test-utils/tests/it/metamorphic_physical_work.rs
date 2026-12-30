@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
 use goose_io::ParquetMorsel;
@@ -46,6 +45,7 @@ use goose_ir::next_column_id;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_vector::RowVector;

@@ -17,8 +17,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_session::SessionContext;
 
 use crate::BenchError;
 

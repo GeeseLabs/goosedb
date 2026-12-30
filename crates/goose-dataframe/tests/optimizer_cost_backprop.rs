@@ -18,8 +18,6 @@
 
 use std::collections::HashMap;
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_ir::ColumnStatistics;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
@@ -28,6 +26,8 @@ use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
 use goose_optimizer::rules::JoinCostModel;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 struct FixedStats {
     tables: HashMap<&'static str, u64>,

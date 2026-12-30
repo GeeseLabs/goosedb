@@ -35,8 +35,9 @@ use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TenantTag;
+use goose_session::CatalogMetadata;
+use goose_session::SessionContext;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 pub use query::QueryCancelHandle;
@@ -46,7 +47,6 @@ pub use query::bind_params_for_test;
 
 use self::query::QueryState;
 use crate::DataFrameError;
-use crate::context::SessionContext;
 
 #[non_exhaustive]
 pub struct DatabaseOptions {
@@ -181,15 +181,6 @@ impl SessionOptions {
         self.tenant_id = Some(tenant_id.into());
         self
     }
-}
-
-/// Names and schemas for local catalog completion. Each name retains its SQL identifier components.
-#[doc(hidden)]
-#[derive(Default)]
-pub struct CatalogMetadata {
-    pub databases: Vec<String>,
-    pub tables: std::collections::BTreeMap<Vec<String>, Schema>,
-    pub(crate) views: std::collections::BTreeSet<Vec<String>>,
 }
 
 pub struct Database {
@@ -389,6 +380,7 @@ impl Database {
     /// Builds an embedded database from an engine catalog and execution configuration.
     #[doc(hidden)]
     pub fn from_context(mut ctx: SessionContext) -> Arc<Self> {
+        crate::register_allocator_purge_hook();
         ctx.flush_pending_tables();
         let global = ctx.global_context().clone();
         Arc::new(Self {

@@ -14,9 +14,9 @@
 
 //! End-to-end SQL transform-trace behavior tests backing `cargo x trace-opt`.
 
-use goose_dataframe::SessionContext;
 use goose_optimizer::Optimizer;
 use goose_optimizer::TraceOptions;
+use goose_session::SessionContext;
 
 #[test]
 fn sql_transform_trace_records_facts_verification_and_physical_plan() {

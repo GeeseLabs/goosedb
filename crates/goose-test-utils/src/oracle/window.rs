@@ -15,11 +15,11 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use goose_dataframe::SessionContext;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
 
 use super::aggregate::eval_oracle_agg;
 use super::compare_order_keys;

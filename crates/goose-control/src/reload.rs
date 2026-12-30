@@ -18,7 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
+use goose_session::SessionContext;
 
 use crate::AuthState;
 use crate::CatalogAccessPolicy;
@@ -37,7 +37,7 @@ use crate::WorkspaceSourceDocument;
 /// Operator configuration snapshotted once when a request or connection begins.
 #[derive(Default)]
 pub(crate) struct InstanceBaseline {
-    pub(crate) runtime: Arc<goose_dataframe::internal::RuntimeContext>,
+    pub(crate) runtime: Arc<goose_session::RuntimeContext>,
     pub(crate) local_roots: Vec<(String, PathBuf)>,
     pub(crate) remote_mounts: Vec<(String, String)>,
     pub(crate) tables: Option<SessionContext>,

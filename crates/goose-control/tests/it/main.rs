@@ -54,9 +54,9 @@ mod zero_catalog_e2e;
 mod parquet_fixture;
 
 fn fixture_output(
-    ctx: &goose_dataframe::SessionContext,
+    ctx: &goose_session::SessionContext,
     sql: &str,
-) -> exn::Result<goose_dataframe::internal::SqlOutput, goose_dataframe::DataFrameError> {
+) -> exn::Result<goose_session::SqlOutput, goose_dataframe::DataFrameError> {
     ctx.fork().execute_etl_sql(sql)
 }
 

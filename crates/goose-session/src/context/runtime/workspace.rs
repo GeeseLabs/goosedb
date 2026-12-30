@@ -33,8 +33,8 @@ use goose_sample::SampleMountSpec;
 use goose_vector::QueryDeadline;
 use goose_vector::ReadLimits;
 use goose_vector::ScanByteBudget;
-pub(crate) use views::ResolvedRemoteSources;
-pub(crate) use views::resolve_remote_sources;
+pub use views::ResolvedRemoteSources;
+pub use views::resolve_remote_sources;
 
 use super::RuntimeContext;
 use super::SessionContext;
@@ -453,7 +453,7 @@ impl SessionContext {
         self.apply_workspace_with_catalog(spec, posture, None)
     }
 
-    pub(crate) fn apply_workspace_with_catalog(
+    pub fn apply_workspace_with_catalog(
         &mut self,
         spec: &WorkspaceSpec,
         posture: TrustPosture,
@@ -609,7 +609,7 @@ impl SessionContext {
         Ok(runtime)
     }
 
-    pub(crate) fn workspace_budget(
+    pub fn workspace_budget(
         &self,
         limits: &WorkspaceLimits,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,

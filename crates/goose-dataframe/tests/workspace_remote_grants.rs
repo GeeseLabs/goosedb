@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_io::LocationPolicy;
 use goose_io::policy::LocationGrant;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceFormat;
 use goose_io::workspace::parse_str;
 use goose_ir::ErrorCode;
+use goose_session::SessionContext;
 
 #[test]
 fn remote_untrusted_workspace_and_sync_enforce_host_remote_grants() {

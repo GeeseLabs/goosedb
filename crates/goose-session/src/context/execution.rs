@@ -213,7 +213,7 @@ impl SessionContext {
         self.bound_sql_with_params(query, None)
     }
 
-    pub(crate) fn bound_sql_with_params(
+    pub fn bound_sql_with_params(
         &self,
         query: &str,
         params: Option<&HashMap<&str, &ScalarValue>>,
@@ -482,7 +482,7 @@ impl SessionContext {
         self.execute_script(query)
     }
 
-    pub(crate) fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
+    pub fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
         let mut limits = self.runtime.workspace_limits();
         limits.timeout_ms = limits
             .timeout_ms

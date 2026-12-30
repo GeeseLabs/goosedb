@@ -25,8 +25,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use goose_dataframe::DataFrameError;
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::SqlOutput;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -34,6 +32,8 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_session::SessionContext;
+use goose_session::context::SqlOutput;
 use goose_sql::RemoteRewriteContext;
 use goose_sql::prepare_remote_sql;
 

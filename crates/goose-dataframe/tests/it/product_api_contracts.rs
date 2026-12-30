@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 use crate::WorkspaceTestExt;
 use crate::prelude::SqlOutput;

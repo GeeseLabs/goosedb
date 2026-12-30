@@ -284,7 +284,7 @@ fn extract_source_probe(
         }
         TableStorage::Memory => {
             // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
-            if goose_dataframe::context::is_builtin_metadata_table(table_name)
+            if goose_session::context::is_builtin_metadata_table(table_name)
                 || table_name.starts_with("goose_scan://")
             {
                 return None;

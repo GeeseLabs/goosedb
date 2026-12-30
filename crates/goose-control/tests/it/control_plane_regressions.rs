@@ -330,7 +330,7 @@ async fn iceberg_registration_discovers_metadata_once() {
         )
         .unwrap();
         let location = "s3://bucket/items";
-        goose_dataframe::SessionContext::new()
+        goose_session::SessionContext::new()
             .with_storage_credentials(credentials.clone())
             .execute_etl_sql(&format!(
                 "CREATE TABLE items USING ICEBERG LOCATION '{location}' AS SELECT 1 AS id"
@@ -656,7 +656,7 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
     );
 
     // Post-DELETE external INSERT is still picked up by refresh_query_sources (registrations kept).
-    let mut external = goose_dataframe::internal::SessionContext::new();
+    let mut external = goose_session::SessionContext::new();
     external
         .execute_etl_sql(&format!(
             "CREATE TABLE IF NOT EXISTS events (id BIGINT, grp BIGINT) USING ICEBERG LOCATION '{}'",

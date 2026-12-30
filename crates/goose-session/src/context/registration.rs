@@ -196,7 +196,7 @@ impl SessionContext {
     }
 
     /// Refreshes database-owned names unless a session-local table shadows them.
-    pub(crate) fn refresh_shared_catalog(&mut self, shared: &Self) {
+    pub fn refresh_shared_catalog(&mut self, shared: &Self) {
         if self.inherited_revision == Some(shared.catalog_revision) {
             return;
         }
@@ -469,7 +469,7 @@ impl SessionContext {
         self.flush_pending_tables();
     }
 
-    pub(crate) fn flush_pending_tables(&mut self) {
+    pub fn flush_pending_tables(&mut self) {
         for (name, table) in std::mem::take(self.pending_tables.get_mut()) {
             if let Some(table) = table {
                 self.register_table_with_sink_target(&name, table.source, Some(table.target));
@@ -521,7 +521,7 @@ impl SessionContext {
     }
 
     /// Record committed destinations even if opening a replacement reader fails.
-    pub(crate) fn execute_shared_statement(
+    pub fn execute_shared_statement(
         &mut self,
         baseline: &parking_lot::Mutex<Self>,
         statement: goose_sql::SqlStatement,

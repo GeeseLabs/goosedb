@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::StatementPlan;
 use goose_exec::PhysicalPlanner;
 use goose_ir::ScalarValue;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
+use goose_session::context::StatementPlan;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_vector::RowVector;

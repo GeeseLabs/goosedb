@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_io::IcebergTableSource;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 
 fn source<'a>(ctx: &'a SessionContext, name: &str) -> &'a IcebergTableSource {
     ctx.catalog()[name].as_any().downcast_ref().unwrap()

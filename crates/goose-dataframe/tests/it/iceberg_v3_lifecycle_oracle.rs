@@ -20,7 +20,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::internal::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg;
@@ -39,6 +38,7 @@ use goose_ir::ScalarValue::Int64;
 use goose_ir::ScalarValue::Null;
 use goose_ir::ScalarValue::Utf8;
 use goose_ir::WriteOriginWire;
+use goose_session::SessionContext;
 use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
 

@@ -19,7 +19,6 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecError;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
@@ -42,6 +41,7 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::sample_bits;
+use goose_session::SessionContext;
 use goose_test_kit::fault::TruncatingReader;
 use goose_test_kit::fault::budget_thresholds;
 use goose_test_kit::fault::truncation_cutoffs;

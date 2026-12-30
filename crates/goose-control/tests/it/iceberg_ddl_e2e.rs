@@ -586,7 +586,7 @@ fn check_guards(lake: &Lake) {
         .run("CREATE TABLE lake.g.owned (id INT) WITH ('goose.managed_by' = 'postberg')")
         .unwrap_err();
     assert_eq!(squatted.code, ErrorCode::AccessDenied, "{squatted:?}");
-    let mut managed = goose_dataframe::SessionContext::new();
+    let mut managed = goose_session::SessionContext::new();
     managed
         .apply_workspace_text(
             &lake.workspace,
@@ -1084,7 +1084,7 @@ fn check_owned_storage(lake: &Lake, stages: bool) {
     assert_eq!(lake.ok("SELECT id FROM lake.s.planned"), [[json!(1)]]);
 
     // The embedded session takes the same path as the coordinator.
-    let mut session = goose_dataframe::SessionContext::new();
+    let mut session = goose_session::SessionContext::new();
     session
         .apply_workspace_text(
             &lake.workspace,

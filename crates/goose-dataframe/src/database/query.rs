@@ -26,6 +26,11 @@ use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
+use goose_session::PlannedQuery;
+use goose_session::QueryExecution;
+use goose_session::RecordBatchStream;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 #[cfg(feature = "test-utils")]
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
@@ -41,11 +46,6 @@ use super::Session;
 use super::TableBudget;
 use super::placement;
 use crate::DataFrameError;
-use crate::context::QueryExecution;
-use crate::context::SessionContext;
-use crate::context::SqlOutput;
-use crate::stream::PlannedQuery;
-use crate::stream::RecordBatchStream;
 
 /// Holds a shared name from binding through publication, without locking readers during I/O.
 struct CreateReservation<'a> {
@@ -227,16 +227,16 @@ impl Drop for QueryContext<'_> {
     }
 }
 
-impl SessionContext {
-    fn begin_query<'a>(
-        &self,
+impl<'a> QueryContext<'a> {
+    fn begin(
+        ctx: &SessionContext,
         session: &'a Session,
         state: &'a QueryState,
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
-    ) -> QueryContext<'a> {
-        state.scans.set_cpu_capacity(self.config.num_drivers);
-        QueryContext {
-            execution: self.query_execution(state.cancel.clone(), state.scans.clone()),
+    ) -> Self {
+        state.scans.set_cpu_capacity(ctx.config.num_drivers);
+        Self {
+            execution: ctx.query_execution(state.cancel.clone(), state.scans.clone()),
             state,
             db: &session.db,
             table_budget: &session.table_budget,
@@ -338,7 +338,7 @@ impl Session {
         let tenant = session.tenant().clone();
         state.set_phase(QueryPhase::Planning);
         let _scan = state.scans.enter();
-        let mut query = session.begin_query(self, &state, tables);
+        let mut query = QueryContext::begin(&session, self, &state, tables);
         let flow_active = QueryExecution::flow_enabled();
         let params = bind_params(params)?;
         let mut execute = |range: std::ops::Range<usize>| {
@@ -495,7 +495,8 @@ impl QueryContext<'_> {
                         profile,
                     } => (schema, batches, *profile, None),
                     SqlOutput::Explain(text) => {
-                        let (batches, schema) = crate::context::single_utf8_batch("plan", &text)?;
+                        let (batches, schema) =
+                            goose_session::context::single_utf8_batch("plan", &text)?;
                         (schema, batches, ExecutionProfile::default(), Some(text))
                     }
                 };

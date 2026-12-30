@@ -51,6 +51,7 @@ pub(crate) mod prelude {
     pub use goose_dataframe::*;
     pub use goose_exec::ExecutionConfig;
     pub use goose_io::credentials::StorageCredentials;
+    pub use goose_session::*;
 }
 pub use goose_dataframe::sql_fixture;
 pub use goose_test_kit::fixtures as test_dir;
@@ -79,7 +80,7 @@ pub(crate) trait WorkspaceTestExt {
     ) -> exn::Result<(), goose_dataframe::DataFrameError>;
 }
 
-impl WorkspaceTestExt for goose_dataframe::SessionContext {
+impl WorkspaceTestExt for goose_session::SessionContext {
     fn edit_workspace(&mut self, text: &str) -> exn::Result<(), goose_dataframe::DataFrameError> {
         self.apply_workspace_text(text, goose_io::workspace::TrustPosture::TrustedHost)
     }
@@ -93,13 +94,13 @@ impl WorkspaceTestExt for goose_dataframe::SessionContext {
 }
 
 fn fixture_output(
-    ctx: &goose_dataframe::SessionContext,
+    ctx: &goose_session::SessionContext,
     sql: &str,
-) -> exn::Result<goose_dataframe::internal::SqlOutput, goose_dataframe::DataFrameError> {
+) -> exn::Result<goose_session::SqlOutput, goose_dataframe::DataFrameError> {
     sql_fixture::SqlFixture::fixture_output(ctx, sql)
 }
 
-fn query_rows(ctx: &goose_dataframe::SessionContext, sql: &str) -> Vec<Vec<goose_ir::ScalarValue>> {
+fn query_rows(ctx: &goose_session::SessionContext, sql: &str) -> Vec<Vec<goose_ir::ScalarValue>> {
     let (batches, _) = parquet_fixture::run_sql_with_profile(ctx, sql)
         .unwrap_or_else(|err| panic!("{sql}: {err}"));
     parquet_fixture::collect_rows(&batches)

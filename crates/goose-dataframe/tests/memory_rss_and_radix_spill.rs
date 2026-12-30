@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::SessionContext;
 use goose_exec::config::ExecutionConfig;
 use goose_exec::engine::ExecutionContext;
 use goose_exec::engine::execute_physical_plan;
@@ -40,6 +39,7 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::runtime::SimClock;
+use goose_session::SessionContext;
 use goose_test_kit::ResultPolicy;
 use goose_test_kit::comparison::assert_batches_match;
 use goose_test_kit::fixtures::row_batch;

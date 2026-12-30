@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::ExecutionMode;
@@ -27,6 +26,7 @@ use goose_exec::WorkerNode;
 use goose_exec::error::ExecError;
 use goose_exec::execute_physical_plan_stream;
 use goose_ir::ErrorCode;
+use goose_session::SessionContext;
 
 const SETUP: &[&str] = &[
     "CREATE TEMP TABLE emp AS SELECT * FROM (VALUES (1, NULL, 'ceo'), (2, 1, 'cto'), \
@@ -166,7 +166,7 @@ fn check(ctx: &mut SessionContext, sql: &str, expected: &str) {
     let output = ctx
         .execute_etl_sql(sql)
         .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-    let goose_dataframe::internal::SqlOutput::Rows { batches, .. } = output else {
+    let goose_session::SqlOutput::Rows { batches, .. } = output else {
         panic!("{sql}: expected rows")
     };
     assert_eq!(render(&batches), expected, "{sql}");
@@ -269,7 +269,7 @@ fn recursion_depth_and_scalar_headers() {
     );
     assert!(ctx.execute_etl_sql("SET max_recursion_depth = -1").is_err());
     assert!(ctx.execute_etl_sql("SHOW max_recursion_depth").is_err());
-    let goose_dataframe::internal::SqlOutput::Rows {
+    let goose_session::SqlOutput::Rows {
         schema, batches, ..
     } = ctx.execute_etl_sql(sql).unwrap()
     else {
@@ -496,7 +496,7 @@ fn recursive_union_coalesces_tiny_iteration_batches_and_shares_dependency_ctes()
     let sql = "WITH RECURSIVE seq(n) AS ( \
                    VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2000 \
                ) SELECT n FROM seq";
-    let goose_dataframe::internal::SqlOutput::Rows {
+    let goose_session::SqlOutput::Rows {
         batches, profile, ..
     } = ctx.execute_etl_sql(sql).unwrap()
     else {

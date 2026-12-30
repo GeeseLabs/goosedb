@@ -16,9 +16,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPathSet;
+use goose_session::SessionContext;
 use goose_test_utils::Comparison;
 use serde::Deserialize;
 use serde::Serialize;

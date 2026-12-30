@@ -1162,7 +1162,7 @@ impl Server {
             Backend::Remote(remote) => {
                 if folded.len() == 2 {
                     let candidate = format!("{}.{}", folded[0], folded[1]);
-                    if goose_dataframe::context::is_builtin_metadata_table(&candidate) {
+                    if goose_session::context::is_builtin_metadata_table(&candidate) {
                         return RelationSource::qualified(&folded);
                     }
                 }

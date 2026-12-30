@@ -176,7 +176,7 @@ fn effective_timeout_wait_ms(request: &JobRequest, control: &ControlPlane) -> Op
     let workspace_timeout = request
         .workspace
         .as_ref()
-        .and_then(|spec| goose_dataframe::context::workspace_limits(spec).timeout_ms);
+        .and_then(|spec| goose_session::context::workspace_limits(spec).timeout_ms);
     request
         .limits
         .timeout_ms

@@ -17,11 +17,11 @@
 //! replace.
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
 
 fn rows(config: &ExecutionConfig, sql: &str) -> Vec<String> {
     let db = Database::from_context(SessionContext::with_config(config.clone()));

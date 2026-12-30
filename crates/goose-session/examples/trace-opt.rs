@@ -18,10 +18,10 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use goose_dataframe::SessionContext;
 use goose_io::workspace::TrustPosture;
 use goose_optimizer::Optimizer;
 use goose_optimizer::TraceOptions;
+use goose_session::SessionContext;
 
 const USAGE: &str = "\
 Usage: cargo x trace-opt [OPTIONS] <SQL>

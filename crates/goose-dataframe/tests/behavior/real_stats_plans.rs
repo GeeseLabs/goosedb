@@ -22,7 +22,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::thread;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
@@ -52,6 +51,7 @@ use goose_ir::variant::VariantRef;
 use goose_ir::variant::parse_json;
 use goose_optimizer::Optimizer;
 use goose_sample::lookup_sample_query;
+use goose_session::SessionContext;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::SessionContext;
 use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -22,6 +21,7 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_session::SessionContext;
 
 use super::eval_oracle;
 use super::scalar_ref;

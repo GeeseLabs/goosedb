@@ -20,7 +20,6 @@ mod window;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use goose_dataframe::SessionContext;
 use goose_ir::AsofJoinType;
 use goose_ir::DataType;
 use goose_ir::JoinType;
@@ -28,6 +27,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_session::SessionContext;
 
 use self::aggregate::eval_oracle_agg;
 use self::expr::eval_expr;

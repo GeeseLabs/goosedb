@@ -394,7 +394,7 @@ impl SessionContext {
     ///
     /// When an intervening pure-physical `replace` (`OPTIMIZE`) compacts a targeted data file
     /// between the locator scan and commit, transparently refreshes the target snapshot and
-    /// retries up to [`MAX_PHYSICAL_REPLACE_RETRIES`] times. Intervening data mutations never
+    /// retries up to `MAX_PHYSICAL_REPLACE_RETRIES` times. Intervening data mutations never
     /// trigger a blind retry.
     pub fn execute_dml_outcome(
         &mut self,

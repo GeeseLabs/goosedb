@@ -46,6 +46,7 @@ goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true, features = ["workspace-schema"] }
 goose-ir = { workspace = true }
+goose-session = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }

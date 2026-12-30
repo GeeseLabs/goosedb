@@ -150,7 +150,7 @@ impl ControlPlane {
             _ => None,
         };
         let result = self.execute_located_plan(prepared, ctx);
-        let note = goose_dataframe::context::settle_created_table(created, result.is_ok());
+        let note = goose_session::context::settle_created_table(created, result.is_ok());
         match (result, note) {
             (Err(error), Some(note)) => {
                 let mut noted = (*error).clone();

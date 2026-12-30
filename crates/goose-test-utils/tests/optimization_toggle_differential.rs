@@ -39,7 +39,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
@@ -67,6 +66,7 @@ use goose_ir::Schema;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 use goose_optimizer::Optimizer;
+use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::TestDir;
@@ -785,9 +785,7 @@ fn execute(
         .plan(plan)
         .map_err(|e| e.code)?;
     let (batches, profile) = ctx
-        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
-            &physical,
-        ))
+        .execute_physical(goose_session::context::StatementPlan::standalone(&physical))
         .map_err(|e| e.code)?;
     let rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
     // Stages below an exchange are profiled separately from the root stage.

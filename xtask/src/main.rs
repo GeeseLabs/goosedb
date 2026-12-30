@@ -162,14 +162,7 @@ fn execute() -> Result<(), String> {
             run("cargo", &cmd)
         }
         ["trace-opt", rest @ ..] => {
-            let mut cmd = vec![
-                "run",
-                "-p",
-                "goose-dataframe",
-                "--example",
-                "trace-opt",
-                "--",
-            ];
+            let mut cmd = vec!["run", "-p", "goose-session", "--example", "trace-opt", "--"];
             cmd.extend_from_slice(rest);
             run("cargo", &cmd)
         }

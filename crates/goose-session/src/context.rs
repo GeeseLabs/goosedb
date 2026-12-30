@@ -61,15 +61,15 @@ pub use optimize::MaintenanceCounts;
 pub use optimize::OptimizeLocation;
 pub use optimize::OptimizeOptions;
 pub use optimize::optimize_output;
-#[doc(hidden)]
 pub use registration::StorageRevisions;
+pub use runtime::CatalogMetadata;
 pub use runtime::MountedTable;
 pub use runtime::RemoteView;
-pub(crate) use runtime::ResolvedRemoteSources;
+pub use runtime::ResolvedRemoteSources;
 pub use runtime::RuntimeContext;
 pub(crate) use runtime::finish_created_table;
 pub use runtime::location_within_directory;
-pub(crate) use runtime::resolve_remote_sources;
+pub use runtime::resolve_remote_sources;
 pub use runtime::settle_created_table;
 pub use runtime::workspace_limits;
 pub use sample_load::SampleLoadTable;
@@ -80,14 +80,13 @@ pub use sandbox::SessionSandbox;
 pub use scan_uri::scan_uri_key_for_test;
 
 use self::ddl::build_ddl_status_batch;
-pub(crate) use self::ddl::single_utf8_batch;
+pub use self::ddl::single_utf8_batch;
 pub(crate) use self::execution::StatementState;
 use self::execution::same_columns;
 use crate::error::DataFrameError;
 
 /// A prepared plan, its optional sink target, its workspace bindings and its remaining scan
 /// allowance. Clones share the same statement. Separately bound statements are independent.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct StatementPlan<P> {
     pub(crate) plan: P,
@@ -245,7 +244,6 @@ impl IntoIterator for Catalog {
 }
 
 /// Session settings and registrations are shared until a catalog or setting changes.
-#[doc(hidden)]
 #[derive(Clone)]
 pub struct SessionSnapshot {
     write_origin: goose_ir::WriteOriginWire,
@@ -255,8 +253,8 @@ pub struct SessionSnapshot {
     caller: Option<goose_io::auth::CallerIdentity>,
     tenant: goose_ir::TenantTag,
     global: Arc<goose_ir::GlobalContext>,
-    pub(crate) config: ExecutionConfig,
-    pub(crate) catalog_revision: u64,
+    pub config: ExecutionConfig,
+    pub catalog_revision: u64,
     storage_revision: u64,
     pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
@@ -281,13 +279,13 @@ pub struct SessionSnapshot {
 /// Execution inputs shared by the statements of one request. The physical
 /// stream retains only these inputs and the sources referenced by its plan.
 #[derive(Clone, Default)]
-pub(crate) struct QueryExecution {
-    pub(crate) query_pool: Option<Arc<goose_exec::MemoryPool>>,
+pub struct QueryExecution {
+    pub query_pool: Option<Arc<goose_exec::MemoryPool>>,
     spill_account: Option<Arc<goose_io::QuerySpillAccount>>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub(crate) scan_byte_budget: Option<goose_vector::ScanByteBudget>,
-    pub(crate) query_deadline: goose_vector::QueryDeadline,
-    pub(crate) query_hash: Option<String>,
+    pub scan_byte_budget: Option<goose_vector::ScanByteBudget>,
+    pub query_deadline: goose_vector::QueryDeadline,
+    pub query_hash: Option<String>,
 }
 
 impl QueryExecution {
@@ -298,7 +296,7 @@ impl QueryExecution {
         }
     }
 
-    pub(crate) fn flow_enabled() -> bool {
+    pub fn flow_enabled() -> bool {
         match goose_exec::flow::resolve_config_checked() {
             goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => true,
             goose_exec::flow::FlowSampleConfigResolution::Disabled => false,
@@ -314,7 +312,7 @@ impl QueryExecution {
 /// snapshot and starts with empty reader caches and its own execution inputs.
 pub struct SessionContext {
     snapshot: Arc<SessionSnapshot>,
-    pub(crate) execution: QueryExecution,
+    pub execution: QueryExecution,
     inherited_revision: Option<u64>,
     catalog: Catalog,
     inherited_tables: Catalog,
@@ -383,7 +381,6 @@ impl SessionContext {
     }
 
     pub fn with_config(config: ExecutionConfig) -> Self {
-        crate::register_allocator_purge_hook();
         let optimizer = Self::optimizer_for(&config);
         let global = goose_ir::GlobalContext::current();
         global.extension_or_init(|_| FLOW_SINK);
@@ -456,7 +453,7 @@ impl SessionContext {
         )
     }
 
-    pub(crate) fn query_execution(
+    pub fn query_execution(
         &self,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         scans: goose_vector::ScanByteBudget,
@@ -481,7 +478,7 @@ impl SessionContext {
         }
     }
 
-    pub(crate) fn statement_context(&self, query: QueryExecution) -> Self {
+    pub fn statement_context(&self, query: QueryExecution) -> Self {
         let mut ctx = Self::from_snapshot(
             self.snapshot.clone(),
             query,
@@ -492,7 +489,7 @@ impl SessionContext {
         ctx
     }
 
-    pub(crate) fn execute_and_publish<T>(
+    pub fn execute_and_publish<T>(
         &mut self,
         mut statement: Self,
         run: impl FnOnce(&mut Self) -> T,
@@ -580,7 +577,7 @@ impl SessionContext {
 
     // Bridge the explicit identity to host and scheduler operations, including
     // when a default session runs on a thread serving another tenant.
-    pub(crate) fn enter_context(&self) -> impl Sized + use<> {
+    pub fn enter_context(&self) -> impl Sized + use<> {
         (self.global.enter(), self.tenant.enter())
     }
 
@@ -596,11 +593,11 @@ impl SessionContext {
         &self.global
     }
 
-    pub(crate) fn is_restricted_runtime(&self) -> bool {
+    pub fn is_restricted_runtime(&self) -> bool {
         self.restricted_runtime
     }
 
-    pub(crate) fn with_session_read_only(mut self, read_only: bool) -> Self {
+    pub fn with_session_read_only(mut self, read_only: bool) -> Self {
         self.read_only |= read_only;
         if self.read_only && !self.restricted_runtime {
             return self.with_restricted_runtime(true);

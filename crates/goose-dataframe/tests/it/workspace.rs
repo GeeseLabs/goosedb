@@ -21,8 +21,6 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use goose_dataframe::Database;
-use goose_dataframe::SessionContext;
-use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture::*;
 use goose_io::workspace::WorkspaceFormat;
@@ -31,6 +29,8 @@ use goose_io::workspace::parse_str;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
+use goose_session::SessionContext;
+use goose_session::SqlOutput;
 use goose_sql::SchemaProvider;
 use goose_vector::ScanByteBudget;
 
@@ -2267,7 +2267,7 @@ fn namespaced_native_aliases_share_a_single_physical_destination() {
 
 #[test]
 fn writes_to_explicit_location_refresh_prepared_and_shared_readers() {
-    use goose_dataframe::context::StatementPlan;
+    use goose_session::context::StatementPlan;
 
     for mode in ["logical", "physical", "standalone"] {
         let dir = tempfile::tempdir().unwrap();
