@@ -31,7 +31,7 @@ A frequent analytical pattern compares each row against an aggregate over the *s
 
 ### Rule-Based Fixed Point & `LogicalProperties`
 
-A fixed-point loop runs constant folding, filter pushdown, equivalence-class reasoning, and unused-column projection pruning.
+A fixed-point loop runs constant folding, filter pushdown, length-only projection pushdown (`LENGTH` / `OCTET_LENGTH` / empty-string predicates), equivalence-class reasoning, and unused-column projection pruning.
 
 Rather than letting each rule re-walk subtrees to guess whether an expression can error or whether a column is unique, GooseDB computes one shared structure in a single pass—**`LogicalProperties`**—tracking four facts per plan node:
 

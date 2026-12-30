@@ -51,6 +51,10 @@ Single-file `.goose` targets reject `PARTITION_BY`.
 | `row_group_rows` | Automatic | Explicit row count cap per stripe (`1..=1,048,576`). |
 | `page_rows` | `4096` | Rows per aligned column page (`1..=1,048,576`). |
 
+### Length-Only Scan Projections
+
+New `.goose` files write a per-chunk `GLN1` length region sidecar for `Utf8` and `Binary` columns. The optimizer rewrites `LENGTH(Utf8)`, `OCTET_LENGTH`, and empty-string predicates (`col = ''` / `col <> ''`) into virtual `Int32` length projections when the raw column is not otherwise needed; the scan then reads only the length region and other projected columns, skipping the string payload, dictionary and FSST data. The sidecar is additive: older readers ignore it, and new readers fall back to decoding the raw column for `.goose` files written before length regions existed. See [Ch. 10: `.goose` Wire Specification](../../architecture/goose-format-spec.md#length-regions-gln1).
+
 ### Column Encodings
 
 | `ENCODING` | Compatible SQL Column Types |
@@ -68,3 +72,4 @@ Every stripe page, dictionary sidecar, and page index carries an IEEE CRC32 chec
 1. **Stripe pruning**: Footer min/max zone maps, `NULL` counts, and XXH3-64 Bloom filters (`=` and `IN` up to 64 literals) skip non-matching stripes before reading data pages.
 2. **Page pruning**: Coalesced range reads inspect `PGI1` page min/max bounds and page dictionary bitmaps so only surviving row-aligned pages are fetched across projected columns.
 3. **Compressed evaluation**: Predicates evaluate directly against stripe dictionaries and FSST symbol tables before full string decompression.
+4. **Length-only scans**: `LENGTH` / `OCTET_LENGTH` / empty-string projections read the CRC-verified `GLN1` length regions without materializing variable-width payloads.

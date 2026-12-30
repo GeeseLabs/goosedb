@@ -69,8 +69,11 @@ The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`,
 | `dict_spans`, `fsst_spans`, `zstd_dict_spans` | sparse | `IndexedBlockSpan` sidecars sorted by chunk index |
 | `chunk_metadata` | sparse | Chunk index, key and value tuples |
 | `bloom_spans`, `page_dict_mask_spans` | sparse | Optional skip-index spans |
+| `extensions` | sparse | Optional key/value pairs; `goose.length_spans` stores per-chunk length-region spans |
 
 `BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `IndexedBlockSpan` pairs `chunk_idx: u32` with `span: BlockSpan`.
+
+`StripeBatch.extensions` carries optional additive metadata that older readers ignore. The `goose.length_spans` extension is a sorted table of variable-width column chunks that have a length region: `count: u32` followed by `count` entries of `chunk_idx: u32` and a 20-byte `BlockSpan` (24 bytes per entry). The table is validated against the stripe batch's chunk count, chunk indices must be strictly increasing, and its spans must lie inside the file. Readers treat a missing extension as "no length regions" and fall back to decoding the raw column.
 
 `ScalarPool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 
@@ -126,9 +129,13 @@ Every column pairs one of seven `PhysicalType` tags with a `GooseLogicalType` en
 Every column chunk writes contiguous pages, optional uncompressed sidecars, and a trailing `PGI1` page index. All columns within a stripe align on identical page row boundaries so page pruning applies across projected columns without row-offset translation.
 
 ```text
-paged_data_offset
-│ page 0 │ page 1 │ … │ page n-1 │ dict? │ fsst? │ zstd_dict? │ PGI1 page index │
+chunk start
+│ length region? │ page 0 │ page 1 │ … │ page n-1 │ dict? │ fsst? │ zstd_dict? │ PGI1 page index │
+                ▲
+                paged_data_offset
 ```
+
+Variable-width (`Utf8` / `Binary`) chunks write an optional length region **before** the pages so `paged_data_offset` still points at page 0 and existing readers that ignore the extension and length region continue to read the chunk unchanged. The length region is intentionally outside the page/dictionary/page-index contiguous span, preserving whole-column coalesced reads.
 
 ### `PGI1` page index
 
@@ -160,6 +167,25 @@ Defined TLV record kinds:
 
 - `STAT_KIND_MINMAX = 1`: bound tag (`1` `I64`, `2` `U64`, `3` `I128`, `4` `F64` bits, `5` two-byte Boolean, `6` byte strings with `truncated_flags: u8` followed by `len: u16` and up to 64 bytes per bound). Readers prune byte bounds only when neither side is flagged truncated.
 - `STAT_KIND_SUB_BLOCKS = 2`: `count: u16` followed by `count` 21-byte sub-block descriptors (`rel_offset: u32`, `compressed_len: u32`, `uncompressed_len: u32`, `crc32: u32`, `num_rows: u32`, `codec: u8`).
+
+### Length regions (`GLN1`)
+
+Each `Utf8` / `Binary` column chunk writes one length region covering the chunk's pages. It lets `LENGTH` / `OCTET_LENGTH` / empty-string predicates read only row lengths instead of decoding string payloads, dictionaries or FSST symbols. The region is a compact byte block with its own CRC32 per page block:
+
+```text
+[magic "GLN1"][version u16 = 1][flags u16 = 0][page_count u32]
+[page_count × descriptor: rel_offset u32, len u32, crc32 u32, flags u8, reserved u8×3]
+[page blocks, each laid out as:]
+  [null header][min_byte_len u32][bw_byte u8][packed byte_len - min_byte_len]
+  [min_char_delta u32][bw_delta u8][packed (byte_len - char_len) - min_char_delta]  // Utf8 only
+```
+
+- `rel_offset` is relative to the start of the length region; `len` and `crc32` cover the page block. Descriptor reserved bytes and unsupported header/page flags are corruption errors.
+- Page blocks align one-to-one with the chunk's data pages (same `page_rows`). The null header uses the same `0` / `1` / `2` + bitmap encoding as data pages; null rows store length `0`.
+- Byte lengths are stored as `min_byte_len` plus bit-packed deltas. UTF-8 chunks also store `byte_len - char_len` as `min_char_delta` plus bit-packed deltas, so `LENGTH(Utf8)` (Unicode scalar count) is computed as `byte_len - (min_char_delta + delta)` without scanning UTF-8 bytes. `Binary` chunks omit the char-delta stream and decode `LENGTH`/`OCTET_LENGTH` as byte length.
+- A reader verifies the region header, descriptor bounds, per-page CRC32, stream bit widths (`<= 32`), and `char_len <= byte_len`; truncation or mismatches fail with `DataCorruption`.
+
+The footer `goose.length_spans` extension points at each chunk's region. A `.goose` file without the extension (older writer) is read normally: length-only scans decode the raw column and derive lengths from the decoded values.
 
 ### Sidecars
 
