@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
@@ -28,7 +29,6 @@ use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::reduction;
 use goose_ir::stats::reduction::InputNode;
 use goose_ir::stats::reduction::ReductionInput;
-pub(crate) use goose_ir::stats::reduction::bare;
 use goose_ir::stats::reduction::filter_input;
 use goose_vector::TableSource;
 
@@ -247,7 +247,7 @@ pub fn published_probe_keys(plan: &PhysicalPlan, slot: usize, catalog: &Catalog)
     let build = estimated_filter_rows(right, catalog)?;
     let probe = estimated_filter_rows(left, catalog)?;
     goose_ir::properties::equal_key_slots(on, null_equals_null, &ls, &right.schema_ref())
-        .filter_map(|(l, _)| key_ndv(left, &ls.field(l).name, catalog))
+        .filter_map(|(l, _)| key_ndv(left, ls.field(l).column_id(), catalog))
         .map(|ndv| probe * (build / ndv.max(1) as f64).min(1.))
         .reduce(f64::min)
 }
@@ -283,7 +283,7 @@ pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>
                 goose_ir::stats::cardinality::grouped_rows(
                     group_exprs,
                     filter_rows(input, catalog, ctes)?,
-                    |e| key_ndv(input, bare(e)?, catalog),
+                    |e| key_ndv(input, input.bare_column(e)?, catalog),
                 )
             }
         }
@@ -336,6 +336,6 @@ pub(crate) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
     reduction::base_rows(plan, &CatalogStatsOverlay::new(catalog, None), true)
 }
 
-pub(crate) fn key_ndv(plan: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option<u64> {
-    reduction::key_ndv(plan, name, &CatalogStatsOverlay::new(catalog, None))
+pub(crate) fn key_ndv(plan: &PhysicalPlan, id: ColumnId, catalog: &Catalog) -> Option<u64> {
+    reduction::key_ndv(plan, id, &CatalogStatsOverlay::new(catalog, None))
 }

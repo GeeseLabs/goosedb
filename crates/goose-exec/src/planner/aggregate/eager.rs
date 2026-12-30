@@ -32,6 +32,7 @@ use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::stats::reduction::CACHED_DIMENSION_ROWS;
 use goose_ir::stats::reduction::JoinReduction;
+use goose_ir::stats::reduction::ReductionInput;
 use goose_ir::stats::reduction::ReductionWeights;
 use goose_ir::stats::reduction::surviving_groups;
 use goose_ir::stats::reduction::unfiltered_dimension;
@@ -47,7 +48,6 @@ use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::CostProfile;
 use crate::planner::PhysicalPlan;
-use crate::planner::cardinality::bare;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
 use crate::planner::cardinality::selectivity;
@@ -628,7 +628,7 @@ pub(super) fn join_with_cost(
     let mut keys = Vec::new();
     for (l, r) in on {
         let e = if swapped { r } else { l };
-        if bare(e).is_none() {
+        if fact.bare_column(e).is_none() {
             return Ok(None);
         }
         if !keys.contains(e) {
@@ -675,13 +675,13 @@ pub(super) fn join_with_cost(
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
-            k.referenced_columns(&mut columns);
+            k.referenced_ids_in(&fs, &mut columns);
             let ndv = on
                 .iter()
                 .find(|(l, r)| (if swapped { r } else { l }) == k)
-                .and_then(|(l, r)| bare(if swapped { l } else { r }))
-                .and_then(|n| key_ndv(dim, n, catalog).or_else(|| rows(dim, catalog)));
-            let expression_domain = columns.iter().try_fold(1u64, |n, c| {
+                .and_then(|(l, r)| dim.bare_column(if swapped { l } else { r }))
+                .and_then(|id| key_ndv(dim, id, catalog).or_else(|| rows(dim, catalog)));
+            let expression_domain = columns.into_iter().try_fold(1u64, |n, c| {
                 Some(n.saturating_mul(key_ndv(fact, c, catalog)?))
             });
             // Grouping runs before the join. Keys without a dimension match
@@ -703,8 +703,12 @@ pub(super) fn join_with_cost(
         .iter()
         .map(|(lk, rk)| {
             let (fe, de) = if swapped { (rk, lk) } else { (lk, rk) };
-            let f_ndv = bare(fe).and_then(|n| side_key_ndv(fact, n, catalog, stats));
-            let d_ndv = bare(de).and_then(|n| side_key_ndv(dim, n, catalog, stats));
+            let f_ndv = fact
+                .bare_column(fe)
+                .and_then(|id| side_key_ndv(fact, id, catalog, stats));
+            let d_ndv = dim
+                .bare_column(de)
+                .and_then(|id| side_key_ndv(dim, id, catalog, stats));
             (f_ndv, d_ndv)
         })
         .collect();
@@ -807,7 +811,9 @@ pub(super) fn join_with_cost(
                     let dt = e.data_type(schema)?;
                     if dict_dim
                         && dt == DataType::Utf8
-                        && bare(e).is_some_and(|n| ds.index_of(n).is_some())
+                        && dim
+                            .bare_column(e)
+                            .is_some_and(|id| ds.index_of_id(id).is_some())
                     {
                         Ok(4)
                     } else {

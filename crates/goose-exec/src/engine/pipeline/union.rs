@@ -33,6 +33,7 @@ use std::sync::atomic::Ordering;
 
 use goose_ir::JoinType;
 use goose_ir::Schema;
+use goose_ir::stats::reduction::ReductionInput;
 use parking_lot::Mutex;
 
 use super::ExecutionContext;
@@ -451,8 +452,8 @@ fn estimate_branch(
                             BuildSide::Right => (l, r),
                             BuildSide::Left(_) => (r, l),
                         };
-                        let p_col = cardinality::bare(p_expr)?;
-                        let b_col = cardinality::bare(b_expr)?;
+                        let p_col = probe_plan.bare_column(p_expr)?;
+                        let b_col = build_plan.bare_column(b_expr)?;
                         let p_ndv = cardinality::key_ndv(probe_plan, p_col, ctx.catalog)?;
                         let b_ndv = cardinality::key_ndv(build_plan, b_col, ctx.catalog)
                             .map_or(build_rows, |n| (n as f64).min(build_rows));
@@ -493,7 +494,7 @@ fn estimate_branch(
                 1.0
             } else {
                 goose_ir::stats::cardinality::grouped_rows(group_exprs, in_rows, |e| {
-                    cardinality::key_ndv(input, cardinality::bare(e)?, ctx.catalog)
+                    cardinality::key_ndv(input, input.bare_column(e)?, ctx.catalog)
                 })
             };
             // Partial/Single aggregations keep per-driver local hash tables before merging.

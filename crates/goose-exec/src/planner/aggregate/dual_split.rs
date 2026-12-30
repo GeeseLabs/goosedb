@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -28,6 +29,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
+use goose_ir::stats::reduction::ReductionInput;
 use goose_vector::TableSource;
 
 use super::eager::EagerCostCtx;
@@ -38,7 +40,6 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
 use crate::planner::aggregate;
-use crate::planner::cardinality::bare;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
 use crate::planner::cardinality::selectivity;
@@ -95,46 +96,11 @@ fn mul_expr(left: Expr, right: Expr, data_type: DataType) -> Expr {
 
 pub(super) fn side_key_ndv(
     side: &PhysicalPlan,
-    col_name: &str,
+    id: ColumnId,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Option<u64> {
-    if let Some(ndv) = key_ndv(side, col_name, catalog) {
-        return Some(ndv);
-    }
-    let stats = stats?;
-    let mut cur = side;
-    loop {
-        match cur {
-            PhysicalPlan::Scan { spec } => {
-                return stats
-                    .distinct_estimate(&spec.table_name, col_name)
-                    .map(goose_ir::stats::Estimate::costing_value)
-                    .or_else(|| {
-                        stats
-                            .column_stats(&spec.table_name, col_name)
-                            .and_then(|c| {
-                                c.distinct_count
-                                    .map(goose_ir::stats::Estimate::costing_value)
-                            })
-                    })
-                    .or_else(|| stats.column_distinct_count(&spec.table_name, col_name));
-            }
-            PhysicalPlan::Filter { input, .. } | PhysicalPlan::Exchange { input, .. } => {
-                cur = input.as_ref();
-            }
-            PhysicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                let idx = schema.index_of(col_name)?;
-                let src_name = bare(exprs.get(idx)?)?;
-                return side_key_ndv(input, src_name, catalog, Some(stats));
-            }
-            _ => return None,
-        }
-    }
+    key_ndv(side, id, catalog).or_else(|| goose_ir::stats::reduction::key_ndv(side, id, stats?))
 }
 
 fn estimate_side_groups(
@@ -154,8 +120,8 @@ fn estimate_side_groups(
             known = true;
             continue;
         }
-        if let Some(name) = bare(k)
-            && let Some(ndv) = side_key_ndv(side, name, catalog, stats)
+        if let Some(id) = side.bare_column(k)
+            && let Some(ndv) = side_key_ndv(side, id, catalog, stats)
         {
             prod = (prod * (ndv.max(1) as f64)).min(side_rows);
             known = true;
@@ -378,7 +344,7 @@ pub(in crate::planner) fn try_dual_side_split(
     }
     if !on
         .iter()
-        .all(|(lk, rk)| bare(lk).is_some() && bare(rk).is_some())
+        .all(|(lk, rk)| left.bare_column(lk).is_some() && right.bare_column(rk).is_some())
     {
         return Ok(None);
     }
