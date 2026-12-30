@@ -23,6 +23,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
+use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -38,6 +39,7 @@ use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 #[test]
@@ -818,6 +820,41 @@ fn fused_agg_requires_initial_reservation() {
     let sink = Arc::new(agg).fused_sink(&schema, pool.clone()).unwrap();
     let err = sink.finish().err().unwrap();
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn fused_agg_reports_expression_errors_before_charging_for_migration() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let arg = goose_ir::binary(
+        goose_ir::lit(1_i64),
+        goose_ir::BinaryOp::IntDiv,
+        goose_ir::col_ref(schema.field(0)),
+    );
+    let agg = HashAggExec::new(
+        vec![],
+        &[sum(arg)],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(schema.clone()),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let bytes = PrimitiveAccSpec::SumI64 {
+        output_type: DataType::Int64,
+    }
+    .bytes_per_group();
+    let pool = goose_exec::MemoryPool::new(bytes);
+    let mut sink = Arc::new(agg).fused_sink(&schema, pool.clone()).unwrap();
+    let mut values = vec![ScalarValue::Int64(1); 129];
+    values[128] = ScalarValue::Int64(0);
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &[values]).with_selection(
+        SelectivityVector::from_sorted_u32_indices(129, &(0..129).step_by(2).collect::<Vec<_>>()),
+    );
+    let error = sink.ingest(batch, None).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::DivisionByZero);
+    drop(sink);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 

@@ -1,0 +1,179 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionContext;
+use goose_exec::HashAggMode;
+use goose_exec::PhysicalPlan;
+use goose_exec::execute_physical_plan;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::GlobalContext;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::TableScanSpec;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::lit;
+use goose_ir::sum;
+use goose_vector::MemoryTableSource;
+use goose_vector::TableSource;
+
+use crate::rows::make_batch;
+
+#[test]
+fn fused_aggregate_preserves_batch_error_order() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let x = col_ref(schema.field(0));
+    let quotient = binary(x.clone() + lit(1_i64), BinaryOp::IntDiv, x.clone());
+
+    let check =
+        |arg: &Expr, zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
+            let mut values = vec![ScalarValue::Int64(1); zero.max(max) + 1];
+            values[zero] = ScalarValue::Int64(0);
+            values[max] = ScalarValue::Int64(i64::MAX);
+            let batch = make_batch(&schema, vec![values]);
+            let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
+            let tables =
+                HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+            let mut input = PhysicalPlan::Scan {
+                spec: TableScanSpec::new("t", schema.clone()),
+            };
+            if let Some(predicate) = filter {
+                input = PhysicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate,
+                };
+            }
+            let agg = sum(arg.clone());
+            let output = Field::new("s", agg.get_type(), true);
+            let plan = PhysicalPlan::HashAgg {
+                input: Box::new(input),
+                group_exprs: vec![],
+                aggr_exprs: vec![agg],
+                default_groups: vec![],
+                default_key_positions: vec![],
+                mode: HashAggMode::Single,
+                schema: Schema::new(vec![output]),
+            };
+            for enabled in ["0", "1"] {
+                let _guard = GlobalContext::isolated()
+                    .env("GOOSE_EXEC_PRIMITIVES", enabled)
+                    .build()
+                    .enter();
+                let config = ExecutionConfig::default()
+                    .with_num_drivers(1)
+                    .with_batch_size(batch_size);
+                let ctx = ExecutionContext::local(&config, &tables);
+                let result = execute_physical_plan(&plan, &ctx)
+                    .map(|(batches, _)| batches[0].get_row(0)[0].clone())
+                    .map_err(|err| err.code);
+                assert_eq!(
+                    result, expected,
+                    "zero={zero} max={max} batch_size={batch_size} primitives={enabled}"
+                );
+            }
+        };
+
+    // The addition in SUM((x + 1) DIV x) runs over the whole batch before division.
+    check(&quotient, 0, 63, 129, None, Err(ErrorCode::Overflow));
+    check(&quotient, 0, 64, 64, None, Err(ErrorCode::DivisionByZero));
+    check(&quotient, 0, 64, 129, None, Err(ErrorCode::Overflow));
+    check(&quotient, 64, 128, 129, None, Err(ErrorCode::Overflow));
+
+    // A filter runs before the aggregate and excludes both hazards when it keeps only ones.
+    let predicate = binary(lit(1_i64), BinaryOp::IntDiv, x.clone()).gte(lit(0_i64));
+    check(
+        &quotient,
+        64,
+        0,
+        129,
+        Some(predicate.clone()),
+        Err(ErrorCode::DivisionByZero),
+    );
+    // The accumulated prefix would overflow UInt64 on migration. The remaining
+    // filter must report division by zero before that state is serialized.
+    check(
+        &lit(ScalarValue::UInt64(u64::MAX)),
+        64,
+        0,
+        129,
+        Some(predicate),
+        Err(ErrorCode::DivisionByZero),
+    );
+    check(
+        &quotient,
+        0,
+        64,
+        129,
+        Some(x.eq(lit(1_i64))),
+        Ok(ScalarValue::Int64(126)),
+    );
+}
+
+#[test]
+fn inline_key_fallback_checks_arguments_before_serializing_partial_sums() {
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]);
+    let quotient = binary(lit(1i64), BinaryOp::IntDiv, col_ref(schema.field(1)));
+    let sums = vec![sum(lit(ScalarValue::UInt64(u64::MAX))), sum(quotient)];
+    let output = Schema::from_fields([
+        schema.field(0).clone(),
+        Field::nullable("s", sums[0].get_type()),
+        Field::nullable("q", sums[1].get_type()),
+    ]);
+    let config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(256);
+    let tables = HashMap::new();
+    let ctx = ExecutionContext::local(&config, &tables);
+
+    // The fourth byte forces a grouped handoff before the failing argument.
+    for key in ["abc", "abcd"] {
+        let mut rows = vec![vec![ScalarValue::Utf8("a".into()), ScalarValue::Int64(1)]; 64];
+        rows.push(vec![ScalarValue::Utf8(key.into()), ScalarValue::Int64(0)]);
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Values {
+                schema: schema.clone(),
+                rows,
+            }),
+            group_exprs: vec![col_ref(schema.field(0))],
+            aggr_exprs: sums.clone(),
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Single,
+            schema: output.clone(),
+        };
+        for enabled in ["0", "1"] {
+            let _guard = GlobalContext::isolated()
+                .env("GOOSE_EXEC_PRIMITIVES", enabled)
+                .build()
+                .enter();
+            let err = execute_physical_plan(&plan, &ctx).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::DivisionByZero,
+                "key={key}, primitives={enabled}"
+            );
+        }
+    }
+}

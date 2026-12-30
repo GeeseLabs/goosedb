@@ -27,14 +27,15 @@ use parking_lot::Mutex;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
+use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::operators::filter::FilterOp;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
-use crate::operators::project::ProjectOp;
 use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKey;
@@ -75,12 +76,6 @@ pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> boo
     )
 }
 
-/// Fused trailing step retained for runtime fallback replay and profile metrics attribution.
-pub(crate) enum FusedTailStep {
-    Filter { op: FilterOp },
-    Project { op: ProjectOp },
-}
-
 /// Maximum number of groups emitted per partial-state chunk during fallback or spill migration
 /// so a tight `MemoryPool` never needs to materialize an entire hash table in one `RowVector`.
 const PARTIAL_CHUNK_GROUPS: usize = 512;
@@ -102,17 +97,17 @@ pub struct FusedAggPlan {
     pub radix_fallback_enabled: bool,
     pub est_acc_bytes_per_group: usize,
     pub(crate) host: Arc<goose_ir::GlobalContext>,
-    pub(crate) tail_steps: Vec<FusedTailStep>,
+    tail_steps: Vec<StreamStep>,
 }
 
 impl FusedAggPlan {
-    /// Attempts to compile `tail_steps` (pure `Filter`/`Project`) + `agg_exec` into a
-    /// fused primitive execution plan. Returns `None` cleanly if any expression, key type,
-    /// or aggregate falls outside the primitive subset.
+    /// Compiles the trailing filters and projects with the aggregate. Only a successful
+    /// plan takes the original operators for fallback and profiling, leaving the prefix in `steps`.
     pub(crate) fn try_compile(
         agg_exec: &Arc<HashAggExec>,
         tail_input_schema: &Schema,
-        tail_steps: &[StreamStep],
+        steps: &mut Vec<StreamStep>,
+        tail_start: usize,
         num_drivers: usize,
         host: Arc<goose_ir::GlobalContext>,
     ) -> Option<Arc<Self>> {
@@ -135,28 +130,15 @@ impl FusedAggPlan {
 
         // Lower Filter* / Project* chain into one SSA LaneProgram.
         let mut lowerer = LaneLowerer::new(tail_input_schema);
-        let mut cur_schema = tail_input_schema.clone();
-        let mut saved_steps = Vec::with_capacity(tail_steps.len());
-        for step in tail_steps {
+        let mut cur_schema = tail_input_schema;
+        for step in &steps[tail_start..] {
             match step {
                 StreamStep::Filter { op, .. } => {
-                    lowerer.lower_filter(&op.predicate, &cur_schema)?;
-                    saved_steps.push(FusedTailStep::Filter {
-                        op: op.clone_with_metrics(Arc::clone(&op.metrics)),
-                    });
+                    lowerer.lower_filter(&op.predicate, cur_schema)?;
                 }
                 StreamStep::Project { op, .. } => {
-                    lowerer.lower_project(&op.exprs, &cur_schema)?;
-                    let prev_schema = cur_schema;
-                    cur_schema = op.output_schema.as_ref().clone();
-                    saved_steps.push(FusedTailStep::Project {
-                        op: ProjectOp::new_compiled(
-                            op.exprs.clone(),
-                            &prev_schema,
-                            Arc::clone(&op.output_schema),
-                            Arc::clone(&op.metrics),
-                        ),
-                    });
+                    lowerer.lower_project(&op.exprs, cur_schema)?;
+                    cur_schema = &op.output_schema;
                 }
                 _ => return None,
             }
@@ -185,9 +167,9 @@ impl FusedAggPlan {
             let mut key_vals = Vec::with_capacity(agg_exec.group_exprs.len());
             for (expr, field) in agg_exec.group_exprs.iter().zip(layout.fields.iter()) {
                 let val = if field.inline_str_max_bytes > 0 {
-                    lowerer.lower_str_key(expr, &cur_schema, field.inline_str_max_bytes)?
+                    lowerer.lower_str_key(expr, cur_schema, field.inline_str_max_bytes)?
                 } else {
-                    lowerer.lower_expr(expr, &cur_schema)?
+                    lowerer.lower_expr(expr, cur_schema)?
                 };
                 key_vals.push(val);
             }
@@ -201,14 +183,14 @@ impl FusedAggPlan {
             match &spec.arg_expr {
                 None => agg_arg_regs.push(None),
                 Some(arg_expr) => {
-                    let mut val = lowerer.lower_expr(arg_expr, &cur_schema)?;
+                    let mut val = lowerer.lower_expr(arg_expr, cur_schema)?;
                     if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
                         // Coerce Float32 / UInt64 inputs to F64 for AvgF64.
                         let cast_expr = goose_ir::Expr::Cast {
                             expr: Box::new(arg_expr.clone()),
                             data_type: DataType::Float64,
                         };
-                        val = lowerer.lower_expr(&cast_expr, &cur_schema)?;
+                        val = lowerer.lower_expr(&cast_expr, cur_schema)?;
                     }
                     if let Some(req_ty) = required_arg_lane_type(prim) {
                         let compatible = val.lane_ty == req_ty
@@ -250,8 +232,19 @@ impl FusedAggPlan {
             radix_fallback_enabled,
             est_acc_bytes_per_group,
             host,
-            tail_steps: saved_steps,
+            tail_steps: if tail_start == 0 {
+                std::mem::take(steps)
+            } else {
+                steps.split_off(tail_start)
+            },
         }))
+    }
+
+    pub(crate) fn tail_profile(&self, mut child: ExecutionProfileNode) -> ExecutionProfileNode {
+        for step in &self.tail_steps {
+            child = step_profile_node(step, child);
+        }
+        child
     }
 }
 
@@ -489,44 +482,21 @@ impl FusedAggDriver {
         flow_bytes: Option<u64>,
     ) -> exn::Result<(), ExecError> {
         self.check_poison()?;
-        let in_rows = batch.active_rows() as u64;
-        if batch.num_rows == 0 || in_rows == 0 {
+        if batch.num_rows == 0 || batch.active_rows() == 0 {
             return Ok(());
         }
 
-        if let DriverStateKind::Fallback(agg_sink) = &mut self.state {
-            return replay_tail_steps_into_fallback(
-                &self.plan.tail_steps,
-                batch,
-                flow_bytes,
-                agg_sink,
-            );
+        if matches!(self.state, DriverStateKind::Fallback(_)) {
+            return self.ingest_fallback(batch, flow_bytes);
         }
 
         let flow_active = crate::flow::is_active();
-        let batch_bytes = if flow_active {
-            flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64)
-        } else {
-            0
-        };
         let global = &self.plan.host;
         let t0_ns = global.monotonic_ns();
-        if flow_active {
-            self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);
-        }
 
         let Some(view) = HostBatchView::from_row_vector(&batch, Some(&self.plan.program.used_cols))
         else {
-            self.transition_to_fallback()?;
-            let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
-                unreachable!()
-            };
-            return replay_tail_steps_into_fallback(
-                &self.plan.tail_steps,
-                batch,
-                flow_bytes,
-                agg_sink,
-            );
+            return self.ingest_fallback(batch, flow_bytes);
         };
 
         let DriverStateKind::Primitive(inner) = &mut self.state else {
@@ -545,7 +515,6 @@ impl FusedAggDriver {
         let mut surviving_rows = 0u64;
         let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
         let mut base = 0usize;
-        let mut need_fallback_from_tile: Option<usize> = None;
 
         while base < total {
             let tile_len = (total - base).min(TILE_LANES);
@@ -562,15 +531,14 @@ impl FusedAggDriver {
                 )
             };
             if outcome.error_mask != 0 {
-                if outcome.error_kind == KernelErrorKind::InlineStringTooLong {
-                    need_fallback_from_tile = Some(base);
-                    break;
-                }
-                return Err(exn::Exn::new(outcome.error_kind.into_exec_error()));
+                // A later tile can fail in an earlier expression. Let the batch
+                // evaluator resolve the error over the entire unconsumed suffix.
+                // Only tiles before `base` have updated aggregate state.
+                debug_assert_ne!(outcome.error_kind, KernelErrorKind::None);
+                break;
             }
             let active = outcome.active_mask;
             if active != 0 {
-                surviving_rows += active.count_ones() as u64;
                 match &mut inner.mode {
                     PrimitiveMode::Global { accs, has_rows } => {
                         *has_rows = true;
@@ -606,7 +574,6 @@ impl FusedAggDriver {
                         );
                         if let Err(err) = grow_res {
                             if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                                need_fallback_from_tile = Some(base);
                                 break;
                             }
                             return Err(err);
@@ -637,26 +604,41 @@ impl FusedAggDriver {
                             });
                         if let Err(err) = grow_res {
                             if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                                need_fallback_from_tile = Some(base);
                                 break;
                             }
                             return Err(err);
                         }
                     }
                 }
+                // Growth can fail before the tile is ingested. Replay owns that entire tile.
+                surviving_rows += active.count_ones() as u64;
             }
             base += tile_len;
         }
 
         // Attribute fused filter/project step metrics and post-filter aggregate input rows.
-        self.plan.agg_exec.metrics.add_rows_in(surviving_rows);
-        if surviving_rows > 0 || self.plan.tail_steps.is_empty() {
+        let batch_bytes = if !flow_active {
+            0
+        } else if base < total {
+            let end = sel.map_or(base, |indices| indices[base] as usize);
+            batch.decoded_bytes_in_range(0..end) as u64
+        } else {
+            flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64)
+        };
+        if surviving_rows > 0 {
+            self.plan.agg_exec.metrics.add_rows_in(surviving_rows);
             self.plan.agg_exec.metrics.add_batches_in(1);
         }
-        let mut cur_rows = in_rows;
+        if flow_active && base > 0 {
+            self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);
+        }
+        let mut cur_rows = base as u64;
         for step in &self.plan.tail_steps {
+            if cur_rows == 0 {
+                break;
+            }
             match step {
-                FusedTailStep::Filter { op } => {
+                StreamStep::Filter { op, .. } => {
                     op.metrics.add_rows_in(cur_rows);
                     op.metrics.add_batches_in(1);
                     op.metrics.add_rows_out(surviving_rows);
@@ -667,14 +649,14 @@ impl FusedAggDriver {
                         op.metrics.add_bytes_in(batch_bytes);
                         if surviving_rows > 0 {
                             let est_out = ((batch_bytes as u128 * surviving_rows as u128)
-                                / cur_rows.max(1) as u128)
+                                / cur_rows as u128)
                                 .max(1) as u64;
                             op.metrics.add_output_bytes(est_out);
                         }
                     }
                     cur_rows = surviving_rows;
                 }
-                FusedTailStep::Project { op } => {
+                StreamStep::Project { op, .. } => {
                     op.metrics.add_rows_in(cur_rows);
                     op.metrics.add_batches_in(1);
                     op.metrics.add_rows_out(cur_rows);
@@ -684,6 +666,7 @@ impl FusedAggDriver {
                         op.metrics.add_output_bytes(batch_bytes);
                     }
                 }
+                _ => unreachable!("only filters and projects enter a fused aggregate tail"),
             }
         }
         self.plan
@@ -693,18 +676,15 @@ impl FusedAggDriver {
 
         self.rows_seen = self.rows_seen.saturating_add(surviving_rows);
 
-        if let Some(failed_base) = need_fallback_from_tile {
-            self.transition_to_fallback()?;
-            let remainder = slice_unprocessed_rows(&batch, failed_base);
-            let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
-                unreachable!()
+        if base < total {
+            let remainder = if base == 0 {
+                batch
+            } else if let Some(indices) = sel {
+                batch.take(&indices[base..])
+            } else {
+                batch.slice(base, total - base)
             };
-            return replay_tail_steps_into_fallback(
-                &self.plan.tail_steps,
-                remainder,
-                None,
-                agg_sink,
-            );
+            return self.ingest_fallback(remainder, None);
         }
 
         // Hand off high-cardinality multi-driver grouping to `HashAggExec`'s lock-free radix
@@ -732,6 +712,56 @@ impl FusedAggDriver {
             }
         }
         Ok(())
+    }
+
+    fn ingest_fallback(
+        &mut self,
+        mut batch: RowVector,
+        mut flow_bytes: Option<u64>,
+    ) -> exn::Result<(), ExecError> {
+        let flow_active = crate::flow::is_active();
+        for step in &self.plan.tail_steps {
+            let mut record_input = |metrics: &OperatorMetrics| {
+                if flow_active {
+                    metrics.add_bytes_in(
+                        flow_bytes
+                            .take()
+                            .unwrap_or_else(|| batch.decoded_bytes() as u64),
+                    );
+                }
+            };
+            match step {
+                StreamStep::Filter { op, .. } => {
+                    record_input(&op.metrics);
+                    let Some(filtered) = op.process(batch)? else {
+                        return Ok(());
+                    };
+                    batch = filtered;
+                }
+                StreamStep::Project { op, .. } => {
+                    record_input(&op.metrics);
+                    batch = op.process(batch)?;
+                    if flow_active {
+                        let bytes = batch.decoded_bytes() as u64;
+                        op.metrics.add_output_bytes(bytes);
+                        flow_bytes = Some(bytes);
+                    }
+                }
+                _ => unreachable!("only filters and projects enter a fused aggregate tail"),
+            }
+        }
+
+        // Serializing existing groups or reserving memory for them can mask a SQL
+        // error in the remainder. Validate it once before migration, even when
+        // admission or key packing stopped the tile before argument evaluation.
+        if matches!(&self.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups()) {
+            self.plan.agg_exec.prepare_ingest_values(&batch, false)?;
+        }
+        self.transition_to_fallback()?;
+        let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
+            unreachable!()
+        };
+        agg_sink.ingest(&batch, flow_bytes)
     }
 
     /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded
@@ -800,37 +830,6 @@ impl FusedAggDriver {
         }
         Ok(())
     }
-}
-
-fn slice_unprocessed_rows(batch: &RowVector, start_active: usize) -> RowVector {
-    if start_active == 0 {
-        return batch.clone();
-    }
-    if batch.selection.is_none() {
-        return batch.slice(start_active, batch.num_rows - start_active);
-    }
-    let indices = batch.selection.as_ref().expect("selection").to_indices();
-    batch.take(&indices[start_active..])
-}
-
-fn replay_tail_steps_into_fallback(
-    steps: &[FusedTailStep],
-    mut batch: RowVector,
-    flow_bytes: Option<u64>,
-    agg_sink: &mut AggregateSink,
-) -> exn::Result<(), ExecError> {
-    for step in steps {
-        match step {
-            FusedTailStep::Filter { op } => match op.process(batch)? {
-                Some(b) => batch = b,
-                None => return Ok(()),
-            },
-            FusedTailStep::Project { op } => {
-                batch = op.process(batch)?;
-            }
-        }
-    }
-    agg_sink.ingest(&batch, flow_bytes)
 }
 
 impl SpillConsumer for Mutex<FusedAggDriver> {

@@ -34,6 +34,7 @@ pub use lower::LaneLowerer;
 pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
 
+#[cfg(feature = "test-utils")]
 use crate::error::ExecError;
 use crate::primitives::span::Wide128;
 
@@ -53,6 +54,7 @@ pub enum KernelErrorKind {
     DecimalOverflow = 5,
 }
 
+#[cfg(feature = "test-utils")]
 impl KernelErrorKind {
     pub fn into_exec_error(self) -> ExecError {
         match self {

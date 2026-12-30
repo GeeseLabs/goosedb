@@ -31,7 +31,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 #[test]
-fn compiled_membership_guards_division_and_clones_for_ranges() {
+fn compiled_membership_guards_division_and_preserves_decimal_errors() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("n", DataType::Int64, true),
         Field::new("d", DataType::Decimal(8, 2), false),
@@ -53,17 +53,15 @@ fn compiled_membership_guards_division_and_clones_for_ranges() {
     .and(binary(lit(8i64), BinaryOp::IntDiv, col("n")).eq(lit(4i64)))
     .and(col("d").eq(lit(ScalarValue::Decimal128(100, 8, 2))));
     let op = FilterOp::new_compiled(pred, &schema, 0.0, OperatorMetrics::new_arc());
-    let copy = op.clone_with_metrics(OperatorMetrics::new_arc());
-    assert!(!Arc::ptr_eq(&op.metrics, &copy.metrics));
     assert!(
-        copy.compiled
+        op.compiled
             .get()
             .unwrap()
             .as_ref()
             .unwrap()
             .matches_batch_schema(&batch)
     );
-    let out = copy.process(batch.clone()).unwrap().unwrap();
+    let out = op.process(batch.clone()).unwrap().unwrap();
     assert_eq!(out.active_indices().collect::<Vec<_>>(), [1]);
 
     let missing = FilterOp::new_compiled(col("missing"), &schema, 0.0, OperatorMetrics::new_arc());
