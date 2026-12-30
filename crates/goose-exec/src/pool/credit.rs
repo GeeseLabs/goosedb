@@ -43,16 +43,23 @@ use std::sync::mpsc::channel;
 
 use parking_lot::Mutex;
 
-use super::DEFAULT_CPU_QUANTUM_NS;
-use super::DriverBlock;
-#[cfg(feature = "test-utils")]
-use super::DriverTicket;
-use super::MorselThreadPool;
-use super::NESTED_NS;
-use super::QuantumStep;
-use super::WORKER_POOL;
-use super::with_driver;
 use crate::error::ExecError;
+use crate::pool::CpuCharge;
+use crate::pool::DEFAULT_CPU_QUANTUM_NS;
+use crate::pool::DriverBlock;
+#[cfg(feature = "test-utils")]
+use crate::pool::DriverTicket;
+use crate::pool::MorselThreadPool;
+use crate::pool::QuantumStep;
+use crate::pool::QueryExecutionScope;
+use crate::pool::add_delegated_cpu;
+use crate::pool::add_nested_ns;
+use crate::pool::nested_ns;
+use crate::pool::set_worker_pool;
+use crate::pool::sim::SimQuantum;
+use crate::pool::simulation_active;
+use crate::pool::with_driver;
+use crate::pool::worker_pool;
 
 pub enum Event {
     Ready,
@@ -62,7 +69,7 @@ pub enum Event {
 struct Grant {
     worker: bool,
     /// The driver's simulated quantum, which checkpoints draw on.
-    quantum: Option<super::sim::SimQuantum>,
+    quantum: Option<SimQuantum>,
 }
 struct Continuation {
     grants: Receiver<Grant>,
@@ -71,9 +78,9 @@ struct Continuation {
     pool: Arc<MorselThreadPool>,
     start: Cell<fastant::Instant>,
     nested_start: Cell<u64>,
-    cpu: Cell<Option<super::CpuCharge>>,
+    cpu: Cell<Option<CpuCharge>>,
     /// The quantum of the current grant when the pool is simulated.
-    quantum: RefCell<Option<super::sim::SimQuantum>>,
+    quantum: RefCell<Option<SimQuantum>>,
 }
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Continuation>>> = const { RefCell::new(None) };
@@ -84,27 +91,26 @@ impl Continuation {
             self.retired.set(true);
             return false;
         };
-        WORKER_POOL.set(if grant.worker {
+        set_worker_pool(if grant.worker {
             Arc::as_ptr(&self.pool.state)
         } else {
             std::ptr::null()
         });
-        self.nested_start.set(NESTED_NS.get());
+        self.nested_start.set(nested_ns());
         // A simulated grant is measured by its quantum alone; the host clock is never read.
         if grant.quantum.is_none() {
             self.start.set(fastant::Instant::now());
         }
         *self.quantum.borrow_mut() = grant.quantum;
-        self.cpu
-            .set(self.pool.worker_node.then(super::CpuCharge::start));
+        self.cpu.set(self.pool.worker_node.then(CpuCharge::start));
         true
     }
     fn report(&self, event: Event) -> bool {
         self.events
             .send((
                 event,
-                NESTED_NS.get().saturating_sub(self.nested_start.get()),
-                self.cpu.get().map_or(0, super::CpuCharge::elapsed),
+                nested_ns().saturating_sub(self.nested_start.get()),
+                self.cpu.get().map_or(0, CpuCharge::elapsed),
             ))
             .is_ok()
     }
@@ -114,10 +120,7 @@ impl Continuation {
     /// Charges one unit to the simulated quantum and reports whether the grant ends;
     /// `None` outside a simulation.
     fn tick(&self) -> Option<bool> {
-        self.quantum
-            .borrow()
-            .as_ref()
-            .map(super::sim::SimQuantum::tick)
+        self.quantum.borrow().as_ref().map(SimQuantum::tick)
     }
 }
 
@@ -166,7 +169,7 @@ pub fn retired() -> bool {
 pub(crate) fn cooperative<T: Send>(
     work: impl FnOnce() -> exn::Result<T, ExecError> + Send,
 ) -> exn::Result<T, ExecError> {
-    if !super::simulation_active() || in_continuation() {
+    if !simulation_active() || in_continuation() {
         return work();
     }
     let work = Mutex::new(Some(work));
@@ -192,7 +195,7 @@ pub fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecError> {
                 !spent || c.suspend(Event::Ready)
             } else if c.pool.state.contended()
                 && (c.start.get().elapsed().as_nanos() as u64)
-                    .saturating_sub(NESTED_NS.get().saturating_sub(c.nested_start.get()))
+                    .saturating_sub(nested_ns().saturating_sub(c.nested_start.get()))
                     >= DEFAULT_CPU_QUANTUM_NS
             {
                 let _queue = goose_ir::task_path::wait(goose_ir::task_path::Wait::PoolQueue);
@@ -227,8 +230,8 @@ impl<T> Stack<'_, T> {
         let sender = self.grant.as_ref()?;
         sender.send(grant).ok()?;
         let (event, nested, delegated) = self.events.recv().ok()?;
-        super::DELEGATED_CPU.set(super::DELEGATED_CPU.get().saturating_add(delegated));
-        NESTED_NS.set(NESTED_NS.get().saturating_add(nested));
+        add_delegated_cpu(delegated);
+        add_nested_ns(nested);
         Some(event)
     }
 
@@ -267,7 +270,7 @@ pub fn run<T: Send>(
     let branch = path.branch();
     let detach_ns = branch.now_ns();
     let pool = MorselThreadPool::global();
-    let query = super::QueryExecutionScope::capture();
+    let query = QueryExecutionScope::capture();
     let aborted = AtomicBool::new(false);
     struct AbortOnUnwind<'a> {
         aborted: &'a AtomicBool,
@@ -395,7 +398,7 @@ pub fn run<T: Send>(
                     finish(driver, stack.join());
                     break 'step QuantumStep::Done;
                 }
-                let worker = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&pool.state));
+                let worker = std::ptr::eq(worker_pool(), Arc::as_ptr(&pool.state));
                 match stack.step(Grant {
                     worker,
                     quantum: budget.simulated().cloned(),

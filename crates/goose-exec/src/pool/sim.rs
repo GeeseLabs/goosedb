@@ -44,14 +44,15 @@ use goose_ir::runtime::SimEvent;
 use goose_ir::runtime::SimFailure;
 use goose_ir::runtime::SimRuntime;
 
-use super::DriverBlock;
-use super::DriverTicket;
-use super::MorselThreadPool;
-use super::NESTED_NS;
-use super::PoolState;
-use super::QuantumBudget;
-use super::QuantumStep;
-use super::with_driver;
+use crate::pool::DriverBlock;
+use crate::pool::DriverTicket;
+use crate::pool::MorselThreadPool;
+use crate::pool::PoolState;
+use crate::pool::QuantumBudget;
+use crate::pool::QuantumStep;
+use crate::pool::QueryExecutionScope;
+use crate::pool::nested_ns;
+use crate::pool::with_driver;
 
 const SOURCE: &str = "pool";
 
@@ -60,7 +61,7 @@ const SOURCE: &str = "pool";
 /// Each unit advances virtual time once, so a quantum has one draw of its length and
 /// one owner of its virtual time.
 #[derive(Clone)]
-pub(super) struct SimQuantum(Arc<QuantumUnits>);
+pub(crate) struct SimQuantum(Arc<QuantumUnits>);
 
 struct QuantumUnits {
     used: AtomicU32,
@@ -79,7 +80,7 @@ impl SimQuantum {
 
     /// Charges one unit of work and reports whether the driver must yield: its budget
     /// is spent, or an event fell due while it worked.
-    pub(super) fn tick(&self) -> bool {
+    pub(crate) fn tick(&self) -> bool {
         let units = &self.0;
         let used = units.used.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let now = units.runtime.advance_by(units.runtime.unit_ns());
@@ -199,7 +200,7 @@ pub fn scope_quanta<S, Init, Step>(
     Step: Fn(usize, S, &QuantumBudget<'_>) -> QuantumStep<S> + Sync,
 {
     let shared = &pool.state;
-    let query = super::QueryExecutionScope::capture();
+    let query = QueryExecutionScope::capture();
     {
         let mut queue = shared.queue.lock();
         queue.clock.activate(&query.tenant);
@@ -273,7 +274,7 @@ pub fn scope_quanta<S, Init, Step>(
                 start: fastant::Instant::ZERO,
                 external: false,
                 task: None,
-                nested_ns: NESTED_NS.get(),
+                nested_ns: nested_ns(),
                 sim: Some(&quantum),
             };
             let result = catch_unwind(AssertUnwindSafe(|| {

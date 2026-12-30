@@ -45,26 +45,26 @@ impl SpillConsumer for parking_lot::Mutex<MemoryReservation> {
 
 mod ext_exec;
 pub mod ext {
-    pub use super::config::ExecutionConfigTestExt;
-    pub use super::expr_compile::CompiledProgramTestExt;
-    pub use super::expr_compile::ExprCompilerTestExt;
-    pub use super::ext_exec::*;
-    pub use super::global::ExecGlobalContextTestExt;
-    pub use super::memory_pool::MemoryPoolTestExt;
-    pub use super::memory_pool::MemoryReservationTestExt;
-    pub use super::metrics::CardinalityProfileTestExt;
-    pub use super::metrics::tails::BucketSummaryTestExt;
-    pub use super::metrics::tails::DistributionTestExt;
-    pub use super::metrics::tails::TaskStageTestExt;
-    pub use super::pool::DriverBlockTestExt;
-    pub use super::pool::DriverSignalTestExt;
-    pub use super::pool::DriverTicketTestExt;
-    pub use super::pool::MorselThreadPoolTestExt;
+    pub use crate::test_utils::config::ExecutionConfigTestExt;
+    pub use crate::test_utils::expr_compile::CompiledProgramTestExt;
+    pub use crate::test_utils::expr_compile::ExprCompilerTestExt;
+    pub use crate::test_utils::ext_exec::*;
+    pub use crate::test_utils::global::ExecGlobalContextTestExt;
+    pub use crate::test_utils::memory_pool::MemoryPoolTestExt;
+    pub use crate::test_utils::memory_pool::MemoryReservationTestExt;
+    pub use crate::test_utils::metrics::CardinalityProfileTestExt;
+    pub use crate::test_utils::metrics::tails::BucketSummaryTestExt;
+    pub use crate::test_utils::metrics::tails::DistributionTestExt;
+    pub use crate::test_utils::metrics::tails::TaskStageTestExt;
+    pub use crate::test_utils::pool::DriverBlockTestExt;
+    pub use crate::test_utils::pool::DriverSignalTestExt;
+    pub use crate::test_utils::pool::DriverTicketTestExt;
+    pub use crate::test_utils::pool::MorselThreadPoolTestExt;
 }
 
 pub mod config {
-    use super::*;
     pub use crate::config::*;
+    use crate::test_utils::*;
 
     pub trait ExecutionConfigTestExt {
         fn target_morsel_bytes(&self) -> usize;
@@ -104,8 +104,8 @@ pub mod config {
 }
 
 pub mod expr_compile {
-    use super::*;
     pub use crate::expr_compile::*;
+    use crate::test_utils::*;
 
     pub mod dag {
         pub use crate::expr_compile::dag::*;
@@ -249,8 +249,8 @@ pub mod global {
 }
 
 pub mod memory_pool {
-    use super::*;
     pub use crate::memory_pool::*;
+    use crate::test_utils::*;
 
     pub type SharedSlabs = goose_ir::hash::TableMap<(usize, usize), usize>;
 
@@ -700,8 +700,8 @@ pub mod operators {
 }
 
 pub mod pool {
-    use super::*;
     pub use crate::pool::*;
+    use crate::test_utils::*;
 
     pub fn current_pipeline_driver() -> Option<(usize, usize)> {
         crate::pool::current_pipeline_driver()

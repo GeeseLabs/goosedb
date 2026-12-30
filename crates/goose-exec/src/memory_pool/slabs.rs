@@ -19,14 +19,14 @@ use goose_ir::hash::TableMap;
 use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
 
-use super::MemoryPool;
+use crate::memory_pool::MemoryPool;
 
 pub(crate) type SharedSlabs = TableMap<SlabKey, usize>;
-pub(super) type SlabKey = (usize, usize);
-pub(super) type AcquiredAndMissing = (Vec<SlabKey>, Vec<(SlabKey, usize)>);
+pub(crate) type SlabKey = (usize, usize);
+pub(crate) type AcquiredAndMissing = (Vec<SlabKey>, Vec<(SlabKey, usize)>);
 type ShardEntryMap = TableMap<SlabKey, (AtomicUsize, usize)>;
 
-pub(super) const SLAB_SHARDS: usize = 64;
+pub(crate) const SLAB_SHARDS: usize = 64;
 
 #[inline]
 fn try_inc_nonzero(refs: &AtomicUsize) -> bool {
@@ -54,22 +54,22 @@ fn try_dec_above_one(refs: &AtomicUsize) -> bool {
 
 #[derive(Debug, Default)]
 #[repr(align(64))]
-pub(super) struct SlabShard {
-    pub(super) entries: RwLock<ShardEntryMap>,
+pub(crate) struct SlabShard {
+    pub(crate) entries: RwLock<ShardEntryMap>,
 }
 
 #[inline]
-pub(super) fn slab_shard_idx(key: SlabKey) -> usize {
+pub(crate) fn slab_shard_idx(key: SlabKey) -> usize {
     let mixed = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (key.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((mixed ^ (mixed >> 32)) as usize) & (SLAB_SHARDS - 1)
 }
 
-pub(super) fn new_slab_shards() -> Box<[SlabShard; SLAB_SHARDS]> {
+pub(crate) fn new_slab_shards() -> Box<[SlabShard; SLAB_SHARDS]> {
     Box::new(std::array::from_fn(|_| SlabShard::default()))
 }
 
-pub(super) fn group_by_shard<T: Copy>(
+pub(crate) fn group_by_shard<T: Copy>(
     items: impl IntoIterator<Item = (usize, T)>,
     cap: usize,
 ) -> ([usize; SLAB_SHARDS + 1], Vec<T>) {
@@ -102,14 +102,14 @@ pub(super) fn group_by_shard<T: Copy>(
 
 /// Write guards acquired across a deduplicated set of slab shards in strictly ascending shard
 /// order, preventing ABBA deadlocks while mutating multi-shard reservation state.
-pub(super) struct ShardWriteGuards<'a> {
+pub(crate) struct ShardWriteGuards<'a> {
     pool: &'a MemoryPool,
     shard_ids: Vec<usize>,
     guards: Vec<RwLockWriteGuard<'a, ShardEntryMap>>,
 }
 
 impl<'a> ShardWriteGuards<'a> {
-    pub(super) fn lock(pool: &'a MemoryPool, keys: impl IntoIterator<Item = SlabKey>) -> Self {
+    pub(crate) fn lock(pool: &'a MemoryPool, keys: impl IntoIterator<Item = SlabKey>) -> Self {
         let mut shard_ids: Vec<usize> = keys.into_iter().map(slab_shard_idx).collect();
         shard_ids.sort_unstable();
         shard_ids.dedup();
@@ -131,19 +131,19 @@ impl<'a> ShardWriteGuards<'a> {
     }
 
     #[inline]
-    pub(super) fn contains(&self, key: &SlabKey) -> bool {
+    pub(crate) fn contains(&self, key: &SlabKey) -> bool {
         self.guards[self.guard_idx(*key)].contains_key(key)
     }
 
     #[inline]
-    pub(super) fn sole_ref_bytes(&self, key: &SlabKey) -> Option<usize> {
+    pub(crate) fn sole_ref_bytes(&self, key: &SlabKey) -> Option<usize> {
         self.guards[self.guard_idx(*key)]
             .get(key)
             .filter(|(refs, _)| refs.load(Ordering::Acquire) == 1)
             .map(|(_, bytes)| *bytes)
     }
 
-    pub(super) fn insert_or_inc(&mut self, key: SlabKey, bytes: usize) {
+    pub(crate) fn insert_or_inc(&mut self, key: SlabKey, bytes: usize) {
         let pos = self.guard_idx(key);
         if let Some((refs, _)) = self.guards[pos].get(&key) {
             refs.fetch_add(1, Ordering::AcqRel);
@@ -153,7 +153,7 @@ impl<'a> ShardWriteGuards<'a> {
         }
     }
 
-    pub(super) fn dec_or_remove(&mut self, key: SlabKey) {
+    pub(crate) fn dec_or_remove(&mut self, key: SlabKey) {
         let pos = self.guard_idx(key);
         let remove = {
             let (refs, _) = self.guards[pos].get(&key).expect("referenced slab");
@@ -170,14 +170,14 @@ impl<'a> ShardWriteGuards<'a> {
 
 /// Slab references taken for a charge that has not committed yet. Dropping the guard
 /// gives them back, so neither an error nor an unwind leaves them charged.
-pub(super) struct AcquiredSlabs<'a> {
-    pub(super) pool: &'a MemoryPool,
-    pub(super) keys: Vec<SlabKey>,
+pub(crate) struct AcquiredSlabs<'a> {
+    pub(crate) pool: &'a MemoryPool,
+    pub(crate) keys: Vec<SlabKey>,
 }
 
 impl AcquiredSlabs<'_> {
     /// The charge now owns the references.
-    pub(super) fn commit(mut self) {
+    pub(crate) fn commit(mut self) {
         self.keys.clear();
     }
 }
@@ -190,7 +190,7 @@ impl Drop for AcquiredSlabs<'_> {
 }
 
 impl MemoryPool {
-    pub(super) fn try_acquire_existing_slabs(&self, slabs: &SharedSlabs) -> AcquiredAndMissing {
+    pub(crate) fn try_acquire_existing_slabs(&self, slabs: &SharedSlabs) -> AcquiredAndMissing {
         let mut acquired = Vec::with_capacity(slabs.len());
         let mut missing = Vec::new();
         if slabs.len() <= 8 {
@@ -232,7 +232,7 @@ impl MemoryPool {
         (acquired, missing)
     }
 
-    pub(super) fn release_slab_keys(
+    pub(crate) fn release_slab_keys(
         &self,
         keys: impl IntoIterator<Item = SlabKey>,
         count_hint: usize,

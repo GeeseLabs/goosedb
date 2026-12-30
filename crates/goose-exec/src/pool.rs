@@ -18,13 +18,12 @@
 pub(crate) mod credit;
 pub(crate) mod morsel;
 pub(crate) mod profiling;
+pub(crate) mod signal;
 pub(crate) mod sim;
+pub(crate) mod worker;
 
-use std::any::Any;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
@@ -32,22 +31,106 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use goose_ir::task_path::Wait;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 pub(crate) use self::profiling::DriverUsage;
+pub use self::signal::DriverBlock;
+pub use self::signal::DriverBlockKind;
+pub use self::signal::DriverSignal;
+pub use self::signal::DriverTicket;
+pub use self::signal::QuantumStep;
+use self::worker::Completion;
+#[cfg(feature = "test-utils")]
+pub(crate) use self::worker::DetachedScopeFixture;
+use self::worker::Driver0Path;
+use self::worker::Driver0State;
+use self::worker::ErasedFn;
+use self::worker::OuterScope;
+use self::worker::PausedDriver;
+pub(crate) use self::worker::PoolState;
+pub(crate) use self::worker::QueryExecutionScope;
+use self::worker::Runnable;
+use self::worker::ScopeCompletion;
+pub(crate) use self::worker::ScopeTask;
+use self::worker::run_claim;
+pub(crate) use self::worker::with_driver;
+use self::worker::worker_loop;
+
+struct WorkerThreadState {
+    node_pool: RefCell<Option<Arc<MorselThreadPool>>>,
+    nested_cpu: Cell<u64>,
+    delegated_cpu: Cell<u64>,
+    worker_pool: Cell<*const PoolState>,
+    nested_ns: Cell<u64>,
+    current_driver: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>>,
+    current_pipeline_driver: Cell<Option<(usize, usize)>>,
+}
+
+impl WorkerThreadState {
+    const fn new() -> Self {
+        Self {
+            node_pool: RefCell::new(None),
+            nested_cpu: Cell::new(0),
+            delegated_cpu: Cell::new(0),
+            worker_pool: Cell::new(std::ptr::null()),
+            nested_ns: Cell::new(0),
+            current_driver: RefCell::new(None),
+            current_pipeline_driver: Cell::new(None),
+        }
+    }
+}
 
 thread_local! {
-    static NODE_POOL: RefCell<Option<Arc<MorselThreadPool>>> = const { RefCell::new(None) };
-    static NESTED_CPU: Cell<u64> = const { Cell::new(0) };
-    static DELEGATED_CPU: Cell<u64> = const { Cell::new(0) };
-    static WORKER_POOL: Cell<*const PoolState> = const { Cell::new(std::ptr::null()) };
-    static NESTED_NS: Cell<u64> = const { Cell::new(0) };
-    static CURRENT_DRIVER: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>> = const { RefCell::new(None) };
-    static CURRENT_PIPELINE_DRIVER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static WORKER_STATE: WorkerThreadState = const { WorkerThreadState::new() };
+}
+
+#[inline]
+pub(crate) fn nested_ns() -> u64 {
+    WORKER_STATE.with(|s| s.nested_ns.get())
+}
+
+#[inline]
+pub(crate) fn add_nested_ns(delta: u64) {
+    WORKER_STATE.with(|s| s.nested_ns.set(s.nested_ns.get().saturating_add(delta)));
+}
+
+#[inline]
+pub(crate) fn add_delegated_cpu(delta: u64) {
+    WORKER_STATE.with(|s| {
+        s.delegated_cpu
+            .set(s.delegated_cpu.get().saturating_add(delta));
+    });
+}
+
+#[inline]
+pub(crate) fn worker_pool() -> *const PoolState {
+    WORKER_STATE.with(|s| s.worker_pool.get())
+}
+
+#[inline]
+pub(crate) fn set_worker_pool(ptr: *const PoolState) {
+    WORKER_STATE.with(|s| s.worker_pool.set(ptr));
+}
+
+#[inline]
+pub(crate) fn node_pool_clone() -> Option<Arc<MorselThreadPool>> {
+    WORKER_STATE.with(|s| s.node_pool.borrow().clone())
+}
+
+#[inline]
+pub(crate) fn replace_current_driver(
+    next: Option<(*const PoolState, goose_ir::TenantTag)>,
+) -> Option<(*const PoolState, goose_ir::TenantTag)> {
+    WORKER_STATE.with(|s| s.current_driver.replace(next))
+}
+
+#[inline]
+pub(crate) fn replace_current_pipeline_driver(
+    next: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    WORKER_STATE.with(|s| s.current_pipeline_driver.replace(next))
 }
 
 /// Returns the active `(pipeline_id, driver_id)` on the current worker thread, even when
@@ -55,13 +138,13 @@ thread_local! {
 #[inline]
 #[cfg(feature = "test-utils")]
 pub(crate) fn current_pipeline_driver() -> Option<(usize, usize)> {
-    CURRENT_PIPELINE_DRIVER.get()
+    WORKER_STATE.with(|s| s.current_pipeline_driver.get())
 }
 
 pub(crate) struct NodePoolScope(Option<Arc<MorselThreadPool>>);
 impl Drop for NodePoolScope {
     fn drop(&mut self) {
-        NODE_POOL.set(self.0.take());
+        WORKER_STATE.with(|s| s.node_pool.replace(self.0.take()));
     }
 }
 
@@ -89,352 +172,73 @@ impl ThreadTimer {
 }
 
 #[derive(Clone, Copy)]
-struct CpuCharge {
+pub(crate) struct CpuCharge {
     start: ThreadTimer,
     nested: u64,
     delegated: u64,
 }
 impl CpuCharge {
-    fn start() -> Self {
-        Self {
+    pub(crate) fn start() -> Self {
+        WORKER_STATE.with(|s| Self {
             start: ThreadTimer::start(),
-            nested: NESTED_CPU.get(),
-            delegated: DELEGATED_CPU.get(),
-        }
+            nested: s.nested_cpu.get(),
+            delegated: s.delegated_cpu.get(),
+        })
     }
-    fn elapsed(self) -> u64 {
-        self.start
-            .elapsed()
-            .saturating_sub(NESTED_CPU.get().saturating_sub(self.nested))
-            .saturating_add(DELEGATED_CPU.get().saturating_sub(self.delegated))
+    pub(crate) fn elapsed(self) -> u64 {
+        WORKER_STATE.with(|s| {
+            self.start
+                .elapsed()
+                .saturating_sub(s.nested_cpu.get().saturating_sub(self.nested))
+                .saturating_add(s.delegated_cpu.get().saturating_sub(self.delegated))
+        })
     }
 }
 
 pub(crate) const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
 
-/// A producer advances this generation when input or output credit changes.
-/// A generation observed before polling closes the check-to-park race.
-#[derive(Default)]
-pub struct DriverSignal {
-    generation: std::sync::atomic::AtomicU64,
-    pools: Mutex<SignalListeners>,
-    local: Condvar,
-}
-
-#[derive(Default)]
-struct SignalListeners {
-    pools: Vec<std::sync::Weak<PoolState>>,
-    profiled_waits: Vec<std::sync::Weak<std::sync::atomic::AtomicU64>>,
-}
-
-impl DriverSignal {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn notify(&self) {
-        let subscribers = {
-            let mut listeners = self.pools.lock();
-            self.generation.fetch_add(1, Ordering::Release);
-            if !listeners.profiled_waits.is_empty()
-                && let Some(at) = goose_ir::timeline::timestamp()
-            {
-                for wake in listeners
-                    .profiled_waits
-                    .drain(..)
-                    .filter_map(|w| w.upgrade())
-                {
-                    wake.store(at, Ordering::Release);
-                }
-            }
-            std::mem::take(&mut listeners.pools)
-        };
-        self.local.notify_all();
-        for pool in subscribers.into_iter().filter_map(|p| p.upgrade()) {
-            let _queue = pool.queue.lock();
-            pool.changed.notify_all();
-        }
-    }
-}
-
-struct PoolIoWaker {
-    pool: std::sync::Weak<PoolState>,
-    wake: Option<std::sync::Weak<std::sync::atomic::AtomicU64>>,
-}
-
-impl goose_vector::IoSignalWaker for PoolIoWaker {
-    fn wake(&self) {
-        if let Some(wake) = self.wake.as_ref().and_then(|w| w.upgrade())
-            && let Some(at) = goose_ir::timeline::timestamp()
-        {
-            wake.store(at, Ordering::Release);
-        }
-        if let Some(pool) = self.pool.upgrade() {
-            let _queue = pool.queue.lock();
-            pool.changed.notify_all();
-        }
-    }
-}
-
-#[derive(Default)]
-struct LocalIoWaiter {
-    notified: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl goose_vector::IoSignalWaker for LocalIoWaiter {
-    fn wake(&self) {
-        *self.notified.lock() = true;
-        self.cv.notify_all();
-    }
-}
-
-#[derive(Clone)]
-enum TicketSource {
-    Pool(Arc<DriverSignal>),
-    Io(Arc<dyn goose_vector::IoWakeSignal>),
-}
-
-#[derive(Clone)]
-pub struct DriverTicket {
-    source: TicketSource,
-    observed: u64,
-    /// A wait limit of the blocked source on the context's monotonic clock, such as a
-    /// capacity timeout. A simulated scheduler wakes the driver there to observe it.
-    until_ns: Option<u64>,
-}
-
-impl DriverTicket {
-    pub(crate) fn new(signal: &Arc<DriverSignal>, observed: u64) -> Self {
-        Self {
-            source: TicketSource::Pool(signal.clone()),
-            observed,
-            until_ns: None,
-        }
-    }
-
-    pub(crate) fn from_io(signal: Arc<dyn goose_vector::IoWakeSignal>, observed: u64) -> Self {
-        Self {
-            source: TicketSource::Io(signal),
-            observed,
-            until_ns: None,
-        }
-    }
-
-    fn subscribe(
-        &self,
-        pool: &std::sync::Weak<PoolState>,
-        wake: Option<&Arc<std::sync::atomic::AtomicU64>>,
-    ) {
-        match &self.source {
-            TicketSource::Pool(signal) => {
-                let mut listeners = signal.pools.lock();
-                if self.changed() {
-                    if let Some(wake) = wake {
-                        // The signal arrived before registration. This driver is ready at park
-                        // time.
-                        wake.store(0, Ordering::Release);
-                    }
-                    return;
-                }
-                if !listeners.pools.iter().any(|p| p.ptr_eq(pool)) {
-                    listeners.pools.push(pool.clone());
-                }
-                if let Some(wake) = wake {
-                    listeners.profiled_waits.retain(|w| w.strong_count() != 0);
-                    listeners.profiled_waits.push(Arc::downgrade(wake));
-                }
-            }
-            TicketSource::Io(signal) => {
-                let waker = Arc::new(PoolIoWaker {
-                    pool: pool.clone(),
-                    wake: wake.map(Arc::downgrade),
-                });
-                if !signal.subscribe(waker, self.observed)
-                    && let Some(wake) = wake
-                {
-                    wake.store(0, Ordering::Release);
-                }
-            }
-        }
-    }
-
-    fn changed(&self) -> bool {
-        match &self.source {
-            TicketSource::Pool(signal) => signal.generation() != self.observed,
-            TicketSource::Io(signal) => signal.generation() != self.observed,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DriverBlockKind {
-    ScanIo,
-    SinkIo,
-
-    ExchangeInput,
-    OutputCredit,
-}
-
-#[derive(Clone)]
-pub struct DriverBlock {
-    pub kind: DriverBlockKind,
-    pub ticket: Option<DriverTicket>,
-}
-
-impl DriverBlock {
-    pub fn scan_io(ticket: Option<DriverTicket>) -> Self {
-        Self {
-            kind: DriverBlockKind::ScanIo,
-            ticket,
-        }
-    }
-
-    pub fn sink_io(ticket: Option<DriverTicket>) -> Self {
-        Self {
-            kind: DriverBlockKind::SinkIo,
-            ticket,
-        }
-    }
-
-    pub fn exchange_input(ticket: Option<DriverTicket>) -> Self {
-        Self {
-            kind: DriverBlockKind::ExchangeInput,
-            ticket,
-        }
-    }
-
-    pub fn output_credit(ticket: Option<DriverTicket>) -> Self {
-        Self {
-            kind: DriverBlockKind::OutputCredit,
-            ticket,
-        }
-    }
-
-    fn state(&self) -> &'static str {
-        match self.kind {
-            DriverBlockKind::ScanIo => "scan IO",
-            DriverBlockKind::SinkIo => "sink IO",
-            DriverBlockKind::ExchangeInput => "exchange input",
-            DriverBlockKind::OutputCredit => "output credit",
-        }
-    }
-    fn ticket(&self) -> Option<&DriverTicket> {
-        self.ticket.as_ref()
-    }
-    fn timeout(&self) -> Duration {
-        // A source without notifications must be polled. Notified drivers
-        // still revisit deadlines and external cancellation during silence.
-        const CANCELLATION_RECHECK: Duration = Duration::from_millis(50);
-        const UNNOTIFIED_POLL: Duration = Duration::from_millis(2);
-        if self.ticket().is_some() {
-            CANCELLATION_RECHECK
-        } else {
-            UNNOTIFIED_POLL
-        }
-    }
-    fn task_wait(&self) -> goose_ir::task_path::Wait {
-        match self.kind {
-            DriverBlockKind::ScanIo => Wait::ScanIo,
-            DriverBlockKind::ExchangeInput => Wait::Input,
-            DriverBlockKind::SinkIo | DriverBlockKind::OutputCredit => Wait::Credit,
-        }
-    }
-    fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {
-        Some(goose_ir::task_path::wait(self.task_wait()))
-    }
-    pub(crate) fn wait_local(&self) {
-        if goose_ir::runtime::simulation_installed() {
-            let context = goose_ir::GlobalContext::current();
-            if let Some(runtime) = context.simulation() {
-                return sim::wait_local(runtime, self);
-            }
-        }
-        if let Some(t) = self.ticket() {
-            match &t.source {
-                TicketSource::Pool(signal) => {
-                    let mut guard = signal.pools.lock();
-                    if !t.changed() {
-                        let _wait = goose_ir::timeline::enter(|| {
-                            goose_ir::timeline::Activity::Wait(self.state())
-                        });
-                        let _sample = self.sampled_wait();
-                        signal.local.wait_for(&mut guard, self.timeout());
-                    }
-                }
-                TicketSource::Io(signal) => {
-                    if !t.changed() {
-                        let waiter = Arc::new(LocalIoWaiter::default());
-                        let waiter_dyn: Arc<dyn goose_vector::IoSignalWaker> =
-                            Arc::clone(&waiter) as _;
-                        if signal.subscribe(waiter_dyn, t.observed) {
-                            let mut notified = waiter.notified.lock();
-                            if !*notified && !t.changed() {
-                                let _wait = goose_ir::timeline::enter(|| {
-                                    goose_ir::timeline::Activity::Wait(self.state())
-                                });
-                                let _sample = self.sampled_wait();
-                                waiter.cv.wait_for(&mut notified, self.timeout());
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let _wait =
-                goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
-            let _sample = self.sampled_wait();
-            std::thread::sleep(self.timeout());
-        }
-    }
-}
-
-pub enum QuantumStep<S> {
-    Continue(S),
-    Wait(S, Duration),
-    Blocked(S, DriverBlock),
-    Done,
-}
-
 /// Disengage the outer driver's timer while a nested scope executes or waits.
 struct NestedTimer {
     cpu: Option<ThreadTimer>,
     previous_cpu: u64,
-    start: fastant::Instant,
+    pub(crate) start: fastant::Instant,
     previous: u64,
 }
 impl Drop for NestedTimer {
     fn drop(&mut self) {
-        if let Some(cpu) = self.cpu {
-            NESTED_CPU.set(self.previous_cpu.saturating_add(cpu.elapsed()));
-        }
-        NESTED_NS.set(
-            self.previous
-                .saturating_add(self.start.elapsed().as_nanos() as u64),
-        );
+        WORKER_STATE.with(|s| {
+            if let Some(cpu) = self.cpu {
+                s.nested_cpu
+                    .set(self.previous_cpu.saturating_add(cpu.elapsed()));
+            }
+            s.nested_ns.set(
+                self.previous
+                    .saturating_add(self.start.elapsed().as_nanos() as u64),
+            );
+        });
     }
 }
 pub struct QuantumBudget<'a> {
-    shared: &'a PoolState,
-    tenant: &'a goose_ir::TenantTag,
+    pub(crate) shared: &'a PoolState,
+    pub(crate) tenant: &'a goose_ir::TenantTag,
     start: fastant::Instant,
-    external: bool,
-    task: Option<&'a ScopeTask>,
-    nested_ns: u64,
+    pub(crate) external: bool,
+    pub(crate) task: Option<&'a ScopeTask>,
+    pub(crate) nested_ns: u64,
     /// Logical work budget when the pool runs under a simulation runtime.
-    sim: Option<&'a sim::SimQuantum>,
+    pub(crate) sim: Option<&'a sim::SimQuantum>,
 }
 
 impl QuantumBudget<'_> {
     /// The simulated quantum this budget draws on, shared with a credit continuation
     /// that runs inside it.
-    fn simulated(&self) -> Option<&sim::SimQuantum> {
+    pub(crate) fn simulated(&self) -> Option<&sim::SimQuantum> {
         self.sim
     }
 
-    fn elapsed_ns(&self) -> u64 {
+    pub(crate) fn elapsed_ns(&self) -> u64 {
         (self.start.elapsed().as_nanos() as u64)
-            .saturating_sub(NESTED_NS.get().saturating_sub(self.nested_ns))
+            .saturating_sub(nested_ns().saturating_sub(self.nested_ns))
     }
     #[inline]
     pub fn should_yield(&self) -> bool {
@@ -469,335 +273,6 @@ impl QuantumBudget<'_> {
     }
 }
 
-type ErasedFn = *const (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync + 'static);
-struct Completion {
-    remaining: usize,
-    in_flight: usize,
-    panic: Option<Box<dyn Any + Send>>,
-    /// Set when the scope's caller unwinds: queued drivers were retired and
-    /// in-flight claims retire after their current quantum.
-    abandoned: bool,
-}
-
-/// Keeps a scope's stack frame alive until no worker can call its borrowed closure.
-///
-/// Declared after every local the erased closure borrows, so it drops first. When
-/// the caller unwinds, it retires the scope's queued drivers and waits for in-flight
-/// claims, which would otherwise read freed stack memory.
-struct ScopeCompletion<'a> {
-    shared: &'a PoolState,
-    task: &'a Arc<ScopeTask>,
-}
-
-impl Drop for ScopeCompletion<'_> {
-    fn drop(&mut self) {
-        let task = self.task;
-        let mut c = if std::thread::panicking() {
-            let mut q = self.shared.queue.lock();
-            q.ready.retain(|r| !Arc::ptr_eq(&r.task, task));
-            q.waiting.retain(|(_, _, t, _)| !Arc::ptr_eq(t, task));
-            let mut c = task.completion.lock();
-            c.abandoned = true;
-            // Every driver not in flight has just left the queues for good.
-            c.remaining = c.in_flight;
-            drop(q);
-            c
-        } else {
-            task.completion.lock()
-        };
-        while c.remaining != 0 || c.in_flight != 0 {
-            task.done_cv.wait(&mut c);
-        }
-        drop(c);
-        let mut q = self.shared.queue.lock();
-        q.clock.deactivate(&task.query.tenant);
-        self.shared
-            .active
-            .store(q.clock.active_tenants(), Ordering::Relaxed);
-    }
-}
-
-/// Retires a claimed driver if `run_claim` unwinds before settling it, so a scope
-/// waiting on `remaining` and `in_flight` cannot hang.
-struct ClaimSettlement<'a> {
-    shared: &'a PoolState,
-    task: &'a ScopeTask,
-    settled: bool,
-}
-
-impl Drop for ClaimSettlement<'_> {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        let mut c = self.task.completion.lock();
-        c.in_flight -= 1;
-        c.remaining -= 1;
-        if c.remaining == 0 {
-            self.task.done_cv.notify_all();
-            self.shared.changed.notify_all();
-        }
-    }
-}
-
-enum Driver0State {
-    Running,
-    Ready(u64),
-    Parked(goose_ir::task_path::Wait, u64),
-}
-
-struct Driver0Path {
-    handle: goose_ir::task_path::ScopeHandle,
-    state: Driver0State,
-}
-
-impl Driver0Path {
-    fn new(handle: goose_ir::task_path::ScopeHandle) -> Self {
-        Self {
-            handle,
-            state: Driver0State::Running,
-        }
-    }
-
-    fn transition(&mut self, next: Driver0State) {
-        let now = self.handle.now_ns();
-        match self.state {
-            Driver0State::Running => {}
-            Driver0State::Ready(since) => {
-                self.handle.add_wait(
-                    goose_ir::task_path::Wait::PoolQueue,
-                    now.saturating_sub(since),
-                );
-            }
-            Driver0State::Parked(reason, since) => {
-                self.handle.add_wait(reason, now.saturating_sub(since));
-            }
-        }
-        self.state = match next {
-            Driver0State::Running => Driver0State::Running,
-            Driver0State::Ready(_) => Driver0State::Ready(now),
-            Driver0State::Parked(reason, _) => Driver0State::Parked(reason, now),
-        };
-    }
-}
-
-/// Live query resources shared by worker claims and shuffle continuations.
-/// Capture once at submission, independently of driver tuning and scheduling state.
-struct QueryExecutionScope {
-    node: Option<Arc<MorselThreadPool>>,
-    context: Arc<goose_ir::GlobalContext>,
-    tenant: goose_ir::TenantTag,
-    deadline: goose_vector::QueryDeadline,
-    scan_budget: goose_vector::ScanByteBudget,
-}
-
-impl QueryExecutionScope {
-    // Simulation and credit continuations run on the query's bound pool.
-    fn capture() -> Self {
-        let node = NODE_POOL.with_borrow(Clone::clone);
-        let tenant = node
-            .as_ref()
-            .map_or_else(Default::default, |p| p.tenant.clone());
-        Self::new(tenant, node)
-    }
-
-    fn new(tenant: goose_ir::TenantTag, node: Option<Arc<MorselThreadPool>>) -> Self {
-        Self {
-            context: goose_ir::GlobalContext::current(),
-            tenant,
-            node,
-            deadline: goose_vector::QueryDeadline::current(),
-            scan_budget: goose_vector::ScanByteBudget::current(),
-        }
-    }
-
-    /// Install the submitting query for synchronous APIs that still read ambient state.
-    #[must_use]
-    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, NodePoolScope) {
-        let node = MorselThreadPool::enter_worker(self.node.clone());
-        let context = self.context.enter();
-        let deadline = self.deadline.replace();
-        let scan = self.scan_budget.enter();
-        (scan, deadline, context, node)
-    }
-}
-
-struct ScopeTask {
-    profile_pipeline: usize,
-    profiling_active: bool,
-    profile_owner: Option<goose_ir::timeline::OperatorContext>,
-    flow_op: u32,
-    driver0_path: Option<Mutex<Driver0Path>>,
-    pool: std::sync::Weak<PoolState>,
-    query: QueryExecutionScope,
-    func: ErasedFn,
-    nested: bool,
-    worker_node: bool,
-    completion: Mutex<Completion>,
-    done_cv: Condvar,
-}
-
-// Safety: calls are made only from exclusive driver claims. The scoped caller
-// keeps the Sync closure alive until every driver and in-flight claim has retired.
-unsafe impl Send for ScopeTask {}
-unsafe impl Sync for ScopeTask {}
-
-struct Runnable {
-    task: Arc<ScopeTask>,
-    drivers: VecDeque<usize>,
-}
-struct QueueState {
-    profiling: profiling::DriverQueues,
-    running: BTreeMap<String, usize>,
-    ready: VecDeque<Runnable>,
-    waiting: Vec<(fastant::Instant, Option<DriverBlock>, Arc<ScopeTask>, usize)>,
-    clock: goose_ir::WfqClock,
-    shutdown: bool,
-}
-impl QueueState {
-    fn start_driver(&mut self, tenant: &goose_ir::TenantTag) {
-        if let Some(count) = self.running.get_mut(tenant.id()) {
-            *count += 1;
-        } else {
-            self.running.insert(tenant.id().to_owned(), 1);
-        }
-    }
-    fn stop_driver(&mut self, tenant: &goose_ir::TenantTag) {
-        if let Some(count) = self.running.get_mut(tenant.id()) {
-            *count -= 1;
-            if *count == 0 {
-                self.running.remove(tenant.id());
-            }
-        }
-    }
-    fn ready_driver(&mut self, task: Arc<ScopeTask>, driver: usize) {
-        self.profiling.ready(task.profile_pipeline, driver);
-        if driver == 0
-            && let Some(d0) = &task.driver0_path
-        {
-            d0.lock().transition(Driver0State::Ready(0));
-        }
-        if let Some(entry) = self.ready.iter_mut().find(|r| Arc::ptr_eq(&r.task, &task)) {
-            entry.drivers.push_back(driver);
-        } else {
-            self.ready.push_back(Runnable {
-                task,
-                drivers: VecDeque::from([driver]),
-            });
-        }
-    }
-
-    fn wake_due(&mut self) {
-        if self.waiting.is_empty() {
-            return;
-        }
-        let now = fastant::Instant::now();
-        let mut i = 0;
-        while i < self.waiting.len() {
-            let (at, reason, _, _) = &self.waiting[i];
-            if *at <= now
-                || reason
-                    .as_ref()
-                    .and_then(DriverBlock::ticket)
-                    .is_some_and(DriverTicket::changed)
-            {
-                let (_, _, task, d) = self.waiting.swap_remove(i);
-                self.ready_driver(task, d);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn claim(&mut self, nested_only: bool) -> Option<(Arc<ScopeTask>, usize)> {
-        self.wake_due();
-        let i = if self.ready.len() == 1 && (!nested_only || self.ready[0].task.nested) {
-            0
-        } else {
-            self.ready
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !nested_only || r.task.nested)
-                .min_by_key(|(_, r)| {
-                    (
-                        self.clock.vruntime(r.task.query.tenant.id()),
-                        !r.task.nested,
-                    )
-                })
-                .map(|(i, _)| i)?
-        };
-        self.claim_at(i)
-    }
-    fn claim_at(&mut self, i: usize) -> Option<(Arc<ScopeTask>, usize)> {
-        let mut runnable = self.ready.remove(i)?;
-        let driver = runnable.drivers.pop_front()?;
-        let task = runnable.task.clone();
-        self.profiling.dispatch(task.profile_pipeline, driver);
-        if !runnable.drivers.is_empty() {
-            self.ready.push_back(runnable);
-        }
-        if task.worker_node {
-            self.start_driver(&task.query.tenant);
-        }
-        task.completion.lock().in_flight += 1;
-        Some((task, driver))
-    }
-}
-struct PoolState {
-    queue: Mutex<QueueState>,
-    changed: Condvar,
-    active: AtomicUsize,
-    outer: AtomicUsize,
-    /// Runs every scope cooperatively on its calling thread under this runtime.
-    sim: Option<Arc<goose_ir::runtime::SimRuntime>>,
-}
-
-impl PoolState {
-    fn new(sim: Option<Arc<goose_ir::runtime::SimRuntime>>) -> Self {
-        Self {
-            queue: Mutex::new(QueueState {
-                profiling: Default::default(),
-                running: BTreeMap::new(),
-                ready: VecDeque::new(),
-                waiting: Vec::new(),
-                clock: goose_ir::WfqClock::new(2_000_000),
-                shutdown: false,
-            }),
-            changed: Condvar::new(),
-            active: AtomicUsize::new(0),
-            outer: AtomicUsize::new(0),
-            sim,
-        }
-    }
-
-    fn contended(&self) -> bool {
-        self.active.load(Ordering::Relaxed) > 1 || self.outer.load(Ordering::Relaxed) > 1
-    }
-
-    fn wait(&self, q: &mut parking_lot::MutexGuard<'_, QueueState>) {
-        if let Some(at) = q.waiting.iter().map(|(at, _, _, _)| *at).min() {
-            self.changed
-                .wait_for(q, at.saturating_duration_since(fastant::Instant::now()));
-        } else {
-            self.changed.wait(q);
-        }
-    }
-}
-
-struct PausedDriver<'a>(&'a PoolState, &'a goose_ir::TenantTag);
-impl Drop for PausedDriver<'_> {
-    fn drop(&mut self) {
-        self.0.queue.lock().start_driver(self.1);
-    }
-}
-
-struct OuterScope<'a>(&'a AtomicUsize);
-impl Drop for OuterScope<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 /// Whether the calling thread's context runs under a simulation runtime. Cheap when no
 /// runtime exists in the process, and never initializes a pool.
 pub(crate) fn simulation_active() -> bool {
@@ -807,9 +282,9 @@ pub(crate) fn simulation_active() -> bool {
 
 /// Persistent workers shared by all tenants attached to this host context.
 pub struct MorselThreadPool {
-    state: Arc<PoolState>,
+    pub(crate) state: Arc<PoolState>,
     num_workers: usize,
-    worker_node: bool,
+    pub(crate) worker_node: bool,
     tenant: goose_ir::TenantTag,
     // Bound handles share the original pool's workers and shutdown lifetime.
     owner: Option<Arc<Self>>,
@@ -848,7 +323,7 @@ impl MorselThreadPool {
 
     /// Older operator entry points obtain their pool through `global`.
     pub(crate) fn enter_query(tenant: &goose_ir::TenantTag) -> Option<NodePoolScope> {
-        (!tenant.is_default() || NODE_POOL.with_borrow(Option::is_some))
+        (!tenant.is_default() || WORKER_STATE.with(|s| s.node_pool.borrow().is_some()))
             .then(|| Self::enter_worker(Some(Self::global().for_tenant(tenant))))
     }
 
@@ -864,7 +339,7 @@ impl MorselThreadPool {
     pub fn current_or_global() -> Arc<Self> {
         // A simulation runtime on the current context outranks a worker node's pool:
         // its drivers must never reach host threads.
-        let node = NODE_POOL.with_borrow(Clone::clone);
+        let node = node_pool_clone();
         if let Some(pool) = node.as_ref()
             && !pool.is_simulated()
             && !simulation_active()
@@ -883,7 +358,7 @@ impl MorselThreadPool {
     }
 
     pub(crate) fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
-        NodePoolScope(NODE_POOL.replace(pool))
+        NodePoolScope(WORKER_STATE.with(|s| s.node_pool.replace(pool)))
     }
 
     pub(crate) fn for_worker(threads: usize) -> Self {
@@ -948,7 +423,7 @@ impl MorselThreadPool {
             match std::thread::Builder::new()
                 .name(format!("goose-worker-{worker_idx}"))
                 .spawn(move || {
-                    WORKER_POOL.set(Arc::as_ptr(&shared));
+                    set_worker_pool(Arc::as_ptr(&shared));
                     worker_loop(&shared);
                 }) {
                 Ok(_) => spawned += 1,
@@ -983,7 +458,8 @@ impl MorselThreadPool {
             // Nested work can use its enclosing CPU grant. A new caller must
             // register even if the pool appears idle before admission.
             if !self.state.contended()
-                && CURRENT_DRIVER.with_borrow(|driver| {
+                && WORKER_STATE.with(|s| {
+                    let driver = s.current_driver.borrow();
                     driver.as_ref().is_some_and(|(pool, tenant)| {
                         std::ptr::eq(*pool, Arc::as_ptr(&self.state)) && tenant == &self.tenant
                     })
@@ -1052,9 +528,11 @@ impl MorselThreadPool {
         if num_drivers == 0 {
             return;
         }
-        let node = NODE_POOL
-            .with_borrow(|node| {
-                node.as_ref()
+        let node = WORKER_STATE
+            .with(|s| {
+                s.node_pool
+                    .borrow()
+                    .as_ref()
                     .filter(|p| std::ptr::eq(p.as_ref(), self))
                     .cloned()
             })
@@ -1071,23 +549,26 @@ impl MorselThreadPool {
         let branch = path.branch();
         let query = QueryExecutionScope::new(self.tenant.clone(), node);
         let tenant = &query.tenant;
-        let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
-        let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
+        let nested = std::ptr::eq(worker_pool(), Arc::as_ptr(&self.state));
+        let in_driver = WORKER_STATE.with(|s| s.current_driver.borrow().is_some());
         let _nested_timer = in_driver.then(|| NestedTimer {
             cpu: self.worker_node.then(ThreadTimer::start),
-            previous_cpu: NESTED_CPU.get(),
+            previous_cpu: WORKER_STATE.with(|s| s.nested_cpu.get()),
             start: fastant::Instant::now(),
-            previous: NESTED_NS.get(),
+            previous: nested_ns(),
         });
         let shared = &self.state;
         // While a nested scope is executing, the enclosing driver cannot run independently.
         let paused = self
             .worker_node
             .then(|| {
-                CURRENT_DRIVER.with_borrow(|driver| {
-                    driver.as_ref().and_then(|(pool, tenant)| {
-                        std::ptr::eq(*pool, Arc::as_ptr(shared)).then(|| tenant.clone())
-                    })
+                WORKER_STATE.with(|s| {
+                    s.current_driver
+                        .borrow()
+                        .as_ref()
+                        .and_then(|(pool, tenant)| {
+                            std::ptr::eq(*pool, Arc::as_ptr(shared)).then(|| tenant.clone())
+                        })
                 })
             })
             .flatten();
@@ -1124,7 +605,7 @@ impl MorselThreadPool {
                 start,
                 external: !nested,
                 task: None,
-                nested_ns: NESTED_NS.get(),
+                nested_ns: nested_ns(),
                 sim: None,
             };
             let cpu = self.worker_node.then(CpuCharge::start);
@@ -1340,31 +821,6 @@ impl MorselThreadPool {
     }
 }
 
-fn with_driver<T>(
-    pool: &PoolState,
-    query: &QueryExecutionScope,
-    pipeline: usize,
-    driver: usize,
-    run: impl FnOnce() -> T,
-) -> T {
-    let _query_cpu = query.scan_budget.enter_query_cpu();
-    struct Restore(
-        Option<(*const PoolState, goose_ir::TenantTag)>,
-        Option<(usize, usize)>,
-    );
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CURRENT_PIPELINE_DRIVER.set(self.1);
-            CURRENT_DRIVER.set(self.0.take());
-        }
-    }
-    let _guard = Restore(
-        CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), query.tenant.clone()))),
-        CURRENT_PIPELINE_DRIVER.replace(Some((pipeline, driver))),
-    );
-    run()
-}
-
 impl Drop for MorselThreadPool {
     fn drop(&mut self) {
         if self.owner.is_some() {
@@ -1372,236 +828,5 @@ impl Drop for MorselThreadPool {
         }
         self.state.queue.lock().shutdown = true;
         self.state.changed.notify_all();
-    }
-}
-
-fn worker_loop(shared: &PoolState) {
-    let mut q = shared.queue.lock();
-    loop {
-        if q.shutdown {
-            return;
-        }
-        if let Some((task, driver)) = q.claim(false) {
-            drop(q);
-            run_claim(shared, &task, driver, false);
-            q = shared.queue.lock();
-        } else {
-            goose_ir::timeline::worker_park(true);
-            shared.wait(&mut q);
-            goose_ir::timeline::worker_park(false);
-        }
-    }
-}
-
-fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external: bool) {
-    let mut settlement = ClaimSettlement {
-        shared,
-        task,
-        settled: false,
-    };
-    let _query = task.query.enter();
-    let _flow_op = (task.flow_op != goose_vector::NO_FLOW_OP)
-        .then(|| goose_vector::enter_thread_flow_op(task.flow_op));
-    let start = fastant::Instant::now();
-    let budget = QuantumBudget {
-        shared,
-        tenant: &task.query.tenant,
-        start,
-        external,
-        task: Some(task),
-        nested_ns: NESTED_NS.get(),
-        sim: None,
-    };
-    let cpu = task.worker_node.then(CpuCharge::start);
-    // Safety: the caller observes both remaining and in_flight under completion.lock().
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
-            pipeline: task.profile_pipeline,
-            driver,
-            owner: task.profile_owner,
-        });
-        with_driver(shared, &task.query, task.profile_pipeline, driver, || {
-            if driver == 0
-                && let Some(d0) = &task.driver0_path
-            {
-                d0.lock().transition(Driver0State::Running);
-            }
-            unsafe { (&*task.func)(driver, &budget) }
-        })
-    }));
-    let quantum_end_ns = if driver == 0 {
-        task.driver0_path
-            .as_ref()
-            .map(|d0| d0.lock().handle.now_ns())
-    } else {
-        None
-    };
-    let elapsed = cpu
-        .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
-        .max(1);
-    let mut next = match result {
-        Ok(step) => step,
-        Err(payload) => {
-            let mut completion = task.completion.lock();
-            if completion.panic.is_none() {
-                completion.panic = Some(payload);
-            } else {
-                drop(completion);
-                // A payload destructor can re-enter the scheduler or itself panic.
-                if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                    std::mem::forget(nested);
-                }
-            }
-            QuantumStep::Done
-        }
-    };
-    let mut q = shared.queue.lock();
-    if let (Some(end_ns), Some(d0)) = (quantum_end_ns, &task.driver0_path) {
-        let d0 = d0.lock();
-        let settle_gap = d0.handle.now_ns().saturating_sub(end_ns);
-        d0.handle.add_os_off_cpu(settle_gap);
-    }
-    let mut c = task.completion.lock();
-    if task.worker_node {
-        q.stop_driver(&task.query.tenant);
-    }
-    q.clock.charge(&task.query.tenant, elapsed);
-    if c.abandoned {
-        next = QuantumStep::Done;
-    }
-    match next {
-        QuantumStep::Continue(()) => {
-            q.ready_driver(task.clone(), driver);
-            shared.changed.notify_all();
-        }
-        QuantumStep::Wait((), delay) => {
-            if driver == 0
-                && let Some(d0) = &task.driver0_path
-            {
-                d0.lock().transition(Driver0State::Parked(
-                    goose_ir::task_path::Wait::PoolQueue,
-                    0,
-                ));
-            }
-            q.profiling.park(task, driver, delay, None);
-            let at = fastant::Instant::now() + delay;
-            let earlier = q.waiting.iter().all(|(old, _, _, _)| *old > at);
-            q.waiting.push((at, None, task.clone(), driver));
-            if earlier {
-                shared.changed.notify_all();
-            }
-        }
-        QuantumStep::Blocked((), reason) => {
-            if driver == 0
-                && let Some(d0) = &task.driver0_path
-            {
-                d0.lock()
-                    .transition(Driver0State::Parked(reason.task_wait(), 0));
-            }
-            q.profiling
-                .park(task, driver, reason.timeout(), Some(&reason));
-            q.waiting.push((
-                fastant::Instant::now() + reason.timeout(),
-                Some(reason),
-                task.clone(),
-                driver,
-            ));
-            shared.changed.notify_all();
-        }
-        QuantumStep::Done => {
-            c.remaining -= 1;
-            if c.remaining == 0 {
-                task.done_cv.notify_all();
-                shared.changed.notify_all();
-            }
-        }
-    }
-    c.in_flight -= 1;
-    settlement.settled = true;
-}
-
-#[cfg(feature = "test-utils")]
-#[derive(Clone)]
-pub(crate) struct DetachedScopeFixture {
-    state: Arc<PoolState>,
-    task: Arc<ScopeTask>,
-}
-
-#[cfg(feature = "test-utils")]
-impl DetachedScopeFixture {
-    pub(crate) fn new(remaining: usize, in_flight: usize) -> Self {
-        let state = Arc::new(PoolState::new(None));
-        let query = QueryExecutionScope::capture();
-        state.queue.lock().clock.activate(&query.tenant);
-        let func: &'static (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) =
-            Box::leak(Box::new(|_: usize, _: &QuantumBudget<'_>| {
-                QuantumStep::Continue(())
-            }));
-        let task = Arc::new(ScopeTask {
-            profile_pipeline: 0,
-            profiling_active: false,
-            profile_owner: None,
-            flow_op: goose_vector::NO_FLOW_OP,
-            driver0_path: None,
-            pool: Arc::downgrade(&state),
-            query,
-            func: std::ptr::from_ref(func),
-            nested: false,
-            worker_node: false,
-            completion: Mutex::new(Completion {
-                remaining,
-                in_flight,
-                panic: None,
-                abandoned: false,
-            }),
-            done_cv: Condvar::new(),
-        });
-        Self { state, task }
-    }
-
-    pub(crate) fn push_ready(&self, drivers: &[usize]) {
-        self.state.queue.lock().ready.push_back(Runnable {
-            task: self.task.clone(),
-            drivers: drivers.iter().copied().collect(),
-        });
-    }
-
-    pub(crate) fn unwind_scope_completion(&self) {
-        let _completion = ScopeCompletion {
-            shared: &self.state,
-            task: &self.task,
-        };
-        panic!("caller unwinds while a driver is in flight");
-    }
-
-    pub(crate) fn unwind_claim_settlement(&self) {
-        let _settlement = ClaimSettlement {
-            shared: &self.state,
-            task: &self.task,
-            settled: false,
-        };
-        panic!("scheduler bookkeeping failed");
-    }
-
-    pub(crate) fn notify_done_cv(&self) -> bool {
-        self.task.done_cv.notify_one()
-    }
-
-    pub(crate) fn completion_state(&self) -> (bool, usize, usize) {
-        let c = self.task.completion.lock();
-        (c.abandoned, c.remaining, c.in_flight)
-    }
-
-    pub(crate) fn queue_state(&self) -> (bool, bool, usize) {
-        let q = self.state.queue.lock();
-        (
-            q.ready.is_empty(),
-            q.waiting.is_empty(),
-            q.clock.active_tenants(),
-        )
-    }
-
-    pub(crate) fn run_claim(&self, driver: usize, nested: bool) {
-        run_claim(&self.state, &self.task, driver, nested);
     }
 }
