@@ -87,8 +87,14 @@ pub(crate) fn run_sink_driver_tasks_quanta<'a, S: Send>(
         }
         advance(state)
     };
+    let host = ctx
+        .memory_pool
+        .as_ref()
+        .and_then(|pool| pool.host().cloned())
+        .unwrap_or_else(crate::pool::active_driver_host);
     schedule_on(
-        || MorselThreadPool::global().for_tenant(&ctx.config.tenant),
+        host,
+        |host| MorselThreadPool::current_or_for_host(host).for_tenant(&ctx.config.tenant),
         sink_kind,
         count,
         &init,
@@ -102,12 +108,36 @@ pub fn schedule_sink_drivers<'a, S: Send>(
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
-    schedule_on(MorselThreadPool::global, sink_kind, count, init, more)
+    schedule_sink_drivers_for_host(
+        crate::pool::active_driver_host(),
+        sink_kind,
+        count,
+        init,
+        more,
+    )
+}
+
+pub fn schedule_sink_drivers_for_host<'a, S: Send>(
+    host: Arc<goose_ir::GlobalContext>,
+    sink_kind: &PipelineSinkKind<'a>,
+    count: usize,
+    init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
+    more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    schedule_on(
+        host,
+        MorselThreadPool::current_or_for_host,
+        sink_kind,
+        count,
+        init,
+        more,
+    )
 }
 
 // Resolve the pool lazily so an inline pull never starts worker threads.
 fn schedule_on<'a, S: Send>(
-    pool: impl FnOnce() -> Arc<MorselThreadPool>,
+    host: Arc<goose_ir::GlobalContext>,
+    pool: impl FnOnce(&goose_ir::GlobalContext) -> Arc<MorselThreadPool>,
     sink_kind: &PipelineSinkKind<'a>,
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
@@ -121,13 +151,13 @@ fn schedule_on<'a, S: Send>(
         _ => None,
     };
     // Checks the context only: a native query must not create the process pool here.
-    if pull.is_some() && crate::pool::simulation_active() {
+    if pull.is_some() && crate::pool::simulation_active_for_host(&host) {
         // A simulated pool runs every driver on one thread, so no pull sink may park
         // it on the output slot. Each driver yields to the cooperative scheduler
         // instead, and the first error retires its siblings. Credit-paced sinks below
         // keep their continuations, which suspend as blocked simulated drivers. A
         // cancelled stream or query fails the driver instead of ending it as complete.
-        let result = run_driver_tasks_quanta(&pool(), count, init, &|state| {
+        let result = run_driver_tasks_quanta(&pool(&host), count, init, &|state| {
             if let Some(sink) = pull
                 && sink.producer_retired()?
             {
@@ -147,15 +177,16 @@ fn schedule_on<'a, S: Send>(
     | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) = sink_kind
     {
         return run_scoped_sink_drivers(
+            host,
             pool,
             count,
             "Missing pull driver outcome",
             &|| sink.cancel_producer(),
-            &|d| {
+            &|d, host| {
                 let mut state = init(d)?;
                 while !sink.producer_retired()? && more(&mut state)? {
                     if let Some(reason) = state.blocked.take() {
-                        reason.wait_local();
+                        reason.wait_local_for_host(host);
                     }
                 }
                 Ok(state.sink)
@@ -169,7 +200,7 @@ fn schedule_on<'a, S: Send>(
                 | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
         )
     {
-        let _driver = pool().enter_driver();
+        let _driver = pool(&host).enter_driver();
         return crate::pool::credit::run(count, |d| {
             let mut state = init(d)?;
             while more(&mut state)? {
@@ -178,7 +209,7 @@ fn schedule_on<'a, S: Send>(
             Ok(state.sink)
         });
     }
-    run_driver_tasks_quanta(&pool(), count, init, more)
+    run_driver_tasks_quanta(&pool(&host), count, init, more)
 }
 
 pub fn run_driver_tasks_quanta<'a, S: Send>(
@@ -232,14 +263,15 @@ pub fn run_driver_tasks_quanta<'a, S: Send>(
 /// Runs pull-stream drivers outside `MorselThreadPool::global()` so a paused consumer
 /// holding a channel-full pull stream cannot block a pool worker during nested scopes.
 fn run_scoped_sink_drivers<T: Send>(
-    pool: impl FnOnce() -> Arc<MorselThreadPool>,
+    global: Arc<goose_ir::GlobalContext>,
+    pool: impl FnOnce(&goose_ir::GlobalContext) -> Arc<MorselThreadPool>,
     count: usize,
     missing_msg: &'static str,
     abort: &(dyn Fn() + Sync),
-    work: &(dyn Fn(usize) -> exn::Result<T, ExecError> + Sync),
+    work: &(dyn Fn(usize, &goose_ir::GlobalContext) -> exn::Result<T, ExecError> + Sync),
 ) -> exn::Result<Vec<T>, ExecError> {
     if count <= 1 {
-        return match work(0) {
+        return match work(0, &global) {
             Ok(value) => Ok(vec![value]),
             Err(error) => {
                 abort();
@@ -249,8 +281,7 @@ fn run_scoped_sink_drivers<T: Send>(
     }
     let first_error = Mutex::new(None);
     let outcomes: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
-    let global = goose_ir::GlobalContext::current();
-    let pool = pool();
+    let pool = pool(&global);
     let deadline = goose_vector::QueryDeadline::current();
     let scan_budget = goose_vector::ScanByteBudget::current();
     let record_error = |error: exn::Exn<ExecError>| {
@@ -260,8 +291,8 @@ fn run_scoped_sink_drivers<T: Send>(
             abort();
         }
     };
-    let run_one = |driver: usize| {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(driver)))
+    let run_one = |driver: usize, host: &goose_ir::GlobalContext| {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(driver, host)))
             .unwrap_or_else(|_| Err(ExecError::internal("Pipeline driver panicked").into()));
         match outcome {
             Ok(value) => *outcomes[driver].lock() = Some(value),
@@ -283,7 +314,7 @@ fn run_scoped_sink_drivers<T: Send>(
                     let _query = pool.enter_driver();
                     let _deadline = deadline.enter();
                     let _scan_budget = scan_budget.enter();
-                    run_one(driver);
+                    run_one(driver, &global);
                 }) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -297,7 +328,7 @@ fn run_scoped_sink_drivers<T: Send>(
                 }
             }
         }
-        run_one(0);
+        run_one(0, &global);
         for handle in handles {
             if handle.join().is_err() {
                 record_error(ExecError::internal("Pipeline driver panicked").into());

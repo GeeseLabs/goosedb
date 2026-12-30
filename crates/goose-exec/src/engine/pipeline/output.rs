@@ -73,9 +73,9 @@ struct DriverStats {
 impl DriverStats {
     fn finish(
         &mut self,
+        host: &GlobalContext,
         close: impl FnOnce() -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let host = GlobalContext::current();
         let cpu = host.thread_cpu_time_ns();
         let start = ProfileStart::now();
         close()?;
@@ -89,7 +89,20 @@ impl DriverStats {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn schedule<S, T>(
+    admission: Admission,
+    open: impl Fn() -> S + Sync,
+    next: impl Fn() -> exn::Result<Option<T>, ExecError> + Sync,
+    consume: impl Fn(&mut S, T) -> exn::Result<(), ExecError> + Sync,
+    close: impl Fn(S) -> exn::Result<(), ExecError> + Sync,
+) -> exn::Result<OutputSchedule, ExecError> {
+    let host = crate::pool::active_driver_host();
+    schedule_for_host(&host, admission, open, next, consume, close)
+}
+
+pub fn schedule_for_host<S, T>(
+    host: &GlobalContext,
     admission: Admission,
     open: impl Fn() -> S + Sync,
     next: impl Fn() -> exn::Result<Option<T>, ExecError> + Sync,
@@ -104,12 +117,12 @@ pub fn schedule<S, T>(
         while !stopped.load(Ordering::Acquire) {
             let Some(item) = next()? else {
                 if !admission.finish_only && !stopped.load(Ordering::Acquire) {
-                    stats.finish(|| close(state))?;
+                    stats.finish(host, || close(state))?;
                 }
                 break;
             };
             if admission.finish_only {
-                stats.finish(|| consume(&mut state, item))?;
+                stats.finish(host, || consume(&mut state, item))?;
             } else {
                 consume(&mut state, item)?;
                 stats.batches += 1;
@@ -119,7 +132,6 @@ pub fn schedule<S, T>(
         Ok(())
     };
     let run = |_| -> exn::Result<DriverStats, ExecError> {
-        let host = GlobalContext::current();
         let mut stats = DriverStats {
             cpu_ns: host.thread_cpu_time_ns(),
             ..Default::default()
@@ -141,7 +153,7 @@ pub fn schedule<S, T>(
         vec![credit::cooperative(|| run(0))?]
     } else {
         let count = summary.admitted as usize;
-        crate::pool::MorselThreadPool::global()
+        crate::pool::MorselThreadPool::current_or_for_host(host)
             .map(count, count, run)
             .into_iter()
             .collect::<exn::Result<Vec<_>, ExecError>>()?
@@ -169,6 +181,11 @@ pub(crate) fn drain(
     stream: &StreamingShuffle<'_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
+    let host = ctx
+        .memory_pool
+        .as_ref()
+        .and_then(|pool| pool.host().cloned())
+        .unwrap_or_else(crate::pool::active_driver_host);
     let admission = Admission {
         requested: ctx.config.num_drivers,
         units: rows.num_batches(),
@@ -177,7 +194,8 @@ pub(crate) fn drain(
         concurrent: stream.concurrent_writers(),
         capacity: stream.writer_capacity(),
     };
-    schedule(
+    schedule_for_host(
+        &host,
         admission,
         || stream.writer(),
         || rows.next_charged_batch_checking(None, "Shuffle root", &|| ctx.check_cancelled()),
@@ -197,6 +215,11 @@ pub(crate) fn finish_stream(
     stream: &StreamingShuffle<'_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
+    let host = ctx
+        .memory_pool
+        .as_ref()
+        .and_then(|pool| pool.host().cloned())
+        .unwrap_or_else(crate::pool::active_driver_host);
     let admission = Admission {
         requested: ctx.config.num_drivers,
         units: sinks.len(),
@@ -206,7 +229,8 @@ pub(crate) fn finish_stream(
         capacity: stream.writer_capacity(),
     };
     let pending = Mutex::new(sinks.into_iter());
-    schedule(
+    schedule_for_host(
+        &host,
         admission,
         || (),
         || {

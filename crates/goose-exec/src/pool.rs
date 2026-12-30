@@ -65,6 +65,7 @@ struct WorkerThreadState {
     worker_pool: Cell<*const PoolState>,
     nested_ns: Cell<u64>,
     current_driver: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>>,
+    driver_host: RefCell<Option<Arc<goose_ir::GlobalContext>>>,
     current_pipeline_driver: Cell<Option<(usize, usize)>>,
 }
 
@@ -77,6 +78,7 @@ impl WorkerThreadState {
             worker_pool: Cell::new(std::ptr::null()),
             nested_ns: Cell::new(0),
             current_driver: RefCell::new(None),
+            driver_host: RefCell::new(None),
             current_pipeline_driver: Cell::new(None),
         }
     }
@@ -127,6 +129,25 @@ pub(crate) fn replace_current_driver(
 }
 
 #[inline]
+pub(crate) fn replace_driver_host(
+    next: Option<Arc<goose_ir::GlobalContext>>,
+) -> Option<Arc<goose_ir::GlobalContext>> {
+    WORKER_STATE.with(|s| s.driver_host.replace(next))
+}
+
+#[inline]
+pub(crate) fn current_driver_host() -> Option<Arc<goose_ir::GlobalContext>> {
+    WORKER_STATE.with(|s| s.driver_host.borrow().clone())
+}
+
+#[inline]
+pub(crate) fn active_driver_host() -> Arc<goose_ir::GlobalContext> {
+    current_driver_host()
+        .or_else(|| node_pool_clone().and_then(|pool| pool.host().cloned()))
+        .unwrap_or_else(goose_ir::GlobalContext::current)
+}
+
+#[inline]
 pub(crate) fn replace_current_pipeline_driver(
     next: Option<(usize, usize)>,
 ) -> Option<(usize, usize)> {
@@ -154,17 +175,16 @@ struct ThreadTimer {
     wall: fastant::Instant,
 }
 impl ThreadTimer {
-    fn start() -> Self {
+    fn start(host: &goose_ir::GlobalContext) -> Self {
         Self {
-            cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
+            cpu: host.thread_cpu_time_ns(),
             wall: fastant::Instant::now(),
         }
     }
-    fn elapsed(self) -> u64 {
+    fn elapsed(self, host: &goose_ir::GlobalContext) -> u64 {
         self.cpu
             .and_then(|start| {
-                goose_ir::GlobalContext::current()
-                    .thread_cpu_time_ns()
+                host.thread_cpu_time_ns()
                     .map(|end| end.saturating_sub(start))
             })
             .unwrap_or_else(|| self.wall.elapsed().as_nanos() as u64)
@@ -179,16 +199,24 @@ pub(crate) struct CpuCharge {
 }
 impl CpuCharge {
     pub(crate) fn start() -> Self {
+        let host = active_driver_host();
+        Self::start_for_host(&host)
+    }
+    pub(crate) fn start_for_host(host: &goose_ir::GlobalContext) -> Self {
         WORKER_STATE.with(|s| Self {
-            start: ThreadTimer::start(),
+            start: ThreadTimer::start(host),
             nested: s.nested_cpu.get(),
             delegated: s.delegated_cpu.get(),
         })
     }
     pub(crate) fn elapsed(self) -> u64 {
+        let host = active_driver_host();
+        self.elapsed_for_host(&host)
+    }
+    pub(crate) fn elapsed_for_host(self, host: &goose_ir::GlobalContext) -> u64 {
         WORKER_STATE.with(|s| {
             self.start
-                .elapsed()
+                .elapsed(host)
                 .saturating_sub(s.nested_cpu.get().saturating_sub(self.nested))
                 .saturating_add(s.delegated_cpu.get().saturating_sub(self.delegated))
         })
@@ -199,6 +227,7 @@ pub(crate) const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
 
 /// Disengage the outer driver's timer while a nested scope executes or waits.
 struct NestedTimer {
+    host: Arc<goose_ir::GlobalContext>,
     cpu: Option<ThreadTimer>,
     previous_cpu: u64,
     pub(crate) start: fastant::Instant,
@@ -209,7 +238,7 @@ impl Drop for NestedTimer {
         WORKER_STATE.with(|s| {
             if let Some(cpu) = self.cpu {
                 s.nested_cpu
-                    .set(self.previous_cpu.saturating_add(cpu.elapsed()));
+                    .set(self.previous_cpu.saturating_add(cpu.elapsed(&self.host)));
             }
             s.nested_ns.set(
                 self.previous
@@ -276,13 +305,17 @@ impl QuantumBudget<'_> {
 /// Whether the calling thread's context runs under a simulation runtime. Cheap when no
 /// runtime exists in the process, and never initializes a pool.
 pub(crate) fn simulation_active() -> bool {
-    goose_ir::runtime::simulation_installed()
-        && goose_ir::GlobalContext::current().simulation().is_some()
+    goose_ir::runtime::simulation_installed() && active_driver_host().simulation().is_some()
+}
+
+pub(crate) fn simulation_active_for_host(host: &goose_ir::GlobalContext) -> bool {
+    goose_ir::runtime::simulation_installed() && host.simulation().is_some()
 }
 
 /// Persistent workers shared by all tenants attached to this host context.
 pub struct MorselThreadPool {
     pub(crate) state: Arc<PoolState>,
+    host: Option<Arc<goose_ir::GlobalContext>>,
     num_workers: usize,
     pub(crate) worker_node: bool,
     tenant: goose_ir::TenantTag,
@@ -297,6 +330,15 @@ impl MorselThreadPool {
             .morsel_pool(host)
     }
 
+    pub(crate) fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
+        self.host.as_ref()
+    }
+
+    pub fn with_host(mut self, host: Arc<goose_ir::GlobalContext>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
     /// Submit work under this identity without changing other users of the pool.
     pub fn for_tenant(self: &Arc<Self>, tenant: &goose_ir::TenantTag) -> Arc<Self> {
         if &self.tenant == tenant {
@@ -309,6 +351,7 @@ impl MorselThreadPool {
     fn bound(self: &Arc<Self>, tenant: &goose_ir::TenantTag) -> Self {
         Self {
             state: self.state.clone(),
+            host: self.host.clone(),
             num_workers: self.num_workers,
             worker_node: self.worker_node,
             tenant: tenant.clone(),
@@ -342,11 +385,22 @@ impl MorselThreadPool {
         let node = node_pool_clone();
         if let Some(pool) = node.as_ref()
             && !pool.is_simulated()
-            && !simulation_active()
+            && !goose_ir::runtime::simulation_installed()
         {
             return pool.clone();
         }
-        let host = goose_ir::GlobalContext::current();
+        let host = active_driver_host();
+        Self::current_or_for_host(&host)
+    }
+
+    pub fn current_or_for_host(host: &goose_ir::GlobalContext) -> Arc<Self> {
+        let node = node_pool_clone();
+        if let Some(pool) = node.as_ref()
+            && !pool.is_simulated()
+            && !simulation_active_for_host(host)
+        {
+            return pool.clone();
+        }
         if let Some(pool) = node
             && host
                 .simulation()
@@ -354,7 +408,7 @@ impl MorselThreadPool {
         {
             return pool;
         }
-        Self::for_host(&host)
+        Self::for_host(host)
     }
 
     pub(crate) fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
@@ -394,6 +448,7 @@ impl MorselThreadPool {
     pub fn simulated(runtime: Arc<goose_ir::runtime::SimRuntime>, logical_workers: usize) -> Self {
         Self {
             state: Arc::new(PoolState::new(Some(runtime))),
+            host: None,
             num_workers: logical_workers.max(1),
             worker_node: false,
             tenant: Default::default(),
@@ -436,6 +491,7 @@ impl MorselThreadPool {
 
         Self {
             state,
+            host: None,
             num_workers: spawned,
             worker_node: false,
             tenant: Default::default(),
@@ -547,12 +603,14 @@ impl MorselThreadPool {
         }
         let path = goose_ir::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
-        let query = QueryExecutionScope::new(self.tenant.clone(), node);
+        let host = self.host.clone().unwrap_or_else(active_driver_host);
+        let query = QueryExecutionScope::for_host(host, self.tenant.clone(), node);
         let tenant = &query.tenant;
         let nested = std::ptr::eq(worker_pool(), Arc::as_ptr(&self.state));
         let in_driver = WORKER_STATE.with(|s| s.current_driver.borrow().is_some());
         let _nested_timer = in_driver.then(|| NestedTimer {
-            cpu: self.worker_node.then(ThreadTimer::start),
+            host: Arc::clone(query.host()),
+            cpu: self.worker_node.then(|| ThreadTimer::start(query.host())),
             previous_cpu: WORKER_STATE.with(|s| s.nested_cpu.get()),
             start: fastant::Instant::now(),
             previous: nested_ns(),
@@ -608,7 +666,9 @@ impl MorselThreadPool {
                 nested_ns: nested_ns(),
                 sim: None,
             };
-            let cpu = self.worker_node.then(CpuCharge::start);
+            let cpu = self
+                .worker_node
+                .then(|| CpuCharge::start_for_host(query.host()));
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
                     pipeline: profile_pipeline,
@@ -629,7 +689,7 @@ impl MorselThreadPool {
             }
             queue.clock.charge(
                 tenant,
-                cpu.map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
+                cpu.map_or_else(|| budget.elapsed_ns(), |c| c.elapsed_for_host(query.host()))
                     .max(1),
             );
             match result {
@@ -692,7 +752,7 @@ impl MorselThreadPool {
                 ErasedFn,
             >(dyn_ref as *const _)
         };
-        let flow_op = if crate::flow::is_active() {
+        let flow_op = if crate::flow::is_active_for_host(query.host()) {
             goose_vector::current_thread_flow_op()
         } else {
             goose_vector::NO_FLOW_OP

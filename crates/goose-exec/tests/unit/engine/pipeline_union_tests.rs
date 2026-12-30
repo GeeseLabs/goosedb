@@ -354,3 +354,20 @@ fn union_passes_filters_through_nested_membership_joins() {
     );
     assert!(format!("{prof:?}").contains("RuntimeFilterExec ([ts])"));
 }
+
+#[test]
+fn explicit_host_union_budget_bypasses_ambient_context() {
+    let ambient = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(1 << 30))
+        .build();
+    let _ambient_guard = ambient.enter();
+
+    let explicit = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(8 << 30))
+        .build();
+    let cfg = ExecutionConfig::for_host(&explicit);
+    let catalog = HashMap::new();
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+    // 8 GiB / 64 = 128 MiB (whereas ambient 1 GiB / 64 clamped would be 32 MiB).
+    assert_eq!(union_extra_budget(&ctx), 128 * MIB);
+}

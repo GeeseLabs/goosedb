@@ -235,6 +235,20 @@ fn explicit_host_and_tenant_survive_nested_submissions() {
         assert_eq!(usage[0].weight, tenant.weight());
         assert_eq!(usage[0].completed_ops, 6);
     }
+
+    // Also verify `with_host` propagates the explicit host across worker threads without
+    // requiring `host.enter()` on the submitting caller thread.
+    let explicit = goose_ir::GlobalContext::isolated()
+        .env("POOL_EXPLICIT_HOST", "isolated-pool")
+        .build();
+    let bound_pool = Arc::new(MorselThreadPool::for_worker(2).with_host(explicit.clone()));
+    bound_pool.for_tenant(&tenant).scope(2, &|_| {
+        assert!(Arc::ptr_eq(&goose_ir::GlobalContext::current(), &explicit));
+        assert_eq!(
+            MorselThreadPool::current_or_for_host(&explicit).tenant(),
+            &tenant
+        );
+    });
 }
 
 #[test]
