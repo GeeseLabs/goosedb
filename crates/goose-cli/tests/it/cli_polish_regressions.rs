@@ -1611,3 +1611,117 @@ read_only = false
         "thread count must be at least 1"
     );
 }
+
+#[test]
+fn workspace_selection_unifies_no_workspace_and_pure_local_diff() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let outside = CliFixture::new();
+
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("a.csv"), "id,val\n1,10\n2,20\n").unwrap();
+    let outside_csv = outside.0.join("b.csv");
+    fs::write(&outside_csv, "id,val\n1,10\n2,99\n").unwrap();
+
+    // Local directory Goosefile that confines paths when auto-discovered and is rejected as a
+    // remote workspace (`Remote workspaces cannot use local files`).
+    let local_ws = root.join("Goosefile.toml");
+    fs::write(
+        &local_ws,
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"directory\"\nuri = \"./data\"\nread_only = true\n",
+    )
+    .unwrap();
+
+    // 1. Pure local file-to-file `goose diff` (normal and `--show-sql`) outside CWD succeeds
+    //    without `-w` or `--no-workspace` despite `./Goosefile.toml` in CWD.
+    let diff_local = goose(root)
+        .args([
+            "diff",
+            "--key",
+            "id",
+            "--format",
+            "json",
+            outside_csv.to_str().unwrap(),
+            "a.csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_local.status.code(),
+        Some(1),
+        "pure local diff failed:\n{}",
+        String::from_utf8_lossy(&diff_local.stderr)
+    );
+    let diff_local_sql = goose(root)
+        .args(["diff", "--show-sql", outside_csv.to_str().unwrap(), "a.csv"])
+        .output()
+        .unwrap();
+    assert!(
+        diff_local_sql.status.success(),
+        "pure local diff --show-sql failed:\n{}",
+        String::from_utf8_lossy(&diff_local_sql.stderr)
+    );
+
+    // 2. Remote `diff`, `diff --show-sql`, and `inspect` honor `--no-workspace` by suppressing both
+    //    `./Goosefile.toml` auto-discovery and `GOOSE_WORKSPACE`.
+    let srv_wh = root.join("srv_wh");
+    fs::create_dir_all(&srv_wh).unwrap();
+    let (_srv, url) = start_server(goose(root), &["--catalog", srv_wh.to_str().unwrap()]);
+    let seed = goose(root)
+        .args([
+            "-C",
+            &url,
+            "--no-workspace",
+            "-c",
+            "CREATE TABLE t1 AS SELECT 1 AS id, 10 AS val",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    for args in [
+        vec![
+            "diff",
+            "-C",
+            &url,
+            "--no-workspace",
+            "--show-sql",
+            "t1",
+            "t1",
+        ],
+        vec![
+            "diff",
+            "-C",
+            &url,
+            "--no-workspace",
+            "--format",
+            "json",
+            "t1",
+            "t1",
+        ],
+        vec![
+            "inspect",
+            "-C",
+            &url,
+            "--no-workspace",
+            "--format",
+            "json",
+            "t1",
+        ],
+    ] {
+        let out = goose(root)
+            .env("GOOSE_WORKSPACE", &local_ws)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remote {args:?} with GOOSE_WORKSPACE + --no-workspace failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

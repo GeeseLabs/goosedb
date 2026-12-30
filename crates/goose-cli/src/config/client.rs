@@ -28,6 +28,7 @@ use crate::cli::OutputFormat;
 use crate::cli::SqlOptions;
 use crate::error::CliError;
 use crate::platform;
+use crate::workspace::Fallback;
 
 #[derive(Clone)]
 struct Value<T> {
@@ -312,13 +313,14 @@ pub(crate) fn resolve_admin_coordinator_target(
 pub(crate) fn resolve_workspace_only(
     files: &crate::cli::ConfigFiles,
     workspace: Option<String>,
-    no_workspace: bool,
+    fallback: Fallback,
 ) -> exn::Result<(Option<String>, bool), CliError> {
     let settings = Settings::load(files, false)?;
     let configured = settings.file.client.workspace.clone();
     let explicit = workspace.is_some()
-        || (!no_workspace && (non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some()));
-    let location = crate::workspace::location(workspace, configured, !no_workspace)?;
+        || (fallback != Fallback::Nothing
+            && (non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some()));
+    let location = crate::workspace::location(workspace, configured, fallback)?;
     Ok((location, explicit))
 }
 
@@ -432,15 +434,12 @@ impl ClientSettings {
             platform::resolve_size(None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
                 .map(ByteSize::as_u64);
         let stage_execution_mode = file.execution.stage_execution_mode;
-        let workspace = if opts.no_workspace {
-            None
-        } else {
-            crate::workspace::location(
-                opts.workspace.clone(),
-                file.client.workspace.clone(),
-                endpoint.is_none(),
-            )?
-        };
+        let workspace_fallback = Fallback::new(opts.no_workspace, endpoint.is_none());
+        let workspace = crate::workspace::location(
+            opts.workspace.clone(),
+            file.client.workspace.clone(),
+            workspace_fallback,
+        )?;
         let name = named.as_ref().map_or("none", |v| v.value.as_str());
         let name_source = named.as_ref().map_or("default", |v| v.source.as_str());
         #[cfg(not(feature = "test-utils"))]

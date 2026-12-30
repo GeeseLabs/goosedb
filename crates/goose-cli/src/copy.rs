@@ -642,14 +642,12 @@ pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
     let has_catalog = args.catalog.is_some()
         || config::non_empty_env("GOOSE_CATALOG").is_some()
         || settings.client.catalog.is_some();
-    let has_workspace = args.workspace.is_some()
-        || config::non_empty_env("GOOSE_WORKSPACE").is_some()
-        || settings.client.workspace.is_some()
-        || (!args.no_workspace
-            && goose_io::workspace::discover_in_dir(".")
-                .ok()
-                .flatten()
-                .is_some());
+    let has_workspace = crate::workspace::location(
+        args.workspace.clone(),
+        settings.client.workspace.clone(),
+        crate::workspace::Fallback::new(args.no_workspace, true),
+    )?
+    .is_some();
     let has_table_context = has_remote_connect || has_catalog || has_workspace || args.append;
 
     let dest = classify_destination(&args, has_table_context)?;
@@ -978,30 +976,22 @@ async fn run_copy_to_file_or_stdout(
     // or remote URI must not auto-discover an untrusted `./Goosefile.toml` in the working
     // directory (which would confine paths to CWD, reject stdin, and mark the session read-only).
     let pure_local_file_or_stdio = !dst_is_remote && args.catalog.is_none() && src_is_local;
-
-    let (workspace_loc, workspace_explicit) = config::client::resolve_workspace_only(
-        &args.remote.files,
-        args.workspace.clone(),
-        args.no_workspace || pure_local_file_or_stdio,
-    )?;
-    let posture = crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
-    let spec = if workspace_loc.is_some() {
-        Some(
-            crate::workspace::load_with_profile(
-                workspace_loc.as_deref(),
-                args.profile.as_deref(),
-                posture.clone(),
-            )
-            .await?,
-        )
-    } else {
-        None
+    let selection = crate::workspace::WorkspaceSelection {
+        files: &args.remote.files,
+        workspace: args.workspace.as_deref(),
+        no_workspace: args.no_workspace,
+        profile: args.profile.as_deref(),
     };
+    let opts = selection.local_options(!pure_local_file_or_stdio).await?;
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
     let source_expr = match source_kind {
         CopySourceKind::Stdin => {
-            if posture != goose_io::workspace::TrustPosture::TrustedHost {
+            if opts
+                .trust_posture
+                .as_ref()
+                .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost)
+            {
                 exn::bail!(CliError::new(
                     goose_ir::ErrorCode::AccessDenied,
                     "Untrusted workspaces cannot use stdin",
@@ -1059,8 +1049,6 @@ async fn run_copy_to_file_or_stdout(
         .or(settings_file.client.catalog);
     prepare_local_warehouse(warehouse.as_deref(), true)?;
 
-    let mut opts = DatabaseOptions::default().with_trust_posture(posture);
-    opts.workspace = spec;
     let db = Database::open(warehouse.as_deref().unwrap_or(":memory:"), opts)
         .map_err(CliError::from_dataframe)?;
 
@@ -1083,28 +1071,19 @@ async fn run_remote_copy_to_file(
     dst_is_remote: bool,
     delimiter: Option<u8>,
 ) -> exn::Result<(), CliError> {
-    let settings = config::layers::Settings::load(&args.remote.files, false)?;
-    let ws_loc = if args.no_workspace {
-        args.workspace.clone()
-    } else {
-        crate::workspace::location(
-            args.workspace.clone(),
-            settings.file.client.workspace.clone(),
-            false,
-        )?
+    let selection = crate::workspace::WorkspaceSelection {
+        files: &args.remote.files,
+        workspace: args.workspace.as_deref(),
+        no_workspace: args.no_workspace,
+        profile: args.profile.as_deref(),
     };
-    let spec = crate::workspace::load_with_profile(
-        ws_loc.as_deref(),
-        args.profile.as_deref(),
-        goose_io::workspace::TrustPosture::RemoteUntrusted,
-    )
-    .await?;
-    let mut remote = client::Remote::from_target(&target)?
+    let mut remote = selection
+        .connect(&target)
+        .await?
         .with_job_options(client::JobOptions {
             write_origin: args.write_origin.clone(),
             idempotency_key: args.idempotency_key.clone(),
-        })
-        .with_workspace(spec)?;
+        });
 
     let source_kind = classify_copy_source(&args, CopySourceBias::Remote);
     if matches!(
