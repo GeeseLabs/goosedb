@@ -66,6 +66,7 @@ struct Grant {
 }
 struct Continuation {
     grants: Receiver<Grant>,
+    retired: Cell<bool>,
     events: Sender<(Event, u64, u64)>,
     pool: Arc<MorselThreadPool>,
     start: Cell<fastant::Instant>,
@@ -76,13 +77,11 @@ struct Continuation {
 }
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Continuation>>> = const { RefCell::new(None) };
-    /// Set on a continuation's stack once its scheduler withdrew the grant.
-    static RETIRED: Cell<bool> = const { Cell::new(false) };
 }
 impl Continuation {
     fn resume(&self) -> bool {
         let Ok(grant) = self.grants.recv() else {
-            RETIRED.set(true);
+            self.retired.set(true);
             return false;
         };
         WORKER_POOL.set(if grant.worker {
@@ -157,7 +156,7 @@ pub(crate) fn in_continuation() -> bool {
 /// scope is unwinding. The stop it causes is administrative, never the scope's error,
 /// so a caller must not report it as an independent failure.
 pub fn retired() -> bool {
-    RETIRED.get()
+    CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|c| c.retired.get()))
 }
 
 /// Runs `work` so that a credit wait inside it suspends cooperatively. Under a
@@ -268,10 +267,7 @@ pub fn run<T: Send>(
     let branch = path.branch();
     let detach_ns = branch.now_ns();
     let pool = MorselThreadPool::global();
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-    let deadline = goose_vector::QueryDeadline::current();
-    let scan = goose_vector::ScanByteBudget::current();
+    let query = super::QueryExecutionScope::capture();
     let aborted = AtomicBool::new(false);
     struct AbortOnUnwind<'a> {
         aborted: &'a AtomicBool,
@@ -309,13 +305,9 @@ pub fn run<T: Send>(
                 }
                 let (grant, grants) = channel();
                 let (events, event) = channel();
-                let (host, tenant, scan, pool, work) = (
-                    host.clone(),
-                    tenant.clone(),
-                    scan.clone(),
-                    pool.clone(),
-                    &work,
-                );
+                let query = &query;
+                let pool = pool.clone();
+                let work = &work;
                 let branch = &branch;
                 let handle = match std::thread::Builder::new()
                     .name("goose-shuffle-driver".into())
@@ -326,12 +318,10 @@ pub fn run<T: Send>(
                             let _node = MorselThreadPool::enter_worker(
                                 pool.worker_node.then(|| pool.clone()),
                             );
-                            let _host = host.enter();
-                            let _tenant = tenant.enter();
-                            let _deadline = deadline.replace();
-                            let _scan = scan.enter();
+                            let _query = query.enter();
                             let continuation = Rc::new(Continuation {
                                 grants,
+                                retired: Cell::new(false),
                                 events,
                                 pool,
                                 start: Cell::new(fastant::Instant::ZERO),
@@ -356,7 +346,7 @@ pub fn run<T: Send>(
                             CURRENT.set(Some(continuation.clone()));
                             let result = with_driver(
                                 &continuation.pool.state,
-                                &tenant,
+                                query,
                                 pipeline,
                                 driver,
                                 || branch.run(driver, || work(driver)),

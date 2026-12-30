@@ -26,6 +26,8 @@ use goose_ir::runtime::SimRuntime;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::VariantVectorBuilder;
+use goose_vector::Vector;
+use goose_vector::eval_memory::EvalMemoryScope;
 use goose_vector::eval_memory::EvalScratchGuard;
 
 #[test]
@@ -54,6 +56,63 @@ fn variant_null_requires_slot_admission() {
         builder.try_finish().unwrap_err().code,
         goose_ir::ErrorCode::MemoryLimitExceeded
     );
+}
+
+#[test]
+fn nested_admission_uses_the_transferred_scope_even_when_another_pool_is_active() {
+    for same_pool in [true, false] {
+        let a = MemoryPool::new(64);
+        let b = MemoryPool::new(64);
+        let outer = a.enter_eval_memory_scope().unwrap();
+        let inner = b.enter_eval_memory_scope().unwrap();
+        for scope in [&outer, &inner] {
+            let mut guard = EvalScratchGuard::default();
+            guard.try_reserve_in(Some(scope), 64).unwrap();
+            guard.transfer_to_scope();
+        }
+        let target = if same_pool { &a } else { &b };
+        let mut reservation = MemoryReservation::new(Some(target.clone()), "nested");
+        let result = reservation.absorb_eval_scope_resize(Some(outer), 64);
+        if same_pool {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                goose_ir::ErrorCode::MemoryLimitExceeded
+            );
+        }
+        assert_eq!(a.reserved_bytes(), reservation.bytes());
+        assert_eq!(b.reserved_bytes(), 64);
+        assert!(goose_vector::eval_memory::try_reserve_eval_bytes(1).is_err());
+        drop((reservation, inner));
+        assert!(!goose_vector::eval_memory::is_active());
+        assert_eq!((a.reserved_bytes(), b.reserved_bytes()), (0, 0));
+    }
+}
+
+#[test]
+fn dictionary_hash_scratch_obeys_explicit_scope_without_entering_it() {
+    let values = Vector::from_scalars(
+        &goose_ir::DataType::Int64,
+        &[
+            goose_ir::ScalarValue::Int64(42),
+            goose_ir::ScalarValue::Int64(7),
+        ],
+    )
+    .unwrap();
+    let dict =
+        Vector::from_dictionary(AlignedBuffer::from_slice(&[1, 0, 1, 1]), values, None).unwrap();
+    let mut expected = [0; 4];
+    goose_function::hash_vector(&Vector::Flat(dict.to_flat()), &mut expected, false);
+    for limit in [15, 16] {
+        let pool = MemoryPool::new(limit);
+        let scope = EvalMemoryScope::new(pool.clone());
+        let mut actual = [0; 4];
+        goose_function::kernels::hash_key_column_scoped(&dict, &mut actual, 0, 1, Some(&scope));
+        assert_eq!(actual, expected);
+        assert_eq!(pool.peak_bytes(), if limit < 16 { 0 } else { 16 });
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
 
 #[test]

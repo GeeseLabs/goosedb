@@ -476,6 +476,16 @@ fn debug_asserts_against_reentrant_spill_permit_on_same_thread() {
 }
 
 #[test]
+fn permit_ownership_follows_the_workspace_and_survives_thread_handoff() {
+    let a = SpillWorkspace::new(128, 1);
+    let b = SpillWorkspace::new(128, 1);
+    let first = a.acquire_permit(128, "first").unwrap();
+    let _second = b.acquire_permit(128, "independent").unwrap();
+    std::thread::spawn(move || drop(first)).join().unwrap();
+    let _again = a.acquire_permit(128, "reused").unwrap();
+}
+
+#[test]
 fn adaptive_spill_slots_clamped_and_explicit_slots_preserved() {
     let slots = SpillWorkspace::adaptive_slots();
     assert!(

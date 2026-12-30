@@ -228,7 +228,8 @@ pub fn scatter(
                     let dense = batch
                         .gather_selected(&columns, &indices)
                         .map_err(ExecError::from_vector)?;
-                    compact.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
+                    let held = scope.as_ref().map_or(0, |s| s.held_bytes());
+                    compact.absorb_eval_scope(scope, held)?;
                     dense
                 } else {
                     batch.take(&indices)
@@ -248,7 +249,7 @@ pub fn scatter(
         let selected = sparse.then(|| indices(batch));
         let mut hashes = vec![0u64; batch.active_rows()];
         for (idx, expr) in exprs.iter().enumerate() {
-            let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
+            let scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
             let column = match compiled {
                 Some(c) => c.keys[idx].eval(expr, batch, batch.selection.as_ref())?,
                 None => eval_expr(expr, batch)?,
@@ -271,7 +272,13 @@ pub fn scatter(
             {
                 c.record_null_key(column, None);
             }
-            goose_function::hash_key_column(column, &mut hashes, idx, exprs.len());
+            goose_function::kernels::hash_key_column_scoped(
+                column,
+                &mut hashes,
+                idx,
+                exprs.len(),
+                scope.as_ref(),
+            );
         }
         Ok((workspace, selected, hashes))
     };
@@ -453,7 +460,8 @@ fn prepare_bounded(
     if let Some(first) = keys.first() {
         compiled.record_null_key(first, batch.selection.as_ref());
     }
-    charge.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
+    let held = scope.as_ref().map_or(0, |s| s.held_bytes());
+    charge.absorb_eval_scope(scope, held)?;
     let active_rows = batch.active_rows();
     let gather_capacity = if active_rows == batch.num_rows
         && keys.iter().all(|v| matches!(v, Vector::Constant(_)))

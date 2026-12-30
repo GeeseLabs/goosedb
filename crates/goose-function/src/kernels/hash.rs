@@ -19,6 +19,8 @@ use goose_ir::hash::hash_u64;
 use goose_ir::hash::hash_value;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::bitmap::Bitmap;
+use goose_vector::eval_memory::EvalMemoryScope;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::vector::BinaryView;
 use goose_vector::vector::FlatVector;
 use goose_vector::vector::StringView;
@@ -37,9 +39,9 @@ fn combine_hash(prefix: u64, next: u64) -> u64 {
 /// Vectorized XXH3 over canonical key bytes for scalar and vector encodings.
 pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
     if combine {
-        fill_hashes::<false, true>(vec, hashes);
+        fill_hashes::<false, true>(vec, hashes, None);
     } else {
-        fill_hashes::<false, false>(vec, hashes);
+        fill_hashes::<false, false>(vec, hashes, None);
     }
 }
 
@@ -51,15 +53,24 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
 /// Fixed-width values use their normalized bits. Variable-width components use
 /// their content digest, preserving field boundaries and bounding scratch space.
 pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: usize) {
+    hash_key_column_scoped(vec, hashes, index, width, None);
+}
+
+/// Use the key evaluation's budget for the optional dictionary hash table.
+/// Without an explicit scope, inherit the surrounding kernel's admission.
+pub fn hash_key_column_scoped(
+    vec: &Vector,
+    hashes: &mut [u64],
+    index: usize,
+    width: usize,
+    scope: Option<&EvalMemoryScope>,
+) {
     assert!(index < width);
-    if width == 2 {
-        if index == 0 {
-            fill_hashes::<true, false>(vec, hashes);
-        } else {
-            fill_hashes::<true, true>(vec, hashes);
-        }
-    } else {
-        hash_vector(vec, hashes, index != 0);
+    match (width == 2, index != 0) {
+        (true, false) => fill_hashes::<true, false>(vec, hashes, scope),
+        (true, true) => fill_hashes::<true, true>(vec, hashes, scope),
+        (false, false) => fill_hashes::<false, false>(vec, hashes, scope),
+        (false, true) => fill_hashes::<false, true>(vec, hashes, scope),
     }
 }
 
@@ -194,9 +205,13 @@ macro_rules! dispatch_flat_hashes {
     };
 }
 
-fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut [u64]) {
+fn fill_hashes<const PAIR: bool, const COMBINE: bool>(
+    vec: &Vector,
+    hashes: &mut [u64],
+    scope: Option<&EvalMemoryScope>,
+) {
     assert_eq!(vec.len(), hashes.len());
-    let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+    let mut scratch = EvalScratchGuard::default();
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
@@ -219,14 +234,14 @@ fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut
                 // The code table is optional. If it does not fit, the indexed
                 // flat kernel below borrows the same entries directly.
                 && scratch
-                    .try_reserve_total(dict.values.len().saturating_mul(size_of::<u64>()))
+                    .try_reserve_in(scope, dict.values.len().saturating_mul(size_of::<u64>()))
                     .is_ok() =>
         {
             let mut values = vec![0; dict.values.len()];
             if PAIR || COMBINE {
-                fill_hashes::<true, false>(&dict.values.to_vector(), &mut values);
+                fill_hashes::<true, false>(&dict.values.to_vector(), &mut values, scope);
             } else {
-                fill_hashes::<false, false>(&dict.values.to_vector(), &mut values);
+                fill_hashes::<false, false>(&dict.values.to_vector(), &mut values, scope);
             }
             for (row, (dst, &index)) in hashes.iter_mut().zip(dict.indices.as_slice()).enumerate() {
                 let h = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {

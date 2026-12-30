@@ -366,7 +366,9 @@ impl MemoryPool {
         if !self.is_bounded() {
             return None;
         }
-        Some(self.enter_tracked_eval_scope())
+        Some(goose_vector::eval_memory::EvalMemoryScope::enter(
+            self.clone(),
+        ))
     }
 
     pub(crate) fn prepaid_eval_tracker(

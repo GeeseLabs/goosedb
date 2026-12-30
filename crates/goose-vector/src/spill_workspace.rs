@@ -67,11 +67,6 @@ pub use trace::export_trace_jsonl_with_data_pool_brackets;
 use crate::VectorError;
 use crate::container_memory::CachePadded;
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static THREAD_HELD_PERMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaiterOutcome {
     Granted {
@@ -88,6 +83,9 @@ enum WaiterOutcome {
 struct WorkspaceInner {
     core: core::SpillWorkspaceCore,
     outcomes: BTreeMap<core::TicketId, WaiterOutcome>,
+    // A permit can be released by a different thread. Retire its owner by ticket.
+    #[cfg(debug_assertions)]
+    owners: BTreeMap<core::TicketId, std::thread::ThreadId>,
 }
 
 /// Thread-safe FIFO spill workspace shell issuing RAII [`SpillPermit`] and
@@ -120,6 +118,8 @@ impl SpillWorkspace {
             inner: Mutex::new(WorkspaceInner {
                 core: core::SpillWorkspaceCore::new(total_bytes, effective_slots),
                 outcomes: BTreeMap::new(),
+                #[cfg(debug_assertions)]
+                owners: BTreeMap::new(),
             }),
             cv: Condvar::new(),
             data_pool_active,
@@ -246,15 +246,6 @@ impl SpillWorkspace {
         owner: &str,
         cancel: Option<&AtomicBool>,
     ) -> exn::Result<SpillPermit, VectorError> {
-        #[cfg(debug_assertions)]
-        THREAD_HELD_PERMITS.with(|held| {
-            debug_assert_eq!(
-                held.get(),
-                0,
-                "re-entrant SpillPermit acquisition on the same thread is forbidden ({owner})"
-            );
-        });
-
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             exn::bail!(VectorError::new(
                 ErrorCode::Cancelled,
@@ -264,12 +255,17 @@ impl SpillWorkspace {
 
         let mut guard = self.lock();
         let read_data = || self.data_pool_active_bytes();
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !guard.held_by_caller(),
+            "re-entrant SpillPermit acquisition on the same thread is forbidden ({owner})"
+        );
         let waiter_ticket = match guard
             .core
             .step_with_data_pool(core::SpillEvent::RequestPermit { bytes }, read_data)
         {
             core::SpillAction::Granted { ticket, bytes } => {
-                return Ok(SpillPermit::new(Arc::clone(self), ticket, bytes));
+                return Ok(guard.permit(self, ticket, bytes));
             }
             core::SpillAction::TooLarge {
                 requested_bytes,
@@ -295,7 +291,7 @@ impl SpillWorkspace {
             if let Some(outcome) = guard.outcomes.remove(&waiter_ticket) {
                 match outcome {
                     WaiterOutcome::Granted { ticket, bytes } => {
-                        let permit = SpillPermit::new(Arc::clone(self), ticket, bytes);
+                        let permit = guard.permit(self, ticket, bytes);
                         drop(guard);
                         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                             drop(permit);
@@ -395,6 +391,8 @@ impl SpillWorkspace {
 
     fn release_permit(&self, ticket: core::TicketId) {
         let mut guard = self.lock();
+        #[cfg(debug_assertions)]
+        guard.owners.remove(&ticket);
         let read_data = || self.data_pool_active_bytes();
         let _ = guard
             .core
@@ -438,7 +436,7 @@ impl SpillWorkspace {
                     let can_wait =
                         guard.core.active_permit_count() > 0 && delta_bytes <= max_without_scratch;
                     #[cfg(debug_assertions)]
-                    let holds_permit = THREAD_HELD_PERMITS.with(|held| held.get() > 0);
+                    let holds_permit = guard.held_by_caller();
                     #[cfg(not(debug_assertions))]
                     let holds_permit = false;
 
@@ -531,17 +529,30 @@ pub struct SpillPermit {
     bytes: usize,
 }
 
-impl SpillPermit {
-    fn new(workspace: Arc<SpillWorkspace>, ticket: core::TicketId, bytes: usize) -> Self {
+impl WorkspaceInner {
+    #[cfg(debug_assertions)]
+    fn held_by_caller(&self) -> bool {
+        let caller = std::thread::current().id();
+        self.owners.values().any(|&id| id == caller)
+    }
+
+    fn permit(
+        &mut self,
+        workspace: &Arc<SpillWorkspace>,
+        ticket: core::TicketId,
+        bytes: usize,
+    ) -> SpillPermit {
         #[cfg(debug_assertions)]
-        THREAD_HELD_PERMITS.with(|held| held.set(held.get() + 1));
-        Self {
-            workspace,
+        self.owners.insert(ticket, std::thread::current().id());
+        SpillPermit {
+            workspace: Arc::clone(workspace),
             ticket,
             bytes,
         }
     }
+}
 
+impl SpillPermit {
     #[cfg(feature = "test-utils")]
     pub fn ticket(&self) -> core::TicketId {
         self.ticket
@@ -580,12 +591,6 @@ impl SpillPermit {
 
 impl Drop for SpillPermit {
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
-        THREAD_HELD_PERMITS.with(|held| {
-            let current = held.get();
-            debug_assert!(current > 0, "SpillPermit thread-local counter underflow");
-            held.set(current.saturating_sub(1));
-        });
         self.workspace.release_permit(self.ticket);
     }
 }

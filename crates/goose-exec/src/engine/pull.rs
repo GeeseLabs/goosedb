@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -257,30 +256,7 @@ pub struct StreamCancelHandle {
     pub(crate) resume: Option<Arc<PullResume>>,
 }
 
-type Registration = (Arc<AtomicBool>, Arc<Mutex<Option<StreamCancelHandle>>>);
-
-thread_local! {
-    static REGISTRATION: RefCell<Option<Registration>> = const { RefCell::new(None) };
-}
-
 impl StreamCancelHandle {
-    /// Publish a lazy stream's handle as soon as it opens, before its first blocking pull.
-    /// Nested queries on this thread have their own parent cancellation flags.
-    pub fn with_registration<T>(
-        parent: Arc<AtomicBool>,
-        handle: Arc<Mutex<Option<Self>>>,
-        run: impl FnOnce() -> T,
-    ) -> T {
-        struct Restore(Option<Registration>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                REGISTRATION.set(self.0.take());
-            }
-        }
-        let _restore = Restore(REGISTRATION.replace(Some((parent, handle))));
-        run()
-    }
-
     /// Signal cancellation without waiting for producer teardown.
     pub fn request_cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -1058,30 +1034,14 @@ impl LocalStreamContext {
                 resume,
             }
         };
-        let stream = PhysicalPlanStream {
+        Ok(PhysicalPlanStream {
             source: Some(source),
             profile: None,
             cancelled,
             parent_cancelled: guard.parent_cancelled,
             deadline: guard.deadline,
             global: guard.global,
-        };
-        REGISTRATION.with_borrow(|registration| {
-            if let Some((parent, target)) = registration
-                && stream
-                    .parent_cancelled
-                    .as_ref()
-                    .is_some_and(|flag| Arc::ptr_eq(flag, parent))
-            {
-                let handle = stream.cancel_handle();
-                *target.lock() = Some(handle.clone());
-                // A cancel before publication could only signal the parent.
-                if parent.load(Ordering::Acquire) {
-                    handle.request_cancel();
-                }
-            }
-        });
-        Ok(stream)
+        })
     }
 }
 
