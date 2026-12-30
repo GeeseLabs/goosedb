@@ -343,7 +343,6 @@ impl SpillGovernor {
     }
 
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn set_fault_hook(&self, hook: Option<Arc<dyn SpillFaultHook>>) {
         *self.fault_hook.lock() = hook;
     }

@@ -48,7 +48,11 @@ pub(crate) struct SpillIoPool {
 
 impl SpillIoPool {
     pub(crate) fn new() -> Self {
-        let max_workers = crate::global::io_worker_count(GlobalContext::global()).div_ceil(2);
+        Self::for_host(&GlobalContext::current())
+    }
+
+    pub(crate) fn for_host(host: &GlobalContext) -> Self {
+        let max_workers = crate::global::io_worker_count(host).div_ceil(2);
         Self {
             state: Arc::new(Mutex::new(PoolQueue {
                 strands: VecDeque::new(),
@@ -58,7 +62,7 @@ impl SpillIoPool {
         }
     }
 
-    fn enqueue(&self, strand: Arc<FileStrand>) {
+    fn enqueue(&self, strand: Arc<FileStrand>, host: &Arc<GlobalContext>) {
         let should_spawn = {
             let mut q = self.state.lock();
             q.strands.push_back(strand);
@@ -71,6 +75,7 @@ impl SpillIoPool {
         };
         if should_spawn {
             let state = Arc::clone(&self.state);
+            let _entered = host.enter();
             drop(crate::object_store::spawn_blocking_io(move || {
                 drain_pool_worker(state);
             }));
@@ -85,12 +90,15 @@ fn drain_pool_worker(state: Arc<Mutex<PoolQueue>>) {
             let mut q = self.0.lock();
             q.running_workers = q.running_workers.saturating_sub(1);
             let respawn = !q.strands.is_empty() && q.running_workers < q.max_workers;
+            let mut next_host = None;
             if respawn {
                 q.running_workers += 1;
+                next_host = q.strands.front().and_then(|strand| strand.pending_host());
             }
             drop(q);
             if respawn {
                 let next = Arc::clone(&self.0);
+                let _entered = next_host.as_ref().map(|host| host.enter());
                 drop(crate::object_store::spawn_blocking_io(move || {
                     drain_pool_worker(next);
                 }));
@@ -181,6 +189,14 @@ impl FileStrand {
             }),
             done_cv: Condvar::new(),
         })
+    }
+
+    fn pending_host(&self) -> Option<Arc<GlobalContext>> {
+        let st = self.inner.lock();
+        st.queued
+            .front()
+            .map(|chunk| Arc::clone(&chunk.ctx.host))
+            .or_else(|| st.flush_request.as_ref().map(|ctx| Arc::clone(&ctx.host)))
     }
 
     /// Executes at most one queued write chunk (or trailing flush) for this file,
@@ -480,6 +496,7 @@ impl AsyncSpillFile {
     ) -> exn::Result<(), IoError> {
         let chunk_len = bytes.len();
         let ctx = WriteContext::capture();
+        let host = Arc::clone(&ctx.host);
         let schedule = {
             let mut st = self.strand.inner.lock();
             if st.error.is_none()
@@ -514,7 +531,7 @@ impl AsyncSpillFile {
         };
         self.submitted_async = true;
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand));
+            self.pool.enqueue(Arc::clone(&self.strand), &host);
         }
         Ok(())
     }
@@ -573,6 +590,7 @@ impl AsyncSpillFile {
             .expect("non-empty staging buffer must carry reservation");
         let chunk_len = self.staging.len();
         let ctx = WriteContext::capture();
+        let host = Arc::clone(&ctx.host);
 
         let schedule = {
             let mut st = self.strand.inner.lock();
@@ -614,7 +632,7 @@ impl AsyncSpillFile {
         };
         self.submitted_async = true;
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand));
+            self.pool.enqueue(Arc::clone(&self.strand), &host);
         }
         Ok(())
     }
@@ -673,6 +691,7 @@ impl AsyncSpillFile {
 
         // Async path: submit any trailing staged bytes + flush request and drain strand.
         let ctx = WriteContext::capture();
+        let host = Arc::clone(&ctx.host);
         let schedule = {
             let mut st = self.strand.inner.lock();
             if st.error.is_none() {
@@ -706,7 +725,7 @@ impl AsyncSpillFile {
             }
         };
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand));
+            self.pool.enqueue(Arc::clone(&self.strand), &host);
         }
 
         let mut st = self.strand.inner.lock();

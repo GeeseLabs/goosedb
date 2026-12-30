@@ -83,7 +83,6 @@ pub trait SpillSpaceReclaimer: Send + Sync {
 
 /// Deterministic I/O fault injection hooks compiled only under tests or `test-utils`.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub trait SpillFaultHook: Send + Sync {
     /// Called before writing `len` bytes at `offset` in `path`.
     /// Return `Ok(None)` to allow the full write, `Ok(Some(n))` to cap this syscall to `n`

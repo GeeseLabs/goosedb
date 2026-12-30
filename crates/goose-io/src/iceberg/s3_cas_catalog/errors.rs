@@ -81,6 +81,27 @@ pub(super) fn is_catalog_error(err: &anyhow::Error) -> bool {
         || err.is::<CatalogError>()
 }
 
+pub(crate) fn is_namespace_already_exists(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<S3CasError>(),
+        Some(S3CasError::NamespaceAlreadyExists(_))
+    )
+}
+
+pub(crate) fn is_table_not_found(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<S3CasError>(),
+        Some(S3CasError::TableNotFound(_))
+    )
+}
+
+pub(crate) fn is_view_not_found(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<CatalogError>(),
+        Some(CatalogError::NotFound(_))
+    )
+}
+
 /// Ensures an unresolved commit failure is surfaced as non-retryable [`ErrorCode::CommitUnknown`]
 /// while preserving the original error frame as its cause.
 pub(crate) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoError> {

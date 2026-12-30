@@ -31,11 +31,13 @@ pub(crate) use commit::pinned_write_metadata;
 pub(crate) use errors::ensure_commit_unknown;
 pub(super) use errors::io_to_anyhow;
 use errors::is_catalog_error;
+use errors::is_namespace_already_exists;
+use errors::is_table_not_found;
+use errors::is_view_not_found;
 use errors::map_cas_error;
 pub use generic::CAS_MANAGED_LOCATION_PROPERTY;
 pub(crate) use generic::pointer_has_managed_location;
 use goose_iceberg_catalog::CasObjectStore;
-use goose_iceberg_catalog::CatalogError;
 pub use goose_iceberg_catalog::CatalogMeta;
 pub use goose_iceberg_catalog::CatalogTableEntry;
 pub use goose_iceberg_catalog::CatalogTablePointer;
@@ -48,7 +50,6 @@ pub use goose_iceberg_catalog::LoadedGenericTable;
 use goose_iceberg_catalog::LoadedView;
 use goose_iceberg_catalog::ReplaceViewRequest;
 use goose_iceberg_catalog::S3CasCatalog;
-use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::s3_cas::CommittedTable;
 use goose_iceberg_catalog::s3_cas::LoadedNamespace;
 use goose_iceberg_catalog::s3_cas::LoadedTable;
@@ -297,11 +298,7 @@ impl S3CasCatalogAdapter {
             let ns = build_namespace(&namespace[..depth])?;
             match self.inner.create_namespace(&ns, BTreeMap::new()) {
                 Ok(_) => {}
-                Err(err)
-                    if matches!(
-                        err.downcast_ref::<S3CasError>(),
-                        Some(S3CasError::NamespaceAlreadyExists(_))
-                    ) => {}
+                Err(err) if is_namespace_already_exists(&err) => {}
                 Err(err) => return Err(map_cas_error(err)),
             }
         }
@@ -545,14 +542,7 @@ impl S3CasCatalogAdapter {
         }
         match self.inner.load_table_pointer(&ident) {
             Ok(found) => Ok(Some(found)),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<S3CasError>(),
-                    Some(S3CasError::TableNotFound(_))
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(err) if is_table_not_found(&err) => Ok(None),
             Err(err) => Err(map_cas_error(err)),
         }
     }
@@ -569,14 +559,7 @@ impl S3CasCatalogAdapter {
         }
         match self.inner.load_table_entry(&ident) {
             Ok(entry) => Ok(Some(entry)),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<S3CasError>(),
-                    Some(S3CasError::TableNotFound(_))
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(err) if is_table_not_found(&err) => Ok(None),
             Err(err) => Err(self.map_table_error(&ident, err, true)),
         }
     }
@@ -937,14 +920,7 @@ impl S3CasCatalogAdapter {
                 self.inner.resolve_object(&ident).map_err(map_cas_error)?;
                 Ok(Some(loaded))
             }
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<CatalogError>(),
-                    Some(CatalogError::NotFound(_))
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(err) if is_view_not_found(&err) => Ok(None),
             Err(err) => Err(map_cas_error(err)),
         }
     }
@@ -1537,7 +1513,6 @@ fn build_ident(namespace: &[String], name: &str) -> exn::Result<TableIdent, IoEr
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn map_cas_error_for_test(err: anyhow::Error) -> exn::Exn<IoError> {
     map_cas_error(err)
 }

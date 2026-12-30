@@ -862,14 +862,9 @@ impl TableSource for IcebergFilesTableSource {
         _max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        let IoMorsel::Custom(custom) = morsel else {
+        let Some(fm) = morsel.downcast_custom::<IcebergFilesMorsel>() else {
             exn::bail!(IoError::internal(
-                "IcebergFilesTableSource received non-Custom morsel"
-            ));
-        };
-        let Some(fm) = custom.as_any().downcast_ref::<IcebergFilesMorsel>() else {
-            exn::bail!(IoError::internal(
-                "IcebergFilesTableSource received unexpected CustomMorsel"
+                "IcebergFilesTableSource received unexpected morsel"
             ));
         };
         let manifest = &self.manifest_list[fm.manifest_idx];
@@ -984,9 +979,7 @@ impl CustomMorsel for LazyManifestsMorsel {
 }
 
 fn lazy_projection(morsel: &IoMorsel) -> exn::Result<Option<&[usize]>, IoError> {
-    if let IoMorsel::Custom(custom) = morsel
-        && let Some(morsel) = custom.as_any().downcast_ref::<LazyManifestsMorsel>()
-    {
+    if let Some(morsel) = morsel.downcast_custom::<LazyManifestsMorsel>() {
         return Ok(morsel.projection.as_deref());
     }
     exn::bail!(IoError::internal(
