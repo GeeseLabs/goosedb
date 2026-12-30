@@ -37,23 +37,23 @@ use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::ColumnDecodeContext;
-use super::PageCodec;
-use super::PageDecodeScratch;
-use super::PageEncoding;
-use super::PageEntry;
-use super::PageLayout;
-use super::bitpack::encode_null_header;
-use super::decode_bytes::SharedDict;
-use super::decode_bytes::decode_dict_vector;
-use super::decode_page;
-use super::decode_page_selected;
-use super::encode::page_len;
-use super::encode_bytes::encode_dict_codes_body;
-use super::encode_bytes::encode_dict_sidecar;
-use super::encode_bytes::encode_utf8_plain_body;
-use super::int_like::encode_i64_for_body;
 use crate::IoError;
+use crate::paged::ColumnDecodeContext;
+use crate::paged::PageCodec;
+use crate::paged::PageDecodeScratch;
+use crate::paged::PageEncoding;
+use crate::paged::PageEntry;
+use crate::paged::PageLayout;
+use crate::paged::bitpack::encode_null_header;
+use crate::paged::decode_bytes::SharedDict;
+use crate::paged::decode_bytes::decode_dict_vector;
+use crate::paged::decode_page;
+use crate::paged::decode_page_selected;
+use crate::paged::encode::page_len;
+use crate::paged::encode_bytes::encode_dict_codes_body;
+use crate::paged::encode_bytes::encode_dict_sidecar;
+use crate::paged::encode_bytes::encode_utf8_plain_body;
+use crate::paged::int_like::encode_i64_for_body;
 
 const MAX_COLUMNS: usize = 8;
 const MAX_ROWS: usize = 4096;
@@ -209,7 +209,7 @@ fn encode_column(
     Ok(())
 }
 
-pub(super) fn encode(vector: &Vector, field: &Field) -> Result<Option<Vec<u8>>, IoError> {
+pub(crate) fn encode(vector: &Vector, field: &Field) -> Result<Option<Vec<u8>>, IoError> {
     let n = vector.len();
     if !(16..=MAX_ROWS).contains(&n) {
         return Ok(None);
@@ -337,7 +337,7 @@ impl Column<'_> {
     }
 }
 
-pub(super) fn decode(
+pub(crate) fn decode(
     mut raw: &[u8],
     entry: &PageEntry,
     field: &Field,

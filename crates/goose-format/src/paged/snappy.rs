@@ -16,9 +16,9 @@
 //! emitting 16-bit copy distances. Readers accept all three copy widths.
 use exn::Result;
 
-use super::bitpack::read_varint_u32;
-use super::bitpack::write_varint_u32;
 use crate::IoError;
+use crate::paged::bitpack::read_varint_u32;
+use crate::paged::bitpack::write_varint_u32;
 
 fn literals(bytes: &[u8], out: &mut Vec<u8>) {
     if bytes.is_empty() {
@@ -35,7 +35,7 @@ fn literals(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
-pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>, IoError> {
+pub(crate) fn compress(raw: &[u8]) -> Result<Vec<u8>, IoError> {
     let len =
         u32::try_from(raw.len()).map_err(|_| IoError::overflow("Snappy page exceeds 4 GiB"))?;
     let mut out = Vec::with_capacity(raw.len());
@@ -71,7 +71,7 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-pub(super) fn decompress(src: &[u8], dst: &mut [u8]) -> Result<(), IoError> {
+pub(crate) fn decompress(src: &[u8], dst: &mut [u8]) -> Result<(), IoError> {
     let invalid = || IoError::data_corruption("Invalid Goose Snappy page");
     let mut pos = 0;
     if read_varint_u32(src, &mut pos)? as usize != dst.len() || (pos == 5 && src[4] > 15) {

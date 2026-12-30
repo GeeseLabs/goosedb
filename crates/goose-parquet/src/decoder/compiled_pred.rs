@@ -23,11 +23,11 @@ use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::runtime_filter::IntMembership;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 
-use super::EarlyPredicate;
-use super::sink::FixedLe;
+use crate::decoder::EarlyPredicate;
+use crate::decoder::sink::FixedLe;
 
 #[inline(always)]
-pub(super) fn cmp_ord<T: PartialOrd>(v: T, op: BinaryOp, lit: T) -> bool {
+pub(crate) fn cmp_ord<T: PartialOrd>(v: T, op: BinaryOp, lit: T) -> bool {
     match op {
         BinaryOp::Eq => v == lit,
         BinaryOp::NotEq => v != lit,
@@ -40,7 +40,7 @@ pub(super) fn cmp_ord<T: PartialOrd>(v: T, op: BinaryOp, lit: T) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactBitset) -> bool {
+pub(crate) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactBitset) -> bool {
     let off = (v as u32).wrapping_sub(min as u32);
     if off > span {
         return false;
@@ -49,7 +49,7 @@ pub(super) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactBitset) -
 }
 
 #[inline(always)]
-pub(super) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactBitset) -> bool {
+pub(crate) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactBitset) -> bool {
     let off = (v as u64).wrapping_sub(min as u64);
     if off > span {
         return false;
@@ -201,7 +201,7 @@ pub enum IntAtom<'a, T: CompiledIntKey> {
 
 impl<'a, T: CompiledIntKey> IntAtom<'a, T> {
     #[inline(always)]
-    pub(super) fn matches(&self, v: T) -> bool {
+    pub(crate) fn matches(&self, v: T) -> bool {
         match self {
             Self::RfBitset { min, span, bitset } => v.rf_bitset(*min, *span, bitset),
             Self::RfBloom { min, max, bloom } => {
@@ -403,7 +403,7 @@ pub enum FloatAtom<T> {
 
 impl<T: Copy + Ord + Hash> FloatAtom<T> {
     #[inline(always)]
-    pub(super) fn matches(&self, v: T) -> bool {
+    pub(crate) fn matches(&self, v: T) -> bool {
         match self {
             FloatAtom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
             FloatAtom::Between { lo, hi } => v >= *lo && v <= *hi,
@@ -551,7 +551,7 @@ impl<'a> CompiledPreds<'a> {
         }
     }
 
-    pub(super) fn is_always_false(&self) -> bool {
+    pub(crate) fn is_always_false(&self) -> bool {
         matches!(
             self,
             Self::I32(CompiledInt::AlwaysFalse)
@@ -699,8 +699,8 @@ macro_rules! dispatch_float_compiled {
     };
 }
 
-pub(super) use dispatch_float_compiled;
-pub(super) use dispatch_int_compiled;
+pub(crate) use dispatch_float_compiled;
+pub(crate) use dispatch_int_compiled;
 
 fn eval_int_on_raw_dict<T: CompiledIntKey>(
     compiled: &CompiledInt<'_, T>,
@@ -780,7 +780,7 @@ pub fn dict_word_is_set(words: &[u64], dict_len: usize, id: u32) -> bool {
 // ============================================================================
 
 #[inline(always)]
-pub(super) fn dict_word_is_set_checked(words: &[u64], id: u32) -> bool {
+pub(crate) fn dict_word_is_set_checked(words: &[u64], id: u32) -> bool {
     let idx = id as usize;
     ((words[idx >> 6] >> (idx & 63)) & 1) != 0
 }

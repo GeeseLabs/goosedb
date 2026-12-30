@@ -421,7 +421,6 @@ pub fn row_group_rows(meta: &RowGroupMetaData) -> exn::Result<usize, IoError> {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
@@ -430,7 +429,7 @@ pub mod test_utils {
     use parquet::schema::types::ColumnDescriptor;
 
     pub fn is_column_order_compatible(order: ColumnOrder, descr: &ColumnDescriptor) -> bool {
-        super::is_column_order_compatible(order, descr)
+        crate::metadata::is_column_order_compatible(order, descr)
     }
 
     pub fn stats_bytes_to_scalar(
@@ -439,7 +438,7 @@ pub mod test_utils {
         dt: &DataType,
         descr: &ColumnDescriptor,
     ) -> Option<ScalarValue> {
-        super::stats_bytes_to_scalar(stats, is_min, dt, descr)
+        crate::metadata::stats_bytes_to_scalar(stats, is_min, dt, descr)
     }
 
     pub fn decode_statistic_bound(
@@ -447,6 +446,6 @@ pub mod test_utils {
         dt: &DataType,
         descr: &ColumnDescriptor,
     ) -> Option<ScalarValue> {
-        super::decode_statistic_bound(bytes, dt, descr)
+        crate::metadata::decode_statistic_bound(bytes, dt, descr)
     }
 }

@@ -45,11 +45,11 @@ use exn::Result;
 use goose_vector::Bitmap;
 use goose_vector::MutableBuffer;
 
-use super::bitpack::bit_width_u64;
-use super::bitpack::low_bits_mask;
-use super::bitpack::pack_u64_lanes;
-use super::bitpack::read_packed_bits;
 use crate::IoError;
+use crate::paged::bitpack::bit_width_u64;
+use crate::paged::bitpack::low_bits_mask;
+use crate::paged::bitpack::pack_u64_lanes;
+use crate::paged::bitpack::read_packed_bits;
 
 /// Number of interleaved bit-packing lanes.
 const LANES: usize = 16;

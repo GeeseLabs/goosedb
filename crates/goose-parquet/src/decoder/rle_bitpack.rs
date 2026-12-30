@@ -18,8 +18,8 @@ use goose_vector::IoError;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::RleStream;
-use super::thrift_scan::read_thrift_varint_u64;
+use crate::decoder::RleStream;
+use crate::decoder::thrift_scan::read_thrift_varint_u64;
 
 #[inline(always)]
 fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, IoError> {
@@ -305,7 +305,7 @@ fn visit_hybrid_runs(
     count: usize,
     mut visit: impl FnMut(HybridRun<'_>, usize) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+    if count > crate::decoder::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
         exn::bail!(IoError::data_corruption(
             "Parquet RLE output exceeds the decoded size limit"
         ));
@@ -1014,7 +1014,7 @@ fn load_masked_tail_bits(src: &[u8], rem_bits: usize) -> u64 {
 }
 
 fn decode_rle_bitpack_1_bitmap(data: &[u8], count: usize) -> exn::Result<(usize, Bitmap), IoError> {
-    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+    if count > crate::decoder::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
         exn::bail!(IoError::data_corruption(
             "Parquet RLE output exceeds the decoded size limit"
         ));
@@ -1041,7 +1041,7 @@ pub fn decode_def_levels_1(
     if count == 0 {
         return Ok((0, None));
     }
-    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+    if count > crate::decoder::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
         exn::bail!(IoError::data_corruption(
             "Parquet RLE output exceeds the decoded size limit"
         ));

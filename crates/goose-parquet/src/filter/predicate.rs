@@ -27,9 +27,9 @@ use goose_vector::IoError;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::scalar_compatible_with_col;
 use crate::decoder::EarlyPredicate;
 use crate::decoder::eval_early_predicates;
+use crate::filter::scalar_compatible_with_col;
 
 #[derive(Debug)]
 pub enum ColumnPredicate {
@@ -50,7 +50,7 @@ impl ColumnPredicate {
         matches!(self, Self::Early(_) | Self::NotIn(_))
     }
 
-    pub(super) fn for_each_early(self, mut emit: impl FnMut(EarlyPredicate)) {
+    pub(crate) fn for_each_early(self, mut emit: impl FnMut(EarlyPredicate)) {
         match self {
             Self::Early(pred) => emit(pred),
             Self::NotIn(values) => {

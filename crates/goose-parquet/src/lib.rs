@@ -84,7 +84,6 @@ fn decode_error_to_io(context: &str, error: &(dyn Error + 'static)) -> IoError {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use goose_function::stats::ColumnStats;
     use goose_ir::BinaryOp;

@@ -17,9 +17,9 @@ use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
-use super::MAX_ZSTD_WINDOW_LOG;
-use super::PageCodec;
 use crate::IoError;
+use crate::paged::MAX_ZSTD_WINDOW_LOG;
+use crate::paged::PageCodec;
 
 #[inline]
 pub fn bit_width_u64(max_val: u64) -> u8 {
@@ -31,12 +31,12 @@ pub fn bit_width_u64(max_val: u64) -> u8 {
 }
 
 #[inline]
-pub(super) fn zigzag_encode(v: i64) -> u64 {
+pub(crate) fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
 #[inline]
-pub(super) fn zigzag_decode(z: u64) -> i64 {
+pub(crate) fn zigzag_decode(z: u64) -> i64 {
     ((z >> 1) as i64) ^ (-((z & 1) as i64))
 }
 
@@ -89,7 +89,7 @@ pub fn pack_u64_lanes(vals: &[u64], bw: u8, out: &mut Vec<u8>) {
 /// Reads the `mask`-wide value starting at absolute bit `bit` of an LSB-first stream. Bytes past
 /// the end of `src` read as zero.
 #[inline(always)]
-pub(super) fn read_packed_bits(src: &[u8], bit: usize, mask: u64) -> u64 {
+pub(crate) fn read_packed_bits(src: &[u8], bit: usize, mask: u64) -> u64 {
     let byte = bit >> 3;
     let window = match src.get(byte..).and_then(<[u8]>::first_chunk::<16>) {
         Some(chunk) => u128::from_le_bytes(*chunk),
@@ -106,7 +106,7 @@ pub(super) fn read_packed_bits(src: &[u8], bit: usize, mask: u64) -> u64 {
 /// Calls `put(i, value)` for the `count` consecutive `bw`-bit values of an LSB-first stream, in
 /// order. Values past the end of `src` decode as zero.
 #[inline(always)]
-pub(super) fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl FnMut(usize, u64)) {
+pub(crate) fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl FnMut(usize, u64)) {
     #[inline(always)]
     fn widen<const W: usize>(
         src: &[u8],
@@ -173,7 +173,7 @@ pub fn unpack_u64_selected(src: &[u8], rows: &[u32], bw: u8, dst: &mut Vec<u64>)
 }
 
 #[inline]
-pub(super) fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
+pub(crate) fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push(((v as u8) & 0x7F) | 0x80);
         v >>= 7;
@@ -182,7 +182,7 @@ pub(super) fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
-pub(super) fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, IoError> {
+pub(crate) fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, IoError> {
     let mut shift = 0u32;
     let mut v = 0u32;
     loop {
@@ -238,7 +238,7 @@ pub fn encode_null_header(
     null_count
 }
 
-pub(super) fn bitmap_from_le_bytes(src: &[u8], num_rows: usize) -> Bitmap {
+pub(crate) fn bitmap_from_le_bytes(src: &[u8], num_rows: usize) -> Bitmap {
     let nwords = num_rows.div_ceil(64);
     let mut words = MutableBuffer::<u64>::with_capacity(nwords);
     words.resize(nwords, 0);
@@ -264,7 +264,7 @@ pub(super) fn bitmap_from_le_bytes(src: &[u8], num_rows: usize) -> Bitmap {
     Bitmap::from_raw_words(words.freeze(), num_rows)
 }
 
-pub(super) fn decode_null_header(
+pub(crate) fn decode_null_header(
     raw: &[u8],
     num_rows: usize,
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
@@ -289,7 +289,7 @@ pub(super) fn decode_null_header(
 
 /// Decodes the page null header for ONLY the rows named in `active_rows`, returning
 /// `(dense_nulls, body_start, all_selected_null)`.
-pub(super) fn decode_null_header_selected(
+pub(crate) fn decode_null_header_selected(
     raw: &[u8],
     num_rows: usize,
     active_rows: &[u32],
@@ -345,7 +345,7 @@ pub fn compress_page(
     match codec {
         PageCodec::None => Ok(raw.to_vec()),
         PageCodec::Lz4 => Ok(lz4_flex::block::compress(raw)),
-        PageCodec::Snappy => super::snappy::compress(raw),
+        PageCodec::Snappy => crate::paged::snappy::compress(raw),
         PageCodec::Zstd => zstd::bulk::compress(raw, zstd_level).map_err(|e| {
             IoError::internal(format!("Failed to compress Goose Zstd page: {e}")).into()
         }),
@@ -443,7 +443,7 @@ impl PageDecompressor {
                 if dst.len() < uncompressed_len {
                     dst.resize(uncompressed_len, 0);
                 }
-                super::snappy::decompress(src, &mut dst[..uncompressed_len])?;
+                crate::paged::snappy::decompress(src, &mut dst[..uncompressed_len])?;
                 dst.truncate(uncompressed_len);
             }
             PageCodec::Zstd => {

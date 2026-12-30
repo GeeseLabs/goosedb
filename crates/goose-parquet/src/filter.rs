@@ -17,11 +17,10 @@ mod predicate;
 mod shifted;
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
-    pub use super::predicate::ColumnPredicate;
-    pub use super::predicate::column_predicate;
-    pub use super::shifted::Shift;
+    pub use crate::filter::predicate::ColumnPredicate;
+    pub use crate::filter::predicate::column_predicate;
+    pub use crate::filter::shifted::Shift;
 }
 
 use std::collections::HashMap;
@@ -47,7 +46,7 @@ use parquet::file::metadata::RowGroupMetaData;
 pub use predicate::ColumnPredicate;
 pub use predicate::column_predicate;
 
-use super::metadata::extract_rg_col_stats_with_order;
+use crate::metadata::extract_rg_col_stats_with_order;
 
 pub struct SparseRowGroups<'a>(Vec<(usize, &'a [i64])>);
 

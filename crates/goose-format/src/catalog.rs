@@ -1166,16 +1166,16 @@ fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<Scalar
     match bound {
         ScalarValue::Utf8(s) if s.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                super::schema::utf8_prefix_upper(s).map(ScalarValue::Utf8)
+                crate::schema::utf8_prefix_upper(s).map(ScalarValue::Utf8)
             } else {
                 Some(ScalarValue::Utf8(
-                    super::schema::truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).to_owned(),
+                    crate::schema::truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).to_owned(),
                 ))
             }
         }
         ScalarValue::Binary(b) if b.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                super::schema::binary_prefix_upper(b).map(ScalarValue::Binary)
+                crate::schema::binary_prefix_upper(b).map(ScalarValue::Binary)
             } else {
                 Some(ScalarValue::Binary(b[..MAX_SCALAR_BYTES_LEN].to_vec()))
             }

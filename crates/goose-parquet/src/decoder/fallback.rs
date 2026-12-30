@@ -41,11 +41,11 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescriptor;
 
-use super::plain::next_plain_byte_array_range;
-use super::rle_bitpack::IdBlock;
-use super::rle_bitpack::visit_dict_range;
 use crate::ColumnChunkSlice;
 use crate::decoder::MAX_NATIVE_PAGE_BYTES;
+use crate::decoder::plain::next_plain_byte_array_range;
+use crate::decoder::rle_bitpack::IdBlock;
+use crate::decoder::rle_bitpack::visit_dict_range;
 use crate::decoder::shared_reader_properties;
 use crate::decoder::thrift_scan::FastPageError;
 use crate::decoder::thrift_scan::FastPageScanner;
@@ -456,7 +456,7 @@ impl PageChecks {
         {
             exn::bail!(invalid_page());
         }
-        if !super::packed::supported(encoding, descr.physical_type()) {
+        if !crate::decoder::packed::supported(encoding, descr.physical_type()) {
             exn::bail!(invalid_page());
         }
         match encoding {
@@ -480,7 +480,7 @@ impl PageChecks {
                         64
                     };
                     let mut rem = data;
-                    super::packed::deltas(&mut rem, defined..=defined, bits, |_| Ok(()))?;
+                    crate::decoder::packed::deltas(&mut rem, defined..=defined, bits, |_| Ok(()))?;
                 }
                 Ok(())
             }
@@ -530,7 +530,7 @@ fn scan_delta_bitpack_i32(
     mut on_value: impl FnMut(i32) -> exn::Result<(), IoError>,
 ) -> exn::Result<usize, IoError> {
     let mut remaining = buf;
-    super::packed::deltas(&mut remaining, max_values..=max_values, 32, |v| {
+    crate::decoder::packed::deltas(&mut remaining, max_values..=max_values, 32, |v| {
         on_value(v as i32)
     })?;
     Ok(buf.len() - remaining.len())

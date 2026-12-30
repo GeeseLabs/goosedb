@@ -21,17 +21,17 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::PageSlice;
-use super::RleStream;
-use super::fixed_elem_size;
-use super::rle_bitpack::IdBlock;
-use super::rle_bitpack::decode_dict_ids;
-use super::rle_bitpack::visit_dict_range;
-use super::rle_bitpack::visit_rle_sparse;
-use super::sink::BufferedSink;
-use super::sink::DecimalSink;
-use super::sink::FixedLe;
-use super::sink::TypedSink;
+use crate::decoder::PageSlice;
+use crate::decoder::RleStream;
+use crate::decoder::fixed_elem_size;
+use crate::decoder::rle_bitpack::IdBlock;
+use crate::decoder::rle_bitpack::decode_dict_ids;
+use crate::decoder::rle_bitpack::visit_dict_range;
+use crate::decoder::rle_bitpack::visit_rle_sparse;
+use crate::decoder::sink::BufferedSink;
+use crate::decoder::sink::DecimalSink;
+use crate::decoder::sink::FixedLe;
+use crate::decoder::sink::TypedSink;
 
 /// Fused dense RLE/Bit-Packing unpack + raw fixed-width dictionary gather (`valid_bm.is_none()`,
 /// `active_rows.is_none()`), writing directly into `sink` without touching `rle_buf`.
@@ -359,7 +359,7 @@ fn gather_rle_raw_decimal_typed<T: RawDecimalInt, const CHECK_PREC: bool>(
 
 /// Decodes a dictionary-encoded numeric column chunk page into `sink`, avoiding
 /// full-page `rle_buf` materialization for both sparse and high-survival selections.
-pub(super) fn gather_rle_raw_dict_page_typed(
+pub(crate) fn gather_rle_raw_dict_page_typed(
     raw_dict_buf: &[u8],
     stream: RleStream<'_>,
     slice: PageSlice<'_>,
@@ -385,7 +385,7 @@ pub(super) fn gather_rle_raw_dict_page_typed(
     dispatch_sink!(sink, s => run_gather(raw_dict_buf, stream, slice, rle_buf, s))
 }
 
-pub(super) fn gather_plain_page_typed(
+pub(crate) fn gather_plain_page_typed(
     values_buf: &[u8],
     slice: PageSlice<'_>,
     sink: &mut TypedSink,
@@ -536,7 +536,7 @@ fn selected_nullable_dictionary<T: FixedLe>(
     T::wrap_flat(out.freeze(), nulls, dt)
 }
 
-pub(super) fn gather_nullable_raw_dict_piece(
+pub(crate) fn gather_nullable_raw_dict_piece(
     raw_buf: &[u8],
     storage_dt: &DataType,
     valid: &Bitmap,

@@ -26,11 +26,11 @@ use goose_vector::Vector;
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 
-use super::CachedFilterCol;
-use super::EarlyPredicate;
-use super::plain::ParsedDataPage;
+use crate::decoder::CachedFilterCol;
+use crate::decoder::EarlyPredicate;
+use crate::decoder::plain::ParsedDataPage;
 
-pub(super) fn storage(meta: &ColumnChunkMetaData) -> Option<DataType> {
+pub(crate) fn storage(meta: &ColumnChunkMetaData) -> Option<DataType> {
     match meta.column_type() {
         PhysicalType::INT32 => Some(DataType::Int32),
         PhysicalType::INT64 => Some(DataType::Int64),
@@ -38,7 +38,7 @@ pub(super) fn storage(meta: &ColumnChunkMetaData) -> Option<DataType> {
     }
 }
 
-pub(super) fn predicates(
+pub(crate) fn predicates(
     preds: &[EarlyPredicate],
     dt: &DataType,
     storage: &DataType,
@@ -137,7 +137,7 @@ fn bit_count(bits: &Bitmap, from: usize, to: usize) -> usize {
             .sum::<usize>()
         + (bits.get_word(last) & end_mask).count_ones() as usize
 }
-pub(super) fn widen(v: Vector, p: u8, s: i8) -> exn::Result<Vector, IoError> {
+pub(crate) fn widen(v: Vector, p: u8, s: i8) -> exn::Result<Vector, IoError> {
     match v.to_flat() {
         FlatVector::Int32 { values, nulls } => {
             project_coefficients(values.len(), |i| values[i], nulls, p, s)
@@ -230,7 +230,7 @@ pub fn project_coefficients<T: Coefficient>(
     Ok(vector(values, nulls, precision, scale))
 }
 
-pub(super) fn plain(
+pub(crate) fn plain(
     buf: &[u8],
     count: usize,
     meta: &ColumnChunkMetaData,
@@ -269,7 +269,7 @@ pub(super) fn plain(
 
 /// Decode only selected PLAIN coefficients. Definition levels address logical rows,
 /// while the physical stream omits NULLs.
-pub(super) fn gather_plain(
+pub(crate) fn gather_plain(
     page: &ParsedDataPage,
     meta: &ColumnChunkMetaData,
     precision: u8,

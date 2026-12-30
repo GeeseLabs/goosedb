@@ -14,18 +14,18 @@
 
 use exn::Result;
 
-use super::PAGE_INDEX_FIXED_ENTRY_BYTES;
-use super::PAGE_INDEX_HEADER_BYTES;
-use super::PAGE_INDEX_INCOMPAT_SUB_BLOCKS;
-use super::PAGE_INDEX_MAGIC;
-use super::PAGE_INDEX_VERSION;
-use super::PageCodec;
-use super::PageEncoding;
-use super::STAT_KIND_MINMAX;
-use super::STAT_KIND_SUB_BLOCKS;
-use super::SUB_BLOCK_ENTRY_BYTES;
-use super::SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS;
 use crate::IoError;
+use crate::paged::PAGE_INDEX_FIXED_ENTRY_BYTES;
+use crate::paged::PAGE_INDEX_HEADER_BYTES;
+use crate::paged::PAGE_INDEX_INCOMPAT_SUB_BLOCKS;
+use crate::paged::PAGE_INDEX_MAGIC;
+use crate::paged::PAGE_INDEX_VERSION;
+use crate::paged::PageCodec;
+use crate::paged::PageEncoding;
+use crate::paged::STAT_KIND_MINMAX;
+use crate::paged::STAT_KIND_SUB_BLOCKS;
+use crate::paged::SUB_BLOCK_ENTRY_BYTES;
+use crate::paged::SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS;
 
 /// Per-page min/max zone-map statistics stored inside `PGI1` TLV stats blocks.
 ///
@@ -467,7 +467,7 @@ impl PageIndex {
                 .checked_add(u64::from(compressed_len))
                 .is_none_or(|e| e > data_len)
                 || num_rows == 0
-                || num_rows as usize > super::stripe::MAX_STRIPE_ROWS
+                || num_rows as usize > crate::stripe::MAX_STRIPE_ROWS
                 || (encoding != PageEncoding::SubBlocks
                     && uncompressed_len > MAX_PAGE_UNCOMPRESSED_BYTES)
                 || null_count > num_rows

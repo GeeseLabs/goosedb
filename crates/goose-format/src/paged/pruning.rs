@@ -21,9 +21,9 @@ use goose_vector::IntFilterWidth;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 
-use super::index::PageEntry;
-use super::index::PageMinMax;
 use crate::fsst::literal_like_prefix;
+use crate::paged::index::PageEntry;
+use crate::paged::index::PageMinMax;
 use crate::schema::micros_to_nanos;
 
 #[inline]

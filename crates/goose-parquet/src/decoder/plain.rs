@@ -32,11 +32,11 @@ use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 
-use super::decimal;
-use super::decode_parquet_integer;
-use super::parquet_integer_storage;
-use super::sink::BufferedSink;
-use super::sink::FixedLe;
+use crate::decoder::decimal;
+use crate::decoder::decode_parquet_integer;
+use crate::decoder::parquet_integer_storage;
+use crate::decoder::sink::BufferedSink;
+use crate::decoder::sink::FixedLe;
 use crate::schema::ScalarEncoding;
 use crate::schema::float16_to_f32;
 use crate::schema::int96_bytes_to_micros;
@@ -136,7 +136,7 @@ pub fn decode_plain_values(
 
 /// Converts whole PLAIN lanes of `encoding.width()` bytes directly into the final page vector,
 /// avoiding intermediate dense buffers and double eval-memory charges on nullable pages.
-pub(super) fn decode_converted_page(
+pub(crate) fn decode_converted_page(
     encoding: ScalarEncoding,
     buf: &[u8],
     non_null_count: usize,
@@ -281,7 +281,7 @@ pub fn gather_plain_utf8(
 }
 
 #[inline(always)]
-pub(super) fn next_plain_byte_array_range(
+pub(crate) fn next_plain_byte_array_range(
     buf: &[u8],
     pos: &mut usize,
     len_err: &'static str,
@@ -301,7 +301,7 @@ pub(super) fn next_plain_byte_array_range(
 }
 
 #[inline(always)]
-pub(super) fn checked_plain_utf8<'a>(
+pub(crate) fn checked_plain_utf8<'a>(
     page: Option<&'a str>,
     bytes: &'a [u8],
     start: usize,
@@ -357,7 +357,7 @@ fn visit_plain_utf8(
 
 /// Build offsets into an owned decompression buffer. Only compressed dense pages
 /// whose strings occupy most of the buffer are retained in this representation.
-pub(super) fn plain_text_views(
+pub(crate) fn plain_text_views(
     buf: &[u8],
     rows: usize,
     valid: Option<&Bitmap>,

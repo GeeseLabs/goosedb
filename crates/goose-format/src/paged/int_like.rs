@@ -23,15 +23,15 @@ use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::bitpack::bit_width_u64;
-use super::bitpack::pack_u64_lanes;
-use super::bitpack::write_varint_u32;
-use super::bitpack::zigzag_encode;
 use crate::IoError;
+use crate::paged::bitpack::bit_width_u64;
+use crate::paged::bitpack::pack_u64_lanes;
+use crate::paged::bitpack::write_varint_u32;
+use crate::paged::bitpack::zigzag_encode;
 use crate::schema::PhysicalType;
 use crate::schema::nanos_to_micros;
 
-pub(super) fn encode_u64_for_body(
+pub(crate) fn encode_u64_for_body(
     vals: &[u64],
     nulls: Option<&Bitmap>,
     start: usize,
@@ -73,7 +73,7 @@ pub(super) fn encode_u64_for_body(
     pack_u64_lanes(&deltas, bw, out);
 }
 
-pub(super) fn encode_i64_for_body(
+pub(crate) fn encode_i64_for_body(
     vals: &[i64],
     nulls: Option<&Bitmap>,
     start: usize,
@@ -116,7 +116,7 @@ pub(super) fn encode_i64_for_body(
     pack_u64_lanes(&deltas, bw, out);
 }
 
-pub(super) fn encode_i64_delta_body(
+pub(crate) fn encode_i64_delta_body(
     vals: &[i64],
     nulls: Option<&Bitmap>,
     start: usize,
@@ -152,7 +152,7 @@ pub(super) fn encode_i64_delta_body(
     pack_u64_lanes(&zdeltas, bw, out);
 }
 
-pub(super) fn encode_i64_rle_body(
+pub(crate) fn encode_i64_rle_body(
     vals: &[i64],
     nulls: Option<&Bitmap>,
     start: usize,
@@ -211,7 +211,7 @@ pub enum IntLikeKind {
 }
 
 /// A page's integer values, written by the decoder straight into a typed output buffer.
-pub(super) trait IntLikeFill {
+pub(crate) trait IntLikeFill {
     /// Writes `conv(value)` into every slot of `out`, in order.
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError>;
 }
@@ -244,7 +244,7 @@ impl IntLikeKind {
         }
     }
 
-    pub(super) fn physical_type(self) -> PhysicalType {
+    pub(crate) fn physical_type(self) -> PhysicalType {
         PhysicalType::Int64
     }
 
@@ -276,7 +276,7 @@ impl IntLikeKind {
 
     /// Builds a `len`-row flat vector whose values `src` writes directly into the output
     /// buffer of this kind, without an intermediate `i64` buffer.
-    pub(super) fn vector_from_fill(
+    pub(crate) fn vector_from_fill(
         self,
         len: usize,
         nulls: Option<Bitmap>,

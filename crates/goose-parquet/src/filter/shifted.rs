@@ -21,8 +21,8 @@ use goose_ir::Schema;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
-use super::extract_rg_col_stats_with_order;
 use crate::decoder::EarlyPredicate;
+use crate::metadata::extract_rg_col_stats_with_order;
 
 fn signed(value: &ScalarValue) -> Option<i128> {
     match value {
@@ -105,7 +105,7 @@ impl<'a> Shift<'a> {
     }
 }
 
-pub(super) fn at_row_group(
+pub(crate) fn at_row_group(
     expr: &Expr,
     schema: &Schema,
     group: &RowGroupMetaData,
