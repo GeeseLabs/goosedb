@@ -24,7 +24,8 @@ use std::time::UNIX_EPOCH;
 use goose_distributed::DistributedError;
 use goose_distributed::cluster::next_distributed_job_id;
 use goose_distributed::protocol::WireMessage;
-use goose_distributed::transport::send_rpc;
+use goose_distributed::transport::RpcAuthToken;
+use goose_distributed::transport::send_rpc_with_auth;
 use goose_distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_exec::pool::QuantumStep;
@@ -352,6 +353,7 @@ impl SessionContext {
             &target,
             &options,
             &[],
+            None,
             self.config.num_drivers,
             self.tenant(),
             cancel,
@@ -437,10 +439,15 @@ pub fn optimize_output(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit RPC auth threads alongside existing optimize execution inputs"
+)]
 pub fn execute_optimize_target_with_cancel(
     target: &OptimizeLocation,
     options: &OptimizeOptions,
     worker_addrs: &[String],
+    rpc_auth: Option<&RpcAuthToken>,
     local_threads: usize,
     tenant: &goose_ir::TenantTag,
     cancel: Option<&AtomicBool>,
@@ -452,6 +459,7 @@ pub fn execute_optimize_target_with_cancel(
         target,
         options,
         worker_addrs,
+        rpc_auth,
         local_threads,
         tenant,
         cancel,
@@ -461,13 +469,14 @@ pub fn execute_optimize_target_with_cancel(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit host context threads alongside existing optimize execution inputs"
+    reason = "explicit host context and RPC auth thread alongside existing optimize execution inputs"
 )]
 pub fn execute_optimize_target_with_cancel_for_host(
     global: &goose_ir::GlobalContext,
     target: &OptimizeLocation,
     options: &OptimizeOptions,
     worker_addrs: &[String],
+    rpc_auth: Option<&RpcAuthToken>,
     local_threads: usize,
     tenant: &goose_ir::TenantTag,
     cancel: Option<&AtomicBool>,
@@ -562,6 +571,7 @@ pub fn execute_optimize_target_with_cancel_for_host(
                 &config,
                 CompactionWorkers {
                     worker_addrs,
+                    rpc_auth,
                     local_threads,
                     tenant,
                 },
@@ -699,6 +709,7 @@ impl Drop for RemoteCompactionCleanup<'_> {
 struct WorkerJob<'a> {
     id: u64,
     workers: &'a [String],
+    rpc_auth: Option<&'a RpcAuthToken>,
     done: bool,
 }
 
@@ -706,15 +717,24 @@ impl Drop for WorkerJob<'_> {
     fn drop(&mut self) {
         for addr in self.workers {
             if !self.done {
-                let _ = send_rpc(addr, &WireMessage::CancelJob { job_id: self.id });
+                let _ = send_rpc_with_auth(
+                    addr,
+                    &WireMessage::CancelJob { job_id: self.id },
+                    self.rpc_auth,
+                );
             }
-            let _ = send_rpc(addr, &WireMessage::ClearJob { job_id: self.id });
+            let _ = send_rpc_with_auth(
+                addr,
+                &WireMessage::ClearJob { job_id: self.id },
+                self.rpc_auth,
+            );
         }
     }
 }
 
 struct CompactionWorkers<'a> {
     worker_addrs: &'a [String],
+    rpc_auth: Option<&'a RpcAuthToken>,
     local_threads: usize,
     tenant: &'a goose_ir::TenantTag,
 }
@@ -731,6 +751,7 @@ fn execute_data_compaction_with_cancel(
     let io = DistributedError::from_io;
     let CompactionWorkers {
         worker_addrs,
+        rpc_auth,
         local_threads,
         tenant,
     } = workers;
@@ -751,6 +772,7 @@ fn execute_data_compaction_with_cancel(
     let mut job = WorkerJob {
         id: job_id,
         workers: worker_addrs,
+        rpc_auth,
         done: false,
     };
     let mut leases = Vec::new();
@@ -758,7 +780,9 @@ fn execute_data_compaction_with_cancel(
         if maintenance_cancelled(cancel) {
             exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
         }
-        let WireMessage::Pong { cpu_cores, .. } = send_rpc(addr, &WireMessage::ping())? else {
+        let WireMessage::Pong { cpu_cores, .. } =
+            send_rpc_with_auth(addr, &WireMessage::ping(), rpc_auth)?
+        else {
             exn::bail!(DistributedError::transport("Compaction worker unavailable"));
         };
         let open = WireMessage::OpenJob {
@@ -767,7 +791,7 @@ fn execute_data_compaction_with_cancel(
             scan_credit: None,
             read_limits: Default::default(),
         };
-        if !matches!(send_rpc(addr, &open)?, WireMessage::Ack) {
+        if !matches!(send_rpc_with_auth(addr, &open, rpc_auth)?, WireMessage::Ack) {
             exn::bail!(DistributedError::transport("Compaction job refused"));
         }
         for slot in 0..cpu_cores.clamp(1, 4) {
@@ -836,7 +860,7 @@ fn execute_data_compaction_with_cancel(
             directions: plan.order.directions.clone(),
         };
         let outcome = if let Some(address) = worker_addrs.get(worker_id) {
-            run_worker_task(address, job_id, &request, tenant)
+            run_worker_task(address, job_id, &request, tenant, rpc_auth)
         } else {
             let scope = |count, f: &(dyn Fn(usize) + Sync)| pool.scope(count, &|i| f(i));
             let work = CompactionExecution::from(&request).parallel(threads / active, &scope);
@@ -946,10 +970,11 @@ fn run_worker_task(
     job_id: u64,
     task: &CompactionRequest,
     tenant: &goose_ir::TenantTag,
+    rpc_auth: Option<&RpcAuthToken>,
 ) -> exn::Result<CompactionGroupOutcome, DistributedError> {
     let io = DistributedError::from_io;
     let task_json = task.encode().map_err(io)?;
-    match send_rpc(
+    match send_rpc_with_auth(
         address,
         &WireMessage::RunCompactionTaskV2 {
             job_id,
@@ -958,6 +983,7 @@ fn run_worker_task(
             deadline: goose_vector::QueryDeadline::current(),
             tenant: tenant.clone(),
         },
+        rpc_auth,
     )? {
         WireMessage::CompactionTaskResult { outcome_json } => {
             let result = decode_compaction_outcome_json(&outcome_json).map_err(io)?;

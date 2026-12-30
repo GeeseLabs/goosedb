@@ -48,11 +48,10 @@ use crate::result_stream::ResultChannel;
 use crate::slots::WorkerSlots;
 use crate::slots::worker_capacity_for_host;
 use crate::transport::ListenerThread;
-use crate::transport::RpcAuthScope;
 use crate::transport::RpcAuthToken;
 use crate::transport::TunnelSender;
 use crate::transport::data_server::DataFetchServer;
-use crate::transport::send_scan_charge;
+use crate::transport::send_scan_charge_with_auth;
 use crate::transport::start_stage_listener_with_data;
 use crate::transport::tunnel::PendingCall;
 
@@ -79,7 +78,6 @@ struct WorkerScanCreditLease {
 
 impl WorkerScanCreditLease {
     fn request(&self, bytes: u64, desired_bytes: u64, refund_bytes: u64) -> Result<u64, IoError> {
-        let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::ChargeScanBytes {
             job_id: self.job_id,
             worker: self.worker.clone(),
@@ -87,7 +85,7 @@ impl WorkerScanCreditLease {
             desired_bytes,
             refund_bytes,
         };
-        let granted = send_scan_charge(&self.endpoint, &msg)
+        let granted = send_scan_charge_with_auth(&self.endpoint, &msg, self.auth.as_ref())
             .map_err(|e| IoError::new(e.code, e.message.clone()))?;
         if granted < bytes {
             return Err(IoError::transport("Insufficient scan credit grant"));

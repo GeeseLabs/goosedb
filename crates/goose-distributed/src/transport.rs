@@ -28,8 +28,6 @@ use std::time::Duration;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use client::DataLaneShuffleFetcher;
 #[cfg(not(feature = "test-utils"))]
-pub(crate) use client::send_control_rpc;
-#[cfg(not(feature = "test-utils"))]
 pub(crate) use framing::write_frame;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -51,20 +49,21 @@ const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 pub(crate) use client::ConnectionPool;
 #[cfg(feature = "test-utils")]
 pub use client::DataLaneShuffleFetcher;
-pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
 pub(crate) use client::clear_credit_connections;
-pub(crate) use client::current_rpc_auth;
 pub use client::probe_worker;
+pub use client::probe_worker_with_auth;
 pub(crate) use client::read_static_progress;
 #[cfg(feature = "test-utils")]
 pub use client::send_control_rpc;
+pub(crate) use client::send_control_rpc_with_auth;
 #[cfg(feature = "test-utils")]
 pub use client::send_data_rpc;
-pub(crate) use client::send_result_stage;
+pub(crate) use client::send_result_stage_with_auth;
 pub use client::send_rpc;
-pub(crate) use client::send_rpc_typed_in_pool;
-pub(crate) use client::send_scan_charge;
+pub(crate) use client::send_rpc_typed_in_pool_with_auth;
+pub use client::send_rpc_with_auth;
+pub(crate) use client::send_scan_charge_with_auth;
 pub use client::spawn_rpc;
 pub(crate) use framing::InterruptScope;
 pub(crate) use framing::TimeoutCache;

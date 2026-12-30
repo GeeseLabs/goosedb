@@ -67,7 +67,7 @@ use crate::protocol::EncodedStageScan;
 use crate::protocol::ObjectStoreShuffleSpec;
 use crate::protocol::WireMessage;
 pub use crate::slots::worker_capacity_for_host;
-use crate::transport::send_rpc;
+use crate::transport::send_rpc_with_auth;
 use crate::transport::spawn_rpc;
 
 // Shared CTE partitions live until the query finishes. Ordinary exchanges are consumed once.
@@ -165,13 +165,18 @@ pub trait WorkerActivityObserver: Send + Sync {
     fn observe(&self, addr: &str, instance: u64, sampled_after: fastant::Instant, active: usize);
 }
 
-fn broadcast_job_control(addrs: &[String], msg: &WireMessage) -> bool {
-    broadcast_job_control_observed(addrs, msg, None, |_, _, _| {})
+fn broadcast_job_control(
+    addrs: &[String],
+    msg: &WireMessage,
+    auth: Option<&crate::transport::RpcAuthToken>,
+) -> bool {
+    broadcast_job_control_observed(addrs, msg, auth, None, |_, _, _| {})
 }
 
 fn broadcast_job_control_observed(
     addrs: &[String],
     msg: &WireMessage,
+    auth: Option<&crate::transport::RpcAuthToken>,
     observer: Option<&dyn WorkerActivityObserver>,
     collect: impl Fn(&str, bool, Option<&goose_exec::metrics::shuffle::ShuffleProfile>) + Sync,
 ) -> bool {
@@ -182,7 +187,7 @@ fn broadcast_job_control_observed(
         for addr in addrs {
             spawn_rpc(scope, move || {
                 let started = fastant::Instant::now();
-                let reply = send_rpc(addr, msg);
+                let reply = send_rpc_with_auth(addr, msg, auth);
                 let mut edges = None;
                 let activity = match &reply {
                     Ok(WireMessage::Pong {

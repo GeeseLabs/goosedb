@@ -29,7 +29,8 @@ use crate::protocol::ChunkPayload;
 use crate::protocol::KeyRange;
 use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
-use crate::transport::send_rpc_typed_in_pool;
+use crate::transport::RpcAuthToken;
+use crate::transport::send_rpc_typed_in_pool_with_auth;
 use crate::transport::spawn_rpc;
 pub(crate) fn send_tracked_stage(
     env: &TcpExecEnv<'_>,
@@ -160,11 +161,12 @@ pub(crate) fn send_stage_rpc(
             Some(output),
         ) => {
             let mut first_failure = false;
-            let response = crate::transport::send_result_stage(
+            let response = crate::transport::send_result_stage_with_auth(
                 addr,
                 msg,
                 output,
                 env.stages.coordinator_pool.clone(),
+                env.auth,
                 |error| {
                     // Rows of an attempt that lost its fragment are refused by design.
                     if !goose_vector::io_scheduler::interrupted() {
@@ -176,12 +178,13 @@ pub(crate) fn send_stage_rpc(
                 broadcast_job_control(
                     &env.roster.opened(),
                     &WireMessage::CancelJob { job_id: env.job_id },
+                    env.auth,
                 );
                 env.roster.abandon_stages();
             }
             response
         }
-        _ => send_rpc_typed_in_pool(addr, msg, &env.stages.coordinator_pool),
+        _ => send_rpc_typed_in_pool_with_auth(addr, msg, &env.stages.coordinator_pool, env.auth),
     };
     let resp = match response {
         Ok(reply) => reply,
@@ -218,7 +221,7 @@ pub(crate) fn send_stage_rpc(
                     Err(e) => return Err(DistributedError::from_io_value(&e)),
                 }
             } else {
-                match send_rpc_typed_in_pool(
+                match send_rpc_typed_in_pool_with_auth(
                     addr,
                     &WireMessage::FetchShuffleChunk {
                         req: crate::partition_store::FetchChunkRequest {
@@ -234,6 +237,7 @@ pub(crate) fn send_stage_rpc(
                         },
                     },
                     &env.stages.coordinator_pool,
+                    env.auth,
                 ) {
                     Ok(WireMessage::FetchShuffleChunkReply { mut resp })
                         if resp.chunks.len() == 1 =>
@@ -459,12 +463,13 @@ pub fn run_workers<T: Send>(
     job: u64,
     addrs: &[String],
     n: usize,
+    auth: Option<&RpcAuthToken>,
     run: impl Fn(usize, &str) -> Result<T, DistributedError> + Sync,
 ) -> Result<Vec<T>, DistributedError> {
     run_tasks(
         first,
         || {
-            broadcast_job_control(addrs, &WireMessage::CancelJob { job_id: job });
+            broadcast_job_control(addrs, &WireMessage::CancelJob { job_id: job }, auth);
         },
         addrs.iter().take(n).enumerate(),
         |(i, addr)| run(i, addr),
@@ -486,6 +491,7 @@ impl TcpExecEnv<'_> {
                     &WireMessage::CancelJob {
                         job_id: self.job_id,
                     },
+                    self.auth,
                 );
                 self.roster.abandon_stages();
             },

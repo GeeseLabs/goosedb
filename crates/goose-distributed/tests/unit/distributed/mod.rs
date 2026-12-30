@@ -317,12 +317,12 @@ pub(crate) mod slots {
 #[path = "."]
 pub(crate) mod transport {
     pub(crate) use client::ConnectionPool;
-    pub(crate) use client::RpcAuthScope;
     pub(crate) use client::RpcAuthToken;
     pub(crate) use client::send_data_rpc;
     pub(crate) use client::send_result_stage;
     pub(crate) use client::send_rpc;
     pub(crate) use client::send_rpc_typed_in_pool;
+    pub(crate) use client::send_rpc_with_auth;
     pub(crate) use framing::TimeoutCache;
     pub(crate) use framing::host_cpus;
     pub(crate) use framing::pool_sizes;

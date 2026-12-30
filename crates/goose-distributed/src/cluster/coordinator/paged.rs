@@ -55,9 +55,8 @@ use crate::pull_stream::PullShuffleStats;
 use crate::result_stream::ResultPartitionPager;
 use crate::result_stream::slice_batch_page;
 use crate::transport::DataLaneShuffleFetcher;
-use crate::transport::RpcAuthScope;
 use crate::transport::RpcAuthToken;
-use crate::transport::send_rpc;
+use crate::transport::send_rpc_with_auth;
 
 struct PagedTcpJobGuard {
     job_id: u64,
@@ -71,12 +70,12 @@ struct PagedTcpJobGuard {
 
 impl Drop for PagedTcpJobGuard {
     fn drop(&mut self) {
-        let _auth = RpcAuthScope::enter(self.auth.as_ref());
         crate::cluster::broadcast_job_control_observed(
             &self.workers,
             &WireMessage::ClearJob {
                 job_id: self.job_id,
             },
+            self.auth.as_ref(),
             self.worker_activity.as_deref(),
             |addr, cleared, _| {
                 if !cleared {
@@ -325,7 +324,6 @@ impl Coordinator {
             });
         }
         let auth_snapshot = self.auth.lock().clone();
-        let _auth = RpcAuthScope::enter(auth_snapshot.as_ref());
         let is_cancelled = || {
             cancel
                 .as_ref()
@@ -386,24 +384,30 @@ impl Coordinator {
             job_id,
             worker_addrs,
             worker_addrs.len(),
-            |_, addr| match send_rpc(
+            auth_snapshot.as_ref(),
+            |_, addr| match send_rpc_with_auth(
                 addr,
                 &crate::cluster::scan_credit::CreditJob::open_message(
                     job_id,
                     credit_server.as_ref(),
                     addr,
                 )?,
+                auth_snapshot.as_ref(),
             )
             .map_err(|e| (*e).clone())?
             {
                 WireMessage::Ack => {
-                    self.uncleared.clear(addr);
+                    self.uncleared.clear(addr, auth_snapshot.as_ref());
                     Ok(())
                 }
                 _ => Err(DistributedError::transport("Unexpected OpenJob response")),
             },
         );
-        let roster = crate::cluster::stage_recovery::StageRoster::new(worker_addrs, None);
+        let roster = crate::cluster::stage_recovery::StageRoster::with_auth(
+            worker_addrs,
+            None,
+            auth_snapshot.as_ref(),
+        );
         // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
         // or directory construction always broadcasts `ClearJob` to every opened worker.
         let mut guard = PagedTcpJobGuard {

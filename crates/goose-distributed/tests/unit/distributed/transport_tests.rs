@@ -227,30 +227,21 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
         |_| WireMessage::Ack,
     )
     .unwrap();
-    let send = || send_rpc(&addr, &WireMessage::ping());
-    let assert_denied = || {
-        let error = send().unwrap_err();
+    let send = |auth: Option<&RpcAuthToken>| send_rpc_with_auth(&addr, &WireMessage::ping(), auth);
+    let assert_denied = |auth: Option<&RpcAuthToken>| {
+        let error = send(auth).unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::Internal);
         assert!(error.message.contains("cluster credentials"));
     };
-    assert_denied();
-    {
-        let _scope = RpcAuthScope::enter(Some(&token));
-        for _ in 0..2 {
-            assert!(matches!(send().unwrap(), WireMessage::Ack));
-        }
+    assert_denied(None);
+    for _ in 0..2 {
+        assert!(matches!(send(Some(&token)).unwrap(), WireMessage::Ack));
     }
-    assert_denied();
-    {
-        let previous = RpcAuthToken::new("previous-fixture-token");
-        let _scope = RpcAuthScope::enter(Some(&previous));
-        assert!(matches!(send().unwrap(), WireMessage::Ack));
-    }
-    {
-        let wrong = RpcAuthToken::new("different-fixture-token");
-        let _scope = RpcAuthScope::enter(Some(&wrong));
-        assert_denied();
-    }
+    assert_denied(None);
+    let previous = RpcAuthToken::new("previous-fixture-token");
+    assert!(matches!(send(Some(&previous)).unwrap(), WireMessage::Ack));
+    let wrong = RpcAuthToken::new("different-fixture-token");
+    assert_denied(Some(&wrong));
     server.stop();
     assert!(shutdown.load(Ordering::Acquire));
 }
@@ -1573,14 +1564,13 @@ fn connecting_and_authenticating_stay_within_the_attempt_deadline() {
             drop(peer);
         });
         let token = RpcAuthToken::new("test-token");
-        let _auth = RpcAuthScope::enter(Some(&token));
         let ping = WireMessage::ping();
         let (prefix, body) = ping.payload_parts();
         let started = Instant::now();
         let error = ConnectionPool::default()
             .send_request(
                 &addr,
-                &ConnectionScope::current(None),
+                &ConnectionScope::with_token(None, Some(&token)),
                 &prefix,
                 &body,
                 Instant::now() + Duration::from_millis(200),

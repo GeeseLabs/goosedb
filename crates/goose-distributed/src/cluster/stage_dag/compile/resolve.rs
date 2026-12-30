@@ -766,6 +766,7 @@ impl StageDag {
                 crate::cluster::broadcast_job_control(
                     &env.roster.opened(),
                     &WireMessage::CancelJob { job_id: env.job_id },
+                    env.auth,
                 );
                 env.roster.abandon_stages();
             },

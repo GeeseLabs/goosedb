@@ -38,7 +38,6 @@ use crate::job_registry::WorkerJobRegistry;
 use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
 use crate::result_stream::ResultChannel;
-use crate::transport::RpcAuthScope;
 use crate::transport::TransferScopes;
 use crate::transport::clear_credit_connections;
 
@@ -123,7 +122,6 @@ fn dispatch_worker_request(
     socket: Option<ResultChannel>,
     charge: &mut Option<MemoryReservation>,
 ) -> WireMessage {
-    let _auth = RpcAuthScope::enter(state.auth.as_ref());
     // Close admission at the job boundary. Leased queries may be between stages.
     if let WireMessage::OpenJob { job_id, .. } = &msg
         && !*state.accepting_stages.lock()

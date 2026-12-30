@@ -323,8 +323,7 @@ impl ClusterState {
     /// with an application error (including a draining worker) is reachable.
     fn check_transport(&self, addr: &str) -> exn::Result<(), goose_distributed::DistributedError> {
         let auth = self.rpc_auth();
-        let _scope = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
-        goose_distributed::transport::probe_worker(addr)
+        goose_distributed::transport::probe_worker_with_auth(addr, auth.as_ref())
     }
 
     pub(crate) fn evict_unreachable_workers(&self, addrs: &[String]) -> usize {
