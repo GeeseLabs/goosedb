@@ -48,8 +48,10 @@ use self::pack::register_shared_var_buffers;
 use crate::error::ExecError;
 use crate::operators::row_layout::PagedRowGeometry;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
-use crate::operators::row_layout::read_bit as is_valid_bit;
 use crate::pool::MorselThreadPool;
+use crate::primitives::tuple_arena::bitmap_bytes;
+use crate::primitives::tuple_arena::buffer_bytes;
+use crate::primitives::tuple_arena::read_bit as is_valid_bit;
 
 /// Sparse dictionary slabs above this size are repacked instead of retained whole.
 pub(super) const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
@@ -75,7 +77,7 @@ pub(crate) struct TupleLayout {
 impl TupleLayout {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
         let num_cols = schema.len();
-        let null_bytes = num_cols.div_ceil(8);
+        let null_bytes = bitmap_bytes(num_cols);
         let mut kinds = Vec::with_capacity(num_cols);
         let mut col_offsets = Vec::with_capacity(num_cols);
         let mut offset = null_bytes;
@@ -550,9 +552,15 @@ impl TupleContainer {
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {
         let fixed: usize = self.pages.iter().map(Vec::capacity).sum();
-        let var: usize = self.var_buffers.iter().map(|b| b.len()).sum();
+        let var = buffer_bytes(&self.var_buffers, &mut Default::default());
         let variant: usize = self.variant_buffers.iter().map(Vec::capacity).sum();
-        fixed.saturating_add(var).saturating_add(variant)
+        let directories = (self.pages.capacity() + self.variant_buffers.capacity())
+            * size_of::<Vec<u8>>()
+            + self.var_buffers.capacity() * size_of::<StringBuffer>();
+        fixed
+            .saturating_add(var)
+            .saturating_add(variant)
+            .saturating_add(directories)
     }
 
     /// Visits all zero-copy shared `StringBuffer` allocations owned by this container

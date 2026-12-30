@@ -28,103 +28,20 @@ use super::SPARSE_DICT_SLAB_LIMIT;
 use crate::error::ExecError;
 use crate::operators::hash_join::tuple_store::TupleLayout;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
-use crate::operators::row_layout::read_bit as is_valid_bit;
 use crate::operators::row_layout::read_string_view_at;
-use crate::operators::row_layout::set_bit as set_valid_bit;
 use crate::operators::row_layout::write_string_view_at;
+use crate::primitives::tuple_arena::TupleArena;
+use crate::primitives::tuple_arena::bit_location;
+use crate::primitives::tuple_arena::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::set_bit as set_valid_bit;
 
 /// Target companion heap page size for freshly materialized variable-length payloads (~256 KiB).
 const VAR_HEAP_PAGE_BYTES: usize = 256 * 1024;
 
 const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
-/// Companion arena builder used only for freshly materialized variable-length bytes
-/// (e.g. `Constant` out-of-line strings or sparse dictionary repacks).
-pub(super) struct VarHeapBuilder {
-    pub(super) buffers: Vec<StringBuffer>,
-    pub(super) current: Vec<u8>,
-}
-
-impl VarHeapBuilder {
-    pub(super) fn new() -> Self {
-        Self {
-            buffers: Vec::new(),
-            current: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn append_view(&mut self, bytes: &[u8]) -> exn::Result<StringView, ExecError> {
-        if bytes.len() <= StringView::INLINE_MAX {
-            return Ok(StringView::new_inline(bytes));
-        }
-        if !self.current.is_empty()
-            && self.current.len().saturating_add(bytes.len()) > VAR_HEAP_PAGE_BYTES
-        {
-            let full = std::mem::take(&mut self.current);
-            self.buffers.push(StringBuffer::from(full));
-        }
-        if self.current.is_empty() {
-            self.current.reserve(VAR_HEAP_PAGE_BYTES.max(bytes.len()));
-        }
-        let offset = u32::try_from(self.current.len())
-            .map_err(|_| ExecError::overflow("Variable-length build heap page offset overflow"))?;
-        let buf_idx = u32::try_from(self.buffers.len())
-            .map_err(|_| ExecError::overflow("Variable-length build heap page count overflow"))?;
-        self.current.extend_from_slice(bytes);
-        StringView::try_new_out_of_line(bytes, buf_idx, offset).map_err(ExecError::from_vector)
-    }
-
-    pub(super) fn finish(mut self) -> Vec<StringBuffer> {
-        if !self.current.is_empty() {
-            self.buffers.push(StringBuffer::from(self.current));
-        }
-        self.buffers
-    }
-}
-
-/// Companion arena builder for `Variant` binary payloads.
-pub(super) struct VariantHeapBuilder {
-    pub(super) buffers: Vec<Vec<u8>>,
-    pub(super) current: Vec<u8>,
-}
-
-impl VariantHeapBuilder {
-    pub(super) fn new() -> Self {
-        Self {
-            buffers: Vec::new(),
-            current: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn append(&mut self, bytes: &[u8]) -> exn::Result<(u32, u32, u32), ExecError> {
-        if !self.current.is_empty()
-            && self.current.len().saturating_add(bytes.len()) > VAR_HEAP_PAGE_BYTES
-        {
-            let full = std::mem::take(&mut self.current);
-            self.buffers.push(full);
-        }
-        if self.current.is_empty() {
-            self.current.reserve(VAR_HEAP_PAGE_BYTES.max(bytes.len()));
-        }
-        let offset = u32::try_from(self.current.len())
-            .map_err(|_| ExecError::overflow("Variant build heap offset overflow"))?;
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| ExecError::overflow("Variant build value exceeds 32-bit length"))?;
-        let buf_idx = u32::try_from(self.buffers.len())
-            .map_err(|_| ExecError::overflow("Variant build heap page count overflow"))?;
-        self.current.extend_from_slice(bytes);
-        Ok((buf_idx, offset, len))
-    }
-
-    pub(super) fn finish(mut self) -> Vec<Vec<u8>> {
-        if !self.current.is_empty() {
-            self.buffers.push(self.current);
-        }
-        self.buffers
-    }
-}
+pub(super) type VarHeapBuilder = TupleArena<StringBuffer>;
+pub(super) type VariantHeapBuilder = TupleArena<Vec<u8>>;
 
 /// Zero-copy `StringBuffer` mapping for one `(batch, slot)` variable-length column.
 /// `Some((mapping, identity))` means out-of-line `StringView`s reuse pre-registered
@@ -426,7 +343,7 @@ pub(super) fn pack_column_into_page(
                     }
                 }
                 (ColKind::Utf8, ScalarValue::Utf8(s)) => {
-                    let mut view = var_heap.append_view(s.as_bytes())?;
+                    let mut view = var_heap.push_view(s.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
                     if tag_local_var && !view.is_inline() {
                         let (b, _) = view.out_of_line_loc();
                         view.set_buf_idx(b | LOCAL_VAR_BUF_FLAG);
@@ -438,7 +355,7 @@ pub(super) fn pack_column_into_page(
                     }
                 }
                 (ColKind::Binary, ScalarValue::Binary(b)) => {
-                    let mut view = var_heap.append_view(b.as_slice())?;
+                    let mut view = var_heap.push_view(b.as_slice(), VAR_HEAP_PAGE_BYTES)?;
                     if tag_local_var && !view.is_inline() {
                         let (id, _) = view.out_of_line_loc();
                         view.set_buf_idx(id | LOCAL_VAR_BUF_FLAG);
@@ -450,7 +367,8 @@ pub(super) fn pack_column_into_page(
                     }
                 }
                 (ColKind::Variant, ScalarValue::Variant(v)) => {
-                    let (buf_idx, off, len) = variant_heap.append(v.as_bytes())?;
+                    let (buf_idx, off, len) =
+                        variant_heap.push_bytes(v.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
                         set_valid_bit(slot, col_idx);
@@ -501,8 +419,7 @@ fn pack_flat_into_page(
     let base = dst_row_start * row_width;
     let val_nulls = flat.nulls();
     let any_null_mask = dict_nulls.is_some() || val_nulls.is_some();
-    let bit_byte = col_idx >> 3;
-    let bit_mask = 1u8 << (col_idx & 7);
+    let (bit_byte, bit_mask) = bit_location(col_idx);
 
     macro_rules! for_each_src_row {
         (|$k:ident, $r:ident| $body:block) => {
@@ -658,7 +575,7 @@ fn pack_flat_into_page(
                     let mut dst_view = if src_view.is_inline() {
                         src_view
                     } else {
-                        var_heap.append_view(src_view.as_bytes(bufs))?
+                        var_heap.push_view(src_view.as_bytes(bufs), VAR_HEAP_PAGE_BYTES)?
                     };
                     if tag_local_var && !dst_view.is_inline() {
                         let (id, _) = dst_view.out_of_line_loc();
@@ -755,7 +672,8 @@ fn pack_flat_into_page(
                     pos += row_width;
                     continue;
                 }
-                let (buf_idx, off, len) = variant_heap.append(sslice[vi].as_bytes(arena_bytes))?;
+                let (buf_idx, off, len) = variant_heap
+                    .push_bytes(sslice[vi].as_bytes(arena_bytes), VAR_HEAP_PAGE_BYTES)?;
                 dst_page[pos + bit_byte] |= bit_mask;
                 dst_page[pos + col_offset..pos + col_offset + 4]
                     .copy_from_slice(&buf_idx.to_ne_bytes());

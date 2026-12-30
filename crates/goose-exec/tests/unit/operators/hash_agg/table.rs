@@ -131,6 +131,73 @@ mod large_slab_tests {
     }
 
     #[test]
+    fn tuple_arena_rollover_is_atomic_and_releases_capacity() {
+        use goose_exec::MemoryPool;
+
+        let pool = MemoryPool::new(1024);
+        let mut arena = arena::TupleArena::<StringBuffer>::with_pool(Some(pool.clone()));
+        for _ in 0..2 {
+            let mut views = Vec::new();
+            for len in [0, 12, 13, 19, 13, 33, 14] {
+                let bytes = vec![len; len as usize];
+                let view = arena.push_view(&bytes, 32).unwrap();
+                assert_eq!(view.is_inline(), len <= 12);
+                views.push((view, bytes));
+                assert_eq!(
+                    pool.reserved_bytes(),
+                    arena.allocated_bytes(&mut Default::default())
+                );
+            }
+            assert_eq!(arena.owned_pages(), 3);
+            let held = pool.reserved_bytes();
+            let err = arena.push_view(&[1; 1024], 32).unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert_eq!(pool.reserved_bytes(), held);
+            assert_eq!(arena.owned_pages(), 3);
+            for (view, bytes) in &views {
+                assert_eq!(arena.view_bytes(view), bytes);
+            }
+            let pages = arena.finish();
+            assert_eq!(pool.reserved_bytes(), 0);
+            for (view, bytes) in &views {
+                assert_eq!(view.as_bytes(&pages), bytes);
+            }
+        }
+        arena.push_bytes(&[1; 32], 32).unwrap();
+        arena.clear();
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn tuple_arena_raw_handles_survive_sealing_and_failed_growth() {
+        use goose_exec::MemoryPool;
+
+        let pool = MemoryPool::new(512);
+        let mut arena = arena::TupleArena::<Vec<u8>>::with_pool(Some(pool.clone()));
+        let mut handles = Vec::new();
+        for len in [0, 1, 15, 16, 17, 0, 7] {
+            let bytes = vec![len; len as usize];
+            handles.push((arena.push_bytes(&bytes, 16).unwrap(), bytes));
+            if len == 0 {
+                arena.seal();
+            }
+        }
+        let pages = arena.finish();
+        for ((page, offset, len), bytes) in handles {
+            assert_eq!(
+                &pages[page as usize][offset as usize..(offset + len) as usize],
+                &bytes
+            );
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(arena.push_bytes(&[0; 513], 16).is_err());
+        assert!(arena.finish().is_empty());
+        arena.push_bytes(&[0; 16], 16).unwrap();
+        drop(arena);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn only_copied_pages_drive_growth_and_finish_trims_slack() {
         let mut arena = StringArena::default();
         let input = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![1; 64])); 8]);
