@@ -210,8 +210,40 @@ impl MemoryPool {
         }
     }
 
+    /// A finite admission ceiling, including the automatic host safety budget.
     pub fn is_bounded(&self) -> bool {
         self.limit_bytes < usize::MAX
+    }
+
+    fn host_budget(&self) -> Option<&goose_vector::ContainerMemory> {
+        let mut root = self;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        root.container.as_ref()
+    }
+
+    /// Keep half the pool free for blocking operators. The shared data budget also
+    /// accounts for other queries and excludes the dedicated spill workspace.
+    pub(crate) fn has_headroom_for(&self, bytes: u64) -> bool {
+        if !self.is_bounded() {
+            return true;
+        }
+        let mut available = self.available_bytes();
+        if let Some(host) = self.host_budget() {
+            available = available.min(host.data_limit().saturating_sub(host.data_active()));
+        }
+        bytes.saturating_add(self.limit_bytes.div_ceil(2) as u64) <= available as u64
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        !self.has_headroom_for(0)
+    }
+
+    /// A database may pass the host ceiling explicitly as its session default.
+    pub(crate) fn is_constrained(&self) -> bool {
+        self.limit_bytes < self.host_budget().map_or(usize::MAX, |host| host.limit())
+            || self.under_pressure()
     }
 
     pub fn reserved_bytes(&self) -> usize {

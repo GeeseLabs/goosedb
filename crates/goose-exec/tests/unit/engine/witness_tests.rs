@@ -580,6 +580,12 @@ fn nested_witness_joins_preserve_nulls_duplicates_and_fallback() {
     assert_eq!(fb_tags, vec![100, 104]);
     assert!(!fb_op.contains("candidate extrema"), "fb_op={fb_op}");
 
+    let spill = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let cfg = ExecutionConfig::default();
+    let ctx = ExecutionContext::local(&cfg, &catalog).with_spill_runtime(spill);
+    let (_, profile) = goose_exec::execute_physical_plan(&fallback, &ctx).unwrap();
+    assert_eq!(profile.spill_files, 0);
+
     // 4. Bounded MemoryPool parity: Witness ≡ Regular under a tight bounded pool where the
     //    candidate index fits with streaming headroom (would fail under old available/4) and under
     //    an ultra-tight pool with spill where CandidateIndex refuses cleanly.

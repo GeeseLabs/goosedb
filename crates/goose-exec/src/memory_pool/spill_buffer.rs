@@ -1148,6 +1148,13 @@ impl BatchCoalescer {
     }
 }
 
+#[derive(PartialEq)]
+enum OutputMode {
+    Collect,
+    Boundary,
+    Disk,
+}
+
 pub struct SpillableBatchBuffer {
     pool: Option<Arc<MemoryPool>>,
     runtime: Option<Arc<dyn SpillRuntime>>,
@@ -1157,6 +1164,7 @@ pub struct SpillableBatchBuffer {
     slabs: TableSet<(usize, usize)>,
     memory_bytes: usize,
     soft_limit: Option<usize>,
+    mode: OutputMode,
     writer: Option<Box<dyn SpillFileWriter>>,
     coalescer: Option<BatchCoalescer>,
     batches: usize,
@@ -1188,6 +1196,7 @@ impl SpillableBatchBuffer {
             slabs: TableSet::default(),
             memory_bytes: 0,
             soft_limit,
+            mode: OutputMode::Collect,
             writer: None,
             coalescer: None,
             batches: 0,
@@ -1208,9 +1217,20 @@ impl SpillableBatchBuffer {
         self
     }
 
+    /// A blocking boundary can relinquish its entire resident prefix on pressure.
+    pub(crate) fn boundary(mut self) -> Self {
+        if self.soft_limit.is_some() {
+            self.mode = OutputMode::Boundary;
+            self.soft_limit = None;
+        }
+        self
+    }
+
+    /// Explicit disk output for operators already reclaiming memory.
     pub fn spill_output(mut self, force: bool) -> Self {
         if force && self.soft_limit.is_some() {
-            self.soft_limit = Some(0);
+            self.mode = OutputMode::Disk;
+            self.soft_limit = None;
         }
         self
     }
@@ -1225,7 +1245,7 @@ impl SpillableBatchBuffer {
     }
 
     pub fn soft_limit_headroom(&self) -> usize {
-        if self.writer.is_some() {
+        if self.writer.is_some() || self.mode == OutputMode::Disk {
             return 0;
         }
         let held = self.memory_bytes.saturating_add(
@@ -1259,7 +1279,10 @@ impl SpillableBatchBuffer {
         reservation: Option<MemoryReservation>,
         live_bytes: Option<usize>,
     ) -> exn::Result<(), ExecError> {
-        if let Some(reservation) = reservation {
+        let boundary = self.mode == OutputMode::Boundary;
+        if let Some(reservation) = reservation
+            && !(boundary && self.pool.as_ref().is_some_and(|pool| pool.under_pressure()))
+        {
             if let Some(live_bytes) = live_bytes {
                 self.memory_bytes = live_bytes;
                 self.slabs.extend(reservation.slab_keys());
@@ -1273,6 +1296,14 @@ impl SpillableBatchBuffer {
             let mut writer = runtime
                 .create_spill_file(self.label)
                 .map_err(ExecError::from_io)?;
+            if boundary {
+                for slot in self.in_memory.drain(..) {
+                    let bytes = writer
+                        .write_streaming_batch(&slot.batch)
+                        .map_err(ExecError::from_io)?;
+                    self.metrics.add_spilled_bytes(bytes);
+                }
+            }
             let bytes = writer
                 .write_streaming_batch(&batch)
                 .map_err(ExecError::from_io)?;
@@ -1316,7 +1347,7 @@ impl SpillableBatchBuffer {
         let fits_soft_limit = live_bytes
             .zip(self.soft_limit)
             .is_none_or(|(live, cap)| live <= cap);
-        let accepted = if fits_soft_limit {
+        let accepted = if fits_soft_limit && self.mode != OutputMode::Disk {
             Some(reservation)
         } else {
             drop(reservation);
@@ -1389,7 +1420,7 @@ impl SpillableBatchBuffer {
             let fits_soft_limit = live_bytes
                 .zip(self.soft_limit)
                 .is_none_or(|(live, cap)| live <= cap);
-            let accepted = if fits_soft_limit {
+            let accepted = if fits_soft_limit && self.mode != OutputMode::Disk {
                 match reservation.charge_batch_with_exclusive(private, exclusive, slabs, donor) {
                     Ok(()) => Some(reservation),
                     Err(err)

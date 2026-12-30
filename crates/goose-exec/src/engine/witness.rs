@@ -66,9 +66,7 @@ pub fn scan_filter_for_plan(
     index.build_scan_filter(&name, dt, domain, ctx.memory_pool.as_ref(), charge)
 }
 
-/// Attempts to build a [`CandidateIndex`] over `batches`; when rejected for ratio or memory
-/// headroom, spills `batches` to disk if a spill runtime is active so the regular-join fallback
-/// keeps full build headroom.
+/// Keep the collected probe reservations on ratio fallback unless the build needs room.
 fn build_candidate_index_or_spill(
     spec: Spec,
     batches: BatchStream,
@@ -91,15 +89,21 @@ fn build_candidate_index_or_spill(
     };
     // The full hash build normally runs before any probe batches are held. Preserve
     // that headroom on fallback, without re-opening an exchange or one-shot scan.
-    let batches = if index.is_none() && ctx.spill_runtime.is_some() && ctx.memory_pool.is_some() {
-        let disk = SpillableBatchBuffer::new(
+    let batches = if index.is_none()
+        && ctx.spill_runtime.is_some()
+        && ctx
+            .memory_pool
+            .as_ref()
+            .is_some_and(|pool| pool.under_pressure())
+    {
+        let buffer = SpillableBatchBuffer::new(
             ctx.memory_pool.clone(),
             ctx.spill_runtime.clone(),
             Arc::clone(metrics),
             "Candidate join fallback",
         )
-        .spill_output(true);
-        batches.into_buffer(disk, &|| ctx.check_cancelled())?
+        .boundary();
+        batches.into_buffer(buffer, &|| ctx.check_cancelled())?
     } else {
         batches
     };

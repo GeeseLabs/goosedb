@@ -122,7 +122,7 @@ impl SetOperation<'_> {
                 && dict.values.len() < b.num_rows
             {
                 let (code_gids, null_gid) =
-                    probe_single_dict_entries::<true>(&mut keys, &b.schema, dict);
+                    probe_single_dict_entries::<true>(&mut keys, &b.schema, dict, &mut table)?;
                 let indices = dict.indices.as_slice();
                 for (row, &code) in indices.iter().enumerate() {
                     let gid = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
@@ -137,13 +137,13 @@ impl SetOperation<'_> {
                 }
             } else {
                 let rows: Vec<_> = (0..b.num_rows as u32).collect();
-                keys.visit_set_keys::<true>(b, &rows, h, |_, g| {
+                keys.visit_set_keys::<true>(b, &rows, h, &mut table, |_, g| {
                     let id = g.expect("inserted key");
                     if id == counts.len() {
                         counts.push(0);
                     }
                     counts[id] += 1;
-                });
+                })?;
             }
             table.try_resize(
                 keys.approx_memory_bytes()
@@ -160,7 +160,7 @@ impl SetOperation<'_> {
                 let indices = dict.indices.as_slice();
                 if self.op == SetOp::Except && !self.all {
                     let (code_gids, null_gid) =
-                        probe_single_dict_entries::<true>(&mut keys, &b.schema, dict);
+                        probe_single_dict_entries::<true>(&mut keys, &b.schema, dict, &mut table)?;
                     if counts.len() < keys.num_groups {
                         counts.resize(keys.num_groups, 0);
                     }
@@ -181,7 +181,7 @@ impl SetOperation<'_> {
                     )?;
                 } else {
                     let (code_gids, null_gid) =
-                        probe_single_dict_entries::<false>(&mut keys, &b.schema, dict);
+                        probe_single_dict_entries::<false>(&mut keys, &b.schema, dict, &mut table)?;
                     for (row, &code) in indices.iter().enumerate() {
                         let g = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                             null_gid
@@ -207,18 +207,18 @@ impl SetOperation<'_> {
             } else {
                 let rows: Vec<_> = (0..b.num_rows as u32).collect();
                 if self.op == SetOp::Except && !self.all {
-                    keys.visit_set_keys::<true>(b, &rows, h, |r, g| {
+                    keys.visit_set_keys::<true>(b, &rows, h, &mut table, |r, g| {
                         if g == Some(counts.len()) {
                             counts.push(1);
                             selected.push(r);
                         }
-                    });
+                    })?;
                     table.try_resize(
                         keys.approx_memory_bytes()
                             .saturating_add(counts.capacity() * std::mem::size_of::<usize>()),
                     )?;
                 } else {
-                    keys.visit_set_keys::<false>(b, &rows, h, |r, g| {
+                    keys.visit_set_keys::<false>(b, &rows, h, &mut table, |r, g| {
                         let matched = g.is_some_and(|i| {
                             if counts[i] == 0 {
                                 return false;
@@ -233,7 +233,7 @@ impl SetOperation<'_> {
                         if matched == (self.op == SetOp::Intersect) {
                             selected.push(r);
                         }
-                    });
+                    })?;
                 }
             }
             for chunk in selected.chunks(self.batch_size.max(1)) {
@@ -345,7 +345,8 @@ fn probe_single_dict_entries<const INSERT: bool>(
     keys: &mut GenericAggTable,
     schema: &Arc<Schema>,
     dict: &goose_vector::DictionaryVector,
-) -> (Vec<Option<usize>>, Option<usize>) {
+    charge: &mut MemoryReservation,
+) -> exn::Result<(Vec<Option<usize>>, Option<usize>), ExecError> {
     let dict_len = dict.values.len();
     let mut seen = vec![0u64; dict_len.div_ceil(64)];
     let mut used_codes = Vec::new();
@@ -373,9 +374,15 @@ fn probe_single_dict_entries<const INSERT: bool>(
         goose_function::hash_key_column(&dict_vec, &mut dict_hashes, 0, 1);
         let dict_batch = RowVector::new_with_rows(Arc::clone(schema), vec![dict_vec], dict_len)
             .expect("single-column dictionary values batch");
-        keys.visit_set_keys::<INSERT>(&dict_batch, &used_codes, &dict_hashes, |code, g| {
-            code_gids[code as usize] = g;
-        });
+        keys.visit_set_keys::<INSERT>(
+            &dict_batch,
+            &used_codes,
+            &dict_hashes,
+            charge,
+            |code, g| {
+                code_gids[code as usize] = g;
+            },
+        )?;
     }
 
     let mut null_gid = None;
@@ -385,10 +392,10 @@ fn probe_single_dict_entries<const INSERT: bool>(
         goose_function::hash_key_column(&null_vec, &mut null_hash, 0, 1);
         let null_batch = RowVector::new_with_rows(Arc::clone(schema), vec![null_vec], 1)
             .expect("single-row null batch");
-        keys.visit_set_keys::<INSERT>(&null_batch, &[0], &null_hash, |_, g| {
+        keys.visit_set_keys::<INSERT>(&null_batch, &[0], &null_hash, charge, |_, g| {
             null_gid = g;
-        });
+        })?;
     }
 
-    (code_gids, null_gid)
+    Ok((code_gids, null_gid))
 }

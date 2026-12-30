@@ -207,9 +207,11 @@ impl Database {
         crate::register_allocator_purge_hook();
         let global = goose_vector::ContainerMemory::fork_database_host(&GlobalContext::current());
         let _scope = global.enter();
+        // Keep the baseline for table admission. A pool capped at the host ceiling
+        // still has no tighter query budget.
         let memory_limit_bytes = opts
             .memory_limit_bytes
-            .or_else(|| global.default_memory_limit_bytes());
+            .or_else(|| goose_vector::ContainerMemory::current().map(|host| host.limit()));
         let mut config = ExecutionConfig::default().with_memory_limit_bytes(memory_limit_bytes);
         if let Some(n) = opts.num_threads {
             config = config.with_num_drivers(n);

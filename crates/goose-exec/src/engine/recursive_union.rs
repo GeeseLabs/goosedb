@@ -259,16 +259,17 @@ impl<'a> Fixpoint<'a> {
                 "RecursiveWorkingTable",
                 self.ctx.config.batch_size,
             );
+            charge.try_resize(seen.approx_memory_bytes())?;
             operation.visit(&rows, |batch, hashes| {
                 let row_ids: Vec<_> = (0..batch.num_rows as u32).collect();
                 let mut selected = Vec::new();
                 let mut known = seen.num_groups;
-                seen.visit_set_keys::<true>(batch, &row_ids, hashes, |row, group| {
+                seen.visit_set_keys::<true>(batch, &row_ids, hashes, charge, |row, group| {
                     if group == Some(known) {
                         known += 1;
                         selected.push(row);
                     }
-                });
+                })?;
                 charge.try_resize(seen.approx_memory_bytes())?;
                 if selected.is_empty() {
                     return Ok(());

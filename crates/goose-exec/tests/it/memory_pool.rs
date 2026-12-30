@@ -1153,6 +1153,73 @@ fn streaming_union_pulls_lazily_under_tight_memory_and_releases_on_early_drop() 
 }
 
 #[test]
+fn union_buffers_output_and_groups_before_lazy_cte_until_host_pressure() {
+    let host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(640 << 20))
+        .build();
+    let _guard = host.enter();
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let scan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("t", schema.clone()),
+    };
+    let batch = make_batch(&schema, vec![(0..512).map(ScalarValue::Int64).collect()]);
+    let catalog = memory_catalog("t", &schema, vec![batch]);
+    let union = PhysicalPlan::Union {
+        inputs: vec![
+            scan.clone(),
+            PhysicalPlan::CteRef {
+                id: 1,
+                schema: schema.clone(),
+                partitioning: None,
+            },
+        ],
+        schema: schema.clone(),
+    };
+    for (drivers, pressure) in [(1, false), (4, false), (1, true)] {
+        let mut peer = MemoryReservation::new(Some(MemoryPool::unbounded()), "peer query");
+        if pressure {
+            peer.try_grow(300 << 20).unwrap();
+        }
+        for distinct in [false, true] {
+            let input = Box::new(union.clone());
+            let body = if distinct {
+                PhysicalPlan::Distinct {
+                    input,
+                    partial: false,
+                }
+            } else {
+                PhysicalPlan::Project {
+                    input,
+                    exprs: vec![col("k")],
+                    schema: schema.clone(),
+                }
+            };
+            let plan = PhysicalPlan::WithCtes {
+                ctes: vec![planner::PhysicalCteDef {
+                    id: 1,
+                    plan: scan.clone(),
+                }],
+                body: Box::new(body),
+            };
+            let dir = crate::common::TestDir::new("union_lazy_cte");
+            let config = ExecutionConfig::default().with_num_drivers(drivers);
+            let pool = MemoryPool::unbounded();
+            let ctx = ExecutionContext::local(&config, &catalog)
+                .with_memory_pool(pool.clone())
+                .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
+            let (batches, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+            assert_eq!(
+                batches.iter().map(RowVector::active_rows).sum::<usize>(),
+                if distinct { 512 } else { 1024 }
+            );
+            assert_eq!(profile.spill_files > 0, pressure, "distinct={distinct}");
+            assert!(pool.peak_bytes() > 0);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn retaining_union_sort_releases_memory_before_opening_the_next_branch() {
     let pool = MemoryPool::new(192 * 1024);
     let first = CountedRange::new(8192);

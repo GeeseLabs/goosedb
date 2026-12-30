@@ -303,7 +303,7 @@ pub(super) fn emit_unmatched_right_rows<'a>(
         let max_drivers = if ctx
             .memory_pool
             .as_ref()
-            .is_none_or(|pool| !pool.is_bounded())
+            .is_none_or(|pool| !pool.is_constrained())
         {
             ctx.config.num_drivers
         } else {

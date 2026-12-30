@@ -1022,8 +1022,9 @@ impl GenericAggTable {
         batch: &RowVector,
         rows: &[u32],
         hashes: &[u64],
+        charge: &mut crate::memory_pool::MemoryReservation,
         mut visit: impl FnMut(u32, Option<usize>),
-    ) {
+    ) -> exn::Result<(), crate::error::ExecError> {
         let keys: Vec<_> = batch
             .columns
             .iter()
@@ -1033,19 +1034,26 @@ impl GenericAggTable {
         if INSERT {
             self.ensure_row_store();
         }
-        let mask = self.slots.len() - 1;
-        let (ids, _) = Self::slot_bits(mask, 0);
         for &row in rows {
             let r = row as usize;
-            let group = if INSERT {
-                Some(self.find_or_insert_row(&readers, r, hashes[r]) as usize)
+            let hash = hashes[r];
+            let mut slot = self.probe_slot(&readers, r, hash);
+            let entry = self.slots[slot];
+            let group = if entry != u32::MAX {
+                let (ids, _) = Self::slot_bits(self.slots.len() - 1, 0);
+                Some((entry & ids) as usize)
+            } else if INSERT {
+                if self.needs_slots(1) {
+                    self.admit_groups(1, charge)?;
+                    slot = self.probe_slot(&readers, r, hash);
+                }
+                Some(self.insert_row_at(slot, &readers, r, hash) as usize)
             } else {
-                let slot = self.probe_slot(&readers, r, hashes[r]);
-                let entry = self.slots[slot];
-                (entry != u32::MAX).then_some((entry & ids) as usize)
+                None
             };
             visit(row, group);
         }
+        Ok(())
     }
 
     /// On repeated generic composite-key probes, let the index grow one

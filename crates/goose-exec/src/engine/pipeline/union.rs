@@ -196,35 +196,38 @@ struct SchedulerState {
     worker_exited_blocked: bool,
 }
 
-fn pool_over_half(ctx: &ExecutionContext<'_>) -> bool {
+fn pool_under_pressure(ctx: &ExecutionContext<'_>) -> bool {
     ctx.memory_pool
         .as_ref()
-        .is_some_and(|pool| pool.is_bounded() && pool.reserved_bytes() > pool.limit_bytes() / 2)
+        .is_some_and(|pool| pool.under_pressure())
 }
 
 fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
-    let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded()) else {
-        return true;
-    };
-    let reserved = pool.reserved_bytes() as u64;
-    let half_limit = (pool.limit_bytes() / 2) as u64;
-    reserved.saturating_add(est_bytes) <= half_limit
+    ctx.memory_pool
+        .as_ref()
+        .is_none_or(|pool| pool.has_headroom_for(est_bytes))
 }
 
-/// Serial branches do not overlap, but the preceding aggregate is still
-/// resident. Give the next join the same headroom test as parallel admission.
-/// Aggregate state remains registered with the spill arbiter if estimates miss.
-pub(super) fn join_fits_with_aggregate(
-    mut plan: &PhysicalPlan,
+/// An unknown estimate (for example, a pending CTE) is not a reservation failure.
+/// Leave the aggregate registered for arbitration while there is room to continue.
+pub(super) fn should_flush_before(
+    plan: &PhysicalPlan,
     drivers: usize,
     ctx: &ExecutionContext<'_>,
 ) -> bool {
-    while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = plan {
-        plan = input;
+    if pool_under_pressure(ctx) {
+        return true;
     }
-    matches!(plan, PhysicalPlan::HashJoin { .. })
-        && estimate_branch(plan, drivers, ctx)
-            .is_some_and(|(_, bytes)| pool_allows_concurrent(bytes, ctx))
+    estimate_branch(plan, drivers, ctx).is_some_and(|(_, bytes)| {
+        bytes > 0 && (tight_branch_budget(ctx) || !pool_allows_concurrent(bytes, ctx))
+    })
+}
+
+pub(super) fn tight_branch_budget(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.memory_pool.as_ref().is_some_and(|pool| {
+        let threshold = union_parallel_extra_budget_cap().min(64 << 20) * 4;
+        pool.is_constrained() && (pool.available_bytes() as u64) < threshold
+    })
 }
 
 fn claim_next_branch(
@@ -244,7 +247,7 @@ fn claim_next_branch(
     }
     if state.active_bytes.is_empty()
         && state.wave_completed > 0
-        && (state.worker_exited_blocked || (flush_between_waves && pool_over_half(ctx)))
+        && (state.worker_exited_blocked || (flush_between_waves && pool_under_pressure(ctx)))
     {
         // End the current wave so the outer loop can flush memory if needed and
         // respawn full `wave_workers` concurrency for the remaining branches.
@@ -338,7 +341,7 @@ pub fn run_parallel_union_branches(
 
         if flush_between_waves && !failed.load(Ordering::Acquire) {
             let has_more = !sched.lock().pending.is_empty();
-            if has_more && pool_over_half(ctx) {
+            if has_more && pool_under_pressure(ctx) {
                 flush()?;
             }
         }
