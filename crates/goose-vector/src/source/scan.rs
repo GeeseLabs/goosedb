@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use goose_ir::Expr;
 use goose_ir::Schema;
 
+use super::TableStorage;
 use super::error::ColumnEndpoints;
 use super::error::IoError;
 use super::error::WireGrantEntry;
@@ -542,8 +543,24 @@ pub trait TableSource: Send + Sync {
         Ok(None)
     }
 
-    /// Downcast handle so catalog layers can inspect concrete source metadata without maintaining
-    /// shadow maps.
+    /// Describe the bound storage without I/O. Transparent wrappers should forward
+    /// this and the partition columns. Execution and write capabilities are separate.
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::External
+    }
+
+    /// Identity partition columns, materialized only when requested.
+    fn partition_columns(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Options for appending to this source, if supported. The caller must still
+    /// establish write authority over the target location.
+    fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
+        Ok(None)
+    }
+
+    /// Handle for implementation-specific operations.
     fn as_any(&self) -> &dyn Any;
 
     /// Optional wire-serializable storage credentials for forwarding to remote workers.
@@ -965,6 +982,10 @@ impl MemoryTableSource {
 }
 
 impl TableSource for MemoryTableSource {
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::Memory
+    }
+
     fn integer_bounds(&self, column: &str) -> Option<(i128, i128)> {
         let index = self.schema.index_of(column)?;
         if !self.schema.field(index).data_type.is_integer() {

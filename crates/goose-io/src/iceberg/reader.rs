@@ -49,6 +49,7 @@ use goose_ir::plan::IcebergTemporalType;
 use goose_vector::RowVector;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::source::PlannedFilePruning;
+use goose_vector::source::TableStorage;
 pub use morsel::IcebergAdaptedMorsel;
 use morsel::ParquetTail;
 use morsel::stream_adapted_iceberg_morsel;
@@ -878,6 +879,24 @@ impl IcebergTableSource {
 impl TableSource for IcebergTableSource {
     fn snapshot_metadata_location(&self) -> Option<&str> {
         self.metadata_location()
+    }
+
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::Iceberg {
+            location: self.table_location(),
+            metadata_location: self.metadata_location(),
+            active_snapshot_id: self.active_snapshot_id(),
+            current_snapshot_id: self.current_snapshot_id(),
+            format_version: self.format_version(),
+        }
+    }
+
+    fn partition_columns(&self) -> Vec<String> {
+        self.partition_columns()
+    }
+
+    fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
+        self.writable_options()
     }
 
     fn arm_morsels(&self, morsels: &[IoMorsel]) {

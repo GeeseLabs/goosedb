@@ -19,6 +19,8 @@
 //! synchronous and completely free of `tokio`, `serde`, `arrow-*`, `parquet`, `opendal`, and
 //! `cache2`.
 
+use std::path::PathBuf;
+
 mod error;
 mod scan;
 mod sink;
@@ -81,3 +83,62 @@ pub use spill::SpillFileWriter;
 pub use spill::SpillRuntime;
 pub use spill::WireChunkSpan;
 pub use spill::WorkerStorageProvider;
+
+/// Resident storage metadata. Keys and locations are unredacted and must be
+/// checked against the session policy before use.
+#[derive(Clone, Copy)]
+pub enum TableStorage<'a> {
+    /// If encoded for a worker, the payload uses the memory table codec.
+    /// Wrappers forwarding a memory stage payload must forward this variant.
+    Memory,
+    Sample,
+    External,
+
+    Parquet {
+        keys: &'a [String],
+        paths: &'a [PathBuf],
+    },
+    Goose(&'a [String]),
+    Avro(&'a [String]),
+    Csv(&'a [String]),
+    Tsv(&'a [String]),
+    Jsonl(&'a [String]),
+
+    Iceberg {
+        location: &'a str,
+        metadata_location: Option<&'a str>,
+        active_snapshot_id: Option<i64>,
+        current_snapshot_id: Option<i64>,
+        format_version: i32,
+    },
+}
+
+impl<'a> TableStorage<'a> {
+    pub fn format_name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Sample => "sample",
+            Self::External => "external",
+            Self::Parquet { .. } => "parquet",
+            Self::Goose(_) => "goose",
+            Self::Avro(_) => "avro",
+            Self::Csv(_) => "csv",
+            Self::Tsv(_) => "tsv",
+            Self::Jsonl(_) => "jsonl",
+            Self::Iceberg { .. } => "iceberg",
+        }
+    }
+
+    /// Directly bound files. Iceberg resolves its files through manifests.
+    pub fn keys(self) -> &'a [String] {
+        match self {
+            Self::Parquet { keys, .. }
+            | Self::Goose(keys)
+            | Self::Avro(keys)
+            | Self::Csv(keys)
+            | Self::Tsv(keys)
+            | Self::Jsonl(keys) => keys,
+            Self::Memory | Self::Sample | Self::External | Self::Iceberg { .. } => &[],
+        }
+    }
+}

@@ -30,6 +30,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::source::TableStorage;
 use parking_lot::Mutex;
 
 use crate::CachedObjectReader;
@@ -529,6 +530,10 @@ impl AvroTableSource {
 }
 
 impl TableSource for AvroTableSource {
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::Avro(self.keys())
+    }
+
     fn supports_stable_rescan(&self) -> bool {
         true
     }

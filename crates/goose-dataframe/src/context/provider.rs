@@ -27,6 +27,7 @@ use goose_ir::TableStatistics;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
+use goose_vector::source::TableStorage;
 
 use super::SessionContext;
 use super::builtin_metadata_readonly_error;
@@ -168,13 +169,7 @@ impl SessionContext {
                             None,
                         )
                         .columns;
-                        let mut options = if let Some(gs) =
-                            source.as_any().downcast_ref::<goose_io::GooseTableSource>()
-                        {
-                            gs.write_options().to_sink_options()
-                        } else {
-                            Default::default()
-                        };
+                        let mut options = source.append_options()?.unwrap_or_default();
                         options.cas_generic_catalog =
                             Some(Box::new(goose_ir::CasGenericCatalogWrite {
                                 warehouse: catalog.warehouse().to_owned(),
@@ -217,12 +212,9 @@ impl SessionContext {
                 if !runtime::location_within_directory(&mount.source, &resolved.location) {
                     return Ok(SinkResolution::ExistingNonWritable);
                 }
-                if let Some(parquet) = resolved
-                    .source
-                    .as_any()
-                    .downcast_ref::<goose_io::ParquetTableSource>()
-                    && goose_io::is_dedicated_dir_location(&resolved.location, parquet.keys())
-                    && !goose_io::is_parquet_dataset(&resolved.location, parquet.keys())?
+                if let TableStorage::Parquet { keys, .. } = resolved.source.storage()
+                    && goose_io::is_dedicated_dir_location(&resolved.location, keys)
+                    && !goose_io::is_parquet_dataset(&resolved.location, keys)?
                 {
                     return Ok(SinkResolution::ExistingNonWritable);
                 }

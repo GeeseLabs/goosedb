@@ -26,6 +26,7 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
+use goose_vector::source::TableStorage;
 
 use super::SessionContext;
 use super::TableStorageOwnership;
@@ -121,7 +122,7 @@ impl SessionContext {
         target: Option<SinkTableTarget>,
         directory_root: Option<&str>,
     ) {
-        let ownership = parquet_storage_ownership(&source, directory_root);
+        let ownership = storage_ownership(source.storage(), directory_root);
         // A file list or glob grants no write authority over its parent.
         let target = target.filter(|target| match &ownership {
             TableStorageOwnership::Directory { location } => goose_io::same_storage_location(location, &target.path),
@@ -780,10 +781,8 @@ impl SessionContext {
             self.format_registry(),
         )
         .map_err(DataFrameError::from_io)?;
-        let target = source
-            .as_any()
-            .downcast_ref::<goose_io::GooseTableSource>()
-            .map(|gs| goose_sink_target(location, gs));
+        let target = append_target(source.as_ref(), &location, SinkFormat::Goose)
+            .map_err(DataFrameError::from_io)?;
         self.register_table_with_sink_target(name_s, source, target);
         Ok(())
     }
@@ -806,66 +805,49 @@ pub(super) fn infer_storage_ownership(
     source: &dyn TableSource,
     sink: Option<&SinkTableTarget>,
 ) -> TableStorageOwnership {
-    if source.as_any().is::<MemoryTableSource>() {
-        return TableStorageOwnership::Memory;
-    }
-    if let Some(goose) = source.as_any().downcast_ref::<goose_io::GooseTableSource>() {
-        if let Some(location) = sink
-            .map(|target| target.path.as_str())
-            .filter(|root| goose_io::is_dedicated_dir_location(root, goose.keys()))
-        {
-            return TableStorageOwnership::Directory {
-                location: location.to_owned(),
-            };
-        }
-        return TableStorageOwnership::Files {
-            paths: goose.keys().to_vec(),
-        };
-    }
-    if let Some(pq) = source.as_any().downcast_ref::<ParquetTableSource>() {
-        return parquet_storage_ownership(pq, sink.map(|target| target.path.as_str()));
-    }
-    if let Some(txt) = source.as_any().downcast_ref::<goose_io::TextTableSource>() {
-        return TableStorageOwnership::Files {
-            paths: txt.keys().to_vec(),
-        };
-    }
-    if source.as_any().is::<IcebergTableSource>() {
-        if let Some(t) = sink
-            && !t.path.trim_end_matches('/').ends_with(".json")
-        {
-            return TableStorageOwnership::Directory {
-                location: t.path.clone(),
-            };
-        }
-        return TableStorageOwnership::PinnedOrExternal {
-            reason: "pinned snapshot or external Iceberg tables",
-        };
-    }
-    TableStorageOwnership::PinnedOrExternal {
-        reason: "opaque custom TableSource",
-    }
+    storage_ownership(source.storage(), sink.map(|target| target.path.as_str()))
 }
 
-fn parquet_storage_ownership(
-    source: &ParquetTableSource,
-    directory_root: Option<&str>,
-) -> TableStorageOwnership {
-    if let Some(location) =
-        directory_root.filter(|root| goose_io::is_dedicated_dir_location(root, source.keys()))
-    {
-        if !goose_io::is_parquet_dataset(location, source.keys()).unwrap_or(false) {
-            return TableStorageOwnership::PinnedOrExternal {
-                reason: "a directory spanning multiple datasets",
+fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStorageOwnership {
+    match storage {
+        TableStorage::Memory => TableStorageOwnership::Memory,
+        TableStorage::Goose(keys) | TableStorage::Parquet { keys, .. } => {
+            let Some(location) =
+                root.filter(|root| goose_io::is_dedicated_dir_location(root, keys))
+            else {
+                return TableStorageOwnership::Files {
+                    paths: keys.to_vec(),
+                };
             };
+            if matches!(storage, TableStorage::Parquet { .. })
+                && !goose_io::is_parquet_dataset(location, keys).unwrap_or(false)
+            {
+                return TableStorageOwnership::PinnedOrExternal {
+                    reason: "a directory spanning multiple datasets",
+                };
+            }
+            TableStorageOwnership::Directory {
+                location: location.to_owned(),
+            }
         }
-        TableStorageOwnership::Directory {
-            location: location.to_owned(),
+        TableStorage::Csv(keys) | TableStorage::Tsv(keys) | TableStorage::Jsonl(keys) => {
+            TableStorageOwnership::Files {
+                paths: keys.to_vec(),
+            }
         }
-    } else {
-        TableStorageOwnership::Files {
-            paths: source.keys().to_vec(),
-        }
+        TableStorage::Iceberg { .. } => match root {
+            Some(path) if !path.trim_end_matches('/').ends_with(".json") => {
+                TableStorageOwnership::Directory {
+                    location: path.to_owned(),
+                }
+            }
+            _ => TableStorageOwnership::PinnedOrExternal {
+                reason: "pinned snapshot or external Iceberg tables",
+            },
+        },
+        _ => TableStorageOwnership::PinnedOrExternal {
+            reason: "opaque custom TableSource",
+        },
     }
 }
 
@@ -873,36 +855,33 @@ fn parquet_storage_ownership(
 pub(super) fn directory_sink_target(
     table: &super::MountedTable,
 ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
-    let source = table.source.as_any();
-    if let Some(goose) = source.downcast_ref::<goose_io::GooseTableSource>() {
-        return Ok(Some(goose_sink_target(table.location.clone(), goose)));
-    }
-    let (format, partition_by, options) =
-        if let Some(iceberg) = source.downcast_ref::<IcebergTableSource>() {
-            if table.location.trim_end_matches('/').ends_with(".json") {
-                return Ok(None);
-            }
-            let Some(options) = iceberg.writable_options()? else {
-                return Ok(None);
-            };
-            (SinkFormat::Iceberg, iceberg.partition_columns(), options)
-        } else {
-            let Some(parquet) = source.downcast_ref::<ParquetTableSource>() else {
-                return Ok(None);
-            };
-            if !goose_io::is_dedicated_dir_location(&table.location, parquet.keys()) {
-                return Ok(None);
-            }
-            (
-                SinkFormat::Parquet,
-                parquet.partition_columns(),
-                Default::default(),
-            )
-        };
-    Ok(Some(SinkTableTarget {
-        path: table.location.clone(),
+    let source = table.source.as_ref();
+    let format = match source.storage() {
+        TableStorage::Goose(_) => SinkFormat::Goose,
+        TableStorage::Iceberg { .. }
+            if !table.location.trim_end_matches('/').ends_with(".json") =>
+        {
+            SinkFormat::Iceberg
+        }
+        TableStorage::Parquet { keys, .. }
+            if goose_io::is_dedicated_dir_location(&table.location, keys) =>
+        {
+            SinkFormat::Parquet
+        }
+        _ => return Ok(None),
+    };
+    append_target(source, &table.location, format)
+}
+
+fn append_target(
+    source: &dyn TableSource,
+    location: &str,
+    format: SinkFormat,
+) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
+    Ok(source.append_options()?.map(|options| SinkTableTarget {
+        path: location.to_owned(),
         format,
-        partition_by,
+        partition_by: source.partition_columns(),
         options,
     }))
 }

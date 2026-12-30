@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_vector::source::TableStorage;
+
 use crate::IoError;
 use crate::TableSource;
 use crate::credentials::StorageCredentials;
@@ -897,58 +899,40 @@ pub fn purge_dataset_directory_with_outcome(
     validate_dataset_ancestors(location, credentials)?;
     let root = storage_key(location)?;
     let prefix = format!("{root}/");
-    let parquet = source.as_any().downcast_ref::<crate::ParquetTableSource>();
-    let goose = source.as_any().downcast_ref::<crate::GooseTableSource>();
-    let text = source.as_any().downcast_ref::<crate::TextTableSource>();
-    let expected: HashSet<String> = if let Some(table) = parquet {
-        table
-            .keys()
-            .iter()
-            .map(|key| storage_key(key))
-            .collect::<exn::Result<_, _>>()?
-    } else if let Some(table) = goose {
-        table
-            .keys()
-            .iter()
-            .map(|key| storage_key(key))
-            .collect::<exn::Result<_, _>>()?
-    } else if let Some(table) = text {
-        table
-            .keys()
-            .iter()
-            .map(|key| storage_key(key))
-            .collect::<exn::Result<_, _>>()?
-    } else if source.as_any().is::<crate::IcebergTableSource>() {
-        crate::iceberg::compact::purge_files(location, credentials)?
-    } else {
-        exn::bail!(unowned());
-    };
-
-    let extensions = if parquet.is_some() {
-        dataset_extensions("parquet")
-    } else if goose.is_some() {
-        dataset_extensions("goose")
-    } else if let Some(table) = text {
-        dataset_extensions(match table.format() {
-            crate::TextFormat::Csv => "csv",
-            crate::TextFormat::Tsv => "tsv",
-            crate::TextFormat::Jsonl => "jsonl",
-        })
-    } else {
-        Vec::new()
+    let storage = source.storage();
+    let (expected, extensions, require_all_files) = match storage {
+        TableStorage::Parquet { keys, .. }
+        | TableStorage::Goose(keys)
+        | TableStorage::Csv(keys)
+        | TableStorage::Tsv(keys)
+        | TableStorage::Jsonl(keys) => (
+            keys.iter()
+                .map(|key| storage_key(key))
+                .collect::<exn::Result<HashSet<_>, _>>()?,
+            dataset_extensions(storage.format_name()),
+            !matches!(storage, TableStorage::Goose(_)),
+        ),
+        TableStorage::Iceberg { .. } => (
+            crate::iceberg::compact::purge_files(location, credentials)?,
+            Vec::new(),
+            false,
+        ),
+        _ => exn::bail!(unowned()),
     };
     let mut parents = HashSet::new();
     for key in &expected {
         let relative = key.strip_prefix(&prefix).ok_or_else(unowned)?;
-        let valid = if parquet.is_some() {
-            parquet_member(relative)
-        } else if goose.is_some() {
-            dataset_member(relative, "goose")
-        } else if text.is_some() {
-            classify_dataset_member(relative, false, 0, &extensions) == DatasetEntryKind::DataFile
-        } else {
-            (relative.starts_with("metadata/") || relative.starts_with("data/"))
-                && !relative.split('/').any(native_component)
+        let valid = match storage {
+            TableStorage::Parquet { .. } => parquet_member(relative),
+            TableStorage::Goose(_) => dataset_member(relative, "goose"),
+            TableStorage::Iceberg { .. } => {
+                (relative.starts_with("metadata/") || relative.starts_with("data/"))
+                    && !relative.split('/').any(native_component)
+            }
+            _ => {
+                classify_dataset_member(relative, false, 0, &extensions)
+                    == DatasetEntryKind::DataFile
+            }
         };
         if !valid {
             exn::bail!(unowned());
@@ -1032,9 +1016,7 @@ pub fn purge_dataset_directory_with_outcome(
             }
         }
     }
-    if files.is_empty()
-        || ((parquet.is_some() || text.is_some()) && !expected.iter().all(|k| files.contains(k)))
-    {
+    if files.is_empty() || (require_all_files && !expected.iter().all(|k| files.contains(k))) {
         exn::bail!(unowned());
     }
     delete_location_files(&files, credentials)?;

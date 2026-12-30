@@ -26,6 +26,7 @@ use goose_ir::ScalarValue;
 use goose_sql::SandboxSetting;
 use goose_sql::SandboxUpdate;
 use goose_sql::SessionSetting;
+use goose_vector::source::TableStorage;
 
 use super::SessionContext;
 use super::information_schema::is_information_schema_table;
@@ -331,35 +332,32 @@ impl SessionContext {
                 policy.check_read_path(loc)?;
             }
         }
-        let any = source.as_any();
-        if let Some(parquet) = any.downcast_ref::<goose_io::ParquetTableSource>() {
-            for key in parquet.keys() {
-                policy.check_read_path(key)?;
+        let storage = source.storage();
+        for key in storage.keys() {
+            policy.check_read_path(key)?;
+        }
+        match storage {
+            TableStorage::Parquet { paths, .. } => {
+                for path in paths {
+                    policy.check_read_path(&path.to_string_lossy())?;
+                }
             }
-            for path in parquet.paths() {
-                policy.check_read_path(&path.to_string_lossy())?;
+            TableStorage::Iceberg {
+                location,
+                metadata_location,
+                ..
+            } => {
+                policy.check_read_path(location)?;
+                if let Some(meta) = metadata_location {
+                    policy.check_read_path(meta)?;
+                }
             }
-        } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
-            for key in text.keys() {
-                policy.check_read_path(key)?;
+            _ if storage.keys().is_empty() && source.host_page_cache() => {
+                exn::bail!(goose_io::IoError::access_denied(
+                    "Local file access is denied by session sandbox"
+                ));
             }
-        } else if let Some(goose) = any.downcast_ref::<goose_io::GooseTableSource>() {
-            for key in goose.keys() {
-                policy.check_read_path(key)?;
-            }
-        } else if let Some(avro) = any.downcast_ref::<goose_io::AvroTableSource>() {
-            for key in avro.keys() {
-                policy.check_read_path(key)?;
-            }
-        } else if let Some(iceberg) = any.downcast_ref::<goose_io::IcebergTableSource>() {
-            policy.check_read_path(iceberg.table_location())?;
-            if let Some(meta) = iceberg.metadata_location() {
-                policy.check_read_path(meta)?;
-            }
-        } else if source.host_page_cache() {
-            exn::bail!(goose_io::IoError::access_denied(
-                "Local file access is denied by session sandbox"
-            ));
+            _ => {}
         }
         Ok(())
     }

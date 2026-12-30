@@ -720,8 +720,11 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
                 self.inner.column_stats(column)
             }
         }
+        fn storage(&self) -> goose_vector::source::TableStorage<'_> {
+            self.inner.storage()
+        }
         fn as_any(&self) -> &dyn Any {
-            &self.inner
+            self
         }
         fn plan_morsels(
             &self,

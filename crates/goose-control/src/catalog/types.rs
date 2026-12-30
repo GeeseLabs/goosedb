@@ -15,11 +15,10 @@
 //! Catalog metadata records and registration descriptors.
 
 pub use goose_dataframe::internal::format_ir_data_type as format_data_type;
-use goose_io::IcebergTableSource;
-use goose_io::ParquetTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
+use goose_vector::source::TableStorage;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -281,7 +280,6 @@ impl TableRecord {
         source: &dyn TableSource,
         credentials: StorageCredentials,
     ) -> Self {
-        let any = source.as_any();
         let default_paths = || {
             if location.is_empty() || location.starts_with("memory://") {
                 Vec::new()
@@ -291,13 +289,19 @@ impl TableRecord {
         };
         let mut snapshot_id = None;
         let mut format_version = None;
-        let (kind, partition_by, registration, paths) =
-            if let Some(iceberg) = any.downcast_ref::<IcebergTableSource>() {
-                snapshot_id = iceberg.current_snapshot_id();
-                format_version = Some(iceberg.format_version());
+        let text = |kind, keys: &[String], credentials| {
+            (kind, Registration::Text { credentials }, keys.to_vec())
+        };
+        let (kind, registration, paths) = match source.storage() {
+            TableStorage::Iceberg {
+                current_snapshot_id,
+                format_version: version,
+                ..
+            } => {
+                snapshot_id = current_snapshot_id;
+                format_version = Some(version);
                 (
                     TableKind::Iceberg,
-                    iceberg.partition_columns(),
                     Registration::Iceberg {
                         pinned: None,
                         metadata: None,
@@ -305,62 +309,39 @@ impl TableRecord {
                     },
                     default_paths(),
                 )
-            } else if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
-                (
-                    TableKind::Parquet,
-                    pq.partition_columns(),
-                    Registration::Parquet {
-                        roots: vec![location.clone()],
-                        files: None,
-                        credentials,
-                    },
-                    pq.keys().to_vec(),
-                )
-            } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
-                let kind = match text.format() {
-                    goose_io::TextFormat::Csv => TableKind::Csv,
-                    goose_io::TextFormat::Tsv => TableKind::Tsv,
-                    goose_io::TextFormat::Jsonl => TableKind::Jsonl,
-                };
-                (
-                    kind,
-                    text.partition_columns(),
-                    Registration::Text { credentials },
-                    text.keys().to_vec(),
-                )
-            } else if any.is::<goose_io::GooseTableSource>() {
-                (
-                    TableKind::Goose,
-                    Vec::new(),
-                    Registration::Goose { credentials },
-                    default_paths(),
-                )
-            } else if any.is::<goose_sample::SampleTableSource>()
-                || any.is::<goose_sample::SampleMetadataSource>()
-            {
-                (
-                    TableKind::Sample,
-                    Vec::new(),
-                    Registration::Other,
-                    Vec::new(),
-                )
-            } else if !location.is_empty() && !location.starts_with("memory://") {
-                (
-                    TableKind::Custom,
-                    Vec::new(),
-                    Registration::Custom { credentials },
-                    vec![location.clone()],
-                )
-            } else {
-                (
-                    TableKind::Memory,
-                    Vec::new(),
-                    Registration::Other,
-                    Vec::new(),
-                )
-            };
+            }
+            TableStorage::Parquet { keys, .. } => (
+                TableKind::Parquet,
+                Registration::Parquet {
+                    roots: vec![location.clone()],
+                    files: None,
+                    credentials,
+                },
+                keys.to_vec(),
+            ),
+            TableStorage::Csv(keys) => text(TableKind::Csv, keys, credentials),
+            TableStorage::Tsv(keys) => text(TableKind::Tsv, keys, credentials),
+            TableStorage::Jsonl(keys) => text(TableKind::Jsonl, keys, credentials),
+            TableStorage::Goose(_) => (
+                TableKind::Goose,
+                Registration::Goose { credentials },
+                default_paths(),
+            ),
+            TableStorage::Sample => (TableKind::Sample, Registration::Other, Vec::new()),
+            TableStorage::Avro(_) | TableStorage::Memory | TableStorage::External => {
+                if location.is_empty() || location.starts_with("memory://") {
+                    (TableKind::Memory, Registration::Other, Vec::new())
+                } else {
+                    (
+                        TableKind::Custom,
+                        Registration::Custom { credentials },
+                        default_paths(),
+                    )
+                }
+            }
+        };
         let mut record = Self::new(name, kind, location, paths, registration, source.schema())
-            .with_partitions(partition_by)
+            .with_partitions(source.partition_columns())
             .with_snapshot(snapshot_id, format_version)
             .with_source_stats(source);
         record.revision.clear();

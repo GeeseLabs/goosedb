@@ -27,6 +27,7 @@ use goose_vector::MorselBatchCursor;
 use goose_vector::RowVector;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
+use goose_vector::source::TableStorage;
 
 use super::MAX_STAGE_INLINE_FOOTER_BYTES;
 use super::ParquetFiles;
@@ -104,6 +105,21 @@ impl TableSource for ParquetTableSource {
 
     fn snapshot_files(&self) -> Option<&[(String, u64, u64)]> {
         self.revision.as_deref()
+    }
+
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::Parquet {
+            keys: self.keys(),
+            paths: self.paths(),
+        }
+    }
+
+    fn partition_columns(&self) -> Vec<String> {
+        self.partition_columns()
+    }
+
+    fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
+        Ok(Some(Default::default()))
     }
 
     fn supports_stable_rescan(&self) -> bool {

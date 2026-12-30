@@ -19,15 +19,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_io::GooseTableSource;
-use goose_io::IcebergTableSource;
-use goose_io::MemoryTableSource;
-use goose_io::ParquetTableSource;
 use goose_io::TableSource;
-use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_vector::source::TableStorage;
 
 use super::fingerprint::hash_stamp;
 use crate::catalog::CatalogState;
@@ -187,7 +183,6 @@ fn extract_source_probe(
     source: &Arc<dyn TableSource>,
     state: &CatalogState,
 ) -> Option<SourceProbe> {
-    let any = source.as_any();
     let matches_catalog = state
         .session
         .catalog()
@@ -196,123 +191,127 @@ fn extract_source_probe(
     let reg_stamp = matches_catalog
         .then(|| state.registrations.get(table_name))
         .flatten();
-    if let Some(iceberg) = any.downcast_ref::<IcebergTableSource>() {
-        let (pinned, metadata) = match reg_stamp.map(|s| &s.registration) {
-            Some(Registration::Iceberg {
-                pinned, metadata, ..
-            }) => (*pinned, metadata.clone()),
-            _ => (None, None),
-        };
-        let active_snapshot_id = iceberg.active_snapshot_id();
-        let metadata_location = source.snapshot_metadata_location().map(str::to_owned);
-        if active_snapshot_id.is_none() && metadata_location.is_none() && metadata.is_none() {
-            return None;
-        }
-        return Some(SourceProbe::Iceberg {
-            location: iceberg.table_location().to_owned(),
-            metadata_location,
-            active_snapshot_id,
-            current_snapshot_id: iceberg.current_snapshot_id(),
-            pinned,
-            format_version: iceberg.format_version(),
-            metadata,
-        });
-    }
-    if let Some(stamps) = source.snapshot_files() {
-        let kind = if any.is::<TextTableSource>() {
-            "text"
-        } else if any.is::<ParquetTableSource>() {
-            "parquet"
-        } else {
-            return None;
-        };
-        return (!stamps.is_empty()).then(|| SourceProbe::Files {
-            kind,
-            stamps: stamps.to_vec(),
-        });
-    }
-    if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
-        if state.session.external_locations(table_name).is_some() {
-            return None;
-        }
-        if let Some(Registration::Parquet {
-            files: Some(stamps),
-            ..
-        }) = reg_stamp.map(|s| &s.registration)
-            && !stamps.is_empty()
-        {
-            return Some(SourceProbe::Files {
-                kind: "parquet",
-                stamps: stamps.clone(),
-            });
-        }
-        let keys = pq.keys();
-        if keys.is_empty() {
-            return None;
-        }
-        let creds = source_credentials(state, table_name, source.as_ref());
-        return Some(SourceProbe::ParquetPending {
-            keys: keys.to_vec(),
-            creds,
-        });
-    }
-    if let Some(goose) = any.downcast_ref::<GooseTableSource>() {
-        let keys = goose.keys();
-        if keys.is_empty() || keys.iter().any(|k| goose_io::contains_glob(k)) {
-            return None;
-        }
-        let registered_location = reg_stamp.map(|s| s.location.clone()).or_else(|| {
+    let credentials = || source_credentials(state, table_name, source.as_ref());
+    let registered_location = || {
+        reg_stamp.map(|s| s.location.clone()).or_else(|| {
             state
                 .session
                 .registered_table_location(table_name)
                 .map(str::to_owned)
-        });
-        if registered_location
-            .as_deref()
-            .is_some_and(goose_io::contains_glob)
-        {
-            return None;
+        })
+    };
+    match source.storage() {
+        TableStorage::Iceberg {
+            location,
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id,
+            format_version,
+        } => {
+            let (pinned, metadata) = match reg_stamp.map(|s| &s.registration) {
+                Some(Registration::Iceberg {
+                    pinned, metadata, ..
+                }) => (*pinned, metadata.clone()),
+                _ => (None, None),
+            };
+            if active_snapshot_id.is_none() && metadata_location.is_none() && metadata.is_none() {
+                return None;
+            }
+            Some(SourceProbe::Iceberg {
+                location: location.to_owned(),
+                metadata_location: metadata_location.map(str::to_owned),
+                active_snapshot_id,
+                current_snapshot_id,
+                pinned,
+                format_version,
+                metadata,
+            })
         }
-        let creds = source_credentials(state, table_name, source.as_ref());
-        return Some(SourceProbe::GoosePending {
-            revision: reg_stamp.map(|stamp| stamp.revision.clone()),
-            keys: keys.to_vec(),
-            registered_location,
-            creds,
-        });
-    }
-    if any.is::<MemoryTableSource>() {
-        // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
-        if goose_dataframe::context::is_builtin_metadata_table(table_name)
-            || table_name.starts_with("goose_scan://")
-        {
-            return None;
+        TableStorage::Parquet { keys, .. } => {
+            if let Some(stamps) = source.snapshot_files() {
+                return (!stamps.is_empty()).then(|| SourceProbe::Files {
+                    kind: "parquet",
+                    stamps: stamps.to_vec(),
+                });
+            }
+            if state.session.external_locations(table_name).is_some() {
+                return None;
+            }
+            if let Some(Registration::Parquet {
+                files: Some(stamps),
+                ..
+            }) = reg_stamp.map(|s| &s.registration)
+                && !stamps.is_empty()
+            {
+                return Some(SourceProbe::Files {
+                    kind: "parquet",
+                    stamps: stamps.clone(),
+                });
+            }
+            if keys.is_empty() {
+                return None;
+            }
+            Some(SourceProbe::ParquetPending {
+                keys: keys.to_vec(),
+                creds: credentials(),
+            })
         }
-        let stamp = reg_stamp?;
-        if stamp.revision.is_empty() {
-            return None;
+        TableStorage::Csv(_) | TableStorage::Tsv(_) | TableStorage::Jsonl(_) => {
+            source.snapshot_files().and_then(|stamps| {
+                (!stamps.is_empty()).then(|| SourceProbe::Files {
+                    kind: "text",
+                    stamps: stamps.to_vec(),
+                })
+            })
         }
-        return Some(SourceProbe::Memory {
+        TableStorage::Goose(keys) => {
+            if keys.is_empty() || keys.iter().any(|k| goose_io::contains_glob(k)) {
+                return None;
+            }
+            let registered_location = registered_location();
+            if registered_location
+                .as_deref()
+                .is_some_and(goose_io::contains_glob)
+            {
+                return None;
+            }
+            Some(SourceProbe::GoosePending {
+                revision: reg_stamp.map(|stamp| stamp.revision.clone()),
+                keys: keys.to_vec(),
+                registered_location,
+                creds: credentials(),
+            })
+        }
+        TableStorage::Memory => {
+            // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
+            if goose_dataframe::context::is_builtin_metadata_table(table_name)
+                || table_name.starts_with("goose_scan://")
+            {
+                return None;
+            }
+            let stamp = reg_stamp?;
+            if stamp.revision.is_empty() {
+                return None;
+            }
+            Some(SourceProbe::Memory {
+                name: table_name.to_owned(),
+                revision: stamp.revision.clone(),
+                catalog_revision: state.memory_epoch,
+                rows: source
+                    .estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value),
+                bytes: source.estimated_size_bytes(),
+            })
+        }
+        TableStorage::Sample => Some(SourceProbe::Sample {
             name: table_name.to_owned(),
-            revision: stamp.revision.clone(),
-            catalog_revision: state.memory_epoch,
             rows: source
                 .estimated_row_count()
                 .map(goose_ir::stats::Estimate::costing_value),
             bytes: source.estimated_size_bytes(),
-        });
+        }),
+        TableStorage::Avro(_) | TableStorage::External => None,
     }
-    if any.is::<goose_sample::SampleTableSource>() || any.is::<goose_sample::SampleMetadataSource>()
-    {
-        return Some(SourceProbe::Sample {
-            name: table_name.to_owned(),
-            rows: source
-                .estimated_row_count()
-                .map(goose_ir::stats::Estimate::costing_value),
-            bytes: source.estimated_size_bytes(),
-        });
-    }
-    None
 }
 
 pub(super) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {

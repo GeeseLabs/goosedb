@@ -49,11 +49,11 @@ pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
 use goose_ir::ErrorCode;
 use goose_ir::Partitioning;
-use goose_vector::MemoryTableSource;
 use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
+use goose_vector::source::TableStorage;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use stage_layout::verify_plan_layouts;
@@ -288,7 +288,7 @@ fn encode_stage_scans_for_plan(
                     "Table '{table_name}' cannot be serialized for catalog-free distributed stage execution"
                 ))
             })?;
-        let kind_tag = if source.as_any().is::<MemoryTableSource>() {
+        let kind_tag = if matches!(source.storage(), TableStorage::Memory) {
             STAGE_SOURCE_KIND_MEMORY
         } else {
             STAGE_SOURCE_KIND_IO

@@ -56,10 +56,99 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::IoError;
+use goose_vector::IoMorsel;
 use goose_vector::RowVector;
+use goose_vector::ScanPlanRequest;
+use goose_vector::ScanPlanStats;
 use goose_vector::Vector;
+use goose_vector::source::TableStorage;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
+
+struct Wrapped(Arc<dyn TableSource>);
+
+impl TableSource for Wrapped {
+    fn as_any(&self) -> &dyn std::any::Any {
+        panic!("storage inspection must use TableSource")
+    }
+
+    fn storage(&self) -> TableStorage<'_> {
+        self.0.storage()
+    }
+
+    fn partition_columns(&self) -> Vec<String> {
+        self.0.partition_columns()
+    }
+
+    fn statistics_version(&self) -> Option<String> {
+        self.0.statistics_version()
+    }
+
+    fn supports_distributed_scan(&self) -> bool {
+        self.0.supports_distributed_scan()
+    }
+
+    fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
+        self.0.encode_stage_source(filters)
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.0.schema()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.0.estimated_size_bytes()
+    }
+
+    fn plan_morsels(
+        &self,
+        req: ScanPlanRequest<'_>,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.0.plan_morsels(req)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        self.0.read_morsel(morsel, batch_size)
+    }
+}
+
+fn check_wrapped_storage(inner: IcebergTableSource) {
+    let inner = Arc::new(inner);
+    let wrapped = Wrapped(inner.clone());
+    let source: &dyn TableSource = &wrapped;
+    assert_eq!(goose_io::source_format_name(source), "iceberg");
+    assert_eq!(
+        goose_io::source_partition_columns(source),
+        inner.partition_columns()
+    );
+    assert!(source.supports_distributed_scan());
+    assert!(source.append_options().unwrap().is_none());
+    assert_eq!(source.statistics_version(), inner.statistics_version());
+    let TableStorage::Iceberg {
+        location,
+        metadata_location,
+        active_snapshot_id,
+        current_snapshot_id,
+        format_version,
+    } = source.storage()
+    else {
+        panic!("missing Iceberg storage");
+    };
+    assert_eq!(location, inner.table_location());
+    assert_eq!(metadata_location, inner.metadata_location());
+    assert_eq!(active_snapshot_id, inner.active_snapshot_id());
+    assert_eq!(current_snapshot_id, inner.current_snapshot_id());
+    assert_eq!(format_version, inner.format_version());
+}
 
 fn unique_dir(tag: &str) -> PathBuf {
     let nanos = goose_ir::GlobalContext::current()
@@ -149,6 +238,8 @@ fn writer_embeds_parquet_field_ids_absolute_uris_and_spec_metadata() {
     let summary = commit_sink(&cfg, &schema, vec![outcome]).unwrap();
     assert_eq!(summary.format_version, Some(3));
     assert_eq!(summary.rows_written, 3);
+
+    check_wrapped_storage(IcebergTableSource::open("regions", &dir, None).unwrap());
 
     // Inspect metadata.json for spec-required fields & file:// URIs
     let meta_raw = std::fs::read_to_string(dir.join("metadata/v1.metadata.json")).unwrap();
@@ -1010,6 +1101,7 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     assert_eq!(scan_all_rows(&current, Some(&[]), &[]).len(), 2);
     let historical = IcebergTableSource::open("historical", &meta_path, Some(2)).unwrap();
     assert_eq!(historical.schema().len(), 2);
+    check_wrapped_storage(historical);
 
     // Rewrite the newer file first. The older, untouched file still needs both deletes.
     // Only rewriting that older file makes the unscoped position file and equality file obsolete.
