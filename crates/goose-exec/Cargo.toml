@@ -36,6 +36,7 @@ crossbeam-deque = { workspace = true }
 datasketches = { workspace = true, features = ["tdigest"] }
 exn = { workspace = true }
 fastant = { workspace = true }
+goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }

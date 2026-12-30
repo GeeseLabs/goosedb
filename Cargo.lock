@@ -1568,6 +1568,7 @@ dependencies = [
  "exn",
  "fastant",
  "goose-exec",
+ "goose-format",
  "goose-function",
  "goose-io",
  "goose-ir",

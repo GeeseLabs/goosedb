@@ -15,6 +15,10 @@
 //! Single-pass O(N) zero-trial column encoding selection and per-driver sticky state machine
 //! for distributed shuffle frames (`FastPath::ShuffleColumnEncoding`).
 
+use goose_format::MAX_PFOR_PATCHED_ROWS;
+use goose_format::bit_width_u64;
+use goose_format::estimate_pfor_body_bytes;
+use goose_format::zigzag_encode;
 use goose_vector::Bitmap;
 use goose_vector::ColEncodeReport;
 use goose_vector::FlatVector;
@@ -28,22 +32,10 @@ use crate::FastPathSwitches;
 /// Minimum raw value bytes required before probing or updating sticky column state so tiny
 /// scatter slices do not poison encoding decisions for the rest of an exchange.
 const MIN_STICKY_PROBE_BYTES: usize = 32;
-/// Maximum rows eligible for PFOR patching (`u16` exception row indices).
-const MAX_PFOR_PATCHED_ROWS: usize = 1 << 16;
 /// Minimum rows where PFOR outlier patching pays off over plain FOR.
 const MIN_PFOR_ROWS: usize = 64;
 /// Consecutive low-savings (`< 6.25%`) batches before a locked column reverts to `FLAT`.
 const MAX_LOW_SAVINGS_STREAK: u8 = 2;
-
-#[inline]
-const fn bit_width_u64(v: u64) -> u8 {
-    (64 - v.leading_zeros()) as u8
-}
-
-#[inline]
-const fn zigzag_encode(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
 
 struct SignedColStats {
     num_rows: usize,
@@ -52,39 +44,6 @@ struct SignedColStats {
     max_v: i64,
     adjacent_delta_or: u64,
     run_changes: usize,
-}
-
-/// Evaluates exact PFOR body size from a `min_v`-referenced unsigned delta bit-width histogram
-/// (`hist[w]` = count of rows with `bit_width_u64((v as u64).wrapping_sub(min_v as u64)) == w`),
-/// matching `goose-format`'s `encode_pfor_body` baseline and exception cap (`n / 16`).
-fn estimate_pfor_bytes(hist: &[u32; 65], n: usize) -> usize {
-    let bw_max = hist.iter().rposition(|&c| c > 0).unwrap_or(0);
-    let max_exc = if n <= MAX_PFOR_PATCHED_ROWS {
-        n / 16
-    } else {
-        0
-    };
-    let size = |bw: usize, exc: usize| {
-        let lanes = n.saturating_mul(bw).div_ceil(8);
-        let exc_bytes = if exc == 0 {
-            0
-        } else {
-            1usize
-                .saturating_add(exc.saturating_mul(2))
-                .saturating_add(exc.saturating_mul(bw_max.saturating_sub(bw)).div_ceil(8))
-        };
-        11usize.saturating_add(lanes).saturating_add(exc_bytes)
-    };
-    let mut best = size(bw_max, 0);
-    let mut exc = 0usize;
-    for bw in (0..bw_max).rev() {
-        exc = exc.saturating_add(hist[bw + 1] as usize);
-        if exc > max_exc {
-            break;
-        }
-        best = best.min(size(bw, exc));
-    }
-    best
 }
 
 fn choose_from_signed_stats(
@@ -126,7 +85,7 @@ fn choose_from_signed_stats(
         && full_bw > 2
     {
         let hist = build_pfor_hist(stats.min_v);
-        estimate_pfor_bytes(&hist, n)
+        estimate_pfor_body_bytes(&hist, n)
     } else {
         usize::MAX
     };

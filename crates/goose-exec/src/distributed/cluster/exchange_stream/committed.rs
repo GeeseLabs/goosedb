@@ -22,9 +22,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_vector::RowVector;
-use goose_vector::decode_row_vector_chunk;
 use parking_lot::Mutex;
 
+use crate::distributed::decode_wire_chunk;
 use crate::distributed::packed;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::ChunkRun;
@@ -810,7 +810,7 @@ fn execute_claimed_request(
         .map_err(ExecError::from_vector)?;
     arbiter.retry(|| charge.try_grow(decode_bytes), check_cancelled)?;
     let clock = peer.and_then(|_| shuffle::cpu_now());
-    let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
+    let mut decoded = decode_wire_chunk(&chunk).map_err(ExecError::from_vector)?;
     if let Some(peer) = peer {
         shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, clock)]);
     }

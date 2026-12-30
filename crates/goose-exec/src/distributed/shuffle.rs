@@ -469,9 +469,6 @@ impl StreamingShuffle<'_> {
         {
             return false;
         }
-        if goose_vector::wire_column_codec().is_none() {
-            return false;
-        }
         match self.exchange.wire_compression {
             crate::ShuffleWireCompression::Always => true,
             crate::ShuffleWireCompression::Auto => self.is_remote_bucket(bucket),

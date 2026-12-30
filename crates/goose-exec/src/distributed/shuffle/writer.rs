@@ -645,6 +645,9 @@ impl DriverShuffleWriter<'_> {
                 self.col_selector.prepare_hints(&piece, &mut self.col_hints);
             }
             let accepted = if use_col_enc {
+                let codec = Some(
+                    &goose_format::FormatWireColumnCodec as &dyn goose_vector::WireColumnCodec,
+                );
                 if let Some(budget) = s.decode_budget {
                     if take == 1 && chunk.rows == 0 {
                         chunk
@@ -652,6 +655,7 @@ impl DriverShuffleWriter<'_> {
                             .try_push_with_column_codecs(
                                 &piece,
                                 &self.col_hints,
+                                codec,
                                 Some(&mut self.col_reports),
                             )
                             .map(|_| true)
@@ -662,6 +666,7 @@ impl DriverShuffleWriter<'_> {
                                 &piece,
                                 budget,
                                 &self.col_hints,
+                                codec,
                                 Some(&mut self.col_reports),
                             )
                             .map(|outcome| outcome.is_some())
@@ -672,6 +677,7 @@ impl DriverShuffleWriter<'_> {
                         .try_push_with_column_codecs(
                             &piece,
                             &self.col_hints,
+                            codec,
                             Some(&mut self.col_reports),
                         )
                         .map(|_| true)

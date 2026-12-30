@@ -26,6 +26,7 @@ use goose_dataframe::SessionContext;
 use goose_exec::DistributedError;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::ProfileOperatorKind;
+use goose_exec::distributed::decode_wire_chunk;
 use goose_exec::distributed::protocol::BufReader;
 use goose_exec::distributed::protocol::BufWriter;
 use goose_exec::distributed::protocol::WireMessage;
@@ -58,7 +59,6 @@ use goose_ir::col_typed;
 use goose_ir::lit;
 use goose_ir::runtime::SimClock;
 use goose_vector::QueryDeadline;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;
 
@@ -109,10 +109,9 @@ pub fn check_round_trip(data: &[u8]) -> Decoded<()> {
             Ok(())
         }
         CHUNK => {
-            let batches =
-                decode_row_vector_chunk(payload).map_err(DistributedError::from_vector)?;
+            let batches = decode_wire_chunk(payload).map_err(DistributedError::from_vector)?;
             let encoded = encode_row_vector_chunk(&batches);
-            let again = decode_row_vector_chunk(&encoded)
+            let again = decode_wire_chunk(&encoded)
                 .unwrap_or_else(|err| panic!("re-encoded chunk does not decode: {err}"));
             assert_eq!(batches.len(), again.len());
             for (before, after) in batches.iter().zip(&again) {

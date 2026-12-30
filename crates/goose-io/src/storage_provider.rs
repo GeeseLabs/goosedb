@@ -31,7 +31,6 @@ use goose_vector::WireChunkCompression;
 use goose_vector::WireGrantEntry;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::install_wire_chunk_compression;
-use goose_vector::install_wire_column_codec;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -134,14 +133,10 @@ impl WireChunkCompression for Lz4WireChunkCompression {
     }
 }
 
-/// Installs the shared `lz4_flex` block codec and `goose-format` column codec when no wire
-/// codec is configured.
+/// Installs the shared `lz4_flex` block codec when no wire chunk codec is configured.
 pub fn ensure_wire_chunk_compression() {
     if goose_vector::source::wire_chunk_compression().is_none() {
         install_wire_chunk_compression(Arc::new(Lz4WireChunkCompression));
-    }
-    if goose_vector::source::wire_column_codec().is_none() {
-        install_wire_column_codec(Arc::new(goose_format::FormatWireColumnCodec));
     }
 }
 

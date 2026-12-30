@@ -1266,7 +1266,6 @@ pub mod runtime {
         pub scheduler: Slot,
         pub memory: Slot,
         pub wire_chunks: Slot,
-        pub wire_columns: Slot,
         pub flow_sink: Slot,
         pub result_workers: Slot,
         pub text_samples: Slot,

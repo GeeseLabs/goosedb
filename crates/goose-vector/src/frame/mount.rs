@@ -408,7 +408,16 @@ impl GooseFrame {
     /// validation (schema, alignment, bounds, non-overlap, UTF-8 boundaries, Decimal bounds,
     /// dictionary domain, and deep Variant validation).
     pub fn mount_slab(slab: AlignedSlab) -> exn::Result<RowVector, VectorError> {
-        Self::mount_slab_inner(&slab, None, true, None)
+        Self::mount_slab_inner(&slab, None, true, None, None)
+    }
+
+    /// Zero-copy mounts a [`RowVector`] from a 64-byte-aligned [`AlignedSlab`], decoding any
+    /// column-encoded payloads with `codec`.
+    pub fn mount_slab_with_codec(
+        slab: AlignedSlab,
+        codec: Option<&dyn crate::WireColumnCodec>,
+    ) -> exn::Result<RowVector, VectorError> {
+        Self::mount_slab_inner(&slab, None, true, None, codec)
     }
 
     /// Zero-copy mounts a [`RowVector`] from a CRC32-verified local spill [`AlignedSlab`],
@@ -416,7 +425,7 @@ impl GooseFrame {
     /// skipping redundant deep recursive `VariantRef::validate_deep` traversals. Writer-origin
     /// views and a valid compression checksum alone do not certify the text payload.
     pub fn mount_slab_trusted(slab: AlignedSlab) -> exn::Result<RowVector, VectorError> {
-        Self::mount_slab_inner(&slab, None, false, None)
+        Self::mount_slab_inner(&slab, None, false, None, None)
     }
 
     /// Zero-copy mounts a [`RowVector`] while optionally reusing a shared `Arc<Schema>` when the
@@ -425,8 +434,9 @@ impl GooseFrame {
         slab: AlignedSlab,
         shared_schema: Option<&Arc<Schema>>,
         column_decode_budget: Option<&mut usize>,
+        col_codec: Option<&dyn crate::WireColumnCodec>,
     ) -> exn::Result<RowVector, VectorError> {
-        Self::mount_slab_inner(&slab, shared_schema, true, column_decode_budget)
+        Self::mount_slab_inner(&slab, shared_schema, true, column_decode_budget, col_codec)
     }
 
     fn mount_slab_inner(
@@ -434,6 +444,7 @@ impl GooseFrame {
         shared_schema: Option<&Arc<Schema>>,
         validate_untrusted: bool,
         column_decode_budget: Option<&mut usize>,
+        col_codec: Option<&dyn crate::WireColumnCodec>,
     ) -> exn::Result<RowVector, VectorError> {
         let bytes = slab.as_slice();
         if bytes.len() < GOOSE_FRAME_HEADER_LEN {
@@ -629,9 +640,9 @@ impl GooseFrame {
                     let data_desc = read_buf_desc(meta, &mut mpos)?;
                     let (abs_offset, byte_len) = mount.claim_region(data_desc, None)?;
                     let encoded_body = &mount.slab.as_slice()[abs_offset..abs_offset + byte_len];
-                    let codec = crate::source::wire_column_codec().ok_or_else(|| {
+                    let codec = col_codec.ok_or_else(|| {
                         VectorError::data_corruption(
-                            "Column-encoded GooseFrame received without WireColumnCodec installed",
+                            "Column-encoded GooseFrame received without a WireColumnCodec",
                         )
                     })?;
                     let flat = codec.decode_flat_values(
