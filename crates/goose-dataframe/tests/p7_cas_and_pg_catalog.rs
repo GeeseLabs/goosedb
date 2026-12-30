@@ -1101,3 +1101,114 @@ fn quantified_array_comparisons_work_in_general_sql() {
     );
     assert_eq!(fns, vec![vec![utf8("array")]]);
 }
+
+#[test]
+fn session_info_expressions_work_in_general_sql_and_views() {
+    let mut ctx = SessionContext::new();
+
+    // 1. General SQL session info expressions (including 2-part `pg_catalog.current_user` and view
+    //    expansion) share the active session user SSOT.
+    let info = query_rows(
+        &mut ctx,
+        "SELECT current_catalog, current_user, session_user, user, pg_catalog.current_user, \
+                pg_catalog.current_catalog, pg_catalog.current_schema, \
+                version() LIKE 'PostgreSQL % on goose' \
+         FROM (VALUES (1)) t(x) \
+         WHERE current_catalog = current_database() \
+           AND current_user = session_user \
+           AND pg_catalog.version() = version()",
+    );
+    assert_eq!(
+        info,
+        vec![vec![
+            utf8("memory"),
+            utf8("goose"),
+            utf8("goose"),
+            utf8("goose"),
+            utf8("goose"),
+            utf8("memory"),
+            utf8("default"),
+            ScalarValue::Boolean(true),
+        ]]
+    );
+
+    // Quoted identifiers and shadowed `pg_catalog` table aliases (including outer correlated
+    // scopes) must not fold to session literals.
+    for bad_sql in [
+        "SELECT pg_catalog.\"CURRENT_USER\"",
+        "SELECT pg_catalog.user FROM (SELECT 1 AS id) AS pg_catalog",
+    ] {
+        assert!(
+            ctx.execute_etl_sql(bad_sql).is_err(),
+            "expected column-not-found for `{bad_sql}`"
+        );
+    }
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "SELECT (SELECT pg_catalog.user) FROM (VALUES ('alice')) AS pg_catalog(\"user\")",
+        ),
+        vec![vec![utf8("alice")]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "SELECT DISTINCT ON (pg_catalog.user) id \
+             FROM (VALUES (1, 'b'), (2, 'a')) AS pg_catalog(id, \"user\") \
+             ORDER BY pg_catalog.user, id",
+        ),
+        vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(1)],]
+    );
+
+    ctx.set_current_user(Some("ada".to_owned()));
+    ctx.execute_etl_sql(
+        "CREATE TEMP VIEW whoami_v AS SELECT current_user AS u, pg_catalog.current_user AS pgu",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, "SELECT u, pgu FROM whoami_v"),
+        vec![vec![utf8("ada"), utf8("ada")]]
+    );
+    // Workspace views using session-dependent functions must rebind per session user, and
+    // `apply_workspace` must preserve an explicitly configured session user.
+    let ws = goose_io::workspace::WorkspaceSpec::parse(
+        "[views.ws_whoami]\nsql = \"SELECT current_user AS u, pg_catalog.current_user AS pgu\"\n",
+    )
+    .unwrap();
+    ctx.apply_workspace(&ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, "SELECT u, pgu FROM ws_whoami"),
+        vec![vec![utf8("ada"), utf8("ada")]]
+    );
+    ctx.set_current_user(Some("bob".to_owned()));
+    assert_eq!(
+        query_rows(&mut ctx, "SELECT u, pgu FROM ws_whoami"),
+        vec![vec![utf8("bob"), utf8("bob")]]
+    );
+    ctx.set_current_user(None);
+    ctx.apply_workspace(&ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        query_rows(&mut ctx, "SELECT u, pgu FROM ws_whoami"),
+        vec![vec![utf8("goose"), utf8("goose")]]
+    );
+
+    // 2. `system.functions` exposes all session info functions.
+    let fns = query_rows(
+        &mut ctx,
+        "SELECT function_name FROM system.functions \
+         WHERE function_name IN ('current_catalog', 'current_user', 'session_user', 'user', 'version') \
+         ORDER BY function_name",
+    );
+    assert_eq!(
+        fns,
+        vec![
+            vec![utf8("current_catalog")],
+            vec![utf8("current_user")],
+            vec![utf8("session_user")],
+            vec![utf8("user")],
+            vec![utf8("version")],
+        ]
+    );
+}

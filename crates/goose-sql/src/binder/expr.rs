@@ -291,6 +291,42 @@ impl SqlBinder<'_> {
         match &expr.kind {
             ExprKind::Identifier(id) => self.resolve_name_untyped(scope, None, id.into(), aliases),
             ExprKind::CompoundIdentifier(parts) => {
+                if let [schema_id, ident] = parts.as_slice()
+                    && schema_id.quote_style.is_none()
+                    && ident.quote_style.is_none()
+                    && schema_id.value.eq_ignore_ascii_case("pg_catalog")
+                    && !std::iter::once(scope)
+                        .chain(self.outer_scopes.iter().rev())
+                        .any(|level| {
+                            level.cols.iter().any(|col| {
+                                col.matches_qualifier(&[crate::binder::scope::IdentRef::from(
+                                    schema_id,
+                                )])
+                            })
+                        })
+                {
+                    if ident.value.eq_ignore_ascii_case("current_user")
+                        || ident.value.eq_ignore_ascii_case("session_user")
+                        || ident.value.eq_ignore_ascii_case("user")
+                    {
+                        self.session_dependent.set(true);
+                        return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                            self.current_user.clone(),
+                        )));
+                    }
+                    if ident.value.eq_ignore_ascii_case("current_catalog") {
+                        self.session_dependent.set(true);
+                        return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                            self.provider.current_database(),
+                        )));
+                    }
+                    if ident.value.eq_ignore_ascii_case("current_schema") {
+                        self.session_dependent.set(true);
+                        return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                            self.provider.current_schema(),
+                        )));
+                    }
+                }
                 self.lower_compound_identifier(parts, scope, aliases)
             }
             ExprKind::Subquery(query) => Ok(UntypedExpr::ScalarSubquery(

@@ -322,6 +322,32 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
             .map(|dir| dir.join(name).to_string_lossy().into_owned())
     }
 
+    fn current_user(&self) -> String {
+        if let Some(user) = self.session.explicit_current_user() {
+            return user.to_owned();
+        }
+        if !self.control.principal.subject.is_empty() {
+            return self.control.principal.subject.clone();
+        }
+        self.session.current_user_name()
+    }
+
+    fn server_version(&self) -> String {
+        self.session.server_version()
+    }
+
+    fn current_settings(&self) -> Vec<(String, String)> {
+        self.session.current_settings()
+    }
+
+    fn is_session_read_only(&self) -> bool {
+        self.session.is_session_read_only()
+    }
+
+    fn session_timeout_ms(&self) -> Option<u64> {
+        self.session.session_timeout_ms()
+    }
+
     fn resolve_show_scope(
         &self,
         catalog: Option<&str>,

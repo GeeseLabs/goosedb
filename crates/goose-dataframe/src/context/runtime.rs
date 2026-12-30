@@ -63,6 +63,7 @@ pub struct RuntimeContext {
     secrets: SecretRegistry,
     database: Option<String>,
     namespace: Option<String>,
+    session_user: Option<String>,
     bound: Option<Arc<workspace::BoundWorkspace>>,
 }
 
@@ -96,6 +97,14 @@ impl RuntimeContext {
 
     pub fn namespace(&self) -> Option<&str> {
         self.namespace.as_deref()
+    }
+
+    pub fn current_user(&self) -> Option<&str> {
+        self.session_user.as_deref()
+    }
+
+    pub fn set_current_user(&mut self, user: Option<String>) {
+        self.session_user = user.filter(|u| !u.is_empty());
     }
 
     /// Returns a clone with its default database and namespace cleared without touching mounted

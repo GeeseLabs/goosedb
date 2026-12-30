@@ -422,6 +422,19 @@ pub trait SchemaProvider {
             .unwrap_or_else(|| "default".to_owned())
     }
 
+    /// Active SQL user reported by `current_user` and `session_user`.
+    fn current_user(&self) -> String {
+        "goose".to_owned()
+    }
+
+    /// Wire-compatible server version string reported by `version()`.
+    fn server_version(&self) -> String {
+        format!(
+            "PostgreSQL {} on goose",
+            goose_function::pg_compat::PG_COMPAT_SERVER_VERSION
+        )
+    }
+
     /// Live session configuration `(name, value)` pairs exposed through `current_setting(...)`.
     fn current_settings(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -598,6 +611,8 @@ pub struct SqlBinder<'a> {
     sample_fallback_dataset: Option<String>,
     statement_time: std::rc::Rc<std::cell::Cell<Option<i64>>>,
     folded_relation: std::rc::Rc<std::cell::Cell<bool>>,
+    session_dependent: std::rc::Rc<std::cell::Cell<bool>>,
+    current_user: String,
     insert_csv_hint: Option<InsertCsvHint>,
     in_scope_pipeline: bool,
 }
@@ -616,6 +631,8 @@ impl<'a> SqlBinder<'a> {
             sample_fallback_dataset: None,
             statement_time: Default::default(),
             folded_relation: Default::default(),
+            session_dependent: Default::default(),
+            current_user: provider.current_user(),
             insert_csv_hint: None,
             in_scope_pipeline: false,
         }
@@ -685,6 +702,8 @@ impl<'a> SqlBinder<'a> {
             sample_fallback_dataset: self.sample_fallback_dataset.clone(),
             statement_time: std::rc::Rc::clone(&self.statement_time),
             folded_relation: self.folded_relation.clone(),
+            session_dependent: self.session_dependent.clone(),
+            current_user: self.current_user.clone(),
             insert_csv_hint: None,
             in_scope_pipeline: self.in_scope_pipeline,
         }
@@ -699,6 +718,7 @@ impl<'a> SqlBinder<'a> {
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
         self.folded_relation.set(false);
+        self.session_dependent.set(false);
         let mut statement = self.bind_sql(sql)?;
         let plan = match &mut statement {
             SqlStatement::Query(plan)
@@ -724,13 +744,23 @@ impl<'a> SqlBinder<'a> {
         let mut binder = SqlBinder::new(provider);
         binder.statement_time = self.statement_time.clone();
         binder.folded_relation = self.folded_relation.clone();
+        binder.session_dependent = self.session_dependent.clone();
+        binder.current_user.clone_from(&self.current_user);
         binder.bind_sql(sql)
     }
 
-    /// A folded lookup depends on the absence of the exact spelling. Rebind
-    /// such views so their dependency identities are checked on every use.
+    /// Active SQL user bound into this statement context.
+    pub fn current_user(&self) -> &str {
+        &self.current_user
+    }
+
+    /// A folded lookup or session-dependent expression (`current_user`, `current_database`,
+    /// `current_schema`, `current_setting`, etc.) depends on runtime session state. Rebind such
+    /// views on every use rather than caching a startup literal.
     pub fn view_plan_cacheable(&self) -> bool {
-        self.statement_time.get().is_none() && !self.folded_relation.get()
+        self.statement_time.get().is_none()
+            && !self.folded_relation.get()
+            && !self.session_dependent.get()
     }
 
     fn bind_sql(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
