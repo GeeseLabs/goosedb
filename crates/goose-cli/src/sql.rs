@@ -547,8 +547,8 @@ pub(crate) async fn run_sql_with_upload(
             .absolute_path(std::path::Path::new(&input))
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let reader = if fmt == "tsv" { "read_tsv" } else { "read_csv" };
-        let escaped = path.to_string_lossy().replace('\'', "''");
-        let replacement = format!("FROM {reader}('{escaped}')");
+        let source = repl::ident::file_relation(&path.to_string_lossy(), Some(reader));
+        let replacement = format!("FROM {source}");
         script = Some(match script.take() {
             Some(existing) if existing.contains("FROM __goose_upload") => {
                 existing.replacen("FROM __goose_upload", &replacement, 1)

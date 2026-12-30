@@ -172,6 +172,8 @@ struct Stats {
     distinct_overflow: bool,
     numeric_vals: Vec<f64>,
     numeric_overflow: bool,
+    integer_origin: Option<i128>,
+    integer_sum: i128,
     welford_count: usize,
     welford_mean: f64,
     welford_m2: f64,
@@ -203,10 +205,22 @@ impl Stats {
         if self.is_numeric
             && let Some(num) = scalar_as_finite_f64(&value)
         {
+            // Subtract before conversion so adjacent 64-bit integers remain distinct.
+            let integer = match value {
+                ScalarValue::Int64(v) => Some(i128::from(v)),
+                ScalarValue::UInt64(v) => Some(i128::from(v)),
+                _ => None,
+            };
+            let sample = if let Some(n) = integer {
+                self.integer_sum += n;
+                (n - *self.integer_origin.get_or_insert(n)) as f64
+            } else {
+                num
+            };
             self.welford_count += 1;
-            let delta = num - self.welford_mean;
+            let delta = sample - self.welford_mean;
             self.welford_mean += delta / self.welford_count as f64;
-            let delta2 = num - self.welford_mean;
+            let delta2 = sample - self.welford_mean;
             self.welford_m2 += delta * delta2;
             if !self.numeric_overflow {
                 if self.numeric_vals.len() < MAX_EXACT_NUMERIC_SAMPLES {
@@ -249,15 +263,24 @@ impl Stats {
         }
     }
 
+    fn moments(&self) -> (f64, Option<f64>) {
+        let avg = if self.integer_origin.is_some() {
+            self.integer_sum as f64 / self.welford_count as f64
+        } else {
+            self.welford_mean
+        };
+        let std = (self.welford_count >= 2)
+            .then(|| (self.welford_m2 / (self.welford_count - 1) as f64).sqrt())
+            .filter(|v| v.is_finite());
+        (avg, std)
+    }
+
     fn exact_percentiles(&mut self) -> Option<NumericPercentiles> {
         if !self.is_numeric || self.numeric_overflow || self.numeric_vals.is_empty() {
             return None;
         }
         self.numeric_vals.sort_by(f64::total_cmp);
-        let avg = self.welford_mean;
-        let std = (self.welford_count >= 2)
-            .then(|| (self.welford_m2 / (self.welford_count - 1) as f64).sqrt())
-            .filter(|v| v.is_finite());
+        let (avg, std) = self.moments();
         let q25 = linear_quantile(&self.numeric_vals, 0.25);
         let q50 = linear_quantile(&self.numeric_vals, 0.50);
         let q75 = linear_quantile(&self.numeric_vals, 0.75);
@@ -616,12 +639,13 @@ async fn scan(
                 fallback
                     .get(&field.name)
                     .and_then(|f| f.percentiles.as_ref())
-                    .map(|p| NumericPercentiles {
-                        avg: p.avg,
-                        std: p.std,
-                        q25: p.q25,
-                        q50: p.q50,
-                        q75: p.q75,
+                    .map(|p| {
+                        let (avg, std) = if stat.integer_origin.is_some() {
+                            stat.moments()
+                        } else {
+                            (p.avg, p.std)
+                        };
+                        NumericPercentiles { avg, std, ..*p }
                     })
             } else {
                 stat.exact_percentiles()
@@ -683,10 +707,10 @@ fn format_show_sql(source: &str, sample: u32, max_scan_rows: usize) -> String {
 }
 
 fn stdin_show_sql_source(input_format: Option<InputFormatArg>) -> String {
-    match input_format.and_then(stdin_sniff::StdinDataFormat::from_input_format) {
-        Some(fmt) => format!("{}('-')", fmt.reader_fn()),
-        None => "'-'".to_owned(),
-    }
+    let reader = input_format
+        .and_then(stdin_sniff::StdinDataFormat::from_input_format)
+        .map(stdin_sniff::StdinDataFormat::reader_fn);
+    crate::repl::ident::file_relation("-", reader)
 }
 
 fn write_report(report: &Report, format: OutputFormat) -> exn::Result<(), CliError> {

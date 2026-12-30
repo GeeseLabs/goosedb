@@ -16,6 +16,8 @@
 
 use crate::output::GridCellKind;
 use crate::repl;
+use crate::repl::ident::quote_ident;
+use crate::repl::ident::quote_string_literal;
 
 /// Default row cap for `g` (Group By & Count / Top-K) exploration queries.
 pub(crate) const DEFAULT_GROUP_COUNT_LIMIT: usize = 50;
@@ -378,16 +380,6 @@ pub(crate) fn is_explorable_sql(sql: &str) -> bool {
         trimmed.starts_with('(')
     };
     starts_query && goose_control::validate_read_only_sql(trimmed).is_ok()
-}
-
-/// Safely double-quotes a SQL identifier, escaping embedded `"` as `""`.
-pub(crate) fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Safely single-quotes a SQL string literal, escaping embedded `'` as `''`.
-pub(crate) fn quote_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Formats one column filter predicate with safe quoting derived from [`GridCellKind`].

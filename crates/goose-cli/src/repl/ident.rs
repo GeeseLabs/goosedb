@@ -19,6 +19,25 @@ use std::path::PathBuf;
 
 use crate::error::CliError;
 
+/// Safely double-quotes a SQL identifier, escaping embedded `"` as `""`.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Safely single-quotes a SQL string literal, escaping embedded `'` as `''`.
+pub(crate) fn quote_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Only engine reader names may be interpolated as functions.
+pub(crate) fn file_relation(path: &str, reader: Option<&'static str>) -> String {
+    let literal = quote_string_literal(path);
+    match reader {
+        Some(function) => format!("{function}({literal})"),
+        None => literal,
+    }
+}
+
 pub(crate) struct DottedSegment {
     pub(crate) text: String,
     pub(crate) was_quoted: bool,
@@ -227,7 +246,7 @@ pub(crate) fn format_use_target(value: &str) -> exn::Result<String, CliError> {
             if !explicit_quote && is_simple_ident(&seg) {
                 seg
             } else {
-                format!("\"{}\"", seg.replace('"', "\"\""))
+                quote_ident(&seg)
             }
         })
         .collect::<Vec<_>>()
@@ -240,8 +259,7 @@ pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
         return Ok(literal);
     }
     if is_local_data_file(value) {
-        let escaped = value.trim().replace('\'', "''");
-        return Ok(format!("'{escaped}'"));
+        return Ok(quote_string_literal(value.trim()));
     }
     quote_sql_identifier(value)
 }
@@ -249,20 +267,33 @@ pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
 /// Quotes each segment of a possibly qualified table name. A name never stands for a file, and a
 /// double-quoted segment keeps its spaces.
 pub fn quote_sql_identifier(value: &str) -> exn::Result<String, CliError> {
-    let invalid =
-        || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
-    let segments = parse_dotted_segments(value.trim()).ok_or_else(invalid)?;
-    if segments.is_empty() {
-        return Err(invalid().into());
+    let segments = parse_dotted_segments(value.trim()).ok_or_else(|| {
+        CliError::invalid_arg("Expected a table name with nonempty identifier segments")
+    })?;
+    quote_qualified(&segments)
+}
+
+pub(crate) fn quote_qualified(parts: &[DottedSegment]) -> exn::Result<String, CliError> {
+    if parts.is_empty() {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a table name with nonempty identifier segments"
+        ));
     }
-    let mut quoted = Vec::with_capacity(segments.len());
-    for segment in segments {
-        if segment.text.is_empty() {
-            return Err(invalid().into());
+    let mut formatted = Vec::with_capacity(parts.len());
+    for seg in parts {
+        let name = if seg.was_quoted {
+            seg.text.as_str()
+        } else {
+            seg.text.trim()
+        };
+        if name.is_empty() {
+            exn::bail!(CliError::invalid_arg(
+                "Expected a table name with nonempty identifier segments"
+            ));
         }
-        quoted.push(format!("\"{}\"", segment.text.replace('"', "\"\"")));
+        formatted.push(quote_ident(name));
     }
-    Ok(quoted.join("."))
+    Ok(formatted.join("."))
 }
 
 /// Wildcard table filter matching (`*`, `%`, `?`, `_`).

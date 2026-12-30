@@ -280,7 +280,7 @@ async fn respond_capture_bytes(
 ) -> String {
     let (mut socket, _) = server.accept().await.unwrap();
     let mut buf = Vec::new();
-    let end: &[u8] = if request.starts_with("POST") {
+    let end: &[u8] = if request.starts_with("POST") || request.starts_with("PATCH") {
         if request.contains("uploads") {
             b"0\r\n\r\n"
         } else {
@@ -313,6 +313,54 @@ async fn respond_capture(server: &TcpListener, request: &str, body: &str) -> Str
 
 async fn respond(server: &TcpListener, request: &str, body: &str) {
     let _ = respond_capture(server, request, body).await;
+}
+
+#[tokio::test]
+async fn worker_drain_wait_checks_liveness_generation_and_deadline() {
+    let patch = "PATCH /api/v1/workers/w";
+    let initial = r#"{"worker_id":"w","state":"Draining","generation":"1","active_tasks":2,"releasable":false}"#;
+    for (state, generation, active, error) in [
+        ("Offline", "1", 2, "offline with 2 in-flight tasks"),
+        ("Offline", "2", 0, "registration changed"),
+        ("Draining", "1", 0, ""),
+        ("stalled", "1", 2, "Timed out"),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let child = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_goose"))
+                .args([
+                    "worker",
+                    "drain",
+                    "w",
+                    "-C",
+                    &endpoint,
+                    "--wait",
+                    "--timeout",
+                    "1s",
+                ])
+                .output()
+                .unwrap()
+        });
+        timeout(Duration::from_secs(5), async {
+            respond(&server, patch, initial).await;
+            let _stalled = if state == "stalled" {
+                Some(server.accept().await.unwrap())
+            } else {
+                let cluster = serde_json::json!({"workers":[{"worker_id":"w","state":state,"generation":generation,"active_tasks":active}]});
+                respond(&server, "GET /api/v1/cluster", &cluster.to_string()).await;
+                if error.is_empty() {
+                    let req = respond_capture(&server, patch, r#"{"generation":"1","state":"Draining","active_tasks":0,"releasable":true}"#).await;
+                    assert!(req.contains(r#""generation":"1""#));
+                }
+                None
+            };
+            let out = child.await.unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), error.is_empty(), "{stderr}");
+            assert!(stderr.contains(error), "{stderr}");
+        }).await.unwrap();
+    }
 }
 
 #[test]

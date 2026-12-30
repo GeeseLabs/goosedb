@@ -681,6 +681,94 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
 }
 
 #[test]
+fn copy_delimited_round_trip_preserves_text_and_quoted_names() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    let src = "o'reilly.jsonl";
+    let values = json!(["NULL", "nUlL", "", null, "a\tb\\c", "a\r\nb", "a\",b"]);
+    let mut input = Vec::new();
+    for (i, value) in values.as_array().unwrap().iter().enumerate() {
+        writeln!(input, "{}", json!({"select": i, "a\"b": value})).unwrap();
+    }
+    fs::write(root.join(src), input).unwrap();
+    for fmt in ["csv", "tsv"] {
+        let path = format!("out's.{fmt}");
+        run_ok(root, &["copy", src, &path]);
+        let out = run_ok(root, &["copy", src, "-", "--to-format", fmt]);
+        assert_eq!(out.stdout, fs::read(root.join(&path)).unwrap());
+        let preview = run_ok(root, &[&path, "--format", "jsonl"]);
+        assert_eq!(
+            parse_jsonl(&preview.stdout),
+            parse_jsonl(&fs::read(root.join(src)).unwrap())
+        );
+        run_ok(root, &["diff", src, &path, "--key", "select"]);
+    }
+    let sql = run_ok(
+        root,
+        &[
+            "copy",
+            r#"db."a.b".select"#,
+            r#"db.ns."a""b""#,
+            "--show-sql",
+        ],
+    );
+    assert_eq!(
+        String::from_utf8(sql.stdout).unwrap().trim(),
+        r#"CREATE TABLE "db"."ns"."a""b" AS SELECT * FROM "db"."a.b"."select";"#
+    );
+}
+
+#[test]
+fn inspect_centers_bigints_before_float_conversion() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    let path = "big'int.csv";
+    fs::write(root.join(path), "select,extremes\n9007199254740992,-9223372036854775808\n9007199254740993,9223372036854775807\n").unwrap();
+    let out = run_ok(root, &["inspect", path, "--format", "json"]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let schema = &doc["relations"][0]["schema"];
+    assert_eq!(schema[0]["percentiles"]["std"], 0.5_f64.sqrt());
+    assert_eq!(schema[0]["percentiles"]["avg"], 9007199254740992.0);
+    assert_eq!(schema[1]["percentiles"]["avg"], -0.5);
+}
+
+#[test]
+fn diff_detects_nullability_alone() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    for (path, nullable) in [("a's.goose", false), ("b.goose", true)] {
+        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+            "a\"b",
+            goose_ir::DataType::Int64,
+            nullable,
+        )]);
+        goose_io::GooseFile::write_batches(
+            root.join(path),
+            &schema,
+            &[],
+            Default::default(),
+            goose_io::SinkWriteMode::Overwrite,
+        )
+        .unwrap();
+    }
+    let out = goose(root)
+        .args(["diff", "a's.goose", "b.goose", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["schema_diff"]["nullability_changed"],
+        json!([{"name":"a\"b", "left_nullable":false, "right_nullable":true}])
+    );
+}
+
+#[test]
 fn inspect_stdin_tsv_additive_stats_edge_scalars_and_show_sql() {
     let fixture = CliFixture::new();
     let root = &fixture.0;
@@ -1996,8 +2084,8 @@ fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging()
     assert_eq!(diff_doc["identical"], false);
     assert_eq!(diff_doc["row_diff"]["rows"].as_array().unwrap().len(), 3);
 
-    // Hybrid local CSV vs remote relation (`local_sales.csv` matches `sales_v1`, differs from
-    // `sales_v2`), plus `[client] connect = "srv"` resolution without CLI `-C`.
+    // The CSV and sales_v1 have identical rows but different column nullability.
+    // Resolve [client] connect = "srv" without CLI `-C`.
     let default_conn_cfg = root.join("client_default.toml");
     fs::write(
         &default_conn_cfg,
@@ -2007,7 +2095,7 @@ fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging()
         ),
     )
     .unwrap();
-    let hybrid_same = goose(root)
+    let hybrid = goose(root)
         .env_remove("GOOSE_NO_CONFIG")
         .args([
             "diff",
@@ -2017,14 +2105,22 @@ fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging()
             "sales_v1",
             "--key",
             "id",
+            "--format",
+            "json",
         ])
         .output()
         .unwrap();
     assert_eq!(
-        hybrid_same.status.code(),
-        Some(0),
+        hybrid.status.code(),
+        Some(1),
         "{}",
-        String::from_utf8_lossy(&hybrid_same.stderr)
+        String::from_utf8_lossy(&hybrid.stderr)
+    );
+    let report: Value = serde_json::from_slice(&hybrid.stdout).unwrap();
+    assert_eq!(report["row_diff"]["rows"], json!([]));
+    assert!(
+        report["schema_diff"]["nullability_changed"][0].is_object(),
+        "{report}"
     );
 
     let hybrid_diff = goose(root)

@@ -221,11 +221,7 @@ pub(crate) fn reader(location: &str) -> Option<&'static str> {
 
 /// Reads a remote URI. The engine itself recognizes a dataset directory from its listing.
 pub(crate) fn uri_sql(uri: &str) -> String {
-    let quoted = uri.replace('\'', "''");
-    match reader(uri) {
-        Some(function) => format!("{function}('{quoted}')"),
-        None => format!("'{quoted}'"),
-    }
+    crate::repl::ident::file_relation(uri, reader(uri))
 }
 
 /// A local file or directory that one table function reads as one relation.
@@ -313,8 +309,10 @@ impl Dataset {
 
     /// The table function call that reads this dataset.
     pub(crate) fn sql(&self) -> exn::Result<String, CliError> {
-        let path = self.sql_path()?;
-        Ok(format!("{}('{}')", self.reader, path.replace('\'', "''")))
+        Ok(crate::repl::ident::file_relation(
+            &self.sql_path()?,
+            Some(self.reader),
+        ))
     }
 
     /// Whether this is an Iceberg table that only its catalog can read: the directory does not
@@ -341,13 +339,13 @@ impl Dataset {
             .suffix(".goose")
             .tempfile()
             .map_err(crate::repl::output_error)?;
-        let target = file.path().to_string_lossy().replace('\'', "''");
+        let target = crate::repl::ident::quote_string_literal(&file.path().to_string_lossy());
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
         let mut stream = db
             .query(
                 &format!(
-                    "COPY (SELECT * FROM {}) TO '{target}' WITH (FORMAT GOOSE, OVERWRITE true)",
+                    "COPY (SELECT * FROM {}) TO {target} WITH (FORMAT GOOSE, OVERWRITE true)",
                     self.sql()?
                 ),
                 &[],
