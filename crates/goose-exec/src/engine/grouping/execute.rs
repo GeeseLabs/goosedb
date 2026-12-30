@@ -351,6 +351,7 @@ pub(super) fn try_push_scan_aggregates_or_narrow_decimals(
     Ok(false)
 }
 
+#[stacksafe::stacksafe]
 pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,

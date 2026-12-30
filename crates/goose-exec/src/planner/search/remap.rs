@@ -36,14 +36,17 @@ use crate::planner::properties::remap_columns;
 #[stacksafe::stacksafe]
 pub(super) fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
     let mut best = None;
+    let mut record = |id: u64| {
+        if let Some(base) = goose_ir::ordinary_cte_id(id) {
+            best = Some(best.map_or(base, |prev: u64| prev.max(base)));
+        }
+    };
     let _ = plan.try_visit(&mut |node| -> Result<(), std::convert::Infallible> {
         match node {
-            LogicalPlan::CteRef { id, .. } => {
-                best = Some(best.map_or(*id, |prev: u64| prev.max(*id)));
-            }
+            LogicalPlan::CteRef { id, .. } => record(*id),
             LogicalPlan::WithCtes { ctes, .. } => {
                 for cte in ctes {
-                    best = Some(best.map_or(cte.id, |prev: u64| prev.max(cte.id)));
+                    record(cte.id);
                 }
             }
             _ => {}

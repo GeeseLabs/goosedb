@@ -309,8 +309,8 @@ fn plan_is_shareable_deterministic(
 #[stacksafe::stacksafe]
 fn max_ordinary_cte_id_in_plan(plan: &LogicalPlan, acc: &mut u64) {
     let record = |id: u64, acc: &mut u64| {
-        if id < goose_ir::recursion::RECURSIVE_CTE_ID_BASE {
-            *acc = (*acc).max(id);
+        if let Some(raw) = goose_ir::ordinary_cte_id(id) {
+            *acc = (*acc).max(raw);
         }
     };
     match plan {
@@ -600,7 +600,7 @@ pub(super) fn try_derive_outer_disjunctive_semi(
     let mut max_seen = definitions
         .keys()
         .copied()
-        .filter(|&id| id < goose_ir::recursion::RECURSIVE_CTE_ID_BASE)
+        .filter_map(goose_ir::ordinary_cte_id)
         .max()
         .unwrap_or(0);
     max_ordinary_cte_id_in_plan(input, &mut max_seen);

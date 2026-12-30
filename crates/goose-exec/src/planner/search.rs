@@ -755,7 +755,12 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         for pos in needed_positions {
             let (orig_id, orig_plan) = self.active_cte_defs[pos].clone();
             let rewritten_plan = remap_logical_cte_ids(&orig_plan, &id_map);
-            let fresh_id = self.alloc_synthetic_cte_id();
+            let raw_fresh = self.alloc_synthetic_cte_id();
+            let fresh_id = if goose_ir::is_permission_cte_id(orig_id) {
+                goose_ir::tag_permission_cte_id(raw_fresh)
+            } else {
+                raw_fresh
+            };
             id_map.insert(orig_id, fresh_id);
             local_ctes.push(goose_ir::CteDef {
                 id: fresh_id,
