@@ -354,6 +354,10 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.is_session_read_only()
     }
 
+    fn statement_time(&self) -> std::time::SystemTime {
+        goose_sql::SchemaProvider::statement_time(self.session)
+    }
+
     fn session_timeout_ms(&self) -> Option<u64> {
         self.session.session_timeout_ms()
     }

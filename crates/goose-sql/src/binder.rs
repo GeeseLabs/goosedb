@@ -461,9 +461,11 @@ pub trait SchemaProvider {
 
     /// Wall clock supplying the statement timestamp for `CURRENT_TIMESTAMP`, `CURRENT_DATE`,
     /// and `NOW()`. Providers bound to an explicit [`goose_ir::GlobalContext`] should override
-    /// this to read that host directly instead of ambient thread-local state.
+    /// this to read that host directly instead of constructing a default host clock.
     fn statement_time(&self) -> std::time::SystemTime {
-        goose_ir::GlobalContext::current().now_system_time()
+        goose_ir::GlobalContext::builder_from_host()
+            .build()
+            .now_system_time()
     }
 
     /// Effective statement timeout ceiling in milliseconds, if active.
