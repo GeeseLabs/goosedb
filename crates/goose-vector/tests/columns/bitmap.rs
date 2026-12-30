@@ -139,12 +139,30 @@ fn selectivity_vector_u16_indices_and_bitmap_interoperate() {
     assert_eq!(idx_a.slice(4, 40), bm_a.slice(4, 40));
     assert_eq!(idx_a.slice(4, 40).to_indices(), vec![0u32, 6, 38]);
 
-    // Max u16 boundary (65_536) uses u16 indices; > 65_536 falls back to Bitmap.
-    let max_u16 = SelectivityVector::from_sorted_u32_indices(MAX_U16_SELECTION_LEN, &[0, 65_535]);
-    assert_eq!(max_u16.to_indices(), vec![0u32, 65_535]);
-    let large = SelectivityVector::from_sorted_u32_indices(70_000, &[0, 69_999]);
-    assert_eq!(large.active_count(), 2);
-    assert_eq!(large.to_indices(), vec![0u32, 69_999]);
+    // At the u16 boundary and above it, admission matches the actual backing slab.
+    for (len, rows) in [
+        (MAX_U16_SELECTION_LEN, &[0, 65_535][..]),
+        (MAX_U16_SELECTION_LEN + 1, &[0, 65_536]),
+        (2, &[0, 1]),
+        (2, &[]),
+    ] {
+        let mut reserved = 0;
+        let selection = SelectivityVector::try_from_sorted_u32_indices(len, rows, |bytes| {
+            reserved += bytes;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let mut allocated = 0;
+        selection.visit_allocations(|_, bytes| allocated += bytes);
+        assert_eq!(reserved, allocated);
+        assert_eq!(selection.to_indices(), rows);
+        let denied = SelectivityVector::try_from_sorted_u32_indices(len, rows, Err);
+        if allocated == 0 {
+            assert_eq!(denied, Ok(selection));
+        } else {
+            assert_eq!(denied, Err(allocated));
+        }
+    }
 
     // Visiting allocations on Indices does not force lazy bitmap creation.
     let idx_only = SelectivityVector::from_u16_indices(len, AlignedBuffer::from_slice(&[2u16, 5]));

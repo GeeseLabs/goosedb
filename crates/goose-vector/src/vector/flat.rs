@@ -323,6 +323,23 @@ pub(crate) fn take_aligned<T: Copy + Default + Send + Sync + 'static>(
 }
 
 impl FlatVector {
+    /// Allocation for one fresh values buffer, including slab rounding. Variable-width
+    /// values use a row descriptor here. Payload storage and validity are separate.
+    pub fn values_buffer_bytes(ty: &DataType, rows: usize) -> usize {
+        match ty {
+            DataType::Boolean => {
+                MutableBuffer::<u64>::allocation_bytes_for_capacity(rows.div_ceil(64))
+            }
+            DataType::Utf8 => MutableBuffer::<StringView>::allocation_bytes_for_capacity(rows),
+            DataType::Binary => MutableBuffer::<BinaryView>::allocation_bytes_for_capacity(rows),
+            DataType::Variant => MutableBuffer::<VariantSlice>::allocation_bytes_for_capacity(rows),
+            DataType::Null => 0,
+            _ => MutableBuffer::<u8>::allocation_bytes_for_capacity(
+                rows.saturating_mul(ty.nominal_byte_width()),
+            ),
+        }
+    }
+
     pub fn visit_allocations(&self, visit: &mut impl FnMut(usize, usize)) {
         self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
     }

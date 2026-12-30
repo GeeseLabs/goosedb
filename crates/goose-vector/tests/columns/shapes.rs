@@ -207,12 +207,38 @@ fn gathers_slices_masks_and_flattening_match_scalar_rows() {
                 for indices in gathers(len) {
                     let expected = gathered(&rows, &indices);
                     assert_rows(&vector.take(&indices), &expected, &context);
-                    assert_rows(&vector.take_shared(&indices), &expected, &context);
-                    assert_rows(
-                        &vector.gather_with_indices(&indices).unwrap(),
-                        &expected,
-                        &context,
+                    let taken = vector.take_shared(&indices);
+                    assert_rows(&taken, &expected, &context);
+                    let mut shared = Vec::new();
+                    vector.visit_allocations(&mut |id, _| shared.push(id));
+                    let mut fresh = 0;
+                    taken.visit_allocations(&mut |id, bytes| {
+                        if !shared.contains(&id) {
+                            fresh += bytes;
+                        }
+                    });
+                    assert_eq!(
+                        fresh,
+                        vector.gather_buffer_bytes(indices.len()),
+                        "{context}"
                     );
+                    for limit in fresh.checked_sub(1).into_iter().chain([fresh]) {
+                        let budget = Arc::new(Budget {
+                            limit,
+                            used: Default::default(),
+                        });
+                        let scope = eval_memory::EvalMemoryScope::enter(budget.clone());
+                        let result = vector.gather_with_indices(&indices);
+                        if limit < fresh {
+                            assert!(result.is_err(), "{context}");
+                            assert_eq!(scope.held_bytes(), 0);
+                        } else {
+                            assert_eq!(scope.held_bytes(), fresh, "{context}");
+                            assert_rows(&result.unwrap(), &expected, &context);
+                        }
+                        drop(scope);
+                        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Relaxed), 0);
+                    }
                 }
                 for (offset, count) in [(0, 0), (len, 0), (len / 2, len - len / 2)] {
                     assert_rows(

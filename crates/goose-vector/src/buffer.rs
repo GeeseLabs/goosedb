@@ -754,6 +754,14 @@ pub struct MutableBuffer<T: Copy + Default + Send + Sync + 'static> {
 }
 
 impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
+    /// Backing bytes for a fresh buffer of this capacity, including slab rounding.
+    /// Saturates on overflow so callers can check a budget before allocation.
+    #[inline]
+    pub fn allocation_bytes_for_capacity(cap: usize) -> usize {
+        let bytes = cap.saturating_mul(std::mem::size_of::<T>());
+        pool_class::<T>(bytes).map_or(bytes, |(_, class_bytes)| class_bytes)
+    }
+
     pub fn new() -> Self {
         Self {
             raw: RawAligned::alloc(0),

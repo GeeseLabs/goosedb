@@ -725,22 +725,36 @@ impl Vector {
         self.take_impl(indices, false)
     }
 
+    /// New row buffers allocated by [`Self::take_shared`]. A dictionary reuses
+    /// its values and a broadcast reuses its scalar.
+    pub fn gather_buffer_bytes(&self, rows: usize) -> usize {
+        let (data, nullable) = match self {
+            Self::Constant(_) => return 0,
+            Self::Dictionary(d) => (
+                MutableBuffer::<u32>::allocation_bytes_for_capacity(rows),
+                d.nulls.is_some(),
+            ),
+            Self::Flat(f) => (
+                FlatVector::values_buffer_bytes(&f.data_type(), rows),
+                f.nulls().is_some(),
+            ),
+        };
+        if nullable {
+            data.saturating_add(FlatVector::values_buffer_bytes(&DataType::Boolean, rows))
+        } else {
+            data
+        }
+    }
+
     /// Gather expression inputs without copying the payload of a broadcast.
     pub fn gather_with_indices(&self, rows: &[u32]) -> exn::Result<Self, VectorError> {
-        let n = rows.len();
-        let width = match self {
-            Self::Constant(c) => {
-                if rows.iter().any(|&i| i as usize >= c.len) {
-                    exn::bail!(VectorError::internal("Constant gather index out of bounds"));
-                }
-                return Ok(Self::Constant(c.with_len(n)));
+        if let Self::Constant(c) = self {
+            if rows.iter().any(|&i| i as usize >= c.len) {
+                exn::bail!(VectorError::internal("Constant gather index out of bounds"));
             }
-            Self::Dictionary(_) => size_of::<u32>(),
-            Self::Flat(f) => f.data_type().nominal_byte_width(),
-        };
-        crate::eval_memory::try_reserve_eval_bytes(
-            n.saturating_mul(width).saturating_add(n.div_ceil(8)),
-        )?;
+            return Ok(Self::Constant(c.with_len(rows.len())));
+        }
+        crate::eval_memory::try_reserve_eval_bytes(self.gather_buffer_bytes(rows.len()))?;
         Ok(self.take_shared(rows))
     }
 
