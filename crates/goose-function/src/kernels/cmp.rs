@@ -112,7 +112,7 @@ pub fn select_boolean(
     }
 }
 
-pub(super) fn eval_logical(
+pub(crate) fn eval_logical(
     lhs: &Vector,
     op: BinaryOp,
     rhs: &Vector,

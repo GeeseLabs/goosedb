@@ -20,9 +20,9 @@ use goose_common::IrError;
 use goose_types::types::canonical_f32_bits;
 use goose_types::types::canonical_f64_bits;
 
-use super::entry::Entry;
-use super::value::VariantRef;
-use super::value::VariantValue;
+use crate::entry::Entry;
+use crate::value::VariantRef;
+use crate::value::VariantValue;
 
 /// Single-pass binary builder for [`VariantValue`].
 ///

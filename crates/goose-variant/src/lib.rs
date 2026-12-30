@@ -37,14 +37,13 @@ pub use value::VariantValue;
 
 /// Exercise size limits without allocating multi-gigabyte values.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     use goose_common::IrError;
 
-    use super::VariantRef;
+    use crate::VariantRef;
 
     pub fn checked_payload_len(start: usize, added: usize) -> Result<u32, IrError> {
-        super::builder::checked_payload_len(start, added)
+        crate::builder::checked_payload_len(start, added)
     }
 
     pub fn validate_with_budget(value: VariantRef<'_>, budget: &mut usize) -> Result<(), IrError> {

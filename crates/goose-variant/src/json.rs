@@ -20,10 +20,10 @@ use goose_common::error::IrError;
 use goose_types::temporal::format_date32;
 use stacksafe::stacksafe;
 
-use super::builder::VariantBuilder;
-use super::path::PathSegment;
-use super::value::VariantRef;
-use super::value::VariantValue;
+use crate::builder::VariantBuilder;
+use crate::path::PathSegment;
+use crate::value::VariantRef;
+use crate::value::VariantValue;
 
 /// Parses an RFC 8259 JSON text into a self-contained [`VariantValue`].
 pub fn parse_json(input: &str) -> Result<VariantValue, IrError> {
@@ -834,7 +834,7 @@ pub fn write_variant_json_to(value: VariantRef<'_>, out: &mut dyn Write) -> std:
 }
 
 #[stacksafe]
-pub(super) fn write_json_with_timestamp_mode<W: Write + ?Sized>(
+pub(crate) fn write_json_with_timestamp_mode<W: Write + ?Sized>(
     value: VariantRef<'_>,
     out: &mut W,
     numeric_timestamps: bool,

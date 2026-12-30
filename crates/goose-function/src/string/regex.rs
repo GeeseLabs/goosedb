@@ -32,12 +32,12 @@ use regex::CaptureLocations;
 use regex::Regex;
 use regex::RegexBuilder;
 
-use super::CompiledLikeMatcher;
-use super::LiteralPattern;
-use super::match_text;
-use super::push_bounded_guarded;
-use super::string_overflow;
 use crate::error::FunctionError;
+use crate::string::CompiledLikeMatcher;
+use crate::string::LiteralPattern;
+use crate::string::match_text;
+use crate::string::push_bounded_guarded;
+use crate::string::string_overflow;
 
 const MAX_PATTERN_BYTES: usize = 4096;
 const MAX_FLAG_BYTES: usize = 16;

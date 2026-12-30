@@ -74,7 +74,6 @@ pub use string::regex_matches_each;
 
 /// Internal hooks exposed strictly for integration tests under the `test-utils` feature.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod test_utils {
     pub use crate::kernels::convert_string_case;
     pub use crate::kernels::eval_abs;
