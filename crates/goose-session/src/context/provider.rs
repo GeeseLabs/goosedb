@@ -29,13 +29,13 @@ use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
 use goose_vector::source::TableStorage;
 
-use super::SessionContext;
-use super::builtin_metadata_readonly_error;
-use super::information_schema::InformationView;
-use super::is_builtin_metadata_table;
-use super::registration;
-use super::runtime;
-use super::scan_uri;
+use crate::context::SessionContext;
+use crate::context::builtin_metadata_readonly_error;
+use crate::context::information_schema::InformationView;
+use crate::context::is_builtin_metadata_table;
+use crate::context::registration;
+use crate::context::runtime;
+use crate::context::scan_uri;
 use crate::error::DataFrameError;
 
 impl SessionContext {
@@ -264,7 +264,7 @@ impl SessionContext {
     }
 
     /// Statistics lookups may inspect sources already opened by binding.
-    pub(super) fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    pub(crate) fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         if is_builtin_metadata_table(name) {
             return None;
         }
@@ -272,7 +272,7 @@ impl SessionContext {
             .or_else(|| self.adhoc_sources.read().get(name).cloned())
     }
 
-    pub(super) fn current_database_name(&self) -> String {
+    pub(crate) fn current_database_name(&self) -> String {
         self.runtime.database().unwrap_or("memory").to_owned()
     }
 
@@ -288,7 +288,7 @@ impl SessionContext {
         self.runtime.current_user().unwrap_or("goose").to_owned()
     }
 
-    pub(super) fn current_schema_name(&self) -> String {
+    pub(crate) fn current_schema_name(&self) -> String {
         match (self.runtime.database(), self.runtime.namespace()) {
             (_, Some(ns)) if !ns.is_empty() => ns.to_owned(),
             (Some(db), _) => {
@@ -688,7 +688,7 @@ impl SchemaProvider for SessionContext {
     fn default_table_location(&self, name: &str) -> Option<String> {
         use goose_io::mounts::MountKind;
 
-        use super::runtime::safe_child;
+        use crate::context::runtime::safe_child;
 
         let (mount, namespace, table) = self.runtime_mount_for_table(name)?;
         if mount.read_only {

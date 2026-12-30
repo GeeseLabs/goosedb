@@ -28,21 +28,21 @@ use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
 use goose_vector::source::TableStorage;
 
-use super::SessionContext;
-use super::TableStorageOwnership;
+use crate::context::SessionContext;
+use crate::context::TableStorageOwnership;
 use crate::error::DataFrameError;
 
 // Bound both retained export paths and the work under the shared catalog lock.
 const MAX_STORAGE_REVISIONS: usize = 4096;
 
 #[derive(Clone)]
-pub(super) enum SinkOrigin {
+pub(crate) enum SinkOrigin {
     Mounted(String),
     Explicit,
 }
 
 impl SinkOrigin {
-    pub(super) fn mount(&self) -> Option<&str> {
+    pub(crate) fn mount(&self) -> Option<&str> {
         match self {
             Self::Mounted(alias) => Some(alias),
             Self::Explicit => None,
@@ -51,7 +51,7 @@ impl SinkOrigin {
 }
 
 #[derive(Clone)]
-pub(super) struct CommittedTable {
+pub(crate) struct CommittedTable {
     pub source: Arc<dyn TableSource>,
     pub target: SinkTableTarget,
     pub origin: SinkOrigin,
@@ -245,33 +245,33 @@ impl SessionContext {
         self.inherited_revision = Some(shared.catalog_revision);
     }
 
-    pub(super) fn note_storage_commit(&self, location: &str) {
+    pub(crate) fn note_storage_commit(&self, location: &str) {
         if let Some(locations) = &self.committed_locations {
             locations.lock().push(location.to_owned());
         }
         self.clear_adhoc_sources();
     }
 
-    pub(super) fn storage_committed(&mut self, location: &str) {
+    pub(crate) fn storage_committed(&mut self, location: &str) {
         let affected = self.detach_committed_readers(location);
         self.refresh_detached(affected);
     }
 
-    pub(super) fn sink_origin(&self, name: &str) -> Option<SinkOrigin> {
+    pub(crate) fn sink_origin(&self, name: &str) -> Option<SinkOrigin> {
         match self.pending_tables.read().get(name) {
             Some(table) => table.as_ref().map(|t| t.origin.clone()),
             None => self.sink_origins.get(name).cloned(),
         }
     }
 
-    pub(super) fn sink_mount(&self, name: &str) -> Option<String> {
+    pub(crate) fn sink_mount(&self, name: &str) -> Option<String> {
         match self.sink_origin(name)? {
             SinkOrigin::Mounted(alias) => Some(alias),
             SinkOrigin::Explicit => None,
         }
     }
 
-    pub(super) fn mounted_sinks(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn mounted_sinks(&self) -> impl Iterator<Item = &String> {
         self.sink_origins
             .iter()
             .filter_map(|(name, origin)| origin.mount().map(|_| name))
@@ -280,7 +280,7 @@ impl SessionContext {
     /// Maps `memory.default.<leaf>` (when no external mount shadows `memory`) or
     /// `default.<leaf>` (when the active catalog is `memory` and no external mount shadows
     /// `default`) to `<leaf>`.
-    pub(super) fn memory_relation_leaf<'a>(&self, name: &'a str) -> Option<&'a str> {
+    pub(crate) fn memory_relation_leaf<'a>(&self, name: &'a str) -> Option<&'a str> {
         if name.contains(['/', '\\', ':']) {
             return None;
         }
@@ -309,7 +309,7 @@ impl SessionContext {
 
     /// True if a registered table key belongs to the built-in `memory` catalog rather than
     /// an external mount.
-    pub(super) fn is_memory_catalog_table(&self, name: &str) -> bool {
+    pub(crate) fn is_memory_catalog_table(&self, name: &str) -> bool {
         if self.sink_mount(name).is_some() {
             return false;
         }
@@ -322,7 +322,7 @@ impl SessionContext {
             || self.runtime_mount_for_table(name).is_none()
     }
 
-    pub(super) fn registered_source_direct(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    pub(crate) fn registered_source_direct(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         match self.pending_tables.read().get(name) {
             Some(table) => table.as_ref().map(|t| t.source.clone()),
             None => self.catalog.get(name).cloned(),
@@ -343,7 +343,7 @@ impl SessionContext {
         self.resolve_registered_key(name)
     }
 
-    pub(super) fn resolve_registered_key<'a>(&self, name: &'a str) -> Option<&'a str> {
+    pub(crate) fn resolve_registered_key<'a>(&self, name: &'a str) -> Option<&'a str> {
         if self.registered_source_direct(name).is_some() {
             return Some(name);
         }
@@ -355,7 +355,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    pub(crate) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         let key = self.resolve_registered_key(name)?;
         if let Some(table) = self.pending_tables.read().get(key) {
             return table.as_ref().map(|t| t.source.clone());
@@ -367,7 +367,7 @@ impl SessionContext {
             .or_else(|| self.catalog.get(key).cloned())
     }
 
-    pub(super) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
+    pub(crate) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
         if let Some(target) = self.registered_target_direct(name) {
             return Some(target);
         }
@@ -379,7 +379,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn registered_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
+    pub(crate) fn registered_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
         let mut catalog = self.catalog.clone();
         for (name, (_, source)) in self.file_snapshots.read().iter() {
             catalog.insert(name.clone(), source.clone());
@@ -395,7 +395,7 @@ impl SessionContext {
     }
 
     fn reader_covers(target: &SinkTableTarget, location: &str) -> bool {
-        super::location_within_directory(&target.path, location)
+        crate::context::location_within_directory(&target.path, location)
             || goose_io::same_storage_location(&target.path, location)
     }
 
@@ -411,7 +411,7 @@ impl SessionContext {
 
     // Hide old snapshots before reopening any reader. Mounted names can be
     // rediscovered, explicit destinations must retain their original mapping.
-    pub(super) fn detach_committed_readers(
+    pub(crate) fn detach_committed_readers(
         &self,
         location: &str,
     ) -> Vec<(String, SinkTableTarget)> {
@@ -480,7 +480,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn invalidate_mounted_readers(&mut self, location: &str) {
+    pub(crate) fn invalidate_mounted_readers(&mut self, location: &str) {
         for name in self.affected_mounts(location).collect::<Vec<_>>() {
             self.unregister_table(&name);
         }
@@ -491,7 +491,7 @@ impl SessionContext {
         self.inherited_revision = None;
     }
 
-    pub(super) fn copy_registration(&mut self, other: &Self, name: &str) {
+    pub(crate) fn copy_registration(&mut self, other: &Self, name: &str) {
         self.register_source(
             name.into(),
             other.catalog[name].clone(),
@@ -524,7 +524,7 @@ impl SessionContext {
         &mut self,
         baseline: &parking_lot::Mutex<Self>,
         statement: goose_sql::SqlStatement,
-    ) -> exn::Result<super::SqlOutput, DataFrameError> {
+    ) -> exn::Result<crate::context::SqlOutput, DataFrameError> {
         let previous = self.fork();
         let (output, paths) =
             self.track_storage_commits(|ctx| ctx.execute_bound_etl_statement(statement));
@@ -787,7 +787,7 @@ impl SessionContext {
     }
 }
 
-pub(super) fn goose_sink_target(
+pub(crate) fn goose_sink_target(
     path: String,
     source: &dyn TableSource,
 ) -> exn::Result<SinkTableTarget, DataFrameError> {
@@ -803,7 +803,7 @@ pub(super) fn goose_sink_target(
     })
 }
 
-pub(super) fn infer_storage_ownership(
+pub(crate) fn infer_storage_ownership(
     source: &dyn TableSource,
     sink: Option<&SinkTableTarget>,
 ) -> TableStorageOwnership {
@@ -854,8 +854,8 @@ fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStor
 }
 
 /// Derives an append target for a table discovered under an attached directory.
-pub(super) fn directory_sink_target(
-    table: &super::MountedTable,
+pub(crate) fn directory_sink_target(
+    table: &crate::context::MountedTable,
 ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
     let source = table.source.as_ref();
     let format = match source.storage() {

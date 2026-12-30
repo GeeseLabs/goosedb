@@ -39,13 +39,13 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 
-use super::Database;
-use super::ProgressCounters;
-use super::QueryPhase;
-use super::Session;
-use super::TableBudget;
-use super::placement;
 use crate::DataFrameError;
+use crate::database::Database;
+use crate::database::ProgressCounters;
+use crate::database::QueryPhase;
+use crate::database::Session;
+use crate::database::TableBudget;
+use crate::database::placement;
 
 /// Holds a shared name from binding through publication, without locking readers during I/O.
 struct CreateReservation<'a> {
@@ -96,13 +96,13 @@ fn new_registration<'a>(ctx: &SessionContext, statement: &'a SqlStatement) -> Op
     }
 }
 
-pub(super) struct QueryState {
+pub(crate) struct QueryState {
     deadline: Mutex<QueryDeadline>,
-    pub(super) stream: Mutex<Option<RecordBatchStream>>,
+    pub(crate) stream: Mutex<Option<RecordBatchStream>>,
     active: Arc<Mutex<Option<StreamCancelHandle>>>,
     phase: AtomicU8,
     cancel: Arc<AtomicBool>,
-    pub(super) scans: ScanByteBudget,
+    pub(crate) scans: ScanByteBudget,
     spilled: AtomicU64,
     stages: AtomicU64,
 }
@@ -155,7 +155,7 @@ impl QueryState {
         Ok(())
     }
 
-    pub(super) fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
         let active = self.active.lock().clone();
         if let Some(handle) = active {
@@ -175,7 +175,7 @@ impl QueryState {
         }
     }
 
-    pub(super) fn counters(&self) -> ProgressCounters {
+    pub(crate) fn counters(&self) -> ProgressCounters {
         let (splits_total, splits_done, rows_scanned, bytes_scanned) =
             self.scans.progress().unwrap_or_default();
         let terminal_stages = self.stages.load(Ordering::Acquire);
@@ -529,15 +529,15 @@ fn bind_params<'a>(
 }
 
 pub struct QueryStream {
-    pub(super) tracks_progress: bool,
-    pub(super) tenant: TenantTag,
-    pub(super) pool: Arc<goose_exec::MemoryPool>,
-    pub(super) schema: Schema,
-    pub(super) finished: bool,
-    pub(super) profile: Option<ExecutionProfile>,
-    pub(super) explain: Option<String>,
-    pub(super) db: Arc<Database>,
-    pub(super) state: Arc<QueryState>,
+    pub(crate) tracks_progress: bool,
+    pub(crate) tenant: TenantTag,
+    pub(crate) pool: Arc<goose_exec::MemoryPool>,
+    pub(crate) schema: Schema,
+    pub(crate) finished: bool,
+    pub(crate) profile: Option<ExecutionProfile>,
+    pub(crate) explain: Option<String>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) state: Arc<QueryState>,
 }
 
 /// Cancels one query without keeping its stream alive.

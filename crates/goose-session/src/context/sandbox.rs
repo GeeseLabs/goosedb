@@ -28,13 +28,13 @@ use goose_sql::SandboxUpdate;
 use goose_sql::SessionSetting;
 use goose_vector::source::TableStorage;
 
-use super::SessionContext;
-use super::information_schema::is_information_schema_table;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::information_schema::is_information_schema_table;
 
 /// Effective sandbox limits combining session sandbox state with any host or workspace ceilings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct SandboxEffective {
+pub(crate) struct SandboxEffective {
     pub read_only: bool,
     pub deny_local: bool,
     pub max_scan_bytes: Option<u64>,
@@ -92,7 +92,7 @@ impl SessionSandbox {
     }
 
     /// Applies one monotonic sandbox update against the session's current effective bounds.
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         update: SandboxUpdate,
         effective: SandboxEffective,
@@ -277,7 +277,7 @@ pub struct SessionSettingRow {
 }
 
 impl SessionSettingRow {
-    pub(super) fn into_scalars(self) -> Vec<ScalarValue> {
+    pub(crate) fn into_scalars(self) -> Vec<ScalarValue> {
         vec![
             ScalarValue::Utf8(self.name.to_owned()),
             ScalarValue::Utf8(self.value),
@@ -293,7 +293,7 @@ impl SessionContext {
         self.sandbox
     }
 
-    pub(super) fn sandbox_effective(&self) -> SandboxEffective {
+    pub(crate) fn sandbox_effective(&self) -> SandboxEffective {
         let ws = self.runtime.workspace_limits();
         let mem = self
             .config
@@ -315,7 +315,7 @@ impl SessionContext {
 
     /// Enforces `LocationPolicy` read checks on an already-registered table source when
     /// `SET sandbox_deny_local = true` (or local access denial) is active.
-    pub(super) fn check_registered_source_policy(
+    pub(crate) fn check_registered_source_policy(
         &self,
         name: &str,
         source: &dyn TableSource,
@@ -362,7 +362,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn check_view_sources_policy(
+    pub(crate) fn check_view_sources_policy(
         &self,
         name: &str,
     ) -> exn::Result<(), goose_io::IoError> {
@@ -414,7 +414,7 @@ impl SessionContext {
     }
 
     /// The `system.settings` row of one setting, returned by `SET` and `RESET`.
-    pub(super) fn setting_rows(&self, name: &str) -> Vec<Vec<ScalarValue>> {
+    pub(crate) fn setting_rows(&self, name: &str) -> Vec<Vec<ScalarValue>> {
         self.session_settings()
             .into_iter()
             .filter(|row| row.name == name)
@@ -457,7 +457,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn apply_sandbox_update(
+    pub(crate) fn apply_sandbox_update(
         &mut self,
         update: SandboxUpdate,
     ) -> exn::Result<(), DataFrameError> {

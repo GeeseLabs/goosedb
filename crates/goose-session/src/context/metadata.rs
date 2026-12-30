@@ -21,9 +21,9 @@ use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::SessionContext;
-use super::ddl::ddl_status_schema;
-use super::information_schema::InformationView;
+use crate::context::SessionContext;
+use crate::context::ddl::ddl_status_schema;
+use crate::context::information_schema::InformationView;
 use crate::error::DataFrameError;
 
 impl SessionContext {
@@ -77,14 +77,14 @@ impl SessionContext {
         })
     }
 
-    pub(super) fn metadata_batches(
+    pub(crate) fn metadata_batches(
         &self,
         stmt: SqlStatement,
         virtual_table_schema: impl FnOnce(&str) -> Option<Schema>,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
         match stmt {
             SqlStatement::DescribeTable { table_name } => {
-                if super::is_information_schema_table(&table_name) {
+                if crate::context::is_information_schema_table(&table_name) {
                     let view = InformationView::named(&table_name).ok_or_else(|| {
                         DataFrameError::table_not_found(
                             goose_sql::IcebergMetadataTable::attach_lookup_hint(

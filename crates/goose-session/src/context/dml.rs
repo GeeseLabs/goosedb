@@ -44,13 +44,13 @@ use goose_vector::SelectivityVector;
 use goose_vector::SinkMemoryReservations;
 use goose_vector::Vector;
 
-use super::SessionContext;
-use super::SqlOutput;
-use super::ddl_status_output;
-use super::optimize::OptimizeLocation;
-use super::runtime::IcebergTargetMode;
-use super::runtime::ResolvedIcebergTarget;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
+use crate::context::ddl_status_output;
+use crate::context::optimize::OptimizeLocation;
+use crate::context::runtime::IcebergTargetMode;
+use crate::context::runtime::ResolvedIcebergTarget;
 use crate::stream::PlannedQuery;
 
 const MAX_PHYSICAL_REPLACE_RETRIES: usize = 3;
@@ -376,7 +376,7 @@ impl SessionContext {
             ))
     }
 
-    pub(super) fn execute_dml(
+    pub(crate) fn execute_dml(
         &mut self,
         req: DmlExecutionRequest,
     ) -> exn::Result<SqlOutput, DataFrameError> {

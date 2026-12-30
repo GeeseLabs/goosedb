@@ -24,13 +24,13 @@ use goose_session::SessionContext;
 use goose_session::context::ResolvedRemoteSources;
 use goose_session::context::resolve_remote_sources;
 
-use super::QueryState;
-use super::QueryStream;
-use super::Session;
 use crate::DataFrameError;
+use crate::database::QueryState;
+use crate::database::QueryStream;
+use crate::database::Session;
 
 /// EXPLAIN PLACEMENT belongs to the client session. It never runs the target SQL.
-pub(super) fn explain_target(sql: &str) -> Option<&str> {
+pub(crate) fn explain_target(sql: &str) -> Option<&str> {
     let mut rest = goose_sql::strip_leading_sql_comments(sql);
     for keyword in ["explain", "placement"] {
         let (word, tail) = rest.split_at_checked(keyword.len())?;
@@ -90,7 +90,7 @@ impl Session {
         Ok((prepared.sql, wire_workspace))
     }
 
-    pub(super) fn explain_placement(
+    pub(crate) fn explain_placement(
         &self,
         target: &str,
     ) -> exn::Result<QueryStream, DataFrameError> {
@@ -127,7 +127,7 @@ impl Session {
     }
 }
 
-pub(super) fn resolve(
+pub(crate) fn resolve(
     ctx: &SessionContext,
     sql: &str,
 ) -> exn::Result<Option<RemoteRoute>, DataFrameError> {

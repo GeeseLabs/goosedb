@@ -29,12 +29,12 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_sample::SampleDataset;
 
-use super::SessionContext;
-use super::TableStorageOwnership;
-use super::metadata::format_ir_data_type;
-use super::runtime::MetadataScanKind;
-use super::runtime::rows_batch;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::TableStorageOwnership;
+use crate::context::metadata::format_ir_data_type;
+use crate::context::runtime::MetadataScanKind;
+use crate::context::runtime::rows_batch;
 
 /// Built-in read-only metadata namespaces (`information_schema`, `system`, and `pg_catalog`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub(crate) fn builtin_metadata_readonly_error(name: &str) -> Option<&'static str
 
 /// Equality filter hints pushed onto a `system.*` or `information_schema.*` scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct MetadataScanScope {
+pub(crate) struct MetadataScanScope {
     pub catalog: Option<String>,
     pub schema: Option<String>,
 }
@@ -162,7 +162,7 @@ pub(crate) fn is_information_schema_table(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BuiltinMetadataView {
+pub(crate) enum BuiltinMetadataView {
     InfoSchemata,
     InfoTables,
     InfoViews,
@@ -188,10 +188,10 @@ pub(super) enum BuiltinMetadataView {
     PgConstraint,
 }
 
-pub(super) type InformationView = BuiltinMetadataView;
+pub(crate) type InformationView = BuiltinMetadataView;
 
 impl BuiltinMetadataView {
-    pub(super) const ALL: &'static [Self] = &[
+    pub(crate) const ALL: &'static [Self] = &[
         Self::InfoSchemata,
         Self::InfoTables,
         Self::InfoViews,
@@ -217,7 +217,7 @@ impl BuiltinMetadataView {
         Self::PgConstraint,
     ];
 
-    pub(super) const fn qualified_name(self) -> &'static str {
+    pub(crate) const fn qualified_name(self) -> &'static str {
         match self {
             Self::InfoSchemata => "information_schema.schemata",
             Self::InfoTables => "information_schema.tables",
@@ -245,7 +245,7 @@ impl BuiltinMetadataView {
         }
     }
 
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         // The SQL binder folds unquoted identifiers.
         if let Some(view) = name.strip_prefix("information_schema.") {
             return match view {
@@ -285,7 +285,7 @@ impl BuiltinMetadataView {
         }
     }
 
-    pub(super) fn schema(self) -> Schema {
+    pub(crate) fn schema(self) -> Schema {
         if let Some(schema) = goose_sql::system_table_schema(self.qualified_name()) {
             return schema;
         }
@@ -318,7 +318,7 @@ impl BuiltinMetadataView {
         )
     }
 
-    pub(super) fn snapshot(
+    pub(crate) fn snapshot(
         self,
         ctx: &SessionContext,
         name: &str,
@@ -331,19 +331,21 @@ impl BuiltinMetadataView {
             Self::InfoTables => tables_or_views_rows(ctx, false, false, scope)?,
             Self::InfoViews => tables_or_views_rows(ctx, true, false, scope)?,
             Self::InfoColumns | Self::SystemColumns => columns_rows(ctx, scope)?,
-            Self::SystemCatalogs => super::system_schema::catalogs_rows(ctx),
+            Self::SystemCatalogs => crate::context::system_schema::catalogs_rows(ctx),
             Self::SystemTables => tables_or_views_rows(ctx, false, true, scope)?,
-            Self::SystemViews => super::system_schema::views_rows(ctx, scope)?,
-            Self::SystemTableProperties => super::system_schema::table_properties_rows(ctx, scope)?,
-            Self::SystemSettings => super::system_schema::settings_rows(ctx),
-            Self::SystemFunctions => super::system_schema::functions_rows(),
-            Self::PgNamespace => super::system_schema::pg_namespace_rows(ctx)?,
-            Self::PgType => super::system_schema::pg_type_rows(),
-            Self::PgClass => super::system_schema::pg_class_rows(ctx)?,
-            Self::PgAttribute => super::system_schema::pg_attribute_rows(ctx)?,
-            Self::PgTables => super::system_schema::pg_tables_rows(ctx, scope)?,
-            Self::PgViews => super::system_schema::pg_views_rows(ctx, scope)?,
-            Self::PgAm => super::system_schema::pg_am_rows(),
+            Self::SystemViews => crate::context::system_schema::views_rows(ctx, scope)?,
+            Self::SystemTableProperties => {
+                crate::context::system_schema::table_properties_rows(ctx, scope)?
+            }
+            Self::SystemSettings => crate::context::system_schema::settings_rows(ctx),
+            Self::SystemFunctions => crate::context::system_schema::functions_rows(),
+            Self::PgNamespace => crate::context::system_schema::pg_namespace_rows(ctx)?,
+            Self::PgType => crate::context::system_schema::pg_type_rows(),
+            Self::PgClass => crate::context::system_schema::pg_class_rows(ctx)?,
+            Self::PgAttribute => crate::context::system_schema::pg_attribute_rows(ctx)?,
+            Self::PgTables => crate::context::system_schema::pg_tables_rows(ctx, scope)?,
+            Self::PgViews => crate::context::system_schema::pg_views_rows(ctx, scope)?,
+            Self::PgAm => crate::context::system_schema::pg_am_rows(),
             Self::PgIndex | Self::PgDescription | Self::PgAttrdef | Self::PgConstraint => {
                 Vec::new()
             }
@@ -365,7 +367,7 @@ fn schemas_rows(
     Ok(rows)
 }
 
-pub(super) fn relation_coordinates<'a>(
+pub(crate) fn relation_coordinates<'a>(
     ctx: &'a SessionContext,
     parts: &'a [String],
 ) -> Option<(&'a str, String, &'a str, &'a [String])> {
@@ -424,7 +426,7 @@ fn tables_or_views_rows(
             text(table_type.into()),
         ];
         if include_system_columns {
-            let (format, read_only) = super::system_schema::table_format_and_read_only(
+            let (format, read_only) = crate::context::system_schema::table_format_and_read_only(
                 ctx,
                 &parts,
                 path,
@@ -566,7 +568,7 @@ impl SessionContext {
 
     // Preserve the conventional root label unless the directory namespace
     // itself uses that name. An empty namespace can only denote the root.
-    pub(super) fn root_schema(&self, catalog: &str) -> &'static str {
+    pub(crate) fn root_schema(&self, catalog: &str) -> &'static str {
         if self
             .runtime
             .mounts()
@@ -580,7 +582,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn catalog_schemas(
+    pub(crate) fn catalog_schemas(
         &self,
         database: Option<&str>,
     ) -> exn::Result<BTreeSet<(String, String)>, DataFrameError> {

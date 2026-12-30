@@ -110,7 +110,7 @@ impl SessionContext {
         }
     }
 
-    pub(in crate::context) fn validate_sink_location(
+    pub(crate) fn validate_sink_location(
         &self,
         spec: &SinkSpec,
     ) -> exn::Result<(), DataFrameError> {
@@ -135,7 +135,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(in crate::context) fn validate_sink_path(
+    pub(crate) fn validate_sink_path(
         &self,
         location: &str,
         named: bool,
@@ -152,7 +152,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(in crate::context) fn validate_write_mount(
+    pub(crate) fn validate_write_mount(
         &self,
         name: Option<&str>,
     ) -> exn::Result<(), DataFrameError> {
@@ -259,10 +259,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(in crate::context) fn validate_workspace_write(
-        &self,
-        name: &str,
-    ) -> exn::Result<(), DataFrameError> {
+    pub(crate) fn validate_workspace_write(&self, name: &str) -> exn::Result<(), DataFrameError> {
         if self.is_workspace_relation(name) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Workspace relation is read-only"
@@ -367,7 +364,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn validate_directory_drop(
+    pub(crate) fn validate_directory_drop(
         &self,
         root: &str,
         location: &str,

@@ -25,17 +25,17 @@ use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 
-use super::SessionContext;
-use super::SqlOutput;
-use super::TableStorageOwnership;
-use super::ddl_status_output;
-use super::registration::CommittedTable;
-use super::registration::SinkOrigin;
-use super::registration::directory_sink_target;
-use super::registration::goose_sink_target;
-use super::registration::infer_storage_ownership;
-use super::rows_output;
-use super::runtime::location_within_directory;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
+use crate::context::TableStorageOwnership;
+use crate::context::ddl_status_output;
+use crate::context::registration::CommittedTable;
+use crate::context::registration::SinkOrigin;
+use crate::context::registration::directory_sink_target;
+use crate::context::registration::goose_sink_target;
+use crate::context::registration::infer_storage_ownership;
+use crate::context::rows_output;
+use crate::context::runtime::location_within_directory;
 use crate::error::DataFrameError;
 
 struct EmptyTableSpec<'a> {
@@ -228,8 +228,8 @@ impl SessionContext {
                 pos_col,
                 plan,
                 explain,
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Delete,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Delete,
                 table,
                 file_col,
                 pos_col,
@@ -244,8 +244,8 @@ impl SessionContext {
                 row_id_col,
                 plan,
                 explain,
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Update,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Update,
                 table,
                 file_col,
                 pos_col,
@@ -261,8 +261,8 @@ impl SessionContext {
                 plan,
                 explain,
                 ..
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Merge,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Merge,
                 table,
                 file_col,
                 pos_col,
@@ -277,7 +277,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn sink_owner(
+    pub(crate) fn sink_owner(
         &self,
         name: &str,
         location: &str,
@@ -301,7 +301,7 @@ impl SessionContext {
         SinkOrigin::Mounted(mount.alias.clone())
     }
 
-    pub(super) fn refresh_iceberg_table(
+    pub(crate) fn refresh_iceberg_table(
         &mut self,
         name: &str,
         location: &str,
@@ -436,7 +436,7 @@ impl SessionContext {
                 credentials,
             )
             .map_err(DataFrameError::from_io)?;
-            let id = super::runtime::directory_table_id(namespace, table);
+            let id = crate::context::runtime::directory_table_id(namespace, table);
             let Some(entry) = catalog
                 .load_table_entry(&id.namespace, &id.name)
                 .map_err(DataFrameError::from_io)?
@@ -655,7 +655,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn sink_names_at(&self, format: SinkFormat, location: &str) -> Vec<String> {
+    pub(crate) fn sink_names_at(&self, format: SinkFormat, location: &str) -> Vec<String> {
         self.sink_targets
             .iter()
             .filter(|(_, target)| {
@@ -673,7 +673,7 @@ impl SessionContext {
         })
     }
 
-    pub(super) fn after_commit(refresh: exn::Result<(), DataFrameError>) {
+    pub(crate) fn after_commit(refresh: exn::Result<(), DataFrameError>) {
         if let Err(error) = refresh {
             goose_io::execution_log::warn_message(
                 "catalog_refresh_failed",
@@ -682,7 +682,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
+    pub(crate) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
         let location = &spec.target_path;
         let named = self.sink_registration_name(spec).map(|name| {
             let canonical = self.resolve_registered_key(name).unwrap_or(name);
@@ -714,7 +714,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn reopen_sink(
+    pub(crate) fn reopen_sink(
         &self,
         name: &str,
         mut target: SinkTableTarget,
@@ -825,7 +825,7 @@ pub fn single_utf8_batch(
         goose_ir::DataType::Utf8,
         false,
     )]);
-    let batch = super::metadata::row_vector_from_columns(
+    let batch = crate::context::metadata::row_vector_from_columns(
         &schema,
         &[vec![goose_ir::ScalarValue::Utf8(value.to_string())]],
         1,
@@ -833,13 +833,13 @@ pub fn single_utf8_batch(
     Ok((vec![batch], schema))
 }
 
-pub(super) fn build_ddl_status_batch(
+pub(crate) fn build_ddl_status_batch(
     msg: &str,
 ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
     single_utf8_batch("status", msg)
 }
 
-pub(super) fn ddl_status_schema() -> Schema {
+pub(crate) fn ddl_status_schema() -> Schema {
     Schema::new(vec![goose_ir::Field::new(
         "status",
         goose_ir::DataType::Utf8,
