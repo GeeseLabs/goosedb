@@ -108,7 +108,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/global.rs");
     println!("cargo:rerun-if-env-changed=GOOSE_GIT_SHA");
-    let host = global::GlobalContext::global();
+    let host = global::GlobalContext::builder_from_host().build();
     let repo_root = host
         .env_var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)

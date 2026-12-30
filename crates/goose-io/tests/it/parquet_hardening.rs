@@ -2059,7 +2059,8 @@ fn corrupt_bloom_degrades_gracefully_and_native_parquet_mutation_sweep() {
     // from the clean rows must be exactly what the reference decoder reads
     // from the same bytes, and a predicate scan may only return such rows
     // when they satisfy the predicate.
-    let full = goose_ir::GlobalContext::global()
+    let full = goose_ir::GlobalContext::builder_from_host()
+        .build()
         .env_var("GOOSE_MUTATION_FULL")
         .is_some_and(|v| v == "1");
     let stride = if full { 1 } else { 128 };

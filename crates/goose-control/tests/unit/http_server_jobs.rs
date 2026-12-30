@@ -24,6 +24,7 @@ use tokio::io::AsyncReadExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panicking_result_encoder_never_terminates_the_body() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     for (chunked, panics) in [(true, true), (true, false), (false, true), (false, false)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
@@ -31,16 +32,13 @@ async fn a_panicking_result_encoder_never_terminates_the_body() {
         let mut client = client.unwrap();
         let (mut server, _) = server.unwrap();
         let mut out = HttpOut::empty(200);
-        out.stream = Some(spawn_chunk_producer(
-            goose_ir::GlobalContext::global(),
-            move |mut writer| {
-                writer.write_all(b"partial,")?;
-                if panics {
-                    panic!("encoder failure");
-                }
-                writer.write_all(b"rest")
-            },
-        ));
+        out.stream = Some(spawn_chunk_producer(&host, move |mut writer| {
+            writer.write_all(b"partial,")?;
+            if panics {
+                panic!("encoder failure");
+            }
+            writer.write_all(b"rest")
+        }));
         let written =
             goose_control::http_protocol::write_http_response(&mut server, out, false, chunked)
                 .await;

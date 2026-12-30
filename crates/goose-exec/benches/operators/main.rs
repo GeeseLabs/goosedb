@@ -21,7 +21,11 @@ mod probe;
 mod selection;
 
 fn enabled(name: &str) -> bool {
-    goose_ir::GlobalContext::global().env_var(name).as_deref() == Some("1")
+    goose_ir::GlobalContext::builder_from_host()
+        .build()
+        .env_var(name)
+        .as_deref()
+        == Some("1")
 }
 
 fn smoke() -> bool {

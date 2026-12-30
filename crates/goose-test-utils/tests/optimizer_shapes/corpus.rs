@@ -247,7 +247,7 @@ fn context() -> SessionContext {
 #[test]
 #[ignore = "opt-in CPU-budgeted comparison"]
 fn compare_random_and_coverage_guided_planning() {
-    let host = GlobalContext::global();
+    let host = GlobalContext::builder_from_host().build();
     let budget_ms: u64 = host
         .env_var("GOOSE_SQL_SEARCH_CPU_MS")
         .map_or(2000, |s| s.parse().unwrap());

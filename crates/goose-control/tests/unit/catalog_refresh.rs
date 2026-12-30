@@ -227,7 +227,8 @@ async fn the_first_failing_table_decides_the_error() {
 fn tables_refresh_in_order_without_a_runtime() {
     let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let seen = Arc::clone(&order);
-    let refreshed = refresh_tables(GlobalContext::global(), 5, 5, move |table, _| {
+    let host = GlobalContext::builder_from_host().build();
+    let refreshed = refresh_tables(&host, 5, 5, move |table, _| {
         seen.lock().push(table);
         Ok(table * 10)
     })

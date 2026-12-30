@@ -129,7 +129,8 @@ fn dictionary(bencher: Bencher, case: &Case) {
 }
 
 fn main() {
-    if GlobalContext::global()
+    if GlobalContext::builder_from_host()
+        .build()
         .env_var("GOOSE_BENCH_CHECKSUM")
         .as_deref()
         == Some("1")

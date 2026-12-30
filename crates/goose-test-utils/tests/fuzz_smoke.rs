@@ -226,7 +226,10 @@ fn write_seed_corpora() {
         ("fuzz_http_parser", fuzz::http_corpus()),
     ];
     assert!(corpora.iter().all(|(_, corpus)| !corpus.is_empty()));
-    let Some(dir) = GlobalContext::global().env_var("GOOSE_FUZZ_CORPUS_DIR") else {
+    let Some(dir) = GlobalContext::builder_from_host()
+        .build()
+        .env_var("GOOSE_FUZZ_CORPUS_DIR")
+    else {
         return;
     };
     for (target, corpus) in corpora {

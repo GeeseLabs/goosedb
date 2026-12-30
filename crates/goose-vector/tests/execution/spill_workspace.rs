@@ -487,7 +487,8 @@ fn permit_ownership_follows_the_workspace_and_survives_thread_handoff() {
 
 #[test]
 fn adaptive_spill_slots_clamped_and_explicit_slots_preserved() {
-    let slots = SpillWorkspace::adaptive_slots_for_host(goose_ir::GlobalContext::global());
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let slots = SpillWorkspace::adaptive_slots_for_host(&host);
     assert!(
         (goose_vector::DEFAULT_SPILL_SLOTS..=32).contains(&slots),
         "adaptive spill slots {slots} out of [8, 32]"

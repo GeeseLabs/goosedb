@@ -436,11 +436,13 @@ impl BackgroundReconciler {
     /// upload/shuffle cleanups exist and no pass is currently running.
     pub(crate) fn maybe_spawn(
         &self,
-        ctx: &goose_ir::GlobalContext,
+        ctx: &Arc<goose_ir::GlobalContext>,
         spill_due: bool,
         _owner_label: Option<&str>,
     ) {
-        if let Some(task) = goose_control::background_reconcile_task(&self.inflight, spill_due) {
+        if let Some(task) =
+            goose_control::background_reconcile_task_for_host(ctx, &self.inflight, spill_due)
+        {
             ctx.service_or_init(goose_distributed::DistributedGlobalContext::for_host)
                 .spawn_background_reconcile(task);
         }
