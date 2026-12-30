@@ -176,7 +176,8 @@ fn local_overwrites_swap_versions_only_with_the_pointer() {
         let dir = tempfile::tempdir().unwrap();
         let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
         let tables = dir.path().join("ns");
-        let root = tables.join("t").to_string_lossy().into_owned();
+        let root =
+            S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
         wh.run(&wh.create(&root), 1).unwrap();
         wh.touch("kept");
         let created = wh.pointer();
@@ -237,6 +238,123 @@ fn local_overwrites_swap_versions_only_with_the_pointer() {
         assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
         assert_eq!(tree(&tables), before);
     }
+}
+
+#[test]
+fn explicit_and_user_locations_stay_in_place_and_are_never_deleted_on_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+    let tables = dir.path().join("ns");
+    let fixed_export = tables.join("fixed_export");
+    let fixed_loc = fixed_export.to_string_lossy().into_owned();
+    wh.run(&wh.create(&fixed_loc), 1).unwrap();
+    let created_loc = wh.pointer().location;
+
+    // A user-specified LOCATION inside the same namespace stays in place on INSERT OVERWRITE and
+    // CREATE OR REPLACE instead of relocating into a `-v-<run_id>` sibling.
+    for dml in [false, true] {
+        wh.run(&wh.overwrite(dml), 2).unwrap();
+        assert_eq!(wh.pointer().location, created_loc);
+        assert!(fixed_export.exists());
+        assert_eq!(
+            tree(&tables).into_values().collect::<Vec<_>>(),
+            [b"id\n2\n"]
+        );
+    }
+
+    // Even a UUID-suffixed location marked `explicit_location` stays in place.
+    let explicit_uuid =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    wh.catalog
+        .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
+        .unwrap();
+    wh.run(&wh.create(&explicit_uuid), 3).unwrap();
+    let bound = wh
+        .catalog
+        .bind_generic_write(&ns(), "t", &explicit_uuid, "csv", true)
+        .unwrap();
+    let mut explicit_cfg = wh.config(&explicit_uuid, SinkWriteMode::Overwrite, bound);
+    explicit_cfg.explicit_location = true;
+    wh.run(&explicit_cfg, 30).unwrap();
+    assert_eq!(
+        StorageLocation::parse(&wh.pointer().location).unwrap(),
+        StorageLocation::parse(&explicit_uuid).unwrap(),
+    );
+    // The prior user-chosen `fixed_export` directory inside the warehouse is untouched.
+    assert_eq!(
+        tree(&fixed_export).into_values().collect::<Vec<_>>(),
+        [b"id\n2\n"]
+    );
+
+    // Cross-format CREATE OR REPLACE from a user-chosen warehouse LOCATION into a catalog-owned
+    // location must never delete the user's previous directory (even when it contains foreign
+    // files next to the data).
+    let archive_dir = dir.path().join("archive/important_csv");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(archive_dir.join("notes.txt"), b"keep me").unwrap();
+    let archive_loc = archive_dir.to_string_lossy().into_owned();
+    let archive_ptr =
+        GenericTablePointer::with_generated_uuid("csv", &archive_loc, BTreeMap::new()).unwrap();
+    wh.catalog
+        .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
+        .unwrap();
+    wh.catalog
+        .create_generic_table_with_origin(&ns(), "t", &archive_ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let new_owned =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    let bound = wh
+        .catalog
+        .bind_generic_write(&ns(), "t", &new_owned, "parquet", true)
+        .unwrap();
+    let mut replace_cfg = wh.config(&new_owned, SinkWriteMode::Overwrite, bound);
+    replace_cfg.format = SinkFormat::Parquet;
+    wh.run(&replace_cfg, 4).unwrap();
+    assert!(wh.pointer().location.contains("-v-"));
+    assert_eq!(
+        std::fs::read(archive_dir.join("notes.txt")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_versioned_overwrite_rejects_symlinked_namespace_even_from_external_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let external_old = outside.path().join("ext_table");
+    std::fs::create_dir_all(&external_old).unwrap();
+    std::fs::write(external_old.join("part-00000.csv"), b"id\n1\n").unwrap();
+
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+    let ptr = GenericTablePointer::with_generated_uuid(
+        "csv",
+        external_old.to_str().unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    wh.catalog
+        .create_generic_table_with_origin(&ns(), "t", &ptr, &WriteOriginWire::Adhoc)
+        .unwrap();
+
+    // Bind cross-format replacement before the namespace directory becomes a symlink (TOCTOU).
+    let next_owned =
+        S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+    let bound = wh
+        .catalog
+        .bind_generic_write(&ns(), "t", &next_owned, "parquet", true)
+        .unwrap();
+    let mut cfg = wh.config(&next_owned, SinkWriteMode::Overwrite, bound);
+    cfg.format = SinkFormat::Parquet;
+
+    let symlink_target = outside.path().join("linked_ns");
+    std::fs::create_dir_all(&symlink_target).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, dir.path().join("ns")).unwrap();
+
+    let error = wh.run(&cfg, 2).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccessDenied, "{error}");
+    assert!(tree(&symlink_target).is_empty());
+    assert!(external_old.join("part-00000.csv").exists());
 }
 
 #[test]
@@ -317,7 +435,8 @@ async fn with_s3(test: impl FnOnce(Arc<MockS3Server>, Warehouse) + Send + 'stati
 async fn remote_overwrites_settle_every_pointer_outcome() {
     with_s3(|state, wh| {
         let runtime = tokio::runtime::Handle::current();
-        let root = format!("s3://{BUCKET}/wh/ns/t");
+        let root =
+            S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
         wh.run(&wh.create(&root), 1).unwrap();
         let data = || state.keys_with_prefix("wh/ns/");
         for dml in [false, true] {
@@ -351,6 +470,42 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             cleanup_aborted_remote_sink(&config, &run);
             assert_eq!(data(), old);
 
+            // Landed, then concurrently altered before settlement reads the pointer back:
+            // settlement must never classify the live location as NotCommitted and delete it.
+            let run = goose_io::new_run_id();
+            let staged = write_part(&config, &run, 40);
+            let uri = staged.staged_files[0].remote_uri.clone().unwrap();
+            let next_live = uri.rsplit_once('/').unwrap().0.to_owned();
+            let live_key = uri
+                .strip_prefix(&format!("s3://{BUCKET}/"))
+                .unwrap()
+                .to_owned();
+            let gate = state.pause_next("PUT", POINTER);
+            let mut altered = wh.pointer();
+            altered.location.clone_from(&next_live);
+            altered
+                .properties
+                .insert("altered_by".to_owned(), format!("concurrent_alter_{dml}"));
+            let error = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                runtime.block_on(gate.wait());
+                state.insert(POINTER, serde_json::to_vec(&altered).unwrap());
+                gate.release.set();
+                writer.join().unwrap().unwrap_err()
+            });
+            assert_eq!(error.code, ErrorCode::CommitUnknown, "{error}");
+            assert!(
+                data().contains(&live_key),
+                "live version deleted on concurrent ALTER settlement: {:?}",
+                data()
+            );
+            // First abort sweep respects the uncertain-run retention marker and keeps the live
+            // file.
+            cleanup_aborted_remote_sink(&config, &run);
+            assert!(data().contains(&live_key));
+
+            // Re-bind after the concurrent ALTER so the next case settles a clean landed retry.
+            let config = wh.overwrite(dml);
             // Landed: the first copy of the request took effect, and its repetition conflicts.
             // A stray object of a failed attempt does not become part of the table.
             let run = goose_io::new_run_id();
@@ -373,9 +528,24 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
                 writer.join().unwrap().unwrap();
             });
             assert_eq!(wh.pointer().location, next);
-            assert_eq!(
-                data(),
-                [uri.strip_prefix(&format!("s3://{BUCKET}/")).unwrap()]
+            assert!(
+                !data().contains(&live_key),
+                "replaced catalog-owned version was not deleted: {:?}",
+                data()
+            );
+            assert!(
+                data().contains(
+                    &uri.strip_prefix(&format!("s3://{BUCKET}/"))
+                        .unwrap()
+                        .to_owned()
+                ),
+                "{:?}",
+                data()
+            );
+            assert!(
+                !data().contains(&format!("{prefix}/part-{run}-w7-d0-00000.csv")),
+                "stray part was not swept: {:?}",
+                data()
             );
         }
     })
@@ -638,15 +808,21 @@ async fn s3a_spellings_name_the_same_table() {
         }
 
         // A generic pointer written with s3a:// binds, appends and overwrites as well.
-        let root = format!("s3a://{BUCKET}/wh/ns/t");
+        let s3_root =
+            S3CasCatalogAdapter::default_location(wh.catalog.warehouse(), &ns(), "t").unwrap();
+        let root_prefix = s3_root
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        let root = s3_root.replacen("s3://", "s3a://", 1);
         let pointer =
             GenericTablePointer::with_generated_uuid("csv", &root, BTreeMap::new()).unwrap();
-        state.insert("wh/ns/t/part-00000.csv", b"id\n1\n".to_vec());
+        state.insert(format!("{root_prefix}/part-00000.csv"), b"id\n1\n".to_vec());
         wh.catalog
             .create_generic_table_with_origin(&ns(), "t", &pointer, &WriteOriginWire::Adhoc)
             .unwrap();
         wh.run(&wh.append(), 2).unwrap();
-        assert_eq!(state.keys_with_prefix("wh/ns/t/").len(), 2);
+        assert_eq!(state.keys_with_prefix(&format!("{root_prefix}/")).len(), 2);
         // Rows of another type do not reach the table.
         let config = wh.append();
         let run = goose_io::new_run_id();
@@ -654,10 +830,17 @@ async fn s3a_spellings_name_the_same_table() {
         let text = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
         let error = commit_sink(&config, &text, vec![staged]).unwrap_err();
         assert_eq!(error.code, ErrorCode::TypeMismatch, "{error}");
-        assert_eq!(state.keys_with_prefix("wh/ns/t/").len(), 2);
+        assert_eq!(state.keys_with_prefix(&format!("{root_prefix}/")).len(), 2);
         wh.run(&wh.overwrite(true), 3).unwrap();
-        assert!(state.keys_with_prefix("wh/ns/t/").is_empty());
-        assert_eq!(state.keys_with_prefix("wh/ns/t-v-").len(), 1);
+        assert!(
+            state
+                .keys_with_prefix(&format!("{root_prefix}/"))
+                .is_empty()
+        );
+        assert_eq!(
+            state.keys_with_prefix(&format!("{root_prefix}-v-")).len(),
+            1
+        );
     })
     .await;
 }

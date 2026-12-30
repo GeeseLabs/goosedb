@@ -28,7 +28,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(crate) use catalog::catalog_owned_location;
 pub use dataset::discover_parquet_files;
 pub use dataset::validate_sample_target;
 pub use driver::DriverSinkWriter;
@@ -191,6 +190,9 @@ pub struct SinkConfig {
         with = "crate::goose_db::write::write_options_serde"
     )]
     pub goose_options: Option<GooseWriteOptions>,
+    /// Whether the SQL statement bound an explicit `LOCATION` path that must stay in place.
+    #[serde(default)]
+    pub explicit_location: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -243,6 +245,7 @@ impl SinkConfig {
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
+            explicit_location: false,
             iceberg_catalog: None,
             cas_generic_catalog: None,
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
@@ -279,6 +282,7 @@ impl SinkConfig {
         options.sort_order = self.sort_order.iter().map(|k| k.0.clone()).collect();
         options.write_origin.clone_from(&self.write_origin);
         options.table_properties.clone_from(&self.table_properties);
+        options.explicit_location = self.explicit_location;
         options.iceberg_catalog = self.iceberg_catalog.clone().map(Box::new);
         options.cas_generic_catalog = self.cas_generic_catalog.clone().map(Box::new);
         if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
@@ -669,6 +673,7 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         .as_deref()
         .map(str::to_owned)
         .or_else(|| spec.table_name.clone());
+    cfg.explicit_location = spec.options.explicit_location;
     cfg.iceberg_catalog = spec.options.iceberg_catalog.as_deref().cloned();
     cfg.cas_generic_catalog = spec.options.cas_generic_catalog.as_deref().cloned();
     cfg.partition_by = spec.partition_by.clone();
@@ -871,12 +876,15 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
             config.credentials.clone(),
         )?;
         catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
-        if config.versioned_target(&new_run_id()).is_some() {
-            // The write goes to a new directory. Only the current files must be removable.
+        catalog.check_no_local_symlinks(&target_loc)?;
+        if let Some(next) = config.versioned_target(&new_run_id()) {
+            // The write goes to a new directory. Only catalog-owned current files will be removed.
+            catalog.check_no_local_symlinks(&next)?;
             if let Some(current) = catalog.load_generic_table(&cas.namespace, &cas.name)? {
                 let location = crate::StorageLocation::parse(&current.pointer.location)?;
-                if catalog.check_warehouse_child(&location).is_ok() {
+                if catalog::catalog_owned_location(cas, location.as_str()).is_some() {
                     catalog.check_no_local_symlinks(&current.pointer.location)?;
+                    crate::validate_dataset_ancestors(location.as_str(), &config.credentials)?;
                     crate::location::DatasetInventory::validate(
                         location.as_str(),
                         &current.pointer.format,

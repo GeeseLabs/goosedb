@@ -193,6 +193,18 @@ impl S3CasCatalogAdapter {
                     pointer,
                 })
             }
+            // This writer's unique location is already live under the same table UUID, but a
+            // concurrent metadata update (such as ALTER TABLE) modified properties, schema, or
+            // format before settlement read the pointer back. Never report NotCommitted and risk
+            // deleting the live version directory.
+            Some((_, CatalogTablePointer::Generic(pointer)))
+                if unique
+                    && pointer.table_uuid == intended.table_uuid
+                    && StorageLocation::parse(&intended.location)
+                        .is_ok_and(|location| location.matches(&pointer.location)) =>
+            {
+                CommitOutcome::Unknown(ensure_commit_unknown(error))
+            }
             // Any non-conflict error raised after the pointer write was attempted (e.g. a lost
             // response or a failed post-write view check) leaves publication uncertain.
             _ if !conflict => CommitOutcome::Unknown(ensure_commit_unknown(error)),
@@ -202,7 +214,7 @@ impl S3CasCatalogAdapter {
                 CommitOutcome::NotCommitted(error)
             }
             Some(_) if create => CommitOutcome::NotCommitted(error),
-            Some(_) if unique => CommitOutcome::Unknown(error),
+            Some(_) if unique => CommitOutcome::Unknown(ensure_commit_unknown(error)),
             _ => CommitOutcome::Unknown(ensure_commit_unknown(error)),
         }
     }

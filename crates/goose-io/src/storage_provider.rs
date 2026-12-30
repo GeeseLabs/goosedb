@@ -329,14 +329,11 @@ impl SinkRuntime for IoStorageProvider {
             if !crate::is_remote_uri(&spec.target_path) {
                 return Ok(Vec::new());
             }
-            // A worker overwriting a catalog-owned generic table writes the next version beside
-            // the current one.
-            if spec.write_mode == goose_ir::SinkWriteMode::Overwrite
-                && let Some(cas) = &spec.options.cas_generic_catalog
-                && let Some(target) = crate::sink::catalog_owned_location(cas, &spec.target_path)
-                && let Some(parent) = target.parent()
-            {
-                return self.credentials.wire_entries_for_root(parent);
+            // A worker overwriting an existing catalog-owned generic table writes the next
+            // version beside the current one, scoped strictly to that non-metadata namespace.
+            let cfg = self.sink_config(spec);
+            if let Some(parent) = cfg.versioned_parent() {
+                return self.credentials.wire_entries_for_root(&parent);
             }
             return self.credentials.wire_entries_for_root(&spec.target_path);
         }

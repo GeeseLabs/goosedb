@@ -164,7 +164,7 @@ impl From<StorageLocation> for String {
 
 /// Drops the `-v-<run_id>` a versioned overwrite appended. A user may also name a directory
 /// `x-v-y`, so the ID must be one this engine generates, or follow a generated table UUID.
-fn strip_version_suffix(location: &str) -> &str {
+pub(crate) fn strip_version_suffix(location: &str) -> &str {
     let leaf = location.rfind('/').map_or(0, |slash| slash + 1);
     let Some(split) = location[leaf..].rfind("-v-") else {
         return location;
@@ -407,9 +407,19 @@ impl DatasetInventory {
         Ok(())
     }
 
+    pub(crate) fn files(&self) -> &[String] {
+        &self.files
+    }
+
     /// Leaves out files that must stay.
     pub(crate) fn without(mut self, keep: &std::collections::BTreeSet<String>) -> Self {
         self.files.retain(|file| !keep.contains(file));
+        self
+    }
+
+    /// Keeps only files matching `predicate`.
+    pub(crate) fn retain_files(mut self, mut predicate: impl FnMut(&str) -> bool) -> Self {
+        self.files.retain(|file| predicate(file));
         self
     }
 
