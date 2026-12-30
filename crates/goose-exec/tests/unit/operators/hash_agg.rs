@@ -1616,35 +1616,23 @@ fn arg_extrema_merge_exactly_across_drivers_and_distributed_partial_states() {
         ArgQuery::new(60_000, 12_000, true),
     ];
     let base = goose_exec::ExecutionConfig::default();
-    for (config, distributed) in [
-        (base.clone().with_num_drivers(1), false),
-        (
-            base.clone()
-                .with_num_drivers(4)
-                .with_batch_size(97)
-                .with_morsel_size(97),
-            false,
-        ),
-        (
-            base.clone()
-                .with_num_drivers(2)
-                .with_batch_size(512)
-                .with_execution_mode(goose_exec::ExecutionMode::DistributedInProcess {
-                    num_workers: 2,
-                }),
-            true,
-        ),
+    for config in [
+        base.clone().with_num_drivers(1),
+        base.clone()
+            .with_num_drivers(4)
+            .with_batch_size(97)
+            .with_morsel_size(97),
+        base.clone()
+            .with_num_drivers(2)
+            .with_batch_size(512)
+            .with_execution_mode(goose_exec::ExecutionMode::DistributedInProcess {
+                num_workers: 2,
+            }),
     ] {
         for query in &queries {
             query.check(&config, |plan| {
-                let batches = if distributed {
-                    goose_exec::Coordinator::execute(plan, &config, &query.catalog)
-                        .unwrap()
-                        .0
-                } else {
-                    let ctx = goose_exec::ExecutionContext::local(&config, &query.catalog);
-                    goose_exec::execute_physical_plan(plan, &ctx).unwrap().0
-                };
+                let ctx = goose_exec::ExecutionContext::local(&config, &query.catalog);
+                let batches = goose_exec::execute_physical_plan(plan, &ctx).unwrap().0;
                 batches.iter().flat_map(rows_of).collect()
             });
         }

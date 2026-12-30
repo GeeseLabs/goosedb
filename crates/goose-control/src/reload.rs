@@ -50,7 +50,7 @@ pub(crate) struct ServerGeneration {
     pub(crate) baseline: Arc<InstanceBaseline>,
     pub(crate) auth: Arc<AuthState>,
     pub(crate) access: Option<Arc<CatalogAccessPolicy>>,
-    pub(crate) rpc_auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
+    pub(crate) rpc_auth: Option<goose_distributed::transport::RpcAuthToken>,
 }
 
 impl ControlPlane {
@@ -356,7 +356,7 @@ impl ControlPlane {
         if rpc_auth.is_none() && auth.requires_auth() {
             // Without provisioned worker keys, reject all worker HTTP calls and
             // keep coordinator-owned RPC listeners private.
-            rpc_auth = Some(goose_exec::distributed::transport::RpcAuthToken::new(
+            rpc_auth = Some(goose_distributed::transport::RpcAuthToken::new(
                 goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?,
             ));
         }

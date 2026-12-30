@@ -252,7 +252,7 @@ impl ControlPlane {
             .snapshot();
         let dist = self
             .global
-            .service_or_init(goose_exec::DistributedGlobalContext::for_host);
+            .service_or_init(goose_distributed::DistributedGlobalContext::for_host);
         let mut reservoir = dist.shuffle_reservoir_snapshot();
         reservoir.merge_add(&self.cluster.aggregate_worker_shuffle_reservoir());
         let speculation = dist.speculation();

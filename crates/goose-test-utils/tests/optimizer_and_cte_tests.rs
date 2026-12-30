@@ -1190,10 +1190,10 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     use std::hash::Hash;
     use std::hash::Hasher;
 
-    use goose_exec::distributed::protocol::BufReader;
-    use goose_exec::distributed::protocol::BufWriter;
-    use goose_exec::distributed::protocol::decode_physical_plan;
-    use goose_exec::distributed::protocol::encode_physical_plan;
+    use goose_distributed::protocol::BufReader;
+    use goose_distributed::protocol::BufWriter;
+    use goose_distributed::protocol::decode_physical_plan;
+    use goose_distributed::protocol::encode_physical_plan;
     use goose_exec::planner::PhysicalPlan;
     use goose_exec::planner::PhysicalPlanner;
     use goose_io::iceberg::metadata::IcebergTableMetadata;

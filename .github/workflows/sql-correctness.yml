@@ -46,7 +46,7 @@ jobs:
           PROPTEST_CASES: 10000
         run: |
           export PROPTEST_RNG_SEED=$(python3 -c 'import secrets; print(secrets.randbits(64))')
-          args=(--locked --release -p goose-exec --test unit layout_property)
+          args=(--locked --release -p goose-distributed --test unit layout_property)
           cargo test "${args[@]}" -- --list | grep ': test$'
           echo "Replay locally with PROPTEST_CASES=$PROPTEST_CASES PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test ${args[*]}"
           cargo test "${args[@]}"
@@ -55,7 +55,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: layout-property-regressions
-          path: crates/goose-exec/proptest-regressions
+          path: crates/goose-distributed/proptest-regressions
           if-no-files-found: ignore
 
   simulation:
@@ -330,7 +330,7 @@ jobs:
           GOOSE_EXEC_FUZZ_SEEDS: "2000"
         run: |
           export GOOSE_EXEC_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_EXEC_FUZZ_SEEDS + 1 ))
-          cargo test --locked --release -p goose-exec \
+          cargo test --locked --release -p goose-distributed \
             --test full_pool_spill_invariants -- --nocapture
       - name: Iceberg v2/v3 linearizability & OCC fault fuzz
         env:

@@ -230,12 +230,12 @@ impl FastPathSwitches {
         }))
     }
 
-    pub(crate) fn enabled(&self, path: FastPath) -> bool {
+    pub fn enabled(&self, path: FastPath) -> bool {
         !self.disabled.contains(path)
     }
 
     /// Counts one selection of `path`, which the caller has already checked is enabled.
-    pub(crate) fn record(&self, path: FastPath) {
+    pub fn record(&self, path: FastPath) {
         self.selections[path as usize].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -827,7 +827,7 @@ impl ExecutionConfig {
         Self::morsel_size_for_policy(&self.stage_split_policy(1), schema, projection, has_filters)
     }
 
-    pub(crate) fn morsel_size_for_policy(
+    pub fn morsel_size_for_policy(
         policy: &StageSplitPolicy,
         schema: &goose_ir::Schema,
         projection: Option<&[usize]>,

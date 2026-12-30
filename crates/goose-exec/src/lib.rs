@@ -12,22 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Physical planning and vectorized execution for local and distributed queries.
+//! Physical planning and local morsel-driven vectorized execution for GooseDB.
 //!
-//! Start at [`PhysicalPlanner::plan`] to follow a logical query into a [`PhysicalPlan`].
-//! For a plan that already exists, follow its execution mode.
-//!
-//! - [`engine`] runs a local plan or a worker stage. [`execute_physical_plan`] collects batches and
-//!   [`execute_physical_plan_stream`] hands them to a consumer on demand.
-//! - [`distributed`] splits a plan at exchanges. [`Coordinator::execute_plan`] schedules the stages
-//!   and workers run each stage through the same engine.
+//! Start at [`PhysicalPlanner::plan`] to lower a logical query into a [`PhysicalPlan`].
+//! [`engine`] executes a local plan or one worker stage fragment:
+//! [`execute_physical_plan`] collects output batches and [`execute_physical_plan_stream`]
+//! delivers them to a pull consumer on demand.
 //!
 //! [`pool`] schedules drivers, [`memory_pool`] accounts for reservations and spill
-//! buffers, and [`metrics`] records the execution profile. [`expr_compile`] compiles
-//! expressions used by the operators.
+//! buffers, [`metrics`] records the execution profile, [`expr_compile`] compiles
+//! vectorized expressions, and [`stage`] defines pure zero-I/O descriptors and trait
+//! seams consumed by `goose-distributed`.
 
 pub mod config;
-pub mod distributed;
 pub mod engine;
 pub mod error;
 pub mod expr_compile;
@@ -56,11 +53,6 @@ pub use config::ShuffleWireCompression;
 pub use config::SpeculationConfig;
 pub use config::StageExecutionMode;
 pub use config::WorkerMemoryCeiling;
-pub use distributed::Coordinator;
-pub use distributed::DistributedError;
-pub use distributed::DistributedGlobalContext;
-pub use distributed::WorkerNode;
-pub use distributed::WorkerTunnelDispatcher;
 pub use engine::ExecutionContext;
 pub use engine::LocalStreamContext;
 pub use engine::PhysicalPlanStream;

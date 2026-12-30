@@ -102,7 +102,7 @@ pub use config::ServerReloader;
 pub use config::WorkspaceReloader;
 pub use error::ControlError;
 pub use error::ErrorEnvelope;
-use goose_exec::Coordinator;
+use goose_distributed::Coordinator;
 #[cfg(feature = "test-utils")]
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
@@ -419,7 +419,7 @@ pub fn background_reconcile_task_for_host(
 ) -> Option<impl FnOnce() + Send + 'static + use<>> {
     use std::sync::atomic::Ordering;
     let pending_shuffle = host
-        .extension::<goose_exec::DistributedGlobalContext>()
+        .extension::<goose_distributed::DistributedGlobalContext>()
         .map_or(0, |dist| dist.pending_shuffle_cleanups());
     let pending_aborts = host
         .extension::<goose_io::IoGlobalContext>()
@@ -448,7 +448,7 @@ pub fn background_reconcile_task_for_host(
                 log::info!("Reconciled {count} deferred spill files");
             }
         }
-        if let Some(dist) = host.extension::<goose_exec::DistributedGlobalContext>() {
+        if let Some(dist) = host.extension::<goose_distributed::DistributedGlobalContext>() {
             let count = dist.reconcile_shuffle_cleanup_due_for_host(&host);
             if count > 0 {
                 log::info!("Reconciled {count} deferred remote shuffle jobs");

@@ -501,7 +501,7 @@ impl MorselThreadPool {
 
     /// Run independent items on at most the requested number of drivers.
     /// Dynamic claims balance skew; results retain input order.
-    pub(crate) fn map<T: Send + Sync>(
+    pub fn map<T: Send + Sync>(
         &self,
         count: usize,
         drivers: usize,

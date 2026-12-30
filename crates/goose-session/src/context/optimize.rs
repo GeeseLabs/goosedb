@@ -21,11 +21,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_exec::DistributedError;
-use goose_exec::distributed::cluster::next_distributed_job_id;
-use goose_exec::distributed::protocol::WireMessage;
-use goose_exec::distributed::transport::send_rpc;
-use goose_exec::distributed::transport::spawn_rpc;
+use goose_distributed::DistributedError;
+use goose_distributed::cluster::next_distributed_job_id;
+use goose_distributed::protocol::WireMessage;
+use goose_distributed::transport::send_rpc;
+use goose_distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_exec::pool::QuantumStep;
 use goose_io::credentials::StorageCredentials;

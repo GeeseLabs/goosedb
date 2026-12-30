@@ -405,8 +405,8 @@ fn start_fd_sampler(
 pub(crate) fn observe(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     worker: String,
-) -> goose_exec::distributed::cluster::FragmentObserver {
-    use goose_exec::distributed::protocol::WireMessage;
+) -> goose_distributed::cluster::FragmentObserver {
+    use goose_distributed::protocol::WireMessage;
     #[cfg(target_os = "linux")]
     let samples = start_fd_sampler(std::sync::Arc::clone(ctx)).ok();
     let clock = std::sync::Arc::clone(ctx);

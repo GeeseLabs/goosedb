@@ -75,7 +75,7 @@ class Reports(unittest.TestCase):
         cases = (
             (
                 "Replay locally with PROPTEST_CASES=10000 PROPTEST_RNG_SEED=123 cargo test",
-                "PROPTEST_RNG_SEED=123 cargo test --locked --release -p goose-exec --test unit layout_property",
+                "PROPTEST_RNG_SEED=123 cargo test --locked --release -p goose-distributed --test unit layout_property",
             ),
             (
                 (
@@ -407,7 +407,7 @@ goose-sweep[fallible] test case ... FAILED"""
 
         # 2. Crash/leak in F4/F5 classifies as kind:crash and supports `::` test filter paths.
         f4_replay = (
-            "GOOSE_EXEC_FUZZ_SEED=321 GOOSE_EXEC_FUZZ_SEEDS=1 cargo test --locked -p goose-exec "
+            "GOOSE_EXEC_FUZZ_SEED=321 GOOSE_EXEC_FUZZ_SEEDS=1 cargo test --locked -p goose-distributed "
             "--test full_pool_spill_invariants f4_exec_reservation_fault_and_morsel_spill_fuzzer -- --exact --nocapture"
         )
         f5_replay = (
@@ -420,7 +420,7 @@ goose-sweep[fallible] test case ... FAILED"""
         crash_log = (
             "test f4_exec_reservation_fault_and_morsel_spill_fuzzer ... FAILED\n"
             "---- f4_exec_reservation_fault_and_morsel_spill_fuzzer stdout ----\n"
-            "thread 'f4_exec_reservation_fault_and_morsel_spill_fuzzer' panicked at crates/goose-exec/tests/full_pool_spill_invariants.rs:10:5:\n"
+            "thread 'f4_exec_reservation_fault_and_morsel_spill_fuzzer' panicked at crates/goose-distributed/tests/full_pool_spill_invariants.rs:10:5:\n"
             f"replay={f4_replay}\n"
             "ShufflePartitionStore leaked 1119 live spill bytes\n"
         )

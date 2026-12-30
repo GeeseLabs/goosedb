@@ -27,7 +27,7 @@ pub const DEFAULT_STALE_TIMEOUT_MS: u64 = 30_000;
 /// Keep the last 256 retirements for diagnostics, independent of membership.
 pub const DEFAULT_MAX_RETIRED_WORKERS: usize = 256;
 /// Distributed wire protocol version required for worker registration.
-pub const WORKER_PROTOCOL_VERSION: u32 = goose_exec::distributed::protocol::PROTOCOL_VERSION;
+pub const WORKER_PROTOCOL_VERSION: u32 = goose_distributed::protocol::PROTOCOL_VERSION;
 /// Engine version required for worker registration.
 pub const ENGINE_VERSION: &str = goose_ir::ENGINE_VERSION;
 /// Short Git commit SHA for this GooseDB build (or `"unknown"` outside Git).

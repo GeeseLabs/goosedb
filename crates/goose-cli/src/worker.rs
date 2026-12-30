@@ -19,8 +19,8 @@ pub(crate) mod ops;
 
 use std::time::Duration;
 
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
-use goose_exec::WorkerNode;
 use serde_json::json;
 
 use self::config::ResolvedWorkerConfig;
@@ -148,7 +148,7 @@ pub(crate) async fn run(
     )?;
     let coord_token = cluster_tokens.first().cloned();
     let rpc_auth = cluster_tokens.split_first().map(|(primary, additional)| {
-        goose_exec::distributed::transport::RpcAuthToken::new(primary.as_str())
+        goose_distributed::transport::RpcAuthToken::new(primary.as_str())
             .with_additional(additional.iter().map(String::as_str))
     });
     let endpoint = explicit_url
@@ -439,7 +439,7 @@ async fn run_worker_loop(run_ctx: WorkerRunContext) -> exn::Result<(), CliError>
                         ..
                     } => {
                         let reservoir = ctx
-                            .service_or_init(goose_exec::DistributedGlobalContext::for_host)
+                            .service_or_init(goose_distributed::DistributedGlobalContext::for_host)
                             .shuffle_reservoir_snapshot();
                         let heartbeat = json!({
                             "worker_id": wid,

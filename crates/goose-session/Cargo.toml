@@ -33,6 +33,7 @@ workspace = true
 
 [dependencies]
 exn = { workspace = true }
+goose-distributed = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }

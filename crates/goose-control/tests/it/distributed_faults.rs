@@ -18,13 +18,13 @@
 mod codec {
     use std::sync::Arc;
 
-    use goose_exec::distributed::partition_store::FetchChunkRequest;
-    use goose_exec::distributed::partition_store::FetchChunkResponse;
-    use goose_exec::distributed::partition_store::FetchStatus;
-    use goose_exec::distributed::protocol::BufReader;
-    use goose_exec::distributed::protocol::ChunkPayload;
-    use goose_exec::distributed::protocol::PROTOCOL_VERSION;
-    use goose_exec::distributed::protocol::WireMessage;
+    use goose_distributed::partition_store::FetchChunkRequest;
+    use goose_distributed::partition_store::FetchChunkResponse;
+    use goose_distributed::partition_store::FetchStatus;
+    use goose_distributed::protocol::BufReader;
+    use goose_distributed::protocol::ChunkPayload;
+    use goose_distributed::protocol::PROTOCOL_VERSION;
+    use goose_distributed::protocol::WireMessage;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
@@ -524,8 +524,8 @@ mod codec {
 
     #[test]
     fn deeply_nested_plans_and_expressions_hit_the_depth_limit() {
-        use goose_exec::distributed::protocol::decode_expr;
-        use goose_exec::distributed::protocol::decode_physical_plan;
+        use goose_distributed::protocol::decode_expr;
+        use goose_distributed::protocol::decode_physical_plan;
         // Expression tag 4 is a cast that recurses into its child before its type, and
         // tag 3 is a unary expression that reads its operator first.
         for head in [vec![4u8], vec![3u8, 0]] {
@@ -563,8 +563,8 @@ mod distributed {
     use goose_control::ControlPlaneConfig;
     use goose_control::QueryExecutionResponse;
     use goose_control::RoutingMode;
+    use goose_distributed::WorkerNode;
     use goose_exec::ExecutionConfig;
-    use goose_exec::distributed::WorkerNode;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;

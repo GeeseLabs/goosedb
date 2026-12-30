@@ -65,6 +65,8 @@ fn members_inherit_all_dependency_kinds() {
 #[test]
 fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
     for name in [
+        "goose-exec",
+        "goose-distributed",
         "goose-parquet",
         "goose-io",
         "goose-cli",

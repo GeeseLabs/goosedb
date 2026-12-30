@@ -192,7 +192,7 @@ fn same_id_churn_with_retired_anchor_keeps_history_bounded_and_fences_old_genera
 
 #[test]
 fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation() {
-    use goose_exec::distributed::cluster::WorkerActivityObserver;
+    use goose_distributed::cluster::WorkerActivityObserver;
     let runtime = goose_ir::runtime::SimRuntime::from_seed(11);
     let context = goose_ir::GlobalContext::isolated()
         .simulation(runtime.clone())
@@ -329,11 +329,9 @@ fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
 #[test]
 fn failover_counts_missing_and_previously_evicted_workers() {
     let state = ClusterState::new(1);
-    let worker = goose_exec::distributed::WorkerNode::start(
-        "127.0.0.1:0",
-        goose_exec::ExecutionConfig::default(),
-    )
-    .unwrap();
+    let worker =
+        goose_distributed::WorkerNode::start("127.0.0.1:0", goose_exec::ExecutionConfig::default())
+            .unwrap();
     let healthy = worker.addr();
     let offline = "127.0.0.1:9000".to_owned();
     for (name, addr) in [("healthy", &healthy), ("offline", &offline)] {
@@ -448,7 +446,7 @@ fn replacement_of_a_draining_instance_fences_delayed_messages() {
 
 #[test]
 fn drain_activity_cannot_replace_a_newer_heartbeat_or_another_instance() {
-    use goose_exec::distributed::cluster::WorkerActivityObserver;
+    use goose_distributed::cluster::WorkerActivityObserver;
     let state = ClusterState::new(0);
     let worker = state
         .start_worker_registration_for_test("w".into(), "addr".into(), None, (2, 2), 7, None)

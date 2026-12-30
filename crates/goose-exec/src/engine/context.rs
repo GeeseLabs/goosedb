@@ -126,8 +126,8 @@ pub(crate) struct CteResult {
 
 #[derive(Default)]
 pub(crate) struct CteResults {
-    pub(super) defs: Mutex<HashMap<u64, Arc<PhysicalPlan>>>,
-    pub(super) results: Mutex<HashMap<u64, CteResultCell>>,
+    pub(crate) defs: Mutex<HashMap<u64, Arc<PhysicalPlan>>>,
+    pub(crate) results: Mutex<HashMap<u64, CteResultCell>>,
 }
 
 impl CteResults {
@@ -136,7 +136,7 @@ impl CteResults {
     /// iteration-dependent local CTEs). Evaluating a shared upstream CTE in a child scope writes
     /// into the parent's `OnceLock`, guaranteeing each shared dependency materializes strictly
     /// once.
-    pub(super) fn scoped_from(parent: Option<&Self>, excluded: &HashSet<u64>) -> Self {
+    pub(crate) fn scoped_from(parent: Option<&Self>, excluded: &HashSet<u64>) -> Self {
         let Some(parent) = parent else {
             return Self::default();
         };
@@ -161,7 +161,7 @@ impl CteResults {
     }
 
     /// Starts an iteration of recursive CTE `id` over `rows`, forgetting the results in `stale`.
-    pub(super) fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
+    pub(crate) fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
         let mut results = self.results.lock();
         results.retain(|cte, _| !stale.contains(cte));
         results.insert(
@@ -173,7 +173,7 @@ impl CteResults {
         );
     }
 
-    pub(super) fn materialized_rows(&self, id: u64) -> Option<u64> {
+    pub(crate) fn materialized_rows(&self, id: u64) -> Option<u64> {
         let cell = self.results.lock().get(&id).cloned()?;
         cell.rows
             .get()
@@ -181,7 +181,7 @@ impl CteResults {
             .map(|batches| batches.num_rows() as u64)
     }
 
-    pub(super) fn register_root_ctes<'a>(
+    pub(crate) fn register_root_ctes<'a>(
         &self,
         mut plan: &'a PhysicalPlan,
         flow_registry: Option<&crate::flow::FlowRegistry>,
@@ -222,7 +222,7 @@ pub enum CancelFlag<'a> {
 }
 
 impl<'a> CancelFlag<'a> {
-    pub fn as_ref(&self) -> &std::sync::atomic::AtomicBool {
+    pub fn as_atomic(&self) -> &std::sync::atomic::AtomicBool {
         match self {
             Self::Borrowed(flag) => flag,
             Self::Shared(flag) => flag,
@@ -237,7 +237,13 @@ impl<'a> CancelFlag<'a> {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.as_ref().load(std::sync::atomic::Ordering::Acquire)
+        self.as_atomic().load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl AsRef<std::sync::atomic::AtomicBool> for CancelFlag<'_> {
+    fn as_ref(&self) -> &std::sync::atomic::AtomicBool {
+        self.as_atomic()
     }
 }
 
@@ -265,7 +271,7 @@ pub struct ExecutionContext<'a> {
     /// Boxed physical scan addresses distinguish occurrences, including self-joins.
     pub(crate) scan_occurrences: Option<Arc<goose_vector::ScanOccurrences>>,
     pub cancel: Option<CancelFlag<'a>>,
-    pub(crate) parent_cancelled: Option<&'a std::sync::atomic::AtomicBool>,
+    pub parent_cancelled: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) cte_results: Option<&'a CteResults>,
     pub config: &'a ExecutionConfig,
     pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
@@ -307,7 +313,7 @@ pub struct ExecutionContext<'a> {
 
 impl<'a> ExecutionContext<'a> {
     pub(crate) fn effective_cancelled(&self) -> Option<&std::sync::atomic::AtomicBool> {
-        self.cancel.as_ref().map(CancelFlag::as_ref)
+        self.cancel.as_ref().map(CancelFlag::as_atomic)
     }
 
     pub(crate) fn shared_cancelled(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
@@ -449,7 +455,7 @@ pub fn sink_summary_to_batch(summary: &SinkCommitInfo) -> exn::Result<RowVector,
     RowVector::new(schema, cols).map_err(ExecError::from_vector)
 }
 
-pub(super) fn spill_guidance(
+pub(crate) fn spill_guidance(
     err: exn::Exn<ExecError>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Exn<ExecError> {

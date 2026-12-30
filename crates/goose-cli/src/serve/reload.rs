@@ -233,7 +233,7 @@ pub(crate) fn spawn_reloader_task(
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
             let has_pending_shuffle = clock
-                .extension::<goose_exec::DistributedGlobalContext>()
+                .extension::<goose_distributed::DistributedGlobalContext>()
                 .is_some_and(|dist| dist.pending_shuffle_cleanups() > 0)
                 || clock
                     .extension::<goose_io::IoGlobalContext>()

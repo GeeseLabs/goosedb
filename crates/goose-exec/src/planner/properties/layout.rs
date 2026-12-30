@@ -147,7 +147,7 @@ impl PhysicalLayout {
         }
     }
 
-    pub(crate) fn remap_for_consumer(self, producer: &Schema, consumer: &Schema) -> Self {
+    pub fn remap_for_consumer(self, producer: &Schema, consumer: &Schema) -> Self {
         if producer == consumer {
             return self;
         }

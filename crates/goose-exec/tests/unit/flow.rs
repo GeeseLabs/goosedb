@@ -479,7 +479,6 @@ fn thread_heat_tracker_sorts_naturally_and_clears_idle_ops() {
 fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation() {
     use goose_exec::memory_pool::MemoryPool;
     use goose_exec::metrics::OperatorMetrics;
-    use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
     use goose_vector::ScanByteBudget;
 
     let _lock = SAMPLER_TEST_LOCK.lock();

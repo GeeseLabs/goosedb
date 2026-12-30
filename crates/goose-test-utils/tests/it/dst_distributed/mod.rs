@@ -31,13 +31,13 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 use fastant::Instant;
-use goose_exec::Coordinator;
+use goose_distributed::Coordinator;
+use goose_distributed::cluster::StageMembership;
+use goose_distributed::test_utils::WorkerNodeTestExt;
+use goose_distributed::test_utils::cluster::coordinator::observe_pools;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_exec::distributed::cluster::StageMembership;
 use goose_exec::engine::RootOutput;
-use goose_exec::test_utils::distributed::WorkerNodeTestExt;
-use goose_exec::test_utils::distributed::cluster::coordinator::observe_pools;
 use goose_io::IoGlobalContext;
 use goose_io::SpillCapacityPolicy;
 use goose_io::SpillFaultHook;
@@ -365,7 +365,7 @@ fn simulate(scenario: &Scenario) -> Report {
                     &plan,
                     ctx.config(),
                     ctx.catalog(),
-                    goose_exec::distributed::cluster::ExecuteOptions {
+                    goose_distributed::cluster::ExecuteOptions {
                         cancel: flag,
                         membership: Some(membership),
                         output,

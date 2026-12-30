@@ -336,7 +336,7 @@ fn four_way_execution_and_format_differential_correctness() {
     );
     // Backend 3: 2-Worker Distributed TCP Shuffle over Parquet + JSONL (GooseFrame)
     let start = || {
-        goose_exec::WorkerNode::start_with_storage(
+        goose_distributed::WorkerNode::start_with_storage(
             "127.0.0.1:0",
             ExecutionConfig::default().with_num_drivers(2),
             goose_io::io_storage_provider(),

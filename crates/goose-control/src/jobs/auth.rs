@@ -77,10 +77,10 @@ impl ClusterTokens {
             && goose_io::auth::matches_any_digest(self.0.iter().map(|token| &token.digest), value)
     }
 
-    pub(crate) fn rpc_auth(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
+    pub(crate) fn rpc_auth(&self) -> Option<goose_distributed::transport::RpcAuthToken> {
         let (primary, additional) = self.0.split_first()?;
         Some(
-            goose_exec::distributed::transport::RpcAuthToken::new(primary.as_str())
+            goose_distributed::transport::RpcAuthToken::new(primary.as_str())
                 .with_additional(additional.iter().map(BearerToken::as_str)),
         )
     }

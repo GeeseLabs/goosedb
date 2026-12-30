@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_exec::Coordinator;
+use goose_distributed::Coordinator;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
 use goose_io::TableSource;
@@ -792,7 +792,7 @@ impl SessionContext {
                                 &plan,
                                 &config,
                                 &catalog,
-                                goose_exec::distributed::cluster::ExecuteOptions {
+                                goose_distributed::cluster::ExecuteOptions {
                                     cancel: Some(cancelled),
                                     output: Some(&output),
                                     ..Default::default()
@@ -884,7 +884,7 @@ impl SessionContext {
                 plan,
                 config,
                 &catalog,
-                goose_exec::distributed::cluster::ExecuteOptions {
+                goose_distributed::cluster::ExecuteOptions {
                     cancel: self.execution.cancel_flag.clone(),
                     output: Some(&counting_sink),
                     ..Default::default()

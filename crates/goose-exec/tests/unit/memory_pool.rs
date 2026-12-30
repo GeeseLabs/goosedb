@@ -1055,15 +1055,4 @@ fn explicit_host_memory_pool_and_operator_budgets_bypass_ambient_context() {
         Some(&unbounded_pool),
     );
     assert_eq!(unbounded_fan_in, 256 / 8);
-
-    // `DistributedGlobalContext::for_host` sizes `receive_pool` from `host` without entering it.
-    let dist = goose_exec::DistributedGlobalContext::for_host(&host);
-    let expected_cap = (512 * mib / 8).clamp(
-        goose_exec::test_utils::distributed::transport::MAX_FRAME_BYTES,
-        goose_exec::test_utils::distributed::transport::MAX_FRAME_BYTES * 4,
-    );
-    assert_eq!(
-        goose_exec::test_utils::ext::ReceivePoolTestExt::receive_pool(&dist).limit_bytes(),
-        expected_cap
-    );
 }

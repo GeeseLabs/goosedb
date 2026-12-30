@@ -708,10 +708,10 @@ impl ControlPlane {
                 &phys_plan,
                 &exec_cfg,
                 &catalog_snapshot,
-                goose_exec::distributed::cluster::ExecuteOptions {
+                goose_distributed::cluster::ExecuteOptions {
                     cancel: ctx.cancel,
                     sink_runtime: sink_runtime_override,
-                    membership: Some(goose_exec::distributed::cluster::StageMembership {
+                    membership: Some(goose_distributed::cluster::StageMembership {
                         capacity,
                         discover: &stage_members,
                     }),
@@ -864,7 +864,7 @@ impl ControlPlane {
 
     fn map_worker_exec_error(
         &self,
-        err: exn::Exn<goose_exec::DistributedError>,
+        err: exn::Exn<goose_distributed::DistributedError>,
         worker_addrs: &[String],
         evicted_workers: &std::cell::Cell<usize>,
     ) -> exn::Exn<ControlError> {

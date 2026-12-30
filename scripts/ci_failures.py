@@ -72,7 +72,7 @@ BUG_REPORT_TEMPLATE = (
 AREA_RULES = {
     "sql": r"crates/goose-(?:sql|parser|ir|function)/",
     "optimizer": r"crates/goose-optimizer/",
-    "exec": r"crates/goose-(?:exec|bench|common)/",
+    "exec": r"crates/goose-(?:exec|distributed|bench|common)/",
     "vector": r"crates/goose-(?:vector|variant|types|value)/",
     "io": r"crates/goose-(?:io|parquet|format|sample|test-s3)/",
     "control": r"crates/goose-control/",
@@ -199,7 +199,7 @@ def replay(job, log, test, evidence=""):
     if layout:
         return (
             f"PROPTEST_CASES={layout[1]} PROPTEST_RNG_SEED={layout[2]} "
-            "cargo test --locked --release -p goose-exec --test unit layout_property"
+            "cargo test --locked --release -p goose-distributed --test unit layout_property"
         )
     dst = re.search(r"replay=GOOSE_DST_SEED=(\d+) GOOSE_DST_SCENARIO=([a-zA-Z0-9_-]+) ", log)
     if dst:

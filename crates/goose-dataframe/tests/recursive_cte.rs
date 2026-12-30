@@ -18,11 +18,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::ExecutionMode;
 use goose_exec::MemoryPool;
-use goose_exec::WorkerNode;
 use goose_exec::error::ExecError;
 use goose_exec::execute_physical_plan_stream;
 use goose_ir::ErrorCode;

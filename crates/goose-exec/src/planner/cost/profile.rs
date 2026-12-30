@@ -125,7 +125,7 @@ impl CostProfile {
         goose_ir::stats::scale_milli(bytes, weight_milli)
     }
 
-    pub(crate) fn exchange_weights(&self) -> ExchangeWeights {
+    pub fn exchange_weights(&self) -> ExchangeWeights {
         ExchangeWeights {
             hash_milli: self.hash_exchange_per_byte_milli,
             wire_milli: self.broadcast_wire_per_byte_milli,

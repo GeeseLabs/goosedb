@@ -30,6 +30,7 @@ members = [
   "crates/goose-sample",
   "crates/goose-io",
   "crates/goose-exec",
+  "crates/goose-distributed",
   "crates/goose-session",
   "crates/goose-dataframe",
   "crates/goosedb",
@@ -70,6 +71,7 @@ goose-cli = { path = "crates/goose-cli", version = "0.1.0" }
 goose-common = { path = "crates/goose-common", version = "0.1.0" }
 goose-control = { path = "crates/goose-control", version = "0.1.0" }
 goose-dataframe = { path = "crates/goose-dataframe", version = "0.1.0" }
+goose-distributed = { path = "crates/goose-distributed", version = "0.1.0" }
 goose-exec = { path = "crates/goose-exec", version = "0.1.0" }
 goose-format = { path = "crates/goose-format", version = "0.1.0" }
 goose-function = { path = "crates/goose-function", version = "0.1.0" }
