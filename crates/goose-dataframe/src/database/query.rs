@@ -554,13 +554,12 @@ impl QueryStream {
     }
 
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn with_locked_stream_for_test(&self, check: impl FnOnce(&goose_exec::MemoryPool)) {
         let _stream = self.state.stream.lock();
         check(&self.pool);
     }
 
-    #[doc(hidden)]
+    /// Execution profile recorded once the stream finishes.
     pub fn profile(&self) -> Option<&ExecutionProfile> {
         self.profile.as_ref()
     }
@@ -592,7 +591,7 @@ impl QueryStream {
         }
     }
 
-    #[doc(hidden)]
+    /// Materializes all remaining batches or `EXPLAIN` output together with the execution profile.
     pub fn into_sql_output(mut self) -> exn::Result<SqlOutput, DataFrameError> {
         if let Some(text) = self.explain.take() {
             return Ok(SqlOutput::Explain(text));
@@ -606,7 +605,7 @@ impl QueryStream {
         })
     }
 
-    #[doc(hidden)]
+    /// Drains all remaining batches and returns them together with the execution profile.
     pub fn collect_with_profile(
         mut self,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
@@ -677,7 +676,6 @@ impl Drop for QueryStream {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn bind_params_for_test<'a>(
     sql: &'a str,
     params: &[(&str, ScalarValue)],

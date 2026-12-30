@@ -27,7 +27,7 @@ use goose_test_utils::dst::runner::options;
 use goose_test_utils::dst::runner::run;
 
 fn main() -> ExitCode {
-    let host = GlobalContext::current();
+    let host = GlobalContext::builder_from_host().build();
     let options = match options(&host) {
         Ok(options) => options,
         Err(error) => {

@@ -120,12 +120,20 @@ impl Mutator {
     }
 }
 
-/// Parse a decimal seed or case count. Invalid overrides must not silently run the default stream.
-pub fn setting(key: &str, default: u64) -> u64 {
-    GlobalContext::current().env_var(key).map_or(default, |s| {
+/// Parse a decimal seed or case count from an explicit [`GlobalContext`].
+/// Invalid overrides must not silently run the default stream.
+pub fn setting_from(ctx: &GlobalContext, key: &str, default: u64) -> u64 {
+    ctx.env_var(key).map_or(default, |s| {
         s.parse()
             .unwrap_or_else(|_| panic!("{key} must be an unsigned integer"))
     })
+}
+
+/// Parse a decimal seed or case count from the process host environment.
+/// Invalid overrides must not silently run the default stream.
+pub fn setting(key: &str, default: u64) -> u64 {
+    let host = GlobalContext::builder_from_host().build();
+    setting_from(&host, key, default)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,10 +166,15 @@ impl Smoke {
         }
     }
 
-    pub fn from_env(target: u64, default_cases: u64) -> Self {
-        let seed = setting("GOOSE_FUZZ_SMOKE_SEED", Self::DEFAULT_SEED);
-        let cases = setting("GOOSE_FUZZ_SMOKE_CASES", default_cases);
+    pub fn from_context(ctx: &GlobalContext, target: u64, default_cases: u64) -> Self {
+        let seed = setting_from(ctx, "GOOSE_FUZZ_SMOKE_SEED", Self::DEFAULT_SEED);
+        let cases = setting_from(ctx, "GOOSE_FUZZ_SMOKE_CASES", default_cases);
         Self::new(seed, usize::try_from(cases).expect("case count fits usize")).derive(target)
+    }
+
+    pub fn from_env(target: u64, default_cases: u64) -> Self {
+        let host = GlobalContext::builder_from_host().build();
+        Self::from_context(&host, target, default_cases)
     }
 
     /// Keep the original seed through target and component-specific XORs.

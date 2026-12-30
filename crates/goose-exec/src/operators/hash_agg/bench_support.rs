@@ -21,18 +21,18 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
-use super::DriverAggState;
-use super::HashAggExec;
-use super::HashAggMode;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::OperatorMetrics;
 use crate::error::ExecError;
+use crate::operators::hash_agg::DriverAggState;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::HashAggMode;
 
 /// Prepared aggregation shared by the component and operator benchmarks.
 pub struct Aggregation {
-    pub(super) exec: HashAggExec,
-    pub(super) pool: Option<Arc<MemoryPool>>,
+    pub(crate) exec: HashAggExec,
+    pub(crate) pool: Option<Arc<MemoryPool>>,
 }
 
 pub struct Driver {
@@ -164,7 +164,7 @@ impl Aggregation {
         let DriverAggState::Utf8(utf8) = &state else {
             exn::bail!(ExecError::type_mismatch("expected a UTF-8 table"));
         };
-        let pages = super::index_budget::tables(utf8)
+        let pages = crate::operators::hash_agg::index_budget::tables(utf8)
             .iter()
             .map(|table| {
                 let arena = &table.keys.arena;

@@ -47,7 +47,6 @@ pub(crate) fn explain_target(sql: &str) -> Option<&str> {
 impl Session {
     /// Return the remote compute binding or None for local execution.
     /// The caller owns the HTTP transport and credentials.
-    #[doc(hidden)]
     pub fn remote_route(&self, sql: &str) -> exn::Result<Option<RemoteRoute>, DataFrameError> {
         resolve(&self.ctx.lock(), sql)
     }
@@ -55,7 +54,6 @@ impl Session {
     /// Prepare SQL and the wire `WorkspaceSpec` for a resolved remote route:
     /// expands deferred remote workspace views and qualifies unqualified references
     /// using `defaults.catalog` so standard queries do not require `workspace:override`.
-    #[doc(hidden)]
     pub fn prepare_remote_sql(
         &self,
         sql: &str,
