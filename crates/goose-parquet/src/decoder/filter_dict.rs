@@ -17,13 +17,13 @@
 use goose_vector::Bitmap;
 use goose_vector::IoError;
 
-use super::PageSlice;
-use super::RleStream;
-use super::compiled_pred::dict_word_is_set_checked;
-use super::rle_bitpack::IdBlock;
-use super::rle_bitpack::decode_dict_ids;
-use super::rle_bitpack::visit_dict_range;
-use super::rle_bitpack::visit_rle_sparse;
+use crate::decoder::PageSlice;
+use crate::decoder::RleStream;
+use crate::decoder::compiled_pred::dict_word_is_set_checked;
+use crate::decoder::rle_bitpack::IdBlock;
+use crate::decoder::rle_bitpack::decode_dict_ids;
+use crate::decoder::rle_bitpack::visit_dict_range;
+use crate::decoder::rle_bitpack::visit_rle_sparse;
 
 trait DictIdSink {
     fn stage(&mut self, slot: usize, id: u32);
@@ -489,7 +489,7 @@ pub fn restore_packed_positions(rows: &mut [u32], valid: &Bitmap, base: u32) {
     debug_assert_eq!(next, rows.len());
 }
 
-pub(super) struct RleDictPage<'a> {
+pub(crate) struct RleDictPage<'a> {
     pub valid_bm: Option<&'a Bitmap>,
     pub stream: RleStream<'a>,
     pub slice: PageSlice<'a>,
@@ -498,7 +498,7 @@ pub(super) struct RleDictPage<'a> {
     pub keep_values: bool,
 }
 
-pub(super) fn filter_rle_dict_page(
+pub(crate) fn filter_rle_dict_page(
     p: RleDictPage<'_>,
     pass_words: Option<&[u64]>,
     rle_buf: &mut Vec<u32>,

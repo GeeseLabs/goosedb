@@ -30,12 +30,12 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::index_reader::decode_offset_index;
 
-pub use super::ADAPTIVE_BAILOUT_PROBES;
-use super::IndexFile;
-use super::ProbeBailout;
 use crate::ByteRange;
 use crate::ColumnChunkSlice;
 use crate::decoder::EarlyPredicate;
+pub use crate::pruning::ADAPTIVE_BAILOUT_PROBES;
+use crate::pruning::IndexFile;
+use crate::pruning::ProbeBailout;
 
 #[derive(Debug, Default)]
 pub struct PageIndexCache {
@@ -706,8 +706,8 @@ pub mod test_utils {
     use goose_ir::ScalarValue;
     use parquet::file::metadata::ColumnChunkMetaData;
 
-    use super::IndexedPage;
     use crate::decoder::EarlyPredicate;
+    use crate::pruning::page_index::IndexedPage;
 
     pub fn indexed_pages(
         column: &ColumnChunkMetaData,
@@ -715,7 +715,7 @@ pub mod test_utils {
         rows: usize,
         file_len: u64,
     ) -> Option<Arc<[IndexedPage]>> {
-        super::indexed_pages(column, locations, rows, file_len)
+        crate::pruning::page_index::indexed_pages(column, locations, rows, file_len)
     }
 
     pub fn page_may_match(
@@ -726,6 +726,8 @@ pub mod test_utils {
         dt: &DataType,
         bounds: Option<&(ScalarValue, ScalarValue)>,
     ) -> bool {
-        super::page_may_match(predicate, all_null, null_count, nan_count, dt, bounds)
+        crate::pruning::page_index::page_may_match(
+            predicate, all_null, null_count, nan_count, dt, bounds,
+        )
     }
 }

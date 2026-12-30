@@ -34,29 +34,29 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::catalog::OwnedTableEntry;
-use super::encoding::CodecChoice;
-use super::encoding::EncodingChoice;
-use super::encoding::fixed_bytes;
-use super::encoding::lane_payload;
-use super::io_error;
-use super::paged::PagedColumnMeta;
-use super::paged::write_block_span;
-use super::paged::write_paged_column;
-use super::schema::TableHll;
 use crate::EncoderProfile;
 use crate::IoError;
+use crate::catalog::OwnedTableEntry;
+use crate::encoding::CodecChoice;
+use crate::encoding::EncodingChoice;
+use crate::encoding::fixed_bytes;
+use crate::encoding::lane_payload;
+use crate::io_error;
+use crate::paged::PagedColumnMeta;
+use crate::paged::write_block_span;
+use crate::paged::write_paged_column;
+use crate::schema::TableHll;
 
 pub(crate) mod internal_types {
     use std::collections::BTreeMap;
 
-    use super::BlockSpan;
-    use super::ColumnChunkMeta;
     use crate::EncoderProfile;
     use crate::catalog::Extensions;
     use crate::encoding::CodecChoice;
     use crate::encoding::EncodingChoice;
     use crate::schema::PhysicalType;
+    use crate::stripe::BlockSpan;
+    use crate::stripe::ColumnChunkMeta;
 
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
     #[rkyv(derive(Debug))]
@@ -112,7 +112,7 @@ pub(crate) mod internal_types {
     pub struct StripeSizing {
         pub target_stripe_bytes: usize,
         pub target_column_chunk_bytes: usize,
-        pub(super) exact_rows: Option<usize>,
+        pub(crate) exact_rows: Option<usize>,
     }
 
     #[derive(Clone)]
@@ -231,7 +231,7 @@ impl Default for StripeOptions {
             codec: CodecChoice::default(),
             column_options: BTreeMap::new(),
             sizing: StripeSizing::default(),
-            page_rows: super::paged::PAGE_ROWS,
+            page_rows: crate::paged::PAGE_ROWS,
         }
     }
 }
@@ -751,13 +751,13 @@ pub(crate) mod test_utils {
     use goose_ir::Schema;
     use goose_vector::RowVector;
 
-    pub use super::internal_types::StripeMeta;
-    pub use super::internal_types::StripeOptions;
-    pub use super::internal_types::StripeSizing;
     use crate::IoError;
     use crate::schema::TableHll;
+    pub use crate::stripe::internal_types::StripeMeta;
+    pub use crate::stripe::internal_types::StripeOptions;
+    pub use crate::stripe::internal_types::StripeSizing;
 
-    pub const MAX_STRIPE_ROWS: usize = super::MAX_STRIPE_ROWS;
+    pub const MAX_STRIPE_ROWS: usize = crate::stripe::MAX_STRIPE_ROWS;
 
     pub fn write_stripe(
         out: &mut (impl Seek + Write),
@@ -765,7 +765,7 @@ pub(crate) mod test_utils {
         batch: &RowVector,
         options: &StripeOptions,
     ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-        super::write_stripe(out, schema, batch, options)
+        crate::stripe::write_stripe(out, schema, batch, options)
     }
 
     pub fn write_stripe_with_threads(
@@ -775,14 +775,14 @@ pub(crate) mod test_utils {
         options: &StripeOptions,
         threads: usize,
     ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-        super::write_stripe_with_threads(out, schema, batch, options, threads)
+        crate::stripe::write_stripe_with_threads(out, schema, batch, options, threads)
     }
 
-    pub struct EncodeThreads<'a>(super::EncodeThreads<'a>);
+    pub struct EncodeThreads<'a>(crate::stripe::EncodeThreads<'a>);
 
     impl<'a> EncodeThreads<'a> {
         pub fn acquire(active: &'a AtomicUsize, budget: usize, want: usize) -> Self {
-            Self(super::EncodeThreads::acquire(active, budget, want))
+            Self(crate::stripe::EncodeThreads::acquire(active, budget, want))
         }
         pub fn count(&self) -> usize {
             self.0.count
@@ -790,6 +790,6 @@ pub(crate) mod test_utils {
     }
 
     pub fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
-        super::column_type_compatible(actual, dst)
+        crate::stripe::column_type_compatible(actual, dst)
     }
 }

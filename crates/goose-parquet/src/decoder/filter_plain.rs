@@ -16,20 +16,20 @@
 
 use goose_vector::IoError;
 
-use super::PageSlice;
-use super::RleStream;
-use super::compiled_pred::CompiledI32;
-use super::compiled_pred::CompiledI64;
-use super::compiled_pred::CompiledPreds;
-use super::compiled_pred::dispatch_float_compiled;
-use super::compiled_pred::dispatch_int_compiled;
-use super::compiled_pred::rf_bitset_i32;
-use super::compiled_pred::rf_bitset_i64;
-use super::rle_bitpack::decode_dict_ids;
-use super::rle_bitpack::visit_rle_sparse;
-use super::sink::BufferedSink;
-use super::sink::FixedLe;
-use super::sink::TypedSink;
+use crate::decoder::PageSlice;
+use crate::decoder::RleStream;
+use crate::decoder::compiled_pred::CompiledI32;
+use crate::decoder::compiled_pred::CompiledI64;
+use crate::decoder::compiled_pred::CompiledPreds;
+use crate::decoder::compiled_pred::dispatch_float_compiled;
+use crate::decoder::compiled_pred::dispatch_int_compiled;
+use crate::decoder::compiled_pred::rf_bitset_i32;
+use crate::decoder::compiled_pred::rf_bitset_i64;
+use crate::decoder::rle_bitpack::decode_dict_ids;
+use crate::decoder::rle_bitpack::visit_rle_sparse;
+use crate::decoder::sink::BufferedSink;
+use crate::decoder::sink::FixedLe;
+use crate::decoder::sink::TypedSink;
 
 macro_rules! dispatch_compiled_preds {
     ($compiled:expr, $sink:expr, $on_false:expr, $run:ident) => {
@@ -234,7 +234,7 @@ pub fn filter_plain_page_in_place(
 /// Evaluates `compiled` directly against `raw_dict_buf` for ONLY the active rows in a non-null
 /// RLE_DICTIONARY page (skipping full-dictionary decode AND full-dictionary predicate evaluation!).
 /// Uses `O(|act_slice|)` sparse bit-packed random access when `act_slice.len() * 4 < page_rows`.
-pub(super) fn filter_rle_raw_dict_lazy_active(
+pub(crate) fn filter_rle_raw_dict_lazy_active(
     compiled: &CompiledPreds<'_>,
     raw_dict_buf: &[u8],
     stream: RleStream<'_>,

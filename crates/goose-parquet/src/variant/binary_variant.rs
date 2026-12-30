@@ -21,8 +21,8 @@ use arrow_schema::DataType as ArrowType;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
 
-use super::arrow_convert::LogicalLayout;
 use crate::IoError;
+use crate::variant::arrow_convert::LogicalLayout;
 
 fn size(n: usize) -> Result<[u8; 4], IoError> {
     u32::try_from(n)
@@ -148,7 +148,7 @@ fn invalid() -> IoError {
     IoError::data_corruption("Invalid Parquet VARIANT binary encoding")
 }
 
-pub(super) fn decode_row(
+pub(crate) fn decode_row(
     data: &StructArray,
     row: usize,
     value: &mut VariantBuilder,
@@ -261,7 +261,7 @@ fn decode_shredded(
             }
             out.end_array().map_err(IoError::from)?;
         } else {
-            super::arrow_convert::encode_arrow_row(typed, row, out, uuid)?;
+            crate::variant::arrow_convert::encode_arrow_row(typed, row, out, uuid)?;
         }
     }
     Ok(true)

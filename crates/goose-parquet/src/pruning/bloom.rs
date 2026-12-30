@@ -23,12 +23,12 @@ use parquet::DecodeResult;
 use parquet::basic::Type;
 use parquet::bloom_filter::SbbfPushDecoder;
 
-pub use super::ADAPTIVE_BAILOUT_PROBES;
-use super::AtomicProbeBailout;
-use super::IndexFile;
 use crate::ByteRange;
 use crate::IoError;
 use crate::decoder::EarlyPredicate;
+pub use crate::pruning::ADAPTIVE_BAILOUT_PROBES;
+use crate::pruning::AtomicProbeBailout;
+use crate::pruning::IndexFile;
 
 /// Largest Bloom filter region read for one column chunk. The footer's offset
 /// and length are untrusted, so a larger region is treated as absent rather

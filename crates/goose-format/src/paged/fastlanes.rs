@@ -39,10 +39,10 @@ use goose_ir::BinaryOp;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
-use super::bitpack::low_bits_mask;
-use super::bitpack::pack_u64_lanes;
-use super::bitpack::read_packed_bits;
 use crate::IoError;
+use crate::paged::bitpack::low_bits_mask;
+use crate::paged::bitpack::pack_u64_lanes;
+use crate::paged::bitpack::read_packed_bits;
 
 /// Values per transposed block.
 pub const FL_BLOCK: usize = 1024;
@@ -144,7 +144,7 @@ impl<'a> PackedLanes<'a> {
         })
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.n
     }
 

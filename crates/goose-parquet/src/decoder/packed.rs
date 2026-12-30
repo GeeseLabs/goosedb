@@ -22,11 +22,11 @@ use parquet::basic::Encoding;
 use parquet::basic::Type as T;
 use parquet::file::metadata::ColumnChunkMetaData;
 
-use super::MAX_NATIVE_PAGE_BYTES;
-use super::plain::ParsedDataPage;
-use super::thrift_scan::read_thrift_varint_u64;
+use crate::decoder::MAX_NATIVE_PAGE_BYTES;
+use crate::decoder::plain::ParsedDataPage;
+use crate::decoder::thrift_scan::read_thrift_varint_u64;
 
-pub(super) fn supported(enc: Encoding, ty: T) -> bool {
+pub(crate) fn supported(enc: Encoding, ty: T) -> bool {
     match enc {
         Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY | Encoding::RLE => {
             true
@@ -63,7 +63,7 @@ fn signed(src: &[u8], pos: &mut usize) -> exn::Result<i64, IoError> {
 
 // Lengths and prefixes are themselves delta streams. Consume the padding of
 // the last used miniblock, but ignore width bytes for unused miniblocks.
-pub(super) fn deltas(
+pub(crate) fn deltas(
     src: &mut &[u8],
     counts: RangeInclusive<usize>,
     bits: usize,
@@ -169,7 +169,7 @@ fn strings(
     Ok(())
 }
 
-pub(super) fn unpack<'a>(
+pub(crate) fn unpack<'a>(
     mut page: ParsedDataPage<'a>,
     col: &ColumnChunkMetaData,
     out: &'a mut Vec<u8>,

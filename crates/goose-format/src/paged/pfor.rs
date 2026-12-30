@@ -44,21 +44,21 @@ use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::bitpack::bit_width_u64;
-use super::bitpack::low_bits_mask;
-use super::bitpack::pack_u64_lanes;
-use super::bitpack::read_packed_bits;
-use super::fastlanes::FlCmp;
-use super::fastlanes::FlPredicate;
-use super::fastlanes::PackedLanes;
-use super::fastlanes::decode_fastlanes_1024;
-use super::fastlanes::eval_fastlanes_1024_cmp_bitmap;
-use super::fastlanes::fastlanes_packed_len;
-use super::fastlanes::pack_fastlanes_1024;
-use super::fastlanes::unpack_fastlanes_1024_selected;
-use super::int_like::IntLikeFill;
-use super::int_like::IntLikeKind;
 use crate::IoError;
+use crate::paged::bitpack::bit_width_u64;
+use crate::paged::bitpack::low_bits_mask;
+use crate::paged::bitpack::pack_u64_lanes;
+use crate::paged::bitpack::read_packed_bits;
+use crate::paged::fastlanes::FlCmp;
+use crate::paged::fastlanes::FlPredicate;
+use crate::paged::fastlanes::PackedLanes;
+use crate::paged::fastlanes::decode_fastlanes_1024;
+use crate::paged::fastlanes::eval_fastlanes_1024_cmp_bitmap;
+use crate::paged::fastlanes::fastlanes_packed_len;
+use crate::paged::fastlanes::pack_fastlanes_1024;
+use crate::paged::fastlanes::unpack_fastlanes_1024_selected;
+use crate::paged::int_like::IntLikeFill;
+use crate::paged::int_like::IntLikeKind;
 
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;
@@ -205,11 +205,11 @@ impl<'a> PforPage<'a> {
         Ok(page)
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.lanes.len()
     }
 
-    pub(super) fn encoded_byte_len(&self) -> usize {
+    pub(crate) fn encoded_byte_len(&self) -> usize {
         PFOR_HEADER_BYTES
             + self.lanes.byte_len()
             + exception_bytes(self.exc_count, usize::from(self.exc_bw))
@@ -259,7 +259,7 @@ impl<'a> PforPage<'a> {
 }
 
 /// Every row of a page: lanes decode straight into the output, then exceptions scatter.
-pub(super) struct PforRows<'a>(pub(super) PforPage<'a>);
+pub(crate) struct PforRows<'a>(pub(crate) PforPage<'a>);
 
 impl IntLikeFill for PforRows<'_> {
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError> {

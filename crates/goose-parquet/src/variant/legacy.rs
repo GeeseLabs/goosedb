@@ -22,7 +22,7 @@ use parquet::file::reader::RowGroupReader;
 
 /// The Arrow structural decoder uses a wrapping INT96-to-nanos conversion. Validate
 /// the selected physical values before reading them through that decoder.
-pub(super) fn validate_selected(
+pub(crate) fn validate_selected(
     row_group: &dyn RowGroupReader,
     schema: &SchemaRef,
     leaves: &[usize],

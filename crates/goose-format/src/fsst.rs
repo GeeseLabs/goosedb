@@ -29,11 +29,11 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
-use super::paged::PageDecodeScratch;
-use super::paged::bit_width_u64;
-use super::paged::pack_u64_lanes;
-use super::paged::unpack_u64_lanes;
 use crate::IoError;
+use crate::paged::PageDecodeScratch;
+use crate::paged::bit_width_u64;
+use crate::paged::pack_u64_lanes;
+use crate::paged::unpack_u64_lanes;
 
 const ESCAPE_CODE: u8 = 255;
 const MAX_SYMS: usize = 255;

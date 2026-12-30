@@ -32,40 +32,6 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
-use super::PAGE_ROWS;
-use super::PageEncoding;
-use super::alp::decode_alp_f32_selected;
-use super::alp::decode_alp_f32_to_buffer;
-use super::alp::decode_alp_f64_selected;
-use super::alp::decode_alp_f64_to_buffer;
-use super::bitpack::PageDecompressor;
-use super::bitpack::StripeDecomp;
-use super::bitpack::bitmap_from_le_bytes;
-use super::bitpack::decode_null_header;
-use super::bitpack::decode_null_header_selected;
-use super::bitpack::low_bits_mask;
-use super::bitpack::read_packed_bits;
-use super::bitpack::read_varint_u32;
-use super::bitpack::unpack_bits_with;
-use super::bitpack::unpack_u64_lanes;
-use super::bitpack::unpack_u64_selected;
-use super::bitpack::zigzag_decode;
-use super::decode_bytes::SharedDict;
-use super::decode_bytes::decode_dict_codes;
-use super::decode_bytes::decode_dict_codes_selected;
-use super::decode_bytes::decode_plain_bytes_owned;
-use super::decode_bytes::decode_plain_bytes_selected_to_vector;
-use super::decode_bytes::decode_plain_bytes_to_vector;
-use super::decode_bytes::materialize_dict_vector;
-use super::decode_bytes::select_dict_codes;
-use super::index::PageEntry;
-use super::index::SubBlockEntry;
-use super::int_like::IntLikeFill;
-use super::int_like::IntLikeKind;
-use super::pfor::decode_pfor_selected;
-use super::pfor::decode_pfor_to_vector;
-use super::pfor::eval_pfor_predicates;
-use super::pfor::pfor_supports_predicate;
 use crate::IoError;
 use crate::fsst::FsstPageRef;
 use crate::fsst::FsstTable;
@@ -75,9 +41,43 @@ use crate::fsst::eval_fsst_eq_page;
 use crate::fsst::eval_fsst_like_page;
 use crate::fsst::eval_fsst_prefix_page;
 use crate::fsst::literal_like_prefix;
+use crate::paged::PAGE_ROWS;
+use crate::paged::PageEncoding;
+use crate::paged::alp::decode_alp_f32_selected;
+use crate::paged::alp::decode_alp_f32_to_buffer;
+use crate::paged::alp::decode_alp_f64_selected;
+use crate::paged::alp::decode_alp_f64_to_buffer;
+use crate::paged::bitpack::PageDecompressor;
+use crate::paged::bitpack::StripeDecomp;
+use crate::paged::bitpack::bitmap_from_le_bytes;
+use crate::paged::bitpack::decode_null_header;
+use crate::paged::bitpack::decode_null_header_selected;
+use crate::paged::bitpack::low_bits_mask;
+use crate::paged::bitpack::read_packed_bits;
+use crate::paged::bitpack::read_varint_u32;
+use crate::paged::bitpack::unpack_bits_with;
+use crate::paged::bitpack::unpack_u64_lanes;
+use crate::paged::bitpack::unpack_u64_selected;
+use crate::paged::bitpack::zigzag_decode;
+use crate::paged::decode_bytes::SharedDict;
+use crate::paged::decode_bytes::decode_dict_codes;
+use crate::paged::decode_bytes::decode_dict_codes_selected;
+use crate::paged::decode_bytes::decode_plain_bytes_owned;
+use crate::paged::decode_bytes::decode_plain_bytes_selected_to_vector;
+use crate::paged::decode_bytes::decode_plain_bytes_to_vector;
+use crate::paged::decode_bytes::materialize_dict_vector;
+use crate::paged::decode_bytes::select_dict_codes;
+use crate::paged::index::PageEntry;
+use crate::paged::index::SubBlockEntry;
+use crate::paged::int_like::IntLikeFill;
+use crate::paged::int_like::IntLikeKind;
+use crate::paged::pfor::decode_pfor_selected;
+use crate::paged::pfor::decode_pfor_to_vector;
+use crate::paged::pfor::eval_pfor_predicates;
+use crate::paged::pfor::pfor_supports_predicate;
 use crate::skip_index::predicates_reject_nulls;
 
-pub(super) fn check_packed_bytes(
+pub(crate) fn check_packed_bytes(
     body_len: usize,
     header_len: usize,
     count: usize,
@@ -100,7 +100,7 @@ pub(super) fn check_packed_bytes(
 
 /// Splits a `ForBitPack` body into `(min_v, bw, packed deltas)` after checking that the deltas
 /// of `num_rows` rows are present.
-pub(super) fn for_bitpack_header(
+pub(crate) fn for_bitpack_header(
     body: &[u8],
     num_rows: usize,
 ) -> Result<(i64, u8, &[u8]), IoError> {
@@ -118,11 +118,11 @@ pub(super) fn for_bitpack_header(
 
 /// `ForBitPack` values `min_v + delta` of every row, or only of `rows`, decoded straight into
 /// the output buffer.
-pub(super) struct ForBitPackValues<'a> {
-    pub(super) min_v: i64,
-    pub(super) bw: u8,
-    pub(super) packed: &'a [u8],
-    pub(super) rows: Option<&'a [u32]>,
+pub(crate) struct ForBitPackValues<'a> {
+    pub(crate) min_v: i64,
+    pub(crate) bw: u8,
+    pub(crate) packed: &'a [u8],
+    pub(crate) rows: Option<&'a [u32]>,
 }
 
 impl IntLikeFill for ForBitPackValues<'_> {
@@ -764,7 +764,7 @@ fn decode_page_inner(
 ) -> Result<Vector, IoError> {
     let encoding = entry.encoding();
     if encoding == PageEncoding::VariantShredded {
-        return super::variant::decode(raw, entry, ctx.field, active_rows, scratch);
+        return crate::paged::variant::decode(raw, entry, ctx.field, active_rows, scratch);
     }
     let num_rows = entry.num_rows as usize;
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);

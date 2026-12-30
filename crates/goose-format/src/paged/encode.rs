@@ -33,28 +33,6 @@ use goose_vector::GooseFrame;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::MAX_DICT_CARD;
-use super::PageCodec;
-use super::PageEncoding;
-use super::PagedColumnMeta;
-use super::alp::try_encode_alp_f32_body;
-use super::alp::try_encode_alp_f64_body;
-use super::bitpack::bit_width_u64;
-use super::bitpack::compress_page;
-use super::bitpack::encode_null_header;
-use super::encode_bytes::encode_dict_codes_body;
-use super::encode_bytes::write_bytes_column;
-use super::fastlanes::FL_BLOCK;
-use super::index::PageEntry;
-use super::index::PageIndex;
-use super::index::PageLayout;
-use super::index::PageMinMax;
-use super::int_like::IntLikeKind;
-use super::int_like::encode_i64_delta_body;
-use super::int_like::encode_i64_for_body;
-use super::int_like::encode_i64_rle_body;
-use super::int_like::encode_u64_for_body;
-use super::pfor::encode_pfor_body;
 use crate::IoError;
 use crate::catalog::EncoderProfile;
 use crate::encoding::CodecChoice;
@@ -64,6 +42,28 @@ use crate::encoding::EncodingChoice;
 use crate::encoding::fixed_bytes;
 use crate::encoding::lane_payload;
 use crate::io_error;
+use crate::paged::MAX_DICT_CARD;
+use crate::paged::PageCodec;
+use crate::paged::PageEncoding;
+use crate::paged::PagedColumnMeta;
+use crate::paged::alp::try_encode_alp_f32_body;
+use crate::paged::alp::try_encode_alp_f64_body;
+use crate::paged::bitpack::bit_width_u64;
+use crate::paged::bitpack::compress_page;
+use crate::paged::bitpack::encode_null_header;
+use crate::paged::encode_bytes::encode_dict_codes_body;
+use crate::paged::encode_bytes::write_bytes_column;
+use crate::paged::fastlanes::FL_BLOCK;
+use crate::paged::index::PageEntry;
+use crate::paged::index::PageIndex;
+use crate::paged::index::PageLayout;
+use crate::paged::index::PageMinMax;
+use crate::paged::int_like::IntLikeKind;
+use crate::paged::int_like::encode_i64_delta_body;
+use crate::paged::int_like::encode_i64_for_body;
+use crate::paged::int_like::encode_i64_rle_body;
+use crate::paged::int_like::encode_u64_for_body;
+use crate::paged::pfor::encode_pfor_body;
 use crate::schema::PhysicalType;
 use crate::schema::TableHll;
 use crate::schema::micros_to_nanos;
@@ -92,13 +92,13 @@ pub(crate) fn write_block_span(
 }
 
 /// Uncompressed page payload plus per-page metadata handed to [`PageSink::push`] and
-/// [`super::zstd_dict::ZstdDictPageCompressor::push_page`].
-pub(super) struct PagePayload<'a> {
-    pub(super) raw: &'a [u8],
-    pub(super) encoding: PageEncoding,
-    pub(super) num_rows: usize,
-    pub(super) null_count: u32,
-    pub(super) min_max: PageMinMax,
+/// [`crate::paged::zstd_dict::ZstdDictPageCompressor::push_page`].
+pub(crate) struct PagePayload<'a> {
+    pub(crate) raw: &'a [u8],
+    pub(crate) encoding: PageEncoding,
+    pub(crate) num_rows: usize,
+    pub(crate) null_count: u32,
+    pub(crate) min_max: PageMinMax,
 }
 
 /// Appends the compressed, checksummed pages of one column chunk and builds its `PGI1` index.
@@ -172,7 +172,7 @@ impl PageSink {
 
     /// Compresses `payload.raw` with `codec`, keeping it uncompressed when compression does not
     /// shrink it, and appends it as one page.
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         out: &mut impl Write,
         payload: PagePayload<'_>,
@@ -1338,7 +1338,7 @@ fn write_frame_paged_column(
         let candidate;
         if field.data_type == DataType::Variant
             && encoding_choice == EncodingChoice::Auto
-            && let Some(bytes) = super::variant::encode(&row.columns[0], field)?
+            && let Some(bytes) = crate::paged::variant::encode(&row.columns[0], field)?
         {
             candidate = bytes;
             let shredded = sink.compress(&candidate, PageEncoding::VariantShredded, page_codec)?;

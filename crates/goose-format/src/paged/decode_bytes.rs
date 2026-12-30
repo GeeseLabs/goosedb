@@ -32,19 +32,19 @@ use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
-use super::DICT_ENTRIES_ZSTD;
-use super::MAX_DICT_CARD;
-use super::MAX_ZSTD_DICT_ENTRY_BYTES;
-use super::MAX_ZSTD_WINDOW_LOG;
-use super::bitpack::decode_null_header;
-use super::bitpack::low_bits_mask;
-use super::bitpack::read_packed_bits;
-use super::bitpack::unpack_bits_with;
-use super::bitpack::unpack_u64_lanes;
-use super::bitpack::unpack_u64_selected;
-use super::decode::PageDecodeScratch;
-use super::int_like::IntLikeKind;
 use crate::IoError;
+use crate::paged::DICT_ENTRIES_ZSTD;
+use crate::paged::MAX_DICT_CARD;
+use crate::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
+use crate::paged::MAX_ZSTD_WINDOW_LOG;
+use crate::paged::bitpack::decode_null_header;
+use crate::paged::bitpack::low_bits_mask;
+use crate::paged::bitpack::read_packed_bits;
+use crate::paged::bitpack::unpack_bits_with;
+use crate::paged::bitpack::unpack_u64_lanes;
+use crate::paged::bitpack::unpack_u64_selected;
+use crate::paged::decode::PageDecodeScratch;
+use crate::paged::int_like::IntLikeKind;
 
 fn read_dict_entries(
     body: &[u8],
@@ -645,7 +645,7 @@ fn build_plain_byte_views<V: Copy + Default + From<StringView> + Send + Sync + '
     ))
 }
 
-pub(super) fn decode_plain_bytes_to_vector(
+pub(crate) fn decode_plain_bytes_to_vector(
     body: &[u8],
     num_rows: usize,
     nulls: Option<Bitmap>,
@@ -829,7 +829,7 @@ fn build_plain_byte_views_selected<V: Copy + Default + From<StringView> + Send +
 
 /// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and
 /// materialization of inactive rows, packing only surviving out-of-line bytes into a compact slab.
-pub(super) fn decode_plain_bytes_selected_to_vector(
+pub(crate) fn decode_plain_bytes_selected_to_vector(
     body: &[u8],
     num_rows: usize,
     nulls: Option<Bitmap>,
@@ -931,7 +931,7 @@ impl SharedDict {
 
 /// Decodes an uncompressed Goose page directly into a `goose_vector::Vector`. `narrow` emits a
 /// decimal dictionary, whose entries are stored as `i64`, as `Int64` coefficients.
-pub(super) fn materialize_dict_vector(
+pub(crate) fn materialize_dict_vector(
     dict: &SharedDict,
     indices: AlignedBuffer<u32>,
     nulls: Option<Bitmap>,

@@ -45,7 +45,7 @@ pub struct StructFilter {
 }
 
 impl StructFilter {
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         batch: &RowVector,
         position: usize,

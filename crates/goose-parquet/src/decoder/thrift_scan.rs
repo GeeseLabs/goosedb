@@ -18,8 +18,8 @@ use goose_vector::IoError;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 
-use super::plain::ParsedDataPage;
-use super::rle_bitpack::decode_def_levels_1;
+use crate::decoder::plain::ParsedDataPage;
+use crate::decoder::rle_bitpack::decode_def_levels_1;
 
 #[derive(Clone, Copy, Debug)]
 pub enum RawPageKind {
@@ -682,7 +682,7 @@ pub fn decompress_raw_page<'a>(
     v2_prefix: usize,
     dst_buf: &'a mut Vec<u8>,
 ) -> exn::Result<&'a [u8], IoError> {
-    if uncompressed_size > super::MAX_NATIVE_PAGE_BYTES {
+    if uncompressed_size > crate::decoder::MAX_NATIVE_PAGE_BYTES {
         exn::bail!(IoError::data_corruption(
             "Parquet page exceeds the decoded size limit"
         ));
@@ -757,7 +757,7 @@ pub fn decompress_raw_page<'a>(
         }
         match zstd::zstd_safe::get_frame_content_size(body) {
             Ok(Some(frame_size)) => {
-                if frame_size > super::MAX_NATIVE_PAGE_BYTES as u64
+                if frame_size > crate::decoder::MAX_NATIVE_PAGE_BYTES as u64
                     || frame_size as usize != body_uncomp
                 {
                     return Err(exn::Exn::new(IoError::data_corruption(format!(

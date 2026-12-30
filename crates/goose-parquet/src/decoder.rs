@@ -43,17 +43,17 @@ mod internal_types {
 
     impl PageSlice<'_> {
         #[inline(always)]
-        pub(in crate::decoder) fn base_morsel_row(self) -> u32 {
+        pub(crate) fn base_morsel_row(self) -> u32 {
             (self.ov_start - self.morsel_start) as u32
         }
 
         #[inline(always)]
-        pub(in crate::decoder) fn end_morsel_row(self) -> u32 {
+        pub(crate) fn end_morsel_row(self) -> u32 {
             (self.ov_end - self.morsel_start) as u32
         }
 
         #[inline(always)]
-        pub(in crate::decoder) fn physical_row(self, morsel_row: u32) -> usize {
+        pub(crate) fn physical_row(self, morsel_row: u32) -> usize {
             (self.morsel_start + morsel_row as usize) - self.page_row_base
         }
     }
@@ -69,109 +69,109 @@ mod internal_types {
 
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
-    pub const MAX_NATIVE_PAGE_BYTES: usize = super::MAX_NATIVE_PAGE_BYTES;
-    pub use super::MorselWindow;
-    pub use super::column_filter::filter_column_morsel;
-    pub use super::gather::gather_payload_column;
-    pub use super::internal_types::PageSlice;
-    pub use super::internal_types::RleStream;
-    pub use super::rle_bitpack::decode_rle_hybrid_u32;
+    pub const MAX_NATIVE_PAGE_BYTES: usize = crate::decoder::MAX_NATIVE_PAGE_BYTES;
+    pub use crate::decoder::MorselWindow;
+    pub use crate::decoder::column_filter::filter_column_morsel;
+    pub use crate::decoder::gather::gather_payload_column;
+    pub use crate::decoder::internal_types::PageSlice;
+    pub use crate::decoder::internal_types::RleStream;
+    pub use crate::decoder::rle_bitpack::decode_rle_hybrid_u32;
 
     pub mod compiled_pred {
-        pub use super::super::compiled_pred::CompiledFloat;
-        pub use super::super::compiled_pred::CompiledI32;
-        pub use super::super::compiled_pred::CompiledI64;
-        pub use super::super::compiled_pred::CompiledInt;
-        pub use super::super::compiled_pred::CompiledIntKey;
-        pub use super::super::compiled_pred::CompiledPreds;
-        pub use super::super::compiled_pred::FloatAtom;
-        pub use super::super::compiled_pred::IntAtom;
-        pub use super::super::compiled_pred::dict_word_is_set;
-        pub use super::super::compiled_pred::eval_compiled_on_raw_dict;
+        pub use crate::decoder::compiled_pred::CompiledFloat;
+        pub use crate::decoder::compiled_pred::CompiledI32;
+        pub use crate::decoder::compiled_pred::CompiledI64;
+        pub use crate::decoder::compiled_pred::CompiledInt;
+        pub use crate::decoder::compiled_pred::CompiledIntKey;
+        pub use crate::decoder::compiled_pred::CompiledPreds;
+        pub use crate::decoder::compiled_pred::FloatAtom;
+        pub use crate::decoder::compiled_pred::IntAtom;
+        pub use crate::decoder::compiled_pred::dict_word_is_set;
+        pub use crate::decoder::compiled_pred::eval_compiled_on_raw_dict;
     }
 
     pub mod decimal {
-        pub use super::super::decimal::Coefficient;
-        pub use super::super::decimal::decode;
-        pub use super::super::decimal::dense_integer;
-        pub use super::super::decimal::gather_nullable_integer;
-        pub use super::super::decimal::gather_selected_integer;
-        pub use super::super::decimal::project_coefficients;
-        pub use super::super::decimal::widen_cached;
+        pub use crate::decoder::decimal::Coefficient;
+        pub use crate::decoder::decimal::decode;
+        pub use crate::decoder::decimal::dense_integer;
+        pub use crate::decoder::decimal::gather_nullable_integer;
+        pub use crate::decoder::decimal::gather_selected_integer;
+        pub use crate::decoder::decimal::project_coefficients;
+        pub use crate::decoder::decimal::widen_cached;
     }
 
     pub mod dictionary_bytes {
-        pub use super::super::dictionary_bytes::eval_plain_bytes;
-        pub use super::super::dictionary_bytes::payload_offsets;
+        pub use crate::decoder::dictionary_bytes::eval_plain_bytes;
+        pub use crate::decoder::dictionary_bytes::payload_offsets;
     }
 
     pub mod filter {
-        pub use super::super::filter_dict::filter_rle_active_with;
-        pub use super::super::filter_dict::filter_rle_all_pass;
-        pub use super::super::filter_dict::filter_rle_dict_dense;
-        pub use super::super::filter_dict::filter_rle_nullable_with;
-        pub use super::super::filter_dict::restore_packed_positions;
-        pub use super::super::filter_plain::filter_plain_page_in_place;
+        pub use crate::decoder::filter_dict::filter_rle_active_with;
+        pub use crate::decoder::filter_dict::filter_rle_all_pass;
+        pub use crate::decoder::filter_dict::filter_rle_dict_dense;
+        pub use crate::decoder::filter_dict::filter_rle_nullable_with;
+        pub use crate::decoder::filter_dict::restore_packed_positions;
+        pub use crate::decoder::filter_plain::filter_plain_page_in_place;
     }
 
     pub mod gather {
-        pub use super::super::gather_kernels::RawDecimalDict;
-        pub use super::super::gather_kernels::gather_rle_raw_decimal_page;
-        pub use super::super::gather_kernels::gather_rle_raw_dict_dense;
-        pub use super::super::sink::DecimalSink;
+        pub use crate::decoder::gather_kernels::RawDecimalDict;
+        pub use crate::decoder::gather_kernels::gather_rle_raw_decimal_page;
+        pub use crate::decoder::gather_kernels::gather_rle_raw_dict_dense;
+        pub use crate::decoder::sink::DecimalSink;
     }
 
     pub mod page_cursor {
-        pub use super::super::page_cursor::ChunkPageCursor;
-        pub use super::super::page_cursor::DataPageWindow;
-        pub use super::super::page_cursor::DictBytes;
-        pub use super::super::page_cursor::DictMode;
-        pub use super::super::page_cursor::DictionaryValues;
-        pub use super::super::page_cursor::PageStep;
-        pub use super::super::page_cursor::PendingDict;
-        pub use super::super::page_cursor::decode_plain_or_rle_page;
+        pub use crate::decoder::page_cursor::ChunkPageCursor;
+        pub use crate::decoder::page_cursor::DataPageWindow;
+        pub use crate::decoder::page_cursor::DictBytes;
+        pub use crate::decoder::page_cursor::DictMode;
+        pub use crate::decoder::page_cursor::DictionaryValues;
+        pub use crate::decoder::page_cursor::PageStep;
+        pub use crate::decoder::page_cursor::PendingDict;
+        pub use crate::decoder::page_cursor::decode_plain_or_rle_page;
     }
 
     pub mod rle_bitpack {
-        pub use super::super::plain::ParsedDataPage;
-        pub use super::super::plain::attach_nulls_if_any;
-        pub use super::super::plain::decode_plain_values;
-        pub use super::super::plain::dense_text_page;
-        pub use super::super::plain::expand_plain_with_nulls;
-        pub use super::super::plain::gather_plain_utf8;
-        pub use super::super::rle_bitpack::IdBlock;
-        pub use super::super::rle_bitpack::append_dense_dict_ids;
-        pub use super::super::rle_bitpack::check_dict_id;
-        pub use super::super::rle_bitpack::decode_def_levels_1;
-        pub use super::super::rle_bitpack::decode_dict_ids;
-        pub use super::super::rle_bitpack::decode_rle_bool_values;
-        pub use super::super::rle_bitpack::decode_rle_hybrid_u32;
-        pub use super::super::rle_bitpack::unpack8_const;
-        pub use super::super::rle_bitpack::unpack32_full;
-        pub use super::super::rle_bitpack::visit_dict_range;
-        pub use super::super::rle_bitpack::visit_rle_sparse;
+        pub use crate::decoder::plain::ParsedDataPage;
+        pub use crate::decoder::plain::attach_nulls_if_any;
+        pub use crate::decoder::plain::decode_plain_values;
+        pub use crate::decoder::plain::dense_text_page;
+        pub use crate::decoder::plain::expand_plain_with_nulls;
+        pub use crate::decoder::plain::gather_plain_utf8;
+        pub use crate::decoder::rle_bitpack::IdBlock;
+        pub use crate::decoder::rle_bitpack::append_dense_dict_ids;
+        pub use crate::decoder::rle_bitpack::check_dict_id;
+        pub use crate::decoder::rle_bitpack::decode_def_levels_1;
+        pub use crate::decoder::rle_bitpack::decode_dict_ids;
+        pub use crate::decoder::rle_bitpack::decode_rle_bool_values;
+        pub use crate::decoder::rle_bitpack::decode_rle_hybrid_u32;
+        pub use crate::decoder::rle_bitpack::unpack8_const;
+        pub use crate::decoder::rle_bitpack::unpack32_full;
+        pub use crate::decoder::rle_bitpack::visit_dict_range;
+        pub use crate::decoder::rle_bitpack::visit_rle_sparse;
     }
 
     pub mod sink {
-        pub use super::super::sink::BufferedSink;
-        pub use super::super::sink::DecimalSink;
-        pub use super::super::sink::FixedLe;
-        pub use super::super::sink::TypedSink;
+        pub use crate::decoder::sink::BufferedSink;
+        pub use crate::decoder::sink::DecimalSink;
+        pub use crate::decoder::sink::FixedLe;
+        pub use crate::decoder::sink::TypedSink;
     }
 
     pub mod thrift_scan {
-        pub use super::super::thrift_scan::FastPageError;
-        pub use super::super::thrift_scan::FastPageScanner;
-        pub use super::super::thrift_scan::RawPage;
-        pub use super::super::thrift_scan::RawPageKind;
-        pub use super::super::thrift_scan::crc32_ieee;
-        pub use super::super::thrift_scan::decompress_raw_page;
-        pub use super::super::thrift_scan::parse_raw_data_page;
-        pub use super::super::thrift_scan::read_snappy_len;
-        pub use super::super::thrift_scan::read_thrift_field_header;
-        pub use super::super::thrift_scan::read_thrift_i32;
-        pub use super::super::thrift_scan::skip_thrift_value;
-        pub use super::super::thrift_scan::snappy_decompress_into;
+        pub use crate::decoder::thrift_scan::FastPageError;
+        pub use crate::decoder::thrift_scan::FastPageScanner;
+        pub use crate::decoder::thrift_scan::RawPage;
+        pub use crate::decoder::thrift_scan::RawPageKind;
+        pub use crate::decoder::thrift_scan::crc32_ieee;
+        pub use crate::decoder::thrift_scan::decompress_raw_page;
+        pub use crate::decoder::thrift_scan::parse_raw_data_page;
+        pub use crate::decoder::thrift_scan::read_snappy_len;
+        pub use crate::decoder::thrift_scan::read_thrift_field_header;
+        pub use crate::decoder::thrift_scan::read_thrift_i32;
+        pub use crate::decoder::thrift_scan::skip_thrift_value;
+        pub use crate::decoder::thrift_scan::snappy_decompress_into;
     }
 }
 

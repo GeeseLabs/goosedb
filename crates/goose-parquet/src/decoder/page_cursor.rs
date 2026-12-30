@@ -23,20 +23,20 @@ use parquet::basic::Encoding;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
-use super::PageSlice;
-use super::fixed_elem_size;
-use super::plain::ParsedDataPage;
-use super::plain::decode_plain_values;
-use super::plain::expand_plain_with_nulls;
-use super::plain::gather_plain_utf8;
-use super::rle_bitpack::decode_rle_bool_values;
-use super::sink::TypedSink;
-use super::thrift_scan::FastPageError;
-use super::thrift_scan::FastPageScanner;
-use super::thrift_scan::RawPage;
-use super::thrift_scan::RawPageKind;
-use super::thrift_scan::parse_raw_data_page;
 use crate::ColumnChunkSlice;
+use crate::decoder::PageSlice;
+use crate::decoder::fixed_elem_size;
+use crate::decoder::plain::ParsedDataPage;
+use crate::decoder::plain::decode_plain_values;
+use crate::decoder::plain::expand_plain_with_nulls;
+use crate::decoder::plain::gather_plain_utf8;
+use crate::decoder::rle_bitpack::decode_rle_bool_values;
+use crate::decoder::sink::TypedSink;
+use crate::decoder::thrift_scan::FastPageError;
+use crate::decoder::thrift_scan::FastPageScanner;
+use crate::decoder::thrift_scan::RawPage;
+use crate::decoder::thrift_scan::RawPageKind;
+use crate::decoder::thrift_scan::parse_raw_data_page;
 
 pub enum DictBytes<'a> {
     Chunk(&'a [u8]),
@@ -45,7 +45,7 @@ pub enum DictBytes<'a> {
 
 impl<'a> DictBytes<'a> {
     #[inline(always)]
-    pub(super) fn as_slice<'b>(&'b self, scratch_dict_buf: &'b [u8]) -> &'b [u8]
+    pub(crate) fn as_slice<'b>(&'b self, scratch_dict_buf: &'b [u8]) -> &'b [u8]
     where
         'a: 'b,
     {
@@ -62,7 +62,7 @@ pub struct PendingDict<'a> {
     pub num_values: usize,
 }
 
-pub(super) enum FilterDictState<'a> {
+pub(crate) enum FilterDictState<'a> {
     None,
     /// Zero-copy fixed-width dictionary bytes
     /// (`Int32`/`Date32`/`Int64`/`TimestampMicros`/`Float32`/`Float64`) backed by either the
@@ -143,7 +143,7 @@ impl DictionaryValues<'_> {
     }
 }
 
-pub(super) enum GatherDictState<'a> {
+pub(crate) enum GatherDictState<'a> {
     None,
     RawFixed(DictBytes<'a>),
     RawDecimalInt {
@@ -155,7 +155,7 @@ pub(super) enum GatherDictState<'a> {
     Decoded(DictionaryValues<'a>, usize),
 }
 
-pub(super) fn load_column_chunk_slice<F>(
+pub(crate) fn load_column_chunk_slice<F>(
     col_meta: &ColumnChunkMetaData,
     load_chunk: F,
 ) -> exn::Result<ColumnChunkSlice, IoError>
@@ -169,7 +169,7 @@ where
 }
 
 #[inline]
-pub(super) fn slice_page_active(
+pub(crate) fn slice_page_active(
     active: &[u32],
     ov_start: usize,
     ov_end: usize,
@@ -198,7 +198,7 @@ impl<'a> DataPageWindow<'a> {
     /// Collapse an active slice that covers every row of this page overlap so callers can take
     /// their dense decoder fast path.
     #[inline]
-    pub(super) fn non_dense_active(&self, morsel_start: usize) -> Option<&'a [u32]> {
+    pub(crate) fn non_dense_active(&self, morsel_start: usize) -> Option<&'a [u32]> {
         let lo = (self.ov_start - morsel_start) as u32;
         let hi = (self.ov_end - morsel_start) as u32;
         self.active
@@ -206,7 +206,7 @@ impl<'a> DataPageWindow<'a> {
     }
 
     #[inline]
-    pub(super) fn page_slice(
+    pub(crate) fn page_slice(
         &self,
         morsel_start: usize,
         active: Option<&'a [u32]>,
@@ -222,7 +222,7 @@ impl<'a> DataPageWindow<'a> {
         }
     }
 
-    pub(super) fn parse<'b>(
+    pub(crate) fn parse<'b>(
         &self,
         page_bytes: &'b [u8],
         max_def: i16,
@@ -310,17 +310,17 @@ impl<'a> ChunkPageCursor<'a> {
     }
 
     #[inline]
-    pub(super) fn compression(&self) -> Compression {
+    pub(crate) fn compression(&self) -> Compression {
         self.compression
     }
 
     #[inline]
-    pub(super) fn page_row_base(&self) -> usize {
+    pub(crate) fn page_row_base(&self) -> usize {
         self.page_row_base
     }
 
     #[inline]
-    pub(super) fn has_indexed_rows(&self) -> bool {
+    pub(crate) fn has_indexed_rows(&self) -> bool {
         self.indexed_rows.is_some()
     }
 
@@ -431,7 +431,7 @@ impl<'a> ChunkPageCursor<'a> {
     }
 }
 
-pub(super) fn validate_raw_fixed_dict<'a>(
+pub(crate) fn validate_raw_fixed_dict<'a>(
     compressed: &'a [u8],
     dict_slice: &[u8],
     num_values: usize,
@@ -454,7 +454,7 @@ pub(super) fn validate_raw_fixed_dict<'a>(
     })
 }
 
-pub(super) fn check_plain_fixed_len(
+pub(crate) fn check_plain_fixed_len(
     values_buf: &[u8],
     non_null_count: usize,
     dt: &DataType,
@@ -479,7 +479,7 @@ pub fn decode_plain_or_rle_page(
     if parsed.encoding != Encoding::RLE
         && let Some(encoding) = crate::schema::scalar_encoding(col_meta.column_descr())?
     {
-        return super::plain::decode_converted_page(
+        return crate::decoder::plain::decode_converted_page(
             encoding,
             parsed.values_buf,
             parsed.non_null_count,
@@ -499,7 +499,7 @@ pub fn decode_plain_or_rle_page(
     }
 }
 
-pub(super) fn flush_typed_sink(
+pub(crate) fn flush_typed_sink(
     typed_sink: &mut Option<TypedSink>,
     plain_pieces: &mut Vec<Vector>,
     dt: &DataType,
@@ -511,7 +511,7 @@ pub(super) fn flush_typed_sink(
     }
 }
 
-pub(super) fn concat_pieces(
+pub(crate) fn concat_pieces(
     mut pieces: Vec<Vector>,
     dt: &DataType,
 ) -> exn::Result<Vector, IoError> {

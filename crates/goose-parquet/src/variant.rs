@@ -25,16 +25,16 @@ pub mod test_utils {
     use arrow_array::Array;
     use goose_vector::IoError;
 
-    pub use super::binary_variant::Dictionary;
-    pub use super::binary_variant::decode_value;
-    pub use super::nested_projection::StructFilter;
-    pub use super::nested_projection::StructFilters;
-    pub use super::nested_projection::project_leaves;
-    pub use super::nested_projection::static_filters;
+    pub use crate::variant::binary_variant::Dictionary;
+    pub use crate::variant::binary_variant::decode_value;
+    pub use crate::variant::nested_projection::StructFilter;
+    pub use crate::variant::nested_projection::StructFilters;
+    pub use crate::variant::nested_projection::project_leaves;
+    pub use crate::variant::nested_projection::static_filters;
 
     pub fn arrow_map_key_to_string(keys: &dyn Array, row: usize) -> exn::Result<String, IoError> {
         let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
-        super::arrow_convert::arrow_map_key_to_string(keys, row, None, &mut scratch)
+        crate::variant::arrow_convert::arrow_map_key_to_string(keys, row, None, &mut scratch)
     }
 }
 
@@ -94,7 +94,7 @@ pub enum Child {
 }
 
 impl Layout {
-    pub(super) fn element(&self) -> Option<&Self> {
+    pub(crate) fn element(&self) -> Option<&Self> {
         if let Self::Element(layout) = self {
             Some(layout)
         } else {

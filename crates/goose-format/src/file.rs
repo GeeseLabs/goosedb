@@ -610,7 +610,7 @@ impl GooseFileView {
         let ir_schema = Arc::new(schema.to_ir()?);
         let options =
             rkyv::deserialize::<WriteOptions, Error>(&archived.options).map_err(invalid_archive)?;
-        let metadata: BTreeMap<String, String> = archived
+        let metadata = archived
             .metadata
             .iter()
             .map(|v| (v.key.to_string(), v.value.to_string()))

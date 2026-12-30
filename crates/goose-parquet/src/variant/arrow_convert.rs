@@ -61,13 +61,13 @@ use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 use parquet::basic::LogicalType;
 
-use super::Child;
-use super::Layout;
-use super::binary_variant;
 use crate::schema::checked_timestamp_millis;
 use crate::schema::uuid_text;
+use crate::variant::Child;
+use crate::variant::Layout;
+use crate::variant::binary_variant;
 
-pub(super) fn record_batch_to_row_vector(
+pub(crate) fn record_batch_to_row_vector(
     rb: &RecordBatch,
     schema: &Arc<Schema>,
     legacy: &[Option<Vector>],
@@ -512,7 +512,7 @@ fn arrow_timestamp_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoErr
 
 /// Align physical annotations with the projected Arrow tree. In particular, an
 /// ordinary struct can have the same field names and storage as a VARIANT.
-pub(super) enum LogicalLayout {
+pub(crate) enum LogicalLayout {
     Uuid,
     Json,
     VariantMetadata,
@@ -522,7 +522,7 @@ pub(super) enum LogicalLayout {
 }
 
 impl LogicalLayout {
-    pub(super) fn project(
+    pub(crate) fn project(
         fields: &arrow_schema::Fields,
         leaves: &[Option<&LogicalType>],
     ) -> exn::Result<Vec<Option<Self>>, IoError> {
@@ -596,7 +596,7 @@ impl LogicalLayout {
         })
     }
 
-    pub(super) fn child(layout: Option<&Self>, index: usize) -> Option<&Self> {
+    pub(crate) fn child(layout: Option<&Self>, index: usize) -> Option<&Self> {
         match layout? {
             Self::Struct(children) | Self::Variant(children) => children.get(index)?.as_ref(),
             Self::Element(element) if index == 0 => Some(element.as_ref()),
@@ -605,7 +605,7 @@ impl LogicalLayout {
     }
 }
 
-pub(super) fn encode_arrow_row(
+pub(crate) fn encode_arrow_row(
     arr: &dyn Array,
     row: usize,
     vb: &mut VariantBuilder,
@@ -840,7 +840,7 @@ fn hex_key(bytes: &[u8], scratch: &mut EvalScratchGuard) -> exn::Result<String, 
     Ok(out)
 }
 
-pub(super) fn arrow_map_key_to_string(
+pub(crate) fn arrow_map_key_to_string(
     keys: &dyn Array,
     row: usize,
     uuid: Option<&LogicalLayout>,

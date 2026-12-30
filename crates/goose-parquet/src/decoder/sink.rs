@@ -126,7 +126,7 @@ impl<T: FixedLe> BufferedSink<T> {
         }
     }
 
-    pub(super) fn discard() -> Self {
+    pub(crate) fn discard() -> Self {
         Self {
             out: MutableBuffer::with_capacity(0),
             stage: [T::default(); 64],
@@ -136,7 +136,7 @@ impl<T: FixedLe> BufferedSink<T> {
     }
 
     #[inline(always)]
-    pub(super) fn push(&mut self, v: T) {
+    pub(crate) fn push(&mut self, v: T) {
         if self.discard {
             return;
         }
@@ -149,7 +149,7 @@ impl<T: FixedLe> BufferedSink<T> {
     }
 
     #[inline]
-    pub(super) fn extend_slice(&mut self, slice: &[T]) {
+    pub(crate) fn extend_slice(&mut self, slice: &[T]) {
         if self.discard {
             return;
         }
@@ -160,7 +160,7 @@ impl<T: FixedLe> BufferedSink<T> {
         self.out.extend_from_slice(slice);
     }
 
-    pub(super) fn extend_from_raw_le(&mut self, raw: &[u8], count: usize) {
+    pub(crate) fn extend_from_raw_le(&mut self, raw: &[u8], count: usize) {
         if count == 0 {
             return;
         }
@@ -196,7 +196,7 @@ pub enum TypedSink {
 }
 
 impl TypedSink {
-    pub(super) fn with_capacity(dt: &DataType, cap: usize) -> Option<Self> {
+    pub(crate) fn with_capacity(dt: &DataType, cap: usize) -> Option<Self> {
         match dt {
             DataType::Int32 | DataType::Date32 => Some(Self::I32(BufferedSink::with_capacity(cap))),
             DataType::Int64 | DataType::TimestampMicros => {
@@ -242,7 +242,7 @@ impl TypedSink {
         }
     }
 
-    pub(super) fn push_raw_dict_ids(&mut self, raw_buf: &[u8], ids: &[u32]) {
+    pub(crate) fn push_raw_dict_ids(&mut self, raw_buf: &[u8], ids: &[u32]) {
         match self {
             Self::I32(s) => {
                 for &id in ids {
@@ -298,7 +298,7 @@ impl DecimalSink {
     }
 
     #[inline(always)]
-    pub(super) fn push(&mut self, v: i128) {
+    pub(crate) fn push(&mut self, v: i128) {
         self.stage[self.stage_len] = v;
         self.stage_len += 1;
         if self.stage_len == 64 {
@@ -308,7 +308,7 @@ impl DecimalSink {
     }
 
     #[inline(always)]
-    pub(super) fn extend_slice(&mut self, slice: &[i128]) {
+    pub(crate) fn extend_slice(&mut self, slice: &[i128]) {
         if self.stage_len > 0 {
             self.out.extend_from_slice(&self.stage[..self.stage_len]);
             self.stage_len = 0;
@@ -338,7 +338,7 @@ impl DecimalSink {
     }
 }
 
-pub(super) fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
+pub(crate) fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
     if let Some(s) = sink.take()
         && !s.is_empty()
     {

@@ -26,7 +26,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::runtime_filter::BloomFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 
-use super::EarlyPredicate;
+use crate::decoder::EarlyPredicate;
 
 enum BytePredicate<'a> {
     Compare(BinaryOp, &'a [u8]),
@@ -115,7 +115,7 @@ fn visit_bytes(
 ) -> exn::Result<(), IoError> {
     let mut pos = 0;
     for _ in 0..values {
-        let (start, end) = super::plain::next_plain_byte_array_range(
+        let (start, end) = crate::decoder::plain::next_plain_byte_array_range(
             bytes,
             &mut pos,
             "Truncated Parquet dictionary length",
@@ -132,7 +132,13 @@ fn checked_text<'a>(
     start: usize,
     end: usize,
 ) -> exn::Result<&'a str, IoError> {
-    super::plain::checked_plain_utf8(page, bytes, start, end, "Invalid Parquet dictionary UTF-8")
+    crate::decoder::plain::checked_plain_utf8(
+        page,
+        bytes,
+        start,
+        end,
+        "Invalid Parquet dictionary UTF-8",
+    )
 }
 
 /// Each end offset needs one word under the native page-size limit. The next value
