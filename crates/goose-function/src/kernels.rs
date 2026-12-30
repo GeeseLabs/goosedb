@@ -395,7 +395,11 @@ pub(crate) fn eval_string_upper_lower_with_active(
     Ok(Vector::Flat(builder.finish()))
 }
 
-fn char_count(bytes: &[u8]) -> usize {
+/// Counts Unicode scalar values in valid UTF-8 bytes.
+///
+/// Callers must pass valid UTF-8; the fast path counts bytes directly for ASCII and otherwise
+/// counts non-continuation bytes.
+pub fn char_count(bytes: &[u8]) -> usize {
     if bytes.is_ascii() {
         bytes.len()
     } else {

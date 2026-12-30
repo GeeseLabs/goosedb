@@ -27,6 +27,7 @@
 //! ```
 
 use exn::Result;
+use goose_function::char_count;
 use goose_ir::LengthKind;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
@@ -338,15 +339,6 @@ fn encode_lens(lens: &[u32], min_l: u32, max_l: u32, out: &mut Vec<u8>) {
     if bw > 0 {
         let deltas: Vec<u64> = lens.iter().map(|&l| u64::from(l - min_l)).collect();
         pack_u64_lanes(&deltas, bw, out);
-    }
-}
-
-/// Counts Unicode scalar values in valid UTF-8 bytes; matches `goose_function::kernels::char_count`.
-fn char_count(bytes: &[u8]) -> usize {
-    if bytes.is_ascii() {
-        bytes.len()
-    } else {
-        bytes.iter().filter(|b| *b & 0xC0 != 0x80).count()
     }
 }
 

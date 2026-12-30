@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_function::char_count;
 use goose_ir::DataType;
 use goose_ir::LengthKind;
 use goose_ir::ScalarValue;
@@ -559,14 +560,6 @@ impl GooseMorselCursor {
             offset: self.b_size,
         };
         Ok(MorselPoll::Batch(first))
-    }
-}
-
-fn char_count(bytes: &[u8]) -> usize {
-    if bytes.is_ascii() {
-        bytes.len()
-    } else {
-        bytes.iter().filter(|b| *b & 0xC0 != 0x80).count()
     }
 }
 

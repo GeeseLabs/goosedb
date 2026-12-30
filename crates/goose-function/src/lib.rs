@@ -41,6 +41,7 @@ pub use check::type_check_window;
 pub use error::FunctionError;
 pub use kernels::MAX_STRING_BYTES;
 pub use kernels::cast_vector;
+pub use kernels::char_count;
 pub use kernels::constant_matches_between;
 pub use kernels::eval_between_selection;
 pub use kernels::eval_cast;
