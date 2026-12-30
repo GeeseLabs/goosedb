@@ -34,9 +34,9 @@ use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 
 /// Logical address scheme for workers connected via an outbound control-plane channel.
-pub const TUNNEL_ADDR_PREFIX: &str = "tunnel://";
+const TUNNEL_ADDR_PREFIX: &str = "tunnel://";
 /// Prefix of the logical coordinator endpoint used by tunnel workers for scan-credit RPCs.
-pub const TUNNEL_COORDINATOR_ADDR: &str = "tunnel://coordinator";
+pub(crate) const TUNNEL_COORDINATOR_ADDR: &str = "tunnel://coordinator";
 
 /// Builds the worker-scoped coordinator tunnel address for bidirectional scan-credit RPCs.
 pub fn tunnel_coordinator_addr(worker_addr: &str) -> String {

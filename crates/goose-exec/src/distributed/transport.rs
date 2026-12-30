@@ -31,8 +31,6 @@ pub(crate) use client::DataLaneShuffleFetcher;
 pub(crate) use client::send_control_rpc;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use framing::write_frame;
-#[cfg(not(feature = "test-utils"))]
-pub(crate) use tunnel::TUNNEL_COORDINATOR_ADDR;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_SPLIT_FRAME_BYTES: usize = 16 * 1024;
@@ -52,7 +50,6 @@ const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) use client::ConnectionPool;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
@@ -61,10 +58,8 @@ pub(crate) use client::current_rpc_auth;
 pub use client::probe_worker;
 pub(super) use client::read_static_progress;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use client::send_control_rpc;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use client::send_data_rpc;
 pub(super) use client::send_result_stage;
 pub use client::send_rpc;
@@ -74,16 +69,13 @@ pub use client::spawn_rpc;
 pub(super) use framing::InterruptScope;
 pub(super) use framing::TimeoutCache;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use framing::connect;
 pub(super) use framing::host_cpus;
 pub(super) use framing::pool_sizes;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use framing::write_frame;
 pub(crate) use listener::CallbackServer;
 pub(crate) use listener::ListenerThread;
@@ -91,12 +83,7 @@ pub(crate) use listener::TransferScopes;
 pub(crate) use listener::is_loopback_worker_addr;
 pub(crate) use listener::resolve_callback_bind;
 pub(crate) use listener::start_stage_listener_with_data;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub use tunnel::TUNNEL_ADDR_PREFIX;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub use tunnel::TUNNEL_COORDINATOR_ADDR;
+pub(crate) use tunnel::TUNNEL_COORDINATOR_ADDR;
 pub use tunnel::TUNNEL_FRAME_CONTROL;
 pub use tunnel::TUNNEL_FRAME_REPLY;
 pub use tunnel::TUNNEL_FRAME_REQUEST;
