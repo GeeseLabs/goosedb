@@ -480,11 +480,8 @@ async fn save_job_result(
             ))
         })?;
     }
-    let ext = dest
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if explicit_format.is_none() && matches!(ext.as_deref(), Some("goose" | "parquet" | "pq")) {
+    let out_fmt = crate::dataset::output_format_name(&dest.to_string_lossy());
+    if explicit_format.is_none() && matches!(out_fmt, Some("goose" | "parquet")) {
         let waited = remote.wait(reference, client.editor.color).await?;
         let (output, ..) = remote.decode_job_output(reference, page, waited).await?;
         let rows = output.total_rows;
@@ -494,7 +491,7 @@ async fn save_job_result(
             .map_err(crate::repl::output_error)?;
         crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
         let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
-        if ext.as_deref() == Some("goose") {
+        if out_fmt == Some("goose") {
             std::fs::copy(&staged, dest).map_err(CliError::from_output)?;
         } else {
             let db = goose_dataframe::Database::open(

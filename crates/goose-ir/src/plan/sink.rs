@@ -87,7 +87,10 @@ impl SinkFormat {
             .trim_end_matches('/');
         let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
         let (_, ext) = file_name.rsplit_once('.')?;
-        if ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("pq") {
+        if ext.eq_ignore_ascii_case("parquet")
+            || ext.eq_ignore_ascii_case("parq")
+            || ext.eq_ignore_ascii_case("pq")
+        {
             Some(Self::Parquet)
         } else if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
             Some(Self::Jsonl)

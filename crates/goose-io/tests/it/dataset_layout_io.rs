@@ -1274,3 +1274,126 @@ fn narrow_decimal_partitions_declared_empty_and_strict_edges_are_enforced() {
     assert_eq!(inf_rows.len(), 1);
     assert!(matches!(inf_rows[0][1], ScalarValue::Float64(v) if v.is_infinite()));
 }
+
+#[test]
+fn cas_generic_protects_reserved_partition_property_and_shared_location_purge() {
+    use goose_io::FormatRegistry;
+    use goose_io::PurgeOutcome;
+    use goose_io::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY;
+    use goose_io::iceberg::s3_cas_catalog::GenericTableRegistration;
+    use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+    use goose_ir::WriteOriginWire;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wh_path = dir.path().join("wh");
+    std::fs::create_dir_all(&wh_path).unwrap();
+    let catalog =
+        S3CasCatalogAdapter::open(wh_path.to_str().unwrap(), StorageCredentials::default())
+            .unwrap();
+    let ns = vec!["s".to_owned()];
+    catalog.create_namespace(&ns, BTreeMap::new()).unwrap();
+
+    let tbl_dir = wh_path.join("s").join("events");
+    let cfg = SinkConfig {
+        format: SinkFormat::Parquet,
+        partition_by: vec!["p".to_owned()],
+        ..SinkConfig::new(&tbl_dir)
+    };
+    commit_sink(&cfg, &schema(DataType::Int64), Vec::new()).unwrap();
+    append(
+        &tbl_dir,
+        SinkFormat::Parquet,
+        &schema(DataType::Int64),
+        Some(id_and_p(1, "eu")),
+    )
+    .unwrap();
+
+    let bound = catalog
+        .bind_generic_write(&ns, "events", tbl_dir.to_str().unwrap(), "parquet", false)
+        .unwrap();
+
+    // User WITH (...) properties cannot set reserved `goose.partition_columns`.
+    let bad_props = BTreeMap::from([(
+        CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+        Some("[\"id\"]".to_owned()),
+    )]);
+    let err = catalog
+        .preflight_generic_sink(&bound, &bad_props, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+
+    let ok_props = BTreeMap::from([("owner_team".to_owned(), Some("core".to_owned()))]);
+    catalog
+        .publish_generic_sink_with_layout(
+            &bound,
+            "parquet",
+            tbl_dir.to_str().unwrap(),
+            Some(&schema(DataType::Int64)),
+            &["p".to_owned()],
+            &ok_props,
+            &WriteOriginWire::Adhoc,
+        )
+        .unwrap();
+
+    // Direct property updates/removals cannot mutate or strip `goose.partition_columns`.
+    let err = catalog
+        .update_generic_table_properties_with_origin(
+            &ns,
+            "events",
+            None,
+            BTreeMap::from([(
+                CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+                "[\"id\"]".to_owned(),
+            )]),
+            &[],
+            &WriteOriginWire::Adhoc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+
+    let err = catalog
+        .update_generic_table_properties_with_origin(
+            &ns,
+            "events",
+            None,
+            BTreeMap::new(),
+            &[CAS_PARTITION_COLUMNS_PROPERTY.to_owned()],
+            &WriteOriginWire::Adhoc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+
+    // Registering a second catalog alias pointing at the same warehouse directory blocks PURGE
+    // until only one table owns the location.
+    catalog
+        .register_generic_table(
+            &ns,
+            "events_alias",
+            GenericTableRegistration {
+                format: "parquet",
+                location: tbl_dir.to_str().unwrap(),
+                credentials: StorageCredentials::default(),
+                origin: &WriteOriginWire::Adhoc,
+            },
+            &FormatRegistry::default(),
+        )
+        .unwrap();
+
+    let err = catalog
+        .drop_generic_table_with_outcome(&ns, "events_alias", true, &WriteOriginWire::Adhoc)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(tbl_dir.exists());
+
+    assert_eq!(
+        catalog
+            .drop_generic_table_with_outcome(&ns, "events_alias", false, &WriteOriginWire::Adhoc)
+            .unwrap(),
+        PurgeOutcome::NotRequested
+    );
+    let purged = catalog
+        .drop_generic_table_with_outcome(&ns, "events", true, &WriteOriginWire::Adhoc)
+        .unwrap();
+    assert!(matches!(purged, PurgeOutcome::Purged { files_deleted } if files_deleted >= 1));
+    assert!(!tbl_dir.exists());
+}

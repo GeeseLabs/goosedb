@@ -308,10 +308,7 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
-        if spec.format.custom_driver().is_some() {
-            return self.sink_config(spec).is_single_file_target();
-        }
-        spec.is_single_file_target()
+        self.sink_config(spec).is_single_file_target()
     }
 
     fn open_shuffle_store(

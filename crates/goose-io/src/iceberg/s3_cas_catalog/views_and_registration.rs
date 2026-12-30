@@ -15,8 +15,10 @@
 //! View CRUD and generic dataset registration, property updates, write binding, and preflight.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use goose_iceberg_catalog::CatalogTableEntry;
+use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::GenericTablePointer;
 use goose_iceberg_catalog::GenericTablePropertiesUpdate;
@@ -31,7 +33,6 @@ use crate::IoError;
 use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::ownership;
-use crate::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::build_ident;
 use crate::iceberg::s3_cas_catalog::build_namespace;
@@ -187,13 +188,13 @@ impl S3CasCatalogAdapter {
         removals: &[String],
         origin: &WriteOriginWire,
     ) -> exn::Result<GenericTablePropertiesUpdate, IoError> {
-        if updates.contains_key(CAS_MANAGED_LOCATION_PROPERTY)
-            || removals
-                .iter()
-                .any(|key| key == CAS_MANAGED_LOCATION_PROPERTY)
+        if let Some(reserved) = updates
+            .keys()
+            .chain(removals.iter())
+            .find(|key| crate::dataset_layout::is_reserved_generic_table_property(key))
         {
             exn::bail!(IoError::invalid_sql(format!(
-                "Cannot modify reserved catalog property '{CAS_MANAGED_LOCATION_PROPERTY}'"
+                "Cannot modify reserved catalog property '{reserved}'"
             )));
         }
         let ident = build_ident(namespace, name)?;
@@ -398,6 +399,14 @@ impl S3CasCatalogAdapter {
             crate::governance::check_managed_write(&label, &loaded.pointer.properties, origin)?;
             return Ok(());
         }
+        if let Some(reserved) = table_properties
+            .keys()
+            .find(|key| crate::dataset_layout::is_reserved_generic_table_property(key))
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot modify reserved catalog property '{reserved}'"
+            )));
+        }
         match (&bound.base, current) {
             (None, None) => {
                 let _ = crate::governance::build_created_table_properties(
@@ -430,5 +439,47 @@ impl S3CasCatalogAdapter {
             ))
             .into()),
         }
+    }
+
+    /// Returns `true` only when no other catalog table pointer references `location` (or a nested
+    /// or enclosing path). Fails closed (`false`) if catalog enumeration or pointer loading fails.
+    pub(crate) fn is_location_exclusively_owned_by(
+        &self,
+        namespace: &[String],
+        name: &str,
+        location: &StorageLocation,
+    ) -> bool {
+        let Ok(tables) = self.list_all_tables() else {
+            return false;
+        };
+        let unique: BTreeSet<(Vec<String>, String)> = tables.into_iter().collect();
+        for (other_ns, other_name) in unique {
+            if other_ns == namespace && other_name == name {
+                continue;
+            }
+            let Ok(pointer) = self.load_table_pointer(&other_ns, &other_name) else {
+                return false;
+            };
+            let Some((_, pointer)) = pointer else {
+                continue;
+            };
+            let other = match &pointer {
+                CatalogTablePointer::Generic(ptr) => ptr.location.as_str(),
+                CatalogTablePointer::Iceberg(ptr) => ptr.metadata_location.as_str(),
+            };
+            if crate::same_storage_location(other, location.as_str()) {
+                return false;
+            }
+            let Ok(other_loc) = StorageLocation::parse(other) else {
+                return false;
+            };
+            if other_loc == *location
+                || other_loc.relative_to(location).is_some()
+                || location.relative_to(&other_loc).is_some()
+            {
+                return false;
+            }
+        }
+        true
     }
 }

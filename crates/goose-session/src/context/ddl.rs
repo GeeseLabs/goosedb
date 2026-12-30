@@ -754,14 +754,18 @@ impl SessionContext {
                 }
                 source
             }
-            SinkFormat::Parquet => Arc::new(
-                goose_io::ParquetTableSource::open_locations(
+            SinkFormat::Parquet => {
+                let source = goose_io::ParquetTableSource::open_locations(
                     name,
                     vec![location.clone()],
                     credentials,
                 )
-                .map_err(DataFrameError::from_io)?,
-            ),
+                .map_err(DataFrameError::from_io)?;
+                if target.partition_by.is_empty() {
+                    target.partition_by = source.partition_columns();
+                }
+                Arc::new(source)
+            }
             SinkFormat::Iceberg => {
                 let source =
                     goose_io::IcebergTableSource::open_location(name, location, None, credentials)
@@ -776,16 +780,18 @@ impl SessionContext {
             }
             SinkFormat::Jsonl => {
                 target.options = Default::default();
-                Arc::new(
-                    goose_io::TextTableSource::open_locations_with_options(
-                        name,
-                        vec![location.clone()],
-                        Some(goose_io::TextFormat::Jsonl),
-                        Default::default(),
-                        credentials,
-                    )
-                    .map_err(DataFrameError::from_io)?,
+                let source = goose_io::TextTableSource::open_locations_with_options(
+                    name,
+                    vec![location.clone()],
+                    Some(goose_io::TextFormat::Jsonl),
+                    Default::default(),
+                    credentials,
                 )
+                .map_err(DataFrameError::from_io)?;
+                if target.partition_by.is_empty() {
+                    target.partition_by = source.partition_columns();
+                }
+                Arc::new(source)
             }
             SinkFormat::Csv => {
                 let csv = target.options.csv;
@@ -800,16 +806,18 @@ impl SessionContext {
                     csv,
                     ..Default::default()
                 };
-                Arc::new(
-                    goose_io::TextTableSource::open_locations_with_options(
-                        name,
-                        vec![location.clone()],
-                        Some(goose_io::TextFormat::Csv),
-                        scan_options,
-                        credentials,
-                    )
-                    .map_err(DataFrameError::from_io)?,
+                let source = goose_io::TextTableSource::open_locations_with_options(
+                    name,
+                    vec![location.clone()],
+                    Some(goose_io::TextFormat::Csv),
+                    scan_options,
+                    credentials,
                 )
+                .map_err(DataFrameError::from_io)?;
+                if target.partition_by.is_empty() {
+                    target.partition_by = source.partition_columns();
+                }
+                Arc::new(source)
             }
             SinkFormat::Custom(driver) => goose_io::open_with_format(
                 name,
