@@ -386,6 +386,18 @@ impl IoGlobalContext {
         }
     }
 
+    pub(crate) fn has_uncertain_uploads(&self, prefix: &str) -> bool {
+        let prefix = prefix.trim_end_matches('/');
+        let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
+        let mut pending = self.uncertain_publishes.lock();
+        let _ = pending.refresh();
+        pending.saturated_at.is_some()
+            || pending
+                .prefixes
+                .iter()
+                .any(|(candidate, _)| *candidate == prefix)
+    }
+
     pub(crate) fn take_uncertain_uploads(&self, prefix: &str) -> bool {
         let prefix = prefix.trim_end_matches('/');
         let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());

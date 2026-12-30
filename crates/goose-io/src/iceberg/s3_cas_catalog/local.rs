@@ -60,29 +60,47 @@ impl S3CasCatalogAdapter {
     }
 
     /// Rejects any symlink on `raw_location` or its ancestors inside the local warehouse before
-    /// destructive operations touch the resolved target. Non-symlink external paths return `Ok(())`
-    /// so `check_warehouse_child` preserves its `InvalidSql` contract.
-    pub(super) fn check_no_local_symlinks(&self, raw_location: &str) -> exn::Result<(), IoError> {
+    /// destructive operations touch the resolved target. Paths outside the warehouse (including
+    /// beneath symlinked OS prefixes such as `/var -> /private/var`) return `Ok(())` so
+    /// `check_warehouse_child` preserves its `InvalidSql` contract.
+    pub(crate) fn check_no_local_symlinks(&self, raw_location: &str) -> exn::Result<(), IoError> {
         if crate::is_remote_uri(raw_location) {
             return Ok(());
         }
         let warehouse_root = crate::local_path_from_location(self.warehouse.as_str())?;
         let raw_path = crate::local_path_from_location(raw_location)?;
         let mut cur = raw_path.as_path();
+        let mut saw_symlink = false;
         loop {
-            match cur.symlink_metadata() {
-                Ok(meta) if meta.file_type().is_symlink() => {
+            if cur == warehouse_root {
+                if saw_symlink {
                     exn::bail!(IoError::access_denied(
                         "Cannot PURGE a table location through a symbolic link"
                     ));
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(local_access_error(cur, e).into()),
+                return Ok(());
             }
-            if cur == warehouse_root
-                || std::fs::canonicalize(cur).ok().as_deref() == Some(warehouse_root.as_path())
-            {
+            let cur_is_symlink = match cur.symlink_metadata() {
+                Ok(meta) => meta.file_type().is_symlink(),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(local_access_error(cur, e).into()),
+            };
+            if cur_is_symlink {
+                if std::fs::canonicalize(cur)
+                    .ok()
+                    .is_some_and(|resolved| resolved.starts_with(&warehouse_root))
+                {
+                    exn::bail!(IoError::access_denied(
+                        "Cannot PURGE a table location through a symbolic link"
+                    ));
+                }
+                saw_symlink = true;
+            } else if std::fs::canonicalize(cur).ok().as_deref() == Some(warehouse_root.as_path()) {
+                if saw_symlink {
+                    exn::bail!(IoError::access_denied(
+                        "Cannot PURGE a table location through a symbolic link"
+                    ));
+                }
                 return Ok(());
             }
             let Some(parent) = cur.parent() else {

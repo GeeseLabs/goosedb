@@ -239,6 +239,10 @@ impl DriverSinkWriter {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let run_id = shared_run_id.clone().unwrap_or_else(new_run_id);
+        let write_loc = config.write_location(&run_id);
+        if write_loc != target_loc {
+            config.check_target_write(&write_loc)?;
+        }
 
         let remote_store = if is_remote_uri(&target_loc) {
             Some(Arc::new(OpenDalObjectStore::from_uri(
@@ -778,7 +782,7 @@ impl DriverSinkWriter {
     }
 
     fn upload_destination(&self, relative_path: &str) -> exn::Result<(String, bool), IoError> {
-        let target = crate::canonicalize_remote_uri(&self.config.target_location())?;
+        let target = crate::canonicalize_remote_uri(&self.config.write_location(&self.run_id))?;
         let trimmed = target.trim_end_matches('/');
         let uri = if self.single_file_target {
             format!(
