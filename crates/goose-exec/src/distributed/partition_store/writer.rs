@@ -99,7 +99,7 @@ impl ShuffleAttemptWriter {
 
     pub(crate) fn append_wire_for(
         &self,
-        tenant: &goose_ir::TenantTag,
+        _tenant: &goose_ir::TenantTag,
         partition_id: u16,
         bytes: Arc<Vec<u8>>,
     ) -> Result<SpillWriteOutcome, DistributedError> {
@@ -164,7 +164,7 @@ impl ShuffleAttemptWriter {
                             && has_drain_tier
                             && self.store.reservoir.is_draining()
                         {
-                            self.try_dispatch_drains(tenant, 0);
+                            self.try_dispatch_drains(0);
                         }
                         return Ok(SpillWriteOutcome::default());
                     }
@@ -198,7 +198,7 @@ impl ShuffleAttemptWriter {
                             }
                         }
                         if !self.attempt.consume_once && has_drain_tier {
-                            let dispatched = self.try_dispatch_drains(tenant, cap);
+                            let dispatched = self.try_dispatch_drains(cap);
                             let has_inflight = *self.attempt.inflight_drains.count.lock() > 0
                                 || self.store.reservoir.has_inflight_slots();
                             if (dispatched || has_inflight) && cap <= self.store.pool.limit_bytes()
@@ -482,7 +482,7 @@ impl ShuffleAttemptWriter {
     /// When `needed_bytes > 0`, forces draining even below the `65%` watermark until the pool has
     /// at least `needed_bytes` available.
     /// Returns `true` if at least one block was dispatched.
-    fn try_dispatch_drains(&self, tenant: &goose_ir::TenantTag, needed_bytes: usize) -> bool {
+    fn try_dispatch_drains(&self, needed_bytes: usize) -> bool {
         struct InflightDrainGuard {
             drains: Arc<super::InflightDrains>,
             reservoir: Arc<WorkerShuffleReservoir>,
@@ -509,7 +509,6 @@ impl ShuffleAttemptWriter {
             items: Vec<(u64, ChunkLoc)>,
             host_ctx: Arc<GlobalContext>,
             deadline: QueryDeadline,
-            tenant: goose_ir::TenantTag,
         }
         struct DrainTask {
             // Field order is load-bearing: `payload` (holding strong `Arc<AttemptPartitions>`,
@@ -628,7 +627,6 @@ impl ShuffleAttemptWriter {
                     items,
                     host_ctx: GlobalContext::current(),
                     deadline: QueryDeadline::current(),
-                    tenant: tenant.clone(),
                 }),
                 _inflight_guard: InflightDrainGuard {
                     drains: Arc::clone(&self.attempt.inflight_drains),
@@ -654,10 +652,8 @@ impl ShuffleAttemptWriter {
                     items,
                     host_ctx,
                     deadline,
-                    tenant,
                 } = payload;
                 let _host = host_ctx.enter();
-                let _tenant = tenant.enter();
                 let _deadline = deadline.enter();
                 let _interrupt = goose_vector::io_scheduler::InterruptScope::enter(&[
                     &attempt.cancelled,
@@ -879,7 +875,7 @@ impl ShuffleAttemptWriter {
 
     pub(crate) fn try_append_local_for(
         &self,
-        tenant: &goose_ir::TenantTag,
+        _tenant: &goose_ir::TenantTag,
         partition_id: u16,
         batch: &RowVector,
     ) -> Result<bool, DistributedError> {
@@ -951,7 +947,7 @@ impl ShuffleAttemptWriter {
             self.attempt.notify_waiters();
         }
         if !self.attempt.consume_once && has_drain_tier && self.store.reservoir.is_draining() {
-            self.try_dispatch_drains(tenant, 0);
+            self.try_dispatch_drains(0);
         }
         Ok(true)
     }

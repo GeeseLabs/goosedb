@@ -212,7 +212,6 @@ fn explicit_host_and_tenant_survive_nested_submissions() {
     let ambient = goose_ir::GlobalContext::isolated().parallelism(1).build();
     let _host = ambient.enter();
     let tenant = goose_ir::TenantTag::new("query", 275).unwrap();
-    let unrelated = goose_ir::TenantTag::new("other", 100).unwrap();
     for simulated in [false, true] {
         let host = goose_ir::GlobalContext::isolated()
             .independent_runtime()
@@ -227,9 +226,8 @@ fn explicit_host_and_tenant_survive_nested_submissions() {
         assert_eq!(pool.num_workers(), 2);
         assert_eq!(pool.is_simulated(), simulated);
         let _host = host.enter();
-        let _ambient = unrelated.enter();
         pool.for_tenant(&tenant).scope(2, &|_| {
-            let _unrelated = unrelated.enter();
+            assert_eq!(MorselThreadPool::current_or_global().tenant(), &tenant);
             MorselThreadPool::global().scope(2, &|_| {});
         });
         let usage = pool.snapshot();
@@ -237,7 +235,6 @@ fn explicit_host_and_tenant_survive_nested_submissions() {
         assert_eq!(usage[0].tenant_id, tenant.id());
         assert_eq!(usage[0].weight, tenant.weight());
         assert_eq!(usage[0].completed_ops, 6);
-        assert_eq!(goose_ir::TenantTag::current(), unrelated);
     }
 }
 
@@ -248,7 +245,6 @@ fn single_item_maps_only_reuse_a_matching_grant() {
     let a = goose_ir::TenantTag::new("a", 100).unwrap();
     let b = goose_ir::TenantTag::new("b", 300).unwrap();
     let pool = pool.for_tenant(&a);
-    let _unrelated = b.enter();
     assert!(pool.map(0, 4, |_| 1).is_empty());
     assert!(pool.snapshot().is_empty());
     assert_eq!(pool.map(1, 4, |_| 10), [10]);
@@ -347,7 +343,7 @@ fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
         let pool = pool.for_tenant(&goose_ir::TenantTag::new("interactive", 300).unwrap());
         s.spawn(move || {
             pool.scope(1, &|_| {
-                assert_eq!(goose_ir::TenantTag::current().weight(), 300);
+                assert_eq!(MorselThreadPool::current_or_global().tenant().weight(), 300);
                 assert!(
                     std::thread::current()
                         .name()

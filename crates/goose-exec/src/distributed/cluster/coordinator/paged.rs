@@ -278,7 +278,6 @@ impl Coordinator {
                 .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let producer = workers
                 .start(crate::global::with_current(move || {
-                    let _tenant = config.tenant.enter();
                     let _deadline = deadline.enter();
                     let _budget = budget.enter();
                     let options = super::ExecuteOptions {

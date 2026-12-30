@@ -55,7 +55,6 @@ impl ControlPlane {
     /// Resolves table metadata on demand. Unavailable mounts remain listed with no tables.
     pub fn catalog_view(&self) -> CatalogView {
         let _context = self.global.enter();
-        let _tenant = self.enter_tenant();
         let control = self.catalog_context();
         let state = control.catalog.read_state();
         let mut session = state.session.fork();

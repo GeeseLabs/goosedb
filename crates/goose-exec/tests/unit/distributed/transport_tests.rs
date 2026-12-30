@@ -300,7 +300,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
         memory_limit_bytes: None,
         deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
         query_deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
-        tenant: goose_ir::TenantTag::current(),
+        tenant: goose_ir::TenantTag::default(),
         max_scan_bytes: None,
     };
     // The listener accepts connections in its backlog but sends no response.
@@ -1006,7 +1006,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                         incoming_exchanges: Vec::new(),
                         deadline: Default::default(),
                         query_deadline: Default::default(),
-                        tenant: goose_ir::TenantTag::current(),
+                        tenant: goose_ir::TenantTag::default(),
                         max_scan_bytes: None,
                         split_policy: None,
                         memory_limit_bytes: None,

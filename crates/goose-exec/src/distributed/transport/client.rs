@@ -880,10 +880,6 @@ impl DataLaneShuffleFetcher {
 }
 
 impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
-    fn tenant(&self) -> goose_ir::TenantTag {
-        self.tenant.clone()
-    }
-
     fn fetch_remote(
         &self,
         addr: &str,

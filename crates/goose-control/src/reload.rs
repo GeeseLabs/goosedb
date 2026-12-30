@@ -393,7 +393,6 @@ impl ControlPlane {
         remote: bool,
     ) -> exn::Result<InstanceBaseline, ControlError> {
         let _context = self.global.enter();
-        let _tenant = self.enter_tenant();
         let mut session = self
             .catalog
             .read_session()

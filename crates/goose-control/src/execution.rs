@@ -89,7 +89,6 @@ impl ControlPlane {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = self.global.enter();
         let caller_tenant = self.tenant();
-        let _tenant = caller_tenant.enter();
         self.validate_stateless_sql(sql)?;
         let (session_read_only, sandbox) = {
             let session = self.catalog.read_session();
@@ -231,7 +230,6 @@ impl ControlPlane {
                 .then(|| self.catalog_update.snapshot.write());
             let workload = classify_prepared_workload(&prepared, read_only, stage_mode);
             let scheduling_tenant = workload.scheduling_tenant(&caller_tenant);
-            let _workload_scope = scheduling_tenant.enter();
             let json_plan = matches!(
                 &prepared,
                 PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
@@ -404,7 +402,6 @@ impl ControlPlane {
                                  chosen_route: &mut RoutingMode| {
                 let leasing = phases.enter(PlanningPhase::WorkerLease);
                 let tenant = pool_workload.scheduling_tenant(&caller_tenant);
-                let _pool_workload_scope = tenant.enter();
                 let (lease, reason) = match pool.try_publish_warm_for(
                     &tenant,
                     &self.cluster,

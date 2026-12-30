@@ -459,7 +459,6 @@ where
 {
     let global = goose_ir::GlobalContext::current();
     tokio::task::spawn_blocking(move || {
-        let _tenant = goose_ir::TenantTag::default().enter();
         let _context = global.enter();
         run()
     })

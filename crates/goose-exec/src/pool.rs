@@ -613,13 +613,12 @@ impl QueryExecutionScope {
 
     /// Install the submitting query for synchronous APIs that still read ambient state.
     #[must_use]
-    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, impl Drop, NodePoolScope) {
+    fn enter(&self) -> (impl Drop, impl Drop, impl Drop, NodePoolScope) {
         let node = MorselThreadPool::enter_worker(self.node.clone());
         let context = self.context.enter();
-        let tenant = self.tenant.enter();
         let deadline = self.deadline.replace();
         let scan = self.scan_budget.enter();
-        (scan, deadline, tenant, context, node)
+        (scan, deadline, context, node)
     }
 }
 
@@ -842,18 +841,19 @@ impl MorselThreadPool {
         }
     }
 
-    /// Older operator entry points obtain their pool through `global`.
-    pub(crate) fn enter_query(
-        tenant: &goose_ir::TenantTag,
-    ) -> (goose_ir::tenant::TenantScope, Option<NodePoolScope>) {
-        let tag = tenant.enter();
-        let node = (!tenant.is_default() || NODE_POOL.with_borrow(Option::is_some))
-            .then(|| Self::enter_worker(Some(Self::global().for_tenant(tenant))));
-        (tag, node)
+    /// The scheduling tenant identity bound to this pool handle.
+    pub fn tenant(&self) -> &goose_ir::TenantTag {
+        &self.tenant
     }
 
-    pub(crate) fn enter_driver(self: &Arc<Self>) -> (NodePoolScope, goose_ir::tenant::TenantScope) {
-        (Self::enter_worker(Some(self.clone())), self.tenant.enter())
+    /// Older operator entry points obtain their pool through `global`.
+    pub(crate) fn enter_query(tenant: &goose_ir::TenantTag) -> Option<NodePoolScope> {
+        (!tenant.is_default() || NODE_POOL.with_borrow(Option::is_some))
+            .then(|| Self::enter_worker(Some(Self::global().for_tenant(tenant))))
+    }
+
+    pub(crate) fn enter_driver(self: &Arc<Self>) -> NodePoolScope {
+        Self::enter_worker(Some(self.clone()))
     }
 
     pub fn global() -> Arc<Self> {
@@ -1064,7 +1064,6 @@ impl MorselThreadPool {
                     .map(|owner| Arc::new(owner.bound(&self.tenant)))
             });
         let _node = Self::enter_worker(node.clone());
-        let _tenant = self.tenant.enter();
         if let Some(runtime) = &self.state.sim {
             return sim::scope_quanta(self, runtime, num_drivers, init, step);
         }

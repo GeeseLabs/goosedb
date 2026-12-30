@@ -841,7 +841,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
             job_id,
             stage_id: 1 | (1u64 << 63),
             reserve: true,
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_ir::TenantTag::default(),
             deadline: Default::default(),
         },
     )
@@ -853,7 +853,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
             job_id,
             stage_id: 1 | (1u64 << 63),
             reserve: false,
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_ir::TenantTag::default(),
             deadline: Default::default(),
         },
     )
@@ -876,7 +876,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
             job_id,
             stage_id: 2 | (1u64 << 63),
             reserve: true,
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_ir::TenantTag::default(),
             deadline: Default::default(),
         },
     )

@@ -184,10 +184,7 @@ impl QueryExecutionPool {
             job_id,
             class,
             sched_tenant,
-            run: Box::new(move || {
-                let _tenant = tenant.enter();
-                task();
-            }),
+            run: Box::new(task),
         });
         let demand = q.runnable_demand(self.state.max_workers);
         let should_spawn = q.live_workers < self.state.max_workers && demand > q.live_workers;

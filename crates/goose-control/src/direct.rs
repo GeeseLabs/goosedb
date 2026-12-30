@@ -195,7 +195,6 @@ impl ControlPlane {
         let _budget = goose_vector::ScanByteBudget::current()
             .with_cancellation(self.draining.clone())
             .enter();
-        let _tenant = self.enter_tenant();
         let _context = self.global.enter();
         let snapshot = self.catalog_context();
         if snapshot.catalog.read_session().is_read_only() {
@@ -399,7 +398,6 @@ impl ControlPlane {
             options
         };
         let tenant = WorkloadClass::Maintain.scheduling_tenant(&self.tenant());
-        let _maintain_scope = tenant.enter();
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
             && !catalog::is_relative_local_sink(&target.location);
