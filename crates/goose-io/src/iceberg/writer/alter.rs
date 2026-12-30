@@ -280,9 +280,6 @@ pub fn apply_table_change(
         }
         TableChange::AlterColumn { name, change } => {
             let index = existing_column(&schema, name)?;
-            let identifier = schema
-                .identifier_field_ids
-                .contains(&schema.fields[index].id);
             let field = &mut schema.fields[index];
             match change {
                 ColumnChange::Type(ty) => {
@@ -295,7 +292,7 @@ pub fn apply_table_change(
                     if !field.required {
                         return Ok(false);
                     }
-                    if identifier {
+                    if contains_identifier(field, &schema.identifier_field_ids) {
                         return invalid(format!(
                             "Cannot drop NOT NULL from identifier column '{}'",
                             field.name
@@ -412,6 +409,11 @@ fn check_partition_name(meta: &IcebergTableMetadata, column: &str) -> exn::Resul
     Ok(())
 }
 
+fn contains_identifier(field: &IcebergField, identifiers: &[i32]) -> bool {
+    !identifiers.is_empty()
+        && field.any_field(|id, _| id.is_some_and(|id| identifiers.contains(&id)))
+}
+
 fn check_droppable(
     meta: &IcebergTableMetadata,
     remaining: &IcebergSchema,
@@ -420,7 +422,7 @@ fn check_droppable(
     if remaining.fields.is_empty() {
         return invalid("Cannot drop the only column of a table");
     }
-    if remaining.identifier_field_ids.contains(&field.id) {
+    if contains_identifier(field, &remaining.identifier_field_ids) {
         return invalid(format!("Cannot drop identifier column '{}'", field.name));
     }
     let uses = |source: Option<i32>, sources: Option<&[i32]>| {
