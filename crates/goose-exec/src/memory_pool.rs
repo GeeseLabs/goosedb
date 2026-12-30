@@ -20,6 +20,7 @@
 //! `ExecError::memory_limit_exceeded` (`ErrorCode::MemoryLimitExceeded`), and dropping the guard
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
+mod collect_compact;
 mod reservation;
 mod rss;
 mod slabs;

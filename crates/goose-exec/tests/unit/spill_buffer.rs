@@ -835,13 +835,13 @@ fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
     // (c) `collect_bounded` on an unpooled stream must enforce `tight_pool` admission.
     let tight_pool = MemoryPool::new(16);
     let err = make_unpooled_stream()
-        .collect_bounded(&tight_pool, "TightCollect", &|| Ok(()))
+        .collect_bounded(&tight_pool, 4_096, "TightCollect", &|| Ok(()))
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(tight_pool.reserved_bytes(), 0);
 
     let collected = make_unpooled_stream()
-        .collect_bounded(&pool_dst, "BoundedCollect", &|| Ok(()))
+        .collect_bounded(&pool_dst, 4_096, "BoundedCollect", &|| Ok(()))
         .unwrap();
     assert_eq!(collected.len(), 1);
     assert_eq!(pool_dst.reserved_bytes(), 0);
@@ -899,4 +899,170 @@ fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
     assert_eq!(pool_src.reserved_bytes(), expected_reserved);
     drop(kept_charge);
     assert_eq!(pool_src.reserved_bytes(), 0);
+}
+
+#[test]
+fn collect_bounded_deflates_fragmented_spilled_frames_within_tight_pool() {
+    let dir = std::env::temp_dir().join(format!(
+        "goose_collect_bounded_compact_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("pay", DataType::Utf8, false),
+    ]));
+    let runtime: Arc<dyn goose_vector::SpillRuntime> = Arc::new(DiskSpillRuntime::new(&dir));
+    let pool = MemoryPool::new(1 << 20);
+
+    // Build 4 per-driver spilled buffers containing 6 partial 2,600-row GooseFrame batches
+    // (15,600 rows total, ~580 KiB decoded). Uncompacted GooseFrame mounting would pin
+    // 6 * (131,072 + 65,536) = 1,179,648 bytes (> 1 MiB); streaming slab deflation + 4,096-row
+    // coalescing keeps peak and retained memory well inside the 1 MiB pool.
+    let chunk_rows = 2_600usize;
+    let num_chunks = 6usize;
+    let mut streams = Vec::with_capacity(num_chunks);
+    for chunk in 0..num_chunks {
+        let base = (chunk * chunk_rows) as i64;
+        let ks: Vec<_> = (0..chunk_rows as i64)
+            .map(|i| ScalarValue::Int64(base + i))
+            .collect();
+        let vs: Vec<_> = (0..chunk_rows as i64)
+            .map(|i| ScalarValue::Int64((base + i) * 3))
+            .collect();
+        let pays: Vec<_> = (0..chunk_rows as i64)
+            .map(|i| ScalarValue::Utf8(format!("payload-{}", base + i)))
+            .collect();
+        let batch = RowVector::new_with_rows(
+            Arc::clone(&schema),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &pays).unwrap(),
+            ],
+            chunk_rows,
+        )
+        .unwrap();
+        let mut buf = SpillableBatchBuffer::new(
+            Some(Arc::clone(&pool)),
+            Some(Arc::clone(&runtime)),
+            OperatorMetrics::new_arc(),
+            "FragmentedSpill",
+        )
+        .spill_output(true);
+        buf.push(batch).unwrap();
+        streams.push(buf.finish().unwrap());
+    }
+    let combined = BatchStream::concat(streams);
+    assert!(combined.has_disk_segments());
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let collected = combined
+        .collect_bounded(&pool, 4_096, "ResultCollect", &|| Ok(()))
+        .unwrap();
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let batch_lengths: Vec<usize> = collected.iter().map(RowVector::active_rows).collect();
+    assert_eq!(batch_lengths, vec![4_096, 4_096, 4_096, 3_312]);
+
+    let mut unique_slabs = std::collections::BTreeMap::new();
+    let mut next_expected = 0i64;
+    for b in &collected {
+        b.visit_allocations(|id, sz| {
+            unique_slabs.insert(id, sz);
+        });
+        for row in 0..b.active_rows() {
+            assert_eq!(
+                b.column(0).get_scalar(row),
+                ScalarValue::Int64(next_expected)
+            );
+            assert_eq!(
+                b.column(1).get_scalar(row),
+                ScalarValue::Int64(next_expected * 3)
+            );
+            assert_eq!(
+                b.column(2).get_scalar(row),
+                ScalarValue::Utf8(format!("payload-{next_expected}"))
+            );
+            next_expected += 1;
+        }
+    }
+    assert_eq!(next_expected, (chunk_rows * num_chunks) as i64);
+    let retained_slab_bytes: usize = unique_slabs.values().sum();
+    assert!(
+        retained_slab_bytes < 700 * 1024,
+        "expected compacted slabs < 700 KiB, got {retained_slab_bytes}"
+    );
+
+    // Ample-headroom bounded pools must preserve exact incoming batch boundaries rather than
+    // eagerly coalescing small batches.
+    let ample_pool = MemoryPool::new(32 << 20);
+    let small_stream = BatchStream::from_references(vec![
+        batch(0, 10),
+        batch(10, 10),
+        batch(20, 10),
+        batch(30, 10),
+    ]);
+    let preserved = small_stream
+        .collect_bounded(&ample_pool, 4_096, "AmpleCollect", &|| Ok(()))
+        .unwrap();
+    let preserved_lens: Vec<usize> = preserved.iter().map(RowVector::active_rows).collect();
+    assert_eq!(preserved_lens, vec![10, 10, 10, 10]);
+    assert_eq!(ample_pool.reserved_bytes(), 0);
+
+    // Under pressure, coalesced batches must never exceed `max_batch_rows`.
+    let capped_chunks = 10usize;
+    let capped_rows = 1_500usize;
+    let mut capped_streams = Vec::with_capacity(capped_chunks);
+    for chunk in 0..capped_chunks {
+        let base = (chunk * capped_rows) as i64;
+        let ks: Vec<_> = (0..capped_rows as i64)
+            .map(|i| ScalarValue::Int64(base + i))
+            .collect();
+        let vs: Vec<_> = (0..capped_rows as i64)
+            .map(|i| ScalarValue::Int64((base + i) * 2))
+            .collect();
+        let pays: Vec<_> = (0..capped_rows as i64)
+            .map(|i| ScalarValue::Utf8(format!("payload-{}", base + i)))
+            .collect();
+        let b = RowVector::new_with_rows(
+            Arc::clone(&schema),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &pays).unwrap(),
+            ],
+            capped_rows,
+        )
+        .unwrap();
+        let mut buf = SpillableBatchBuffer::new(
+            Some(Arc::clone(&pool)),
+            Some(Arc::clone(&runtime)),
+            OperatorMetrics::new_arc(),
+            "CappedSpill",
+        )
+        .spill_output(true);
+        buf.push(b).unwrap();
+        capped_streams.push(buf.finish().unwrap());
+    }
+    let capped_collected = BatchStream::concat(capped_streams)
+        .collect_bounded(&pool, 2_048, "ResultCollect", &|| Ok(()))
+        .unwrap();
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert!(
+        capped_collected.iter().all(|b| b.active_rows() <= 2_048),
+        "coalesced batch exceeded max_batch_rows=2048"
+    );
+    assert_eq!(
+        capped_collected
+            .iter()
+            .map(RowVector::active_rows)
+            .sum::<usize>(),
+        capped_chunks * capped_rows
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

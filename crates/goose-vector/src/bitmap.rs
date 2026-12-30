@@ -296,12 +296,22 @@ impl Bitmap {
         if backing <= min_bytes || live.saturating_mul(4) >= backing {
             return None;
         }
+        Some(self.copy_words())
+    }
+
+    pub(crate) fn detach_if_oversized(&self) -> Option<Self> {
+        (self.words.allocated_bytes()
+            > MutableBuffer::<u64>::allocation_bytes_for_capacity(self.num_words()))
+        .then(|| self.copy_words())
+    }
+
+    fn copy_words(&self) -> Self {
         let nw = self.num_words();
         let mut mb = MutableBuffer::with_capacity(nw);
         for i in 0..nw {
             mb.push(self.get_word(i));
         }
-        Some(Self::from_raw_words(mb.freeze(), self.len))
+        Self::from_raw_words(mb.freeze(), self.len)
     }
 
     pub(crate) fn storage_parts(&self) -> (usize, usize) {

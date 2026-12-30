@@ -35,9 +35,9 @@ use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
 use crate::metrics::OperatorMetrics;
 
-struct BufferedBatch {
-    batch: RowVector,
-    reservation: Option<MemoryReservation>,
+pub(crate) struct BufferedBatch {
+    pub(crate) batch: RowVector,
+    pub(crate) reservation: Option<MemoryReservation>,
 }
 
 pub(crate) use crate::spill_arbiter::CheckCancelled;
@@ -128,7 +128,7 @@ impl BatchCursor {
 }
 
 #[derive(Clone, Default)]
-struct BatchTransform {
+pub(crate) struct BatchTransform {
     schema: Option<Arc<Schema>>,
 }
 
@@ -139,7 +139,7 @@ impl BatchTransform {
         }
     }
 
-    fn apply(&self, batch: &mut RowVector) {
+    pub(crate) fn apply(&self, batch: &mut RowVector) {
         if let Some(schema) = &self.schema {
             batch.schema = Arc::clone(schema);
         }
@@ -184,7 +184,7 @@ pub struct BatchStream {
     segments: RwLock<VecDeque<(Segment, BatchTransform)>>,
     batches: usize,
     rows: usize,
-    transform: BatchTransform,
+    pub(crate) transform: BatchTransform,
 }
 
 impl BatchStream {
@@ -419,40 +419,22 @@ impl BatchStream {
     }
 
     /// Drains all remaining batches into a `Vec<RowVector>` while holding their pool reservations
-    /// until collection completes. Batches stay encapsulated until the reservations drop on
-    /// return, so exclusive buffers remain on the lock-free fast path without slab promotion.
+    /// until collection completes, bounding any pressure-driven batch coalescing so merged
+    /// batches never exceed `max_batch_rows` active rows.
     pub fn collect_bounded(
         &self,
         pool: &Arc<MemoryPool>,
+        max_batch_rows: usize,
         label: &'static str,
         check_cancelled: CheckCancelled<'_>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
-        let mut batches = Vec::new();
-        let mut reservations = Vec::new();
-        loop {
-            check_cancelled()?;
-            let Some(BufferedBatch {
-                mut batch,
-                reservation,
-            }) = self.pop_owned(Some(Arc::clone(pool)), label, check_cancelled)?
-            else {
-                break;
-            };
-            self.transform.apply(&mut batch);
-            let reservation = match reservation {
-                Some(reservation) if reservation_matches_pool(&reservation, Some(pool)) => {
-                    reservation
-                }
-                other => {
-                    drop(other);
-                    charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?
-                }
-            };
-            batches.push(batch);
-            reservations.push(reservation);
-        }
-        drop(reservations);
-        Ok(batches)
+        crate::memory_pool::collect_compact::collect_bounded(
+            self,
+            pool,
+            max_batch_rows,
+            label,
+            check_cancelled,
+        )
     }
 
     pub fn next_charged_batch(
@@ -667,7 +649,7 @@ impl BatchStream {
         Ok(())
     }
 
-    fn pop_owned(
+    pub(crate) fn pop_owned(
         &self,
         pool: Option<Arc<MemoryPool>>,
         label: &'static str,
@@ -866,7 +848,7 @@ pub fn finish_spill_partitions<T: Send + Sync>(
 /// (matching `BatchCursor::read`'s `pool.or_else(|| self.replay_pool.clone())`), so pipeline
 /// replay paths that do not migrate pools keep live batches accounted on their source pool.
 /// Passing `requested == Some(dst)` requires `reservation` to belong to `dst`.
-fn reservation_matches_pool(
+pub(crate) fn reservation_matches_pool(
     reservation: &MemoryReservation,
     requested: Option<&Arc<MemoryPool>>,
 ) -> bool {
@@ -895,7 +877,7 @@ fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, S
 
 /// Charges an owned batch whose `RowVector` remains encapsulated alongside its `MemoryReservation`
 /// so no external caller can clone or re-charge its buffers while `exclusive_bytes` is held.
-fn charge_owned_batch_exclusive(
+pub(crate) fn charge_owned_batch_exclusive(
     batch: &RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
@@ -1014,12 +996,12 @@ pub fn try_precharge_batch(
     })
 }
 
-fn batch_private_bytes(batch: &RowVector) -> usize {
+pub(crate) fn batch_private_bytes(batch: &RowVector) -> usize {
     size_of::<BufferedBatch>()
         .saturating_add(batch.columns.capacity().saturating_mul(size_of::<Vector>()))
 }
 
-const DEFAULT_COALESCE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_COALESCE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Single-source-of-truth batch coalescer that merges small incoming [`RowVector`]s into dense
 /// target-sized batches while preserving row order and respecting [`MemoryPool`] bounds.
