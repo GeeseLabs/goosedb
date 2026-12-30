@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 use goose_ir::Field;
 use goose_ir::hash::TableSet;
 
-use super::spill;
 use crate::HashAggMode;
 use crate::OperatorMetrics;
 use crate::config::ExecutionConfig;
@@ -40,6 +39,7 @@ use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Schema;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::run_partition_merge_tasks;
+use crate::operators::hash_agg::spill;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PrechargedBatch;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -523,7 +523,7 @@ pub fn execute(
                             next += 1;
                             let col = b.column(next - 1);
                             if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
-                                super::decode_dict_column(col, labels)?
+                                crate::operators::hash_agg::decode_dict_column(col, labels)?
                             } else {
                                 col.clone()
                             }
@@ -673,7 +673,7 @@ pub fn execute(
                         next += 1;
                         let col = b.column(next - 1);
                         if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
-                            super::decode_dict_column(col, labels)?
+                            crate::operators::hash_agg::decode_dict_column(col, labels)?
                         } else {
                             col.clone()
                         }

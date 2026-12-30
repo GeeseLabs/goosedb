@@ -91,7 +91,7 @@ fn scalar_as_i64(sv: &ScalarValue) -> Option<i64> {
 }
 
 #[inline]
-pub(super) fn scalar_as_f64(sv: &ScalarValue) -> Option<f64> {
+pub(crate) fn scalar_as_f64(sv: &ScalarValue) -> Option<f64> {
     match sv {
         ScalarValue::Decimal128(v, _, scale) => Some(*v as f64 / 10f64.powi((*scale).into())),
         ScalarValue::Float64(x) => Some(*x),
@@ -113,11 +113,11 @@ fn f64_gt_sql(a: f64, b: f64) -> bool {
 }
 
 #[inline]
-pub(super) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
+pub(crate) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(lo as u64)
 }
 
-pub(super) fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
+pub(crate) fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
     i64::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
 }
 
@@ -132,7 +132,7 @@ fn signed_sum_scalar(sum: i128, output_type: &DataType) -> Result<ScalarValue, E
 }
 
 #[inline]
-pub(super) fn build_validity_from_flags(has_val: &[u8]) -> Option<Bitmap> {
+pub(crate) fn build_validity_from_flags(has_val: &[u8]) -> Option<Bitmap> {
     if has_val.iter().all(|&h| h != 0) {
         return None;
     }

@@ -27,13 +27,13 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::plan::IeJoinPlan;
-use super::plan::IePredicate;
-use super::plan::InequalityOp;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::ie_join::plan::IeJoinPlan;
+use crate::operators::ie_join::plan::IePredicate;
+use crate::operators::ie_join::plan::InequalityOp;
 use crate::operators::join_emit::JoinEmitSpec;
 use crate::operators::join_emit::JoinPairEmitter;
 use crate::operators::ordering::cmp_flat_nonnull;

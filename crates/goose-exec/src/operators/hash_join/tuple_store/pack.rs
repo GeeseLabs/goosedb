@@ -24,8 +24,8 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
-use super::SPARSE_DICT_SLAB_LIMIT;
 use crate::error::ExecError;
+use crate::operators::hash_join::tuple_store::SPARSE_DICT_SLAB_LIMIT;
 use crate::operators::hash_join::tuple_store::TupleLayout;
 pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
 use crate::operators::row_layout::read_string_view_at;
@@ -40,15 +40,15 @@ const VAR_HEAP_PAGE_BYTES: usize = 256 * 1024;
 
 const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
-pub(super) type VarHeapBuilder = TupleArena<StringBuffer>;
-pub(super) type VariantHeapBuilder = TupleArena<Vec<u8>>;
+pub(crate) type VarHeapBuilder = TupleArena<StringBuffer>;
+pub(crate) type VariantHeapBuilder = TupleArena<Vec<u8>>;
 
 /// Zero-copy `StringBuffer` mapping for one `(batch, slot)` variable-length column.
 /// `Some((mapping, identity))` means out-of-line `StringView`s reuse pre-registered
 /// shared `StringBuffer`s by remapping `buf_idx` without copying any string bytes.
-pub(super) struct SharedVarMap {
-    pub(super) mapping: Vec<u32>,
-    pub(super) identity: bool,
+pub(crate) struct SharedVarMap {
+    pub(crate) mapping: Vec<u32>,
+    pub(crate) identity: bool,
 }
 
 /// Sentinel flag in the top bit of `buf_idx` while worker-local freshly materialized
@@ -56,17 +56,17 @@ pub(super) struct SharedVarMap {
 const LOCAL_VAR_BUF_FLAG: u32 = 1u32 << 31;
 
 #[inline(always)]
-pub(super) fn write_string_view(dst: &mut [u8], view: StringView) {
+pub(crate) fn write_string_view(dst: &mut [u8], view: StringView) {
     write_string_view_at(dst, 0, view);
 }
 
 #[inline(always)]
-pub(super) fn read_string_view(src: &[u8]) -> StringView {
+pub(crate) fn read_string_view(src: &[u8]) -> StringView {
     read_string_view_at(src, 0)
 }
 
 /// Row-index range inside a source `RowVector` batch.
-pub(super) enum SrcRows<'a> {
+pub(crate) enum SrcRows<'a> {
     Contiguous(std::ops::Range<usize>),
     Indexed(&'a [usize]),
 }
@@ -85,7 +85,7 @@ type SharedVarRegistration = (Vec<StringBuffer>, Vec<Vec<Option<SharedVarMap>>>)
 
 /// Pre-registers non-sparse `StringBuffer`s across all input batches so out-of-line
 /// `Utf8`/`Binary` views are packed zero-copy without duplicating string slabs.
-pub(super) fn register_shared_var_buffers(
+pub(crate) fn register_shared_var_buffers(
     batches: &[RowVector],
     kept_orig: &[usize],
     layout: &TupleLayout,
@@ -176,26 +176,26 @@ pub(super) fn register_shared_var_buffers(
 
 /// Column-slot geometry for packing one column into a build tuple page.
 #[derive(Clone, Copy)]
-pub(super) struct PackColSpec {
-    pub(super) kind: ColKind,
-    pub(super) col_idx: usize,
-    pub(super) col_offset: usize,
-    pub(super) row_width: usize,
-    pub(super) tag_local_var: bool,
+pub(crate) struct PackColSpec {
+    pub(crate) kind: ColKind,
+    pub(crate) col_idx: usize,
+    pub(crate) col_offset: usize,
+    pub(crate) row_width: usize,
+    pub(crate) tag_local_var: bool,
 }
 
 /// Destination page and heap builders for packing one column slice.
-pub(super) struct PagePackDest<'a> {
-    pub(super) dst_page: &'a mut [u8],
-    pub(super) dst_row_start: usize,
-    pub(super) shared_var: Option<&'a SharedVarMap>,
-    pub(super) var_heap: &'a mut VarHeapBuilder,
-    pub(super) variant_heap: &'a mut VariantHeapBuilder,
-    pub(super) has_null: &'a mut bool,
+pub(crate) struct PagePackDest<'a> {
+    pub(crate) dst_page: &'a mut [u8],
+    pub(crate) dst_row_start: usize,
+    pub(crate) shared_var: Option<&'a SharedVarMap>,
+    pub(crate) var_heap: &'a mut VarHeapBuilder,
+    pub(crate) variant_heap: &'a mut VariantHeapBuilder,
+    pub(crate) has_null: &'a mut bool,
 }
 
 /// Packs one column of `src_rows` into `dest.dst_page` starting at `dest.dst_row_start`.
-pub(super) fn pack_column_into_page(
+pub(crate) fn pack_column_into_page(
     vec: &Vector,
     col: PackColSpec,
     src_rows: &SrcRows<'_>,
@@ -695,7 +695,7 @@ fn pack_flat_into_page(
 
 /// Adjusts freshly materialized worker-local `StringView` buffer indices (tagged with
 /// `LOCAL_VAR_BUF_FLAG`) and `Variant` arena indices after merging worker outputs.
-pub(super) fn rebase_local_page_heaps(
+pub(crate) fn rebase_local_page_heaps(
     pages: &mut [Vec<u8>],
     layout: &TupleLayout,
     has_local_var: bool,

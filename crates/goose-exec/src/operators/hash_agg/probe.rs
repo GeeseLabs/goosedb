@@ -16,12 +16,12 @@
 //! once per column per block, then recheck misses against the current table so
 //! duplicates first inserted within this block see their group.
 
-use super::table;
 use crate::operators::hash_agg::Arc;
 use crate::operators::hash_agg::GenericAggTable;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::canonical_f32_bits;
 use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::table;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
@@ -195,7 +195,8 @@ pub fn compare<C: Candidates>(
                 nulls: valid,
             },
         ) => fixed!(has_null, nulls, valid, |g: usize, r: usize| {
-            super::table::stored_variant(&views[g], stored) == slices[r].as_variant(arena)
+            crate::operators::hash_agg::table::stored_variant(&views[g], stored)
+                == slices[r].as_variant(arena)
         }),
         (_, KeyColReader::Const(v)) => candidates.retain(|g, _| col.eq_scalar(g, v)),
 
@@ -285,7 +286,9 @@ impl GenericAggTable {
         let readers = resolved.each_ref().map(ResolvedKeyVec::as_reader);
         self.keys.prepare_batch_readers(&readers, 0);
         let mut hashes = [0; SLOTS];
-        if let Some(layout) = super::packed::Layout::static_fixed(&self.keys.key_types) {
+        if let Some(layout) =
+            crate::operators::hash_agg::packed::Layout::static_fixed(&self.keys.key_types)
+        {
             for (i, dst) in hashes[..used].iter_mut().enumerate() {
                 *dst = layout.hash_readers_row(&readers, i);
             }
@@ -295,7 +298,8 @@ impl GenericAggTable {
             }
         }
         let use_packed_key_cols = self.keys.row_store.is_empty()
-            && super::packed::Layout::static_fixed(&self.keys.key_types).is_some();
+            && crate::operators::hash_agg::packed::Layout::static_fixed(&self.keys.key_types)
+                .is_some();
         for (i, hash) in hashes[..used].iter().enumerate() {
             seen[i] = if use_packed_key_cols {
                 self.find_or_insert_key_cols_row(&readers, i, *hash)

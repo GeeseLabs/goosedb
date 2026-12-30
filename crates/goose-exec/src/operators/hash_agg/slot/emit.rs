@@ -23,13 +23,13 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::AggSlot;
-use super::AggSpec;
-use super::HashAggMode;
-use super::TypedAccCol;
-use super::build_validity_from_flags;
-use super::finish_signed_sum;
 use crate::error::ExecError;
+use crate::operators::hash_agg::slot::AggSlot;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::slot::TypedAccCol;
+use crate::operators::hash_agg::slot::build_validity_from_flags;
+use crate::operators::hash_agg::slot::finish_signed_sum;
 
 fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     src: &[S],

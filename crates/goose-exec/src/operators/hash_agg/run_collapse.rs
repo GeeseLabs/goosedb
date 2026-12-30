@@ -27,8 +27,8 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::filtered;
-use super::slot::AggSpec;
+use crate::operators::hash_agg::filtered;
+use crate::operators::hash_agg::slot::AggSpec;
 
 fn is_collapsible_arg(spec: &AggSpec, arg: &filtered::Argument) -> bool {
     if spec.distinct
@@ -416,7 +416,7 @@ fn collapse_arg(
 }
 
 /// Attempts to collapse consecutive equal single-column integral keys within one raw batch.
-pub(super) fn try_collapse_i64_runs(
+pub(crate) fn try_collapse_i64_runs(
     key_vec: &Vector,
     agg_specs: &[AggSpec],
     args: &[filtered::Argument],

@@ -22,33 +22,6 @@ use goose_vector::concrete::Int8Type;
 use goose_vector::concrete::Int16Type;
 use goose_vector::concrete::Int32Type;
 
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::ARG_PROBE_BUDGET;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::ARG_WINDOW;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::ArgInput;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::BatchGroups;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::BatchRows;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::Candidates;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::Keys;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::RankKeys;
-pub use super::arg_extrema::arg_scratch_bytes;
-pub(super) use super::arg_extrema::has_headroom;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::keys;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::ranks;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::update;
-pub use super::arg_extrema::update_with;
-#[cfg(feature = "test-utils")]
-pub use super::arg_extrema::with_order_keys;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
@@ -68,9 +41,36 @@ use crate::operators::hash_agg::RowVector;
 use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Schema;
 use crate::operators::hash_agg::Vector;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::ARG_PROBE_BUDGET;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::ARG_WINDOW;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::ArgInput;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::BatchGroups;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::BatchRows;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::Candidates;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::Keys;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::RankKeys;
+pub use crate::operators::hash_agg::arg_extrema::arg_scratch_bytes;
+pub(crate) use crate::operators::hash_agg::arg_extrema::has_headroom;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::keys;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::ranks;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::update;
+pub use crate::operators::hash_agg::arg_extrema::update_with;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::hash_agg::arg_extrema::with_order_keys;
 use crate::operators::hash_agg::eval_expr;
 use crate::operators::hash_agg::extended;
-use crate::operators::hash_agg::numeric;
+use crate::operators::hash_agg::numeric::wide_decimal::DecimalGroupCounts;
 use crate::operators::hash_agg::slot::TypedAccCol;
 
 pub enum Argument {
@@ -95,7 +95,7 @@ pub enum Value {
 }
 
 impl Value {
-    pub(super) fn scalar_at(&self, row: usize) -> ScalarValue {
+    pub(crate) fn scalar_at(&self, row: usize) -> ScalarValue {
         match self {
             Self::Column(v) => v.get_scalar(row),
             Self::Literal(v) => v.clone(),
@@ -126,7 +126,7 @@ impl Value {
         }
     }
 
-    pub(super) fn text_at(&self, row: usize) -> Option<&str> {
+    pub(crate) fn text_at(&self, row: usize) -> Option<&str> {
         match self.decode_at(row)? {
             goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, r) => {
                 Some(views[r].as_str(buffers))
@@ -137,7 +137,7 @@ impl Value {
     }
 
     #[inline]
-    pub(super) fn i64_at(&self, row: usize) -> Option<Option<i64>> {
+    pub(crate) fn i64_at(&self, row: usize) -> Option<Option<i64>> {
         self.typed_at(
             row,
             |flat, r| match flat {
@@ -152,7 +152,7 @@ impl Value {
     }
 
     #[inline]
-    pub(super) fn i32_at(&self, row: usize) -> Option<Option<i32>> {
+    pub(crate) fn i32_at(&self, row: usize) -> Option<Option<i32>> {
         self.typed_at(
             row,
             |flat, r| match flat {
@@ -167,7 +167,7 @@ impl Value {
     }
 
     #[inline]
-    pub(super) fn exact_f64_at(&self, row: usize) -> Option<Option<f64>> {
+    pub(crate) fn exact_f64_at(&self, row: usize) -> Option<Option<f64>> {
         self.typed_at(
             row,
             |flat, r| match flat {
@@ -182,7 +182,7 @@ impl Value {
     }
 
     #[inline]
-    pub(super) fn float_f64_at(&self, row: usize) -> Option<Option<f64>> {
+    pub(crate) fn float_f64_at(&self, row: usize) -> Option<Option<f64>> {
         self.typed_at(
             row,
             |flat, r| match flat {
@@ -199,7 +199,7 @@ impl Value {
     }
 
     #[inline]
-    pub(super) fn numeric_f64_at(&self, row: usize) -> Option<Option<f64>> {
+    pub(crate) fn numeric_f64_at(&self, row: usize) -> Option<Option<f64>> {
         self.typed_at(
             row,
             |flat, r| match flat {
@@ -211,7 +211,7 @@ impl Value {
                     None
                 ),
             },
-            super::scalar_as_f64,
+            crate::operators::hash_agg::scalar_as_f64,
         )
     }
 }
@@ -256,7 +256,7 @@ impl AggSpec {
     }
 }
 
-pub(super) fn strict_selection(
+pub(crate) fn strict_selection(
     expr: &Expr,
     batch: &RowVector,
 ) -> exn::Result<SelectivityVector, ExecError> {
@@ -638,14 +638,14 @@ pub struct PreparedArguments {
     pub compiled_ordinary_segments: Vec<SharedOrdinarySegment>,
     compiled_ordinary_slot: Vec<Option<(usize, usize)>>,
     pub compiled_ordinary_fallible: Vec<Option<CompiledProgram>>,
-    fused_decimal: Option<super::fused_decimal::FusedDecimalPlan>,
+    fused_decimal: Option<crate::operators::hash_agg::fused_decimal::FusedDecimalPlan>,
 }
 
 impl PreparedArguments {
     pub fn fused_decimal_plan(
         &self,
         specs: &Arc<Vec<AggSpec>>,
-    ) -> Option<&super::fused_decimal::FusedDecimalPlan> {
+    ) -> Option<&crate::operators::hash_agg::fused_decimal::FusedDecimalPlan> {
         (self.source.as_ptr() == Arc::as_ptr(specs))
             .then_some(self.fused_decimal.as_ref())
             .flatten()
@@ -696,7 +696,10 @@ impl PreparedArguments {
             })
             .collect();
         let fused_decimal =
-            super::fused_decimal::FusedDecimalPlan::compile_with_schema(specs, input_schema);
+            crate::operators::hash_agg::fused_decimal::FusedDecimalPlan::compile_with_schema(
+                specs,
+                input_schema,
+            );
         let mut compiled_filters = Vec::new();
         let mut compiled_ordinary_fallible = Vec::new();
         let mut compiled_ordinary_segments = Vec::new();
@@ -1068,7 +1071,7 @@ fn arguments_with_programs<'a>(
             let passthrough_ok = !is_narrow_dec
                 || (allow_narrow_decimal
                     && (spec.func == AggFunc::Count
-                        || (super::numeric::NumericAcc::new(spec).is_some()
+                        || (crate::operators::hash_agg::numeric::NumericAcc::new(spec).is_some()
                             && spec.input_type == *schema_dt)));
             if passthrough_ok {
                 return Ok(Argument::Ordinary(Some(col_vec.clone())));
@@ -1133,7 +1136,7 @@ pub fn update_decimal_pairs(
     gids: &[u32],
     rows: &[usize],
     args: &[Argument],
-) -> (Vec<bool>, Option<numeric::DecimalGroupCounts>) {
+) -> (Vec<bool>, Option<DecimalGroupCounts>) {
     let mut handled = Vec::new();
     let mut group_counts = None;
     for &(sum, avg) in &accs.decimal_pairs {
@@ -1170,7 +1173,7 @@ pub fn update_decimal_pairs(
 
 // Argument evaluation has completed, including any errors in later rows.
 // With no grouping keys a decisive value applies to all remaining input.
-pub(super) fn update_global_value(
+pub(crate) fn update_global_value(
     state: &mut extended::ExtendedAgg,
     func: AggFunc,
     value: &Value,

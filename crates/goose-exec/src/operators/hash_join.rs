@@ -50,9 +50,9 @@ use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
 pub const EMPTY_BUCKET: u32 = u32::MAX;
-pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
+pub(crate) const NULL_ROW_SENTINEL: u32 = u32::MAX;
 pub const PARALLEL_INIT_MIN_ELEMS: usize = 65_536;
-pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
 pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 
@@ -132,7 +132,7 @@ fn parallel_init<T: Send>(len: usize, workers: usize, init: impl Fn() -> T + Syn
     values
 }
 
-pub(super) fn alloc_empty_buckets(len: usize, workers: usize) -> Vec<u32> {
+pub(crate) fn alloc_empty_buckets(len: usize, workers: usize) -> Vec<u32> {
     if workers <= 1 || len < PARALLEL_INIT_MIN_ELEMS {
         return vec![EMPTY_BUCKET; len];
     }
@@ -146,7 +146,7 @@ pub fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
     parallel_init(len, workers, || AtomicBool::new(false))
 }
 
-pub(super) enum DirectIntKey<'a> {
+pub(crate) enum DirectIntKey<'a> {
     I8(&'a [i8], Option<&'a Bitmap>),
     I16(&'a [i16], Option<&'a Bitmap>),
     I32(&'a [i32], Option<&'a Bitmap>),
@@ -230,22 +230,22 @@ impl From<Vec<Expr>> for JoinKeys {
 /// multi-column / string keys) with paged row-store build tuple payload storage.
 pub struct HashJoinTable {
     pub build_batch: RowVector,
-    pub(super) tuple_store: Option<tuple_store::TupleContainer>,
+    pub(crate) tuple_store: Option<tuple_store::TupleContainer>,
     probe_programs: std::sync::OnceLock<crate::operators::exchange::KeyPrograms>,
     probe_pool: Option<Arc<MemoryPool>>,
     residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
     pub index: Option<Lookup>,
     pub(crate) range: Option<range_join::RangeIndex>,
-    pub(super) composite_bloom: Option<filter::CompositeBloomFilter>,
+    pub(crate) composite_bloom: Option<filter::CompositeBloomFilter>,
     pub rf_reservation: Mutex<MemoryReservation>,
-    pub(super) rf_pool: Option<Arc<MemoryPool>>,
-    pub(super) build_key_col: Option<usize>,
+    pub(crate) rf_pool: Option<Arc<MemoryPool>>,
+    pub(crate) build_key_col: Option<usize>,
     pub matched_build: Vec<AtomicBool>,
-    pub(super) unmatched_build: Option<AtomicUsize>,
-    pub(super) drivers: usize,
+    pub(crate) unmatched_build: Option<AtomicUsize>,
+    pub(crate) drivers: usize,
     pub rf_memory_budget: usize,
-    pub(super) fast_paths: FastPathSwitches,
+    pub(crate) fast_paths: FastPathSwitches,
     pub join_type: JoinType,
     pub metrics: Arc<OperatorMetrics>,
     pub _reservation: MemoryReservation,
@@ -263,7 +263,7 @@ impl HashJoinTable {
         self.tuple_store.is_some()
     }
 
-    pub(super) fn payload_memory_bytes(&self) -> usize {
+    pub(crate) fn payload_memory_bytes(&self) -> usize {
         self.tuple_store.as_ref().map_or_else(
             || self.build_batch.approx_memory_bytes(),
             tuple_store::TupleContainer::approx_memory_bytes,

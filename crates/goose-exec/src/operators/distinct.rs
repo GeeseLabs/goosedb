@@ -20,11 +20,11 @@ use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 
-use super::hash_agg::GenericAggTable;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::operators::hash_agg::GenericAggTable;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 

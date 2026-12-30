@@ -24,12 +24,12 @@ use goose_ir::VariantBuilderExt;
 use goose_ir::hash::TableMap;
 use goose_ir::types::canonical_f64_bits;
 
-use super::extended::value_bytes;
 use crate::distributed::protocol::BufReader;
 use crate::distributed::protocol::BufWriter;
 use crate::distributed::protocol::plan_codec::decode_scalar;
 use crate::distributed::protocol::plan_codec::encode_scalar;
 use crate::error::ExecError;
+use crate::operators::hash_agg::extended::value_bytes;
 use crate::operators::ordering::compare_scalars_with_sort;
 
 // Find the first cumulative fraction at least as large as the requested quantile.
@@ -198,7 +198,7 @@ impl ModeState {
     }
 
     #[inline]
-    pub(super) fn add_i32(&mut self, value: i32, count: u64) {
+    pub(crate) fn add_i32(&mut self, value: i32, count: u64) {
         if let ModeCounts::Int32(map) = &mut self.counts {
             *map.entry(value).or_insert(0) += count;
         } else {
@@ -422,7 +422,7 @@ impl PercentileDiscState {
         }
     }
 
-    pub(super) fn has_quantile(&self) -> bool {
+    pub(crate) fn has_quantile(&self) -> bool {
         self.quantile.is_some()
     }
 
@@ -448,7 +448,7 @@ impl PercentileDiscState {
     }
 
     #[inline]
-    pub(super) fn add_i32(&mut self, value: i32) {
+    pub(crate) fn add_i32(&mut self, value: i32) {
         if let DiscValues::Int32(v) = &mut self.values {
             v.push(value);
         } else {

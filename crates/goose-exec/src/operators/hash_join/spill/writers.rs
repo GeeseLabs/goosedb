@@ -30,15 +30,15 @@ use goose_vector::Vector;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
-use super::super::JoinKeys;
-#[cfg(feature = "test-utils")]
-use super::check_cancelled;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::KeyPrograms;
+use crate::operators::hash_join::JoinKeys;
 use crate::operators::hash_join::spill::SpillKeyRange;
+#[cfg(feature = "test-utils")]
+use crate::operators::hash_join::spill::check_cancelled;
 use crate::operators::hash_join::spill::partition_batch_by_exprs_observed;
 use crate::operators::hash_join::spill::partition_scratch;
 #[cfg(feature = "test-utils")]

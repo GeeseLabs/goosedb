@@ -45,7 +45,7 @@ impl Extrema {
         }
     }
 
-    pub(super) fn matches(&self, value: i64, comparison: BinaryOp) -> bool {
+    pub(crate) fn matches(&self, value: i64, comparison: BinaryOp) -> bool {
         let (min, max) = (self.minimum.load(Relaxed), self.maximum.load(Relaxed));
         min <= max
             && match comparison {
@@ -80,7 +80,7 @@ impl Default for WitnessGroups {
 }
 
 impl WitnessGroups {
-    pub(super) fn slots_for(entries: usize) -> Option<usize> {
+    pub(crate) fn slots_for(entries: usize) -> Option<usize> {
         entries
             .max(4)
             .checked_mul(4)?
@@ -110,7 +110,7 @@ impl WitnessGroups {
         (*found == *key).then_some(extrema)
     }
 
-    pub(super) fn reserve_with_headroom(
+    pub(crate) fn reserve_with_headroom(
         &mut self,
         entries: usize,
         limit: usize,
@@ -156,7 +156,7 @@ impl WitnessGroups {
         self.insert_with_headroom(key, budget, 0, charge)
     }
 
-    pub(super) fn insert_with_headroom(
+    pub(crate) fn insert_with_headroom(
         &mut self,
         key: i64,
         budget: usize,
@@ -202,10 +202,10 @@ impl WitnessGroups {
     }
 }
 
-pub(super) const SHARDS: usize = 64;
+pub(crate) const SHARDS: usize = 64;
 
 #[inline]
-pub(super) fn shard(key: i64) -> usize {
+pub(crate) fn shard(key: i64) -> usize {
     (goose_ir::hash::hash_u64(key as u64) >> (64 - SHARDS.ilog2())) as usize
 }
 
@@ -223,7 +223,7 @@ impl Sharded {
     /// Incremental table sized for `rows`: keeps one shard for tiny streams and `SHARDS`
     /// lazily allocated shards for larger streams so single-shard rehashing avoids a
     /// `1.5x` whole-index memory spike.
-    pub(super) fn for_incremental(rows: usize) -> Self {
+    pub(crate) fn for_incremental(rows: usize) -> Self {
         if rows >= SHARDS * 64 {
             Self((0..SHARDS).map(|_| WitnessGroups::default()).collect())
         } else {
@@ -232,7 +232,7 @@ impl Sharded {
     }
 
     /// Estimated steady-state bytes for a parallel `SHARDS`-way build over `rows`.
-    pub(super) fn estimated_bytes(rows: usize) -> usize {
+    pub(crate) fn estimated_bytes(rows: usize) -> usize {
         if rows == 0 {
             return 0;
         }
@@ -243,7 +243,7 @@ impl Sharded {
             .saturating_mul(size_of::<(i64, Extrema)>())
     }
 
-    pub(super) fn build(
+    pub(crate) fn build(
         buckets: &[[Vec<i64>; SHARDS]],
         budget: usize,
         headroom: usize,
@@ -301,7 +301,7 @@ impl Sharded {
         self.insert_with_headroom(key, budget, 0, charge)
     }
 
-    pub(super) fn insert_with_headroom(
+    pub(crate) fn insert_with_headroom(
         &mut self,
         key: i64,
         budget: usize,
@@ -312,17 +312,17 @@ impl Sharded {
         self.0[idx].insert_with_headroom(key, budget, headroom, charge)
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.iter().map(WitnessGroups::len).sum()
     }
 
-    pub(super) fn key_bounds(&self) -> (i64, i64) {
+    pub(crate) fn key_bounds(&self) -> (i64, i64) {
         self.0.iter().fold((i64::MAX, i64::MIN), |(lo, hi), g| {
             (lo.min(g.bounds.0), hi.max(g.bounds.1))
         })
     }
 
-    pub(super) fn visit(&self, f: impl Fn(i64) + Sync) {
+    pub(crate) fn visit(&self, f: impl Fn(i64) + Sync) {
         let visit = |i: usize| self.0[i].keys().for_each(&f);
         if self.0.len() == 1 {
             visit(0);

@@ -29,25 +29,25 @@ use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 use parking_lot::Mutex;
 
-use super::super::HashJoinTable;
-use super::super::filter::IntKeyChunk;
-use super::super::filter::IntKeySource;
-use super::super::filter::fill_exact_bitset_chunks;
-use super::super::filter::visit_int_chunk;
-use super::super::lookup::Lookup;
-use super::super::rf_memory_budget_from_pool;
 use crate::ExecError;
 use crate::FastPathSwitches;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::OperatorMetrics;
 use crate::operators::hash_join::ExactRfTarget;
+use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::build::BuildCharge;
 use crate::operators::hash_join::build::BuildKeyStats;
 use crate::operators::hash_join::build::KeyMemory;
 use crate::operators::hash_join::build::PreparedFilter;
 use crate::operators::hash_join::build::PreparedValue;
 use crate::operators::hash_join::build::optional_build;
+use crate::operators::hash_join::filter::IntKeyChunk;
+use crate::operators::hash_join::filter::IntKeySource;
+use crate::operators::hash_join::filter::fill_exact_bitset_chunks;
+use crate::operators::hash_join::filter::visit_int_chunk;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::rf_memory_budget_from_pool;
 use crate::pool::MorselThreadPool;
 
 fn try_build_typed_exact_rf(
@@ -130,20 +130,20 @@ fn try_build_typed_exact_rf(
     Ok(Some(rf.with_selectivity(estimated_selectivity)))
 }
 
-pub(super) struct ExistenceBitsetSpec<'a> {
-    pub(super) build_schema: &'a Arc<Schema>,
-    pub(super) build_key_expr: &'a Expr,
-    pub(super) join_type: JoinType,
-    pub(super) null_eq: bool,
+pub(crate) struct ExistenceBitsetSpec<'a> {
+    pub(crate) build_schema: &'a Arc<Schema>,
+    pub(crate) build_key_expr: &'a Expr,
+    pub(crate) join_type: JoinType,
+    pub(crate) null_eq: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ExistenceBitsetBudgets {
-    pub(super) drivers: usize,
-    pub(super) max_direct_bytes: usize,
-    pub(super) input_bytes: usize,
-    pub(super) flow_build_bytes: u64,
-    pub(super) rf_memory_budget: usize,
+pub(crate) struct ExistenceBitsetBudgets {
+    pub(crate) drivers: usize,
+    pub(crate) max_direct_bytes: usize,
+    pub(crate) input_bytes: usize,
+    pub(crate) flow_build_bytes: u64,
+    pub(crate) rf_memory_budget: usize,
 }
 
 /// Builds an existence-only exact integer bitset lookup for residual-free `LeftSemi` /
@@ -151,7 +151,7 @@ pub(super) struct ExistenceBitsetBudgets {
 /// `build_pruned_right_batch`, `concat_column_fast`, and hash bucket/chain allocation.
 /// Returns `Ok(None)` when the key is not a supported integer type or its domain is too
 /// sparse for a compact bitset, allowing the caller to fall back to the general hash table.
-pub(super) fn try_build_existence_int_bitset(
+pub(crate) fn try_build_existence_int_bitset(
     batches: &[RowVector],
     spec: ExistenceBitsetSpec<'_>,
     budgets: ExistenceBitsetBudgets,
@@ -286,7 +286,7 @@ pub(super) fn try_build_existence_int_bitset(
         }));
     }
 
-    let Some(bitset_bytes) = super::super::lookup::existence_bitset_bytes(
+    let Some(bitset_bytes) = crate::operators::hash_join::lookup::existence_bitset_bytes(
         min_k.abs_diff(max_k),
         valid_cnt,
         max_direct_bytes,
@@ -504,7 +504,7 @@ impl HashJoinTable {
             // A chained single-integer lookup retains a packed u64 per row
             // (Storage::DomainU64) as well as the buckets and next links.
             // Credit only valid rows and exclude key buffers and build scratch.
-            let lookup_bytes = super::super::hash_bucket_count(valid_cnt)
+            let lookup_bytes = crate::operators::hash_join::hash_bucket_count(valid_cnt)
                 .ok()
                 .map_or(0, |slots| {
                     slots.saturating_mul(size_of::<u32>()).saturating_add(

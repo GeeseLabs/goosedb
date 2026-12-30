@@ -29,30 +29,30 @@ use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::super::ordering::comparator;
-pub(super) use super::super::ordering::compare_flat_rows;
-use super::SortPrograms;
-#[cfg(feature = "test-utils")]
-pub use super::kway_merge::MergeCursor;
-pub use super::kway_merge::MergeGroupSpec;
-pub use super::kway_merge::finish_kway_merge;
-pub use super::kway_merge::merge_run_group_into_sink;
-use super::sort_batches_parallel_with_reservation;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
 use crate::metrics::OperatorMetrics;
+use crate::operators::ordering::comparator;
+pub(crate) use crate::operators::ordering::compare_flat_rows;
+use crate::operators::sort::SortPrograms;
+#[cfg(feature = "test-utils")]
+pub use crate::operators::sort::kway_merge::MergeCursor;
+pub use crate::operators::sort::kway_merge::MergeGroupSpec;
+pub use crate::operators::sort::kway_merge::finish_kway_merge;
+pub use crate::operators::sort::kway_merge::merge_run_group_into_sink;
+use crate::operators::sort::sort_batches_parallel_with_reservation;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(super) const FRAME_BYTES: usize = 2 << 20;
+pub(crate) const FRAME_BYTES: usize = 2 << 20;
 
 pub const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
-pub(super) fn max_sort_merge_fan_in() -> usize {
+pub(crate) fn max_sort_merge_fan_in() -> usize {
     goose_ir::GlobalContext::current()
         .open_file_limit()
         .map_or(MAX_SORT_MERGE_FAN_IN, |limit| {
@@ -60,14 +60,14 @@ pub(super) fn max_sort_merge_fan_in() -> usize {
         })
 }
 
-pub(super) fn sort_overhead_bytes(num_rows: usize, num_sort_exprs: usize) -> usize {
+pub(crate) fn sort_overhead_bytes(num_rows: usize, num_sort_exprs: usize) -> usize {
     num_rows.saturating_mul(num_sort_exprs.saturating_mul(8).saturating_add(8))
 }
 
-pub(super) struct BatchRowBuilder {
-    pub(super) schema: Arc<Schema>,
-    pub(super) cols: Vec<ColumnBuilder>,
-    pub(super) len: usize,
+pub(crate) struct BatchRowBuilder {
+    pub(crate) schema: Arc<Schema>,
+    pub(crate) cols: Vec<ColumnBuilder>,
+    pub(crate) len: usize,
 }
 
 impl BatchRowBuilder {
@@ -75,7 +75,7 @@ impl BatchRowBuilder {
         self.cols.iter().map(ColumnBuilder::allocated_bytes).sum()
     }
 
-    pub(super) fn with_capacity(schema: Arc<Schema>, cap: usize) -> Self {
+    pub(crate) fn with_capacity(schema: Arc<Schema>, cap: usize) -> Self {
         let cols = schema
             .fields
             .iter()
@@ -89,7 +89,7 @@ impl BatchRowBuilder {
     }
 
     #[inline]
-    pub(super) fn push_range(
+    pub(crate) fn push_range(
         &mut self,
         flat_cols: &[FlatVector],
         start: usize,
@@ -110,17 +110,17 @@ impl BatchRowBuilder {
     }
 }
 
-pub(super) struct SortRunCursor {
-    pub(super) reader: Box<dyn SpillFileReader>,
-    pub(super) next_batch_idx: usize,
-    pub(super) flat_cols: Vec<FlatVector>,
-    pub(super) key_cols: Vec<FlatVector>,
-    pub(super) num_rows: usize,
-    pub(super) row_idx: usize,
-    pub(super) batch_bytes: usize,
+pub(crate) struct SortRunCursor {
+    pub(crate) reader: Box<dyn SpillFileReader>,
+    pub(crate) next_batch_idx: usize,
+    pub(crate) flat_cols: Vec<FlatVector>,
+    pub(crate) key_cols: Vec<FlatVector>,
+    pub(crate) num_rows: usize,
+    pub(crate) row_idx: usize,
+    pub(crate) batch_bytes: usize,
 }
 
-pub(super) fn try_resize_with_arbiter(
+pub(crate) fn try_resize_with_arbiter(
     charge: &mut MemoryReservation,
     target: usize,
     check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
@@ -155,7 +155,7 @@ impl SortRunCursor {
         }
     }
 
-    pub(super) fn load_next_batch(
+    pub(crate) fn load_next_batch(
         &mut self,
         compiled: &SortPrograms,
         charge: &mut MemoryReservation,
@@ -244,7 +244,7 @@ impl SortRunCursor {
 }
 
 #[inline]
-pub(super) fn cmp_cursor_row(
+pub(crate) fn cmp_cursor_row(
     a: &SortRunCursor,
     row: usize,
     b: &SortRunCursor,
@@ -259,12 +259,12 @@ pub(super) fn cmp_cursor_row(
     Ordering::Equal
 }
 
-pub(super) struct RunMinHeap {
-    pub(super) items: Vec<usize>,
+pub(crate) struct RunMinHeap {
+    pub(crate) items: Vec<usize>,
 }
 
 impl RunMinHeap {
-    pub(super) fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
         }
@@ -309,7 +309,7 @@ impl RunMinHeap {
     }
 
     /// Rows from the winning run that precede the next run's smallest key.
-    pub(super) fn winning_range(
+    pub(crate) fn winning_range(
         &self,
         cursors: &[Option<SortRunCursor>],
         exprs: &[SortExpr],
@@ -351,7 +351,7 @@ impl RunMinHeap {
     }
 
     /// Only the winning run advances. Its replacement key can only move down.
-    pub(super) fn repair_root(
+    pub(crate) fn repair_root(
         &mut self,
         cursors: &[Option<SortRunCursor>],
         sort_exprs: &[SortExpr],
@@ -587,19 +587,19 @@ impl LocalSortState {
                         .compiled
                         .exprs
                         .iter()
-                        .map(|s| super::count_fallible_ops(&s.expr, &self.schema))
+                        .map(|s| crate::operators::sort::count_fallible_ops(&s.expr, &self.schema))
                         .sum::<usize>()
                         > 1;
                 if competing {
                     // The merged evaluation ran key-major. Discard its workspace
                     // and check competing keys before publishing any single run.
                     self.reservation.try_resize(retained)?;
-                    let referenced = super::exprs_referenced_columns(
+                    let referenced = crate::operators::sort::exprs_referenced_columns(
                         self.compiled.exprs.iter().map(|s| &s.expr),
                         &self.schema,
                     );
                     let mut validated = 0;
-                    super::validate_fallible_keys_in_order(
+                    crate::operators::sort::validate_fallible_keys_in_order(
                         &self.compiled,
                         &batches,
                         &mut validated,
@@ -655,7 +655,7 @@ impl LocalSortState {
             .compiled
             .exprs
             .iter()
-            .map(|s| super::count_fallible_ops(&s.expr, &batch.schema))
+            .map(|s| crate::operators::sort::count_fallible_ops(&s.expr, &batch.schema))
             .collect();
         let mut allow_split = already_safe || fallible_ops.iter().sum::<usize>() <= 1;
         // Preserve error precedence across deferred batches: never validate a later batch ahead of
@@ -666,11 +666,11 @@ impl LocalSortState {
             && !self.defer.is_active()
             && let Some(mut start_key) = validate_from
         {
-            let referenced = super::exprs_referenced_columns(
+            let referenced = crate::operators::sort::exprs_referenced_columns(
                 self.compiled.exprs.iter().map(|s| &s.expr),
                 &batch.schema,
             );
-            match super::validate_fallible_keys_in_order(
+            match crate::operators::sort::validate_fallible_keys_in_order(
                 &self.compiled,
                 std::slice::from_ref(batch),
                 &mut start_key,
@@ -717,17 +717,21 @@ impl LocalSortState {
                 chunk = len.div_ceil(2);
                 continue;
             }
-            let (slice, _charge) =
-                match super::spill_slice(batch, start, len, self.memory_pool.as_ref()) {
-                    Ok(sliced) => sliced,
-                    Err(err)
-                        if err.code == ErrorCode::MemoryLimitExceeded && allow_split && len > 1 =>
-                    {
-                        chunk = len.div_ceil(2);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
+            let (slice, _charge) = match crate::operators::sort::spill_slice(
+                batch,
+                start,
+                len,
+                self.memory_pool.as_ref(),
+            ) {
+                Ok(sliced) => sliced,
+                Err(err)
+                    if err.code == ErrorCode::MemoryLimitExceeded && allow_split && len > 1 =>
+                {
+                    chunk = len.div_ceil(2);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let bytes = writer.write_batch(&slice).map_err(ExecError::from_io)?;
             self.written_bytes += bytes;
             self.metrics.add_spilled_bytes(bytes);
@@ -755,9 +759,9 @@ impl LocalSortState {
             .compiled
             .exprs
             .iter()
-            .map(|s| super::count_fallible_ops(&s.expr, &batch.schema))
+            .map(|s| crate::operators::sort::count_fallible_ops(&s.expr, &batch.schema))
             .collect();
-        let referenced = super::exprs_referenced_columns(
+        let referenced = crate::operators::sort::exprs_referenced_columns(
             self.compiled.exprs.iter().map(|s| &s.expr),
             &batch.schema,
         );
@@ -781,7 +785,7 @@ impl LocalSortState {
             let live = retained_bytes.saturating_add(scratch);
             let mut evaluated_keys = 0;
             let keys = match self.reservation.try_resize(live).and_then(|()| {
-                let slice = super::super::window::slice_referenced_columns(
+                let slice = crate::operators::window::slice_referenced_columns(
                     batch,
                     start,
                     len,
@@ -794,7 +798,7 @@ impl LocalSortState {
                     1,
                     &mut self.reservation,
                     live,
-                    super::input_allocations(&slice),
+                    crate::operators::sort::input_allocations(&slice),
                     &mut evaluated_keys,
                 )
             }) {
@@ -811,7 +815,7 @@ impl LocalSortState {
                             // validate its keys either: defer the batch unvalidated.
                             let validated =
                                 self.reservation.try_resize(retained_bytes).and_then(|()| {
-                                    super::validate_fallible_keys_in_order(
+                                    crate::operators::sort::validate_fallible_keys_in_order(
                                         &self.compiled,
                                         std::slice::from_ref(batch),
                                         &mut evaluated_keys,
@@ -868,11 +872,11 @@ impl LocalSortState {
             let n = u32::try_from(len)
                 .map_err(|_| ExecError::internal("Sort input exceeds vector row limit"))?;
             let compare = comparator(&keys, &self.compiled.exprs);
-            let order = super::radix::try_radix_sort_single_batch(
+            let order = crate::operators::sort::radix::try_radix_sort_single_batch(
                 &keys,
                 &self.compiled.exprs,
                 len,
-                super::radix::RadixSortRange {
+                crate::operators::sort::radix::RadixSortRange {
                     start: 0,
                     end: len,
                     drivers: 1,
@@ -892,7 +896,7 @@ impl LocalSortState {
             // Keep the gathered columns and writer workspace admitted until
             // the writer finishes. Only the sort keys have died at this point.
             self.reservation.try_resize(live)?;
-            let (slice, _charge) = super::spill_slice(batch, start, len, None)?;
+            let (slice, _charge) = crate::operators::sort::spill_slice(batch, start, len, None)?;
             let sorted = order
                 .chunks(self.spill_batch_size)
                 .map(|rows| slice.take(rows));
@@ -914,7 +918,7 @@ impl LocalSortState {
         self.ingest_unmetered(batch)
     }
 
-    pub(super) fn spill_batch_size(&self) -> usize {
+    pub(crate) fn spill_batch_size(&self) -> usize {
         self.spill_batch_size
     }
 
@@ -974,7 +978,7 @@ impl LocalSortState {
         self.ingest_unmetered_with(batch, None, None)
     }
 
-    pub(super) fn ingest_unmetered_with(
+    pub(crate) fn ingest_unmetered_with(
         &mut self,
         batch: RowVector,
         cancelled: Option<&AtomicBool>,
@@ -1097,7 +1101,7 @@ pub struct FinishSortParams<'a> {
     pub metrics: &'a Arc<OperatorMetrics>,
 }
 
-pub(super) fn check_sort_cancelled(
+pub(crate) fn check_sort_cancelled(
     cancelled: Option<&AtomicBool>,
     parent_cancelled: Option<&AtomicBool>,
 ) -> exn::Result<(), ExecError> {

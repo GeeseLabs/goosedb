@@ -14,7 +14,6 @@
 
 //! Disk run partitioning, slice materialization, and streaming external sort for window spills.
 
-use super::ordered::input_allocations;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
@@ -43,6 +42,7 @@ use crate::operators::window::spill::SortExpr;
 use crate::operators::window::spill::SpillFileReader;
 use crate::operators::window::spill::SpillFileWriter;
 use crate::operators::window::spill::finish_sort_states;
+use crate::operators::window::spill::ordered::input_allocations;
 use crate::pool::MorselThreadPool;
 
 fn materialization_bytes(slice: &RowVector) -> usize {
@@ -59,7 +59,7 @@ fn materialization_bytes(slice: &RowVector) -> usize {
 
 // A borrowed slice can retain the entire upstream slab. Bound its decoded
 // volume before gathering an independent chunk for the spill file or sorter.
-pub(super) fn spill_slices(
+pub(crate) fn spill_slices(
     batch: &RowVector,
     max_rows: usize,
     max_bytes: impl Fn() -> usize,
@@ -270,11 +270,11 @@ pub fn materialize_rows(slice: &RowVector, indices: &[u32]) -> exn::Result<RowVe
 pub struct SpillRun {
     pub reader: Box<dyn SpillFileReader>,
     pub rows: usize,
-    pub(super) bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 impl SpillRun {
-    pub(super) fn read_charged(
+    pub(crate) fn read_charged(
         &self,
         stage: &WindowStage<'_>,
         index: usize,
@@ -366,7 +366,7 @@ impl SpillRun {
 
     // Scratch for grouping, evaluated arguments and output scales with both
     // the decoded input and the number of rows.
-    pub(super) fn working_bytes(&self, stage: &WindowStage<'_>) -> usize {
+    pub(crate) fn working_bytes(&self, stage: &WindowStage<'_>) -> usize {
         if stage.compact_ranking() {
             return self
                 .bytes
@@ -403,7 +403,7 @@ impl WindowStage<'_> {
 pub struct RunWriter<'a> {
     writer: Box<dyn SpillFileWriter>,
     stage: &'a WindowStage<'a>,
-    pub(super) rows: usize,
+    pub(crate) rows: usize,
     bytes: usize,
 }
 
@@ -488,7 +488,7 @@ impl<'a> WindowPartitionWriters<'a> {
         self.ingest_validated(&batch, keys, depth)
     }
 
-    pub(super) fn ingest_validated(
+    pub(crate) fn ingest_validated(
         &mut self,
         batch: &RowVector,
         keys: &[Expr],
@@ -611,14 +611,14 @@ impl<'a> WindowPartitionWriters<'a> {
 #[derive(Default)]
 pub struct WindowPrograms {
     pub argument: PreparedValue,
-    pub(super) offset: PreparedValue,
-    pub(super) range: PreparedValue,
-    pub(super) filter: PreparedFilter,
+    pub(crate) offset: PreparedValue,
+    pub(crate) range: PreparedValue,
+    pub(crate) filter: PreparedFilter,
 }
 
 pub struct IndexedRun {
     pub programs: Vec<WindowPrograms>,
-    pub(super) run: SpillRun,
+    pub(crate) run: SpillRun,
     pub ends: Vec<usize>,
     _memory: MemoryReservation,
 }
@@ -773,7 +773,7 @@ pub fn sort_spill_reader_streaming(
 // Preparing a bounded frame must report the same argument errors as preparing
 // the complete partition. A row outside the emitted prefix/range can still
 // have a fallible argument, but a FILTER can mask that row.
-pub(super) fn validate_fallible_inputs(
+pub(crate) fn validate_fallible_inputs(
     stage: &WindowStage<'_>,
     programs: &[WindowPrograms],
     batch: &RowVector,

@@ -24,16 +24,16 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::FlatVector;
 
-use super::AggSlot;
-use super::AggSpec;
-use super::f64_gt_sql;
-use super::f64_lt_sql;
-use super::scalar_as_f64;
-use super::scalar_heap_bytes;
 use crate::operators::hash_agg::count_distinct::DistinctCounts;
 use crate::operators::hash_agg::count_distinct::DistinctSums;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::NumericAcc;
+use crate::operators::hash_agg::slot::AggSlot;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::f64_gt_sql;
+use crate::operators::hash_agg::slot::f64_lt_sql;
+use crate::operators::hash_agg::slot::scalar_as_f64;
+use crate::operators::hash_agg::slot::scalar_heap_bytes;
 
 /// MIN and MAX over string, binary and variant values.
 pub struct ViewExtrema {
@@ -431,7 +431,7 @@ impl TypedAccCol {
         }
     }
 
-    pub(super) fn reserve(&mut self, extra: usize) {
+    pub(crate) fn reserve(&mut self, extra: usize) {
         match self {
             Self::Count(v) => v.reserve(extra),
             Self::SumI64 { sums, has_val } => {

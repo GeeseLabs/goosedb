@@ -15,10 +15,10 @@
 use goose_ir::AggFunc;
 use goose_ir::ScalarValue;
 
-use super::numeric::weighted_product;
 use crate::distributed::protocol::BufReader;
 use crate::distributed::protocol::BufWriter;
 use crate::error::ExecError;
+use crate::operators::hash_agg::numeric::weighted_product;
 
 #[derive(Clone, Copy, Debug)]
 struct Origin {
@@ -70,7 +70,7 @@ impl Origin {
 
     fn center(value: &ScalarValue, anchor: &mut Option<Self>, empty: bool) -> Option<f64> {
         let Some(exact) = Self::from_value(value) else {
-            return super::scalar_as_f64(value);
+            return crate::operators::hash_agg::scalar_as_f64(value);
         };
         if empty {
             *anchor = Some(exact);
@@ -173,7 +173,7 @@ impl Moments {
         self.add(x, y)
     }
 
-    pub(super) fn add_f64_pair(&mut self, x: f64, y: f64) -> bool {
+    pub(crate) fn add_f64_pair(&mut self, x: f64, y: f64) -> bool {
         debug_assert!(self.origin_x.is_none() && self.origin_y.is_none());
         self.add(x, y)
     }
@@ -337,7 +337,7 @@ impl Moments {
         if n == 0 {
             return None;
         }
-        let xx = super::numeric::nonnegative_variance(self.xx);
+        let xx = crate::operators::hash_agg::numeric::nonnegative_variance(self.xx);
         Some(match func {
             AggFunc::VarPop => xx / n as f64,
             AggFunc::StddevSampCentered if n > 1 => (xx / (n - 1) as f64).sqrt(),

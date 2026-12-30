@@ -41,26 +41,26 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::PackedCol;
-use super::PreparedWindow;
-/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
-pub(super) use super::ordered_prefix_packed::build_packed_one;
-pub(super) use super::ordered_prefix_packed::compute_packed_prefix;
-pub(super) use super::ordered_prefix_packed::is_identity_order;
-pub(super) use super::ordered_prefix_packed::radix_sort_packed;
-pub(super) use super::ordered_prefix_packed::scatter_packed_rows;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
+use crate::operators::window::PackedCol;
+use crate::operators::window::PreparedWindow;
+/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
+pub(crate) use crate::operators::window::ordered_prefix_packed::build_packed_one;
+pub(crate) use crate::operators::window::ordered_prefix_packed::compute_packed_prefix;
+pub(crate) use crate::operators::window::ordered_prefix_packed::is_identity_order;
+pub(crate) use crate::operators::window::ordered_prefix_packed::radix_sort_packed;
+pub(crate) use crate::operators::window::ordered_prefix_packed::scatter_packed_rows;
 use crate::pool::MorselThreadPool;
 use crate::primitives::key_pack::order_tag;
 
-pub(super) const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
-pub(super) const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
+pub(crate) const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
+pub(crate) const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrefixKind {
+pub(crate) enum PrefixKind {
     SumInt,
     SumUInt,
     SumDecimal { precision: u8, scale: i8 },
@@ -76,7 +76,7 @@ pub(super) enum PrefixKind {
 
 impl PrefixKind {
     #[inline]
-    pub(super) fn is_float(self) -> bool {
+    pub(crate) fn is_float(self) -> bool {
         matches!(self, Self::SumFloat | Self::AvgFloat)
     }
 
@@ -95,14 +95,14 @@ impl PrefixKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PrefixSpec {
-    pub(super) kind: PrefixKind,
-    pub(super) is_range: bool,
-    pub(super) value_slot: Option<usize>,
+pub(crate) struct PrefixSpec {
+    pub(crate) kind: PrefixKind,
+    pub(crate) is_range: bool,
+    pub(crate) value_slot: Option<usize>,
 }
 
 impl PrefixSpec {
-    pub(super) fn from_expr(
+    pub(crate) fn from_expr(
         expr: &WindowExpr,
         input_type: Option<&DataType>,
         output_type: &DataType,
@@ -161,22 +161,22 @@ impl PrefixSpec {
         })
     }
 
-    pub(super) fn from_prepared(w: &PreparedWindow<'_>, output_type: &DataType) -> Option<Self> {
+    pub(crate) fn from_prepared(w: &PreparedWindow<'_>, output_type: &DataType) -> Option<Self> {
         let input_type = w.values.as_ref().map(FlatVector::data_type);
         Self::from_expr(w.expr, input_type.as_ref(), output_type, None)
     }
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct ExactAcc {
-    pub(super) count: i64,
-    pub(super) integer: i128,
-    pub(super) decimal: WideDecimal,
+pub(crate) struct ExactAcc {
+    pub(crate) count: i64,
+    pub(crate) integer: i128,
+    pub(crate) decimal: WideDecimal,
 }
 
 impl ExactAcc {
     #[inline]
-    pub(super) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         self.count += other.count;
         self.integer += other.integer;
         self.decimal.merge(other.decimal);
@@ -184,7 +184,7 @@ impl ExactAcc {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ValReader<'a> {
+pub(crate) enum ValReader<'a> {
     None,
     CountOnly(Option<&'a Bitmap>),
 
@@ -204,7 +204,7 @@ pub(super) enum ValReader<'a> {
 }
 
 impl<'a> ValReader<'a> {
-    pub(super) fn from_flat(kind: PrefixKind, flat: Option<&'a FlatVector>) -> Option<Self> {
+    pub(crate) fn from_flat(kind: PrefixKind, flat: Option<&'a FlatVector>) -> Option<Self> {
         match (kind, flat) {
             (PrefixKind::CountAll, None) => Some(Self::None),
             (PrefixKind::CountCol, Some(v)) => Some(Self::CountOnly(v.nulls())),
@@ -257,7 +257,7 @@ impl<'a> ValReader<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn add_exact(&self, acc: &mut ExactAcc, row: usize) {
+    pub(crate) fn add_exact(&self, acc: &mut ExactAcc, row: usize) {
         match *self {
             Self::None => acc.count += 1,
             Self::CountOnly(nulls) => {
@@ -324,7 +324,7 @@ impl<'a> ValReader<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn add_float(&self, sum: &mut f64, count: &mut i64, row: usize) {
+    pub(crate) fn add_float(&self, sum: &mut f64, count: &mut i64, row: usize) {
         match *self {
             Self::F32(vals, nulls) => {
                 if nulls.is_none_or(|b| b.is_set(row)) {
@@ -396,7 +396,7 @@ struct NullableOrderKey<'a> {
 }
 
 impl<'a> NullableOrderKey<'a> {
-    pub(super) fn from_flat(flat: &'a FlatVector, asc: bool, nulls_first: bool) -> Option<Self> {
+    pub(crate) fn from_flat(flat: &'a FlatVector, asc: bool, nulls_first: bool) -> Option<Self> {
         let packed = PackedCol::from_flat_values(flat, asc)?;
         Some(Self {
             packed,
@@ -443,7 +443,7 @@ fn check_batch_sorted(ok: &NullableOrderKey<'_>, len: usize) -> Option<((u8, u64
 }
 
 #[inline]
-pub(super) fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Option<i64>, ExecError> {
+pub(crate) fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Option<i64>, ExecError> {
     match kind {
         PrefixKind::CountAll | PrefixKind::CountCol => Ok(Some(acc.count)),
         PrefixKind::SumInt => {
@@ -460,7 +460,7 @@ pub(super) fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Optio
 }
 
 #[inline]
-pub(super) fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError> {
+pub(crate) fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError> {
     if acc.count == 0 {
         Ok(None)
     } else {
@@ -471,7 +471,7 @@ pub(super) fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError>
 }
 
 #[inline]
-pub(super) fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
+pub(crate) fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
     if acc.count == 0 {
         return None;
     }
@@ -488,7 +488,7 @@ pub(super) fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64>
 }
 
 #[inline]
-pub(super) fn finalize_decimal(
+pub(crate) fn finalize_decimal(
     acc: ExactAcc,
     precision: u8,
 ) -> exn::Result<Option<i128>, ExecError> {
@@ -506,17 +506,17 @@ pub(super) fn finalize_decimal(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ExactSliceSpec<'a> {
-    pub(super) len: usize,
-    pub(super) is_range: bool,
-    pub(super) initial: ExactAcc,
-    pub(super) trailing_extra: ExactAcc,
-    pub(super) reader: ValReader<'a>,
+pub(crate) struct ExactSliceSpec<'a> {
+    pub(crate) len: usize,
+    pub(crate) is_range: bool,
+    pub(crate) initial: ExactAcc,
+    pub(crate) trailing_extra: ExactAcc,
+    pub(crate) reader: ValReader<'a>,
 }
 
 /// Evaluates an exact prefix scan on a contiguous slice `0..spec.len` whose keys and values are
 /// accessed by `key_at(i)` and `row_at(i)` and writes the results into `dst[0..spec.len]`.
-pub(super) fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
+pub(crate) fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
     spec: ExactSliceSpec<'_>,
     key_at: impl Fn(usize) -> K,
     row_at: impl Fn(usize) -> usize,
@@ -591,7 +591,7 @@ pub(super) fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
 
 /// Fast specialized `SumInt` loop for non-null `i64` values with non-null `PackedCol` keys
 /// (contiguous batch rows `0..len`).
-pub(super) fn fill_sum_i64_contiguous_non_null(
+pub(crate) fn fill_sum_i64_contiguous_non_null(
     vals: &[i64],
     ord: &PackedCol<'_>,
     is_range: bool,
@@ -635,7 +635,7 @@ pub(super) fn fill_sum_i64_contiguous_non_null(
 }
 
 /// Fast specialized `SumInt` loop for non-null `i64` values over an indexed `&[(K, u32)]` slice.
-pub(super) fn fill_sum_i64_indexed_non_null<K: Copy + Eq>(
+pub(crate) fn fill_sum_i64_indexed_non_null<K: Copy + Eq>(
     packed: &[(K, u32)],
     vals: &[i64],
     is_range: bool,
@@ -809,14 +809,14 @@ struct BatchMeta {
 
 /// Attempts to evaluate an unpartitioned ordered prefix-aggregate window stage directly over
 /// locally sorted, non-overlapping input batches without sorting rows or copying input columns.
-pub(super) fn try_execute_ordered_batches(
+pub(crate) fn try_execute_ordered_batches(
     batches: &[RowVector],
-    spec: &super::WindowBatchSpec<'_>,
+    spec: &crate::operators::window::WindowBatchSpec<'_>,
     reservation: &mut MemoryReservation,
     spill_headroom: usize,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
-    let super::WindowBatchSpec {
+    let crate::operators::window::WindowBatchSpec {
         input,
         exprs,
         schema,

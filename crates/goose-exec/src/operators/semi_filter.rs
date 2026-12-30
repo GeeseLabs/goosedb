@@ -216,7 +216,7 @@ fn visit_batch_integers(batch: &RowVector, slot: usize, mut observe: impl FnMut(
         _ => {
             for value in batch
                 .active_indices()
-                .filter_map(|row| super::witness::integer(column, row))
+                .filter_map(|row| crate::operators::witness::integer(column, row))
             {
                 observe(value);
             }

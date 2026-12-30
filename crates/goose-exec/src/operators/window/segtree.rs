@@ -17,23 +17,23 @@
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 
-use super::frames::flat_value_as_f64;
 use crate::error::ExecError;
 use crate::operators::hash_agg::moments::HigherMoments;
 use crate::operators::window::AggSpec;
 use crate::operators::window::FlatVector;
 use crate::operators::window::ScalarValue;
 use crate::operators::window::SelectivityVector;
+use crate::operators::window::frames::flat_value_as_f64;
 
 /// Iterative bottom-up segment tree for `MIN`/`MAX` over arbitrary types when frame endpoints
 /// regress (for example, non-monotonic calendar-month `INTERVAL` `RANGE` frames).
-pub(super) struct ExtremumSegmentTree {
+pub(crate) struct ExtremumSegmentTree {
     size: usize,
     nodes: Vec<Option<u32>>,
 }
 
 impl ExtremumSegmentTree {
-    pub(super) fn build(
+    pub(crate) fn build(
         rows: &[u32],
         valid: impl Fn(usize) -> bool,
         compare: &crate::operators::ordering::Compare<'_>,
@@ -73,7 +73,7 @@ impl ExtremumSegmentTree {
         }
     }
 
-    pub(super) fn query(
+    pub(crate) fn query(
         &self,
         a: usize,
         b: usize,
@@ -104,7 +104,7 @@ impl ExtremumSegmentTree {
 
 /// Central sums for a window segment.
 #[derive(Clone, Copy, Default)]
-pub(super) struct MomentsNode {
+pub(crate) struct MomentsNode {
     count: u64,
     mean: f64,
     m2: f64,

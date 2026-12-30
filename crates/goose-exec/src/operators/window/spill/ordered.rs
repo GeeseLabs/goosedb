@@ -41,7 +41,7 @@ use crate::operators::window::spill::SortExpr;
 use crate::operators::window::spill::TableSet;
 use crate::operators::window::spill::runs::IndexedRun;
 use crate::spill_buffer::SpillableBatchBuffer;
-pub(super) struct SpillCursor<'a> {
+pub(crate) struct SpillCursor<'a> {
     run: &'a IndexedRun,
     stage: &'a WindowStage<'a>,
     span: std::ops::Range<usize>,
@@ -60,7 +60,7 @@ impl<'a> SpillCursor<'a> {
         }
     }
 
-    pub(super) fn load(&mut self, position: usize) -> exn::Result<(usize, bool), ExecError> {
+    pub(crate) fn load(&mut self, position: usize) -> exn::Result<(usize, bool), ExecError> {
         if self.span.contains(&position) {
             return Ok((position - self.span.start, false));
         }
@@ -94,7 +94,7 @@ impl<'a> SpillCursor<'a> {
 impl WindowStage<'_> {
     // Retry only row-ordered expressions. A compound expression must see the
     // whole block so that a later operation cannot report an error first.
-    pub(super) fn eval_slices(
+    pub(crate) fn eval_slices(
         &self,
         batch: &RowVector,
         expr: &Expr,
@@ -126,7 +126,7 @@ impl WindowStage<'_> {
                 let (input, mask) = if len == batch.num_rows {
                     (batch, active)
                 } else {
-                    slice = super::super::slice_referenced_columns(
+                    slice = crate::operators::window::slice_referenced_columns(
                         batch,
                         start,
                         len,
@@ -160,7 +160,7 @@ impl WindowStage<'_> {
         Ok(())
     }
 
-    pub(super) fn eval_filter(
+    pub(crate) fn eval_filter(
         &self,
         batch: &RowVector,
         pred: &Expr,
@@ -221,7 +221,7 @@ impl WindowStage<'_> {
     }
 }
 
-pub(super) struct KeyCursor<'a> {
+pub(crate) struct KeyCursor<'a> {
     compiled: CompiledKeys,
     keys: &'a [SortExpr],
     input: SpillCursor<'a>,
@@ -311,7 +311,7 @@ impl<'a> KeyCursor<'a> {
     }
 }
 
-pub(super) fn scalar_bytes(value: &ScalarValue) -> usize {
+pub(crate) fn scalar_bytes(value: &ScalarValue) -> usize {
     size_of::<ScalarValue>().saturating_add(match value {
         ScalarValue::Utf8(value) => value.capacity(),
         ScalarValue::Binary(value) => value.capacity(),
@@ -328,7 +328,7 @@ pub fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
     seen
 }
 
-pub(super) fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
+pub(crate) fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
     let mut bytes = 0usize;
     value.visit_allocations(&mut |id, size| {
         if seen.insert(id) {
@@ -409,7 +409,7 @@ impl<'a> ValueCursor<'a> {
     }
 }
 
-pub(super) struct OrderedWindow<'a, 'out> {
+pub(crate) struct OrderedWindow<'a, 'out> {
     stage: &'a WindowStage<'a>,
     run: &'a IndexedRun,
     partition: KeyCursor<'a>,
@@ -439,7 +439,7 @@ impl<'a, 'out> OrderedWindow<'a, 'out> {
         }
     }
 
-    pub(super) fn emit_all(&mut self) -> exn::Result<(), ExecError> {
+    pub(crate) fn emit_all(&mut self) -> exn::Result<(), ExecError> {
         let mut start = 0;
         while start < self.run.run.rows {
             let end = self.partition.end_of_span(start, self.run.run.rows)?;
@@ -659,7 +659,7 @@ impl<'a, 'out> OrderedWindow<'a, 'out> {
     }
 }
 
-pub(super) fn emit_window_rows(
+pub(crate) fn emit_window_rows(
     stage: &WindowStage<'_>,
     out: &mut SpillableBatchBuffer,
     mut batch: RowVector,

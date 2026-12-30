@@ -32,31 +32,31 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::FinishSortParams;
-use super::LocalSortState;
-use super::SortPrograms;
-use super::compare_vector_row_to_scalar;
-use super::cutoff;
-use super::gather_chunk_from_batches;
-use super::input_allocations;
-use super::merge;
-use super::note_key_oom;
-use super::radix;
 use crate::error::ExecError;
+use crate::operators::sort::FinishSortParams;
+use crate::operators::sort::LocalSortState;
+use crate::operators::sort::SortPrograms;
+use crate::operators::sort::compare_vector_row_to_scalar;
+use crate::operators::sort::cutoff;
+use crate::operators::sort::gather_chunk_from_batches;
+use crate::operators::sort::input_allocations;
+use crate::operators::sort::merge;
+use crate::operators::sort::note_key_oom;
+use crate::operators::sort::radix;
 
-pub(super) struct TopNIngestSpec<'a> {
-    pub(super) fetch: usize,
-    pub(super) compiled: &'a SortPrograms,
-    pub(super) preserve_dictionaries: bool,
-    pub(super) referenced: &'a [bool],
-    pub(super) global: Option<&'a cutoff::PublishedCutoff>,
-    pub(super) cutoff_out: Option<&'a Arc<cutoff::TopNCutoff>>,
+pub(crate) struct TopNIngestSpec<'a> {
+    pub(crate) fetch: usize,
+    pub(crate) compiled: &'a SortPrograms,
+    pub(crate) preserve_dictionaries: bool,
+    pub(crate) referenced: &'a [bool],
+    pub(crate) global: Option<&'a cutoff::PublishedCutoff>,
+    pub(crate) cutoff_out: Option<&'a Arc<cutoff::TopNCutoff>>,
 }
 
-pub(super) struct TopNIngestStats<'a> {
-    pub(super) counters: &'a mut TopNCounters,
-    pub(super) evaluated_keys: &'a mut usize,
-    pub(super) key_oom: &'a mut bool,
+pub(crate) struct TopNIngestStats<'a> {
+    pub(crate) counters: &'a mut TopNCounters,
+    pub(crate) evaluated_keys: &'a mut usize,
+    pub(crate) key_oom: &'a mut bool,
 }
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -66,10 +66,10 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 /// One retained columnar chunk of TopN candidates with its evaluated flat sort keys.
-pub(super) struct RetainedChunk {
-    pub(super) rows: RowVector,
-    pub(super) keys: Vec<FlatVector>,
-    pub(super) bytes: usize,
+pub(crate) struct RetainedChunk {
+    pub(crate) rows: RowVector,
+    pub(crate) keys: Vec<FlatVector>,
+    pub(crate) bytes: usize,
 }
 
 impl RetainedChunk {
@@ -95,7 +95,7 @@ impl RetainedChunk {
 }
 
 /// Columnar TopN state owned by a single pipeline driver.
-pub(super) struct ColumnarTopN {
+pub(crate) struct ColumnarTopN {
     chunks: Vec<RetainedChunk>,
     total_rows: usize,
     /// True when `chunks[0]` is compacted and sorted best-first with exact length `fetch`, so
@@ -106,7 +106,7 @@ pub(super) struct ColumnarTopN {
 }
 
 impl ColumnarTopN {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             chunks: Vec::new(),
             total_rows: 0,
@@ -115,11 +115,11 @@ impl ColumnarTopN {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.total_rows == 0
     }
 
-    pub(super) fn take_chunks(&mut self) -> Vec<RetainedChunk> {
+    pub(crate) fn take_chunks(&mut self) -> Vec<RetainedChunk> {
         self.total_rows = 0;
         self.has_local_cutoff = false;
         self.cutoff_u64 = None;
@@ -229,7 +229,7 @@ impl ColumnarTopN {
 
     /// Ingests one slice of `source`, filtering out dominated rows in place and retaining only
     /// surviving rows in columnar form.
-    pub(super) fn ingest_slice(
+    pub(crate) fn ingest_slice(
         &mut self,
         input: (&RowVector, usize, usize),
         spec: &TopNIngestSpec<'_>,
@@ -253,7 +253,7 @@ impl ColumnarTopN {
         let batch = if len == source.num_rows {
             source
         } else {
-            slice = super::super::window::slice_referenced_columns(
+            slice = crate::operators::window::slice_referenced_columns(
                 source,
                 start,
                 len,
@@ -266,7 +266,7 @@ impl ColumnarTopN {
         let compacted;
         let eval_batch = if preserve_dictionaries {
             compacted = note_key_oom(
-                super::compact_dictionary_columns(
+                crate::operators::sort::compact_dictionary_columns(
                     batch,
                     batch.selection.as_ref(),
                     referenced,
@@ -299,7 +299,7 @@ impl ColumnarTopN {
             });
             note_key_oom(scratch.absorb_eval_scope_resize(eval_scope, peak), key_oom)?;
             note_key_oom(
-                scratch.try_grow(super::super::window::flatten_workspace_bytes(&value)),
+                scratch.try_grow(crate::operators::window::flatten_workspace_bytes(&value)),
                 key_oom,
             )?;
             let key = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
@@ -536,7 +536,7 @@ impl ColumnarTopN {
     }
 
     /// Moves all retained columnar chunks into the external sort fallback without scalar boxing.
-    pub(super) fn drain_to_sort(
+    pub(crate) fn drain_to_sort(
         &mut self,
         sort: &mut LocalSortState,
         reservation: &mut MemoryReservation,
@@ -671,20 +671,22 @@ fn gather_keys_from_chunks(
 }
 
 /// Final multi-driver columnar merge for `merge_topn_candidates`.
-pub(super) fn merge_columnar_chunks(
+pub(crate) fn merge_columnar_chunks(
     chunks: Vec<RetainedChunk>,
     mut charge: MemoryReservation,
     compiled: Arc<SortPrograms>,
     params: &FinishSortParams<'_>,
     counters: &mut TopNCounters,
     check: &impl Fn() -> exn::Result<(), ExecError>,
-) -> exn::Result<super::MergedTopN, ExecError> {
+) -> exn::Result<crate::operators::sort::MergedTopN, ExecError> {
     let fetch = params.fetch.expect("TopN always has a fetch bound");
     let total_rows: usize = chunks.iter().map(|c| c.rows.num_rows).sum();
     let keep_end = total_rows.min(fetch);
     let skip = params.skip.min(keep_end);
     if skip >= keep_end {
-        return Ok(super::MergedTopN::Done(BatchStream::default()));
+        return Ok(crate::operators::sort::MergedTopN::Done(
+            BatchStream::default(),
+        ));
     }
     let out = match gather_columnar_chunks(
         &chunks,
@@ -700,11 +702,11 @@ pub(super) fn merge_columnar_chunks(
                 return Err(err);
             };
             charge.clear();
-            let mut sort = super::topn_sort_fallback(params, runtime, compiled);
+            let mut sort = crate::operators::sort::topn_sort_fallback(params, runtime, compiled);
             for chunk in chunks {
                 sort.ingest_unmetered_with(chunk.rows, params.cancelled, params.parent_cancelled)?;
             }
-            return Ok(super::MergedTopN::Spilled(vec![sort]));
+            return Ok(crate::operators::sort::MergedTopN::Spilled(vec![sort]));
         }
         Err(err) => return Err(err),
     };
@@ -713,7 +715,7 @@ pub(super) fn merge_columnar_chunks(
     let stream = out.finish()?;
     params.metrics.add_rows_out(stream.num_rows() as u64);
     params.metrics.add_batches_out(stream.num_batches() as u64);
-    Ok(super::MergedTopN::Done(stream))
+    Ok(crate::operators::sort::MergedTopN::Done(stream))
 }
 
 fn gather_columnar_chunks(

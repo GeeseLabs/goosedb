@@ -54,7 +54,7 @@ use crate::primitives::tuple_arena::buffer_bytes;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
 
 /// Sparse dictionary slabs above this size are repacked instead of retained whole.
-pub(super) const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
+pub(crate) const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
 /// Minimum total rows before engaging parallel page-sharded packing.
 const PARALLEL_PACK_MIN_ROWS: usize = 16_384;
 
@@ -117,13 +117,13 @@ impl TupleLayout {
 /// Paged row-oriented build tuple store.
 pub(crate) struct TupleContainer {
     pub(crate) layout: TupleLayout,
-    pub(super) pages: Vec<Vec<u8>>,
-    pub(super) var_buffers: Arc<Vec<StringBuffer>>,
+    pub(crate) pages: Vec<Vec<u8>>,
+    pub(crate) var_buffers: Arc<Vec<StringBuffer>>,
     /// Prefix of `var_buffers` zero-copy shared from input batches (for accurate
     /// memory accounting when the caller retains input batches for Grace fallback).
-    pub(super) shared_var_count: usize,
-    pub(super) variant_buffers: Vec<Vec<u8>>,
-    pub(super) col_has_nulls: Vec<bool>,
+    pub(crate) shared_var_count: usize,
+    pub(crate) variant_buffers: Vec<Vec<u8>>,
+    pub(crate) col_has_nulls: Vec<bool>,
 }
 
 /// Estimates NEW heap bytes allocated by `TupleContainer` (excluding zero-copy shared

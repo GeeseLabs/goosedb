@@ -53,18 +53,18 @@ use self::payload::transpose_needed_columns;
 use self::rf::ExistenceBitsetBudgets;
 use self::rf::ExistenceBitsetSpec;
 use self::rf::try_build_existence_int_bitset;
-use super::HashJoinTable;
-use super::RF_DEFAULT_SELECTIVITY;
-use super::direct_memory_budget_from_pool;
-use super::filter::IntKeyChunk;
-use super::filter::IntKeySource;
-use super::filter::visit_int_chunk;
-use super::lookup::Lookup;
-use super::rf_memory_budget_from_pool;
-use super::tuple_store::TupleContainer;
-use super::tuple_store::TupleLayout;
-use super::tuple_store::estimate_tuple_container_bytes;
 use crate::config::FastPath;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::RF_DEFAULT_SELECTIVITY;
+use crate::operators::hash_join::direct_memory_budget_from_pool;
+use crate::operators::hash_join::filter::IntKeyChunk;
+use crate::operators::hash_join::filter::IntKeySource;
+use crate::operators::hash_join::filter::visit_int_chunk;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::rf_memory_budget_from_pool;
+use crate::operators::hash_join::tuple_store::TupleContainer;
+use crate::operators::hash_join::tuple_store::TupleLayout;
+use crate::operators::hash_join::tuple_store::estimate_tuple_container_bytes;
 
 /// Minimum active build row count before packing a multi-column build payload into
 /// `TupleContainer`. Small dimension tables (`<= 16_384` rows, including multi-batch
@@ -116,7 +116,7 @@ pub struct InputCharge<'a> {
 
 /// Borrows a collector's charge while attempting to build an index. Keeping the
 /// loan reserved until success makes rollback atomic even under parallel builds.
-pub(super) struct BuildCharge<'a> {
+pub(crate) struct BuildCharge<'a> {
     reservation: Option<MemoryReservation>,
     lender: Option<&'a mut MemoryReservation>,
     loan_bytes: usize,
@@ -153,11 +153,11 @@ impl<'a> BuildCharge<'a> {
         })
     }
 
-    pub(super) fn retains_input(&self) -> bool {
+    pub(crate) fn retains_input(&self) -> bool {
         self.input_retained
     }
 
-    pub(super) fn resize(&mut self, bytes: usize) -> exn::Result<(), ExecError> {
+    pub(crate) fn resize(&mut self, bytes: usize) -> exn::Result<(), ExecError> {
         self.reservation
             .as_mut()
             .expect("build charge")
@@ -313,7 +313,7 @@ impl HashJoinTable {
                 .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
         })?;
         // u32::MAX is the chain terminator and must never identify a row.
-        if n > super::EMPTY_BUCKET as usize {
+        if n > crate::operators::hash_join::EMPTY_BUCKET as usize {
             return Err(exn::Exn::new(ExecError::overflow(
                 "Hash join build has too many rows for its row IDs",
             )));
@@ -805,7 +805,7 @@ impl HashJoinTable {
                 (build_batch, None, extra_key_map, num_batches, pinned)
             };
 
-        let matched_bytes = if super::emits_build_after_probe(join_type) {
+        let matched_bytes = if crate::operators::hash_join::emits_build_after_probe(join_type) {
             n
         } else {
             0
@@ -887,8 +887,8 @@ impl HashJoinTable {
                 .saturating_add(extra_key_bytes),
         )?;
 
-        let matched_build = if super::emits_build_after_probe(join_type) {
-            super::alloc_unmatched_flags(n, drivers)
+        let matched_build = if crate::operators::hash_join::emits_build_after_probe(join_type) {
+            crate::operators::hash_join::alloc_unmatched_flags(n, drivers)
         } else {
             Vec::new()
         };
@@ -1026,7 +1026,7 @@ impl HashJoinTable {
                     .as_ref()
                     .map_or(usize::MAX, |p| p.available_bytes() / 4),
             );
-            super::filter::CompositeBloomFilter::try_build_from_lookup(
+            crate::operators::hash_join::filter::CompositeBloomFilter::try_build_from_lookup(
                 idx,
                 bloom_budget,
                 drivers,
@@ -1106,7 +1106,7 @@ impl HashJoinTable {
     pub fn unique_single_int_checked(&self) -> bool {
         self.index
             .as_ref()
-            .is_some_and(super::lookup::Lookup::unique_single_int_checked)
+            .is_some_and(crate::operators::hash_join::lookup::Lookup::unique_single_int_checked)
     }
 
     pub(crate) fn has_tuple_store(&self) -> bool {

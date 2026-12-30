@@ -18,9 +18,9 @@ use std::mem::MaybeUninit;
 
 use parking_lot::Mutex;
 
-use super::super::super::ordering::sort_row_indices;
-use super::PARALLEL_RADIX_MIN_ROWS;
-use super::SMALL_BUCKET_LIMIT;
+use crate::operators::ordering::sort_row_indices;
+use crate::operators::sort::radix::PARALLEL_RADIX_MIN_ROWS;
+use crate::operators::sort::radix::SMALL_BUCKET_LIMIT;
 use crate::pool::MorselThreadPool;
 
 type ScatterTargets<'a, T> = Vec<&'a mut [MaybeUninit<T>]>;

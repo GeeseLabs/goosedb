@@ -16,7 +16,6 @@
 
 use std::collections::VecDeque;
 
-use super::extrema::ExtremaQueue;
 use crate::ExecError;
 use crate::MemoryReservation;
 use crate::operators::hash_agg::moments::Moments;
@@ -32,6 +31,7 @@ use crate::operators::window::frames::SlidingNumericAcc;
 use crate::operators::window::frames::ntile_bucket;
 use crate::operators::window::frames::resolve_offset_target;
 use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::extrema::ExtremaQueue;
 use crate::operators::window::spill::ordered::ValueCursor;
 use crate::operators::window::spill::ordered::scalar_bytes;
 use crate::operators::window::spill::runs::IndexedRun;
@@ -160,7 +160,7 @@ impl SlidingMomentsQueue {
     }
 }
 
-pub(super) struct FrameState<'a> {
+pub(crate) struct FrameState<'a> {
     expr: &'a WindowExpr,
     input_type: DataType,
     output_type: DataType,
@@ -247,7 +247,7 @@ impl<'a> FrameState<'a> {
         })
     }
 
-    pub(super) fn compute(
+    pub(crate) fn compute(
         &mut self,
         payload: &RowVector,
         local: usize,

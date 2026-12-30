@@ -39,11 +39,11 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::AggSpec;
-use super::ColumnarAccs;
-use super::TypedAccCol;
-use super::numeric::NumericAcc;
-use super::numeric::SMALL_DECIMAL_GROUPS;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::TypedAccCol;
+use crate::operators::hash_agg::numeric::NumericAcc;
+use crate::operators::hash_agg::numeric::wide_decimal::SMALL_DECIMAL_GROUPS;
 
 pub const CHUNK_ROWS: usize = 4096;
 const LANES: usize = 4;

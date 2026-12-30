@@ -53,8 +53,6 @@ pub(crate) use prefilter::slice_selectivity;
 pub use prefilter::streaming_bounded_rank_prefilter;
 pub use spill::WindowStage;
 
-use super::ordering::comparator;
-use super::ordering::concat_batches;
 use crate::config::ExecutionConfig;
 use crate::config::FastPath;
 use crate::error::ExecError;
@@ -67,6 +65,8 @@ use crate::operators::exchange::PreparedValue;
 use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::AggSlot;
 use crate::operators::hash_agg::AggSpec;
+use crate::operators::ordering::comparator;
+use crate::operators::ordering::concat_batches;
 use crate::pool::MorselThreadPool;
 
 pub struct PreparedWindow<'a> {
@@ -281,10 +281,10 @@ pub fn execute_batches_with_cancel(
     .batches)
 }
 
-pub(super) struct WindowOutput {
-    pub(super) batches: Vec<RowVector>,
-    pub(super) pre_filter_rows: u64,
-    pub(super) pre_filter_batches: u64,
+pub(crate) struct WindowOutput {
+    pub(crate) batches: Vec<RowVector>,
+    pub(crate) pre_filter_rows: u64,
+    pub(crate) pre_filter_batches: u64,
 }
 
 fn apply_post_filter(
@@ -588,7 +588,7 @@ fn execute_charged(
         |e: &Expr, program: &PreparedValue| -> exn::Result<FlatVector, ExecError> {
             if eval_workers <= 1
                 || matches!(e, Expr::Column { .. } | Expr::Literal(_))
-                || super::sort::count_fallible_ops(e, &batch.schema) > 1
+                || crate::operators::sort::count_fallible_ops(e, &batch.schema) > 1
             {
                 return Ok(program.eval(e, &batch, None)?.to_flat());
             }
@@ -613,11 +613,12 @@ fn execute_charged(
                                 allocations: &mut goose_ir::hash::TableSet<usize>|
      -> exn::Result<FlatVector, ExecError> {
         let base = reservation.bytes();
-        let referenced = super::sort::exprs_referenced_columns(std::iter::once(e), &batch.schema);
+        let referenced =
+            crate::operators::sort::exprs_referenced_columns(std::iter::once(e), &batch.schema);
         let mut temp_seen = allocations.clone();
-        let can_slice = super::sort::count_fallible_ops(e, &batch.schema) <= 1;
+        let can_slice = crate::operators::sort::count_fallible_ops(e, &batch.schema) <= 1;
         let out = if matches!(e, Expr::Column { .. } | Expr::Literal(_)) || n <= 1 || !can_slice {
-            let compacted = super::sort::compact_dictionary_columns(
+            let compacted = crate::operators::sort::compact_dictionary_columns(
                 &batch,
                 active,
                 &referenced,
@@ -656,7 +657,7 @@ fn execute_charged(
                 let slice_active_owned = active.map(|sel| slice_selectivity(sel, start, len));
                 let slice_active = slice_active_owned.as_ref();
                 compacted_added.clear();
-                let compacted = match super::sort::compact_dictionary_columns(
+                let compacted = match crate::operators::sort::compact_dictionary_columns(
                     &slice,
                     slice_active,
                     &referenced,
@@ -789,110 +790,111 @@ fn execute_charged(
         let parallel = (workers > 1).then_some((pool.as_ref(), workers));
         programs.evaluate(first, parallel, evaluate_key, &mut charge_vector)?
     };
-    let eval_filter_chunked_bounded =
-        |pred: &Expr,
-         program: &PreparedFilter,
-         reservation: &mut MemoryReservation,
-         allocations: &goose_ir::hash::TableSet<usize>|
-         -> exn::Result<goose_vector::SelectivityVector, ExecError> {
-            let base = reservation.bytes();
-            let can_slice = super::sort::count_fallible_ops(pred, &batch.schema) <= 1;
-            let referenced =
-                super::sort::exprs_referenced_columns(std::iter::once(pred), &batch.schema);
-            let mut temp_seen = allocations.clone();
-            if n <= 1 || !can_slice {
-                let compacted = super::sort::compact_dictionary_columns(
-                    &batch,
-                    None,
-                    &referenced,
-                    reservation,
-                    &mut temp_seen,
-                    None,
-                )?;
-                let eval_scope = reservation
-                    .pool()
-                    .and_then(MemoryPool::enter_eval_memory_scope);
-                let sel = program.eval(pred, &compacted)?;
-                drop(compacted);
-                reservation
-                    .absorb_eval_scope_resize(eval_scope, base.saturating_add(n.div_ceil(8)))?;
-                return Ok(sel);
-            }
-            let mut bits = goose_vector::MutableBitmap::with_capacity(n);
-            let bitmap_bytes = n.div_ceil(8);
-            reservation.try_grow(bitmap_bytes)?;
-            let out_base = reservation.bytes();
-            let mut start = 0usize;
-            let mut step = if eval_workers <= 1 {
-                n.clamp(1, 8192)
-            } else {
-                n.div_ceil(eval_workers).max(8192)
-            };
-            let mut compacted_added = Vec::new();
-            while start < n {
-                check_cancelled()?;
-                let len = step.min(n - start);
-                let slice_base = reservation.bytes();
-                let slice = slice_referenced_columns(&batch, start, len, &referenced, reservation)?;
-                compacted_added.clear();
-                let compacted = match super::sort::compact_dictionary_columns(
-                    &slice,
-                    None,
-                    &referenced,
-                    reservation,
-                    &mut temp_seen,
-                    Some(&mut compacted_added),
-                ) {
-                    Ok(c) => c,
-                    Err(err)
-                        if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
-                            && len > 1 =>
-                    {
-                        for id in compacted_added.drain(..) {
-                            temp_seen.remove(&id);
-                        }
-                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
-                        step = (len / 2).max(1);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                let eval_scope = reservation
-                    .pool()
-                    .and_then(MemoryPool::enter_eval_memory_scope);
-                let sel = match program.eval(pred, &compacted) {
-                    Ok(s) => s,
-                    Err(err)
-                        if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
-                            && len > 1 =>
-                    {
-                        drop(eval_scope);
-                        drop(compacted);
-                        for id in compacted_added.drain(..) {
-                            temp_seen.remove(&id);
-                        }
-                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
-                        step = (len / 2).max(1);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                drop(eval_scope);
-                drop(compacted);
-                for id in compacted_added.drain(..) {
-                    temp_seen.remove(&id);
-                }
-                reservation.shrink(reservation.bytes().saturating_sub(out_base));
-                for i in 0..len {
-                    bits.push(sel.is_selected(i));
-                }
-                start += len;
-                step = len;
-            }
-            Ok(goose_vector::SelectivityVector::from_bitmap(bits.freeze()))
+    let eval_filter_chunked_bounded = |pred: &Expr,
+                                       program: &PreparedFilter,
+                                       reservation: &mut MemoryReservation,
+                                       allocations: &goose_ir::hash::TableSet<usize>|
+     -> exn::Result<
+        goose_vector::SelectivityVector,
+        ExecError,
+    > {
+        let base = reservation.bytes();
+        let can_slice = crate::operators::sort::count_fallible_ops(pred, &batch.schema) <= 1;
+        let referenced =
+            crate::operators::sort::exprs_referenced_columns(std::iter::once(pred), &batch.schema);
+        let mut temp_seen = allocations.clone();
+        if n <= 1 || !can_slice {
+            let compacted = crate::operators::sort::compact_dictionary_columns(
+                &batch,
+                None,
+                &referenced,
+                reservation,
+                &mut temp_seen,
+                None,
+            )?;
+            let eval_scope = reservation
+                .pool()
+                .and_then(MemoryPool::enter_eval_memory_scope);
+            let sel = program.eval(pred, &compacted)?;
+            drop(compacted);
+            reservation.absorb_eval_scope_resize(eval_scope, base.saturating_add(n.div_ceil(8)))?;
+            return Ok(sel);
+        }
+        let mut bits = goose_vector::MutableBitmap::with_capacity(n);
+        let bitmap_bytes = n.div_ceil(8);
+        reservation.try_grow(bitmap_bytes)?;
+        let out_base = reservation.bytes();
+        let mut start = 0usize;
+        let mut step = if eval_workers <= 1 {
+            n.clamp(1, 8192)
+        } else {
+            n.div_ceil(eval_workers).max(8192)
         };
+        let mut compacted_added = Vec::new();
+        while start < n {
+            check_cancelled()?;
+            let len = step.min(n - start);
+            let slice_base = reservation.bytes();
+            let slice = slice_referenced_columns(&batch, start, len, &referenced, reservation)?;
+            compacted_added.clear();
+            let compacted = match crate::operators::sort::compact_dictionary_columns(
+                &slice,
+                None,
+                &referenced,
+                reservation,
+                &mut temp_seen,
+                Some(&mut compacted_added),
+            ) {
+                Ok(c) => c,
+                Err(err)
+                    if can_slice
+                        && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                        && len > 1 =>
+                {
+                    for id in compacted_added.drain(..) {
+                        temp_seen.remove(&id);
+                    }
+                    reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                    step = (len / 2).max(1);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let eval_scope = reservation
+                .pool()
+                .and_then(MemoryPool::enter_eval_memory_scope);
+            let sel = match program.eval(pred, &compacted) {
+                Ok(s) => s,
+                Err(err)
+                    if can_slice
+                        && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                        && len > 1 =>
+                {
+                    drop(eval_scope);
+                    drop(compacted);
+                    for id in compacted_added.drain(..) {
+                        temp_seen.remove(&id);
+                    }
+                    reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                    step = (len / 2).max(1);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            drop(eval_scope);
+            drop(compacted);
+            for id in compacted_added.drain(..) {
+                temp_seen.remove(&id);
+            }
+            reservation.shrink(reservation.bytes().saturating_sub(out_base));
+            for i in 0..len {
+                bits.push(sel.is_selected(i));
+            }
+            start += len;
+            step = len;
+        }
+        Ok(goose_vector::SelectivityVector::from_bitmap(bits.freeze()))
+    };
     let compare = comparator(&ordering, &first.order_by);
     let mut prepared = Vec::with_capacity(exprs.len());
     for expr in exprs {
@@ -1179,9 +1181,11 @@ fn execute_charged(
                                 let ru = r as usize;
                                 buf.push(((c0.key(ru), c1.key(ru)), r));
                             }
-                            super::ordering::sort_row_indices(&mut buf, shard_workers, |a, b| {
-                                a.cmp(b)
-                            });
+                            crate::operators::ordering::sort_row_indices(
+                                &mut buf,
+                                shard_workers,
+                                |a, b| a.cmp(b),
+                            );
                             ordered_prefix::compute_packed_prefix(
                                 &buf,
                                 &prepared,

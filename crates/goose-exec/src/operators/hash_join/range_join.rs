@@ -23,10 +23,10 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::HashJoinTable;
-use super::probe::MatchRows;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::probe::MatchRows;
 use crate::operators::ie_join::IeJoinPlan;
 use crate::operators::ie_join::InequalityOp;
 use crate::operators::ordering::cmp_flat_nonnull;
@@ -140,7 +140,7 @@ pub(crate) struct RangeIndex {
 }
 
 impl HashJoinTable {
-    pub(super) fn charge_range_batch(
+    pub(crate) fn charge_range_batch(
         &self,
         batch: &RowVector,
     ) -> exn::Result<Option<MemoryReservation>, ExecError> {
@@ -211,11 +211,11 @@ fn prioritize(
 }
 
 impl RangeIndex {
-    pub(super) fn has_residual(&self) -> bool {
+    pub(crate) fn has_residual(&self) -> bool {
         self.spec.residual
     }
 
-    pub(super) fn matches<'a>(
+    pub(crate) fn matches<'a>(
         &'a self,
         probe: &'a RowVector,
         build: &'a RowVector,

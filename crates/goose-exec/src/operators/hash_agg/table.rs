@@ -38,13 +38,13 @@ pub use self::arena::MAX_UTF8_PAGE_BYTES;
 pub use self::arena::MIN_UTF8_PAGE_BYTES;
 pub use self::arena::StringArena;
 use self::arena::eq_bytes_fast;
-pub(super) use self::arena::eq_stored_str_view;
-pub(super) use self::arena::rebase;
+pub(crate) use self::arena::eq_stored_str_view;
+pub(crate) use self::arena::rebase;
 pub use self::arena::store_str_bytes;
 pub use self::arena::store_str_bytes_paged;
 pub use self::arena::store_str_view_with_base;
 pub use self::arena::store_str_view_with_base_paged;
-pub(super) use self::arena::stored_variant;
+pub(crate) use self::arena::stored_variant;
 pub use self::arena::stored_view_bytes;
 pub use self::key_col::GroupKeyStore;
 pub use self::key_col::KeyColReader;
@@ -59,22 +59,22 @@ pub use self::stores::RowKeyStore;
 pub use self::stores::RowMergeCtx;
 pub use self::stores::Utf8AggTable;
 pub use self::stores::Utf8KeyStore;
-pub(in crate::operators) use self::stores::Utf8ProbeCtx;
+pub(crate) use self::stores::Utf8ProbeCtx;
 #[cfg(feature = "test-utils")]
 pub use self::stores::integer_group_ids;
-pub(in crate::operators) use self::stores::integral_group_key;
-use super::packed;
-use super::slot::AggSpec;
-use super::slot::ColumnarAccs;
-use super::slot::HashAggMode;
+pub(crate) use self::stores::integral_group_key;
 use crate::memory_pool::SharedSlabs;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::slot::AggSpec;
+use crate::operators::hash_agg::slot::ColumnarAccs;
+use crate::operators::hash_agg::slot::HashAggMode;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
 pub const MAX_ADOPTED_INPUT_SLAB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADOPTED_INPUT_GROUPS: usize = 8;
 
 #[inline(always)]
-pub(super) fn push_null_flag(
+pub(crate) fn push_null_flag(
     nulls: &mut Vec<u8>,
     has_null: &mut bool,
     prev_len: usize,
@@ -91,7 +91,7 @@ pub(super) fn push_null_flag(
     }
 }
 
-pub(super) fn build_nulls_from_u8(nulls: &[u8], has_null: bool) -> Option<Bitmap> {
+pub(crate) fn build_nulls_from_u8(nulls: &[u8], has_null: bool) -> Option<Bitmap> {
     if !has_null || nulls.iter().all(|&x| x == 0) {
         return None;
     }
@@ -160,9 +160,9 @@ pub fn slot_hash(hash: u64) -> u64 {
 
 pub struct AggHashTable<K: GroupKeyStore> {
     pub slots: Vec<u32>,
-    pub(in crate::operators) hashes: Vec<u64>,
+    pub(crate) hashes: Vec<u64>,
     pub num_groups: usize,
-    pub(in crate::operators) rehash_count: u64,
+    pub(crate) rehash_count: u64,
     pub keys: K,
     pub accs: ColumnarAccs,
 }
@@ -213,7 +213,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     // factor. String keys use its remaining bits to reject a probe before
     // touching the out-of-line group hash or string descriptor.
     #[inline]
-    pub(in crate::operators) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
+    pub(crate) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
         let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
         (ids, (key >> 32) as u32 & !ids)
     }
@@ -223,22 +223,22 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     /// See [`check_group_capacity`].
-    pub(super) fn check_group_capacity(
+    pub(crate) fn check_group_capacity(
         &self,
         additional: usize,
     ) -> exn::Result<(), crate::error::ExecError> {
         check_group_capacity(self.num_groups, additional)
     }
 
-    pub(super) fn needs_slots(&self, additional: usize) -> bool {
+    pub(crate) fn needs_slots(&self, additional: usize) -> bool {
         (self.indexed_groups() + additional) * 10 >= self.slots.len() * 7
     }
 
-    pub(super) fn slot_target(&self, additional: usize) -> usize {
+    pub(crate) fn slot_target(&self, additional: usize) -> usize {
         ((self.indexed_groups() + additional) * 10 / 7 + 1).next_power_of_two()
     }
 
-    pub(super) fn admit_groups(
+    pub(crate) fn admit_groups(
         &mut self,
         additional: usize,
         charge: &mut crate::memory_pool::MemoryReservation,
@@ -251,7 +251,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
-    pub(super) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
+    pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
         let mask = self.slots.len() - 1;
         let key = Self::slot_key(hash);
         let (ids, tag) = Self::slot_bits(mask, key);
@@ -281,7 +281,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
-    pub(super) fn rehash(&mut self) {
+    pub(crate) fn rehash(&mut self) {
         self.rehash_to(self.slots.len() * 2);
     }
 
@@ -572,7 +572,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     /// Each entry in partition `p` maps to sub-partition `sub` at global index `p + sub *
     /// old_partitions`, which is bit-identical to `((h >> 48) as usize) & (new_partitions -
     /// 1)`.
-    pub(super) fn split_into_sub_partitions(
+    pub(crate) fn split_into_sub_partitions(
         mut self,
         old_partitions: usize,
         new_partitions: usize,
@@ -628,7 +628,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         parts
     }
 
-    pub(super) fn emit_batches_with(
+    pub(crate) fn emit_batches_with(
         mut self,
         output_schema: &Arc<Schema>,
         mode: &HashAggMode,
@@ -669,7 +669,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
-    pub(super) fn emit_batches(
+    pub(crate) fn emit_batches(
         self,
         output_schema: &Arc<Schema>,
         mode: &HashAggMode,
@@ -678,12 +678,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.emit_final_batches(output_schema, mode, batch_size, None)
     }
 
-    pub(super) fn emit_final_batches(
+    pub(crate) fn emit_final_batches(
         self,
         output_schema: &Arc<Schema>,
         mode: &HashAggMode,
         batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
+        sink: Option<crate::operators::hash_agg::FinalGroupSink<'_>>,
     ) -> exn::Result<Vec<RowVector>, crate::error::ExecError> {
         let mut out = Vec::new();
         self.emit_batches_with(output_schema, mode, batch_size, |batch| {

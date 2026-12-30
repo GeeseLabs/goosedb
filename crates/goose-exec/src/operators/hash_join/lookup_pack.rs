@@ -81,7 +81,7 @@ macro_rules! with_int_slice {
         }
     };
 }
-pub(super) use with_int_slice;
+pub(crate) use with_int_slice;
 
 /// Returns true for every integer type whose values embed losslessly in `i64`.
 #[inline]
@@ -171,7 +171,7 @@ fn integer_candidate(probe: &goose_ir::ScalarValue, build: &DataType) -> Option<
 /// Each non-null row that equals some value of the build domain under SQL comparison
 /// is packed to that value; every other row is cleared from the returned validity,
 /// so it can never match.
-pub(super) fn pack_cross_type_int_probe(
+pub(crate) fn pack_cross_type_int_probe(
     key: &FlatVector,
     build: &DataType,
     out: &mut [u64],
@@ -218,7 +218,7 @@ pub fn width(t: &DataType) -> Option<u32> {
 }
 
 // Append fields in build-layout order for single-key integer packing.
-pub(super) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
+pub(crate) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
     with_int_slice!(key, |s| {
         for (dst, &v) in out.iter_mut().zip(&s[start..]) {
             *dst = to_i64(v) as u64;
@@ -228,7 +228,7 @@ pub(super) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
 
 /// Computes per-column `(min, max)` across all rows where every key column is non-null.
 /// Returns `None` when zero valid tuples exist.
-pub(super) fn compute_domain_bounds(
+pub(crate) fn compute_domain_bounds(
     keys: &[FlatVector],
     valid: Option<&Bitmap>,
     rows: usize,
@@ -303,7 +303,7 @@ pub(super) fn compute_domain_bounds(
     any.then(|| mins.into_iter().zip(maxs).collect())
 }
 
-pub(super) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
+pub(crate) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
     let mut fields = Vec::with_capacity(bounds.len());
     let mut packer = KeyPacker::new(128);
     for &(min, max) in bounds {
@@ -315,7 +315,7 @@ pub(super) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainFi
 }
 
 /// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`).
-pub(super) fn pack_domain_build<T>(
+pub(crate) fn pack_domain_build<T>(
     keys: &[FlatVector],
     fields: &[DomainField],
     start: usize,
@@ -341,7 +341,7 @@ pub(super) fn pack_domain_build<T>(
 
 /// Packs probe-side integer keys and returns an optional validity bitmap excluding any
 /// row whose key falls outside the build domain `[min, min + span]`.
-pub(super) fn pack_domain_probe<T>(
+pub(crate) fn pack_domain_probe<T>(
     keys: &[FlatVector],
     fields: &[DomainField],
     out: &mut [T],
@@ -391,7 +391,7 @@ where
         (None, None) => None,
     }
 }
-pub(super) fn hash_wide(v: u128) -> u64 {
+pub(crate) fn hash_wide(v: u128) -> u64 {
     goose_ir::hash::hash_bytes(&v.to_le_bytes())
 }
 

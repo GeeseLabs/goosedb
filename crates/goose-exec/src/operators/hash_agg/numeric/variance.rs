@@ -65,7 +65,7 @@ pub fn merge_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, b: u64, bm: f64
 }
 
 #[inline(always)]
-pub(super) fn add_centered_i64(
+pub(crate) fn add_centered_i64(
     n: &mut u64,
     origin: &mut i64,
     mean: &mut f64,
@@ -89,7 +89,7 @@ pub(super) fn add_centered_i64(
 }
 
 #[inline(always)]
-pub(super) fn add_centered_narrow(
+pub(crate) fn add_centered_narrow(
     n: &mut u64,
     origin: &mut i64,
     mean: &mut f64,
@@ -114,14 +114,14 @@ pub(super) fn add_centered_narrow(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CenteredVariance {
-    pub(super) n: u64,
-    pub(super) origin: i64,
-    pub(super) mean: f64,
-    pub(super) m2: f64,
+pub(crate) struct CenteredVariance {
+    pub(crate) n: u64,
+    pub(crate) origin: i64,
+    pub(crate) mean: f64,
+    pub(crate) m2: f64,
 }
 
-pub(super) fn merge_centered_i64(
+pub(crate) fn merge_centered_i64(
     n: &mut u64,
     origin: &mut i64,
     mean: &mut f64,

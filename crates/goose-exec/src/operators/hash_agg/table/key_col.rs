@@ -114,7 +114,7 @@ pub enum KeyColReader<'a> {
 
 impl<'a> KeyColReader<'a> {
     /// Return the borrowed cell's reader and physical index, including outer dictionary NULLs.
-    pub(in super::super) fn cell(column: &'a Vector, row: usize) -> (Self, usize) {
+    pub(crate) fn cell(column: &'a Vector, row: usize) -> (Self, usize) {
         match column.decoded_row(row) {
             Some(goose_vector::DecodedRow::Flat(f, i)) => (Self::from_flat(f), i),
             Some(goose_vector::DecodedRow::Constant(v)) => (Self::Const(v), 0),
@@ -213,7 +213,7 @@ pub enum StoredKeyCol {
 
 impl KeyColReader<'_> {
     #[inline(always)]
-    pub(in super::super) fn word(&self, row: usize) -> Option<u128> {
+    pub(crate) fn word(&self, row: usize) -> Option<u128> {
         macro_rules! valid {
             ($nulls:expr,$value:expr) => {
                 $nulls.is_none_or(|b| b.is_set(row)).then(|| $value)
@@ -294,14 +294,14 @@ impl StoredKeyCol {
     }
 
     #[inline]
-    pub(super) fn mark_has_null(&mut self) {
+    pub(crate) fn mark_has_null(&mut self) {
         match self {
             Self::Fixed { has_null_hint, .. } => *has_null_hint = true,
             Self::Bytes { has_null, .. } => *has_null = true,
         }
     }
 
-    pub(super) fn reserve(&mut self, extra: usize) {
+    pub(crate) fn reserve(&mut self, extra: usize) {
         match self {
             Self::Fixed { values, .. } => values.reserve(extra),
             Self::Bytes {
@@ -319,7 +319,7 @@ impl StoredKeyCol {
     }
 
     #[inline]
-    pub(super) fn push_word(&mut self, value: Option<u128>) {
+    pub(crate) fn push_word(&mut self, value: Option<u128>) {
         let Self::Fixed {
             values,
             signed64,
@@ -341,15 +341,10 @@ impl StoredKeyCol {
         values.push(value);
     }
     #[inline(always)]
-    pub(in super::super) fn eq_reader(
-        &self,
-        gid: usize,
-        reader: &KeyColReader<'_>,
-        row: usize,
-    ) -> bool {
+    pub(crate) fn eq_reader(&self, gid: usize, reader: &KeyColReader<'_>, row: usize) -> bool {
         probe::matches(self, reader, gid, row)
     }
-    pub(in super::super) fn eq_scalar(&self, gid: usize, sv: &ScalarValue) -> bool {
+    pub(crate) fn eq_scalar(&self, gid: usize, sv: &ScalarValue) -> bool {
         match self {
             Self::Fixed { values, .. } => values.word(gid) == scalar_key_word(sv),
             Self::Bytes {
@@ -372,7 +367,7 @@ impl StoredKeyCol {
         }
     }
     #[inline]
-    pub(in super::super) fn push_from_reader(&mut self, reader: &KeyColReader<'_>, row: usize) {
+    pub(crate) fn push_from_reader(&mut self, reader: &KeyColReader<'_>, row: usize) {
         match self {
             Self::Fixed { .. } => self.push_word(reader.word(row)),
             Self::Bytes {
@@ -467,11 +462,11 @@ impl StoredKeyCol {
         }
     }
 
-    pub(in super::super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
+    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         self.eq_with(gid, other, o_gid, stored_view_bytes, stored_view_bytes)
     }
 
-    pub(super) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
+    pub(crate) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
         match (self, other) {
             (dest @ Self::Fixed { .. }, Self::Fixed { values, .. }) => {
                 dest.push_word(values.word(o_gid))
@@ -582,7 +577,7 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     const MIX_SLOTS: bool = true;
     /// Verify a hash match while counting new groups before a slot replacement.
     fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool;
-    fn static_packed_layout(&self) -> Option<super::packed::Layout> {
+    fn static_packed_layout(&self) -> Option<crate::operators::hash_agg::table::packed::Layout> {
         None
     }
     const SEPARATE_NULL: bool = false;

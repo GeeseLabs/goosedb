@@ -23,22 +23,15 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::super::adaptive::AdaptiveState;
-use super::super::adaptive::DriverAggState;
-use super::super::adaptive::TARGET_LOCAL_L2_BYTES;
-use super::super::adaptive::scatter_partition_rows;
-use super::super::filtered;
-use super::super::packed;
-use super::super::shared;
-use super::super::slot::ColumnarAccs;
-use super::super::slot::HashAggMode;
-use super::super::table::KeyColReader;
-use super::super::table::ResolvedKeyVec;
 use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::Ingest;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
+use crate::operators::hash_agg::adaptive::DriverAggState;
+use crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES;
+use crate::operators::hash_agg::adaptive::scatter_partition_rows;
 use crate::operators::hash_agg::exec::AdmitFlags;
 use crate::operators::hash_agg::exec::DEFAULT_RADIX_FAST_ROWS;
 use crate::operators::hash_agg::exec::INITIAL_PARTITIONED_FANOUT;
@@ -51,6 +44,13 @@ use crate::operators::hash_agg::exec::batch_varlen_key_bytes;
 use crate::operators::hash_agg::exec::exact_new_varlen_key_bytes;
 use crate::operators::hash_agg::exec::o1_varlen_key_upper_bound;
 use crate::operators::hash_agg::exec::should_use_radix_scatter_with_threshold;
+use crate::operators::hash_agg::filtered;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::shared;
+use crate::operators::hash_agg::slot::ColumnarAccs;
+use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::ResolvedKeyVec;
 
 impl HashAggExec {
     #[cfg(feature = "test-utils")]
@@ -92,7 +92,7 @@ impl HashAggExec {
 
     fn ingest_i64(
         &self,
-        adaptive: &mut AdaptiveState<super::super::table::I64KeyStore>,
+        adaptive: &mut AdaptiveState<crate::operators::hash_agg::table::I64KeyStore>,
         key_vec: &Vector,
         active_n: usize,
         active_indices: &[usize],
@@ -153,7 +153,7 @@ impl HashAggExec {
 
     fn ingest_utf8(
         &self,
-        adaptive: &mut AdaptiveState<super::super::table::Utf8KeyStore>,
+        adaptive: &mut AdaptiveState<crate::operators::hash_agg::table::Utf8KeyStore>,
         key_vec: &Vector,
         active_n: usize,
         active_indices: &[usize],
@@ -162,7 +162,7 @@ impl HashAggExec {
     ) -> exn::Result<(), ExecError> {
         adaptive.check_group_capacity(active_n)?;
         let large_slab_headroom =
-            super::super::table::StringArena::headroom(self.memory_pool.as_deref());
+            crate::operators::hash_agg::table::StringArena::headroom(self.memory_pool.as_deref());
         let flat_holder;
         let flat = match key_vec {
             Vector::Flat(f) => f,
@@ -186,7 +186,7 @@ impl HashAggExec {
                 hash_vector(key_vec, hash_buf, false);
                 table.probe_utf8_batch(
                     flat,
-                    super::super::table::Utf8ProbeCtx {
+                    crate::operators::hash_agg::table::Utf8ProbeCtx {
                         hashes: hash_buf,
                         selected: (!active_indices.is_empty()).then_some(active_indices),
                         check_nulls: true,
@@ -227,7 +227,7 @@ impl HashAggExec {
                     let gids = &mut part_gids[p];
                     tbl.probe_utf8_batch(
                         flat,
-                        super::super::table::Utf8ProbeCtx {
+                        crate::operators::hash_agg::table::Utf8ProbeCtx {
                             hashes: hash_buf,
                             selected: Some(rows),
                             check_nulls: p == 0,
@@ -248,7 +248,7 @@ impl HashAggExec {
 
     fn ingest_row(
         &self,
-        adaptive: &mut AdaptiveState<super::super::table::RowKeyStore>,
+        adaptive: &mut AdaptiveState<crate::operators::hash_agg::table::RowKeyStore>,
         key_vecs: &[Vector],
         active_indices: &[usize],
         num_rows: usize,
@@ -308,7 +308,9 @@ impl HashAggExec {
                 };
                 table.keys.prepare_batch_readers(
                     &readers,
-                    super::super::table::StringArena::headroom(self.memory_pool.as_deref()),
+                    crate::operators::hash_agg::table::StringArena::headroom(
+                        self.memory_pool.as_deref(),
+                    ),
                 );
                 gids_buf.clear();
                 gids_buf.reserve(active_n);
@@ -362,7 +364,9 @@ impl HashAggExec {
                         part_gids[p].clear();
                         partitions[p].keys.prepare_batch_readers(
                             &readers,
-                            super::super::table::StringArena::headroom(self.memory_pool.as_deref()),
+                            crate::operators::hash_agg::table::StringArena::headroom(
+                                self.memory_pool.as_deref(),
+                            ),
                         );
                         if packed.is_none() {
                             partitions[p].reserve_probe_slots(retained.as_deref_mut());
@@ -759,7 +763,7 @@ impl HashAggExec {
                     if table.num_groups == 0
             )
             && let Some((spec, bound_dicts)) =
-                super::super::perfect::PerfectDomainSpec::try_from_batch_dictionaries(
+                crate::operators::hash_agg::perfect::PerfectDomainSpec::try_from_batch_dictionaries(
                     &self.key_types,
                     self.perfect.int_bounds.as_deref().unwrap_or(&[]),
                     &key_vecs,
@@ -770,7 +774,7 @@ impl HashAggExec {
                 total <= p.limit_bytes() / 4
             })
         {
-            let perfect = super::super::perfect::PerfectAggState::new(
+            let perfect = crate::operators::hash_agg::perfect::PerfectAggState::new(
                 spec,
                 bound_dicts,
                 Arc::clone(&self.agg_specs),
@@ -867,7 +871,7 @@ impl HashAggExec {
                 Ok(credit) => credit,
                 Err(error) => return Ok(Ingest::Denied(error)),
             };
-        let mut credit = match super::super::index_budget::admit(
+        let mut credit = match crate::operators::hash_agg::index_budget::admit(
             state,
             &key_vecs,
             batch,
@@ -1069,7 +1073,7 @@ impl HashAggExec {
         {
             match state {
                 DriverAggState::Global { accs, has_rows } => {
-                    if super::super::fused_decimal::try_update(
+                    if crate::operators::hash_agg::fused_decimal::try_update(
                         fused,
                         accs,
                         1,
@@ -1094,7 +1098,7 @@ impl HashAggExec {
                     };
                     if probed {
                         let num_groups = perfect.num_groups();
-                        if super::super::fused_decimal::try_update(
+                        if crate::operators::hash_agg::fused_decimal::try_update(
                             fused,
                             &mut perfect.accs,
                             num_groups,
@@ -1134,7 +1138,7 @@ impl HashAggExec {
                         .is_some()
                     {
                         let num_groups = table.num_groups;
-                        if super::super::fused_decimal::try_update(
+                        if crate::operators::hash_agg::fused_decimal::try_update(
                             fused,
                             &mut table.accs,
                             num_groups,
@@ -1188,7 +1192,7 @@ impl HashAggExec {
                     batch,
                     self.prepared_args.as_ref().filter(|_| match state {
                         DriverAggState::Global { accs, .. } => {
-                            super::super::filtered::has_headroom(accs, active_n)
+                            crate::operators::hash_agg::filtered::has_headroom(accs, active_n)
                         }
                         DriverAggState::Radix(_) => false,
                         _ => true,
@@ -1206,15 +1210,16 @@ impl HashAggExec {
             && !final_stage
             && num_keys == 1
             && matches!(state, DriverAggState::I64(_) | DriverAggState::Radix(_))
-            && super::super::table::integral_group_key(&self.key_types[0])
+            && crate::operators::hash_agg::table::integral_group_key(&self.key_types[0])
             && let IngestValues::Raw { args, rank_args } = &values_in
-            && let Some((ckey, cargs, n_runs)) = super::super::run_collapse::try_collapse_i64_runs(
-                &key_vecs[0],
-                &self.agg_specs,
-                args,
-                &active_indices,
-                active_n,
-            ) {
+            && let Some((ckey, cargs, n_runs)) =
+                crate::operators::hash_agg::run_collapse::try_collapse_i64_runs(
+                    &key_vecs[0],
+                    &self.agg_specs,
+                    args,
+                    &active_indices,
+                    active_n,
+                ) {
             self.fast_paths.record(FastPath::AggRunCollapse);
             let rank_args = *rank_args;
             values_in = IngestValues::Raw {

@@ -36,7 +36,7 @@ use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::pool::MorselThreadPool;
 
-pub(super) fn partition_row_groups(
+pub(crate) fn partition_row_groups(
     lens: &[usize],
     total_rows: usize,
     workers: usize,
@@ -409,7 +409,7 @@ pub fn concat_utf8_parallel(
     })))
 }
 
-pub(super) fn supports_within_column_parallel(dt: &DataType) -> bool {
+pub(crate) fn supports_within_column_parallel(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Int32
@@ -423,7 +423,7 @@ pub(super) fn supports_within_column_parallel(dt: &DataType) -> bool {
     )
 }
 
-pub(super) fn concat_column_fast(
+pub(crate) fn concat_column_fast(
     dt: &DataType,
     col_vecs: &[&Vector],
     total_rows: usize,
@@ -486,7 +486,7 @@ pub(super) fn concat_column_fast(
     Vector::concat(dt, col_vecs).map_err(ExecError::from_vector)
 }
 
-pub(super) fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVector> {
+pub(crate) fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVector> {
     let total_raw: usize = batches.iter().map(|b| b.num_rows).sum();
     let needs_compact = batches.iter().any(|b| b.selection.is_some());
     if !needs_compact {
@@ -517,7 +517,7 @@ pub(super) fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> V
         .collect()
 }
 
-pub(super) fn should_use_column_parallel(
+pub(crate) fn should_use_column_parallel(
     col_vecs: &[Vec<Vector>],
     out_schema: &Schema,
     orig_cols: &[usize],
@@ -547,7 +547,7 @@ pub fn estimate_column_concat_bytes(
     crate::operators::window::concat_workspace_bytes(col_vecs)
 }
 
-pub(super) fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
+pub(crate) fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
     let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
@@ -566,7 +566,7 @@ pub(super) fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a 
     total
 }
 
-pub(super) fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
+pub(crate) fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
     let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
@@ -579,7 +579,7 @@ pub(super) fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a V
     total
 }
 
-pub(super) fn concat_projected_columns_owned(
+pub(crate) fn concat_projected_columns_owned(
     col_vecs: &mut [Vec<Vector>],
     out_schema: Arc<Schema>,
     orig_cols: &[usize],
@@ -639,13 +639,13 @@ pub(super) fn concat_projected_columns_owned(
     RowVector::new_with_rows(out_schema, cols, total_rows).map_err(ExecError::from_vector)
 }
 
-pub(super) struct RightOutputPlan {
-    pub(super) kept_orig: Vec<usize>,
-    pub(super) right_col_map: Option<Vec<usize>>,
-    pub(super) kept_schema: Arc<Schema>,
+pub(crate) struct RightOutputPlan {
+    pub(crate) kept_orig: Vec<usize>,
+    pub(crate) right_col_map: Option<Vec<usize>>,
+    pub(crate) kept_schema: Arc<Schema>,
 }
 
-pub(super) fn plan_right_output_columns(
+pub(crate) fn plan_right_output_columns(
     build_schema: &Arc<Schema>,
     right_output_indices: Option<&[usize]>,
 ) -> exn::Result<RightOutputPlan, ExecError> {
@@ -673,7 +673,7 @@ pub(super) fn plan_right_output_columns(
     })
 }
 
-pub(super) fn transpose_needed_columns(
+pub(crate) fn transpose_needed_columns(
     compacted: Vec<RowVector>,
     num_cols: usize,
     kept_orig: &[usize],
@@ -717,7 +717,7 @@ pub fn build_pruned_right_batch(
         rows.checked_add(batch.num_rows)
             .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
     })?;
-    if total_rows > super::super::EMPTY_BUCKET as usize {
+    if total_rows > crate::operators::hash_join::EMPTY_BUCKET as usize {
         return Err(exn::Exn::new(ExecError::overflow(
             "Hash join build has too many rows for its row IDs",
         )));
@@ -792,9 +792,9 @@ pub fn retained_key_bytes(batch: &RowVector, keys: &[Vector]) -> exn::Result<usi
 
 // Kernel scopes are thread-local. Transfer each worker's live output charge
 // to the key owner before returning the vector to the collecting thread.
-pub(super) struct KeyMemory {
+pub(crate) struct KeyMemory {
     pool: Option<Arc<MemoryPool>>,
-    pub(super) charge: Mutex<MemoryReservation>,
+    pub(crate) charge: Mutex<MemoryReservation>,
 }
 
 impl KeyMemory {
@@ -823,7 +823,7 @@ impl KeyMemory {
     }
 }
 
-pub(super) fn optional_build<T>(
+pub(crate) fn optional_build<T>(
     result: exn::Result<Option<T>, ExecError>,
 ) -> exn::Result<Option<T>, ExecError> {
     match result {

@@ -17,23 +17,23 @@
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 
-use super::super::EMPTY_BUCKET;
-use super::super::hash_u64;
-use super::Lookup;
-use super::Storage;
+use crate::operators::hash_join::EMPTY_BUCKET;
+use crate::operators::hash_join::hash_u64;
 use crate::operators::hash_join::lookup::EntryU64;
+use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::resolve_bucket_range;
 use crate::operators::hash_join::lookup::salted_tag;
 use crate::operators::hash_join::lookup_pack::hash_wide;
 
 pub struct Probe<'a> {
-    pub(super) index: &'a Lookup,
-    pub(super) keys: &'a [FlatVector],
-    pub(super) narrow: &'a [u64],
-    pub(super) wide: &'a [u128],
-    pub(super) compatible: bool,
-    pub(super) valid: Option<Bitmap>,
+    pub(crate) index: &'a Lookup,
+    pub(crate) keys: &'a [FlatVector],
+    pub(crate) narrow: &'a [u64],
+    pub(crate) wide: &'a [u128],
+    pub(crate) compatible: bool,
+    pub(crate) valid: Option<Bitmap>,
 }
 
 impl Probe<'_> {

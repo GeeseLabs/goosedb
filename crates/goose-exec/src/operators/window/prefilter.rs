@@ -29,23 +29,23 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::super::hash_agg::table::KeyColReader;
-use super::super::ordering::comparator;
-use super::super::sort::radix::KeyLayout;
-use super::WindowKeys;
-use super::keys;
-use super::partition_sort::OrderPartitionOpts;
-use super::partition_sort::order_partition;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::ordering::comparator;
+use crate::operators::sort::radix::KeyLayout;
+use crate::operators::window::WindowKeys;
+use crate::operators::window::keys;
+use crate::operators::window::partition_sort::OrderPartitionOpts;
+use crate::operators::window::partition_sort::order_partition;
 use crate::pool::MorselThreadPool;
 
-pub(super) fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
+pub(crate) fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
     keys.iter()
-        .map(|key| super::super::sort::count_fallible_ops(key, schema))
+        .map(|key| crate::operators::sort::count_fallible_ops(key, schema))
         .sum::<usize>()
         > 1
 }
@@ -54,7 +54,7 @@ fn competing_rank_keys(expr: &WindowExpr, schema: &Schema) -> bool {
     expr.partition_by
         .iter()
         .chain(expr.order_by.iter().map(|s| &s.expr))
-        .map(|key| super::super::sort::count_fallible_ops(key, schema))
+        .map(|key| crate::operators::sort::count_fallible_ops(key, schema))
         .sum::<usize>()
         > 1
 }
@@ -373,7 +373,7 @@ impl RankPrefixState {
                 // fixed-width prefix layout.
                 if self.prefix.exprs[0].order_by[planned.cols.len()..]
                     .iter()
-                    .any(|s| super::super::sort::count_fallible_ops(&s.expr, &batch.schema) > 0)
+                    .any(|s| crate::operators::sort::count_fallible_ops(&s.expr, &batch.schema) > 0)
                 {
                     return Ok(batch);
                 }
@@ -487,13 +487,13 @@ fn eval_prefix_keys(
     for index in 0..key_count {
         if bounded {
             let key_expr = WindowKeys::key_expr(first, index);
-            let referenced = super::super::sort::exprs_referenced_columns(
+            let referenced = crate::operators::sort::exprs_referenced_columns(
                 std::iter::once(key_expr),
                 &batch.schema,
             );
             let base = scratch.bytes();
             let mut temp_seen = allocations.clone();
-            let compacted = match super::super::sort::compact_dictionary_columns(
+            let compacted = match crate::operators::sort::compact_dictionary_columns(
                 batch,
                 batch.selection.as_ref(),
                 &referenced,
@@ -619,7 +619,7 @@ pub fn flatten_workspace_bytes(vec: &Vector) -> usize {
     match vec {
         Vector::Flat(_) => 0,
         Vector::Constant(c) => {
-            let desc = super::super::sort::descriptor_bytes(&c.value().data_type(), c.len);
+            let desc = crate::operators::sort::descriptor_bytes(&c.value().data_type(), c.len);
             let nulls = if c.value().is_null() {
                 c.len.div_ceil(8)
             } else {
@@ -654,7 +654,7 @@ pub fn concat_workspace_bytes(parts: &[Vector]) -> usize {
             .saturating_mul(size_of::<u32>())
             .saturating_add(total_len.div_ceil(8));
     }
-    let desc = super::super::sort::descriptor_bytes(&ty, total_len);
+    let desc = crate::operators::sort::descriptor_bytes(&ty, total_len);
     let any_null = parts.iter().any(|p| p.may_have_nulls());
     let nulls = if any_null { total_len.div_ceil(8) } else { 0 };
     let peak_part_flat = parts

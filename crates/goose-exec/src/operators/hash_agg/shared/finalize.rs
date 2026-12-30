@@ -14,7 +14,6 @@
 
 //! Partition-independent radix finalization and spill merge integration.
 
-use super::super::packed;
 use crate::ExecError;
 use crate::HashAggMode;
 use crate::MemoryPool;
@@ -28,6 +27,7 @@ use crate::operators::hash_agg::GenericAggTable;
 use crate::operators::hash_agg::RowVector;
 use crate::operators::hash_agg::Schema;
 use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::run_partition_merge_tasks;
 use crate::operators::hash_agg::shared::AdaptiveState;
 use crate::operators::hash_agg::shared::AtomicU64;
@@ -49,21 +49,21 @@ use crate::operators::hash_agg::table::StoredKeyCol;
 use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::Utf8AggTable;
 #[derive(Default)]
-pub(in crate::operators) struct RadixFinalizeStats {
+pub(crate) struct RadixFinalizeStats {
     parts: AtomicU64,
     rehashes: AtomicU64,
     alloc_bytes: AtomicU64,
 }
 
 impl RadixFinalizeStats {
-    pub(in crate::operators) fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
+    pub(crate) fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
         self.parts.fetch_add(1, Ordering::Relaxed);
         self.rehashes.fetch_add(rehashes, Ordering::Relaxed);
         self.alloc_bytes
             .fetch_add(alloc_bytes as u64, Ordering::Relaxed);
     }
 
-    pub(in super::super) fn note(&self) -> Option<String> {
+    pub(crate) fn note(&self) -> Option<String> {
         let parts = self.parts.load(Ordering::Relaxed);
         if parts == 0 {
             return None;
@@ -76,33 +76,32 @@ impl RadixFinalizeStats {
     }
 }
 
-pub(in super::super) struct RadixFinalizeParams<'a> {
-    pub(in super::super) pool: Option<&'a Arc<MemoryPool>>,
-    pub(in super::super) spill: Option<&'a crate::operators::hash_agg::spill::AggSpillCoordinator>,
-    pub(in super::super) sink: Option<crate::operators::hash_agg::FinalGroupSink<'a>>,
-    pub(in super::super) stats: Option<&'a RadixFinalizeStats>,
-    pub(in super::super) key_types: &'a [DataType],
-    pub(in super::super) specs: &'a Arc<Vec<AggSpec>>,
-    pub(in super::super) radix_partitions: usize,
-    pub(in super::super) num_drivers: usize,
-    pub(in super::super) output_schema: &'a Arc<Schema>,
-    pub(in super::super) mode: &'a HashAggMode,
-    pub(in super::super) batch_size: usize,
+pub(crate) struct RadixFinalizeParams<'a> {
+    pub(crate) pool: Option<&'a Arc<MemoryPool>>,
+    pub(crate) spill: Option<&'a crate::operators::hash_agg::spill::AggSpillCoordinator>,
+    pub(crate) sink: Option<crate::operators::hash_agg::FinalGroupSink<'a>>,
+    pub(crate) stats: Option<&'a RadixFinalizeStats>,
+    pub(crate) key_types: &'a [DataType],
+    pub(crate) specs: &'a Arc<Vec<AggSpec>>,
+    pub(crate) radix_partitions: usize,
+    pub(crate) num_drivers: usize,
+    pub(crate) output_schema: &'a Arc<Schema>,
+    pub(crate) mode: &'a HashAggMode,
+    pub(crate) batch_size: usize,
 }
 
-pub(in crate::operators) struct RadixPartitionSpec<'a> {
-    pub(in crate::operators) key_types: &'a [DataType],
-    pub(in crate::operators) specs: &'a Arc<Vec<AggSpec>>,
-    pub(in crate::operators) p1_unique_ratio: f64,
-    pub(in crate::operators) pool: Option<&'a Arc<MemoryPool>>,
-    pub(in crate::operators) spill:
-        Option<&'a crate::operators::hash_agg::spill::AggSpillCoordinator>,
-    pub(in crate::operators) stats: Option<&'a RadixFinalizeStats>,
+pub(crate) struct RadixPartitionSpec<'a> {
+    pub(crate) key_types: &'a [DataType],
+    pub(crate) specs: &'a Arc<Vec<AggSpec>>,
+    pub(crate) p1_unique_ratio: f64,
+    pub(crate) pool: Option<&'a Arc<MemoryPool>>,
+    pub(crate) spill: Option<&'a crate::operators::hash_agg::spill::AggSpillCoordinator>,
+    pub(crate) stats: Option<&'a RadixFinalizeStats>,
 }
 
 /// Merges one radix partition's saved local tables and staged pieces into a single
 /// [`AggHashTable`]. Returns `Ok(None)` if memory pressure spilled this partition to `spec.spill`.
-pub(in crate::operators) fn merge_radix_partition<K, P, F>(
+pub(crate) fn merge_radix_partition<K, P, F>(
     mut locals: Vec<AggHashTable<K>>,
     stages: Vec<PartitionPiece>,
     cfg: &K::Config,
@@ -362,7 +361,11 @@ where
                 .iter()
                 .map(|piece| piece.part.allocated_bytes())
                 .sum();
-            let charge = super::super::adaptive::partition_charge(&mut charges, &locals, staged)?;
+            let charge = crate::operators::hash_agg::adaptive::partition_charge(
+                &mut charges,
+                &locals,
+                staged,
+            )?;
             Ok((locals, stages, charge))
         })
         .collect::<exn::Result<_, ExecError>>()?;
@@ -394,7 +397,7 @@ where
 }
 
 impl crate::operators::hash_agg::spill::AggSpillCoordinator {
-    pub(in super::super) fn spill_table<K: GroupKeyStore>(
+    pub(crate) fn spill_table<K: GroupKeyStore>(
         &self,
         table: AggHashTable<K>,
     ) -> exn::Result<(), ExecError> {
@@ -432,7 +435,7 @@ impl crate::operators::hash_agg::spill::AggSpillCoordinator {
 }
 
 /// Executes Phase 2 of lock-free two-phase radix aggregation.
-pub(in super::super) fn finalize_radix(
+pub(crate) fn finalize_radix(
     driver_states: Vec<DriverAggState>,
     params: &RadixFinalizeParams<'_>,
     charges: Vec<MemoryReservation>,
@@ -618,7 +621,7 @@ pub(in super::super) fn finalize_radix(
                 };
                 tbl.probe_utf8_batch(
                     flat,
-                    super::super::table::Utf8ProbeCtx {
+                    crate::operators::hash_agg::table::Utf8ProbeCtx {
                         hashes: &hashes,
                         selected: None,
                         check_nulls: true,
@@ -702,7 +705,7 @@ pub(in super::super) fn finalize_radix(
     }
 }
 
-pub(in crate::operators) fn split_locals_parallel<K: GroupKeyStore>(
+pub(crate) fn split_locals_parallel<K: GroupKeyStore>(
     locals: Vec<AggHashTable<K>>,
     num_drivers: usize,
     radix_partitions: usize,
@@ -725,7 +728,7 @@ pub(in crate::operators) fn split_locals_parallel<K: GroupKeyStore>(
     Ok(per_part)
 }
 
-pub(in crate::operators) fn update_accs_from_stage(
+pub(crate) fn update_accs_from_stage(
     accs: &mut ColumnarAccs,
     gids: &[u32],
     arg_cols: Vec<Option<StageCol>>,
