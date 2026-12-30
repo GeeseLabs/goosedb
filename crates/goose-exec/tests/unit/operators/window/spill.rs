@@ -1165,6 +1165,116 @@ mod spill_tests {
     }
 
     #[test]
+    fn frame_scratch_obeys_the_pool_and_releases_on_failure() {
+        use goose_exec::test_utils::operators::window::execute_batches_with_pool;
+        use goose_ir::RangeOffset;
+
+        let input = Schema::new(vec![
+            Field::new("ord", DataType::TimestampMicros, true),
+            Field::new("v", DataType::Float64, false),
+        ]);
+        // Subtracting one month regresses from Feb 28 at 23:00 to 01:00.
+        let n = 4097;
+        let ts = [(2, 28, 12), (3, 29, 23), (3, 30, 1)].map(|(m, d, h)| {
+            goose_ir::types::days_from_civil_wide(2025, m, d) * 86_400_000_000 + h * 3_600_000_000
+        });
+        // A NULL key excludes optional packed-sort scratch from the measured peak.
+        let mut valid = vec![true; n];
+        valid[n - 1] = false;
+        let batches = [RowVector::new(
+            Arc::new(input.clone()),
+            vec![
+                Vector::Flat(FlatVector::TimestampMicros {
+                    values: (0..n).map(|i| ts[i * 3 / n]).collect::<Vec<_>>().into(),
+                    nulls: Some(goose_vector::Bitmap::from_bools(&valid)),
+                }),
+                Vector::Flat(FlatVector::Float64 {
+                    values: vec![1.0; n].into(),
+                    nulls: None,
+                }),
+            ],
+        )
+        .unwrap()];
+        let expr = |func: WindowFunc, extra: bool| {
+            let frame = match func {
+                WindowFunc::Min | WindowFunc::Avg if extra => Some(WindowFrame::Range {
+                    start: Bound::Preceding(RangeOffset::interval(1, 0).unwrap()),
+                    end: Bound::CurrentRow,
+                }),
+                WindowFunc::Lag => None,
+                _ => Some(WindowFrame::Rows {
+                    start: Bound::CurrentRow,
+                    end: if extra || func == WindowFunc::Min {
+                        Bound::UnboundedFollowing
+                    } else {
+                        Bound::CurrentRow
+                    },
+                }),
+            };
+            let mut w = window(func, vec![col("v")], frame, None, DataType::Float64);
+            w.partition_by.clear();
+            w.ignore_nulls = extra && func.is_value();
+            w
+        };
+        let run = |func, extra, limit| {
+            let exprs = [expr(func, extra)];
+            let output = stage_schema(&exprs, None, &input);
+            let pool = MemoryPool::new(limit);
+            let result = execute_batches_with_pool(
+                &batches,
+                &input,
+                &exprs,
+                None,
+                &output,
+                &goose_exec::ExecutionConfig::default(),
+                Some(pool.clone()),
+            );
+            let error = result.err().map(|e| e.code);
+            assert_eq!(pool.reserved_bytes(), 0);
+            (pool.peak_bytes(), error)
+        };
+        for func in [
+            WindowFunc::FirstValue,
+            WindowFunc::Lag,
+            WindowFunc::Sum,
+            WindowFunc::Min,
+        ] {
+            let (peak, error) = run(func, false, 1 << 24);
+            assert_eq!(error, None);
+            assert_eq!(run(func, true, 1 << 24).1, None);
+            assert_eq!(
+                run(func, true, peak).1,
+                Some(goose_ir::ErrorCode::MemoryLimitExceeded),
+                "{func:?}"
+            );
+        }
+
+        // The input fits, but a regressing AVG frame needs an 8192-leaf tree.
+        // A failed reservation must leave every input row available for spill.
+        let exprs = [expr(WindowFunc::Avg, true)];
+        let output = stage_schema(&exprs, None, &input);
+        let pool = MemoryPool::new(780 * 1024);
+        let metrics = OperatorMetrics::new_arc();
+        let runtime = goose_io::DiskSpillRuntime::new(std::env::temp_dir());
+        let result = run_window_stage(
+            BatchStream::from_references(batches.into()),
+            (Arc::new(input), Arc::new(output)),
+            (&exprs, None),
+            &ExecutionConfig::default().with_num_drivers(1),
+            (Some(pool.clone()), Some(Arc::new(runtime))),
+            (metrics.clone(), None),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        assert!(metrics.snapshot().spill_files > 0);
+        let actual = rows(&result);
+        assert_eq!(actual.len(), n);
+        assert!(actual.iter().all(|row| row[2] == ScalarValue::Float64(1.0)));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn spilled_float_range_offsets_compare_exact_distances() {
         use goose_ir::ScalarValue::*;
         let offset = |f| goose_ir::RangeOffset::new(&Float64(f)).unwrap();

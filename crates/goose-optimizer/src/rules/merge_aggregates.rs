@@ -26,7 +26,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
@@ -37,7 +36,6 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up_opt;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
@@ -128,19 +126,10 @@ struct Branch {
     arguments: Vec<(AggFunc, bool, Expr)>,
 }
 fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
-    transform_expr_up_opt(e.clone(), &mut |e| match e {
-        Expr::Column { .. } => {
-            let i = slot(&e, schema)?;
-            Some(Transformed::yes(resolved_col_ref(schema, i)?))
-        }
-        Expr::OuterColumn { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::Aggregate { .. } => None,
-        _ => Some(Transformed::no(e)),
-    })
-    .map(|v| v.data)
+    if !e.is_deterministic_scalar() {
+        return None;
+    }
+    map_columns(e, |col| resolved_col_ref(schema, slot(col, schema)?))
 }
 fn branch(p: &LogicalPlan) -> Option<Branch> {
     let (p, outputs) = crate::support::bindings::peel_column_projects(p)?;
@@ -158,6 +147,25 @@ fn branch(p: &LogicalPlan) -> Option<Branch> {
     if !group_exprs.is_empty() || !grouping_sets.is_empty() || !default_groups.is_empty() {
         return None;
     }
+    // Canonicalization checks full-row ordering for sorted limits. Independent
+    // truncations, window ordinals and ASOF ties can select different rows.
+    if input.volatility() == goose_ir::Volatility::Volatile {
+        return None;
+    }
+    input
+        .try_visit(&mut |node| match node {
+            LogicalPlan::Limit { input, .. } if !matches!(**input, LogicalPlan::Sort { .. }) => {
+                Err(())
+            }
+            LogicalPlan::Window { .. }
+            | LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Asof(_),
+                ..
+            } => Err(()),
+            _ => Ok(()),
+        })
+        .ok()?;
     let mut source = input.as_ref();
     let mut predicates = Vec::new();
     while let LogicalPlan::Filter { input, predicate } = source {
@@ -185,20 +193,23 @@ fn branch(p: &LogicalPlan) -> Option<Branch> {
         }
     }
     let predicate = combine_conjunction(all);
-    let arguments = outputs
-        .into_iter()
-        .map(|i| {
+    let arguments = aggr_exprs
+        .iter()
+        .map(|agg| {
             let Expr::Aggregate {
                 func,
                 args,
                 distinct,
                 filter: None,
-                ..
-            } = aggr_exprs.get(i)?
+                ignore_nulls: false,
+                order_by,
+                limit: None,
+                data_type: _,
+            } = agg
             else {
                 return None;
             };
-            if func.is_extended() {
+            if func.is_extended() || !order_by.is_empty() {
                 return None;
             }
             let value = match args.as_slice() {
@@ -208,11 +219,14 @@ fn branch(p: &LogicalPlan) -> Option<Branch> {
             };
             Some((*func, *distinct, value))
         })
-        .collect::<Option<_>>()?;
+        .collect::<Option<Vec<_>>>()?;
     Some(Branch {
         source,
         predicate,
-        arguments,
+        arguments: outputs
+            .into_iter()
+            .map(|i| arguments.get(i).cloned())
+            .collect::<Option<_>>()?,
     })
 }
 fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {

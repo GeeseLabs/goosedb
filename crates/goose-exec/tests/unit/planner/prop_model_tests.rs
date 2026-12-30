@@ -237,6 +237,40 @@ fn ordering_satisfies_uses_constants_equivalences_fds_and_single_row() {
 }
 
 #[test]
+fn inner_hash_equivalences_require_positionally_aligned_equalities() {
+    let fields = ["a", "b", "c", "d"].map(|name| bound_field(name, DataType::Int64).0);
+    let [a, b, c, d] = fields.each_ref().map(col_ref);
+    let hash = |fields: &[Field], keys| {
+        Box::new(PhysicalPlan::Exchange {
+            input: Box::new(scan_with_schema("t", Schema::new(fields.to_vec()))),
+            partitioning: Partitioning::Hash(keys, 4),
+        })
+    };
+    for aligned in [true, false] {
+        let plan = PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: hash(&fields[..2], vec![a.clone(), b.clone()]),
+            right: hash(
+                &fields[2..],
+                if aligned {
+                    vec![c.clone(), d.clone()]
+                } else {
+                    vec![d.clone(), c.clone()]
+                },
+            ),
+            join_type: JoinType::Inner,
+            on: vec![(b.clone(), d.clone()), (a.clone(), c.clone())],
+            null_equals_null: vec![],
+            filter: None,
+            schema: Schema::new(fields.to_vec()),
+            output_projection: None,
+        };
+        let props = derive_delivered(&plan, 4, &CteDeliveredMap::new(), None);
+        assert_eq!(matches!(props.dist, DeliveredDist::Hash { .. }), aligned);
+    }
+}
+
+#[test]
 fn derive_delivered_tracks_project_window_exchange_and_cte_ref() {
     let (f_a, id_a) = bound_field("a", DataType::Int64);
     let (f_b, id_b) = bound_field("b", DataType::Int64);
@@ -291,6 +325,36 @@ fn derive_delivered_tracks_project_window_exchange_and_cte_ref() {
         unpart_props.order,
         vec![OrderKeyProp::new(PropKey::Column(id_b), false, true)]
     );
+
+    let order =
+        |plan: &PhysicalPlan| derive_delivered(plan, 4, &CteDeliveredMap::new(), None).order;
+    let mut multi = unpart_win.clone();
+    if let PhysicalPlan::Window {
+        window_exprs,
+        schema,
+        ..
+    } = &mut multi
+    {
+        // The new output also named b must not shadow the input sort key.
+        window_exprs[0].order_by[0].expr = goose_ir::col("b");
+        window_exprs.push(window_exprs[0].clone());
+        *schema = schema.merge(&Schema::new(vec![bound_field("b", DataType::Int64).0]));
+    }
+    assert_eq!(order(&multi), unpart_props.order);
+    if let PhysicalPlan::Window { window_exprs, .. } = &mut multi {
+        window_exprs[1].order_by[0].asc = true;
+    }
+    assert!(order(&multi).is_empty());
+    if let PhysicalPlan::Window { window_exprs, .. } = &mut multi {
+        window_exprs[1].order_by[0].asc = false;
+        window_exprs[1].partition_by.push(col_ref(&f_a));
+    }
+    assert!(order(&multi).is_empty());
+    let mut distributed = unpart_win.clone();
+    if let PhysicalPlan::Window { input, .. } = &mut distributed {
+        **input = scan_with_schema("t", base_schema.clone());
+    }
+    assert!(order(&distributed).is_empty());
 
     let part_win = PhysicalPlan::Window {
         input: Box::new(PhysicalPlan::Exchange {
