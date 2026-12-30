@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use goose_exec::HashAggMode;
 use goose_exec::distributed::range_sort::RangePartitionSpec;
+use goose_exec::distributed::range_sort::SortSample;
 use goose_exec::distributed::range_sort::compare_sort_key_rows;
 use goose_exec::distributed::range_sort::compute_range_splitters;
 use goose_exec::distributed::range_sort::range_partition_for_key;
@@ -435,6 +436,47 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
 }
 
 #[test]
+fn range_splitters_weight_driver_and_worker_populations() {
+    use goose_exec::distributed::range_sort::SortKeySampler;
+
+    let pool = MemoryPool::new(1 << 20);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let exprs = [SortExpr::new(
+        goose_ir::col_ref(&schema.fields[0]),
+        true,
+        false,
+    )];
+    let sample = |seed, range: std::ops::Range<i64>| {
+        let mut sampler = SortKeySampler::new(256, seed, &pool);
+        let batch = make_batch(&schema, vec![range.map(ScalarValue::Int64).collect()]);
+        sampler.observe_batch(&batch, &exprs).unwrap();
+        sampler
+    };
+    for large_first in [false, true] {
+        let mut worker = SortKeySampler::new(256, 17, &pool);
+        let mut drivers = [sample(1, -256..0), sample(2, 0..65536)];
+        if large_first {
+            drivers.reverse();
+        }
+        for driver in drivers {
+            worker.merge(driver);
+        }
+        let mut samples = worker.into_samples();
+        assert_eq!(samples.len(), 256);
+        samples.extend(sample(3, 65536..65792).into_samples());
+        assert_eq!(samples.iter().map(|s| s.weight).sum::<u64>(), 66048);
+        let cuts = compute_range_splitters(&mut samples, &exprs, 4);
+        assert_eq!(cuts.len(), 3);
+        for (cut, expected) in cuts.iter().zip([16384, 32768, 49152]) {
+            let ScalarValue::Int64(key) = cut[0] else {
+                panic!("integer key")
+            };
+            assert!(key.abs_diff(expected) < 8192, "{cuts:?}");
+        }
+    }
+}
+
+#[test]
 fn c3_sampled_range_partitioned_parallel_global_sort_tcp() {
     // Unit-check splitter ordering & tie determinism first.
     let exprs = vec![
@@ -449,14 +491,16 @@ fn c3_sampled_range_partitioned_parallel_global_sort_tcp() {
             nulls_first: false,
         },
     ];
-    let mut unit_samples = vec![
+    let mut unit_samples: Vec<_> = [
         vec![ScalarValue::Int64(10), ScalarValue::Int64(1)],
         vec![ScalarValue::Null(DataType::Int64), ScalarValue::Int64(5)],
         vec![ScalarValue::Int64(50), ScalarValue::Null(DataType::Int64)],
         vec![ScalarValue::Int64(50), ScalarValue::Int64(2)],
         vec![ScalarValue::Int64(50), ScalarValue::Int64(2)],
         vec![ScalarValue::Int64(20), ScalarValue::Int64(3)],
-    ];
+    ]
+    .map(|key| SortSample { key, weight: 1 })
+    .into();
     let splitters = compute_range_splitters(&mut unit_samples, &exprs, 4);
     assert!(!splitters.is_empty());
     let spec = RangePartitionSpec {

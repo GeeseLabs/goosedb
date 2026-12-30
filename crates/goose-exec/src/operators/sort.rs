@@ -591,7 +591,7 @@ fn try_sort_multi_batch_direct(
         }
         Ordering::Equal
     };
-    let Some(selected) = radix::try_radix_sort_multi_batch(
+    let selected = match radix::try_radix_sort_multi_batch(
         &radix::MultiBatchRadixKeys {
             batch_keys: &batch_keys,
             batch_selections: &batch_selections,
@@ -606,8 +606,11 @@ fn try_sort_multi_batch_direct(
         },
         reservation,
         &tie_cmp,
-    ) else {
-        return Ok(None);
+    ) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Ok(None),
+        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
+        Err(err) => return Err(err),
     };
     drop(batch_keys);
     let output_rows = selected.len();

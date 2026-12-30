@@ -66,7 +66,7 @@ pub struct CompletedExchange {
     pub broadcast_buckets: Vec<u16>,
     pub membership_facts: Option<crate::operators::subquery_join::BuildDomainFacts>,
     /// Merged reservoir-sampled sort-key tuples from producers when `sort_sample_exprs` was set.
-    pub sort_samples: Vec<Vec<goose_ir::ScalarValue>>,
+    pub sort_samples: Vec<crate::distributed::range_sort::SortSample>,
 }
 
 impl CompletedExchange {
@@ -124,7 +124,7 @@ impl CompletedExchange {
                 stats.iter().any(|st| st.has_null_key),
             )
         });
-        let sort_samples: Vec<Vec<goose_ir::ScalarValue>> = stats
+        let sort_samples = stats
             .iter()
             .flat_map(|st| st.sort_samples.iter().cloned())
             .collect();

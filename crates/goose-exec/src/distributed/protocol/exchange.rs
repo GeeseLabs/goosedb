@@ -64,7 +64,7 @@ pub struct BucketStat {
     pub composite_key_blooms: Vec<(Vec<u32>, KeyRange)>,
     /// Reservoir-sampled sort-key tuples emitted once per producer stage when
     /// `OutgoingExchange::sort_sample_exprs` is non-empty.
-    pub sort_samples: Vec<Vec<goose_ir::ScalarValue>>,
+    pub sort_samples: Vec<crate::distributed::range_sort::SortSample>,
     pub bucket_id: u16,
     pub rows: u64,
     pub bytes: u64,

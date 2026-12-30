@@ -353,6 +353,7 @@ impl AggSlot {
                 inner,
                 has_extra,
             } => {
+                let extra = extra.filter(|_| *has_extra);
                 let row: Box<[ScalarValue]> =
                     std::iter::once(value).chain(extra).chain(keys).collect();
                 if !seen.contains(&row) {
