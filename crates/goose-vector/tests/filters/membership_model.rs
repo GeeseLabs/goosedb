@@ -16,7 +16,12 @@
 //! whatever the probe column's encoding.
 
 use goose_ir::DataType;
+use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_ir::ScanKeySet;
+use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::*;
 
 fn scalar(dt: &DataType, key: i64) -> ScalarValue {
@@ -47,7 +52,10 @@ fn domain(dt: &DataType) -> (i64, i64) {
         DataType::UInt16 => (0, u16::MAX.into()),
         DataType::UInt32 => (0, u32::MAX.into()),
         DataType::UInt64 => (0, i64::MAX),
-        DataType::Decimal(..) => (-999_999_999_999_999_999, 999_999_999_999_999_999),
+        DataType::Decimal(p, _) => {
+            let max = 10_i64.pow(u32::from(*p).min(18)) - 1;
+            (-max, max)
+        }
         _ => (i64::MIN, i64::MAX),
     }
 }
@@ -171,11 +179,6 @@ fn filters_keep_every_built_key_in_every_probe_encoding() {
 
 #[test]
 fn zone_map_expressions_follow_the_filter_shape_and_probe_type() {
-    use goose_ir::Field;
-    use goose_ir::Schema;
-    use goose_ir::col;
-    use goose_ir::lit;
-
     let schema = |dt: DataType| Schema::new(vec![Field::new("k", dt, true)]);
     let ints = schema(DataType::Int32);
     let empty = RuntimeFilter::empty("k");
@@ -203,4 +206,93 @@ fn zone_map_expressions_follow_the_filter_shape_and_probe_type() {
         col("k").eq(lit(ScalarValue::Date32(7)))
     );
     assert_eq!(dated.to_zone_map_expr_for_schema(&ints), lit(true));
+}
+
+#[test]
+fn exchange_domains_agree_across_probe_encodings_and_zone_maps() {
+    use DataType::*;
+
+    for (source, key, compatible) in [
+        (Int32, 10, vec![Int32, Int64, Date32]),
+        (Int64, 10, vec![Int32, Int64, TimestampMicros]),
+        (Date32, 1, vec![Date32]),
+        (TimestampMicros, 86_400_000_000, vec![TimestampMicros]),
+        (Decimal(10, 2), 500, vec![Decimal(10, 2), Decimal(18, 2)]),
+    ] {
+        let field = Field::new("k", source.clone(), true);
+        let set = ScanKeySet {
+            slot: 0,
+            base: key,
+            max: key,
+            is_bloom: false,
+            words: vec![1].into(),
+        };
+        let filter = RuntimeFilter::from_exchange_keys(&field, &set);
+        assert!(filter.is_exact());
+        assert_eq!(
+            filter.to_zone_map_expr_for_schema(&Schema::new(vec![field])),
+            col("k").eq(lit(scalar(&source, key)))
+        );
+        for target in [
+            Int32,
+            Int64,
+            Date32,
+            TimestampMicros,
+            Decimal(10, 2),
+            Decimal(18, 2),
+            Decimal(10, 3),
+        ] {
+            let applies = compatible.contains(&target);
+            let schema = Schema::new(vec![Field::new("k", target.clone(), true)]);
+            assert_eq!(
+                filter.to_zone_map_expr_for_schema(&schema) != lit(true),
+                applies,
+                "{source} -> {target}"
+            );
+            let keys = [5, 1, if applies { key } else { 0 }];
+            for (probe, rows) in probes(&target, &keys) {
+                let active = SelectivityVector::from_sorted_u32_indices(probe.len(), &[0, 1]);
+                for mask in [None, Some(&active)] {
+                    let kept = filter.eval_on_vector(&probe, mask);
+                    for (i, value) in rows.iter().enumerate() {
+                        let live = mask.is_none_or(|m| m.is_selected(i));
+                        assert_eq!(
+                            kept.is_selected(i),
+                            live && value.is_some_and(|v| !applies || v == key),
+                            "{source} -> {target}, row {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exchange_bloom_requires_a_nonempty_power_of_two_ring() {
+    let field = Field::new("k", DataType::Decimal(10, 2), true);
+    for (is_bloom, max, words, exact, bloom) in [
+        (false, 0, 0, false, false),
+        (true, 0, 0, false, false),
+        (true, 0, 3, false, false),
+        (false, 192, 3, false, false),
+        (false, 191, 3, true, false),
+        (false, 128, 2, false, true),
+        (true, 0, 2, false, true),
+    ] {
+        let set = ScanKeySet {
+            slot: 0,
+            base: 0,
+            max,
+            is_bloom,
+            words: vec![u64::MAX; words].into(),
+        };
+        let filter = RuntimeFilter::from_exchange_keys(&field, &set);
+        assert_eq!(filter.logical_type(), Some(&field.data_type));
+        assert_eq!(filter.is_exact(), exact);
+        let RuntimeFilterKind::Int { membership, .. } = filter.kind else {
+            panic!()
+        };
+        assert_eq!(matches!(membership, IntMembership::Bloom(_)), bloom);
+    }
 }

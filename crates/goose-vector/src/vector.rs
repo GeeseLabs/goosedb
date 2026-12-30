@@ -899,7 +899,7 @@ impl Vector {
     pub fn shares_storage(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Constant(a), Self::Constant(b)) => a.shares_storage(b),
-            (Self::Dictionary(a), Self::Dictionary(b)) => Arc::ptr_eq(&a.values, &b.values),
+            (Self::Dictionary(a), Self::Dictionary(b)) if Arc::ptr_eq(&a.values, &b.values) => true,
             _ => {
                 let mut ids = Vec::new();
                 self.visit_allocations(&mut |id, _| ids.push(id));
