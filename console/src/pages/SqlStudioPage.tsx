@@ -28,6 +28,8 @@ import {
   extractTargetStatement,
   hasExecutableSql,
   hasUnterminatedBlockComment,
+  isExplainStatement,
+  isSessionStatement,
   parseByteSizeInput,
   parseParamValue,
   splitSqlStatements,
@@ -317,11 +319,7 @@ export function SqlStudioPage({
     return () => window.removeEventListener("click", close);
   }, [templatesOpen, limitsOpen, exportOpen]);
 
-  const targetStmt = useMemo(
-    () => extractTargetStatement(sql, selection.from, selection.to, false),
-    [sql, selection],
-  );
-  const detectedParams = useMemo(() => extractNamedParams(targetStmt.sql || sql), [targetStmt.sql, sql]);
+  const detectedParams = useMemo(() => extractNamedParams(sql), [sql]);
 
   const activeLimitsCount = useMemo(() => {
     const l = currentTabState.limits;
@@ -582,12 +580,17 @@ export function SqlStudioPage({
       let lastOk: SucceededStatementResult | null = null;
 
       try {
+        // Each HTTP job has its own session. Replay only successful context
+        // statements in this run, never earlier reads or writes.
+        let session = "";
         for (const step of runSequence) {
-          let querySql = step.sql;
-          const explainPrefix = mode === "explain" && !/^explain\b/i.test(querySql) ? 16 : 0;
-          if (explainPrefix > 0) querySql = `EXPLAIN VERBOSE ${querySql}`;
+          const explainPrefix =
+            mode === "explain" && !isExplainStatement(step.sql) ? "EXPLAIN VERBOSE " : "";
+          const prefix = session + explainPrefix;
+          const querySql = prefix + step.sql;
+          const prefixBytes = new TextEncoder().encode(prefix).length;
           const issueFor = (message: string, location?: SqlLocation | null) =>
-            makeEditorIssue(docSnapshot, querySql, step.from, explainPrefix, message, location);
+            makeEditorIssue(docSnapshot, querySql, step.from, prefixBytes, message, location);
 
           const limitsPayload =
             parsedTimeout !== undefined || parsedMem !== undefined || parsedScan !== undefined
@@ -657,6 +660,9 @@ export function SqlStudioPage({
               return;
             }
 
+            if (isSessionStatement(step.sql)) {
+              session += step.sql.endsWith(";") ? step.sql + "\n" : step.sql + ";\n";
+            }
             lastOk = {
               job,
               statementIndex: step.index,

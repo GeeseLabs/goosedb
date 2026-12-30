@@ -210,9 +210,49 @@ test("bigint parameters must fit the coordinator's integer range", async t => {
   const min = -(1n << 63n), max = (1n << 64n) - 1n;
   await client.submit("select $min, $max", {params: {min, max}});
   assert.ok(bodies[0].includes(`"min":${min},"max":${max}`));
-  for (const value of [min - 1n, max + 1n])
+  const unsafe = 2 ** 60;
+  for (const value of [min - 1n, max + 1n, unsafe, {type: "BIGINT", value: unsafe},
+    {type: "int64", value: 1.5}, {type: "UINT64", value: unsafe}])
     await assert.rejects(client.submit("select $v", {params: {v: value}}), RangeError);
   assert.equal(bodies.length, 1);
+});
+
+test("an aborted preflight never resubmits a write", async t => {
+  const ac = new AbortController();
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    ac.abort();
+    return Response.json({error: {code: "stream_unsupported", message: "preflight"}}, {status: 400});
+  });
+  const client = connect({endpoint: "http://localhost"});
+  await assert.rejects(client.queryStream("ddl", {signal: ac.signal}).next(), {name: "AbortError"});
+  await tick();
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("binary rows decode without reviver context and early live return cancels once", async t => {
+  const schema = [{name: "b", data_type: "BINARY"}, {name: "v", data_type: "VARBINARY"}, {name: "n", data_type: "BIGINT"}];
+  let deletes = 0;
+  const client = await serve(t, (req, res) => {
+    if (req.url!.includes("/results")) {
+      res.writeHead(200, {"Content-Type": "application/x-ndjson"});
+      res.end('{"b":"00Ff","v":"","n":2}\n{"b":null,"v":null,"n":null}\n');
+      return;
+    }
+    if (req.method === "DELETE") deletes++;
+    res.end(record(schema, req.method === "POST" ? "RUNNING" : "SUCCEEDED"));
+  });
+  const parse = JSON.parse;
+  t.mock.method(JSON, "parse", (text: string, revive?: (key: string, value: unknown) => unknown) =>
+    parse(text, revive && ((key, value) => revive(key, value))));
+  const first = {b: Uint8Array.of(0, 255), v: new Uint8Array(), n: 2n};
+  assert.deepEqual(await client.query("select"), [first, {b: null, v: null, n: null}]);
+  const ac = new AbortController();
+  for await (const row of client.queryStream("select", {signal: ac.signal})) {
+    assert.deepEqual(row, first);
+    break;
+  }
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  assert.equal(deletes, 1);
 });
 
 test("an abort during submission returns at once and cancels the acknowledged job", async t => {

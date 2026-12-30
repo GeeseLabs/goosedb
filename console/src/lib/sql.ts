@@ -214,6 +214,14 @@ export function hasUnterminatedBlockComment(doc: string): boolean {
   return false;
 }
 
+export function isSessionStatement(sql: string): boolean {
+  return /^(USE|SET)\b/i.test(stripLeadingCommentsAndWhitespace(sql));
+}
+
+export function isExplainStatement(sql: string): boolean {
+  return /^EXPLAIN\b/i.test(stripLeadingCommentsAndWhitespace(sql));
+}
+
 function stripLeadingCommentsAndWhitespace(text: string): string {
   let i = 0;
   while (i < text.length) {
@@ -360,6 +368,11 @@ export function parseParamValue(entry: ParamEntry): { ok: true; value: unknown }
     return { ok: true, value: raw };
   }
   if (entry.kind === "number" || entry.kind === "json") {
+    // Preserve integral decimals (including their scale) before Number can round them.
+    const trimmed = raw.trim();
+    if (/^[+-]?\d+\.0+$/.test(trimmed) && !Number.isSafeInteger(Number(trimmed))) {
+      return { ok: true, value: { type: "DECIMAL", value: trimmed } };
+    }
     // Skip quoted JSON strings and check integer lexemes before parsing the payload.
     const tokens = entry.kind === "number" ? [raw.trim()] : raw.match(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g);
     for (const token of tokens ?? []) {
@@ -382,7 +395,9 @@ export function parseParamValue(entry: ParamEntry): { ok: true; value: unknown }
     return { ok: false, error: "expected true or false" };
   }
   try {
-    return { ok: true, value: JSON.parse(raw) };
+    const exact = raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token =>
+      /^-?\d+\.\d+$/.test(token) && Math.abs(Number(token)) > Number.MAX_SAFE_INTEGER ? '"' + token + '"' : token);
+    return { ok: true, value: JSON.parse(exact) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "invalid JSON" };
   }

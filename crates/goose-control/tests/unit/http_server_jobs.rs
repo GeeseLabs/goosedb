@@ -24,7 +24,7 @@ use tokio::io::AsyncReadExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panicking_result_encoder_never_terminates_the_body() {
-    for panics in [true, false] {
+    for (chunked, panics) in [(true, true), (true, false), (false, true), (false, false)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
         let (client, server) = tokio::join!(client, listener.accept());
@@ -39,12 +39,23 @@ async fn a_panicking_result_encoder_never_terminates_the_body() {
             writer.write_all(b"rest")
         }));
         let written =
-            goose_control::http_protocol::write_http_response(&mut server, out, false, true).await;
-        assert_eq!(written.is_ok(), !panics);
+            goose_control::http_protocol::write_http_response(&mut server, out, false, chunked)
+                .await;
+        assert_eq!(written.is_ok(), !chunked || !panics);
         drop(server);
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes).await.unwrap();
         let text = String::from_utf8_lossy(&bytes);
+        if !chunked {
+            if panics {
+                assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
+                assert!(!text.contains("partial,"));
+            } else {
+                assert!(text.contains("Content-Length: 12\r\n"));
+                assert!(text.ends_with("partial,rest"));
+            }
+            continue;
+        }
         assert!(text.contains("partial,"), "{text}");
         assert_eq!(text.ends_with("0\r\n\r\n"), !panics, "{text}");
     }

@@ -932,22 +932,46 @@ async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> exn::Result<(), Co
     Ok(())
 }
 
-/// Writes one response. A streamed body uses chunked coding for an HTTP/1.1 peer. An HTTP/1.0
-/// peer cannot decode chunked coding, so its streamed body is delimited by closing the
-/// connection; the caller must not reuse the connection afterwards.
+/// HTTP/1.0 has no success terminator. Only send a stored result after its
+/// encoder finishes, and require chunked framing for live or oversized results.
+async fn buffer_http_10(mut resp: HttpOut, mut body: crate::jobs::live::Body) -> HttpOut {
+    let unsupported = || {
+        HttpOut::error(&ControlError::stream_unsupported(
+            "Use HTTP/1.1 for streaming or request a smaller stored result window",
+        ))
+    };
+    if resp.live.is_some() {
+        return unsupported();
+    }
+    while let Ok(packet) = body.recv().await {
+        let bytes = match packet {
+            Ok(
+                crate::jobs::live::ResultChunk::Data(bytes)
+                | crate::jobs::live::ResultChunk::Final(bytes),
+            ) => bytes,
+            Err(_) => return HttpOut::error(&ControlError::internal("Result encoding failed")),
+        };
+        if resp.body.len() + bytes.len() > MAX_HTTP_BODY_BYTES {
+            return unsupported();
+        }
+        resp.body.extend_from_slice(&bytes);
+    }
+    resp
+}
+
 pub async fn write_http_response(
     stream: &mut TcpStream,
     mut resp: HttpOut,
     keep_alive: bool,
     chunked: bool,
 ) -> exn::Result<(), ControlError> {
-    let chunked = chunked && resp.stream.is_some();
     let keep_alive = keep_alive && (chunked || resp.stream.is_none());
+    if !chunked && let Some(body) = resp.stream.take() {
+        resp = buffer_http_10(resp, body).await;
+    }
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let length = if chunked {
+    let length = if resp.stream.is_some() {
         "Transfer-Encoding: chunked\r\n".to_owned()
-    } else if resp.stream.is_some() {
-        String::new()
     } else {
         format!("Content-Length: {}\r\n", resp.body.len())
     };
@@ -992,9 +1016,6 @@ pub async fn write_http_response(
             };
             let Ok(chunk) = next else { break };
             match chunk.map_err(|e| ControlError::transport(e.to_string()))? {
-                crate::jobs::live::ResultChunk::Data(bytes) if !chunked => {
-                    write_part(stream, &bytes).await?
-                }
                 crate::jobs::live::ResultChunk::Data(bytes) => write_chunk(stream, &bytes).await?,
                 // Only encoder.finish emits these bytes (Arrow EOS, or the final
                 // bounded text buffer). Do not expose codec-level success early.
@@ -1004,12 +1025,8 @@ pub async fn write_http_response(
         if resp.live.as_ref().is_some_and(|s| !s.complete()) {
             exn::bail!(ControlError::transport("Incomplete result stream"));
         }
-        if chunked {
-            write_chunk(stream, &tail).await?;
-            write_part(stream, b"0\r\n\r\n").await?;
-        } else {
-            write_part(stream, &tail).await?;
-        }
+        write_chunk(stream, &tail).await?;
+        write_part(stream, b"0\r\n\r\n").await?;
     } else {
         write_part(stream, &resp.body).await?;
     }

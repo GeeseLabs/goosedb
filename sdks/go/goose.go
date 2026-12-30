@@ -1005,6 +1005,9 @@ func (c *Client) submitWithCoordinator(ctx context.Context, sql, pinnedCoord str
 		return nil, err
 	}
 	submitOnce := func(body []byte, submitCoord string) (Record, error) {
+		if err := ctx.Err(); err != nil {
+			return Record{}, err
+		}
 		// The acknowledgement outlives ctx so that a cancellation during submission can still
 		// learn the job ID and cancel the remote job. The caller does not wait for it.
 		type ack struct {
@@ -1129,12 +1132,15 @@ func (c *Client) RunWithUpload(ctx context.Context, handle *UploadHandle, alias,
 	}
 	return result, nil
 }
-func (j *Job) detach() {
+func (j *Job) finishStream(ctx context.Context, complete bool) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.stop != nil {
-		j.stop()
-		j.stop = nil
+	// If the callback already started, it owns cancellation.
+	stopped := j.stop != nil && j.stop()
+	j.stop = nil
+	running := !terminal(j.record.State)
+	j.mu.Unlock()
+	if stopped && running && !complete {
+		j.cleanup(ctx)
 	}
 }
 func (j *Job) cleanup(ctx context.Context) {
@@ -1231,9 +1237,6 @@ func (j *Job) openResultResponse(ctx context.Context) (*http.Response, error) {
 		path := "/" + j.id + "/results?wait_ms=" + strconv.FormatInt(wait.Milliseconds(), 10)
 		res, err := j.client.request(ctx, "GET", path, nil, j.coord, "application/x-ndjson")
 		if err != nil {
-			if ctx.Err() != nil {
-				j.cleanup(ctx)
-			}
 			return nil, err
 		}
 		if res.StatusCode != http.StatusAccepted {
@@ -1257,7 +1260,6 @@ func (j *Job) openResultResponse(ctx context.Context) (*http.Response, error) {
 		}
 		j.mu.Unlock()
 		if err := ctx.Err(); err != nil {
-			j.cleanup(ctx)
 			return nil, err
 		}
 	}
@@ -1265,12 +1267,15 @@ func (j *Job) openResultResponse(ctx context.Context) (*http.Response, error) {
 
 func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	res, err := j.openResultResponse(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if strings.Split(res.Header.Get("Content-Type"), ";")[0] != "application/x-ndjson" {
+	if err == nil && strings.Split(res.Header.Get("Content-Type"), ";")[0] != "application/x-ndjson" {
 		res.Body.Close()
-		return nil, errors.New("expected NDJSON results")
+		err = errors.New("expected NDJSON results")
+	}
+	if err != nil {
+		if j.stream {
+			j.finishStream(ctx, false)
+		}
+		return nil, err
 	}
 	j.mu.Lock()
 	schema, expected := j.record.Schema, j.record.TotalRows
@@ -1393,6 +1398,18 @@ func (r *Rows) Next() bool {
 			if v == nil {
 				continue
 			}
+			if t := r.types[k]; t == "BINARY" || t == "VARBINARY" {
+				raw, ok := v.(string)
+				if !ok {
+					r.err = errors.New("invalid binary result")
+					break
+				}
+				row[k], r.err = hex.DecodeString(raw)
+				if r.err != nil {
+					break
+				}
+				continue
+			}
 			var raw string
 			switch n := v.(type) {
 			case string:
@@ -1433,13 +1450,11 @@ func (r *Rows) Next() bool {
 			r.err = nil
 			if r.expected != nil && r.received < *r.expected {
 				r.err = fmt.Errorf("truncated NDJSON result: received %d of %d rows: %w", r.received, *r.expected, io.ErrUnexpectedEOF)
-			} else if r.stream && r.job != nil {
-				r.job.detach()
 			}
 		} else {
 			r.err = r.failure(r.err)
 		}
-		r.Close()
+		r.close(r.err == nil)
 		return false
 	}
 	r.received++
@@ -1448,13 +1463,16 @@ func (r *Rows) Next() bool {
 }
 func (r *Rows) Row() map[string]any { return r.row }
 func (r *Rows) Err() error          { return r.err }
-func (r *Rows) Close() error {
+func (r *Rows) Close() error        { return r.close(false) }
+func (r *Rows) close(complete bool) error {
 	if r.body == nil {
 		return nil
 	}
 	err := r.body.Close()
 	r.body = nil
-	if r.ctx.Err() != nil {
+	if r.stream {
+		r.job.finishStream(r.ctx, complete)
+	} else if r.ctx.Err() != nil {
 		r.job.cleanup(r.ctx)
 	}
 	return err
