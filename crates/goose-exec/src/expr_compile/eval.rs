@@ -27,6 +27,7 @@ use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
@@ -118,36 +119,111 @@ impl TryRecovery {
 }
 
 pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
-    let DataType::Decimal(precision, scale) = *ty else {
-        return Ok(input.clone());
-    };
-    Ok(match input {
-        Vector::Flat(FlatVector::Int64 { values, nulls }) => {
-            goose_vector::eval_memory::try_reserve_eval_bytes(
-                MutableBuffer::<i128>::allocation_bytes_for_capacity(values.len()),
-            )
-            .map_err(ExecError::from_vector)?;
-            Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::from_fn(values.len(), |i| i128::from(values[i])),
+    let mut output = EvalScratchGuard::default();
+    let widened = project_column(
+        input,
+        ty,
+        None,
+        &mut EvalScratchGuard::default(),
+        &mut output,
+    )?;
+    output.transfer_to_scope();
+    Ok(widened)
+}
+
+/// A pass-through output can borrow the input, gather it, or widen narrow
+/// coefficients. Both reservations stay reversible until all outputs succeed.
+pub(crate) fn project_column(
+    input: &Value,
+    ty: &DataType,
+    selected: Option<&[u32]>,
+    gathered: &mut EvalScratchGuard,
+    widened: &mut EvalScratchGuard,
+) -> exn::Result<Value, ExecError> {
+    let rows = selected.map_or(input.len(), <[u32]>::len);
+    let gather_bytes = selected.map_or(0, |_| input.gather_buffer_bytes(rows));
+    if let DataType::Decimal(precision, scale) = *ty {
+        let row = |i: usize| selected.map_or(i, |indices| indices[i] as usize);
+        let widened_bytes = |rows, validity: bool| {
+            let mut bytes = MutableBuffer::<i128>::allocation_bytes_for_capacity(rows);
+            if validity {
+                bytes =
+                    bytes.saturating_add(FlatVector::values_buffer_bytes(&DataType::Boolean, rows));
+            }
+            bytes
+        };
+        if let Vector::Flat(FlatVector::Int64 { values, nulls }) = input {
+            // Gather directly into the final width, borrowing existing validity when dense.
+            widened
+                .try_reserve_additional(widened_bytes(rows, selected.is_some() && nulls.is_some()))
+                .map_err(ExecError::from_vector)?;
+            return Ok(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_fn(rows, |i| i128::from(values[row(i)])),
                 precision,
                 scale,
-                nulls: nulls.clone(),
-            })
+                nulls: match selected {
+                    Some(indices) => nulls.as_ref().map(|valid| valid.take(indices)),
+                    None => nulls.clone(),
+                },
+            }));
         }
+        if let Vector::Dictionary(d) = input
+            && let FlatVector::Int64 { values, .. } = d.values.as_ref()
+            // A dense dictionary can share validity. A gather needs fresh codes.
+            && widened_bytes(rows, input.may_have_nulls())
+                < widened_bytes(values.len(), false).saturating_add(gather_bytes)
+        {
+            let nullable = input.may_have_nulls();
+            widened
+                .try_reserve_additional(widened_bytes(rows, nullable))
+                .map_err(ExecError::from_vector)?;
+            let mut valid = nullable.then(|| MutableBitmap::new_all_set(rows));
+            let values = AlignedBuffer::from_fn(rows, |i| {
+                let src = row(i);
+                // A NULL row can carry a sentinel code outside the dictionary.
+                if let Some(mask) = &mut valid
+                    && input.is_null(src)
+                {
+                    mask.unset(i);
+                    return 0;
+                }
+                i128::from(values[d.indices[src] as usize])
+            });
+            return Ok(Vector::Flat(FlatVector::Decimal128 {
+                values,
+                precision,
+                scale,
+                nulls: valid.map(MutableBitmap::freeze),
+            }));
+        }
+    }
+    let column = if let Some(indices) = selected {
+        gathered
+            .try_reserve_additional(gather_bytes)
+            .map_err(ExecError::from_vector)?;
+        // Retaining consumers compact sparse payloads when they take ownership.
+        input.take_shared(indices)
+    } else {
+        input.clone()
+    };
+    let DataType::Decimal(precision, scale) = *ty else {
+        return Ok(column);
+    };
+    Ok(match &column {
         Vector::Constant(c) => match *c.value() {
             ScalarValue::Int64(v) => Vector::new_constant(
                 ScalarValue::Decimal128(i128::from(v), precision, scale),
                 c.len,
             ),
             ScalarValue::Null(DataType::Int64) => Vector::new_null(ty.clone(), c.len),
-            _ => input.clone(),
+            _ => column,
         },
         Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
-            let widened = widen_column(&d.values.to_vector(), ty)?;
-            Vector::from_dictionary(d.indices.clone(), widened, d.nulls.clone())
+            let entries = project_column(&d.values.to_vector(), ty, None, gathered, widened)?;
+            Vector::from_dictionary(d.indices.clone(), entries, d.nulls.clone())
                 .map_err(ExecError::from_vector)?
         }
-        _ => input.clone(),
+        _ => column,
     })
 }
 
@@ -716,9 +792,8 @@ impl DagNode {
                 == Some(&self.output_type)
         {
             let entries = dict.values.len();
-            let bytes = entries
-                .saturating_mul(self.output_type.nominal_byte_width())
-                .saturating_add(bitmap_bytes(entries));
+            let bytes = FlatVector::values_buffer_bytes(&self.output_type, entries)
+                .saturating_add(FlatVector::values_buffer_bytes(&DataType::Boolean, entries));
             // Broadcasts stay scalar. A widening cast of the varying operand
             // can coexist with the result. Fixed-point and integer division
             // read native coefficients without a cast buffer.
@@ -727,7 +802,7 @@ impl DagNode {
                 && !(entry.op == BinaryOp::Div && args.iter().all(|v| v.data_type().is_integer()));
             let partial_mask_bytes =
                 if dict.nulls.is_some() && active.is_some_and(|m| !m.is_all_selected()) {
-                    bitmap_bytes(frame.batch.num_rows)
+                    FlatVector::values_buffer_bytes(&DataType::Boolean, frame.batch.num_rows)
                 } else {
                     0
                 };
@@ -770,7 +845,7 @@ impl DagNode {
     fn fixed_workspace(&self, frame: Frame<'_>, active: Mask<'_>, args: &[Value]) -> usize {
         let ty = &self.output_type;
         let n = frame.batch.num_rows;
-        let bits = bitmap_bytes(n);
+        let bits = FlatVector::values_buffer_bytes(&DataType::Boolean, n);
         let partial_active = active.is_some_and(|m| !m.is_all_selected());
         if let Op::Cast(_) = self.op.as_ref() {
             return if active.is_some_and(SelectivityVector::is_empty_selection) {
@@ -850,11 +925,7 @@ impl DagNode {
                 _ => false,
             }
         };
-        let data = if *ty == DataType::Boolean {
-            bits
-        } else {
-            n.saturating_mul(ty.nominal_byte_width())
-        };
+        let data = FlatVector::values_buffer_bytes(ty, n);
         let (out_nulls, decoded_operands) = match self.op.as_ref() {
             Op::Binary(entry) if entry.op.is_arithmetic() || entry.op.is_bitwise() => {
                 let decimal = matches!(ty, DataType::Decimal(..));

@@ -190,6 +190,51 @@ fn shared_decimal_widening_keeps_selection_and_division_compacts() {
 }
 
 #[test]
+fn arithmetic_admits_the_data_slab_before_dense_or_dictionary_evaluation() {
+    let n = 4097;
+    let schema = Arc::new(Schema::from_fields(
+        ["x", "y"].map(|name| Field::new(name, DataType::Int64, false)),
+    ));
+    let values = (0..n)
+        .map(|i| ScalarValue::Int64(i as i64))
+        .collect::<Vec<_>>();
+    let flat = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    let dict = Vector::from_dictionary(
+        goose_vector::AlignedBuffer::from_fn(2 * n, |i| (i % n) as u32),
+        flat.clone(),
+        None,
+    )
+    .unwrap();
+    let data = MutableBuffer::<i64>::allocation_bytes_for_capacity(n);
+    for (column, rhs) in [(flat, col("y")), (dict, lit(1_i64))] {
+        let batch = RowVector::new(schema.clone(), vec![column.clone(), column]).unwrap();
+        let project = ProjectOp::new_compiled(
+            vec![col("x") + rhs],
+            &schema,
+            Arc::new(Schema::from_fields([Field::new(
+                "sum",
+                DataType::Int64,
+                false,
+            )])),
+            OperatorMetrics::new_arc(),
+        );
+        let compiled = project.compiled.get().unwrap().as_ref().unwrap();
+        let pool = goose_exec::MemoryPool::new(data - 1);
+        let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
+        let result = compiled.eval(&batch);
+        assert!(result.is_err_and(|e| e.code == goose_ir::ErrorCode::MemoryLimitExceeded));
+        // Refuse the slab in one request, before the kernel writes any output.
+        assert!(
+            pool.peak_bytes() < n * size_of::<i64>(),
+            "peak={}",
+            pool.peak_bytes()
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(scope);
+    }
+}
+
+#[test]
 fn dense_arithmetic_preserves_output_types_and_fits_the_lane_budget() {
     let _guard = goose_ir::GlobalContext::isolated()
         .env("GOOSE_EXEC_PRIMITIVES", "1")
