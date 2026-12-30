@@ -32,11 +32,11 @@ use goose_sql::SampleLoadSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 
-use super::SessionContext;
-use super::SqlOutput;
-use super::runtime::context_rows;
-use super::runtime::safe_child;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
+use crate::context::runtime::context_rows;
+use crate::context::runtime::safe_child;
 
 #[derive(Eq, Hash, PartialEq)]
 enum Destination {
@@ -276,8 +276,8 @@ impl SessionContext {
         let location = Self::canonical_sink_location(sink)?;
         #[cfg(unix)]
         if sink.format != SinkFormat::Memory
-            && let Some((device, inode)) =
-                super::runtime::local_file_identity(&location).map_err(DataFrameError::from_io)?
+            && let Some((device, inode)) = crate::context::runtime::local_file_identity(&location)
+                .map_err(DataFrameError::from_io)?
         {
             reserve(Destination::File(device, inode))?;
         }
@@ -499,7 +499,7 @@ impl SessionContext {
         }
     }
 
-    pub(super) fn execute_sample_load(
+    pub(crate) fn execute_sample_load(
         &mut self,
         spec: &SampleLoadSpec,
     ) -> exn::Result<SqlOutput, DataFrameError> {

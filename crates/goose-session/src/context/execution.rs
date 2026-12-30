@@ -37,18 +37,18 @@ use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 
-use super::QueryExecution;
-use super::SessionContext;
-use super::SqlOutput;
-use super::StatementPlan;
-use super::runtime::finish_created_table;
+use crate::context::QueryExecution;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
+use crate::context::StatementPlan;
+use crate::context::runtime::finish_created_table;
 use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
 
 // Bound column IDs belong to one plan. Scan positions, names, types and nullability
 // must match across plans, including columns that the optimizer may prune later.
-pub(super) fn same_columns(left: &Schema, right: &Schema) -> bool {
+pub(crate) fn same_columns(left: &Schema, right: &Schema) -> bool {
     left.len() == right.len()
         && left.fields().iter().zip(right.fields()).all(|(a, b)| {
             a.name == b.name && a.data_type == b.data_type && a.nullable == b.nullable
@@ -175,7 +175,7 @@ impl SessionContext {
         .collect_with_profile(state.as_deref())
     }
 
-    pub(super) fn pivot_values(
+    pub(crate) fn pivot_values(
         &self,
         plan: LogicalPlan,
     ) -> exn::Result<Vec<ScalarValue>, DataFrameError> {
@@ -290,7 +290,7 @@ impl SessionContext {
         })
     }
 
-    pub(super) fn canonical_sink_location(spec: &SinkSpec) -> exn::Result<String, DataFrameError> {
+    pub(crate) fn canonical_sink_location(spec: &SinkSpec) -> exn::Result<String, DataFrameError> {
         let path = &spec.target_path;
         Ok(if spec.format == SinkFormat::Memory || path.is_empty() {
             path.clone()
@@ -588,8 +588,8 @@ impl SessionContext {
                 pos_col,
                 plan,
                 explain,
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Delete,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Delete,
                 table,
                 file_col,
                 pos_col,
@@ -604,8 +604,8 @@ impl SessionContext {
                 row_id_col,
                 plan,
                 explain,
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Update,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Update,
                 table,
                 file_col,
                 pos_col,
@@ -621,8 +621,8 @@ impl SessionContext {
                 plan,
                 explain,
                 ..
-            } => self.execute_dml(super::DmlExecutionRequest {
-                kind: super::DmlKind::Merge,
+            } => self.execute_dml(crate::context::DmlExecutionRequest {
+                kind: crate::context::DmlKind::Merge,
                 table,
                 file_col,
                 pos_col,

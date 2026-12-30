@@ -46,12 +46,12 @@ use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
 
-use super::SessionContext;
-use super::SqlOutput;
-use super::runtime::IcebergTargetMode;
-use super::runtime::ResolvedIcebergTarget;
-use super::runtime::context_rows;
 use crate::DataFrameError;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
+use crate::context::runtime::IcebergTargetMode;
+use crate::context::runtime::ResolvedIcebergTarget;
+use crate::context::runtime::context_rows;
 
 #[derive(Clone, Debug)]
 pub struct OptimizeOptions {

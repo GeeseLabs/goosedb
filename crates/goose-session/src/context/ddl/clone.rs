@@ -21,7 +21,7 @@ use crate::context::runtime::IcebergTargetMode;
 use crate::error::DataFrameError;
 
 impl SessionContext {
-    pub(super) fn execute_clone_table_ddl(
+    pub(crate) fn execute_clone_table_ddl(
         &mut self,
         name: &str,
         source: &str,

@@ -188,7 +188,7 @@ impl SqlOutput {
 }
 
 #[derive(Debug, Clone)]
-enum TableStorageOwnership {
+pub(crate) enum TableStorageOwnership {
     Directory { location: String },
     Files { paths: Vec<String> },
     Memory,
@@ -536,11 +536,7 @@ impl SessionContext {
         })
     }
 
-    pub(in crate::context) fn visible_in_mount(
-        &self,
-        mount: &goose_io::mounts::MountSpec,
-        name: &str,
-    ) -> bool {
+    pub(crate) fn visible_in_mount(&self, mount: &goose_io::mounts::MountSpec, name: &str) -> bool {
         self.catalog_filter
             .as_ref()
             .is_none_or(|filter| filter(name, Some(&mount.alias), None, false))
@@ -778,7 +774,7 @@ impl SessionContext {
         self.clear_adhoc_sources();
     }
 
-    pub(super) fn default_credentials(&self) -> goose_io::credentials::StorageCredentials {
+    pub(crate) fn default_credentials(&self) -> goose_io::credentials::StorageCredentials {
         let credentials = if self
             .runtime
             .workspace_posture()
@@ -810,7 +806,7 @@ impl SessionContext {
         self.clear_adhoc_sources();
     }
 
-    pub(in crate::context) fn temp_view_allows_local_sources(&self) -> bool {
+    pub(crate) fn temp_view_allows_local_sources(&self) -> bool {
         let local_disabled = matches!(
             &self.location_policy().local,
             goose_io::LocalPathPolicy::Confined { roots } if roots.is_empty()
@@ -881,7 +877,7 @@ impl SessionContext {
     }
 }
 
-pub(super) fn rows_output(batches: Vec<RowVector>, schema: Schema) -> SqlOutput {
+pub(crate) fn rows_output(batches: Vec<RowVector>, schema: Schema) -> SqlOutput {
     SqlOutput::Rows {
         batches,
         schema,
@@ -889,7 +885,7 @@ pub(super) fn rows_output(batches: Vec<RowVector>, schema: Schema) -> SqlOutput 
     }
 }
 
-pub(super) fn ddl_status_output(msg: &str) -> exn::Result<SqlOutput, DataFrameError> {
+pub(crate) fn ddl_status_output(msg: &str) -> exn::Result<SqlOutput, DataFrameError> {
     let (batches, schema) = build_ddl_status_batch(msg)?;
     Ok(rows_output(batches, schema))
 }

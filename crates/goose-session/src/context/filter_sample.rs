@@ -39,7 +39,7 @@ use goose_ir::LogicalPlan;
 use goose_vector::TableSource;
 use parking_lot::RwLock;
 
-use super::SessionContext;
+use crate::context::SessionContext;
 use crate::error::DataFrameError;
 
 /// One offline selectivity measurement bound to a specific table statistics version.
