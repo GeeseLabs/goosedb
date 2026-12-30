@@ -20,14 +20,14 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilderExt;
-use goose_session::SessionContext;
 
 use crate::TestUtilError;
+use crate::oracle::OracleScope;
 use crate::oracle::compare_order_keys;
 use crate::oracle::expr::eval_expr;
 
 pub(crate) fn eval_oracle_agg(
-    ctx: &SessionContext,
+    scope: OracleScope<'_>,
     expr: &Expr,
     schema: &Schema,
     rows: &[Vec<ScalarValue>],
@@ -51,13 +51,13 @@ pub(crate) fn eval_oracle_agg(
     let mut input = Vec::new();
     for r in rows {
         if let Some(predicate) = filter
-            && eval_expr(Some(ctx), predicate, schema, r)? != ScalarValue::Boolean(true)
+            && eval_expr(Some(scope), predicate, schema, r)? != ScalarValue::Boolean(true)
         {
             continue;
         }
         let keys = order_by
             .iter()
-            .map(|key| eval_expr(Some(ctx), &key.expr, schema, r))
+            .map(|key| eval_expr(Some(scope), &key.expr, schema, r))
             .collect::<exn::Result<Vec<_>, _>>()?;
         input.push((keys, r));
     }
@@ -67,11 +67,11 @@ pub(crate) fn eval_oracle_agg(
     for (_, r) in input {
         selected += 1;
         if let Some(arg) = args.first() {
-            let v = eval_expr(Some(ctx), arg, schema, r)?;
+            let v = eval_expr(Some(scope), arg, schema, r)?;
             let keep_null = matches!(func, AggFunc::ArgMax | AggFunc::ArgMin)
                 || (*func == AggFunc::ArrayAgg && !*ignore_nulls);
             if let Some(extra) = args.get(1) {
-                let value = eval_expr(Some(ctx), extra, schema, r)?;
+                let value = eval_expr(Some(scope), extra, schema, r)?;
                 if !v.is_null() || keep_null {
                     extras.push(value);
                 }

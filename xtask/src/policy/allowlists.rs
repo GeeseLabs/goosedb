@@ -564,7 +564,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-optimizer/src/support/disjunction.rs", 2),
     ("crates/goose-parquet/src/decoder.rs", 1),
     ("crates/goose-parquet/src/decoder/thrift_scan.rs", 1),
-    ("crates/goose-test-utils/src/oracle.rs", 1),
     ("crates/goose-vector/src/buffer.rs", 1),
     ("crates/goose-vector/src/deadline.rs", 1),
     ("crates/goose-vector/src/eval_memory.rs", 1),
