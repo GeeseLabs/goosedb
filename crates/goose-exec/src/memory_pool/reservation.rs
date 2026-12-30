@@ -117,7 +117,7 @@ impl MemoryReservation {
         if goose_ir::runtime::simulation_installed() {
             let simulated = match pool.host() {
                 Some(host) => host.simulation().is_some(),
-                None => goose_ir::GlobalContext::current().simulation().is_some(),
+                None => crate::pool::active_driver_host().simulation().is_some(),
             };
             if simulated {
                 return 0;

@@ -132,7 +132,7 @@ impl MemoryPool {
         let ctx = match self.host() {
             Some(host) => host.as_ref(),
             None => {
-                ambient = goose_ir::GlobalContext::current();
+                ambient = crate::pool::active_driver_host();
                 ambient.as_ref()
             }
         };

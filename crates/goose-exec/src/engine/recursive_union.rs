@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_ir::GlobalContext;
 use goose_ir::Schema;
 
 use crate::ProfileOperatorKind as Kind;
@@ -101,7 +100,7 @@ pub(crate) fn execute(
     else {
         return Err(ExecError::internal("Expected a recursive union").into());
     };
-    let global = GlobalContext::current();
+    let global = crate::memory_pool::MemoryPool::resolve_host(ctx.memory_pool.as_ref());
     let started_ns = global.monotonic_ns();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);

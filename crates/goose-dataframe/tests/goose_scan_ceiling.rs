@@ -256,7 +256,9 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
     store.armed.store(true, Ordering::Release);
 
     let host = GlobalContext::isolated().build();
-    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads(1)));
+    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
+        &host, 1,
+    )));
     let scan_budget = ScanByteBudget::tracked(None);
 
     std::thread::scope(|s| {
@@ -404,7 +406,9 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
     store2.armed.store(true, Ordering::Release);
 
     let host2 = GlobalContext::isolated().build();
-    host2.set_extension(Arc::new(ExecGlobalContext::with_worker_threads(1)));
+    host2.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
+        &host2, 1,
+    )));
     let peer_ran = AtomicBool::new(false);
 
     std::thread::scope(|s| {

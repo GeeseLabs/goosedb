@@ -110,12 +110,6 @@ pub struct ExecGlobalContext {
     reconcile_shuffle_in_flight: AtomicBool,
 }
 
-impl Default for ExecGlobalContext {
-    fn default() -> Self {
-        Self::for_host(&GlobalContext::current())
-    }
-}
-
 impl ExecGlobalContext {
     pub fn for_host(host: &GlobalContext) -> Self {
         Self {
@@ -140,11 +134,11 @@ impl ExecGlobalContext {
     }
 
     pub fn current() -> Arc<Self> {
-        Self::of(&GlobalContext::current())
+        Self::of(&crate::pool::active_driver_host())
     }
 
     pub fn with_morsel_threads(threads: usize) -> Self {
-        Self::with_morsel_threads_for_host(&GlobalContext::current(), threads)
+        Self::with_morsel_threads_for_host(&crate::pool::active_driver_host(), threads)
     }
 
     pub fn with_morsel_threads_for_host(host: &GlobalContext, threads: usize) -> Self {
@@ -156,10 +150,6 @@ impl ExecGlobalContext {
 
     /// Creates an isolated worker-node pool where external caller threads never inline quanta,
     /// so every driver quantum executes strictly on the `threads` pool workers.
-    pub fn with_worker_threads(threads: usize) -> Self {
-        Self::with_worker_threads_for_host(&GlobalContext::current(), threads)
-    }
-
     pub fn with_worker_threads_for_host(host: &GlobalContext, threads: usize) -> Self {
         Self {
             morsel_pool: OnceLock::from(Arc::new(MorselThreadPool::for_worker(threads))),
@@ -200,7 +190,7 @@ impl ExecGlobalContext {
 
     /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
     pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
-        self.defer_shuffle_cleanup_for_host(&GlobalContext::current(), store, job_id);
+        self.defer_shuffle_cleanup_for_host(&crate::pool::active_driver_host(), store, job_id);
     }
 
     /// Defers remote shuffle job cleanup using `host`'s monotonic clock.
@@ -263,7 +253,7 @@ impl ExecGlobalContext {
     }
 
     fn reconcile_shuffle_cleanup_with_current(&self, respect_backoff: bool) -> usize {
-        let host = GlobalContext::current();
+        let host = crate::pool::active_driver_host();
         self.reconcile_shuffle_cleanup_inner(&host, respect_backoff)
     }
 
@@ -437,11 +427,19 @@ impl ExecGlobalContext {
     }
 }
 
-/// Captures a context before handing a closure to a different host thread.
-pub(crate) fn with_current<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let context = GlobalContext::current();
+/// Enters an explicit `context` when executing `run` on a different host thread.
+pub(crate) fn with_host<T>(
+    context: Arc<GlobalContext>,
+    run: impl FnOnce() -> T,
+) -> impl FnOnce() -> T {
     move || {
         let _context = context.enter();
         run()
     }
+}
+
+/// Captures the active driver/worker host context before handing a closure to a different host
+/// thread.
+pub(crate) fn with_current<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    with_host(crate::pool::active_driver_host(), run)
 }

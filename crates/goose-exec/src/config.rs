@@ -634,7 +634,7 @@ const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 /// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
 /// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
 pub(crate) fn default_worker_inbox_limit_bytes() -> usize {
-    default_worker_inbox_limit_bytes_for_host(&GlobalContext::current())
+    default_worker_inbox_limit_bytes_for_host(&crate::pool::active_driver_host())
 }
 
 pub(crate) fn default_worker_inbox_limit_bytes_for_host(host: &GlobalContext) -> usize {
@@ -673,7 +673,7 @@ fn env_flag(host: &GlobalContext, name: &str) -> bool {
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
-        Self::for_host(&GlobalContext::current())
+        Self::for_host(&crate::pool::active_driver_host())
     }
 }
 

@@ -66,12 +66,8 @@ use crate::primitives::span::HostBatchView;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillWork;
 
-/// Returns whether the fused primitives fast path is enabled (default `true`; disable via
-/// `GOOSE_EXEC_PRIMITIVES=0` for diagnostic A/B comparisons).
-pub(crate) fn primitives_enabled() -> bool {
-    primitives_enabled_for_host(&goose_ir::GlobalContext::current())
-}
-
+/// Returns whether the fused primitives fast path is enabled on `host` (default `true`;
+/// disable via `GOOSE_EXEC_PRIMITIVES=0` for diagnostic A/B comparisons).
 pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
     !matches!(
         host.env_var("GOOSE_EXEC_PRIMITIVES").as_deref(),
@@ -118,8 +114,8 @@ impl FusedAggPlan {
         tail_input_schema: &Schema,
         tail_steps: &[StreamStep],
         num_drivers: usize,
+        host: Arc<goose_ir::GlobalContext>,
     ) -> Option<Arc<Self>> {
-        let host = goose_ir::GlobalContext::current();
         // Keep `FusedAggPlan` restricted to `HashAggMode::Single`: `HashAggExec(Partial)`
         // preserves its L2-bounded `Partitioned` promotion and high-cardinality protection while
         // avoiding dead-lane `Project`/`PackKey`/`HashMix` work on low-selectivity inputs.

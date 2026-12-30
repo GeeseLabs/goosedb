@@ -193,7 +193,9 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
     }
 
     let host = GlobalContext::isolated().build();
-    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads(1)));
+    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
+        &host, 1,
+    )));
     let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
     let emitted = Arc::new(AtomicUsize::new(0));
     let (first_tx, first_rx) = mpsc::channel();

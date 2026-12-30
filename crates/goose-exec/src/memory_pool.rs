@@ -118,12 +118,12 @@ impl MemoryPool {
         self.host.as_ref()
     }
 
-    /// Returns the pool's explicitly bound host context, or resolves the current thread's
+    /// Returns the pool's explicitly bound host context, or resolves the active driver/worker
     /// host context when no explicit host was bound.
     pub(crate) fn resolve_host(pool: Option<&Arc<Self>>) -> Arc<goose_ir::GlobalContext> {
         pool.and_then(|p| p.host.as_ref())
             .cloned()
-            .unwrap_or_else(goose_ir::GlobalContext::current)
+            .unwrap_or_else(crate::pool::active_driver_host)
     }
 
     pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
@@ -329,7 +329,7 @@ impl MemoryPool {
             let context = match self.host.as_deref() {
                 Some(host) => host,
                 None => {
-                    ambient = goose_ir::GlobalContext::current();
+                    ambient = crate::pool::active_driver_host();
                     &ambient
                 }
             };

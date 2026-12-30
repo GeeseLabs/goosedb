@@ -219,7 +219,9 @@ fn ready_first_work_stealing_decodes_later_row_groups_while_straggler_slot_zero_
         store.armed.store(true, Ordering::Release);
 
         let host = GlobalContext::isolated().build();
-        host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads(1)));
+        host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
+            &host, 1,
+        )));
         let scan_budget = ScanByteBudget::tracked(None);
 
         std::thread::scope(|s| {
@@ -340,7 +342,9 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
     // execute any driver quantum. If Phase 2 called blocking `run_io` on `goose-worker-0`, the
     // peer task below could never run on `goose-worker-0` to open `phase2_gate`.
     let host = GlobalContext::isolated().build();
-    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads(1)));
+    host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
+        &host, 1,
+    )));
 
     let peer_ran_on_worker = AtomicBool::new(false);
     std::thread::scope(|s| {
