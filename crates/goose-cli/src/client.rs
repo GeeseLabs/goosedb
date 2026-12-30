@@ -134,9 +134,9 @@ pub(crate) enum RemoteStructuredOutcome {
 #[derive(Clone)]
 pub struct Remote {
     pub(crate) ctx: std::sync::Arc<goose_ir::GlobalContext>,
-    pub(super) http: Client,
-    pub(super) base: String,
-    pub(super) token: Option<String>,
+    pub(crate) http: Client,
+    pub(crate) base: String,
+    pub(crate) token: Option<String>,
     workspace: WorkspaceSpec,
     baseline: WorkspaceSpec,
     layers: crate::workspace::SessionSettings,
@@ -492,7 +492,7 @@ impl Remote {
         }
     }
 
-    pub(super) async fn poll_delay(retry: u32) {
+    pub(crate) async fn poll_delay(retry: u32) {
         tokio::time::sleep(std::time::Duration::from_millis(100 << retry)).await;
     }
 
@@ -501,7 +501,7 @@ impl Remote {
         self.wait_tracked(reference, color, &mut terminal).await
     }
 
-    pub(super) async fn wait_tracked(
+    pub(crate) async fn wait_tracked(
         &self,
         reference: &JobRef,
         color: bool,
