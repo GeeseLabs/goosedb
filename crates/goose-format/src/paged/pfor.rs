@@ -41,9 +41,13 @@ use crate::paged::bitpack::bit_width_u64;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::read_packed_bits;
+use crate::paged::fastlanes::FlPredicate;
 use crate::paged::fastlanes::PackedLanes;
+use crate::paged::fastlanes::decode_fastlanes_1024;
+use crate::paged::fastlanes::eval_fastlanes_1024_cmp_words;
 use crate::paged::fastlanes::fastlanes_packed_len;
 use crate::paged::fastlanes::pack_fastlanes_1024;
+use crate::paged::fastlanes::unpack_fastlanes_1024_selected;
 
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;
@@ -261,4 +265,55 @@ impl<'a> PforPage<'a> {
     pub fn value(&self, delta: u64) -> i64 {
         (self.base as u64).wrapping_add(delta) as i64
     }
+}
+
+/// Decodes every row of a PFOR page body directly into `out` via `conv`.
+pub fn decode_pfor_into<T: Copy>(
+    body: &[u8],
+    num_rows: usize,
+    out: &mut [T],
+    conv: impl Fn(i64) -> T + Copy,
+) -> Result<(), FormatError> {
+    let page = PforPage::parse(body, num_rows)?;
+    decode_fastlanes_1024(page.lanes(), page.base(), out, conv)?;
+    for (row, delta) in page.exceptions() {
+        out[row] = conv(page.value(delta));
+    }
+    Ok(())
+}
+
+/// Decodes only sorted `active_rows` of a PFOR page body directly into `out` via `conv`.
+pub fn decode_pfor_selected_into<T: Copy>(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: &[u32],
+    out: &mut [T],
+    conv: impl Fn(i64) -> T + Copy,
+) -> Result<(), FormatError> {
+    let page = PforPage::parse(body, num_rows)?;
+    unpack_fastlanes_1024_selected(page.lanes(), page.base(), active_rows, out, conv)?;
+    if page.exc_count() > 0 {
+        for (slot, &row) in out.iter_mut().zip(active_rows) {
+            if let Some(k) = page.find_exception(row as usize) {
+                *slot = conv(page.value(page.exception(k).1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `pred` on every row of `page` into LSB-first 64-bit words (NULL slots unmasked),
+/// patching each exception bit with the exact result on its reconstructed value.
+pub fn eval_pfor_predicate_words(page: &PforPage<'_>, pred: &FlPredicate<'_>) -> Vec<u64> {
+    let mut words = eval_fastlanes_1024_cmp_words(page.lanes(), page.base(), pred);
+    for (row, delta) in page.exceptions() {
+        let word = &mut words[row >> 6];
+        let bit = 1u64 << (row & 63);
+        if pred.matches(page.value(delta)) {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+    words
 }

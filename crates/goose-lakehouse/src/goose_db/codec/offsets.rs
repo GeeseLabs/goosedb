@@ -36,7 +36,7 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::goose_db::codec::bitpack::bitmap_from_validity_mask;
+use crate::goose_db::codec::decode::bitmap_from_validity_mask;
 
 fn gather_nulls(offsets: &DecodedPageOffsets, active_rows: Option<&[u32]>) -> Option<Bitmap> {
     let bm = offsets.nulls.as_ref()?;

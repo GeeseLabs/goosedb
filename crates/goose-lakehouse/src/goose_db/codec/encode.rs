@@ -311,3 +311,23 @@ pub fn encode_plain_page<'a>(
 ) {
     goose_format::paged::encode_plain_page(start, len, nulls.map(bit_slice), row, buf);
 }
+
+#[cfg(feature = "test-utils")]
+pub fn encode_null_header(
+    num_rows: usize,
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) -> u32 {
+    goose_format::paged::encode_null_header_with(
+        num_rows,
+        nulls.is_some(),
+        |i| nulls.is_none_or(|bm| bm.is_set(start + i)),
+        out,
+    )
+}
+
+#[cfg(feature = "test-utils")]
+pub fn encode_pfor_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
+    goose_format::paged::encode_pfor_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
+}

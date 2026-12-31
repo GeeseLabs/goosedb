@@ -28,8 +28,6 @@ pub(crate) mod catalog {
 
 pub(crate) mod fsst {
     pub(crate) use goose_format::fsst::*;
-
-    pub(crate) use crate::goose_db::codec::fsst::literal_like_prefix;
 }
 
 pub(crate) mod paged {
@@ -37,13 +35,10 @@ pub(crate) mod paged {
 
     pub(crate) use crate::goose_db::codec::decode::ColumnDecodeContext;
     pub(crate) use crate::goose_db::codec::decode::PageDecodeScratch;
-    pub(crate) use crate::goose_db::codec::decode::PagePredicates;
     pub(crate) use crate::goose_db::codec::decode::decode_page;
     pub(crate) use crate::goose_db::codec::decode::decode_page_selected;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_block_raw;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_blocks;
-    pub(crate) use crate::goose_db::codec::decode::eval_page_predicates;
-    pub(crate) use crate::goose_db::codec::decode::precompute_dict_pred_mask;
     pub(crate) use crate::goose_db::codec::decode_bytes::SharedDict;
     pub(crate) use crate::goose_db::codec::decode_bytes::decode_dict_vector;
     pub(crate) use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
@@ -52,7 +47,10 @@ pub(crate) mod paged {
     pub(crate) use crate::goose_db::codec::decode_sub_column::eval_dict_sub_column_predicates;
     pub(crate) use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
     pub(crate) use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
+    pub(crate) use crate::goose_db::codec::pruning::PagePredicates;
+    pub(crate) use crate::goose_db::codec::pruning::eval_page_predicates;
     pub(crate) use crate::goose_db::codec::pruning::page_pruned_by_predicates;
+    pub(crate) use crate::goose_db::codec::pruning::precompute_dict_pred_mask;
     pub(crate) use crate::goose_db::codec::schema::PagedColumnMetaExt;
 }
 

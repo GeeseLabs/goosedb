@@ -43,7 +43,6 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_lakehouse::test_utils::goose_db::codec::ColumnDecodeContext;
-    use goose_lakehouse::test_utils::goose_db::codec::IntLikeKind;
     use goose_lakehouse::test_utils::goose_db::codec::PageDecodeScratch;
     use goose_lakehouse::test_utils::goose_db::codec::PagePredicates;
     use goose_lakehouse::test_utils::goose_db::codec::SharedDict;
@@ -54,6 +53,7 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::decode_sub_blocks;
     use goose_lakehouse::test_utils::goose_db::codec::encode_null_header;
     use goose_lakehouse::test_utils::goose_db::codec::eval_page_predicates;
+    use goose_lakehouse::test_utils::goose_db::codec::int_kind_from_data_type;
     use goose_lakehouse::test_utils::goose_db::codec::page_pruned_by_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::precompute_dict_pred_mask;
     use goose_lakehouse::test_utils::goose_db::codec::write_paged_column;
@@ -366,7 +366,7 @@ mod tests {
             2,
             None,
             &DataType::Int64,
-            IntLikeKind::from_data_type(&DataType::Int64),
+            int_kind_from_data_type(&DataType::Int64),
             None,
         );
         assert_eq!(

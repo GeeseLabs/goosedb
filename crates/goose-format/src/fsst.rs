@@ -19,6 +19,10 @@
 use exn::Result;
 
 use crate::FormatError;
+use crate::paged::BitSlice;
+use crate::paged::ByteViewSink;
+use crate::paged::INLINE_VIEW_MAX;
+use crate::paged::SelectionWords;
 use crate::paged::bit_width_u64;
 use crate::paged::pack_u64_lanes;
 use crate::paged::unpack_u64_lanes;
@@ -613,4 +617,277 @@ pub fn for_each_fsst_row<'a>(
         }
     }
     Ok(())
+}
+
+/// Decodes one non-null FSST row into `slab` at `*out_pos`, validates UTF-8 when high bits are
+/// set, and pushes the inline or out-of-line view into `sink`.
+#[inline]
+fn decode_fsst_view_into(
+    fsst: &FsstTable,
+    encoded: &[u8],
+    slab: &mut Vec<u8>,
+    out_pos: &mut usize,
+    sink: &mut impl ByteViewSink,
+) -> Result<(), FormatError> {
+    let row_start = *out_pos;
+    let (row_end, non_ascii) = fsst.decode_into_padded(encoded, slab, row_start)?;
+    if (non_ascii & 0x8080_8080_8080_8080) != 0
+        && std::str::from_utf8(&slab[row_start..row_end]).is_err()
+    {
+        exn::bail!(FormatError::data_corruption(
+            "Decoded FSST string is not valid UTF-8"
+        ));
+    }
+    let slice = &slab[row_start..row_end];
+    if slice.len() <= INLINE_VIEW_MAX {
+        sink.push_inline(slice);
+    } else {
+        let offset = u32::try_from(row_start)
+            .map_err(|_| FormatError::overflow("FSST string buffer offset exceeds u32"))?;
+        sink.push_out_of_line(slice, offset)?;
+        *out_pos = row_end;
+    }
+    Ok(())
+}
+
+/// Decodes a full FSST page into a contiguous `slab` + `sink`, returning the final `slab` byte
+/// length.
+#[inline(never)]
+pub fn decode_utf8_fsst_into(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<BitSlice<'_>>,
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+    slab: &mut Vec<u8>,
+    sink: &mut impl ByteViewSink,
+) -> Result<usize, FormatError> {
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let init_cap = comp_data.len().saturating_mul(2).saturating_add(64);
+    if slab.len() < init_cap {
+        slab.resize(init_cap, 0);
+    }
+    let mut out_pos = 0usize;
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp_data,
+        num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if nulls.is_some_and(|n| !n.is_set(i)) {
+                sink.push_null();
+            } else {
+                decode_fsst_view_into(fsst, encoded, slab, &mut out_pos, sink)?;
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(out_pos)
+}
+
+/// Selectively decodes only sorted `active_rows` from an FSST page into `slab` + `sink`,
+/// returning the final `slab` byte length.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Avoids heap wrapper structs on the selective FSST decode hot path"
+)]
+pub fn decode_utf8_fsst_selected_into(
+    body: &[u8],
+    num_rows: usize,
+    selected_nulls: Option<BitSlice<'_>>,
+    active_rows: &[u32],
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+    slab: &mut Vec<u8>,
+    sink: &mut impl ByteViewSink,
+) -> Result<usize, FormatError> {
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let out_rows = active_rows.len();
+    let init_cap = out_rows.saturating_mul(32).saturating_add(64);
+    if slab.len() < init_cap {
+        slab.resize(init_cap, 0);
+    }
+    let mut out_pos = 0usize;
+
+    if bw == 0 {
+        let total = num_rows
+            .checked_mul(min_l)
+            .ok_or_else(|| FormatError::data_corruption("FSST row offset overflow"))?;
+        if total > comp_data.len() {
+            exn::bail!(FormatError::data_corruption("Truncated FSST row payload"));
+        }
+        for (slot, &r) in active_rows.iter().enumerate() {
+            let pos = (r as usize) * min_l;
+            let end = pos + min_l;
+            if selected_nulls.is_some_and(|n| !n.is_set(slot)) {
+                sink.push_null();
+                continue;
+            }
+            decode_fsst_view_into(fsst, &comp_data[pos..end], slab, &mut out_pos, sink)?;
+        }
+    } else {
+        let mut next_slot = 0usize;
+        for_each_fsst_row(
+            min_l,
+            bw,
+            packed_lens,
+            comp_data,
+            num_rows,
+            tmp_u64,
+            |idx, encoded| {
+                if next_slot >= out_rows {
+                    return Ok(false);
+                }
+                if active_rows[next_slot] as usize == idx {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    if selected_nulls.is_some_and(|n| !n.is_set(slot)) {
+                        sink.push_null();
+                    } else {
+                        decode_fsst_view_into(fsst, encoded, slab, &mut out_pos, sink)?;
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+    }
+    Ok(out_pos)
+}
+
+/// Decodes active non-null FSST rows into a reusable contiguous `slab`, recording
+/// `(row_idx, start, end)` spans for whole-slab pattern matching without allocating views.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Reuses caller-owned scratch slab and span buffers across pages"
+)]
+pub fn decode_fsst_active_slab(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<BitSlice<'_>>,
+    initial_active: Option<BitSlice<'_>>,
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+    slab: &mut Vec<u8>,
+    spans: &mut Vec<(usize, usize, usize)>,
+) -> Result<usize, FormatError> {
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let init_cap = comp_data.len().saturating_mul(3).saturating_add(64);
+    if slab.len() < init_cap {
+        slab.resize(init_cap, 0);
+    }
+    spans.clear();
+    let mut out_pos = 0usize;
+
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp_data,
+        num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if initial_active.is_none_or(|s| s.is_set(i)) && nulls.is_none_or(|n| n.is_set(i)) {
+                let row_start = out_pos;
+                let (row_end, _) = fsst.decode_into_padded(encoded, slab, row_start)?;
+                spans.push((i, row_start, row_end));
+                out_pos = row_end;
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(out_pos)
+}
+
+/// Evaluates `col = target` directly in the FSST-encoded domain without decoding any string.
+#[inline(never)]
+pub fn eval_fsst_eq_words(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<BitSlice<'_>>,
+    initial_active: Option<BitSlice<'_>>,
+    fsst: &FsstTable,
+    target: &[u8],
+    tmp_u64: &mut Vec<u64>,
+) -> Result<SelectionWords, FormatError> {
+    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(body, num_rows)?;
+    let mut encoded_target = Vec::with_capacity(target.len());
+    fsst.encode_one(target, &mut encoded_target);
+    let tlen = encoded_target.len();
+    if bw == 0 && min_l != tlen {
+        let needed = num_rows
+            .checked_mul(min_l)
+            .ok_or_else(|| FormatError::data_corruption("FSST fixed-length overflow"))?;
+        if needed > comp.len() {
+            exn::bail!(FormatError::data_corruption("Truncated FSST row payload"));
+        }
+        return Ok(SelectionWords::Empty { len: num_rows });
+    }
+    let mut words = vec![0u64; num_rows.div_ceil(64)];
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp,
+        num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if encoded.len() == tlen
+                && initial_active.is_none_or(|s| s.is_set(i))
+                && nulls.is_none_or(|n| n.is_set(i))
+                && encoded == encoded_target.as_slice()
+            {
+                words[i >> 6] |= 1u64 << (i & 63);
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(SelectionWords::from_words(words, num_rows))
+}
+
+/// Evaluates `col LIKE 'prefix%'` directly on FSST streams, stopping on first mismatch or once
+/// `prefix.len()` bytes are verified.
+#[inline(never)]
+pub fn eval_fsst_prefix_words(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<BitSlice<'_>>,
+    initial_active: Option<BitSlice<'_>>,
+    fsst: &FsstTable,
+    prefix: &[u8],
+    tmp_u64: &mut Vec<u64>,
+) -> Result<SelectionWords, FormatError> {
+    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(body, num_rows)?;
+    let mut words = vec![0u64; num_rows.div_ceil(64)];
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp,
+        num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if initial_active.is_none_or(|s| s.is_set(i))
+                && nulls.is_none_or(|n| n.is_set(i))
+                && fsst.decoded_starts_with(encoded, prefix)?
+            {
+                words[i >> 6] |= 1u64 << (i & 63);
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(SelectionWords::from_words(words, num_rows))
+}
+
+/// Extracts a literal prefix from a SQL LIKE pattern if and only if the pattern is of the form
+/// `<literal>%` with no `%`, `_`, or `\` inside `<literal>`.
+pub fn literal_like_prefix(pattern: &str) -> Option<&[u8]> {
+    let prefix = pattern.strip_suffix('%')?;
+    if prefix.contains('%') || prefix.contains('_') || prefix.contains('\\') {
+        return None;
+    }
+    Some(prefix.as_bytes())
 }

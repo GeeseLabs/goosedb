@@ -15,7 +15,6 @@
 //! GooseDB engine adapters over `goose-format`: vectorized page encode/decode, stripe/file
 //! writers, predicate pushdown, skip-index pruning, FSST evaluation, and `ColumnStats` projection.
 
-pub(crate) mod bitpack;
 pub(crate) mod catalog;
 pub(crate) mod decode;
 pub(crate) mod decode_bytes;
@@ -23,10 +22,7 @@ pub(crate) mod decode_sub_column;
 pub(crate) mod encode;
 pub(crate) mod error;
 pub(crate) mod file;
-pub(crate) mod fsst;
-pub(crate) mod int_like;
 pub(crate) mod offsets;
-pub(crate) mod pfor;
 pub(crate) mod pruning;
 pub(crate) mod schema;
 pub(crate) mod skip_index;

@@ -61,7 +61,7 @@ impl<'a> BitSlice<'a> {
     }
 
     #[inline]
-    fn get_word(&self, word_idx: usize) -> u64 {
+    pub fn get_word(&self, word_idx: usize) -> u64 {
         let num_words = self.len.div_ceil(64);
         let start_bit = self.bit_offset + word_idx * 64;
         let base_word_idx = start_bit >> 6;

@@ -21,13 +21,14 @@ mod tests {
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
-    use goose_lakehouse::test_utils::goose_db::codec::IntLikeKind;
+    use goose_lakehouse::test_utils::goose_db::codec::IntKind;
     use goose_lakehouse::test_utils::goose_db::codec::decode_pfor_selected;
     use goose_lakehouse::test_utils::goose_db::codec::decode_pfor_to_vector;
     use goose_lakehouse::test_utils::goose_db::codec::encode_null_header;
     use goose_lakehouse::test_utils::goose_db::codec::encode_pfor_body;
     use goose_lakehouse::test_utils::goose_db::codec::eval_pfor_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::pfor_supports_predicate;
+    use goose_lakehouse::test_utils::goose_db::codec::vector_from_int_kind_i64;
     use goose_vector::Bitmap;
     use goose_vector::MutableBitmap;
     use goose_vector::SelectivityVector;
@@ -116,7 +117,7 @@ mod tests {
             "{for_bytes} vs {}",
             bytes.len()
         );
-        let vec = decode_pfor_to_vector(&bytes, vals.len(), IntLikeKind::Int64, None).unwrap();
+        let vec = decode_pfor_to_vector(&bytes, vals.len(), IntKind::Int64, None).unwrap();
         assert_eq!(scalars(&vec), expected(&vals, None));
     }
 
@@ -137,15 +138,15 @@ mod tests {
                 let validity = every_third_null(n);
                 for nulls in [None, Some(&validity)] {
                     let bytes = body(&vals, nulls);
-                    let vec = decode_pfor_to_vector(&bytes, n, IntLikeKind::Int64, nulls.cloned())
-                        .unwrap();
+                    let vec =
+                        decode_pfor_to_vector(&bytes, n, IntKind::Int64, nulls.cloned()).unwrap();
                     assert_eq!(scalars(&vec), expected(&vals, nulls), "w {width} n {n}");
                     let rows: Vec<u32> = (0..n as u32).filter(|r| r % 5 != 3).collect();
                     let sel = decode_pfor_selected(
                         &bytes,
                         n,
                         &rows,
-                        IntLikeKind::Int64,
+                        IntKind::Int64,
                         nulls.map(|b| b.take(&rows)),
                     )
                     .unwrap();
@@ -162,22 +163,21 @@ mod tests {
     #[test]
     fn decodes_into_every_int_like_kind() {
         let n = 2_500;
-        let cases: [(IntLikeKind, i64, i64); 10] = [
-            (IntLikeKind::Int8, -128, 127),
-            (IntLikeKind::Int16, -30_000, 30_000),
-            (IntLikeKind::Int32, i64::from(i32::MIN), i64::from(i32::MAX)),
-            (IntLikeKind::Int64, i64::MIN, i64::MAX),
-            (IntLikeKind::UInt8, 0, 255),
-            (IntLikeKind::UInt16, 0, 65_535),
-            (IntLikeKind::UInt32, 0, i64::from(u32::MAX)),
-            (IntLikeKind::Date32, -719_162, 2_932_896),
+        let cases: [(IntKind, i64, i64); 10] = [
+            (IntKind::Int8, -128, 127),
+            (IntKind::Int16, -30_000, 30_000),
+            (IntKind::Int32, i64::from(i32::MIN), i64::from(i32::MAX)),
+            (IntKind::Int64, i64::MIN, i64::MAX),
+            (IntKind::UInt8, 0, 255),
+            (IntKind::UInt16, 0, 65_535),
+            (IntKind::UInt32, 0, i64::from(u32::MAX)),
+            (IntKind::Date32, -719_162, 2_932_896),
+            (IntKind::TimestampMicros, -9_000_000_000, 9_000_000_000_000),
             (
-                IntLikeKind::TimestampMicros,
-                -9_000_000_000,
-                9_000_000_000_000,
-            ),
-            (
-                IntLikeKind::NarrowDecimal(18, 2),
+                IntKind::NarrowDecimal {
+                    precision: 18,
+                    scale: 2,
+                },
                 -999_999_999,
                 999_999_999_999,
             ),
@@ -195,14 +195,14 @@ mod tests {
                     }
                 })
                 .collect();
-            if matches!(kind, IntLikeKind::TimestampMicros) {
+            if matches!(kind, IntKind::TimestampMicros) {
                 // Timestamps are stored as nanoseconds.
                 vals.iter_mut().for_each(|v| *v *= 1_000);
             }
             let validity = every_third_null(n);
             let bytes = body(&vals, Some(&validity));
             let got = decode_pfor_to_vector(&bytes, n, kind, Some(validity.clone())).unwrap();
-            let want = kind.vector_from_i64(&vals, Some(validity.clone()));
+            let want = vector_from_int_kind_i64(kind, &vals, Some(validity.clone()));
             assert_eq!(scalars(&got), scalars(&want), "{kind:?}");
         }
     }
@@ -261,14 +261,14 @@ mod tests {
         preds.push(vec![EarlyPredicate::IsNull]);
         for nulls in [None, Some(&validity)] {
             let bytes = body(&vals, nulls);
-            let vec = decode_pfor_to_vector(&bytes, n, IntLikeKind::Int64, nulls.cloned()).unwrap();
+            let vec = decode_pfor_to_vector(&bytes, n, IntKind::Int64, nulls.cloned()).unwrap();
             for pred in &preds {
                 for initial in [None, Some(&active)] {
                     for need in [false, true] {
                         let (sel, out) = eval_pfor_predicates(
                             &bytes,
                             n,
-                            IntLikeKind::Int64,
+                            IntKind::Int64,
                             nulls.cloned(),
                             pred,
                             initial,
@@ -286,7 +286,10 @@ mod tests {
 
     #[test]
     fn decimal_predicates_require_the_column_scale() {
-        let kind = IntLikeKind::NarrowDecimal(12, 2);
+        let kind = IntKind::NarrowDecimal {
+            precision: 12,
+            scale: 2,
+        };
         let cmp = |lit| EarlyPredicate::Cmp {
             op: BinaryOp::Eq,
             lit,
@@ -300,7 +303,7 @@ mod tests {
             &cmp(ScalarValue::Decimal128(5, 12, 3))
         ));
         assert!(!pfor_supports_predicate(
-            IntLikeKind::TimestampMicros,
+            IntKind::TimestampMicros,
             &cmp(ScalarValue::TimestampMicros(5))
         ));
         assert!(!pfor_supports_predicate(kind, &EarlyPredicate::IsNull));
@@ -333,9 +336,9 @@ mod tests {
                 bad[at] ^= 1 << bit;
                 let body = &bad[header..];
                 // Each call must return, with an error or with some values.
-                let _ = decode_pfor_to_vector(body, n, IntLikeKind::Int32, None);
-                let _ = decode_pfor_selected(body, n, &rows, IntLikeKind::Int16, None);
-                let _ = eval_pfor_predicates(body, n, IntLikeKind::Int64, None, &preds, None, true);
+                let _ = decode_pfor_to_vector(body, n, IntKind::Int32, None);
+                let _ = decode_pfor_selected(body, n, &rows, IntKind::Int16, None);
+                let _ = eval_pfor_predicates(body, n, IntKind::Int64, None, &preds, None, true);
             }
         }
         let mut bad_rows = bytes.clone();
