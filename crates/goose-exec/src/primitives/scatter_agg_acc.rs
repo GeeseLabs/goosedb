@@ -15,7 +15,6 @@
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_vector::AlignedBuffer;
-use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -25,6 +24,10 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::slot::build_validity_from_flags;
+use crate::operators::hash_agg::slot::emit::emit_count_col;
+use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
+use crate::operators::hash_agg::slot::emit::emit_integer_sum;
 use crate::operators::ordering::sql_cmp_f64;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::span::Wide128;
@@ -710,71 +713,21 @@ impl PrimitiveAccCol {
     #[cfg(feature = "test-utils")]
     pub fn emit_final_slice(&self, start: usize, len: usize) -> exn::Result<Vector, ExecError> {
         let end = start + len;
-        let flags_to_nulls = |flags: &[u8]| -> Option<Bitmap> {
-            if flags.iter().all(|&h| h != 0) {
-                return None;
-            }
-            let mut bm = MutableBitmap::with_capacity(flags.len());
-            for &h in flags {
-                bm.push(h != 0);
-            }
-            Some(bm.freeze())
-        };
         match self {
-            Self::Count { counts, .. } => {
-                let mut buf = MutableBuffer::<i64>::with_capacity(len);
-                for &c in &counts[start..end] {
-                    buf.push(c as i64);
-                }
-                Ok(Vector::Flat(FlatVector::Int64 {
-                    values: buf.freeze(),
-                    nulls: None,
-                }))
-            }
+            Self::Count { counts, .. } => Ok(emit_count_col(&counts[start..end], false)),
             Self::SumI64 {
                 sums,
                 has_val,
                 output_type,
             } => {
-                let flags = &has_val[start..end];
-                let sums = &sums[start..end];
-                let nulls = flags_to_nulls(flags);
-                let flat =
-                    match output_type {
-                        DataType::Int32 => {
-                            let mut buf = MutableBuffer::<i32>::with_capacity(len);
-                            for (&s, &f) in sums.iter().zip(flags) {
-                                if f != 0 {
-                                    buf.push(i32::try_from(s.to_i128()).map_err(|_| {
-                                        ExecError::overflow("Integer SUM overflow")
-                                    })?);
-                                } else {
-                                    buf.push(0);
-                                }
-                            }
-                            FlatVector::Int32 {
-                                values: buf.freeze(),
-                                nulls,
-                            }
-                        }
-                        _ => {
-                            let mut buf = MutableBuffer::<i64>::with_capacity(len);
-                            for (&s, &f) in sums.iter().zip(flags) {
-                                if f != 0 {
-                                    buf.push(i64::try_from(s.to_i128()).map_err(|_| {
-                                        ExecError::overflow("Integer SUM overflow")
-                                    })?);
-                                } else {
-                                    buf.push(0);
-                                }
-                            }
-                            FlatVector::Int64 {
-                                values: buf.freeze(),
-                                nulls,
-                            }
-                        }
-                    };
-                Ok(Vector::Flat(flat))
+                let mut columns = emit_integer_sum(
+                    &sums[start..end],
+                    &has_val[start..end],
+                    output_type,
+                    false,
+                    Wide128::to_i128,
+                )?;
+                Ok(columns.pop().expect("one final SUM column"))
             }
             _ => exn::bail!(ExecError::internal(
                 "Use emit_slice with AggSpec for general aggregate emission"
@@ -791,95 +744,26 @@ impl PrimitiveAccCol {
         mode: HashAggMode,
     ) -> exn::Result<Vec<Vector>, ExecError> {
         let end = start + len;
-        let flags_to_nulls = |flags: &[u8]| -> Option<Bitmap> {
-            if flags.iter().all(|&h| h != 0) {
-                return None;
-            }
-            let mut bm = MutableBitmap::with_capacity(flags.len());
-            for &h in flags {
-                bm.push(h != 0);
-            }
-            Some(bm.freeze())
-        };
-
         match self {
-            Self::Count { counts, .. } => {
-                let mut buf = MutableBuffer::<i64>::with_capacity(len);
-                for &c in &counts[start..end] {
-                    buf.push(c as i64);
-                }
-                Ok(vec![Vector::Flat(FlatVector::Int64 {
-                    values: buf.freeze(),
-                    nulls: None,
-                })])
-            }
+            Self::Count { counts, .. } => Ok(vec![emit_count_col(
+                &counts[start..end],
+                mode == HashAggMode::Partial,
+            )]),
             Self::SumI64 {
                 sums,
                 has_val,
                 output_type,
-            } => {
-                let flags = &has_val[start..end];
-                let sums = &sums[start..end];
-                let nulls = flags_to_nulls(flags);
-                if mode == HashAggMode::Partial && spec.has_signed_sum_state() {
-                    let mut lo_buf = MutableBuffer::<i64>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for &s in sums {
-                        let v = s.to_i128();
-                        lo_buf.push(v as i64);
-                        hi_buf.push((v >> 64) as i64);
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Int64 {
-                            values: lo_buf.freeze(),
-                            nulls: nulls.clone(),
-                        }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: hi_buf.freeze(),
-                            nulls,
-                        }),
-                    ]);
-                }
-                let flat = match output_type {
-                    DataType::Int32 => {
-                        let mut buf = MutableBuffer::<i32>::with_capacity(len);
-                        for (&s, &f) in sums.iter().zip(flags) {
-                            if f != 0 {
-                                let v = i32::try_from(s.to_i128())
-                                    .map_err(|_| ExecError::overflow("Integer SUM overflow"))?;
-                                buf.push(v);
-                            } else {
-                                buf.push(0);
-                            }
-                        }
-                        FlatVector::Int32 {
-                            values: buf.freeze(),
-                            nulls,
-                        }
-                    }
-                    _ => {
-                        let mut buf = MutableBuffer::<i64>::with_capacity(len);
-                        for (&s, &f) in sums.iter().zip(flags) {
-                            if f != 0 {
-                                let v = i64::try_from(s.to_i128())
-                                    .map_err(|_| ExecError::overflow("Integer SUM overflow"))?;
-                                buf.push(v);
-                            } else {
-                                buf.push(0);
-                            }
-                        }
-                        FlatVector::Int64 {
-                            values: buf.freeze(),
-                            nulls,
-                        }
-                    }
-                };
-                Ok(vec![Vector::Flat(flat)])
-            }
+            } => emit_integer_sum(
+                &sums[start..end],
+                &has_val[start..end],
+                output_type,
+                mode == HashAggMode::Partial && spec.has_signed_sum_state(),
+                Wide128::to_i128,
+            ),
             Self::SumU64 { sums, has_val } => {
                 let flags = &has_val[start..end];
                 let sums = &sums[start..end];
-                let nulls = flags_to_nulls(flags);
+                let nulls = build_validity_from_flags(flags);
                 let mut buf = MutableBuffer::<u64>::with_capacity(len);
                 for (&s, &f) in sums.iter().zip(flags) {
                     if f != 0 {
@@ -903,7 +787,7 @@ impl PrimitiveAccCol {
             } => {
                 let flags = &has_val[start..end];
                 let sums = &sums[start..end];
-                let nulls = flags_to_nulls(flags);
+                let nulls = build_validity_from_flags(flags);
                 if mode == HashAggMode::Partial && *wide {
                     let mut lo_buf = MutableBuffer::<i128>::with_capacity(len);
                     let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
@@ -961,35 +845,13 @@ impl PrimitiveAccCol {
             }
             Self::SumF64 { sums, has_val } => Ok(vec![Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(&sums[start..end]),
-                nulls: flags_to_nulls(&has_val[start..end]),
+                nulls: build_validity_from_flags(&has_val[start..end]),
             })]),
             Self::AvgI64 { sums, counts } => {
                 let sums = &sums[start..end];
                 let counts = &counts[start..end];
                 if mode == HashAggMode::Partial {
-                    let mut lo_buf = MutableBuffer::<i64>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i64>::with_capacity(len);
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for (&s, &c) in sums.iter().zip(counts) {
-                        let v = s.to_i128();
-                        lo_buf.push(v as i64);
-                        hi_buf.push((v >> 64) as i64);
-                        cnt_buf.push(c as i64);
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Int64 {
-                            values: lo_buf.freeze(),
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: hi_buf.freeze(),
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
-                    ]);
+                    return Ok(emit_int_avg_partial(sums, counts, Wide128::to_i128));
                 }
                 let mut buf = MutableBuffer::<f64>::with_capacity(len);
                 let any_zero = counts.contains(&0);
@@ -1082,19 +944,12 @@ impl PrimitiveAccCol {
                 let sums = &sums[start..end];
                 let counts = &counts[start..end];
                 if mode == HashAggMode::Partial {
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for &c in counts {
-                        cnt_buf.push(c as i64);
-                    }
                     return Ok(vec![
                         Vector::Flat(FlatVector::Float64 {
                             values: AlignedBuffer::from_slice(sums),
                             nulls: None,
                         }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
+                        emit_count_col(counts, true),
                     ]);
                 }
                 let mut buf = MutableBuffer::<f64>::with_capacity(len);
@@ -1125,7 +980,7 @@ impl PrimitiveAccCol {
                 ..
             } => {
                 let values = &vals[start..end];
-                let nulls = flags_to_nulls(&has_val[start..end]);
+                let nulls = build_validity_from_flags(&has_val[start..end]);
                 let flat = match output_type {
                     DataType::Int8 => {
                         let mut b = MutableBuffer::<i8>::with_capacity(len);
@@ -1185,7 +1040,7 @@ impl PrimitiveAccCol {
                 ..
             } => {
                 let values = &vals[start..end];
-                let nulls = flags_to_nulls(&has_val[start..end]);
+                let nulls = build_validity_from_flags(&has_val[start..end]);
                 let flat = match output_type {
                     DataType::UInt8 => {
                         let mut b = MutableBuffer::<u8>::with_capacity(len);
@@ -1232,7 +1087,7 @@ impl PrimitiveAccCol {
                 ..
             } => {
                 let values = &vals[start..end];
-                let nulls = flags_to_nulls(&has_val[start..end]);
+                let nulls = build_validity_from_flags(&has_val[start..end]);
                 let mut buf = MutableBuffer::<i128>::with_capacity(len);
                 for &v in values {
                     buf.push(v.to_i128());
@@ -1251,7 +1106,7 @@ impl PrimitiveAccCol {
                 ..
             } => {
                 let values = &vals[start..end];
-                let nulls = flags_to_nulls(&has_val[start..end]);
+                let nulls = build_validity_from_flags(&has_val[start..end]);
                 let flat = if *output_type == DataType::Float32 {
                     let mut b = MutableBuffer::<f32>::with_capacity(len);
                     for &v in values {
