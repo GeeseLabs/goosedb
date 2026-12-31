@@ -376,7 +376,7 @@ fn shape(plan: &P) -> Check {
             for &i in spec.projection.iter().flatten() {
                 in_range("Scan projection", i, table.len())?;
             }
-            for sf in &spec.scan_fields {
+            for sf in spec.scan_fields.iter().chain(&spec.filter_scan_fields) {
                 in_range("Scan field", sf.col, table.len())?;
             }
             if spec.has_scan_fields()

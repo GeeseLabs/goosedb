@@ -443,6 +443,7 @@ pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
 pub struct ScanPlanRequest<'a> {
     pub projection: Option<&'a [usize]>,
     pub scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
     pub filters: &'a [Expr],
     pub runtime_filters: &'a [RuntimeFilter],
     pub morsel_size: usize,
@@ -459,6 +460,7 @@ impl<'a> ScanPlanRequest<'a> {
         Self {
             projection,
             scan_fields: None,
+            filter_scan_fields: None,
             filters,
             runtime_filters: &[],
             morsel_size,
@@ -472,6 +474,14 @@ impl<'a> ScanPlanRequest<'a> {
         scan_fields: Option<&'a [goose_ir::ScanField]>,
     ) -> Self {
         self.scan_fields = scan_fields;
+        self
+    }
+
+    pub const fn with_filter_scan_fields(
+        mut self,
+        filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
+    ) -> Self {
+        self.filter_scan_fields = filter_scan_fields;
         self
     }
 

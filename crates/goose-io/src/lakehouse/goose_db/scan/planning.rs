@@ -63,6 +63,7 @@ pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
 pub(crate) struct GooseScanPlanInput<'a> {
     pub(crate) projection: Option<&'a [usize]>,
     pub(crate) scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub(crate) filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
     pub(crate) filters: &'a [Expr],
     pub(crate) runtime_filters: &'a [RuntimeFilter],
     pub(crate) drivers: usize,
@@ -100,12 +101,13 @@ impl GooseTableSource {
     pub(crate) fn build_sub_column_filter_schema(
         &self,
         scan_fields: &[goose_ir::ScanField],
+        filter_scan_fields: &[goose_ir::ScanField],
     ) -> (Schema, Vec<(usize, goose_ir::ColumnProjection)>) {
         let mut fields = self.schema.fields.to_vec();
         let mut slot_map: Vec<(usize, goose_ir::ColumnProjection)> = (0..self.schema.len())
             .map(|i| (i, goose_ir::ColumnProjection::Full))
             .collect();
-        for sf in scan_fields {
+        for sf in scan_fields.iter().chain(filter_scan_fields) {
             if sf.projection != goose_ir::ColumnProjection::Full
                 && self.supports_sub_column_projection(sf.col, sf.projection)
                 && let Some(base) = self.schema.fields.get(sf.col)
@@ -328,6 +330,7 @@ impl GooseTableSource {
             GooseScanPlanInput {
                 projection: req.projection,
                 scan_fields: req.scan_fields,
+                filter_scan_fields: req.filter_scan_fields,
                 filters: req.filters,
                 runtime_filters: req.runtime_filters,
                 drivers: req.drivers.unwrap_or(1),
@@ -377,6 +380,7 @@ impl GooseTableSource {
         let GooseScanPlanInput {
             projection,
             scan_fields,
+            filter_scan_fields,
             filters,
             runtime_filters,
             drivers,
@@ -388,15 +392,21 @@ impl GooseTableSource {
             skip_stripe,
         } = ctx;
         let active_scan_fields = scan_fields.filter(|sfs| !sfs.is_empty());
-        let (filter_schema, filter_slot_map) = match active_scan_fields {
-            Some(sfs) => self.build_sub_column_filter_schema(sfs),
-            None => (
-                self.schema.clone(),
-                (0..self.schema.len())
-                    .map(|i| (i, goose_ir::ColumnProjection::Full))
-                    .collect(),
-            ),
-        };
+        let active_filter_scan_fields = filter_scan_fields.filter(|sfs| !sfs.is_empty());
+        let (filter_schema, filter_slot_map) =
+            if active_scan_fields.is_some() || active_filter_scan_fields.is_some() {
+                self.build_sub_column_filter_schema(
+                    active_scan_fields.unwrap_or(&[]),
+                    active_filter_scan_fields.unwrap_or(&[]),
+                )
+            } else {
+                (
+                    self.schema.clone(),
+                    (0..self.schema.len())
+                        .map(|i| (i, goose_ir::ColumnProjection::Full))
+                        .collect(),
+                )
+            };
         let mut combined = filters.to_vec();
         combined.extend(
             runtime_filters

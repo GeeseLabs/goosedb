@@ -164,6 +164,9 @@ pub struct TableScanSpec {
     /// fields of this scan (and may include `ByteLen`, `CharLen`, or `IsValid` slots bound to
     /// fresh formal [`ColumnId`]s).
     pub scan_fields: Vec<ScanField>,
+    /// Unprojected derived sub-column slots referenced solely by [`Self::filters`] after physical
+    /// projection pruning on sources that natively evaluate sub-column filters.
+    pub filter_scan_fields: Vec<ScanField>,
     pub filters: Vec<Expr>,
     /// At most one conjunctive membership per scan column slot.
     pub key_sets: Vec<ScanKeySet>,
@@ -178,6 +181,7 @@ impl TableScanSpec {
             schema,
             projection: None,
             scan_fields: Vec::new(),
+            filter_scan_fields: Vec::new(),
             filters: Vec::new(),
             key_sets: Vec::new(),
             limit: None,
@@ -193,6 +197,7 @@ impl TableScanSpec {
     pub fn has_sub_columns(&self) -> bool {
         self.scan_fields
             .iter()
+            .chain(&self.filter_scan_fields)
             .any(|sf| sf.projection != ColumnProjection::Full)
     }
 
@@ -267,7 +272,8 @@ impl TableScanSpec {
     }
 
     /// Schema against which [`Self::filters`] resolve: all base table columns (qualified with
-    /// [`Self::table_name`]) plus any derived sub-column slots declared in [`Self::scan_fields`].
+    /// [`Self::table_name`]) plus any derived sub-column slots declared in [`Self::scan_fields`]
+    /// or [`Self::filter_scan_fields`].
     pub fn filter_schema(&self) -> Result<Schema, IrError> {
         let mut fields = self.schema.fields.to_vec();
         for field in &mut fields {
@@ -275,9 +281,16 @@ impl TableScanSpec {
                 field.qualifier = Some(self.table_name.clone());
             }
         }
-        for sf in &self.scan_fields {
+        let mut seen_derived_ids = HashSet::new();
+        for sf in self.scan_fields.iter().chain(&self.filter_scan_fields) {
             if sf.projection == ColumnProjection::Full {
                 continue;
+            }
+            if !seen_derived_ids.insert(sf.id) {
+                return Err(IrError::invalid_sql(format!(
+                    "Duplicate derived ScanField ColumnId {:?}",
+                    sf.id
+                )));
             }
             let base = self.schema.fields.get(sf.col).ok_or_else(|| {
                 IrError::invalid_sql(format!(

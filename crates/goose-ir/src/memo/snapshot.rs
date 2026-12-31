@@ -383,6 +383,7 @@ pub(crate) struct TableScanSnapshot {
     schema: Arc<Schema>,
     projection: Option<Vec<usize>>,
     scan_fields: Vec<crate::ScanField>,
+    filter_scan_fields: Vec<crate::ScanField>,
     filters: Vec<Expr>,
     limit: Option<usize>,
     key_sets: Vec<crate::ScanKeySet>,
@@ -393,6 +394,7 @@ impl TableScanSnapshot {
         self.table_name == b.table_name
             && self.projection == b.projection
             && self.scan_fields == b.scan_fields
+            && self.filter_scan_fields == b.filter_scan_fields
             && self.limit == b.limit
             && self.key_sets == b.key_sets
             && physical_schema_eq(&self.schema, &b.schema)
@@ -457,6 +459,7 @@ impl PlanOpSnapshot {
                 schema: base_schema.unwrap_or_else(|| Arc::new(spec.schema.clone())),
                 projection: spec.projection.clone(),
                 scan_fields: spec.scan_fields.clone(),
+                filter_scan_fields: spec.filter_scan_fields.clone(),
                 filters: spec.filters.clone(),
                 limit: spec.limit,
                 key_sets: spec.key_sets.clone(),

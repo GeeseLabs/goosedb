@@ -687,6 +687,7 @@ mod scan_projection_tests {
                 schema: Schema::new(vec![Field::new("a", DataType::Int64, false)]),
                 projection: Some(vec![3]),
                 scan_fields: Vec::new(),
+                filter_scan_fields: Vec::new(),
                 filters: vec![],
                 key_sets: Vec::new(),
                 limit: None,

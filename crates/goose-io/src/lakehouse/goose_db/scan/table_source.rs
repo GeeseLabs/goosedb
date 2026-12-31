@@ -354,7 +354,7 @@ impl TableSource for GooseTableSource {
         expr: &Expr,
         scan_fields: &[goose_ir::ScanField],
     ) -> bool {
-        let (filter_schema, _) = self.build_sub_column_filter_schema(scan_fields);
+        let (filter_schema, _) = self.build_sub_column_filter_schema(scan_fields, &[]);
         crate::parquet_reader::parquet_supports_exact_filter(&filter_schema, expr)
     }
     fn supports_exact_runtime_filter(&self, filter: &RuntimeFilter) -> bool {

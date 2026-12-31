@@ -57,6 +57,7 @@ fn build_stacked_plan(
             schema: cand_schema.clone(),
             projection: None,
             scan_fields: Vec::new(),
+            filter_scan_fields: Vec::new(),
             filters: vec![],
             limit: None,
             key_sets: Vec::new(),
@@ -78,6 +79,7 @@ fn build_stacked_plan(
                     vec![0, 1]
                 }),
                 scan_fields: Vec::new(),
+                filter_scan_fields: Vec::new(),
                 filters: vec![],
                 limit: None,
                 key_sets: Vec::new(),

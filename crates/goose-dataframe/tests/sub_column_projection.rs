@@ -761,7 +761,8 @@ fn goose_native_varlen_offsets_dict_and_is_valid_zero_payload_io() {
         assert_eq!(eval_rows(&mut ctx, q27_goose), eval_rows(&mut ctx, q27_mem));
 
         // 2. ClickBench Q30-style: unprojected SearchPhrase <> '' -> SearchPhrase:ByteLen,
-        //    FilterExec elided, exact parity.
+        //    FilterExec elided, filter-only sub-column pruned out of scan output projection, exact
+        //    parity.
         let q30_mem = "SELECT CounterID, COUNT(*) AS c FROM hits_mem \
                        WHERE SearchPhrase <> '' GROUP BY CounterID ORDER BY CounterID";
         let q30_goose = "SELECT CounterID, COUNT(*) AS c FROM hits_goose \
@@ -775,11 +776,23 @@ fn goose_native_varlen_offsets_dict_and_is_valid_zero_payload_io() {
             !q30_explain.contains("FilterExec"),
             "expected FilterExec elided for native .goose SearchPhrase:ByteLen > 0:\n{q30_explain}"
         );
+        let q30_scan_line = q30_explain
+            .lines()
+            .find(|line| line.contains("MorselScanExec"))
+            .unwrap_or("");
+        assert!(
+            q30_scan_line.contains("projection=[CounterID]")
+                && q30_scan_line.contains("filters=[(SearchPhrase:ByteLen > 0)]"),
+            "expected filter-only SearchPhrase:ByteLen pruned out of MorselScanExec projection:\n{q30_explain}"
+        );
         assert_eq!(eval_rows(&mut ctx, q30_goose), eval_rows(&mut ctx, q30_mem));
 
         // 3. Multi-byte UTF-8 CharLen vs ByteLen + Binary + DictBitPack O(|D|) + IsValid + negative
-        //    Q28 guard + mixed Full & CharLen on the same column.
+        //    Q28 guard + mixed Full & CharLen on the same column + zero-output-column count
+        //    filters.
         let parity_queries = [
+            "SELECT COUNT(*) FROM {t} WHERE URL <> ''",
+            "SELECT COUNT(*) FROM {t} WHERE LENGTH(URL) > 100",
             "SELECT SUM(LENGTH(URL)), SUM(OCTET_LENGTH(URL)), \
                     COUNT(*) FILTER (WHERE URL IS NULL), \
                     COUNT(*) FILTER (WHERE URL IS NOT NULL) \

@@ -295,6 +295,7 @@ struct LeasedFileCursor {
     source: Arc<dyn TableSource>,
     projection: Option<Vec<usize>>,
     scan_fields: Option<Vec<goose_ir::ScanField>>,
+    filter_scan_fields: Option<Vec<goose_ir::ScanField>>,
     filters: Vec<Expr>,
     runtime_filters: Vec<RuntimeFilter>,
     shared_count: usize,
@@ -357,6 +358,7 @@ impl MorselCursor for LeasedFileCursor {
                     self.morsel_size,
                 )
                 .with_scan_fields(self.scan_fields.as_deref())
+                .with_filter_scan_fields(self.filter_scan_fields.as_deref())
                 .with_runtime_filters(&self.runtime_filters)
                 .with_drivers(self.target_drivers)
                 .with_prefetch_limit(effective_limit),
@@ -586,6 +588,9 @@ pub fn build_scan_source(
         } else {
             (Arc::clone(raw_ts), None)
         };
+    let active_filter_scan_fields: Option<&[goose_ir::ScanField]> =
+        (!spec.filter_scan_fields.is_empty() && raw_ts.supports_native_sub_column_scan())
+            .then_some(spec.filter_scan_fields.as_slice());
     let ts: &Arc<dyn TableSource> = &ts_owned;
 
     let effective_source: Arc<dyn TableSource> = if compiled_blooms.is_empty() {
@@ -620,6 +625,7 @@ pub fn build_scan_source(
                     source: Arc::clone(ts),
                     projection: projection.map(|p| p.to_vec()),
                     scan_fields: active_scan_fields.map(|sf| sf.to_vec()),
+                    filter_scan_fields: active_filter_scan_fields.map(|sf| sf.to_vec()),
                     filters: spec.filters.clone(),
                     runtime_filters: runtime_filters.clone(),
                     shared_count,
@@ -650,6 +656,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_scan_fields(active_scan_fields)
+                                .with_filter_scan_fields(active_filter_scan_fields)
                                 .with_runtime_filters(&runtime_filters)
                                 .with_drivers(target_drivers)
                                 .with_prefetch_limit(prefetch_limit),
@@ -670,6 +677,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_scan_fields(active_scan_fields)
+                                .with_filter_scan_fields(active_filter_scan_fields)
                                 .with_runtime_filters(shared_filters)
                                 .with_drivers(target_drivers)
                                 .with_prefetch_limit(prefetch_limit),
@@ -683,6 +691,7 @@ pub fn build_scan_source(
                                     morsel_size,
                                 )
                                 .with_scan_fields(active_scan_fields)
+                                .with_filter_scan_fields(active_filter_scan_fields)
                                 .with_runtime_filters(&runtime_filters)
                                 .with_drivers(target_drivers)
                                 .with_prefetch_limit(prefetch_limit),
@@ -789,6 +798,7 @@ pub fn build_scan_source(
                                             morsel_size,
                                         )
                                         .with_scan_fields(active_scan_fields)
+                                        .with_filter_scan_fields(active_filter_scan_fields)
                                         .with_runtime_filters(shared_filters)
                                         .with_drivers(target_drivers)
                                         .with_prefetch_limit(prefetch_limit),
@@ -837,6 +847,7 @@ pub fn build_scan_source(
                                         morsel_size,
                                     )
                                     .with_scan_fields(active_scan_fields)
+                                    .with_filter_scan_fields(active_filter_scan_fields)
                                     .with_runtime_filters(shared_filters)
                                     .with_drivers(target_drivers)
                                     .with_prefetch_limit(prefetch_limit),
@@ -934,6 +945,7 @@ pub fn build_scan_source(
             .plan_worker_files(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_scan_fields(active_scan_fields)
+                    .with_filter_scan_fields(active_filter_scan_fields)
                     .with_runtime_filters(&runtime_filters)
                     .with_drivers(target_drivers)
                     .with_prefetch_limit(prefetch_limit),
@@ -959,6 +971,7 @@ pub fn build_scan_source(
             .plan_local_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_scan_fields(active_scan_fields)
+                    .with_filter_scan_fields(active_filter_scan_fields)
                     .with_runtime_filters(&runtime_filters)
                     .with_drivers(target_drivers)
                     .with_prefetch_limit(prefetch_limit),
@@ -968,6 +981,7 @@ pub fn build_scan_source(
             .plan_morsels(
                 goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
                     .with_scan_fields(active_scan_fields)
+                    .with_filter_scan_fields(active_filter_scan_fields)
                     .with_runtime_filters(&runtime_filters)
                     .with_drivers(target_drivers)
                     .with_prefetch_limit(prefetch_limit),
@@ -1005,6 +1019,7 @@ pub fn build_scan_source(
                             morsel_size,
                         )
                         .with_scan_fields(active_scan_fields)
+                        .with_filter_scan_fields(active_filter_scan_fields)
                         .with_runtime_filters(shared_filters)
                         .with_drivers(target_drivers)
                         .with_prefetch_limit(prefetch_limit),

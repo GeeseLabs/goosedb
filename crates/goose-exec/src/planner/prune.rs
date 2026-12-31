@@ -366,13 +366,18 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                 .is_some_and(|ts| ts.supports_unprojected_filters())
             {
                 if spec.has_scan_fields() {
-                    let mut needed = required.clone();
+                    let can_split_filter_sub_cols = state
+                        .catalog
+                        .get(&spec.table_name)
+                        .is_some_and(|ts| ts.supports_native_sub_column_scan());
+                    let mut filter_ids = HashSet::new();
                     if let Ok(fs) = spec.filter_schema() {
                         for filter in &spec.filters {
-                            filter.referenced_ids_in(&fs, &mut needed);
+                            filter.referenced_ids_in(&fs, &mut filter_ids);
                         }
                     }
-                    spec.scan_fields.retain(|sf| {
+                    let mut kept_output = Vec::with_capacity(spec.scan_fields.len());
+                    for sf in std::mem::take(&mut spec.scan_fields) {
                         let id = if sf.projection == goose_ir::ColumnProjection::Full
                             && !sf.id.is_bound()
                         {
@@ -383,8 +388,25 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                         } else {
                             sf.id
                         };
-                        needed.contains(&id)
-                    });
+                        if required.contains(&id) {
+                            kept_output.push(sf);
+                        } else if filter_ids.contains(&id)
+                            && sf.projection != goose_ir::ColumnProjection::Full
+                        {
+                            if can_split_filter_sub_cols {
+                                if !spec
+                                    .filter_scan_fields
+                                    .iter()
+                                    .any(|existing| existing.id == sf.id)
+                                {
+                                    spec.filter_scan_fields.push(sf);
+                                }
+                            } else {
+                                kept_output.push(sf);
+                            }
+                        }
+                    }
+                    spec.scan_fields = kept_output;
                     if spec.scan_fields.is_empty() {
                         spec.projection = Some(Vec::new());
                     }

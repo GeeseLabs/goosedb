@@ -299,6 +299,7 @@ impl SubColumnFallbackTableSource {
         ScanPlanRequest {
             projection: Some(&self.base_projection),
             scan_fields: None,
+            filter_scan_fields: None,
             filters: filtered_exprs,
             runtime_filters: req.runtime_filters,
             morsel_size: req.morsel_size,

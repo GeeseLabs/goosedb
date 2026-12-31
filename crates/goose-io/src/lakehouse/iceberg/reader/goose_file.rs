@@ -518,6 +518,7 @@ impl IcebergTableSource {
                 crate::goose_db::scan::GooseScanPlanInput {
                     projection: request.projection,
                     scan_fields: None,
+                    filter_scan_fields: None,
                     filters: request.filters,
                     runtime_filters: request.runtime_filters,
                     drivers: request.drivers,
@@ -637,6 +638,7 @@ impl IcebergTableSource {
             crate::goose_db::scan::GooseScanPlanInput {
                 projection: Some(&plan.file_columns),
                 scan_fields: None,
+                filter_scan_fields: None,
                 filters: &file_filters,
                 runtime_filters: &file_runtime_filters,
                 drivers: if positional { 1 } else { request.drivers },
@@ -771,6 +773,7 @@ impl IcebergTableSource {
             crate::goose_db::scan::GooseScanPlanInput {
                 projection: Some(&plan.file_columns),
                 scan_fields: None,
+                filter_scan_fields: None,
                 filters: &[],
                 runtime_filters: &[],
                 drivers: 1,
