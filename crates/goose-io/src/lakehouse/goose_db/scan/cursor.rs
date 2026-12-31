@@ -22,6 +22,7 @@
 pub mod aggregate;
 mod decode;
 mod meta;
+mod sub_column;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,24 +46,18 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-use goose_vector::eval_sub_column;
 
 use crate::IoError;
 use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::schema::goose_field_from_ir;
 use crate::goose_db::paged::ColumnDecodeContext;
-use crate::goose_db::paged::DecodedPageOffsetsExt as _;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageDecompressor;
 use crate::goose_db::paged::PageEncoding;
-use crate::goose_db::paged::PageEntry;
 use crate::goose_db::paged::PagePredicates;
 use crate::goose_db::paged::StripeDecomp;
-use crate::goose_db::paged::decode_null_header_is_valid;
-use crate::goose_db::paged::decode_page;
 use crate::goose_db::paged::decode_sub_blocks;
-use crate::goose_db::paged::eval_dict_sub_column_predicates;
 use crate::goose_db::paged::eval_page_predicates;
 use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::scan::GooseFilterStage;
@@ -70,6 +65,7 @@ use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseMorselLease;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+use crate::goose_db::scan::cursor::sub_column::eval_non_full_filter_page;
 use crate::goose_db::scan::prefetch::MetaSlotSpec;
 use crate::goose_db::scan::tautology::page_always_true_in_index;
 use crate::goose_db::stripe::ColumnChunkMeta;
@@ -437,94 +433,6 @@ pub(crate) struct GooseMorselCursor {
 }
 
 impl GooseMorselCursor {
-    fn matching_sub_output_slots(&self, local_col: usize, proj: ColumnProjection) -> Vec<usize> {
-        if self.morsel.pushed_agg.is_some() || proj == ColumnProjection::Full {
-            return Vec::new();
-        }
-        self.morsel
-            .projection
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, &lc)| {
-                (lc == local_col && self.morsel.output_projection(slot) == proj).then_some(slot)
-            })
-            .collect()
-    }
-
-    pub(crate) fn col_has_unevaluated_output(&self, local_col: usize) -> bool {
-        if !self.cols[local_col].output_needed {
-            return false;
-        }
-        if self.morsel.pushed_agg.is_some() || !self.morsel.has_sub_columns() {
-            return !self.cols[local_col].evaluated;
-        }
-        self.morsel
-            .projection
-            .iter()
-            .enumerate()
-            .any(|(slot, &lc)| {
-                if lc != local_col {
-                    return false;
-                }
-                match self.morsel.output_projection(slot) {
-                    ColumnProjection::Full => !self.cols[local_col].evaluated,
-                    _ => !self
-                        .sub_output_evaluated
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(false),
-                }
-            })
-    }
-
-    pub(crate) fn col_needs_payload_for_page(
-        &self,
-        col_idx: usize,
-        entry: &PageEntry,
-        has_offsets: bool,
-    ) -> bool {
-        if self.morsel.pushed_agg.is_some() || !self.morsel.has_sub_columns() {
-            return true;
-        }
-        for (slot, &lc) in self.morsel.projection.iter().enumerate() {
-            if lc != col_idx {
-                continue;
-            }
-            match self.morsel.output_projection(slot) {
-                ColumnProjection::Full => {
-                    if !self.cols[col_idx].evaluated {
-                        return true;
-                    }
-                }
-                ColumnProjection::IsValid => {
-                    if !self
-                        .sub_output_evaluated
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(false)
-                        && !has_offsets
-                        && entry.null_count != 0
-                        && entry.null_count != entry.num_rows
-                    {
-                        return true;
-                    }
-                }
-                ColumnProjection::ByteLen | ColumnProjection::CharLen => {
-                    if !self
-                        .sub_output_evaluated
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(false)
-                        && !has_offsets
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     fn finish_empty_scan(&mut self) {
         self.phase = if self.morsel.pushed_agg.is_some() {
             GooseCursorPhase::EmitEmptyPushedAgg
@@ -545,26 +453,6 @@ impl GooseMorselCursor {
         self.remote_prefetched
             .as_ref()
             .and_then(|m| m.get(&orig_col))
-    }
-
-    fn charge_col_offsets(&mut self, local_col: usize) -> Result<(), IoError> {
-        let bytes_u64 = self.cols[local_col]
-            .chunk
-            .paged
-            .offsets
-            .map_or(0, |s| u64::from(s.uncompressed_len));
-        let need = usize::try_from(bytes_u64)
-            .ok()
-            .ok_or_else(|| IoError::overflow("Goose offsets block exceeds addressable size"))?;
-        if need > self.max_window_bytes.saturating_sub(self.charged_window) {
-            exn::bail!(IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
-                "Goose stripe exceeds scan memory window"
-            ));
-        }
-        ScanByteBudget::current().charge(need)?;
-        self.charged_window += need;
-        Ok(())
     }
 
     fn charge_col(&mut self, local_col: usize) -> Result<(), IoError> {
@@ -816,184 +704,11 @@ impl MorselBatchCursor for GooseMorselCursor {
                     }
 
                     if pending.is_none() && (offsets_fast_path || index_only_is_valid) {
-                        if offsets_fast_path {
-                            self.charge_col_offsets(col_idx)?;
-                        }
-                        let field = self.morsel.schema.field(col_idx).clone();
-                        let preds = self.stages[stage_pos].preds.clone();
-                        let matching_slots = self.matching_sub_output_slots(col_idx, stage_proj);
-                        let need_out = !matching_slots.is_empty();
-                        let active = std::mem::take(&mut self.active_pages);
-                        let mut next_active = Vec::with_capacity(active.len());
-                        let mut rows_in = 0u64;
-                        let mut rows_out = 0u64;
-                        let mut pooled = self
-                            .morsel
-                            .source_ctx
-                            .scratch_pool
-                            .lock()
-                            .pop()
-                            .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
-                        {
-                            let meta = self.cols[col_idx]
-                                .meta
-                                .as_mut()
-                                .expect("filter column meta");
-                            for mut page in active {
-                                let p_idx = page.page_idx;
-                                let cur_sel = page.sel.take();
-                                let entry = &meta.shared.index.pages[p_idx];
-                                let p_in = cur_sel
-                                    .as_ref()
-                                    .map_or(entry.num_rows as usize, |s| s.active_count());
-                                rows_in += p_in as u64;
-                                if stage_proj == ColumnProjection::Full
-                                    && page_always_true_in_index(
-                                        &meta.shared.index,
-                                        p_idx,
-                                        &field.data_type,
-                                        &preds,
-                                    )
-                                {
-                                    rows_out += p_in as u64;
-                                    page.sel = cur_sel;
-                                    next_active.push(page);
-                                    continue;
-                                }
-                                if stage_proj == ColumnProjection::IsValid
-                                    && (entry.null_count == 0 || entry.null_count == entry.num_rows)
-                                {
-                                    let valid_vec = Vector::Constant(ConstantVector::new(
-                                        ScalarValue::Boolean(entry.null_count == 0),
-                                        entry.num_rows as usize,
-                                    ));
-                                    let sel = match eval_early_predicates(
-                                        &preds,
-                                        &valid_vec,
-                                        cur_sel.as_ref(),
-                                    ) {
-                                        Ok(sel) => sel,
-                                        Err(err) => {
-                                            self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                                            return Err(err);
-                                        }
-                                    };
-                                    let p_out = sel.active_count();
-                                    rows_out += p_out as u64;
-                                    if p_out > 0 {
-                                        for &out_slot in &matching_slots {
-                                            page.decoded_sub_outputs[out_slot] =
-                                                Some(valid_vec.clone());
-                                        }
-                                        page.sel = Some(sel);
-                                        next_active.push(page);
-                                    }
-                                    continue;
-                                }
-                                let offsets_block =
-                                    meta.shared.offsets.as_deref().expect("offsets block");
-                                let page_offsets = match offsets_block
-                                    .decode_page(
-                                        p_idx,
-                                        entry.num_rows as usize,
-                                        entry.null_count,
-                                        &mut meta.decomp,
-                                        &mut pooled.1,
-                                        &mut pooled.0.tmp_u64,
-                                    )
-                                    .into_io()
-                                {
-                                    Ok(po) => po,
-                                    Err(err) => {
-                                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                                        return Err(err);
-                                    }
-                                };
-                                let (sel, opt_vec) = match stage_proj {
-                                    ColumnProjection::Full => (
-                                        page_offsets
-                                            .eval_predicates(
-                                                &preds,
-                                                &field.data_type,
-                                                cur_sel.as_ref(),
-                                            )
-                                            .expect("offsets-supported predicates"),
-                                        None,
-                                    ),
-                                    ColumnProjection::ByteLen | ColumnProjection::CharLen => {
-                                        match page_offsets.eval_length_predicates(
-                                            stage_proj == ColumnProjection::CharLen,
-                                            &preds,
-                                            cur_sel.as_ref(),
-                                            need_out,
-                                        ) {
-                                            Ok(pair) => pair,
-                                            Err(err) => {
-                                                self.morsel
-                                                    .source_ctx
-                                                    .scratch_pool
-                                                    .lock()
-                                                    .push(pooled);
-                                                return Err(err);
-                                            }
-                                        }
-                                    }
-                                    ColumnProjection::IsValid => {
-                                        match page_offsets.eval_is_valid_predicates(
-                                            &preds,
-                                            cur_sel.as_ref(),
-                                            need_out,
-                                        ) {
-                                            Ok(pair) => pair,
-                                            Err(err) => {
-                                                self.morsel
-                                                    .source_ctx
-                                                    .scratch_pool
-                                                    .lock()
-                                                    .push(pooled);
-                                                return Err(err);
-                                            }
-                                        }
-                                    }
-                                };
-                                let p_out = sel.active_count();
-                                rows_out += p_out as u64;
-                                if p_out > 0 {
-                                    if let Some(v) = opt_vec {
-                                        for &out_slot in &matching_slots {
-                                            page.decoded_sub_outputs[out_slot] = Some(v.clone());
-                                        }
-                                    }
-                                    page.sel = Some(sel);
-                                    next_active.push(page);
-                                }
-                            }
-                        }
-                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                        if need_out {
-                            for &out_slot in &matching_slots {
-                                self.sub_output_evaluated[out_slot] = true;
-                            }
-                        }
-                        if let (Some(fb), Some(t0)) =
-                            (self.morsel.filter_feedback.as_deref(), stage_started)
-                        {
-                            fb.record(
-                                orig_col,
-                                rows_in,
-                                rows_out,
-                                t0.elapsed().as_nanos() as u64,
-                                is_advisory,
-                            );
-                        }
-                        self.active_pages = next_active;
-                        self.phase = GooseCursorPhase::FilterStage {
-                            stage_pos: stage_pos + 1,
-                            read_page_indices: Vec::new(),
-                            dict_mask: None,
-                            stage_started: None,
-                            pending: None,
-                        };
+                        self.run_offsets_or_index_filter_stage(
+                            stage_pos,
+                            offsets_fast_path,
+                            stage_started,
+                        )?;
                         continue;
                     }
 
@@ -1337,120 +1052,24 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             }
                                             (sel, opt_vec)
                                         }
-                                    } else if entry.encoding() == PageEncoding::SubBlocks {
-                                        let base = decode_sub_blocks(
+                                    } else {
+                                        eval_non_full_filter_page(
+                                            &meta.shared,
+                                            &mut meta.decomp,
                                             &bytes,
+                                            p_idx,
                                             entry,
                                             &field,
-                                            page_offsets.as_ref(),
-                                            &mut meta.decomp,
-                                            &mut pooled.1,
-                                            &mut pooled.0,
-                                        )?;
-                                        let sub_vec = eval_sub_column(&base, stage_proj)?;
-                                        let sel = eval_early_predicates(
+                                            stage_proj,
                                             &preds,
-                                            &sub_vec,
+                                            dict_mask.as_deref(),
                                             cur_sel.as_ref(),
-                                        )?;
-                                        if retain && sel.active_count() > 0 {
-                                            retained.push((
-                                                p_idx,
-                                                PayloadSlotData::FullPage(bytes.clone()),
-                                            ));
-                                        }
-                                        let keep = need_out && sel.active_count() > 0;
-                                        (sel, keep.then_some(sub_vec))
-                                    } else {
-                                        let raw = meta
-                                            .decomp
-                                            .decompress(
-                                                &bytes,
-                                                entry.uncompressed_len as usize,
-                                                entry.codec(),
-                                                &mut pooled.1,
-                                            )
-                                            .into_io()?;
-                                        let (sel, opt_vec) = if entry.encoding()
-                                            == PageEncoding::DictBitPack
-                                            && matches!(
-                                                stage_proj,
-                                                ColumnProjection::ByteLen
-                                                    | ColumnProjection::CharLen
-                                            )
-                                            && let Some(dict) = meta.shared.dict.as_ref()
-                                        {
-                                            eval_dict_sub_column_predicates(
-                                                raw,
-                                                entry,
-                                                dict,
-                                                stage_proj == ColumnProjection::CharLen,
-                                                PagePredicates {
-                                                    preds: &preds,
-                                                    dict_match_mask: dict_mask.as_deref(),
-                                                    initial_active: cur_sel.as_ref(),
-                                                    need_output_vector: need_out,
-                                                },
-                                                &mut pooled.0,
-                                            )?
-                                        } else if stage_proj == ColumnProjection::IsValid
-                                            && matches!(
-                                                entry.encoding(),
-                                                PageEncoding::DictBitPack
-                                                    | PageEncoding::Plain
-                                                    | PageEncoding::ForBitPack
-                                                    | PageEncoding::PforFastLanes1024
-                                                    | PageEncoding::Fsst
-                                                    | PageEncoding::ByteStreamSplit
-                                            )
-                                        {
-                                            let vec = decode_null_header_is_valid(
-                                                raw,
-                                                entry.num_rows as usize,
-                                                None,
-                                            )?;
-                                            let sel = eval_early_predicates(
-                                                &preds,
-                                                &vec,
-                                                cur_sel.as_ref(),
-                                            )?;
-                                            let keep = need_out && sel.active_count() > 0;
-                                            (sel, keep.then_some(vec))
-                                        } else {
-                                            let eff_dict = meta
-                                                .shared
-                                                .dict
-                                                .as_ref()
-                                                .filter(|dv| dv.data_type() == field.data_type);
-                                            let decode_ctx = ColumnDecodeContext {
-                                                field: &field,
-                                                physical_type: meta.shared.physical_type,
-                                                emit_narrow_i64: false,
-                                                dict: eff_dict,
-                                                fsst: meta.shared.fsst.as_deref(),
-                                                page_offsets: page_offsets.as_ref(),
-                                            };
-                                            let base =
-                                                decode_page(raw, entry, decode_ctx, &mut pooled.0)?;
-                                            let sub_vec = eval_sub_column(&base, stage_proj)?;
-                                            let sel = eval_early_predicates(
-                                                &preds,
-                                                &sub_vec,
-                                                cur_sel.as_ref(),
-                                            )?;
-                                            let keep = need_out && sel.active_count() > 0;
-                                            (sel, keep.then_some(sub_vec))
-                                        };
-                                        if retain && sel.active_count() > 0 {
-                                            let kept = if entry.codec() == PageCodec::None {
-                                                bytes.clone()
-                                            } else {
-                                                Bytes::copy_from_slice(raw)
-                                            };
-                                            retained
-                                                .push((p_idx, PayloadSlotData::Decompressed(kept)));
-                                        }
-                                        (sel, opt_vec)
+                                            page_offsets.as_ref(),
+                                            need_out,
+                                            retain,
+                                            &mut retained,
+                                            &mut pooled,
+                                        )?
                                     };
                                     let p_out = sel.active_count();
                                     rows_out += p_out as u64;
