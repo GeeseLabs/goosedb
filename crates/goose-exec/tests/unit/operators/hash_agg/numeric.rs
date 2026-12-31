@@ -30,7 +30,7 @@ use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
 use goose_exec::test_utils::primitives::open_addr::max_groups_for_slots;
-use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
+use goose_exec::test_utils::primitives::scatter_agg::fixed_accumulators;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -856,9 +856,8 @@ fn fused_agg_requires_initial_reservation() {
     ] {
         let agg = single_aggregate(&schema, vec![], &[expr]);
         let state = aggregate_plan(&agg, &schema).unwrap().accumulator_bytes(1);
-        let mut table = PrimitiveAccTable::new(&agg.agg_specs, 1);
-        table.resize_groups(1);
-        assert_eq!(state, table.columns.approx_memory_bytes());
+        let table = fixed_accumulators(&agg.agg_specs, 1);
+        assert_eq!(state, table.approx_memory_bytes());
         let total = state + register_bytes(&agg, &schema);
         for limit in [total - 1, total] {
             let pool = goose_exec::MemoryPool::new(limit);
@@ -1494,13 +1493,22 @@ fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
 
 #[test]
 fn evicted_and_resident_groups_merge_with_a_late_null_key() {
+    // Compare mixed and all-packed drivers on the same spill boundary.
+    check_evicted_and_resident_groups(|i| ScalarValue::Int32(-i), true);
+    check_evicted_and_resident_groups(|i| ScalarValue::Int64(i64::from(i)), false);
+}
+
+fn check_evicted_and_resident_groups(key: fn(i32) -> ScalarValue, swap_last: bool) {
     use goose_exec::MemoryPool;
     use goose_vector::SpillRuntime;
 
-    const GROUPS: i64 = 4096;
-    let schema =
-        Schema::from_fields(["k", "v"].map(|name| Field::new(name, DataType::Int64, false)))
-            .with_global_ids();
+    const GROUPS: i32 = 4096;
+    let dt = key(0).data_type();
+    let schema = Schema::from_fields([
+        Field::new("k", dt.clone(), false),
+        Field::new("v", DataType::Int64, false),
+    ])
+    .with_global_ids();
     let agg = single_aggregate(
         &schema,
         vec![col_ref(schema.field(0))],
@@ -1521,23 +1529,27 @@ fn evicted_and_resident_groups_merge_with_a_late_null_key() {
         let values = vec![ScalarValue::Int64(value); keys.len()];
         goose_test_kit::fixtures::row_batch(&input, &[keys, values])
     };
-    let keys: Vec<_> = (0..GROUPS).map(ScalarValue::Int64).collect();
+    let keys: Vec<_> = (0..GROUPS).map(key).collect();
     let first = batch(keys.clone(), 1);
     // The first driver fills this budget. Admitting the next one evicts it.
     let pool = MemoryPool::new(packed_ingest_bytes(&agg, &schema, &first));
 
     // Driver two fills the same table. Its next tile needs one new group,
     // then revisits zero 63 times. The following tile adds a late NULL.
-    // Driver three finishes with a packed zero still resident.
     let mut second = keys;
-    second.push(ScalarValue::Int64(GROUPS));
-    second.extend(std::iter::repeat_n(ScalarValue::Int64(0), 63));
-    second.extend([ScalarValue::Null(DataType::Int64), ScalarValue::Int64(0)]);
-    let inputs = vec![
-        first,
-        batch(second, 10),
-        batch(vec![ScalarValue::Int64(0)], 100),
-    ];
+    second.push(key(GROUPS));
+    second.extend(std::iter::repeat_n(key(0), 63));
+    let tail = vec![ScalarValue::Null(dt), key(0), key(1)];
+    second.extend_from_slice(&tail);
+    let second = batch(second, 10);
+    // Driver three revisits the resident tail, including two keys also on disk.
+    let mut third = batch(tail, 100);
+    if swap_last {
+        // Preserve column IDs but force this driver into ordinary aggregation.
+        Arc::make_mut(&mut third.schema).fields.swap(0, 1);
+        third.columns.swap(0, 1);
+    }
+    let inputs = vec![first, second, third];
     let dir = tempfile::tempdir().unwrap();
     let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(3);
@@ -3080,8 +3092,7 @@ fn wide_decimal_tiles_preserve_carries_for_global_and_single_run() {
     let mixed = std::array::from_fn(|i| if i < 32 { m } else { 1 - m });
 
     for gid in [0, 1] {
-        let mut table = PrimitiveAccTable::new(&agg.agg_specs, gid + 1);
-        table.resize_groups(gid + 1);
+        let mut table = fixed_accumulators(&agg.agg_specs, gid + 1);
         let mut total = WideDecimal::default();
         let mut count = 0u64;
         // A pair contributes one. The last two tiles omit opposite ends
@@ -3114,17 +3125,14 @@ fn wide_decimal_tiles_preserve_carries_for_global_and_single_run() {
             let (lo, hi) = total.parts();
             let mut expected = vec![(0, 0, 0); gid + 1];
             expected[gid] = (lo, hi, count);
-            for col in &table.columns.cols {
+            for col in &table.cols {
                 let TypedAccCol::Numeric(acc) = col else {
                     unreachable!()
                 };
                 assert_eq!(decimal_state(acc), expected, "group {gid}, {count} rows");
             }
         }
-        let out = table
-            .columns
-            .emit_columns(gid, 1, HashAggMode::Single)
-            .unwrap();
+        let out = table.emit_columns(gid, 1, HashAggMode::Single).unwrap();
         assert_eq!(out[0].get_scalar(0), ScalarValue::Decimal128(159, 38, 0));
         assert_eq!(out[1].get_scalar(0), ScalarValue::Float64(0.5));
     }
@@ -3156,12 +3164,8 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
         values[..5].copy_from_slice(&[limit, limit, -limit, -limit, 125]);
         values[63] = limit;
         let regs = decimal_register(values, 0b1_1111);
-        let mut source = PrimitiveAccTable::new(specs, 3);
-        source.resize_groups(3);
-        assert_eq!(
-            source.columns.approx_memory_bytes(),
-            plan.accumulator_bytes(3)
-        );
+        let mut source = fixed_accumulators(specs, 3);
+        assert_eq!(source.approx_memory_bytes(), plan.accumulator_bytes(3));
         scatter_agg(
             &mut source,
             &[Some(Reg(0)); 4],
@@ -3169,16 +3173,9 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             &[0, 1, 2, 3, 4, 63],
             &[0, 0, 2, 2, 2, 1],
         );
-        let states = source
-            .columns
-            .emit_columns(0, 3, HashAggMode::Partial)
-            .unwrap();
-        let mut packed = PrimitiveAccTable::new(specs, 1);
-        packed.resize_groups(2);
-        assert_eq!(
-            packed.columns.approx_memory_bytes(),
-            plan.accumulator_bytes(2)
-        );
+        let states = source.emit_columns(0, 3, HashAggMode::Partial).unwrap();
+        let mut packed = fixed_accumulators(specs, 2);
+        assert_eq!(packed.approx_memory_bytes(), plan.accumulator_bytes(2));
         packed
             .merge_partials(&[0, 1, 0], &[2, 1, 0], &states)
             .unwrap();
@@ -3188,10 +3185,7 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             dec(-limit),
             dec(limit),
         ];
-        let out = packed
-            .columns
-            .emit_columns(0, 2, HashAggMode::Single)
-            .unwrap();
+        let out = packed.emit_columns(0, 2, HashAggMode::Single).unwrap();
         assert_eq!(out.len(), expected.len());
         for (col, value) in out.iter().zip(expected) {
             assert_eq!(col.get_scalar(0), value);
@@ -3203,7 +3197,7 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             if index == 0 && !spec.wide_decimal_sum {
                 continue;
             }
-            let partials = packed.columns.cols[index]
+            let partials = packed.cols[index]
                 .emit_slice(0, 2, spec, HashAggMode::Partial)
                 .unwrap();
             assert!(matches!(&partials[high], Vector::Constant(c)
@@ -3218,13 +3212,9 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
         let mut gids = [1; TILE_LANES];
         gids[0] = 0;
         let input = decimal_register(words, u64::MAX);
-        let mut table = PrimitiveAccTable::new(specs, 2);
-        table.resize_groups(2);
+        let mut table = fixed_accumulators(specs, 2);
         scatter_agg(&mut table, &[Some(Reg(0)); 4], &input, &lanes, &gids);
-        let out = table
-            .columns
-            .emit_columns(0, 2, HashAggMode::Single)
-            .unwrap();
+        let out = table.emit_columns(0, 2, HashAggMode::Single).unwrap();
         for (group, n) in [1i128, -63].into_iter().enumerate() {
             let total = ScalarValue::Decimal128(n * 100 * unit, 38, 2);
             let mean = ScalarValue::Float64((n.signum() * unit) as f64);
@@ -3243,12 +3233,11 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
                     &[x, y, -x].map(|v| ScalarValue::Decimal128(v, 38, 2)),
                 )
                 .unwrap()];
-                let mut narrow = PrimitiveAccTable::new(&specs, 1);
-                narrow.resize_groups(1);
+                let mut narrow = fixed_accumulators(&specs, 1);
                 narrow.merge_partials(&[0, 0], &[0, 1], &partials).unwrap();
                 scatter_agg(&mut narrow, &[Some(Reg(0))], &regs, &[0, 2], &[0, 0]);
                 narrow.merge_partials(&[0], &[2], &partials).unwrap();
-                let result = narrow.columns.emit_columns(0, 1, HashAggMode::Single);
+                let result = narrow.emit_columns(0, 1, HashAggMode::Single);
                 if y == exact {
                     assert_eq!(
                         result.unwrap()[0].get_scalar(0),

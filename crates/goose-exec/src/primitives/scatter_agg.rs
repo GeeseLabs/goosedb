@@ -17,6 +17,7 @@
 
 use goose_ir::DataType;
 
+use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::numeric::NumericAcc;
 use crate::operators::hash_agg::numeric::wide_decimal::SMALL_DECIMAL_GROUPS as SMALL_GROUP_LIMIT;
 use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
@@ -36,7 +37,7 @@ use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::open_addr::ProbeInput;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccSpec;
-pub use crate::primitives::scatter_agg_acc::PrimitiveAccTable;
+pub use crate::primitives::scatter_agg_acc::fixed_accumulators;
 pub use crate::primitives::scatter_agg_acc::required_arg_lane_type;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
@@ -409,13 +410,12 @@ impl TileReductions {
 // Specialize the shared column loop once per group destination.
 #[inline(always)]
 fn reduce(
-    accs: &mut PrimitiveAccTable,
+    columns: &mut ColumnarAccs,
     arg_regs: &[Option<Reg>],
     regs: &TileRegisterFile,
     groups: Groups<'_>,
 ) {
     let mut tile = TileReductions::default();
-    let columns = &mut accs.columns;
     debug_assert_eq!(columns.cols.len(), arg_regs.len());
     for (index, (col, &arg)) in columns.cols.iter_mut().zip(arg_regs).enumerate() {
         if let TypedAccCol::Count(counts) = col {
@@ -543,7 +543,7 @@ fn reduce(
 /// Reduce the active lanes of a tile into the single global group.
 #[inline]
 pub fn global_reduce(
-    accs: &mut PrimitiveAccTable,
+    accs: &mut ColumnarAccs,
     arg_regs: &[Option<Reg>],
     regs: &TileRegisterFile,
     active_mask: u64,
@@ -558,7 +558,7 @@ pub fn global_reduce(
 /// Scatter active lane values to their matching group IDs.
 #[inline]
 pub fn scatter_agg(
-    accs: &mut PrimitiveAccTable,
+    accs: &mut ColumnarAccs,
     arg_regs: &[Option<Reg>],
     regs: &TileRegisterFile,
     lanes: &[u8],
@@ -644,7 +644,7 @@ pub fn segmented_reduce_64(
 /// using one `group_id` per run (collapsing repeated hash probes and scatter updates).
 #[inline]
 pub fn scatter_segmented_runs(
-    accs: &mut PrimitiveAccTable,
+    accs: &mut ColumnarAccs,
     arg_regs: &[Option<Reg>],
     regs: &TileRegisterFile,
     lanes: &[u8],

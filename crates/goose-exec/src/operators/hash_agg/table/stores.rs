@@ -272,7 +272,7 @@ impl I64AggTable {
                 null_group: keys.null_group,
                 ..I64KeyStore::new_store(key_type)
             },
-            accs: source.accs.columns,
+            accs: source.accs,
         };
         table.reset_index(table.slots.len());
         for start in (0..table.num_groups).step_by(MERGE_CHECK_GROUPS) {

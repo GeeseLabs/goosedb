@@ -368,7 +368,7 @@ fn admit_donor<K: PackedKey>(
         let slots = merge_slots(dst.slots.len(), groups)?;
         charge.try_resize(plan.grouped_bytes(
             OpenAddrTable::<K>::bytes_for_slots(slots),
-            dst.accs.capacity_after(groups),
+            dst.acc_capacity_after(groups),
         ))
     };
     match admit(src.num_groups()) {

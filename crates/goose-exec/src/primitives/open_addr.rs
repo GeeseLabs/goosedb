@@ -27,7 +27,8 @@ use std::sync::Arc;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::AggSpec;
-use crate::primitives::scatter_agg_acc::PrimitiveAccTable;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::primitives::scatter_agg_acc::fixed_accumulators;
 use crate::primitives::span::Wide128;
 use crate::spill_arbiter::CheckCancelled;
 
@@ -181,17 +182,17 @@ impl GroupIndex {
 
 /// Keys, cached hashes and accumulator rows share one dense group ID space.
 /// Each key store controls its own NULL representation and hash encoding.
-pub struct GroupTable<Keys, A> {
+pub struct GroupTable<Keys> {
     pub slots: GroupIndex,
     pub(crate) hashes: Vec<u64>,
     pub num_groups: usize,
     pub(crate) rehash_count: u64,
     pub keys: Keys,
-    pub accs: A,
+    pub accs: ColumnarAccs,
 }
 
-impl<Keys, A> GroupTable<Keys, A> {
-    pub(crate) fn empty(capacity: usize, hashes: Vec<u64>, keys: Keys, accs: A) -> Self {
+impl<Keys> GroupTable<Keys> {
+    pub(crate) fn empty(capacity: usize, hashes: Vec<u64>, keys: Keys, accs: ColumnarAccs) -> Self {
         Self {
             slots: GroupIndex::new(capacity),
             hashes,
@@ -401,9 +402,11 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
 pub struct PackedKeys<K> {
     pub values: Vec<K>,
     pub null_group: Option<u32>,
+    // Only packed tables grow every fixed-width column to one admitted capacity.
+    acc_capacity: usize,
 }
 
-pub type OpenAddrTable<K> = GroupTable<PackedKeys<K>, PrimitiveAccTable>;
+pub type OpenAddrTable<K> = GroupTable<PackedKeys<K>>;
 
 /// Flat open-addressing hash table for `u64` packed keys.
 pub type OpenAddrTable64 = OpenAddrTable<u64>;
@@ -417,13 +420,20 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         specs: &Arc<Vec<AggSpec>>,
         group_capacity: usize,
     ) -> Self {
-        let accs = PrimitiveAccTable::new(specs, group_capacity);
+        let mut accs = fixed_accumulators(specs, 0);
+        accs.resize_fixed(0, group_capacity);
         let cap = next_capacity::<u32>(0, initial_slots.max(MIN_TABLE_SLOTS))
             .expect("slot capacity overflow");
         let groups = max_groups_for_slots(cap) as usize;
         let keys = PackedKeys {
             values: vec![K::default(); groups],
             null_group: None,
+            // A keys-only table never has to grow accumulator storage.
+            acc_capacity: if specs.is_empty() {
+                usize::MAX
+            } else {
+                group_capacity
+            },
         };
         Self::empty(cap, vec![0; groups], keys, accs)
     }
@@ -443,6 +453,14 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     pub fn approx_memory_bytes(&self) -> usize {
         self.key_storage_bytes()
             .saturating_add(self.accs.approx_memory_bytes())
+    }
+
+    pub(super) fn acc_capacity_after(&self, groups: usize) -> usize {
+        if groups <= self.keys.acc_capacity {
+            self.keys.acc_capacity
+        } else {
+            groups.next_power_of_two()
+        }
     }
 
     /// Retire the lookup index before consuming this table in group order.
@@ -518,7 +536,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
                 self.slots.entries[pos] = EMPTY_SLOT;
             }
         }
-        self.accs.resize_groups(keep);
+        self.accs.resize_fixed(keep, self.keys.acc_capacity);
     }
 
     /// Double the table capacity without rehashing the stored keys.
@@ -588,23 +606,22 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
             let bytes = self
                 .key_storage_bytes()
                 .saturating_add(self.next_grow_delta_bytes());
-            if let Err(err) = admit(bytes, self.accs.group_capacity()) {
+            if let Err(err) = admit(bytes, self.keys.acc_capacity) {
                 self.truncate_groups(checkpoint);
                 return Err(err);
             }
             self.grow();
         }
         if self.num_groups > checkpoint {
-            if self.num_groups > self.accs.group_capacity()
-                && let Err(err) = admit(
-                    self.key_storage_bytes(),
-                    self.accs.capacity_after(self.num_groups),
-                )
+            let capacity = self.acc_capacity_after(self.num_groups);
+            if capacity != self.keys.acc_capacity
+                && let Err(err) = admit(self.key_storage_bytes(), capacity)
             {
                 self.truncate_groups(checkpoint);
                 return Err(err);
             }
-            self.accs.resize_groups(self.num_groups);
+            self.keys.acc_capacity = capacity;
+            self.accs.resize_fixed(self.num_groups, capacity);
         }
         Ok(())
     }
@@ -618,7 +635,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         in_valid_mask: Option<u64>,
         out_gids: &mut [u32],
     ) -> ProbeOutcome {
-        assert!(self.accs.columns.cols.is_empty());
+        assert!(self.accs.cols.is_empty());
         self.probe_keys(
             ProbeInput {
                 keys: in_keys,

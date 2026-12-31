@@ -154,7 +154,7 @@ pub fn slot_hash(hash: u64) -> u64 {
         .rotate_right(32)
 }
 
-pub type AggHashTable<K> = GroupTable<K, ColumnarAccs>;
+pub type AggHashTable<K> = GroupTable<K>;
 
 impl<K: GroupKeyStore> AggHashTable<K> {
     pub fn approx_memory_bytes(&self) -> usize {
