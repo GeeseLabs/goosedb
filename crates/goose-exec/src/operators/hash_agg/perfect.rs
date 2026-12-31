@@ -47,6 +47,10 @@ use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::RowKeyStore;
 use crate::primitives::key_pack::KeyScalar;
+use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::LoadFactor;
+use crate::primitives::open_addr::OpenAddrSet64;
+use crate::primitives::open_addr::probe_slot;
 
 /// Maximum joint domain size (including per-column NULL slots) eligible for direct-indexed
 /// perfect hash aggregation (`65,536 * 4 B = 256 KiB` L2-resident slot map).
@@ -769,35 +773,66 @@ fn dict_values_strictly_unique(values: &FlatVector) -> bool {
     if n == 0 {
         return false;
     }
-    fn unique<T: Copy + Eq + std::hash::Hash>(values: &[T]) -> bool {
-        let mut seen = std::collections::HashSet::with_capacity(values.len());
-        values.iter().all(|&v| seen.insert(v))
+    #[inline(always)]
+    fn to_u64<T: Into<u64>>(v: T) -> u64 {
+        v.into()
+    }
+    fn unique_u64(n: usize, keys: impl Iterator<Item = u64>) -> bool {
+        let mut seen = OpenAddrSet64::with_capacity(n);
+        keys.into_iter().all(|k| seen.insert(k))
+    }
+    fn unique_indexed(
+        n: usize,
+        hash_at: impl Fn(usize) -> u64,
+        eq_at: impl Fn(usize, usize) -> bool,
+    ) -> bool {
+        let cap = LoadFactor::SevenTenths.slots_for(n).max(4);
+        let mut slots = vec![EMPTY_SLOT; cap];
+        for i in 0..n {
+            let pos = probe_slot(&slots, hash_at(i), |g| {
+                g == EMPTY_SLOT || eq_at(g as usize, i)
+            });
+            if slots[pos] != EMPTY_SLOT {
+                return false;
+            }
+            slots[pos] = i as u32;
+        }
+        true
     }
     macro_rules! unique_floats {
         ($values:expr) => {{
-            let mut seen = std::collections::HashSet::with_capacity(n);
+            let mut seen = OpenAddrSet64::with_capacity(n);
             $values
                 .iter()
-                .all(|&v| !(v == 0.0 && v.is_sign_negative()) && seen.insert(v.key_bits()))
+                .all(|&v| !(v == 0.0 && v.is_sign_negative()) && seen.insert(to_u64(v.key_bits())))
         }};
     }
     goose_vector::for_each_ord_int_flat!(
         values,
-        |values, _| unique(values.as_slice()),
+        |values, _| unique_u64(n, values.as_slice().iter().map(|&v| to_u64(v.key_bits()))),
         match values {
             FlatVector::Boolean { values, .. } =>
                 n == 1 || (n == 2 && values.is_set(0) != values.is_set(1)),
-            FlatVector::Decimal128 { values, .. } => unique(values.as_slice()),
+            FlatVector::Decimal128 { values, .. } => {
+                let slice = values.as_slice();
+                unique_indexed(
+                    n,
+                    |i| goose_ir::hash::hash_bytes(&slice[i].to_le_bytes()),
+                    |a, b| slice[a] == slice[b],
+                )
+            }
             FlatVector::Float32 { values, .. } => unique_floats!(values),
             FlatVector::Float64 { values, .. } => unique_floats!(values),
-            FlatVector::Utf8 { views, buffers, .. } => {
-                let mut seen = std::collections::HashSet::with_capacity(n);
-                views.iter().all(|v| seen.insert(v.as_bytes(buffers)))
-            }
-            FlatVector::Binary { views, buffers, .. } => {
-                let mut seen = std::collections::HashSet::with_capacity(n);
-                views.iter().all(|v| seen.insert(v.0.as_bytes(buffers)))
-            }
+            FlatVector::Utf8 { views, buffers, .. } => unique_indexed(
+                n,
+                |i| goose_ir::hash::hash_bytes(views[i].as_bytes(buffers)),
+                |a, b| views[a].as_bytes(buffers) == views[b].as_bytes(buffers),
+            ),
+            FlatVector::Binary { views, buffers, .. } => unique_indexed(
+                n,
+                |i| goose_ir::hash::hash_bytes(views[i].0.as_bytes(buffers)),
+                |a, b| views[a].0.as_bytes(buffers) == views[b].0.as_bytes(buffers),
+            ),
             _ => false,
         }
     )
