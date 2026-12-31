@@ -873,8 +873,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         vec![Int64(i64::MIN), Int64(i64::MAX)],
         vec![Int64(-1), Int64(0)],
         vec![Utf8("long".into()), Utf8("ok".into())],
-        // Inject a physical coefficient too wide for the declared key layout.
-        vec![Decimal128(1i128 << 63, 18, 0), Decimal128(0, 18, 0)],
+        vec![Decimal128(0, 18, 0); 2],
     ];
     let first_cast = fields.len();
     for (i, (value, _)) in casts.iter().enumerate() {
@@ -889,15 +888,14 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         .into_iter()
         .enumerate()
         .map(|(i, (_, target))| cast(col(&schema, first_cast + i), target));
-    let evaluate = |lowerer: LaneLowerer| {
-        let program = lowerer.finish();
-        let view = HostBatchView::from_row_vector(&batch, Some(&program.used_cols)).unwrap();
-        let mut regs = TileRegisterFile::for_program(&program);
+    let evaluate = |program: &lane_ir::LaneProgram, batch: &RowVector| {
+        let view = HostBatchView::from_row_vector(batch, Some(&program.used_cols)).unwrap();
+        let mut regs = TileRegisterFile::for_program(program);
         // SAFETY: the dense view covers both rows. The lowered SSA program has no stores.
         let out = unsafe {
-            lane_ir::eval_tile(&program, view.cols_slice(), &mut [], None, 0, 2, &mut regs)
+            lane_ir::eval_tile(program, view.cols_slice(), &mut [], None, 0, 2, &mut regs)
         };
-        let error = out.sql_error(&program, &regs);
+        let error = out.sql_error(program, &regs);
         (out, error, regs)
     };
     let diagnose = |mut lowerer: LaneLowerer| {
@@ -906,7 +904,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         lowerer
             .lower_expr(&(x.clone() * lit(2_i64)), &schema)
             .unwrap();
-        let (out, error, _) = evaluate(lowerer);
+        let (out, error, _) = evaluate(&lowerer.finish(), &batch);
         assert_eq!(out.error_mask, 0b11);
         error
     };
@@ -949,8 +947,10 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     lowerer.lower_str_key(&col(&schema, 2), &schema, 3).unwrap();
     assert!(diagnose(lowerer).is_none(), "packing must fall back");
 
-    // Both direct and composite decimal keys narrow a coefficient internally.
-    // Even an identical out-of-range value is not a SQL CAST failure here.
+    // Only the key probes receive a coefficient outside the declared precision.
+    // The ordinary evaluator validates every input column, even unused ones.
+    columns[3][0] = Decimal128(1i128 << 63, 18, 0);
+    let malformed = goose_test_kit::fixtures::row_batch(&schema, &columns);
     for n in [1, 2] {
         let mut lowerer = LaneLowerer::new(&schema);
         let keys = [col(&schema, 3), d.clone()];
@@ -960,7 +960,9 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         lowerer
             .emit_key_pack_and_hash(&layout, &values[..n])
             .unwrap();
-        assert!(diagnose(lowerer).is_none(), "{layout:?}");
+        let (out, error, _) = evaluate(&lowerer.finish(), &malformed);
+        assert_eq!(out.error_mask, 1);
+        assert!(error.is_none(), "{layout:?}");
     }
 
     // Integer widening can overflow on multiplication or in the subsequent
@@ -982,7 +984,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     for expr in cast_exprs {
         lowerer.lower_expr(&expr, &schema).unwrap();
     }
-    let (out, _, _) = evaluate(lowerer);
+    let (out, _, _) = evaluate(&lowerer.finish(), &batch);
     assert_eq!((out.active_mask, out.error_mask), (0b01, 0));
 
     // At d = -1 both the cast and WHEN fail. Only a complete earlier
@@ -1011,7 +1013,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
                 .unwrap();
         }
         lowerer.lower_project(&outputs, &schema).unwrap();
-        let (out, error, _) = evaluate(lowerer);
+        let (out, error, _) = evaluate(&lowerer.finish(), &batch);
         assert_eq!(
             (out.active_mask, out.error_mask),
             if filtered { (0b10, 0) } else { (0b11, 0b01) }
@@ -1025,7 +1027,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
             .lower_expr(&goose_ir::try_cast(arg, DataType::UInt64), &schema)
             .unwrap()
     });
-    let (out, _, regs) = evaluate(lowerer);
+    let (out, _, regs) = evaluate(&lowerer.finish(), &batch);
     assert_eq!(out.error_mask, 0);
     for value in tolerant {
         assert_eq!(regs.valid[usize::from(value.reg.0)], 0b10);
