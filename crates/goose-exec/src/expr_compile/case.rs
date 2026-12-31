@@ -114,6 +114,27 @@ fn assemble_shared_dictionary(
     }))
 }
 
+/// Restore a compact guarded value to its input row domain, leaving the
+/// unselected positions NULL just like CASE without an ELSE branch.
+pub(crate) fn scatter_selected(
+    value: Vector,
+    target: &DataType,
+    rows: &[u32],
+    len: usize,
+) -> exn::Result<Vector, ExecError> {
+    let value = if value.data_type() == *target {
+        value
+    } else {
+        goose_function::cast_vector(&value, target).map_err(ExecError::from_vector)?
+    };
+    if rows.len() == len {
+        return Ok(value);
+    }
+    let mut output = CaseTarget::try_new(target, len)?;
+    output.scatter(rows, &value)?;
+    output.try_finish()
+}
+
 /// Scatters pre-evaluated branch or recovery `parts` directly into their final `order`
 /// positions without materializing an intermediate concatenated `Vector`.
 pub(crate) fn assemble_case(

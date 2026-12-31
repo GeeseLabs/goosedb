@@ -584,6 +584,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
     } else if use_raw_spill {
         execute_raw_spill_grouping(
             agg_exec_inner,
+            eff_input_schema,
             source,
             steps,
             &metrics,

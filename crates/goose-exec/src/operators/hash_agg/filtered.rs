@@ -577,6 +577,23 @@ fn predicate_mask<'a>(
     Ok(mask)
 }
 
+/// Raw spill stores one truth bitmap per filter. Use the same conjunction
+/// and active-row rules as ordinary aggregation before persisting the input.
+pub(crate) fn replay_selection(
+    expr: &Expr,
+    batch: &RowVector,
+    compiled: Option<&CompiledPredicate>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let mut ctx = PredicateEvalCtx {
+        batch,
+        masks: &mut Vec::new(),
+        cache: &mut Vec::new(),
+        specs: &[],
+        earlier: &[],
+    };
+    predicate_mask(expr, batch.selection.as_ref(), &mut ctx, compiled)
+}
+
 fn eval_cached_arg<'a>(
     e: &'a Expr,
     batch: &RowVector,

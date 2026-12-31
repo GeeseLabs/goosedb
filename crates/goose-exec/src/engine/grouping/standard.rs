@@ -44,71 +44,25 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::spill::DistinctAggregation;
-use crate::operators::project::ProjectOp;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 pub(crate) fn execute_raw_spill_grouping(
     mut agg_exec_inner: HashAggExec,
+    input_schema: Schema,
     source: PipelineSource,
     mut steps: Vec<StreamStep>,
     metrics: &Arc<OperatorMetrics>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
-    // Persist only group keys and aggregate arguments. Evaluate expressions once,
-    // while the input selection still describes their SQL evaluation domain.
-    let mut exprs = Vec::new();
-    let mut fields = Vec::new();
-    let mut bind = |expr: &mut Expr, dt: &DataType| {
-        let field = goose_ir::Field::new(format!("value_{}", fields.len()), dt.clone(), true);
-        exprs.push(std::mem::replace(expr, goose_ir::col_ref(&field)));
-        fields.push(field);
-    };
-    for (expr, dt) in agg_exec_inner
-        .group_exprs
-        .iter_mut()
-        .zip(&agg_exec_inner.key_types)
-    {
-        bind(expr, dt);
-    }
-    for spec in Arc::make_mut(&mut agg_exec_inner.agg_specs) {
-        let predicate = spec.filter_expr.clone();
-        if let Some(filter) = &mut spec.filter_expr {
-            bind(filter, &DataType::Boolean);
-        }
-        let mut bind_arg = |arg: &mut Expr, dt: &DataType| {
-            if let Some(pred) = &predicate {
-                *arg = Expr::Case {
-                    operand: None,
-                    when_then: vec![(pred.clone(), arg.take())],
-                    else_expr: None,
-                    data_type: dt.clone(),
-                };
-            }
-            bind(arg, dt);
-        };
-        if let Some(expr) = &mut spec.arg_expr {
-            bind_arg(expr, &spec.input_type);
-        }
-        for sort in Arc::make_mut(&mut spec.order_by) {
-            let dt = sort.expr.get_type();
-            bind_arg(&mut sort.expr, &dt);
-        }
-        // The HLL accuracy argument is configuration read from a literal.
-        if !spec.capabilities().config_extra_arg
-            && let Some(expr) = &mut spec.extra_arg
-        {
-            bind_arg(expr, &spec.extra_type);
-        }
-    }
-    let projected_schema = Arc::new(Schema::new(fields));
-    agg_exec_inner.recompile_inputs(&projected_schema);
     let projected = OperatorMetrics::new_arc();
-    steps.push(StreamStep::Project {
-        op: ProjectOp::new(exprs, projected_schema, projected.clone()),
-        name: "ProjectExec".to_owned(),
-    });
+    steps.push(super::inputs::bind(
+        &mut agg_exec_inner,
+        input_schema,
+        projected.clone(),
+        ctx.memory_pool.as_ref(),
+    ));
     let resources = SetResources {
         pool: ctx.memory_pool.clone(),
         spill: ctx.spill_runtime.clone(),

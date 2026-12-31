@@ -26,6 +26,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
@@ -34,6 +35,9 @@ use goose_ir::col_ref;
 use goose_ir::count_distinct;
 use goose_ir::count_star;
 use goose_ir::lit;
+use goose_ir::runtime::EntropyDomain;
+use goose_ir::runtime::SimRuntime;
+use goose_ir::scalar_fn;
 use goose_ir::sum;
 use goose_vector::MemoryTableSource;
 use goose_vector::TableSource;
@@ -283,5 +287,57 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
             assert_eq!(result, expected, "raw={raw}");
             assert_eq!(pool.reserved_bytes(), 0);
         }
+    }
+}
+
+#[test]
+fn distinct_aggregate_evaluates_its_volatile_filter_once() {
+    const SEED: u64 = 7;
+    let schema = Schema::from_fields([Field::new("x", DataType::Int64, false)]).with_global_ids();
+    let mut count = count_distinct(col_ref(schema.field(0)));
+    let Expr::Aggregate { filter, .. } = &mut count else {
+        unreachable!()
+    };
+    *filter = Some(Box::new(
+        scalar_fn(ScalarFunc::Random, vec![]).gte(lit(0.0_f64)),
+    ));
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Values {
+            schema,
+            rows: vec![vec![ScalarValue::Int64(42)]],
+        }),
+        group_exprs: vec![],
+        aggr_exprs: vec![count],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: HashAggMode::Single,
+        schema: Schema::from_fields([Field::new("n", DataType::Int64, false)]),
+    };
+
+    // RANDOM() seeds one generator per nonempty batch. The row always passes,
+    // so the next seed exposes a second evaluation even when the count agrees.
+    let domain = EntropyDomain::Named("sql_random");
+    let reference = SimRuntime::from_seed(SEED);
+    reference.next_u64(domain);
+    let expected_next = reference.next_u64(domain);
+    let tables = HashMap::new();
+    let dir = tempfile::tempdir().unwrap();
+    for raw in [false, true] {
+        let runtime = SimRuntime::from_seed(SEED);
+        let host = GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .build();
+        let _guard = host.enter();
+        let config = ExecutionConfig::default().with_num_drivers(1);
+        let pool = goose_exec::MemoryPool::for_host(1 << 20, host);
+        let mut ctx = ExecutionContext::local(&config, &tables).with_memory_pool(pool.clone());
+        if raw {
+            ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
+        }
+        let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(batches[0].get_row(0), [ScalarValue::Int64(1)], "raw={raw}");
+        assert_eq!(runtime.next_u64(domain), expected_next, "raw={raw}");
+        drop(batches);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }
