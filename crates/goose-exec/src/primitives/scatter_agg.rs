@@ -109,9 +109,14 @@ impl Groups<'_> {
                 }
             }
             Self::Runs { lanes, runs, gids } => {
+                let ordered = valid != u64::MAX && ordered_tile(lanes);
                 for (run, &g) in runs.iter().zip(gids) {
+                    let len = run.end - run.start;
                     counts[g as usize] += if valid == u64::MAX {
-                        u64::from(run.end - run.start)
+                        u64::from(len)
+                    } else if ordered {
+                        let active = (valid >> run.start) & tile_mask_for_len(len as usize);
+                        u64::from(active.count_ones())
                     } else {
                         lanes[run.start as usize..run.end as usize]
                             .iter()
@@ -136,6 +141,23 @@ impl Groups<'_> {
         if let Some(group) = self.dense_group(valid) {
             sums[group] = sums[group].saturating_add(sum_wide_slice(words, widen));
             present[group] = 1;
+        } else if let Self::Runs { lanes, runs, gids } = self {
+            // Even 64 unsigned words fit in i128. Merge once per run,
+            // independent of how many input lanes were NULL.
+            for (run, &g) in runs.iter().zip(gids) {
+                let mut total = 0i128;
+                let mut live = false;
+                for &lane in &lanes[run.start as usize..run.end as usize] {
+                    if (valid >> lane) & 1 != 0 {
+                        total += widen(words[lane as usize]);
+                        live = true;
+                    }
+                }
+                if live {
+                    sums[g as usize] = sums[g as usize].saturating_add(total);
+                    present[g as usize] = 1;
+                }
+            }
         } else {
             self.update(valid, sums, present, |sums, present, g, lane| {
                 sums[g] = sums[g].saturating_add(widen(words[lane]));
@@ -415,7 +437,7 @@ fn reduce(
         };
         match col {
             TypedAccCol::SumI64 { sums, has_val } => {
-                if columns.specs[index].output_type == DataType::UInt64 {
+                if matches!(columns.specs[index].output_type, DataType::UInt64) {
                     groups.sum_words(valid, sums, has_val, lo, i128::from);
                 } else {
                     groups.sum_words(valid, sums, has_val, lo, |v| i128::from(v as i64));
