@@ -21,7 +21,7 @@ Why pay the boilerplate cost of defining storage traits in `goose-vector` and wi
 
 1. **Deterministic testing without mocks or sockets.** Because `goose-optimizer` and `goose-exec` cannot import `tokio`, `opendal`, or `std::time::Instant`, tests can feed in-memory table sources, deterministic clocks, and tight synthetic memory pools and reproduce race or spill bugs identically on every machine.
 2. **One engine, many surfaces.** Whether a query starts in `pygoose`, C11 `goose.h`, `goose sql`, or a distributed HTTP coordinator (`goose-control`), it executes the exact same `goose-parser → goose-sql → goose-optimizer → goose-exec` core.
-3. **Compile-time and binary-size containment.** Changes to HTTP routing, distributed TCP framing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or local execution kernels; `goose-cli` never pulls Arrow, Parquet, format, or sample-dataset crates directly, and optional features like `goose-io/workspace-schema` keep schema-generation proc-macros out of the embedded library. Pure in-memory crates (`goose-format`, `goose-parser`, `goose-types`, `goose-value`, `goose-variant`) remain open where natural (`goose-distributed -> goose-format`, `goose-control`/`goose-cli -> goose-parser`) to avoid duplicated codecs, duplicated lexers, or runtime callback injection.
+3. **Compile-time and binary-size containment.** Changes to HTTP routing, distributed TCP framing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or local execution kernels; `goose-cli` never pulls Arrow, Parquet, format, or sample-dataset crates directly, and optional features like `goose-io/workspace-schema` keep schema-generation proc-macros out of the embedded library. Pure in-memory crates (`goose-parser`, `goose-types`, `goose-value`, `goose-variant`) remain open where natural (`goose-control`/`goose-cli -> goose-parser`) to avoid duplicated lexers or runtime callback injection.
 
 ## How Policy Enforcement Works
 
@@ -51,7 +51,7 @@ Every package below is checked against an **exact** normal direct dependency all
 | `goose-parser` | `exn`, `nom`, `nom-rule`, `stacksafe` | Core: SQL lexer, parser, and AST |
 | `goose-sql` | `exn`, `goose-function`, `goose-ir`, `goose-parser`, `stacksafe` | Front end: SQL binder and type-checker |
 | `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, pure local morsel engine, memory pools, stage trait seams |
-| `goose-distributed` | `exn`, `fastant`, `goose-exec`, `goose-format`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Distributed runtime: `StageDag`, AQE, three-tier shuffle reservoir, framed TCP/tunnel transport |
+| `goose-distributed` | `exn`, `fastant`, `goose-exec`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `rkyv`, `stacksafe` | Distributed runtime: `StageDag`, AQE, three-tier shuffle reservoir, framed TCP/tunnel transport, wire chunk codecs |
 | `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Codec: native `.goose` metadata, encodings, and pruning indexes |
 | `goose-parquet` | `arrow-array`, `arrow-schema`, `bytes`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `parquet`, `snap`, `zstd` | Codec: synchronous Parquet decoding and pruning |
 | `goose-sample` | `exn`, `goose-ir`, `goose-vector`, `serde`, `serde_json` | Data: bundled sample datasets and sample URI helpers |
@@ -69,7 +69,7 @@ Every package below is checked against an **exact** normal direct dependency all
 
 ## Forbidden Dependencies and Why Each Wall Exists
 
-**I/O-only crates (confined to `goose-io`).** Compression codecs, caching, and remote object transports must not leak across the workspace. Only `goose-io` may depend on these 10 crates (with narrow codec exceptions: `goose-format` uses `crc32fast`, `lz4_flex`, and `zstd` for native `.goose` pages; `goose-parquet` uses `lz4_flex`, `snap`, and `zstd` for Parquet pages):
+**I/O-only crates (confined to `goose-io`).** Compression codecs, caching, and remote object transports must not leak across the workspace. Only `goose-io` may depend on these 10 crates (with narrow codec exceptions: `goose-distributed` uses `lz4_flex` for shuffle wire chunks; `goose-format` uses `crc32fast`, `lz4_flex`, and `zstd` for native `.goose` pages; `goose-parquet` uses `lz4_flex`, `snap`, and `zstd` for Parquet pages):
 
 - `arrow-ipc`
 - `cache2`, `crc32fast`
@@ -84,7 +84,7 @@ Every package below is checked against an **exact** normal direct dependency all
 - `tokio`, `serde`
 - `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`
 
-**Distributed execution runtime (`goose-distributed`).** `goose-distributed` depends downward on `goose-exec` and pure in-memory `goose-format` (for shuffle wire column codecs), while forbidding `goose-io`, `goose-parquet`, `goose-sample`, `goose-session`, `goose-dataframe`, `goose-control`, `goose-cli`, `tokio`, `serde`, `arrow-*`, `parquet`, and all `IO_ONLY` crates.
+**Distributed execution runtime (`goose-distributed`).** `goose-distributed` depends downward on `goose-exec` (plus `lz4_flex` for shuffle wire chunk compression), while forbidding `goose-format`, `goose-io`, `goose-parquet`, `goose-sample`, `goose-session`, `goose-dataframe`, `goose-control`, `goose-cli`, `tokio`, `serde`, `arrow-*`, `parquet`, and all other `IO_ONLY` crates.
 
 **Format crates (`goose-format`, `goose-parquet`).** Both are strictly synchronous single-file codec crates: they exclude storage and network clients, async runtimes, Iceberg, and every crate above `goose-vector`/`goose-function`. `goose-format` additionally excludes Parquet and Arrow.
 

@@ -29,17 +29,6 @@ pub use catalog::EncoderProfile;
 pub use catalog::WriteOptions;
 pub use goose_function::stats::ColumnStats;
 pub use goose_vector::IoError;
-pub use paged::FormatWireColumnCodec;
-pub use paged::Lz4WireChunkCompression;
-pub use paged::MAX_DECOMPRESSED_CHUNK_BYTES;
-pub use paged::MAX_PFOR_PATCHED_ROWS;
-pub use paged::bit_width_u64;
-pub use paged::decode_wire_chunk;
-pub use paged::encode_wire_chunk_compressed;
-pub use paged::estimate_pfor_body_bytes;
-pub use paged::finish_wire_chunk;
-pub use paged::try_encode_wire_chunk_compressed;
-pub use paged::zigzag_encode;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 

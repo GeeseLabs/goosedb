@@ -34,10 +34,10 @@ test-utils = ["goose-exec/test-utils"]
 exn = { workspace = true }
 fastant = { workspace = true }
 goose-exec = { workspace = true }
-goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
+lz4_flex = { workspace = true }
 parking_lot = { workspace = true }
 rkyv = { workspace = true }
 stacksafe = { workspace = true }
@@ -45,7 +45,6 @@ stacksafe = { workspace = true }
 [dev-dependencies]
 goose-distributed = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }
-goose-format = { workspace = true }
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }

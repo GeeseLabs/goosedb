@@ -758,7 +758,7 @@ fn execute_paged_root_stage(
                 self.charge
                     .try_grow(encoder.encoded_bytes().saturating_mul(3))?;
             }
-            let bytes = goose_format::finish_wire_chunk(encoder, true);
+            let bytes = crate::finish_wire_chunk(encoder, true);
             self.charge.try_resize(bytes.capacity())?;
             Ok(bytes)
         }

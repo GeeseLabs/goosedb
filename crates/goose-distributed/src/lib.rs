@@ -68,18 +68,22 @@ pub use cluster::verify_plan_layouts;
 pub use dispatch::DispatchEvent;
 pub use dispatch::DispatchObserver;
 pub use global::DistributedGlobalContext;
-pub use goose_format::decode_wire_chunk;
-pub use goose_format::encode_wire_chunk_compressed;
-pub use goose_format::finish_wire_chunk;
-pub use goose_format::try_encode_wire_chunk_compressed;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use protocol::key_range_codec as runtime_filter_codec;
+pub use wire_codec::FormatWireColumnCodec;
+pub use wire_codec::Lz4WireChunkCompression;
+pub use wire_codec::MAX_DECOMPRESSED_CHUNK_BYTES;
+pub use wire_codec::decode_wire_chunk;
+pub use wire_codec::encode_wire_chunk_compressed;
+pub use wire_codec::finish_wire_chunk;
+pub use wire_codec::try_encode_wire_chunk_compressed;
 
 pub(crate) mod job_registry;
 pub(crate) mod packed;
 pub(crate) mod shuffle;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
+pub(crate) mod wire_codec;
 
 /// Distributed stage execution and wire RPC error type (unified with
 /// [`goose_exec::error::ExecError`]).
