@@ -34,9 +34,9 @@ use crate::operators::hash_join::lookup::equal_value_with_nulls;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::resolve_bucket_range;
 use crate::operators::hash_join::lookup::salted_tag;
-use crate::operators::hash_join::lookup_pack::hash_wide;
 use crate::operators::hash_join::probe::MatchRows;
 use crate::operators::hash_join::probe::ProbeEmitter;
+use crate::primitives::key_pack::hash_wide;
 
 /// Number of probe rows overlapped per split-phase block. 64 slots decouple
 /// hashing from directory loads so hardware out-of-order execution overlaps memory

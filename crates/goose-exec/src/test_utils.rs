@@ -624,9 +624,6 @@ pub mod operators {
         pub mod lookup {
             pub use crate::operators::hash_join::lookup::*;
         }
-        pub mod lookup_pack {
-            pub use crate::operators::hash_join::lookup_pack::*;
-        }
         pub mod probe {
             pub use crate::operators::hash_join::probe::*;
         }

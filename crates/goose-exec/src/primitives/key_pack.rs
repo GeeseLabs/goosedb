@@ -12,28 +12,63 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Equality words and order-preserving keys for grouping, joins, windows and radix sorting.
+//! Equality words, domain packing, and order-preserving keys for grouping, joins, windows
+//! and radix sorting.
 //!
 //! SQL `NULL` values are encoded deterministically (each nullable key field carries an
-//! explicit non-null tag bit or dedicated sentinel representation), so packed-word
+//! explicit non-null/null tag bit or dedicated sentinel representation), so packed-word
 //! equality matches SQL `GROUP BY` equivalence (`NULL == NULL`, canonicalized floats).
 
-use std::mem::MaybeUninit;
+pub(crate) mod domain;
+pub(crate) mod layout;
+pub(crate) mod ordered;
+pub(crate) mod words;
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
-use goose_vector::AlignedBuffer;
-use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 use goose_vector::StringView;
-use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
-use crate::primitives::span::Wide128;
+pub use crate::primitives::key_pack::domain::DomainField;
+pub use crate::primitives::key_pack::domain::NarrowDomain;
+pub(crate) use crate::primitives::key_pack::domain::build_domain_fields;
+pub(crate) use crate::primitives::key_pack::domain::compute_domain_bounds;
+pub use crate::primitives::key_pack::domain::domain_key_width;
+pub(crate) use crate::primitives::key_pack::domain::hash_wide;
+pub(crate) use crate::primitives::key_pack::domain::i64_domain_compatible;
+pub(crate) use crate::primitives::key_pack::domain::lossless_common_join_key_type;
+pub(crate) use crate::primitives::key_pack::domain::pack_cross_type_int_probe;
+pub(crate) use crate::primitives::key_pack::domain::pack_domain_build;
+pub(crate) use crate::primitives::key_pack::domain::pack_domain_probe;
+pub(crate) use crate::primitives::key_pack::domain::pack_single_u64;
+pub(crate) use crate::primitives::key_pack::domain::with_i64_int_slice;
+pub use crate::primitives::key_pack::layout::KeyPackLayout;
+pub(crate) use crate::primitives::key_pack::layout::PackedKey;
+pub use crate::primitives::key_pack::layout::PackedKeyKind;
+pub use crate::primitives::key_pack::layout::PackedKeyWidth;
+pub(crate) use crate::primitives::key_pack::layout::integral_group_key;
+pub(crate) use crate::primitives::key_pack::layout::null_group_bitmap;
+pub(crate) use crate::primitives::key_pack::layout::unpack_word_keys;
+pub use crate::primitives::key_pack::ordered::OrderedKeyCol;
+pub(crate) use crate::primitives::key_pack::ordered::order_tag;
+pub(crate) use crate::primitives::key_pack::ordered::pack_ordered_u64_chunk;
+pub(crate) use crate::primitives::key_pack::ordered::write_ordered;
+pub use crate::primitives::key_pack::words::FieldBits;
+pub use crate::primitives::key_pack::words::IntEnc;
+pub use crate::primitives::key_pack::words::Packed;
+pub use crate::primitives::key_pack::words::PackedLayout;
+pub use crate::primitives::key_pack::words::Words;
+pub(crate) use crate::primitives::key_pack::words::field_width;
+pub(crate) use crate::primitives::key_pack::words::for_each_words;
+pub(crate) use crate::primitives::key_pack::words::for_each_words_pair;
+pub(crate) use crate::primitives::key_pack::words::i64_scalar_enc;
+pub(crate) use crate::primitives::key_pack::words::i64_slice_enc;
+pub(crate) use crate::primitives::key_pack::words::int_enc_from_bits;
+pub(crate) use crate::primitives::key_pack::words::slice_u32_enc;
+pub(crate) use crate::primitives::key_pack::words::widen_enc;
 
 /// Payload width in bits for 3-byte inline strings/binaries (`24` byte bits + `2` length bits).
 pub(crate) const INLINE_STR3_BITS: u32 = 26;
@@ -225,311 +260,6 @@ pub(crate) fn unpack_inline_bytes(word: u64, max_bytes: u8) -> ([u8; 8], usize) 
     (word.to_le_bytes(), len)
 }
 
-/// Dispatches over every flat integer/temporal vector whose elements embed losslessly in `i64`.
-macro_rules! with_i64_int_slice {
-    ($key:expr, |$slice:ident| $body:expr) => {
-        match $key {
-            goose_vector::FlatVector::Int8 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::Int16 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::Int32 { values, .. }
-            | goose_vector::FlatVector::Date32 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::Int64 { values, .. }
-            | goose_vector::FlatVector::TimestampMicros { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::UInt8 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::UInt16 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            goose_vector::FlatVector::UInt32 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            _ => unreachable!(),
-        }
-    };
-}
-pub(crate) use with_i64_int_slice;
-
-/// Returns true for every integer type whose values embed losslessly in `i64`.
-#[inline]
-pub(crate) fn is_i64_integer(dt: &DataType) -> bool {
-    dt.is_integer() && *dt != DataType::UInt64
-}
-
-/// Returns true when `probe` can be packed directly into an `i64` build domain of type `build`
-/// without precision loss or cross-domain aliasing (e.g. `Date32` stays separate from integers).
-#[inline]
-pub(crate) fn i64_domain_compatible(probe: &DataType, build: &DataType) -> bool {
-    probe == build || (is_i64_integer(probe) && is_i64_integer(build))
-}
-
-/// Strictly lossless primitive common key type backed by [`DataType::super_type`].
-///
-/// Covers lossless integer widenings (excluding `Int* <-> UInt64`, which requires `Decimal(20, 0)`)
-/// and `Float32 <-> Float64`. Returns `None` when types are already equal or have no lossless
-/// primitive common type.
-pub(crate) fn lossless_common_join_key_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    if left == right {
-        return None;
-    }
-    if left.is_integer() && right.is_integer() {
-        return DataType::super_type(left, right).filter(DataType::is_integer);
-    }
-    if left.is_float() && right.is_float() {
-        return DataType::super_type(left, right);
-    }
-    None
-}
-
-/// Per-column domain compression metadata for multi-key integer packing.
-/// Every value `v` in `[min, min + span]` maps bijectively via
-/// `delta = (v as u64).wrapping_sub(min as u64)` into `0..=span`, occupying
-/// `u64::BITS - span.leading_zeros()` bits at offset `shift` in a packed word.
-#[derive(Clone, Copy)]
-pub struct DomainField {
-    pub(crate) min: i64,
-    pub(crate) span: u64,
-    pub(crate) shift: u32,
-}
-
-/// Plans tightly bit-packed [`DomainField`] offsets up to 128 bits using [`KeyPacker`].
-pub(crate) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
-    let mut fields = Vec::with_capacity(bounds.len());
-    let mut packer = KeyPacker::new(128);
-    for &(min, max) in bounds {
-        let span = min.abs_diff(max);
-        let (shift, _) = packer.push(u64::BITS - span.leading_zeros(), false)?;
-        fields.push(DomainField { min, span, shift });
-    }
-    Some((fields, packer.bits))
-}
-
-/// Converts any `i64`-embeddable integer scalar into `i64` inside generic slice dispatch macros
-/// without triggering `clippy::useless_conversion` on the `i64` arm.
-#[inline(always)]
-pub(crate) fn to_i64<T: Into<i64>>(v: T) -> i64 {
-    v.into()
-}
-
-/// Packs a single `i64`-embeddable integer/temporal column directly into `u64` words.
-pub(crate) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
-    with_i64_int_slice!(key, |s| {
-        for (dst, &v) in out.iter_mut().zip(&s[start..]) {
-            *dst = to_i64(v) as u64;
-        }
-    });
-}
-
-/// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`) into
-/// [`PackedWord`] words (`u64` or `u128`).
-pub(crate) fn pack_domain_build<T: PackedWord>(
-    keys: &[FlatVector],
-    fields: &[DomainField],
-    start: usize,
-    out: &mut [T],
-) {
-    out.fill(T::default());
-    for (key, field) in keys.iter().zip(fields) {
-        if field.span == 0 {
-            continue;
-        }
-        let min = field.min as u64;
-        let shift = field.shift;
-        with_i64_int_slice!(key, |s| {
-            for (dst, &v) in out.iter_mut().zip(&s[start..]) {
-                let delta = (to_i64(v) as u64).wrapping_sub(min);
-                *dst |= T::shifted(u128::from(delta), shift);
-            }
-        });
-    }
-}
-
-/// Packs probe-side integer keys into [`PackedWord`] words and returns an optional validity bitmap
-/// excluding any row whose key falls outside the build domain `[min, min + span]`.
-pub(crate) fn pack_domain_probe<T: PackedWord>(
-    keys: &[FlatVector],
-    fields: &[DomainField],
-    out: &mut [T],
-    base_valid: Option<Bitmap>,
-) -> Option<Bitmap> {
-    let n = out.len();
-    out.fill(T::default());
-    let mut oob: Option<MutableBitmap> = None;
-    for (key, field) in keys.iter().zip(fields) {
-        let min = field.min as u64;
-        let span = field.span;
-        let shift = field.shift;
-        with_i64_int_slice!(key, |s| {
-            let slice = &s[..n];
-            if span == 0 {
-                for (r, &v) in slice.iter().enumerate() {
-                    if (to_i64(v) as u64).wrapping_sub(min) != 0 {
-                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                            .unset(r);
-                    }
-                }
-            } else if span == u64::MAX {
-                for (dst, &v) in out.iter_mut().zip(slice) {
-                    let delta = (to_i64(v) as u64).wrapping_sub(min);
-                    *dst |= T::shifted(u128::from(delta), shift);
-                }
-            } else {
-                for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
-                    let delta = (to_i64(v) as u64).wrapping_sub(min);
-                    if delta > span {
-                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                            .unset(r);
-                    } else {
-                        *dst |= T::shifted(u128::from(delta), shift);
-                    }
-                }
-            }
-        });
-    }
-    match (base_valid, oob.map(MutableBitmap::freeze)) {
-        (Some(a), Some(b)) => Some(a.bitwise_and(&b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-/// Order-preserving fixed-width column encoder into `u64` words matching canonical SQL ordering
-/// (`KeyScalar::order_key` for signed/unsigned integers, temporal types, and canonicalized floats).
-#[derive(Clone, Copy)]
-pub enum OrderedKeyCol<'a> {
-    Int8(&'a [i8], bool),
-    Int16(&'a [i16], bool),
-    Int32(&'a [i32], bool),
-    Int64(&'a [i64], bool),
-
-    UInt8(&'a [u8], bool),
-    UInt16(&'a [u16], bool),
-    UInt32(&'a [u32], bool),
-    UInt64(&'a [u64], bool),
-
-    Float32(&'a [f32], bool),
-    Float64(&'a [f64], bool),
-}
-
-impl<'a> OrderedKeyCol<'a> {
-    /// Builds an encoder for a non-null fixed-width column.
-    pub fn from_flat(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        if v.nulls().is_some() {
-            return None;
-        }
-        Self::from_flat_values(v, asc)
-    }
-
-    /// Builds an encoder over `v`'s value buffer without checking `v.nulls()` (caller handles
-    /// nulls separately).
-    pub(crate) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        Some(match v {
-            FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
-            FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                Self::Int32(values.as_slice(), asc)
-            }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                Self::Int64(values.as_slice(), asc)
-            }
-            FlatVector::UInt8 { values, .. } => Self::UInt8(values.as_slice(), asc),
-            FlatVector::UInt16 { values, .. } => Self::UInt16(values.as_slice(), asc),
-            FlatVector::UInt32 { values, .. } => Self::UInt32(values.as_slice(), asc),
-            FlatVector::UInt64 { values, .. } => Self::UInt64(values.as_slice(), asc),
-            FlatVector::Float32 { values, .. } => Self::Float32(values.as_slice(), asc),
-            FlatVector::Float64 { values, .. } => Self::Float64(values.as_slice(), asc),
-            _ => return None,
-        })
-    }
-
-    #[inline]
-    pub fn key(&self, row: usize) -> u64 {
-        let (k, asc) = match *self {
-            Self::Int8(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int16(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int32(s, asc) => (i64::from(s[row]).order_key(), asc),
-            Self::Int64(s, asc) => (s[row].order_key(), asc),
-            Self::UInt8(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt16(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt32(s, asc) => (u64::from(s[row]), asc),
-            Self::UInt64(s, asc) => (s[row], asc),
-            Self::Float32(s, asc) => (u64::from(s[row].order_key()), asc),
-            Self::Float64(s, asc) => (s[row].order_key(), asc),
-        };
-        if asc { k } else { !k }
-    }
-}
-
-/// Bounds and monotonic-order summary collected while packing a chunk of `(u64, u32)` pairs.
-#[derive(Clone, Copy)]
-pub(crate) struct OrderedChunkStats {
-    pub(crate) min_key: u64,
-    pub(crate) max_key: u64,
-    pub(crate) first_key: u64,
-    pub(crate) last_key: u64,
-    pub(crate) first_row: u32,
-    pub(crate) last_row: u32,
-    pub(crate) sorted: bool,
-    pub(crate) rows_asc: bool,
-}
-
-/// Packs a non-empty `rows` slice into `dst` as `(ordered_key, row)` pairs, initializing every
-/// slot in `dst[..rows.len()]` and returning key bounds and monotonicity flags.
-pub(crate) fn pack_ordered_u64_chunk(
-    rows: &[u32],
-    col: &OrderedKeyCol<'_>,
-    dst: &mut [MaybeUninit<(u64, u32)>],
-) -> OrderedChunkStats {
-    debug_assert!(!rows.is_empty());
-    debug_assert_eq!(rows.len(), dst.len());
-    let first_row = rows[0];
-    let first_key = col.key(first_row as usize);
-    dst[0].write((first_key, first_row));
-    let mut min_key = first_key;
-    let mut max_key = first_key;
-    let mut prev_key = first_key;
-    let mut prev_row = first_row;
-    let mut sorted = true;
-    let mut rows_asc = true;
-    for i in 1..rows.len() {
-        let r = rows[i];
-        let k = col.key(r as usize);
-        dst[i].write((k, r));
-        min_key = min_key.min(k);
-        max_key = max_key.max(k);
-        sorted &= prev_key < k || (prev_key == k && prev_row <= r);
-        rows_asc &= prev_row < r;
-        prev_key = k;
-        prev_row = r;
-    }
-    OrderedChunkStats {
-        min_key,
-        max_key,
-        first_key,
-        last_key: prev_key,
-        first_row,
-        last_row: prev_row,
-        sorted,
-        rows_asc,
-    }
-}
-
 /// Bit budget for concatenated fields. Tags follow their payload. Aggregation marks
 /// nulls, lane registers mark valid values, and join domains filter nulls separately.
 pub(crate) struct KeyPacker {
@@ -632,391 +362,22 @@ pub(crate) fn scalar_key_word(value: &ScalarValue) -> Option<u128> {
     )
 }
 
-/// Sort tags precede the payload and are independent of ascending or descending order.
+/// Hashes a slice of arbitrary key columns row-wise into `hashes`.
 #[inline]
-pub(crate) fn order_tag(is_null: bool, nulls_first: bool) -> u8 {
-    match (is_null, nulls_first) {
-        (false, _) => 0x80,
-        (true, true) => 0,
-        (true, false) => 0xff,
+pub(crate) fn hash_key_columns(columns: &[Vector], hashes: &mut [u64]) {
+    for (index, column) in columns.iter().enumerate() {
+        goose_function::hash_key_column(column, hashes, index, columns.len());
     }
 }
 
-/// Write the ascending payload of a non-null field. Descending order complements
-/// only these bytes, leaving the independent null placement unchanged.
-#[inline]
-pub(crate) fn write_ordered(vec: &FlatVector, row: usize, dst: &mut [u8]) {
-    goose_vector::match_primitive_types!(|Kind, Prim|
-        match vec {
-            #(FlatVector::Kind { values, .. } => {
-                dst.copy_from_slice(&values[row].order_key().to_be_bytes());
-            },)*
-            FlatVector::Boolean { values, .. } => dst[0] = u8::from(values.is_set(row)),
-            FlatVector::Decimal128 { values, .. } => {
-                dst.copy_from_slice(&values[row].order_key().to_be_bytes());
-            }
-            _ => unreachable!("expected fixed-width sort key"),
-        }
-    )
-}
-
-/// Integer and temporal group keys use the same extended word in a lane and in `I64KeyStore`.
-pub(crate) fn integral_group_key(dt: &DataType) -> bool {
-    dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
-}
-
-/// Target packed word width for a group-key tuple.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackedKeyWidth {
-    /// Fits in a single `u64` word.
-    U64,
-    /// Fits in a `Wide128` (`(lo: u64, hi: i64)`) word.
-    W128,
-}
-
-/// Representation chosen for a packed group-key tuple.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackedKeyKind {
-    /// A single integer, date, timestamp, `Float64` or narrow decimal in one word.
-    /// The table tracks SQL NULL separately, even for a non-null input schema.
-    Direct64,
-    /// Single full 128-bit value (`Decimal128`) stored directly in `Wide128`, with SQL NULL
-    /// tracked via `OpenAddrTable128::null_group` when nullable.
-    Direct128,
-    /// One or more key columns bit-packed into a `U64` or `W128` word.
-    BitPacked(PackedKeyWidth),
-}
-
-impl PackedKeyKind {
-    #[inline(always)]
-    pub const fn width(self) -> PackedKeyWidth {
-        match self {
-            Self::Direct64 => PackedKeyWidth::U64,
-            Self::Direct128 => PackedKeyWidth::W128,
-            Self::BitPacked(w) => w,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn is_direct(self) -> bool {
-        matches!(self, Self::Direct64 | Self::Direct128)
-    }
-}
-
-/// A direct key stores at most one NULL group, indexed in the full table.
-/// Allocate a bitmap only for the output chunk containing that group.
-pub(crate) fn null_group_bitmap(
-    null_group: Option<u32>,
-    start: usize,
-    len: usize,
-) -> Option<Bitmap> {
-    null_group
-        .map(|g| g as usize)
-        .filter(|g| (start..start + len).contains(g))
-        .map(|g| {
-            let mut bits = MutableBitmap::new_all_set(len);
-            bits.unset(g - start);
-            bits.freeze()
-        })
-}
-
-/// Trait implemented by packed open-addressing key words (`u64`, [`Wide128`]) to unify
-/// grouped emission and table merging across widths.
-pub(crate) trait PackedKey: Copy + Eq + Default + Send + Sync + 'static {
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector>;
-}
-
-impl PackedKey for u64 {
-    #[inline]
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector> {
-        layout.unpack_u64_keys(keys, nulls)
-    }
-}
-
-impl PackedKey for Wide128 {
-    #[inline]
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector> {
-        layout.unpack_w128_keys(keys, nulls)
-    }
-}
-
-/// Bit-level packing specification for one group-key column.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedKeyField {
-    pub data_type: DataType,
-    /// Bit offset inside the packed key (`0..64` for `U64`, `0..128` for `W128`).
-    pub bit_offset: u8,
-    /// Total bit width occupied by payload + optional validity bit.
-    pub bit_width: u8,
-    /// True if a 1-bit non-null tag is placed at `bit_offset + payload_bits`.
-    pub has_null_bit: bool,
-    /// For `Utf8` inline packing: maximum UTF-8 byte length packed inline (`3` or `7`).
-    pub inline_str_max_bytes: u8,
-}
-
-impl PackedKeyField {
-    #[inline(always)]
-    pub const fn payload_bits(&self) -> u8 {
-        if self.has_null_bit {
-            self.bit_width - 1
-        } else {
-            self.bit_width
-        }
-    }
-}
-
-/// Layout describing how 1..N group columns pack into `u64` or `Wide128` and unpack
-/// back into GooseDB `Vector`s.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyPackLayout {
-    pub kind: PackedKeyKind,
-    pub fields: Vec<PackedKeyField>,
-}
-
-impl KeyPackLayout {
-    #[inline(always)]
-    pub const fn width(&self) -> PackedKeyWidth {
-        self.kind.width()
-    }
-
-    /// Attempts to build a packed key layout for `key_types` with optional per-key
-    /// `non_null` proofs. Returns `None` if the tuple cannot be packed into 128 bits.
-    pub fn plan(key_types: &[DataType], non_null: &[bool]) -> Option<Self> {
-        if key_types.is_empty() || key_types.len() > 8 {
-            return None;
-        }
-        // Keep a lone integer's sign- or zero-extended register intact. Only
-        // composite keys need to mask it to its native width for adjacent fields.
-        let single_integral = matches!(key_types, [dt] if integral_group_key(dt));
-        let lane_bits = |dt: &DataType| match dt {
-            dt if single_integral || dt.is_narrow_decimal() => Some(64),
-            DataType::Decimal(19..=38, _) => Some(128),
-            DataType::Decimal(..) => None,
-            _ => fixed_bits(dt),
-        };
-        if let [dt] = key_types
-            && let Some(width @ (64 | 128)) = lane_bits(dt)
-        {
-            return Some(Self {
-                kind: if width == 64 {
-                    PackedKeyKind::Direct64
-                } else {
-                    PackedKeyKind::Direct128
-                },
-                fields: vec![PackedKeyField {
-                    data_type: dt.clone(),
-                    bit_offset: 0,
-                    bit_width: width as u8,
-                    // Direct keys use the table's dedicated NULL group. A proof
-                    // from the input schema never consumes a payload bit.
-                    has_null_bit: false,
-                    inline_str_max_bytes: 0,
-                }],
-            });
-        }
-
-        // Short strings reserve a validity bit even for proven non-null columns.
-        let try_pack = |utf8_max: u8, max_bits| -> Option<Vec<PackedKeyField>> {
-            let mut packer = KeyPacker::new(max_bits);
-            let mut fields = Vec::with_capacity(key_types.len());
-            for (i, dt) in key_types.iter().enumerate() {
-                let (payload, inline_max) = match dt {
-                    DataType::Utf8 if utf8_max == 3 => (INLINE_STR3_BITS, 3),
-                    DataType::Utf8 => (INLINE_STR7_BITS, 7),
-                    _ => (lane_bits(dt)?, 0),
-                };
-                let has_null_bit = inline_max != 0 || !non_null.get(i).copied().unwrap_or(false);
-                // Lane instructions read a field from exactly one half of Wide128.
-                if packer.bits < 64 && packer.bits + payload + u32::from(has_null_bit) > 64 {
-                    packer.bits = 64;
-                }
-                let (offset, _) = packer.push(payload, has_null_bit)?;
-                fields.push(PackedKeyField {
-                    data_type: dt.clone(),
-                    bit_offset: offset as u8,
-                    bit_width: (packer.bits - offset) as u8,
-                    has_null_bit,
-                    inline_str_max_bytes: inline_max,
-                });
-            }
-            Some(fields)
-        };
-
-        // Prefer U64 layout (smallest key, single register).
-        if let Some(fields) = try_pack(3, 64) {
-            return Some(Self {
-                kind: PackedKeyKind::BitPacked(PackedKeyWidth::U64),
-                fields,
-            });
-        }
-        // Fallback to W128 layout (supports nullable Int64, two 32/64-bit keys, or 7-byte inline
-        // strings).
-        if let Some(fields) = try_pack(7, 128) {
-            return Some(Self {
-                kind: PackedKeyKind::BitPacked(PackedKeyWidth::W128),
-                fields,
-            });
-        }
-        None
-    }
-
-    /// Packs a single inline UTF-8 byte slice into the field's bit representation (without
-    /// `bit_offset` shift). Returns `None` if `bytes.len() > max_bytes` (caller falls back to
-    /// general hash agg).
-    #[inline(always)]
-    pub fn encode_inline_str(bytes: &[u8], max_bytes: u8) -> Option<u64> {
-        let payload = pack_inline_bytes(bytes, max_bytes)?;
-        let valid_bit = if max_bytes == 3 {
-            1u64 << INLINE_STR3_BITS
-        } else {
-            1u64 << INLINE_STR7_BITS
-        };
-        Some(payload | valid_bit)
-    }
-
-    /// Direct keys receive their validity from the table. Packed fields carry it inline.
-    pub fn unpack_u64_keys(&self, keys: &[u64], nulls: Option<Bitmap>) -> Vec<Vector> {
-        debug_assert_eq!(self.width(), PackedKeyWidth::U64);
-        if self.kind == PackedKeyKind::Direct64 {
-            return vec![unpack_word_keys(&self.fields[0].data_type, keys, nulls)];
-        }
-        debug_assert!(nulls.is_none());
-        self.unpack_fields(keys, |key, _| key)
-    }
-
-    /// Emit two-word keys using the same validity contract as single-word keys.
-    pub fn unpack_w128_keys(&self, keys: &[Wide128], nulls: Option<Bitmap>) -> Vec<Vector> {
-        debug_assert_eq!(self.width(), PackedKeyWidth::W128);
-        let len = keys.len();
-        if self.kind == PackedKeyKind::Direct128 {
-            let DataType::Decimal(p, s) = self.fields[0].data_type else {
-                unreachable!("Direct128 is only constructed for Decimal128");
-            };
-            let mut vals = MutableBuffer::<i128>::with_capacity(len);
-            for k in keys {
-                vals.push(k.to_i128());
-            }
-            return vec![Vector::Flat(FlatVector::Decimal128 {
-                values: vals.freeze(),
-                precision: p,
-                scale: s,
-                nulls,
-            })];
-        }
-        debug_assert!(nulls.is_none());
-        self.unpack_fields(keys, |key, high| if high { key.hi as u64 } else { key.lo })
-    }
-
-    /// The planner keeps each field in one word. Shift it to bit zero and
-    /// let the field decoder read only its payload and optional validity bit.
-    fn unpack_fields<K: Copy>(&self, keys: &[K], word: impl Fn(K, bool) -> u64) -> Vec<Vector> {
-        self.fields
-            .iter()
-            .map(|field| {
-                let high = field.bit_offset >= 64;
-                let shift = field.bit_offset % 64;
-                debug_assert!(shift + field.bit_width <= 64);
-                unpack_field(field, keys.len(), |i| word(keys[i], high) >> shift)
-            })
-            .collect()
-    }
-}
-
-/// Direct64 and ordinary integer tables store one word per group and a separate NULL ID.
-pub(crate) fn unpack_word_keys(dt: &DataType, keys: &[u64], nulls: Option<Bitmap>) -> Vector {
-    unpack_payloads(dt, keys.len(), nulls, |i| keys[i])
-}
-
-fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u64) -> Vector {
-    let pbits = field.payload_bits();
-    let null_mask = if field.has_null_bit {
-        1u64 << pbits
-    } else {
-        0u64
-    };
-    let payload_mask = if pbits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << pbits) - 1
-    };
-
-    if field.inline_str_max_bytes > 0 {
-        let mut builder = StringViewBuilder::with_capacity(len);
-        for i in 0..len {
-            let bits = extract(i);
-            if field.has_null_bit && (bits & null_mask) == 0 {
-                builder.append_null();
-                continue;
-            }
-            let (raw, slen) = unpack_inline_bytes(bits, field.inline_str_max_bytes);
-            let s = std::str::from_utf8(&raw[..slen]).unwrap_or("");
-            builder.append_str(s);
-        }
-        return Vector::Flat(builder.finish());
-    }
-
-    let nulls = if !field.has_null_bit {
-        None
-    } else {
-        let mut any_null = false;
-        let mut bm = MutableBitmap::with_capacity(len);
-        for i in 0..len {
-            let valid = (extract(i) & null_mask) != 0;
-            if !valid {
-                any_null = true;
-            }
-            bm.push(valid);
-        }
-        any_null.then(|| bm.freeze())
-    };
-
-    unpack_payloads(&field.data_type, len, nulls, |i| extract(i) & payload_mask)
-}
-
-fn unpack_payloads(
-    dt: &DataType,
-    len: usize,
-    nulls: Option<Bitmap>,
-    payload: impl Fn(usize) -> u64,
-) -> Vector {
-    macro_rules! unpack_prim {
-        ($variant:ident, $conv:expr) => {
-            Vector::Flat(FlatVector::$variant {
-                values: AlignedBuffer::from_fn(len, |i| $conv(payload(i))),
-                nulls,
-            })
-        };
-    }
-
-    match *dt {
-        DataType::Boolean => {
-            let mut bm = MutableBitmap::with_capacity(len);
-            for i in 0..len {
-                bm.push((payload(i) & 1) != 0);
-            }
-            Vector::Flat(FlatVector::Boolean {
-                values: bm.freeze(),
-                nulls,
-            })
-        }
-        DataType::Int8 => unpack_prim!(Int8, |v| v as i8),
-        DataType::Int16 => unpack_prim!(Int16, |v| v as i16),
-        DataType::Int32 => unpack_prim!(Int32, |v| v as i32),
-        DataType::Int64 => unpack_prim!(Int64, |v| v as i64),
-        DataType::UInt8 => unpack_prim!(UInt8, |v| v as u8),
-        DataType::UInt16 => unpack_prim!(UInt16, |v| v as u16),
-        DataType::UInt32 => unpack_prim!(UInt32, |v| v as u32),
-        DataType::UInt64 => unpack_prim!(UInt64, |v| v),
-        DataType::Float32 => unpack_prim!(Float32, |v| f32::from_bits(v as u32)),
-        DataType::Float64 => unpack_prim!(Float64, f64::from_bits),
-        DataType::Date32 => unpack_prim!(Date32, |v| v as i32),
-        DataType::TimestampMicros => unpack_prim!(TimestampMicros, |v| v as i64),
-        DataType::Decimal(p, s) if p <= 18 => Vector::Flat(FlatVector::Decimal128 {
-            values: AlignedBuffer::from_fn(len, |i| i128::from(payload(i) as i64)),
-            precision: p,
-            scale: s,
-            nulls,
-        }),
-        _ => unreachable!("KeyPackLayout only accepts packable fixed-width/inline types"),
+/// Hashes a `[start..start + out.len()]` slice of flat key columns row-wise into `out`.
+pub fn hash_flat_key_columns(keys: &[FlatVector], start: usize, out: &mut [u64]) {
+    for (index, v) in keys.iter().enumerate() {
+        goose_function::hash_key_column(
+            &Vector::Flat(v.slice(start, out.len())),
+            out,
+            index,
+            keys.len(),
+        );
     }
 }

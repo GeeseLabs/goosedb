@@ -37,15 +37,16 @@ pub(crate) use self::probe::equal_value_with_nulls;
 pub(crate) use self::probe::find_salted_u64_first;
 use crate::error::ExecError;
 use crate::operators::hash_join::hash_u64;
-use crate::operators::hash_join::lookup_pack::DomainField;
-use crate::operators::hash_join::lookup_pack::NarrowDomain;
-use crate::operators::hash_join::lookup_pack::hash_wide;
-use crate::operators::hash_join::lookup_pack::hashed;
-use crate::operators::hash_join::lookup_pack::pack_cross_type_int_probe;
-use crate::operators::hash_join::lookup_pack::pack_domain_probe;
-use crate::operators::hash_join::lookup_pack::pack_single_u64;
 use crate::pool::MorselThreadPool;
 use crate::primitives::hash::hash_mix64;
+use crate::primitives::key_pack::DomainField;
+use crate::primitives::key_pack::NarrowDomain;
+use crate::primitives::key_pack::hash_flat_key_columns as hashed;
+use crate::primitives::key_pack::hash_wide;
+use crate::primitives::key_pack::i64_domain_compatible;
+use crate::primitives::key_pack::pack_cross_type_int_probe;
+use crate::primitives::key_pack::pack_domain_probe;
+use crate::primitives::key_pack::pack_single_u64;
 
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
 pub const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
@@ -258,20 +259,12 @@ impl Lookup {
         exact
             || match &self.storage {
                 Storage::IntBitset { dt, .. } => {
-                    len == 1
-                        && crate::operators::hash_join::lookup_pack::i64_domain_compatible(
-                            &probe_type(0),
-                            dt,
-                        )
+                    len == 1 && i64_domain_compatible(&probe_type(0), dt)
                 }
                 Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                     len == self.key_types.len()
-                        && (0..len).all(|i| {
-                            crate::operators::hash_join::lookup_pack::i64_domain_compatible(
-                                &probe_type(i),
-                                &self.key_types[i],
-                            )
-                        })
+                        && (0..len)
+                            .all(|i| i64_domain_compatible(&probe_type(i), &self.key_types[i]))
                 }
                 Storage::Generic { .. } => {
                     len == self.key_types.len()

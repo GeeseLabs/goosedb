@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A layout describes one collision-free concatenation of typed values and NULL tags.
+//! Hash-aggregation adapters over `primitives::key_pack` equality word layouts.
 //! Both drivers and exchanged partitions retain ordinary columns for output and merge.
 
 use crate::operators::hash_agg::Bitmap;
@@ -25,253 +25,31 @@ use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
+pub use crate::primitives::key_pack::FieldBits;
 use crate::primitives::key_pack::INLINE_STR3_BITS;
+pub use crate::primitives::key_pack::IntEnc;
 use crate::primitives::key_pack::KeyPacker;
 use crate::primitives::key_pack::KeyScalar;
+pub use crate::primitives::key_pack::Packed;
+pub use crate::primitives::key_pack::PackedLayout as Layout;
 pub use crate::primitives::key_pack::PackedWord as Word;
 pub use crate::primitives::key_pack::U192;
+pub use crate::primitives::key_pack::Words;
+use crate::primitives::key_pack::field_width;
 use crate::primitives::key_pack::fixed_bits;
-pub(crate) use crate::primitives::key_pack::pack_inline_view3 as inline_word;
+use crate::primitives::key_pack::for_each_words;
+use crate::primitives::key_pack::for_each_words_pair;
+pub(crate) use crate::primitives::key_pack::hash_key_columns as hash_columns;
+use crate::primitives::key_pack::i64_scalar_enc;
+use crate::primitives::key_pack::i64_slice_enc;
+use crate::primitives::key_pack::int_enc_from_bits;
+use crate::primitives::key_pack::pack_inline_view3 as inline_word;
 use crate::primitives::key_pack::scalar_key_word;
+use crate::primitives::key_pack::slice_u32_enc;
 use crate::primitives::key_pack::unpack_inline_view3;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum IntEnc {
-    /// `Int64`/`TimestampMicros` known in `[0, 2^8 - 1]` — occupies 8 value bits.
-    U8,
-    /// `Int64`/`TimestampMicros` known in `[0, 2^16 - 1]` — occupies 16 value bits.
-    U16,
-    /// `Int64`/`TimestampMicros` known in `[0, 2^31 - 1]` — occupies 31 value bits.
-    U31,
-    /// `Int64`/`TimestampMicros` known in `[i32::MIN, i32::MAX]` — occupies 32 value bits.
-    I32,
-    Full,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FieldBits {
-    offset: u32,
-    null_bit: Option<u32>,
-    pub enc: IntEnc,
-}
-
-impl FieldBits {
-    #[inline]
-    fn payload(self, bits: u128) -> u128 {
-        if self.enc == IntEnc::I32 {
-            bits as u32 as u128
-        } else {
-            bits
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct Layout {
-    pub fields: Vec<FieldBits>,
-    pub bits: u32,
-}
-
-pub enum Words {
-    Small(Vec<u64>),
-    Large(Vec<u128>),
-    Wide(Vec<U192>),
-}
-
-pub struct Packed {
-    pub layout: Layout,
-    pub words: Words,
-}
-
-impl IntEnc {
-    #[inline]
-    fn width(self, full: u32) -> u32 {
-        match self {
-            Self::U8 => 8,
-            Self::U16 => 16,
-            Self::U31 => 31,
-            Self::I32 => 32,
-            Self::Full => full,
-        }
-    }
-}
-
-#[inline]
-fn field_width(fields: &[FieldBits], total_bits: u32, i: usize) -> u32 {
-    let field = fields[i];
-    let end = field
-        .null_bit
-        .unwrap_or_else(|| fields.get(i + 1).map_or(total_bits, |f| f.offset));
-    end - field.offset
-}
-
-macro_rules! for_each_words {
-    ($words:expr, |$v:ident| $body:expr) => {
-        match $words {
-            Words::Small($v) => $body,
-            Words::Large($v) => $body,
-            Words::Wide($v) => $body,
-        }
-    };
-}
-
-macro_rules! for_each_words_pair {
-    ($a:expr, $b:expr, |$va:ident, $vb:ident| $body:expr) => {
-        match ($a, $b) {
-            (Words::Small($va), Words::Small($vb)) => $body,
-            (Words::Large($va), Words::Large($vb)) => $body,
-            (Words::Wide($va), Words::Wide($vb)) => $body,
-            _ => unreachable!(),
-        }
-    };
-}
-
-#[inline]
-fn slice_u32_enc<T: Copy>(
-    values: &[T],
-    nulls: Option<&Bitmap>,
-    to_u32: impl Fn(T) -> u32,
-) -> IntEnc {
-    let mut bits = 0u32;
-    match nulls {
-        Some(bm) if !bm.all_set() => {
-            for (r, &v) in values.iter().enumerate() {
-                if bm.is_set(r) {
-                    bits |= to_u32(v);
-                }
-            }
-        }
-        _ => {
-            for &v in values {
-                bits |= to_u32(v);
-            }
-        }
-    }
-    int_enc_from_bits(u64::from(bits), false)
-}
-
-#[inline]
-fn i64_slice_enc(values: &[i64], nulls: Option<&Bitmap>) -> IntEnc {
-    match nulls {
-        Some(bm) if !bm.all_set() => {
-            let mut bits = 0u64;
-            let mut i32_ok = true;
-            for (r, &v) in values.iter().enumerate() {
-                if bm.is_set(r) {
-                    bits |= v as u64;
-                    if (v as i32 as i64) != v {
-                        i32_ok = false;
-                        break;
-                    }
-                }
-            }
-            if !i32_ok {
-                IntEnc::Full
-            } else {
-                int_enc_from_bits(bits, true)
-            }
-        }
-        _ => {
-            let mut bits = 0u64;
-            for &v in values {
-                bits |= v as u64;
-            }
-            if bits < (1u64 << 31) {
-                return int_enc_from_bits(bits, false);
-            }
-            let mut diff_i32 = 0i64;
-            for &v in values {
-                diff_i32 |= v ^ (v as i32 as i64);
-            }
-            int_enc_from_bits(bits, diff_i32 == 0)
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn int_enc_from_bits(or_bits: u64, i32_ok: bool) -> IntEnc {
-    if or_bits < (1u64 << 8) {
-        IntEnc::U8
-    } else if or_bits < (1u64 << 16) {
-        IntEnc::U16
-    } else if or_bits < (1u64 << 31) {
-        IntEnc::U31
-    } else if i32_ok {
-        IntEnc::I32
-    } else {
-        IntEnc::Full
-    }
-}
-
-#[inline]
-pub(crate) fn i64_scalar_enc(v: i64) -> IntEnc {
-    int_enc_from_bits(v as u64, (v as i32 as i64) == v)
-}
-
-#[inline]
-pub(crate) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
-    a.max(b)
-}
+use crate::primitives::key_pack::widen_enc;
 
 impl Layout {
-    /// Schema-determined packed layout reserving one null bit per key column so
-    /// packed words and hashes remain invariant across batches, drivers and spills.
-    /// Restricts 2-column schemas to <= 64 bits so 2-column Int32 pairs keep the
-    /// narrower u64 layout and pair hash path when non-null.
-    pub fn static_fixed(types: &[DataType]) -> Option<Self> {
-        if types.len() < 2 {
-            return None;
-        }
-        let mut packer = KeyPacker::new(if types.len() == 2 { 64 } else { 192 });
-        let mut fields = Vec::with_capacity(types.len());
-        let mut min_dynamic_bits = 0u32;
-        for ty in types {
-            let width = fixed_bits(ty)?;
-            min_dynamic_bits += match ty {
-                DataType::Int64 | DataType::TimestampMicros => 8,
-                _ => width,
-            };
-            let (offset, null_bit) = packer.push(width, true)?;
-            fields.push(FieldBits {
-                offset,
-                null_bit,
-                enc: IntEnc::Full,
-            });
-        }
-        let bits = packer.bits;
-        // Only emit a >128-bit static layout when even dynamically narrowed non-null
-        // keys cannot fit in 128 bits (`Words::Large`). Otherwise defer to dynamic
-        // `Layout::new` so narrow `Int64` keys stay on the 128-bit `Words::Large` path.
-        if bits > 128 && min_dynamic_bits <= 128 {
-            return None;
-        }
-        Some(Self { fields, bits })
-    }
-
-    #[inline]
-    fn hash_row_word<T: Word>(&self, mut read_word: impl FnMut(usize) -> Option<u128>) -> u64 {
-        let mut word = T::default();
-        for (i, &field) in self.fields.iter().enumerate() {
-            debug_assert!(matches!(field.enc, IntEnc::Full));
-            word |= match read_word(i) {
-                Some(bits) => T::shifted(bits, field.offset),
-                None => T::shifted(1, field.null_bit.expect("static layout has null bits")),
-            };
-        }
-        word.hash()
-    }
-
-    #[inline]
-    fn hash_row(&self, read_word: impl FnMut(usize) -> Option<u128>) -> u64 {
-        if self.bits <= 64 {
-            self.hash_row_word::<u64>(read_word)
-        } else if self.bits <= 128 {
-            self.hash_row_word::<u128>(read_word)
-        } else {
-            self.hash_row_word::<U192>(read_word)
-        }
-    }
-
     pub fn hash_readers_row(&self, readers: &[KeyColReader<'_>], row: usize) -> u64 {
         self.hash_row(|i| readers[i].word(row))
     }
@@ -388,39 +166,7 @@ impl Layout {
             });
         }
         let mut bits = packer.bits;
-        // Only narrow signed 64-bit keys to U8/U16 when doing so actually fits the
-        // layout into a smaller word tier (`<= 64` vs `> 64`, or `<= 128` vs unpacked).
-        // Otherwise promote U8/U16 to U31 up front so high-cardinality streams never
-        // trigger mid-partition layout widening and key refills for zero tier gain.
-        let mut u31_bits = 0u32;
-        let mut has_narrow = false;
-        for (i, field) in fields.iter().enumerate() {
-            let w = if matches!(field.enc, IntEnc::U8 | IntEnc::U16) {
-                has_narrow = true;
-                31
-            } else {
-                field_width(&fields, bits, i)
-            };
-            u31_bits += w + u32::from(field.null_bit.is_some());
-        }
-        if has_narrow && ((bits <= 64 && u31_bits <= 64) || (bits > 64 && u31_bits <= 128)) {
-            let mut next = KeyPacker::new(u31_bits);
-            for i in 0..fields.len() {
-                let has_null = fields[i].null_bit.is_some();
-                let (w, enc) = if matches!(fields[i].enc, IntEnc::U8 | IntEnc::U16) {
-                    (31, IntEnc::U31)
-                } else {
-                    (field_width(&fields, bits, i), fields[i].enc)
-                };
-                let (offset, null_bit) = next.push(w, has_null)?;
-                fields[i] = FieldBits {
-                    offset,
-                    null_bit,
-                    enc,
-                };
-            }
-            bits = next.bits;
-        }
+        Self::promote_narrow_to_u31(&mut fields, &mut bits)?;
         Some(Self { fields, bits })
     }
 }
@@ -501,28 +247,6 @@ pub fn encode<T: Word>(out: &mut [T], field: FieldBits, reader: &KeyColReader<'_
 }
 
 impl Packed {
-    pub fn allocated_bytes(&self) -> usize {
-        fn words_bytes<T>(w: &Vec<T>) -> usize {
-            w.capacity() * size_of::<T>()
-        }
-        self.layout.fields.capacity() * size_of::<FieldBits>()
-            + for_each_words!(&self.words, |w| words_bytes(w))
-    }
-
-    pub(crate) fn empty_static(layout: Layout) -> Self {
-        Self::empty(layout)
-    }
-
-    pub fn empty(layout: Layout) -> Self {
-        let words = if layout.bits <= 64 {
-            Words::Small(vec![])
-        } else if layout.bits <= 128 {
-            Words::Large(vec![])
-        } else {
-            Words::Wide(vec![])
-        };
-        Self { layout, words }
-    }
     fn append(&mut self, n: usize, readers: &[KeyColReader<'_>]) {
         fn append<T: Word>(
             words: &mut Vec<T>,
@@ -538,38 +262,7 @@ impl Packed {
         }
         for_each_words!(&mut self.words, |v| append(v, &self.layout, n, readers));
     }
-    pub(crate) fn compatible(&self, other: &Self) -> bool {
-        self.layout == other.layout
-    }
-    pub(crate) fn empty_like(&self) -> Self {
-        Self::empty(self.layout.clone())
-    }
-    pub fn len(&self) -> usize {
-        for_each_words!(&self.words, |w| w.len())
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    pub(crate) fn reserve(&mut self, extra: usize) {
-        for_each_words!(&mut self.words, |w| w.reserve(extra));
-    }
-    pub(crate) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
-        for_each_words_pair!(&self.words, &other.words, |a, b| a[i] == b[j])
-    }
 
-    pub(crate) fn push_from(&mut self, other: &Self, i: usize) {
-        for_each_words_pair!(&mut self.words, &other.words, |a, b| a.push(b[i]));
-    }
-    fn reuse_or_empty(layout: Layout, words: Option<Words>) -> Self {
-        let mut words = match (words, layout.bits) {
-            (Some(w @ Words::Small(_)), ..=64)
-            | (Some(w @ Words::Large(_)), 65..=128)
-            | (Some(w @ Words::Wide(_)), 129..) => w,
-            _ => return Self::empty(layout),
-        };
-        for_each_words!(&mut words, |v| v.clear());
-        Self { layout, words }
-    }
     pub fn batch_static(
         layout: Layout,
         readers: &[KeyColReader<'_>],
@@ -580,15 +273,7 @@ impl Packed {
         batch.append(n, readers);
         batch
     }
-    pub fn fill_hashes(&self, hashes: &mut Vec<u64>) {
-        fn fill<T: Word>(words: &[T], hashes: &mut Vec<u64>) {
-            hashes.resize(words.len(), 0);
-            for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
-                *dst = word.hash();
-            }
-        }
-        for_each_words!(&self.words, |words| fill(words, hashes));
-    }
+
     pub fn batch(
         tables: &[GenericAggTable],
         readers: &[KeyColReader<'_>],
@@ -602,7 +287,7 @@ impl Packed {
     /// Hash static words directly. Dynamic layouts can widen between batches,
     /// so they must use column hashes even when packing succeeds.
     /// A staged radix partition may already carry those hashes.
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         tables: &[GenericAggTable],
         readers: &[KeyColReader<'_>],
         n: usize,
@@ -629,13 +314,6 @@ impl Packed {
         let mut batch = Self::reuse_or_empty(layout, words);
         batch.append(n, readers);
         Some(batch)
-    }
-}
-
-#[inline]
-pub(super) fn hash_columns(columns: &[Vector], hashes: &mut [u64]) {
-    for (index, column) in columns.iter().enumerate() {
-        goose_function::hash_key_column(column, hashes, index, columns.len());
     }
 }
 
@@ -729,6 +407,7 @@ impl GenericAggTable {
         });
         self.keys.packed = Some(cache);
     }
+
     fn probe_words<T: Word>(
         &mut self,
         stored: &mut Vec<T>,

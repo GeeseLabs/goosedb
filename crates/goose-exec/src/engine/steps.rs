@@ -441,8 +441,7 @@ fn coerce_join_key(
     let (Ok(l_dt), Ok(r_dt)) = (left.data_type(left_schema), right.data_type(right_schema)) else {
         return Ok((left.clone(), right.clone()));
     };
-    let Some(common_dt) =
-        crate::operators::hash_join::lookup_pack::lossless_common_join_key_type(&l_dt, &r_dt)
+    let Some(common_dt) = crate::primitives::key_pack::lossless_common_join_key_type(&l_dt, &r_dt)
     else {
         return Ok((left.clone(), right.clone()));
     };
