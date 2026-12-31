@@ -29,6 +29,7 @@ pub(crate) mod transcript;
 
 use std::io;
 use std::io::Stdout;
+#[cfg(feature = "test-utils")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -561,8 +562,10 @@ pub enum TuiStartupMode {
     Prompt,
     /// Auto-preview a single bare data file and open `Modal::Inspector { tab: Results }` on
     /// arrival.
+    #[cfg(feature = "test-utils")]
     ExploreFile { path: PathBuf, preview_sql: String },
     /// Focus the Catalog sidebar on discovered local data files when launching on a bare directory.
+    #[cfg(feature = "test-utils")]
     ExploreDir,
 }
 

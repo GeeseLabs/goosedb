@@ -377,7 +377,6 @@ async fn upload_interrupt_cancels_and_releases_upload() {
     let mut child = crate::common::goose_bin()
         .current_dir(dir.path())
         .args([
-            "sql",
             "--connect",
             &endpoint,
             "--input",
@@ -445,7 +444,6 @@ async fn upload_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_
     let mut child_ok = crate::common::goose_bin()
         .current_dir(dir.path())
         .args([
-            "sql",
             "--connect",
             &endpoint_ok,
             "--input",
@@ -499,7 +497,6 @@ async fn upload_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_
     let mut child_drop = crate::common::goose_bin()
         .current_dir(dir.path())
         .args([
-            "sql",
             "--connect",
             &endpoint_drop,
             "--input",

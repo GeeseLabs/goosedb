@@ -130,9 +130,10 @@ pub(crate) async fn wait_for_coordinator_idle(
 pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: ServeArgs,
+    files: &crate::cli::ConfigFiles,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
+    let server_file = cli_config::layers::Settings::load_in(ctx, files, true)?.file;
     if server_file.auth.token.is_some() {
         console.notice(
             ctx,
@@ -244,7 +245,7 @@ pub(crate) async fn run(
 
     let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved);
     let watch_enabled = args.watch;
-    let extra_paths = watch_extra_paths(ctx, &args.files);
+    let extra_paths = watch_extra_paths(ctx, files);
 
     let mut jobs = goose_control::JobOptions {
         authenticator,
@@ -288,6 +289,7 @@ pub(crate) async fn run(
         ctx,
         control,
         Arc::new(args),
+        files.clone(),
         warehouse_location.clone(),
         dev_secret.clone(),
         startup_snapshot,

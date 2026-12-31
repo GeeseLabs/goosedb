@@ -40,8 +40,6 @@ pub enum Tools {
     Check {
         #[command(flatten)]
         inspect: Inspect,
-        #[command(flatten)]
-        files: crate::cli::ConfigFiles,
         /// Resolve credentials, bind tables and views, and check catalog read access
         #[arg(long)]
         online: bool,
@@ -350,6 +348,7 @@ fn explain_workspace_error(message: &str) -> String {
 fn execute(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
+    files: &crate::cli::ConfigFiles,
 ) -> exn::Result<String, CliError> {
     match args {
         Tools::Init { file } => {
@@ -358,7 +357,6 @@ fn execute(
         }
         Tools::Check {
             inspect: opts,
-            files,
             online: probe,
             show,
             schema,
@@ -467,9 +465,10 @@ fn execute(
 pub(crate) fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
+    files: &crate::cli::ConfigFiles,
     json_errors: bool,
 ) -> i32 {
-    let (output, status) = match execute(ctx, args) {
+    let (output, status) = match execute(ctx, args, files) {
         Ok(text) => (text, 0),
         Err(e) => {
             if let Tools::Check { inspect: opts, .. } = args

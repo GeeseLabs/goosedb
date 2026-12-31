@@ -910,40 +910,31 @@ impl Remote {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal tracked remote query entry point"
-    )]
-    pub(crate) async fn query_timed_with_inputs_tracked(
+    async fn submit_with_inputs_interruptible(
         &self,
         sql: &str,
         inputs: &crate::sql::InputBindings,
         coordinator_id: Option<&str>,
         idempotency_key: Option<&str>,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
         confirmed_terminal: &mut bool,
-    ) -> exn::Result<Option<f64>, CliError> {
+    ) -> exn::Result<JobRef, CliError> {
         *confirmed_terminal = false;
         let submitted =
             self.submit_with_inputs_and_idempotency(sql, inputs, coordinator_id, idempotency_key);
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
-            let reference = match submitted.await {
-                Ok(reference) => reference,
+            return match submitted.await {
+                Ok(reference) => Ok(reference),
                 Err(err) => {
                     if Self::is_definite_pre_creation_rejection(&err) {
                         *confirmed_terminal = true;
                     }
-                    return Err(err);
+                    Err(err)
                 }
             };
-            return self
-                .render_waited_job_tracked(&reference, Some(sql), settings, out, confirmed_terminal)
-                .await;
         };
-        let reference = tokio::select! {
+        tokio::select! {
             biased;
             received = interrupt.recv() => {
                 received?;
@@ -957,16 +948,47 @@ impl Remote {
                 exn::bail!(CliError::interrupted());
             }
             response = &mut submitted => match response {
-                Ok(reference) => reference,
+                Ok(reference) => Ok(reference),
                 Err(err) => {
                     if Self::is_definite_pre_creation_rejection(&err) {
                         *confirmed_terminal = true;
                     }
-                    return Err(err);
+                    Err(err)
                 }
             },
-        };
+        }
+    }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal tracked remote query entry point"
+    )]
+    pub(crate) async fn query_timed_with_inputs_tracked(
+        &self,
+        sql: &str,
+        inputs: &crate::sql::InputBindings,
+        coordinator_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+        mut interrupt: Option<&mut repl::Interrupt>,
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<Option<f64>, CliError> {
+        let reference = self
+            .submit_with_inputs_interruptible(
+                sql,
+                inputs,
+                coordinator_id,
+                idempotency_key,
+                interrupt.as_deref_mut(),
+                confirmed_terminal,
+            )
+            .await?;
+        let Some(interrupt) = interrupt else {
+            return self
+                .render_waited_job_tracked(&reference, Some(sql), settings, out, confirmed_terminal)
+                .await;
+        };
         tokio::select! {
             biased;
             received = interrupt.recv() => {
@@ -982,6 +1004,75 @@ impl Remote {
                 confirmed_terminal,
             ) => result,
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal tracked remote output query entry point"
+    )]
+    pub(crate) async fn query_output_with_inputs_tracked(
+        &self,
+        sql: &str,
+        inputs: &crate::sql::InputBindings,
+        coordinator_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        color: bool,
+        mut interrupt: Option<&mut repl::Interrupt>,
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<crate::output::QueryOutput, CliError> {
+        let reference = self
+            .submit_with_inputs_interruptible(
+                sql,
+                inputs,
+                coordinator_id,
+                idempotency_key,
+                interrupt.as_deref_mut(),
+                confirmed_terminal,
+            )
+            .await?;
+        let waited = if let Some(interrupt) = interrupt {
+            tokio::select! {
+                biased;
+                received = interrupt.recv() => {
+                    received?;
+                    *confirmed_terminal = self.cancel_interrupted_job(&reference).await;
+                    exn::bail!(CliError::interrupted());
+                }
+                result = self.wait_tracked(&reference, color, confirmed_terminal) => result?,
+            }
+        } else {
+            self.wait_tracked(&reference, color, confirmed_terminal)
+                .await?
+        };
+        let (output, ..) = self.decode_job_output(&reference, None, waited).await?;
+        Ok(output)
+    }
+
+    pub(crate) async fn query_output_timed(
+        &mut self,
+        sql: &str,
+        color: bool,
+        interrupt: Option<&mut repl::Interrupt>,
+    ) -> exn::Result<Option<crate::output::QueryOutput>, CliError> {
+        let mut sink = io::sink();
+        if self.edit_workspace(sql, &mut sink).await?
+            || self.try_handle_session_command(sql).await?.is_some()
+        {
+            return Ok(None);
+        }
+        let mut confirmed_terminal = false;
+        let output = self
+            .query_output_with_inputs_tracked(
+                sql,
+                &crate::sql::InputBindings::default(),
+                None,
+                None,
+                color,
+                interrupt,
+                &mut confirmed_terminal,
+            )
+            .await?;
+        Ok(Some(output))
     }
 
     async fn cancel_interrupted_job(&self, reference: &JobRef) -> bool {

@@ -576,7 +576,6 @@ impl Session {
         let mut opts = render_opts.clone();
         opts.terminal = false;
         opts.color = false;
-        opts.agent_table = false;
         let path = file.path.clone();
         with_buffer(&mut file.file, |out| {
             let mut sink = io::sink();

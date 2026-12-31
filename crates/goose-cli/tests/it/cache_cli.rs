@@ -80,11 +80,11 @@ async fn local_sql_reopens_warm_object_caches_with_clean_stdio() {
 
     let sql = format!("SELECT SUM(n) AS total FROM read_parquet('{remote}')");
     let cache = fixture.0.join("cache");
-    let mode = "sql";
+    let cache_subdir = "sql";
     for (enabled, warm) in [(false, false), (true, false), (true, true)] {
         let before = gets.load(Ordering::SeqCst);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
-        cmd.args([mode, "--threads", "2"])
+        cmd.args(["--threads", "2"])
             .current_dir(&fixture.0)
             .env_remove("GOOSE_CONNECT")
             .env_remove("GOOSE_CATALOG")
@@ -118,14 +118,14 @@ async fn local_sql_reopens_warm_object_caches_with_clean_stdio() {
         assert_eq!(result, json!({"total": 500500}));
         let count = gets.load(Ordering::SeqCst) - before;
         if !enabled {
-            assert!(!cache.join(mode).exists());
+            assert!(!cache.join(cache_subdir).exists());
         } else {
-            assert!(cache.join(mode).is_dir());
+            assert!(cache.join(cache_subdir).is_dir());
         }
         if warm {
-            assert_eq!(count, 0, "warm {mode} fetched the object again");
+            assert_eq!(count, 0, "warm {cache_subdir} fetched the object again");
         } else {
-            assert!(count > 0, "cold {mode} did not reach the origin");
+            assert!(count > 0, "cold {cache_subdir} did not reach the origin");
         }
     }
     server.abort();

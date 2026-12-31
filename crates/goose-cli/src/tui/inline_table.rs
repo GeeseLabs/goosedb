@@ -70,7 +70,6 @@ impl InlineTable {
             let mut fmt_opts = options.clone();
             fmt_opts.terminal = false;
             fmt_opts.color = false;
-            fmt_opts.agent_table = false;
             fmt_opts.max_rows = cap;
             let mut buf = Vec::new();
             let mut sink = std::io::sink();

@@ -34,6 +34,7 @@ use crate::repl::Session;
 use crate::repl::history;
 use crate::repl::history::ReplHistory;
 use crate::tui::TuiStartupMode;
+#[cfg(feature = "test-utils")]
 use crate::tui::catalog::CatalogAction;
 use crate::tui::catalog::CatalogExplorer;
 use crate::tui::editor::SqlEditor;
@@ -376,14 +377,18 @@ impl WorkbenchApp {
     }
 
     pub(crate) fn apply_startup_mode(&mut self, mode: TuiStartupMode, now_ns: u64) {
+        #[cfg(not(feature = "test-utils"))]
+        let _ = now_ns;
         match mode {
             TuiStartupMode::Prompt => {}
+            #[cfg(feature = "test-utils")]
             TuiStartupMode::ExploreFile { path, preview_sql } => {
                 self.auto_open_inspector = true;
                 let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 self.dispatch_sql(&preview_sql, None, false, now_ns);
                 self.status_detail = format!("Loading {file_name}…");
             }
+            #[cfg(feature = "test-utils")]
             TuiStartupMode::ExploreDir => {
                 let Some(dir) = self.cwd.clone() else {
                     return;
@@ -409,6 +414,7 @@ impl WorkbenchApp {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     fn focus_first_local_file(&mut self) {
         self.catalog.selected = 0;
         self.catalog.scroll = 0;

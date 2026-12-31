@@ -26,13 +26,7 @@ fn cli_pipe_closure_is_success_without_stderr_in_every_output_format() {
     use std::process::Stdio;
     for format in ["table", "json", "jsonl", "csv"] {
         let mut child = crate::common::goose_bin()
-            .args([
-                "sql",
-                "--format",
-                format,
-                "-c",
-                "SELECT REPEAT('x', 200000)",
-            ])
+            .args(["--format", format, "-c", "SELECT REPEAT('x', 200000)"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -67,7 +61,7 @@ fn cli_local_format_jsonl_and_ndjson_emit_unescaped_variant_json() {
     );
     for fmt in ["jsonl", "ndjson"] {
         let out = crate::common::goose_bin()
-            .args([sql.as_str(), "--format", fmt])
+            .args(["-c", sql.as_str(), "--format", fmt])
             .output()
             .unwrap();
         assert!(
@@ -135,7 +129,7 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
     let submit = crate::common::goose_bin()
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &cfg_home)
-        .args(["sql", "--connect", &url, "-c", &sql, "--format", "jsonl"])
+        .args(["--connect", &url, "-c", &sql, "--format", "jsonl"])
         .output()
         .unwrap();
     drop(srv);
@@ -183,7 +177,7 @@ fn cli_format_jsonl_disambiguates_duplicate_columns_without_dropping_data() {
         let out = crate::common::goose_bin()
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir)
-            .args(["sql", "--no-workspace", "--format", "jsonl", "-c", sql])
+            .args(["--no-workspace", "--format", "jsonl", "-c", sql])
             .output()
             .unwrap();
         assert!(
@@ -208,12 +202,7 @@ fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
     let missing = crate::common::goose_bin()
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
-        .args([
-            "sql",
-            "--no-workspace",
-            "-c",
-            "DROP VIEW IF EXISTS nonexistent_v",
-        ])
+        .args(["--no-workspace", "-c", "DROP VIEW IF EXISTS nonexistent_v"])
         .output()
         .unwrap();
     assert!(
@@ -227,7 +216,6 @@ fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
         .args([
-            "sql",
             "--no-workspace",
             "-c",
             "CREATE VIEW v AS SELECT 42 AS x; DROP VIEW IF EXISTS v; DROP VIEW IF EXISTS v",
@@ -245,7 +233,6 @@ fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
         .args([
-            "sql",
             "--no-workspace",
             "-c",
             "CREATE TEMP VIEW tv AS SELECT 7 AS x; DROP VIEW IF EXISTS tv; SELECT * FROM tv",

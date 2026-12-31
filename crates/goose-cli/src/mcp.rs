@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::io;
 use std::io::BufRead;
 use std::io::Write;
-use std::path::PathBuf;
 
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
@@ -100,27 +100,13 @@ pub fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<
   goose mcp --connect http://127.0.0.1:8080 --token-file ./client.token"#)]
 pub struct Options {
     /// Local Goosefile (otherwise discover in the current directory)
-    #[arg(short = 'w', long)]
+    #[arg(short = 'w', long, conflicts_with = "connect")]
     workspace: Option<String>,
     /// Goosefile profile (env: GOOSE_PROFILE)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "connect")]
     profile: Option<String>,
-    /// Remote coordinator target: http(s)://URL or [connection.<name>]
-    #[arg(short = 'C', long, value_name = "TARGET", conflicts_with_all = ["workspace", "profile"])]
-    connect: Option<String>,
-    /// Coordinator bearer token (env: GOOSE_TOKEN)
-    #[arg(
-        long,
-        requires = "connect",
-        conflicts_with = "token_file",
-        allow_hyphen_values = true
-    )]
-    token: Option<String>,
-    /// File containing a bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(long, requires = "connect")]
-    token_file: Option<PathBuf>,
     #[command(flatten)]
-    files: crate::cli::ConfigFiles,
+    remote: crate::cli::ConnectionArgs,
     /// Reject SQL writes (default)
     #[arg(long, conflicts_with = "allow_writes")]
     read_only: bool,
@@ -157,6 +143,7 @@ struct Server {
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     opts: Options,
+    files: &crate::cli::ConfigFiles,
 ) -> exn::Result<(), CliError> {
     let read_only = opts.read_only || !opts.allow_writes;
     let mut scan =
@@ -165,27 +152,27 @@ pub(crate) async fn run(
     if scan == Some(0) {
         exn::bail!(CliError::invalid_arg("Scan limit must be positive"));
     }
-    let (backend, source, profile) = if let Some(target_spec) = opts.connect {
+    let (backend, source, profile) = if let Some(target_spec) = opts.remote.connect {
         let token = config::resolve_bearer_credential(
             ctx,
-            opts.token.as_deref(),
-            opts.token_file.as_deref(),
+            opts.remote.token.as_deref(),
+            opts.remote.token_file.as_deref(),
             || Ok(None),
         )?;
-        let resolved = config::client::resolve_remote_target(
-            ctx,
-            &target_spec,
-            token,
-            &opts.files,
-        )?
-        .ok_or_else(|| {
-            CliError::invalid_arg(format!(
-                "Unknown connection '{target_spec}' (expected http(s)://URL or [connection.<name>])"
-            ))
-        })?;
+        let resolved = config::client::resolve_remote_target(ctx, &target_spec, token, files)?
+            .ok_or_else(|| {
+                CliError::invalid_arg(format!(
+                    "Unknown connection '{target_spec}' (expected http(s)://URL or [connection.<name>])"
+                ))
+            })?;
         let remote = Remote::from_target(ctx, &resolved)?;
         (Backend::Remote(Box::new(remote)), "remote", None)
     } else {
+        if opts.remote.token.is_some() || opts.remote.token_file.is_some() {
+            exn::bail!(CliError::invalid_arg(
+                "Explicit credentials require --connect (-C) to select a coordinator"
+            ));
+        }
         let explicit =
             opts.workspace.is_some() || config::non_empty_env_in(ctx, "GOOSE_WORKSPACE").is_some();
         let path =
@@ -901,7 +888,7 @@ impl Server {
                     .collect()
             })
         });
-        let (rows, clipped) = crate::output::bound_agent_rows(rows.take(self.rows), self.bytes);
+        let (rows, clipped) = bound_mcp_rows(rows.take(self.rows), self.bytes);
         Ok(
             json!({"columns":columns,"rows":rows,"row_count":rows.len(),"truncated":clipped || total > rows.len(),
             "elapsed_ms":self.ctx.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
@@ -1255,4 +1242,64 @@ fn extract_catalog_from_show_tables_plan(plan: &str) -> Option<String> {
     let (_, after) = plan.split_once("catalog_name = '")?;
     let (catalog, _) = after.split_once("')")?;
     (!catalog.is_empty()).then(|| catalog.to_owned())
+}
+
+const MCP_MAX_VALUE_CHARS: usize = 512;
+
+fn truncate_mcp_str(text: &str) -> (Cow<'_, str>, bool) {
+    let total = text.chars().count();
+    if total > MCP_MAX_VALUE_CHARS {
+        let prefix: String = text.chars().take(MCP_MAX_VALUE_CHARS).collect();
+        (
+            Cow::Owned(format!("{prefix}...[truncated, {total} chars]")),
+            true,
+        )
+    } else {
+        (Cow::Borrowed(text), false)
+    }
+}
+
+fn truncate_mcp_value(value: Value) -> (Value, bool) {
+    match value {
+        Value::String(s) => match truncate_mcp_str(&s) {
+            (Cow::Owned(truncated), true) => (Value::String(truncated), true),
+            _ => (Value::String(s), false),
+        },
+        Value::Array(_) | Value::Object(_) => {
+            let serialized = serde_json::to_string(&value).unwrap_or_default();
+            match truncate_mcp_str(&serialized) {
+                (Cow::Owned(truncated), true) => (Value::String(truncated), true),
+                _ => (value, false),
+            }
+        }
+        other => (other, false),
+    }
+}
+
+fn bound_mcp_rows(
+    rows: impl IntoIterator<Item = Vec<Value>>,
+    max_bytes: usize,
+) -> (Vec<Vec<Value>>, bool) {
+    let rows = rows.into_iter();
+    let mut bounded = Vec::with_capacity(rows.size_hint().0);
+    let mut truncated = false;
+    let mut used_bytes = 0usize;
+    for row in rows {
+        let mut clipped_row = Vec::with_capacity(row.len());
+        let mut row_clipped = false;
+        for cell in row {
+            let (cell, did_clip) = truncate_mcp_value(cell);
+            row_clipped |= did_clip;
+            clipped_row.push(cell);
+        }
+        let row_bytes = serde_json::to_string(&clipped_row).map_or(0, |s| s.len());
+        if !bounded.is_empty() && used_bytes.saturating_add(row_bytes) > max_bytes {
+            truncated = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        truncated |= row_clipped;
+        bounded.push(clipped_row);
+    }
+    (bounded, truncated)
 }

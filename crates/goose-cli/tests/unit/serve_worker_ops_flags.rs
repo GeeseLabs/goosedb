@@ -31,7 +31,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
         "32",
     ])
     .unwrap();
-    let Command::Serve(serve_args) = cli.command else {
+    let Some(Command::Serve(serve_args)) = cli.command else {
         panic!("expected Serve command");
     };
     let host = goose_ir::GlobalContext::isolated().build();
@@ -51,7 +51,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
 
     // Reject non-remote --remote-spill-uri and zero --max-concurrent-jobs.
     let bad_spill = parse_cli_from(["goose", "serve", "--remote-spill-uri", "/tmp/local"]).unwrap();
-    let Command::Serve(bad_spill_args) = bad_spill.command else {
+    let Some(Command::Serve(bad_spill_args)) = bad_spill.command else {
         panic!("expected Serve");
     };
     assert!(
@@ -64,7 +64,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
     );
 
     let bad_conc = parse_cli_from(["goose", "serve", "--max-concurrent-jobs", "0"]).unwrap();
-    let Command::Serve(bad_conc_args) = bad_conc.command else {
+    let Some(Command::Serve(bad_conc_args)) = bad_conc.command else {
         panic!("expected Serve");
     };
     assert!(
@@ -84,7 +84,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
         "gs://my-bucket/spill",
     ])
     .unwrap();
-    let Command::Worker(worker_args) = worker_cli.command else {
+    let Some(Command::Worker(worker_args)) = worker_cli.command else {
         panic!("expected Worker");
     };
     let worker_cfg = goose_cli::test_utils::worker::resolve_worker_config(
@@ -100,7 +100,7 @@ fn serve_and_worker_cli_flags_parse_remote_spill_slow_query_and_concurrency() {
 
     let bad_worker =
         parse_cli_from(["goose", "worker", "--remote-spill-uri", "/tmp/local"]).unwrap();
-    let Command::Worker(bad_worker_args) = bad_worker.command else {
+    let Some(Command::Worker(bad_worker_args)) = bad_worker.command else {
         panic!("expected Worker");
     };
     assert!(

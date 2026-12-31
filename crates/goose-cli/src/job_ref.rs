@@ -262,14 +262,14 @@ pub fn resolve(spec: &JobSpec, history: &[RecentJob]) -> exn::Result<RecentJob, 
         })),
         JobSpec::Tag(tag) if tag == LAST => newest(&|_| true).ok_or_else(|| {
             CliError::invalid_arg(
-                "No recent detached job. Submit one with goose sql --detach first.",
+                "No recent detached job. Submit one with goose --detach -c '...' first.",
             )
             .into()
         }),
         JobSpec::Tag(tag) => {
             newest(&|j| j.tag.as_deref() == Some(tag.as_str())).ok_or_else(|| {
                 CliError::invalid_arg(format!(
-                    "No recent detached job tagged '{tag}'. Submit one with goose sql --detach --tag {tag}."
+                    "No recent detached job tagged '{tag}'. Submit one with goose --detach --tag {tag} -c '...'."
                 ))
                 .into()
             })

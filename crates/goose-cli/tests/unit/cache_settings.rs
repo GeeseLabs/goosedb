@@ -34,7 +34,8 @@ fn resolve(
     let context = context.build();
     let _context = context.enter();
     let args = ["goose", "serve"].iter().chain(flags).copied();
-    let api::cli::Command::Serve(args) = api::cli::parse_cli_from(args).unwrap().command else {
+    let Some(api::cli::Command::Serve(args)) = api::cli::parse_cli_from(args).unwrap().command
+    else {
         panic!("expected serve");
     };
     [

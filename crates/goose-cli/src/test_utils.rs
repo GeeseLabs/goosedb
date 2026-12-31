@@ -18,7 +18,8 @@ pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
     pub use crate::cli::ConfigFiles;
-    pub use crate::cli::ExploreTarget;
+    pub use crate::cli::ConnectionArgs;
+    pub use crate::cli::ContextArgs;
     pub use crate::cli::FlockArgs;
     pub use crate::cli::FlockCommand;
     pub use crate::cli::InputFormatArg;
@@ -255,9 +256,7 @@ pub mod stdin_sniff {
     pub use crate::stdin_sniff::STDIN_MAX_BYTES;
     pub use crate::stdin_sniff::STDIN_SNIFF_PREFIX_BYTES;
     pub use crate::stdin_sniff::StdinDataFormat;
-    pub use crate::stdin_sniff::StdinKind;
     pub use crate::stdin_sniff::classify_data_bytes;
-    pub use crate::stdin_sniff::classify_prefix;
     pub use crate::stdin_sniff::effective_stdin_limit;
     pub use crate::stdin_sniff::sql_references_stdin_alias;
 }

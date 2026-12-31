@@ -686,13 +686,13 @@ class PlacementTest(unittest.TestCase):
                                       env=env, cwd=root, text=True, capture_output=True, timeout=20)
 
             query = "SELECT COUNT(*) AS n FROM prod.region"
-            result = cli("sql", "-w", "Goosefile", "--format", "csv", "-c", f"SELECT 21 AS a; {query}; SELECT 22 AS b")
+            result = cli("-w", "Goosefile", "--format", "csv", "-c", f"SELECT 21 AS a; {query}; SELECT 22 AS b")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["a", "21", "n", "5", "b", "22"])
-            refused = cli("sql", "-c", query)
+            refused = cli("-c", query)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("-w", refused.stderr)
-            detached = cli("sql", "-w", "Goosefile", "--detach", "-c", query)
+            detached = cli("-w", "Goosefile", "--detach", "-c", query)
             self.assertEqual(detached.returncode, 0, detached.stderr)
             result = cli("job", "--connect", self.endpoint, "--token", self.token, "result", detached.stdout.strip(), "--format", "csv")
             self.assertEqual(result.returncode, 0, result.stderr)

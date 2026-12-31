@@ -32,7 +32,6 @@ use crate::sql::connection::connection_catalog_names;
 use crate::sql::local::LocalSql;
 use crate::sql::local::is_read_only_sql_verb;
 use crate::sql::spawn_blocking_in_context;
-use crate::tui::TuiStartupMode;
 use crate::tui::ai::ActiveAiChild;
 use crate::tui::ai::active_catalog_from_label;
 use crate::tui::ai::run_configured_ai_cmd;
@@ -634,20 +633,6 @@ pub(crate) fn run_interactive_repl(
     connection_label: &str,
     settings: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
-    run_interactive_repl_with_startup(
-        connection,
-        connection_label,
-        settings,
-        TuiStartupMode::Prompt,
-    )
-}
-
-pub(crate) fn run_interactive_repl_with_startup(
-    connection: Connection,
-    connection_label: &str,
-    settings: repl::ReplSettings,
-    startup: TuiStartupMode,
-) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
     let dumb_term = settings
@@ -656,10 +641,7 @@ pub(crate) fn run_interactive_repl_with_startup(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {
         let mut driver = ConnectionWorkbenchDriver::new(connection, settings.ai_cmd.clone());
-        match startup {
-            TuiStartupMode::Prompt => crate::tui::run(&mut driver, connection_label, settings),
-            mode => crate::tui::run_with_startup(&mut driver, connection_label, settings, mode),
-        }
+        crate::tui::run(&mut driver, connection_label, settings)
     } else {
         let connection = std::cell::RefCell::new(connection);
         let mut interrupt = repl::Interrupt::new()?;

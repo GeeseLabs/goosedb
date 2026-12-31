@@ -14,67 +14,86 @@
 
 use api::cli::*;
 use api::config::ByteSize;
+use clap::CommandFactory as _;
 use goose_cli::test_utils as api;
 
 #[test]
-fn positional_goose_and_local_directory_open_a_warehouse() {
+fn cli_command_tree_passes_clap_debug_assert() {
+    Cli::command().debug_assert();
+}
+
+#[test]
+fn root_command_is_sql_entry_and_bare_positionals_emit_dash_c_hint() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&dir).unwrap();
     let dir_name = dir.to_str().unwrap();
-    let missing = dir.join("new database.goose");
-    let missing = missing.to_str().unwrap();
-    let existing = dir.join("already.goose");
+    let existing = dir.join("already.parquet");
     std::fs::write(&existing, []).unwrap();
     let existing = existing.to_str().unwrap();
-    let parse_sql = |args: &[&str]| {
-        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
-            panic!("Expected SQL command");
-        };
-        sql
-    };
-    let bare_existing = parse_sql(&["goose", existing]);
-    assert!(bare_existing.options.catalog.is_none());
+
+    // Explicit `-d`/`--catalog` + `-c` / `-f` parse directly on the root command.
+    let with_cat = parse_cli_from(["goose", "-d", dir_name, "-c", "SELECT 1"]).unwrap();
+    assert!(with_cat.command.is_none());
     assert_eq!(
-        bare_existing.explore_target,
-        Some(ExploreTarget::File(std::path::PathBuf::from(existing)))
+        with_cat.sql.options.context.catalog.as_deref(),
+        Some(dir_name)
     );
-    let bare_dir = parse_sql(&["goose", dir_name]);
-    assert_eq!(bare_dir.options.catalog.as_deref(), Some(dir_name));
+    assert_eq!(with_cat.sql.command.as_deref(), Some("SELECT 1"));
+
+    let with_file = parse_cli_from(["goose", "--catalog", dir_name, "-f", "setup.sql"]).unwrap();
+    assert!(with_file.command.is_none());
     assert_eq!(
-        bare_dir.explore_target,
-        Some(ExploreTarget::Dir(std::path::PathBuf::from(dir_name)))
+        with_file.sql.options.context.catalog.as_deref(),
+        Some(dir_name)
     );
     assert_eq!(
-        parse_sql(&["goose", missing]).options.catalog.as_deref(),
-        Some(missing)
+        with_file.sql.file.as_deref(),
+        Some(std::path::Path::new("setup.sql"))
     );
-    for location in [missing, existing, dir_name] {
-        let flag = parse_sql(&["goose", location, "-c", "SELECT 1"]);
-        assert_eq!(flag.options.catalog.as_deref(), Some(location));
-        assert_eq!(flag.command.as_deref(), Some("SELECT 1"));
-        let file = parse_sql(&["goose", location, "-f", "setup.sql"]);
-        assert_eq!(file.file.unwrap(), std::path::Path::new("setup.sql"));
-        let positional = parse_sql(&["goose", location, "SELECT 2"]);
-        assert_eq!(positional.sql.as_deref(), Some("SELECT 2"));
-    }
-    let from_first = parse_sql(&["goose", "FROM data.goose"]);
-    assert_eq!(from_first.sql.as_deref(), Some("FROM data.goose"));
-    assert!(from_first.options.catalog.is_none());
-    assert!(from_first.explore_target.is_none());
-    let explicit = parse_sql(&["goose", "sql", "--catalog", missing, "SELECT 3"]);
-    assert_eq!(explicit.options.catalog.as_deref(), Some(missing));
-    assert!(parse_cli_from(["goose", "sql", "--warehouse", missing, "SELECT 3"]).is_err());
-    assert!(parse_cli_from(["goose", "sql", "--database", missing, "SELECT 3"]).is_err());
-    let select = parse_sql(&["goose", "SELECT * FROM app.goose"]);
-    assert_eq!(select.sql.as_deref(), Some("SELECT * FROM app.goose"));
-    assert!(select.options.catalog.is_none());
+
+    // Removed catalog flag aliases remain rejected.
+    assert!(parse_cli_from(["goose", "--warehouse", dir_name, "-c", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "--database", dir_name, "-c", "SELECT 1"]).is_err());
+
+    // Bare positional SQL, file, directory, and `goose sql` fail deterministically with `-c` hints.
+    let sql_pos = parse_cli_from(["goose", "SELECT 1"])
+        .unwrap_err()
+        .to_string();
+    assert!(sql_pos.contains("goose -c \"SELECT 1\""), "{sql_pos}");
+
+    let file_pos = parse_cli_from(["goose", existing]).unwrap_err().to_string();
+    assert!(
+        file_pos.contains(&format!("goose -c \"SELECT * FROM '{existing}'\"")),
+        "{file_pos}"
+    );
+
+    let dir_pos = parse_cli_from(["goose", dir_name]).unwrap_err().to_string();
+    assert!(
+        dir_pos.contains(&format!("goose -d \"{dir_name}\" -c \"SHOW TABLES\"")),
+        "{dir_pos}"
+    );
+
+    let removed_sql = parse_cli_from(["goose", "sql", "-c", "SELECT 1"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        removed_sql.contains("'goose sql' was removed") && removed_sql.contains("goose -c"),
+        "{removed_sql}"
+    );
+
+    // Bare positional after flags also emits the `-c` hint.
+    let after_flag = parse_cli_from(["goose", "--format", "json", "SELECT 1"])
+        .unwrap_err()
+        .to_string();
+    assert!(after_flag.contains("goose -c \"SELECT 1\""), "{after_flag}");
+
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn serve_listen_aliases() {
     for flag in ["--http", "--listen", "--bind"] {
-        let Command::Serve(args) = parse_cli_from(["goose", "serve", flag, "localhost:0"])
+        let Some(Command::Serve(args)) = parse_cli_from(["goose", "serve", flag, "localhost:0"])
             .unwrap()
             .command
         else {
@@ -85,69 +104,41 @@ fn serve_listen_aliases() {
 }
 
 #[test]
-fn positional_sample_warehouses_and_calls_parse() {
-    let warehouse = "sample://tpch?sf=0.01";
-    let call = "CALL sample_query('tpch', 6)";
-    let cli = parse_cli_from(["goose", warehouse, call]).unwrap();
-    let Command::Sql(args) = cli.command else {
-        panic!("Expected SQL command");
-    };
-    assert_eq!(args.options.catalog.as_deref(), Some(warehouse));
-    assert_eq!(args.sql.as_deref(), Some(call));
-
-    for sql in [
-        call,
-        "sample://tpch?sf= 0.01",
-        " sample://tpch",
-        "sample://tpch\t",
-    ] {
-        let cli = parse_cli_from(["goose", sql]).unwrap();
-        let Command::Sql(args) = cli.command else {
-            panic!("Expected SQL command");
-        };
-        assert!(args.options.catalog.is_none(), "{sql:?}");
-        assert_eq!(args.sql.as_deref(), Some(sql));
-    }
-
-    let cli = parse_cli_from(["goose", "serve", "--catalog", warehouse]).unwrap();
-    let Command::Serve(args) = cli.command else {
-        panic!("Expected serve command");
-    };
-    assert_eq!(args.catalog.as_deref(), Some(warehouse));
-    assert!(
-        parse_cli_from(["goose", "serve", warehouse]).is_err(),
-        "positional catalog on `goose serve` should be rejected"
+fn root_sql_options_and_output_path_parse() {
+    let cli = parse_cli_from([
+        "goose",
+        "-d",
+        "sample://tpch?sf=0.01",
+        "-c",
+        "CALL sample_query('tpch', 6)",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    assert!(cli.command.is_none());
+    assert_eq!(
+        cli.sql.options.context.catalog.as_deref(),
+        Some("sample://tpch?sf=0.01")
     );
-}
+    assert_eq!(
+        cli.sql.command.as_deref(),
+        Some("CALL sample_query('tpch', 6)")
+    );
+    assert_eq!(cli.sql.options.format, Some(OutputFormat::Json));
 
-#[test]
-fn positional_sql_and_warehouse_flags_parse() {
-    let cli = parse_cli_from(["goose", "SELECT 1 AS a", "--format", "json"]).unwrap();
-    match cli.command {
-        Command::Sql(args) => {
-            assert_eq!(args.sql.as_deref(), Some("SELECT 1 AS a"));
-            assert!(args.command.is_none());
-            assert_eq!(args.options.format, Some(OutputFormat::Json));
-        }
-        other => panic!("expected Sql command, got {other:?}"),
-    }
-
-    let cli2 = parse_cli_from(["goose", "sql", "SELECT 2"]).unwrap();
-    match cli2.command {
-        Command::Sql(args) => {
-            assert_eq!(args.sql.as_deref(), Some("SELECT 2"));
-        }
-        other => panic!("expected Sql command, got {other:?}"),
-    }
+    let with_out = parse_cli_from(["goose", "-c", "SELECT 1", "-o", "out.parquet"]).unwrap();
+    assert!(with_out.command.is_none());
+    assert_eq!(
+        with_out.sql.output.as_deref(),
+        Some(std::path::Path::new("out.parquet"))
+    );
+    assert!(parse_cli_from(["goose", "--detach", "-o", "out.parquet", "-c", "SELECT 1"]).is_err());
 
     for fmt_flag in ["jsonl", "ndjson"] {
-        let cli_jl = parse_cli_from(["goose", "SELECT 1 AS a", "--format", fmt_flag]).unwrap();
-        match cli_jl.command {
-            Command::Sql(args) => {
-                assert_eq!(args.options.format, Some(OutputFormat::Jsonl));
-            }
-            other => panic!("expected Sql command for --format {fmt_flag}, got {other:?}"),
-        }
+        let cli_jl =
+            parse_cli_from(["goose", "-c", "SELECT 1 AS a", "--format", fmt_flag]).unwrap();
+        assert!(cli_jl.command.is_none());
+        assert_eq!(cli_jl.sql.options.format, Some(OutputFormat::Jsonl));
         assert_eq!(OutputFormat::parse(fmt_flag).unwrap(), OutputFormat::Jsonl);
     }
 
@@ -162,17 +153,21 @@ fn positional_sql_and_warehouse_flags_parse() {
     ])
     .unwrap();
     match serve.command {
-        Command::Serve(args) => {
+        Some(Command::Serve(args)) => {
             assert_eq!(args.catalog.as_deref(), Some("s3://my-bucket/lake"));
             assert!(args.auto_compact);
             assert_eq!(args.scale_out_threshold, Some(ByteSize(64 << 20)));
         }
         other => panic!("expected Serve command, got {other:?}"),
     }
+    assert!(
+        parse_cli_from(["goose", "serve", "sample://tpch?sf=0.01"]).is_err(),
+        "positional catalog on `goose serve` should be rejected"
+    );
 }
 
 #[test]
-fn no_header_flag_and_alias_parse_across_sql_forms() {
+fn header_and_no_header_flags_parse_and_conflict() {
     for args in [
         &[
             "goose",
@@ -190,22 +185,23 @@ fn no_header_flag_and_alias_parse_across_sql_forms() {
             "tsv",
             "--no-headers",
         ][..],
-        &[
-            "goose",
-            "--no-header",
-            "sql",
-            "-f",
-            "script.sql",
-            "--format",
-            "tsv",
-        ][..],
-        &["goose", "--no-headers", "sql", "-c", "SELECT 1"][..],
+        &["goose", "--no-headers", "-c", "SELECT 1"][..],
     ] {
-        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
-            panic!("expected Sql command for {args:?}");
-        };
-        assert!(sql.options.no_header, "{args:?}");
+        let cli = parse_cli_from(args.iter().copied()).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.sql.options.no_header, "{args:?}");
+        assert!(!cli.sql.options.header, "{args:?}");
     }
+    for args in [
+        &["goose", "--header", "-c", "SELECT 1"][..],
+        &["goose", "--headers", "-c", "SELECT 1"][..],
+    ] {
+        let cli = parse_cli_from(args.iter().copied()).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.sql.options.header, "{args:?}");
+        assert!(!cli.sql.options.no_header, "{args:?}");
+    }
+    assert!(parse_cli_from(["goose", "--header", "--no-header", "-c", "SELECT 1"]).is_err());
 }
 
 #[test]
@@ -224,7 +220,7 @@ fn serve_parses_workspace_profile_flag() {
         "300",
     ])
     .unwrap();
-    let Command::Serve(args) = parsed.command else {
+    let Some(Command::Serve(args)) = parsed.command else {
         panic!("expected Serve command");
     };
     assert_eq!(args.workspace.as_deref(), Some("Goosefile.toml"));
@@ -243,7 +239,7 @@ fn serve_parses_workspace_profile_flag() {
         "2m",
     ])
     .unwrap();
-    let Command::Serve(dur_args) = dur.command else {
+    let Some(Command::Serve(dur_args)) = dur.command else {
         panic!("expected Serve command");
     };
     assert_eq!(
@@ -269,7 +265,7 @@ fn serve_parses_workspace_profile_flag() {
         "30s",
     ])
     .unwrap();
-    let Command::Serve(legacy_args) = legacy.command else {
+    let Some(Command::Serve(legacy_args)) = legacy.command else {
         panic!("expected Serve command");
     };
     assert_eq!(
@@ -293,7 +289,7 @@ fn serve_parses_workspace_profile_flag() {
     // Worker accepts canonical --drain-timeout and hidden alias --drain-timeout-secs.
     for flag in ["--drain-timeout", "--drain-timeout-secs"] {
         let parsed = parse_cli_from(["goose", "worker", flag, "45s"]).unwrap();
-        let Command::Worker(w_args) = parsed.command else {
+        let Some(Command::Worker(w_args)) = parsed.command else {
             panic!("expected Worker command");
         };
         assert_eq!(w_args.drain_timeout.map(|d| d.as_secs()), Some(45));
@@ -317,68 +313,62 @@ fn serve_parses_workspace_profile_flag() {
 }
 
 #[test]
-fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
+fn bare_goose_enters_sql_repl_and_removed_flags_and_subcommands_fail() {
     let bare = parse_cli_from(["goose"]).unwrap();
-    let Command::Sql(sql) = bare.command else {
-        panic!("expected bare `goose` to enter Sql REPL");
-    };
-    assert!(sql.sql.is_none() && sql.command.is_none() && sql.file.is_none());
+    assert!(bare.command.is_none());
+    assert!(bare.sql.command.is_none() && bare.sql.file.is_none());
 
-    for args in [
-        &["goose", "--profile", "prod", "-c", "SHOW CATALOGS"][..],
-        &["goose", "sql", "--profile", "prod", "-c", "SHOW CATALOGS"][..],
-        &[
-            "goose",
-            "-w",
-            "Goosefile.toml",
-            "--profile",
-            "prod",
-            "SHOW CATALOGS",
-        ][..],
-    ] {
-        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
-            panic!("expected Sql command for {args:?}");
-        };
-        assert_eq!(sql.options.profile.as_deref(), Some("prod"), "{args:?}");
-        assert!(!sql.perf, "{args:?}");
-    }
-
-    let Command::Sql(perf_sql) = parse_cli_from([
+    let profiled = parse_cli_from([
         "goose",
-        "sql",
+        "-w",
+        "Goosefile.toml",
+        "--profile",
+        "prod",
+        "-c",
+        "SHOW CATALOGS",
+    ])
+    .unwrap();
+    assert!(profiled.command.is_none());
+    assert_eq!(
+        profiled.sql.options.context.profile.as_deref(),
+        Some("prod")
+    );
+    assert!(!profiled.sql.perf);
+
+    let perf_sql = parse_cli_from([
+        "goose",
         "--perf",
         "--perf-out",
         "./trace.json",
+        "-c",
         "SELECT 1",
     ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected Sql command for --perf / --perf-out");
-    };
-    assert!(perf_sql.perf);
+    .unwrap();
+    assert!(perf_sql.command.is_none());
+    assert!(perf_sql.sql.perf);
     assert_eq!(
-        perf_sql.perf_out.as_deref(),
+        perf_sql.sql.perf_out.as_deref(),
         Some(std::path::Path::new("./trace.json"))
     );
-    assert!(
-        parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"]).is_err()
-    );
-    assert!(parse_cli_from(["goose", "sql", "--evidence-out", "dir", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "--perf", "--export", "out.html", "-c", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "--evidence-out", "dir", "-c", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "--agent", "-c", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "--no-agent", "-c", "SELECT 1"]).is_err());
     assert!(parse_cli_from(["goose", "flock", "workers", "--json"]).is_err());
     assert!(parse_cli_from(["goose", "flock", "workers", "--format", "json"]).is_ok());
 
-    // Removed top-level subcommands `perf`, `config`, `convert`, `inspect`, `diff`, `copy` are
-    // rejected.
-    assert!(parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"]).is_err());
-    assert!(parse_cli_from(["goose", "config", "show"]).is_err());
-    assert!(parse_cli_from(["goose", "convert", "a.csv", "b.parquet"]).is_err());
-    assert!(parse_cli_from(["goose", "inspect", "a.csv"]).is_err());
-    assert!(parse_cli_from(["goose", "diff", "a.csv", "b.csv"]).is_err());
-    assert!(parse_cli_from(["goose", "copy", "a.csv", "b.parquet"]).is_err());
+    // Removed top-level subcommands fail deterministically.
+    for removed in [
+        "sql", "perf", "config", "convert", "inspect", "diff", "copy",
+    ] {
+        assert!(
+            parse_cli_from(["goose", removed]).is_err(),
+            "removed subcommand `{removed}` should be rejected"
+        );
+    }
 
     // `goose job result` absorbs preview (`--limit`/`--offset`) and fetch (`-o <path>`).
-    let Command::Job(job_res) = parse_cli_from([
+    let Some(Command::Job(job_res)) = parse_cli_from([
         "goose",
         "job",
         "result",
@@ -429,7 +419,7 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         &["goose", "flock", "workers", "-C", "http://127.0.0.1:8080"][..],
         &["goose", "flock", "reload", "-C", "http://127.0.0.1:8080"][..],
         &["goose", "job", "ls", "-C", "http://127.0.0.1:8080"][..],
-        &["goose", "-C", "http://127.0.0.1:8080", "SELECT 1"][..],
+        &["goose", "-C", "http://127.0.0.1:8080", "-c", "SELECT 1"][..],
     ] {
         assert!(parse_cli_from(argv.iter().copied()).is_ok(), "{argv:?}");
     }
@@ -442,39 +432,35 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         assert!(parse_cli_from(argv.iter().copied()).is_err(), "{argv:?}");
     }
 
-    // Orthogonal 6-format model + `-x`/`--expanded` + `--ascii` + `--agent`.
+    // Orthogonal 6-format model + `-x`/`--expanded` + `--ascii`.
     for ok_fmt in [
         "table", "markdown", "md", "csv", "tsv", "json", "jsonl", "ndjson",
     ] {
         assert!(
-            parse_cli_from(["goose", "sql", "--format", ok_fmt, "SELECT 1"]).is_ok(),
+            parse_cli_from(["goose", "--format", ok_fmt, "-c", "SELECT 1"]).is_ok(),
             "format `{ok_fmt}` should parse"
         );
     }
     for removed_fmt in ["box", "line", "expanded", "vertical", "agent"] {
         assert!(
-            parse_cli_from(["goose", "sql", "--format", removed_fmt, "SELECT 1"]).is_err(),
+            parse_cli_from(["goose", "--format", removed_fmt, "-c", "SELECT 1"]).is_err(),
             "removed format `{removed_fmt}` should be rejected"
         );
     }
-    let Command::Sql(expanded_sql) = parse_cli_from([
-        "goose", "-x", "--ascii", "--agent", "--format", "jsonl", "SELECT 1",
+    let expanded_sql = parse_cli_from([
+        "goose", "-x", "--ascii", "--format", "jsonl", "-c", "SELECT 1",
     ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected Sql");
-    };
-    assert!(expanded_sql.options.expanded);
-    assert!(expanded_sql.options.ascii);
-    assert!(expanded_sql.options.agent);
-    assert_eq!(expanded_sql.options.format, Some(OutputFormat::Jsonl));
+    .unwrap();
+    assert!(expanded_sql.command.is_none());
+    assert!(expanded_sql.sql.options.expanded);
+    assert!(expanded_sql.sql.options.ascii);
+    assert_eq!(expanded_sql.sql.options.format, Some(OutputFormat::Jsonl));
 }
 
 #[test]
-fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rotation() {
+fn cli_unifies_catalog_workspace_shuffle_aliases_flock_ops_and_global_config() {
     // 1. `goose serve --catalog` / `-d` works; positional catalog is rejected.
-    let Command::Serve(serve_cat) =
+    let Some(Command::Serve(serve_cat)) =
         parse_cli_from(["goose", "serve", "--catalog", "s3://bucket/wh"])
             .unwrap()
             .command
@@ -495,7 +481,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         ("object_store", api::cli::ShuffleModeArg::ObjectStore),
         ("auto", api::cli::ShuffleModeArg::Auto),
     ] {
-        let Command::Serve(args) = parse_cli_from(["goose", "serve", "--shuffle-mode", raw])
+        let Some(Command::Serve(args)) = parse_cli_from(["goose", "serve", "--shuffle-mode", raw])
             .unwrap()
             .command
         else {
@@ -505,7 +491,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
     }
 
     // 3. `goose ui` accepts `--catalog` and `-w`/`--workspace`.
-    let Command::Ui(ui_args) = parse_cli_from([
+    let Some(Command::Ui(ui_args)) = parse_cli_from([
         "goose",
         "ui",
         "--catalog",
@@ -537,13 +523,13 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         ])
         .unwrap()
         .command,
-        Command::Workspace(_)
+        Some(Command::Workspace(_))
     ));
     assert!(matches!(
         parse_cli_from(["goose", "workspace", "check", "--schema"])
             .unwrap()
             .command,
-        Command::Workspace(_)
+        Some(Command::Workspace(_))
     ));
     for removed_ws in ["plan", "save", "schema", "diff", "reload"] {
         assert!(
@@ -553,7 +539,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
     }
 
     // 5. Top-level `--perf-out` parses `-w <URI>` and `--memory-limit <ByteSize>`.
-    let Command::Sql(perf_out_sql) = parse_cli_from([
+    let perf_out_sql = parse_cli_from([
         "goose",
         "-w",
         "s3://bucket/Goosefile.toml",
@@ -561,15 +547,13 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         "512MiB",
         "--perf-out",
         "./trace.json",
+        "-c",
         "SELECT 1",
     ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected Sql");
-    };
+    .unwrap();
+    assert!(perf_out_sql.command.is_none());
     assert_eq!(
-        perf_out_sql.perf_out.as_deref(),
+        perf_out_sql.sql.perf_out.as_deref(),
         Some(std::path::Path::new("./trace.json"))
     );
     assert!(
@@ -579,6 +563,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
             "not-a-size",
             "--perf-out",
             "./trace.json",
+            "-c",
             "SELECT 1",
         ])
         .is_err()
@@ -597,7 +582,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
             "removed local flock subcommand should fail: {removed_flock:?}"
         );
     }
-    let Command::Flock(flock_status) = parse_cli_from([
+    let Some(Command::Flock(flock_status)) = parse_cli_from([
         "goose",
         "flock",
         "status",
@@ -618,89 +603,37 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         }
     ));
 
-    // 7. Pre-subcommand global flag rotation preserves `-w`, `--format`, `--timing`, and two-token
-    //    `job <subcommand>` invocations.
-    let Command::Sql(rot_sql) = parse_cli_from([
+    // 7. Global `--config` / `--no-config` work on root and every subcommand.
+    let cfg_serve = parse_cli_from(["goose", "--config", "custom.toml", "serve"]).unwrap();
+    assert_eq!(
+        cfg_serve.files.config.as_deref(),
+        Some(std::path::Path::new("custom.toml"))
+    );
+    assert!(matches!(cfg_serve.command, Some(Command::Serve(_))));
+
+    let cfg_job = parse_cli_from([
         "goose",
-        "-w",
-        "Goosefile.toml",
-        "--format",
-        "json",
-        "--timing",
-        "sql",
-        "SELECT 1",
-    ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected rotated Sql");
-    };
-    assert_eq!(rot_sql.options.workspace.as_deref(), Some("Goosefile.toml"));
-    assert_eq!(rot_sql.options.format, Some(api::cli::OutputFormat::Json));
-    assert!(rot_sql.options.timing);
-    assert_eq!(rot_sql.sql.as_deref(), Some("SELECT 1"));
-
-    let Command::Serve(rot_serve) = parse_cli_from(["goose", "-w", "Goosefile.toml", "serve"])
-        .unwrap()
-        .command
-    else {
-        panic!("expected rotated Serve");
-    };
-    assert_eq!(rot_serve.workspace.as_deref(), Some("Goosefile.toml"));
-
-    let Command::Ui(rot_ui) = parse_cli_from(["goose", "-w", "Goosefile.toml", "ui"])
-        .unwrap()
-        .command
-    else {
-        panic!("expected rotated Ui");
-    };
-    assert_eq!(rot_ui.workspace.as_deref(), Some("Goosefile.toml"));
-
-    let Command::Job(rot_job_res) = parse_cli_from([
-        "goose", "--format", "json", "job", "result", "@last", "--limit", "10", "--offset", "2",
-    ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected rotated Job Result");
-    };
-    let api::cli::JobCommand::Result {
-        reference,
-        format,
-        limit,
-        offset,
-        ..
-    } = rot_job_res.operation
-    else {
-        panic!("expected JobCommand::Result");
-    };
-    assert_eq!(reference, "@last");
-    assert_eq!(format, Some(api::cli::OutputFormat::Json));
-    assert_eq!(limit, Some(10));
-    assert_eq!(offset, Some(2));
-
-    let Command::Job(rot_job_out) = parse_cli_from([
-        "goose",
-        "-C",
-        "http://127.0.0.1:8080",
+        "--no-config",
         "job",
         "result",
         "@last",
+        "-C",
+        "http://127.0.0.1:8080",
         "-o",
         "/tmp/out.goose",
     ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected rotated Job Result with -o");
+    .unwrap();
+    assert!(cfg_job.files.no_config);
+    let Some(Command::Job(job_out)) = cfg_job.command else {
+        panic!("expected Job");
     };
     assert_eq!(
-        rot_job_out.remote.connect.as_deref(),
+        job_out.remote.connect.as_deref(),
         Some("http://127.0.0.1:8080")
     );
     let api::cli::JobCommand::Result {
         reference, output, ..
-    } = rot_job_out.operation
+    } = job_out.operation
     else {
         panic!("expected JobCommand::Result");
     };
@@ -712,26 +645,8 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
 }
 
 #[test]
-fn tag_option_value_with_goose_suffix_is_not_promoted_to_catalog() {
-    for args in [
-        &["goose", "sql", "--detach", "--tag", "foo.goose", "SELECT 1"][..],
-        &["goose", "--detach", "--tag", "foo.goose", "SELECT 1"][..],
-        &["goose", "--detach", "--tag=foo.goose", "SELECT 1"][..],
-        &["goose", "--tag", "foo.goose", "sql", "--detach", "SELECT 1"][..],
-    ] {
-        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
-            panic!("expected Sql command for {args:?}");
-        };
-        assert!(sql.detach, "{args:?}");
-        assert_eq!(sql.tag.as_deref(), Some("foo.goose"), "{args:?}");
-        assert!(sql.options.catalog.is_none(), "{args:?}");
-        assert_eq!(sql.sql.as_deref(), Some("SELECT 1"), "{args:?}");
-    }
-}
-
-#[test]
-fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
-    // 1. Mistyped subcommands surface clap's spelling suggestion rather than running as SQL.
+fn typo_suggestions_and_flock_drain_parse() {
+    // 1. Mistyped subcommands surface clap's spelling suggestion.
     for (argv, expected) in [
         (&["goose", "serv"][..], "'serve'"),
         (&["goose", "flok", "status"][..], "'flock'"),
@@ -746,50 +661,8 @@ fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
         );
     }
 
-    // 2. New (not-yet-existing) warehouse directory shorthands promote to `--catalog` when SQL is
-    //    provided via a second positional, `-c`, or `-f`.
-    for (argv, expected_sql, expected_cmd, expected_file) in [
-        (
-            &["goose", "./brand_new_warehouse", "SELECT 1"][..],
-            Some("SELECT 1"),
-            None,
-            None,
-        ),
-        (
-            &["goose", "sql", "./brand_new_warehouse", "-c", "SELECT 1"][..],
-            None,
-            Some("SELECT 1"),
-            None,
-        ),
-        (
-            &["goose", "sql", "./brand_new_warehouse", "-f", "init.sql"][..],
-            None,
-            None,
-            Some("init.sql"),
-        ),
-    ] {
-        let Command::Sql(sql) = parse_cli_from(argv.iter().copied()).unwrap().command else {
-            panic!("expected Sql for {argv:?}");
-        };
-        assert_eq!(
-            sql.options.catalog.as_deref(),
-            Some("./brand_new_warehouse"),
-            "{argv:?}"
-        );
-        assert_eq!(sql.sql.as_deref(), expected_sql, "{argv:?}");
-        assert_eq!(sql.command.as_deref(), expected_cmd, "{argv:?}");
-        assert_eq!(
-            sql.file.as_deref(),
-            expected_file.map(std::path::Path::new),
-            "{argv:?}"
-        );
-    }
-
-    // Two SQL statements in a row must NOT treat the first as a warehouse directory.
-    assert!(parse_cli_from(["goose", "SELECT 1", "SELECT 2"]).is_err());
-
-    // 3. `goose flock drain` parses `--wait` and `--timeout`.
-    let Command::Flock(flock_drain) = parse_cli_from([
+    // 2. `goose flock drain` parses `--wait` and `--timeout`.
+    let Some(Command::Flock(flock_drain)) = parse_cli_from([
         "goose",
         "flock",
         "drain",
@@ -824,49 +697,12 @@ fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
         other => panic!("expected FlockCommand::Drain, got {other:?}"),
     }
 
-    // 4. Every value-taking flag on `goose sql` must be recognized by shorthand rewriting so its
-    //    argument value (even if named like `x.goose`) is never promoted to `--catalog`.
-    use clap::CommandFactory as _;
-    let cmd = Cli::command();
-    let sql_cmd = cmd.find_subcommand("sql").expect("sql subcommand");
-    for arg in sql_cmd.get_arguments() {
-        if arg.is_positional() || !arg.get_action().takes_values() {
-            continue;
-        }
-        let Some(long) = arg.get_long() else {
-            continue;
-        };
-        if long == "catalog" {
-            continue;
-        }
-        let flag = format!("--{long}");
-        let sample = match long {
-            "format" => "json",
-            "input-format" => "csv",
-            "log-level" => "info",
-            "log-format" => "text",
-            "max-rows" | "threads" => "4",
-            "memory-limit" | "cache-disk" | "cache-memory" => "64MiB",
-            "write-origin" => "adhoc",
-            "input" => "a=foo.goose",
-            "param" => "p=foo.goose",
-            _ => "foo.goose",
-        };
-        let mut argv = vec!["goose", "sql", &flag, sample];
-        if long == "tag" {
-            argv.push("--detach");
-        }
-        if !matches!(long, "command" | "file") {
-            argv.push("SELECT 1");
-        }
-        let parsed = parse_cli_from(argv.iter().copied())
-            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
-        let Command::Sql(sql) = parsed.command else {
-            panic!("expected Sql for {argv:?}");
-        };
-        assert!(
-            sql.options.catalog.is_none(),
-            "value of {flag} was mistakenly promoted to --catalog"
-        );
-    }
+    // 3. `--tag foo.goose` with `--detach` keeps catalog unset.
+    let tagged =
+        parse_cli_from(["goose", "--detach", "--tag", "foo.goose", "-c", "SELECT 1"]).unwrap();
+    assert!(tagged.command.is_none());
+    assert!(tagged.sql.detach);
+    assert_eq!(tagged.sql.tag.as_deref(), Some("foo.goose"));
+    assert!(tagged.sql.options.context.catalog.is_none());
+    assert_eq!(tagged.sql.command.as_deref(), Some("SELECT 1"));
 }

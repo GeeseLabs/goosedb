@@ -47,9 +47,11 @@ fn validate_worker_id_arg(id: &str) -> exn::Result<&str, CliError> {
 fn resolve_flock_remote(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &FlockArgs,
+    files: &crate::cli::ConfigFiles,
     console: ConsoleLog,
 ) -> exn::Result<Remote, CliError> {
-    let target = resolve_coordinator_target_with_console(ctx, &args.remote, console)?.ok_or_else(
+    let remote = args.remote.to_connection_args();
+    let target = resolve_coordinator_target_with_console(ctx, &remote, files, console)?.ok_or_else(
         || {
             CliError::invalid_arg(
                 "Flock commands require a coordinator target. Pass --connect (-C) <URL_OR_NAME> or configure [client].connect.",
@@ -87,9 +89,10 @@ fn format_worker_version(engine_version: Option<&str>, git_sha: Option<&str>) ->
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: FlockArgs,
+    files: &crate::cli::ConfigFiles,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    let remote = resolve_flock_remote(ctx, &args, console)?;
+    let remote = resolve_flock_remote(ctx, &args, files, console)?;
     match args.command {
         FlockCommand::Status { format } => run_status(&remote, format).await,
         FlockCommand::Workers { format } => run_workers(ctx, &remote, format).await,

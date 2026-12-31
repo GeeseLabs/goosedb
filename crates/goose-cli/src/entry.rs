@@ -153,13 +153,16 @@ pub fn main() {
         Err(e) => e.exit(),
     };
 
-    let is_daemon = matches!(&cli.command, Command::Serve(_) | Command::Worker(_));
+    let is_daemon = matches!(
+        cli.command.as_ref(),
+        Some(Command::Serve(_) | Command::Worker(_))
+    );
 
     let log_json = cli.log_format.or_else(|| {
         ctx.non_empty_env("GOOSE_LOG_FORMAT")
             .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
     }) == Some(cli::LogFormatArg::Json);
-    let json_errors = cli::json_error_mode(&ctx, &cli.command, log_json);
+    let json_errors = cli::json_error_mode(&ctx, &cli, log_json);
 
     let console = match execution_log::install(&ctx, cli.log_level, cli.log_format, is_daemon) {
         Ok(console) => console,
@@ -169,10 +172,10 @@ pub fn main() {
         }
     };
 
-    if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(&ctx, args, json_errors));
+    if let Some(Command::Workspace(args)) = &cli.command {
+        std::process::exit(workspace_tools::run(&ctx, args, &cli.files, json_errors));
     }
-    if let Command::Completions(args) = cli.command {
+    if let Some(Command::Completions(args)) = cli.command {
         match completions::run(args) {
             Ok(()) => return,
             Err(e) if e.is_broken_pipe() => return,
@@ -183,7 +186,7 @@ pub fn main() {
         }
     }
     #[cfg(unix)]
-    if is_daemon || matches!(cli.command, Command::Ui(_)) {
+    if is_daemon || matches!(cli.command.as_ref(), Some(Command::Ui(_))) {
         raise_file_limit(&ctx);
     }
     let control_threads = ctx.available_parallelism().clamp(1, 8);
@@ -193,18 +196,23 @@ pub fn main() {
         .build()
         .expect("Failed to create Tokio runtime");
 
+    let files = cli.files;
     let exit_code = rt.block_on(async {
         let res: exn::Result<i32, crate::error::CliError> = match cli.command {
-            Command::Workspace(_) | Command::Completions(_) => {
+            None => sql::run(&ctx, *cli.sql, &files).await.map(|()| 0),
+            Some(Command::Workspace(_) | Command::Completions(_)) => {
                 unreachable!("handled before runtime startup")
             }
-            Command::Mcp(args) => crate::mcp::run(&ctx, args).await.map(|()| 0),
-            Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
-            Command::Flock(args) => flock::run(&ctx, args, console).await.map(|()| 0),
-            Command::Sql(args) => sql::run(&ctx, *args).await.map(|()| 0),
-            Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
-            Command::Serve(args) => serve::run(&ctx, *args, console).await.map(|()| 0),
-            Command::Worker(args) => worker::run(&ctx, *args, console).await.map(|()| 0),
+            Some(Command::Mcp(args)) => crate::mcp::run(&ctx, args, &files).await.map(|()| 0),
+            Some(Command::Job(args)) => job::run(&ctx, args, &files).await.map(|()| 0),
+            Some(Command::Flock(args)) => flock::run(&ctx, args, &files, console).await.map(|()| 0),
+            Some(Command::Ui(args)) => ui::run(&ctx, *args, &files, console).await.map(|()| 0),
+            Some(Command::Serve(args)) => {
+                serve::run(&ctx, *args, &files, console).await.map(|()| 0)
+            }
+            Some(Command::Worker(args)) => {
+                worker::run(&ctx, *args, &files, console).await.map(|()| 0)
+            }
         };
         match res {
             Ok(code) => code,

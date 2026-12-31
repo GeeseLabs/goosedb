@@ -89,7 +89,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match daemon.command {
-        api::cli::Command::Worker(args) => {
+        Some(api::cli::Command::Worker(args)) => {
             assert_eq!(args.join.as_deref(), Some("http://127.0.0.1:8080"));
             assert_eq!(args.id.as_deref(), Some("w1"));
             assert_eq!(args.threads, Some(4));
@@ -110,17 +110,17 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
         );
     }
 
-    // `goose flock workers` & alias `ls`, including global flags before subcommand.
+    // `goose flock workers` & alias `ls`, including global logging flags before subcommand.
     let list = api::cli::parse_cli_from([
         "goose",
         "--log-level",
         "info",
         "--log-format",
         "json",
-        "--connect",
-        "http://127.0.0.1:8080",
         "flock",
         "workers",
+        "--connect",
+        "http://127.0.0.1:8080",
         "--format",
         "json",
     ])
@@ -128,7 +128,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     assert_eq!(list.log_level, Some(api::cli::LogLevelArg::Info));
     assert_eq!(list.log_format, Some(api::cli::LogFormatArg::Json));
     match list.command {
-        api::cli::Command::Flock(args) => {
+        Some(api::cli::Command::Flock(args)) => {
             assert_eq!(
                 args.remote.connect.as_deref(),
                 Some("http://127.0.0.1:8080")
@@ -155,7 +155,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match status.command {
-        api::cli::Command::Flock(args) => {
+        Some(api::cli::Command::Flock(args)) => {
             assert_eq!(
                 args.remote.connect.as_deref(),
                 Some("http://127.0.0.1:8080")
@@ -186,7 +186,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match drain.command {
-        api::cli::Command::Flock(args) => match args.command {
+        Some(api::cli::Command::Flock(args)) => match args.command {
             api::cli::FlockCommand::Drain {
                 id,
                 wait,
@@ -214,7 +214,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match undrain.command {
-        api::cli::Command::Flock(args) => match args.command {
+        Some(api::cli::Command::Flock(args)) => match args.command {
             api::cli::FlockCommand::Undrain { id, format } => {
                 assert_eq!(id, "node-1");
                 assert_eq!(format, api::cli::TableJsonFormat::Table);
@@ -236,7 +236,7 @@ fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match reload.command {
-        api::cli::Command::Flock(args) => {
+        Some(api::cli::Command::Flock(args)) => {
             assert!(matches!(
                 args.command,
                 api::cli::FlockCommand::Reload {
@@ -304,7 +304,7 @@ fn standalone_worker_defaults_to_confined_empty_local_roots() {
     let host = goose_ir::GlobalContext::isolated().build();
     let parsed =
         api::cli::parse_cli_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
-    let api::cli::Command::Worker(args) = parsed.command else {
+    let Some(api::cli::Command::Worker(args)) = parsed.command else {
         panic!("expected Worker command");
     };
     let resolved = api::worker::resolve_worker_config(&host, &args, &Default::default()).unwrap();

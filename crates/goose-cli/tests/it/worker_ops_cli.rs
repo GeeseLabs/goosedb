@@ -467,7 +467,6 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let sql_ok = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "sql",
             "--no-config",
             "--connect",
             &coord_url,

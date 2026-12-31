@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Argument definitions for `sql` and `ui` commands plus agent-mode detection.
+//! Argument definitions for root SQL execution and `ui` commands.
 
 use std::path::PathBuf;
 
 use clap::Args;
 use clap::ValueEnum;
 
+use crate::cli::Cli;
 use crate::cli::Command;
 use crate::cli::ConfigFiles;
 use crate::cli::ConnectionArgs;
+use crate::cli::ContextArgs;
 use crate::cli::ExecutionArgs;
 use crate::cli::FlockArgs;
 use crate::cli::FlockCommand;
@@ -30,14 +32,6 @@ use crate::cli::ObjectCacheArgs;
 use crate::cli::OutputFormat;
 use crate::cli::TableJsonFormat;
 use crate::config::ByteSize;
-use crate::error::CliError;
-
-/// Target opened directly via bare `goose <file>` or `goose <dir>` shorthand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExploreTarget {
-    File(PathBuf),
-    Dir(PathBuf),
-}
 
 /// Explicit input format override for piped stdin (`--input-format`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -54,39 +48,18 @@ pub enum InputFormatArg {
     Goose,
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, PartialEq, Eq)]
 pub struct SqlOptions {
     #[command(flatten)]
     pub remote: ConnectionArgs,
-    /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
-    #[arg(
-        help_heading = "Workspace & Data",
-        short = 'w',
-        long,
-        value_name = "FILE"
-    )]
-    pub workspace: Option<String>,
-    /// Disable automatic Goosefile discovery.
-    #[arg(help_heading = "Workspace & Data", long)]
-    pub no_workspace: bool,
-    /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
-    #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
-    pub profile: Option<String>,
-
-    /// Use a local warehouse directory, `:memory:`, or remote catalog URI (env: GOOSE_CATALOG)
-    #[arg(
-        help_heading = "Workspace & Data",
-        long,
-        conflicts_with = "connect",
-        value_name = "NAME_OR_PATH"
-    )]
-    pub catalog: Option<String>,
-
+    #[command(flatten)]
+    pub context: ContextArgs,
     #[command(flatten)]
     pub common: ExecutionArgs,
     #[command(flatten)]
     pub cache: ObjectCacheArgs,
-    /// Output format: table (box on TTY, ASCII otherwise), markdown, csv, tsv, json, or jsonl
+    /// Output format: table, markdown, csv, tsv, json, or jsonl (defaults to table on TTY,
+    /// headerless TSV when piped)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub format: Option<OutputFormat>,
     /// Display each row as a vertical key/value card (expanded view)
@@ -95,22 +68,23 @@ pub struct SqlOptions {
     /// Render plain ASCII borders instead of Unicode box borders for `--format table`
     #[arg(help_heading = "Execution & Output", long)]
     pub ascii: bool,
+    /// Include column headers in delimited output (useful when stdout is piped)
+    #[arg(
+        help_heading = "Execution & Output",
+        long,
+        visible_alias = "headers",
+        conflicts_with = "no_header"
+    )]
+    pub header: bool,
     /// Omit column headers in tabular/delimited output (table, markdown, csv, tsv)
     #[arg(
         help_heading = "Execution & Output",
         long,
-        visible_alias = "no-headers"
+        visible_alias = "no-headers",
+        conflicts_with = "header"
     )]
     pub no_header: bool,
-    /// Enable agent mode: defaults output to compact typed-header Markdown, emits structured JSON
-    /// errors and stderr cost summary, and composes with explicit --format (env: GOOSE_AGENT_MODE)
-    #[arg(help_heading = "Execution & Output", long, conflicts_with = "no_agent")]
-    pub agent: bool,
-    /// Disable agent mode even when coding-agent environment variables are set
-    #[arg(help_heading = "Execution & Output", long, conflicts_with = "agent")]
-    pub no_agent: bool,
-    /// Maximum rows to display (0 for unlimited; defaults to 50 in agent mode, 40 in interactive
-    /// REPL)
+    /// Maximum rows to display (0 for unlimited; defaults to 40 in interactive REPL)
     #[arg(help_heading = "Execution & Output", long, value_name = "N")]
     pub max_rows: Option<usize>,
     /// Write one elapsed time per completed query to stderr.
@@ -121,81 +95,13 @@ pub struct SqlOptions {
     pub no_timing: bool,
 }
 
-/// Environment variables set by common coding agents that activate agent mode automatically
-/// in non-interactive CLI invocations unless explicitly overridden.
-const AGENT_ENV_VARS: &[&str] = &[
-    "AI_AGENT",
-    "CLAUDECODE",
-    "CLAUDE_CODE",
-    "CODEX_CI",
-    "CODEX_SANDBOX",
-    "CURSOR_AGENT",
-    "ANTIGRAVITY_AGENT",
-    "WINDSURF_AGENT",
-    "OPENCODE",
-    "AIDER",
-];
-
-fn is_falsy_env(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
-
-/// Returns the first active coding-agent environment variable name, if any.
-fn detect_agent_env(ctx: &goose_ir::GlobalContext) -> Option<&'static str> {
-    AGENT_ENV_VARS.iter().copied().find(|&key| {
-        ctx.non_empty_env(key)
-            .is_some_and(|value| !is_falsy_env(&value))
-    })
-}
-
-/// Resolves whether agent mode is enabled and describes the winning configuration source.
-pub(crate) fn resolve_agent_mode(
-    ctx: &goose_ir::GlobalContext,
-    agent: bool,
-    no_agent: bool,
-    interactive: bool,
-) -> exn::Result<(bool, String), CliError> {
-    if no_agent {
-        return Ok((false, "command line".to_owned()));
-    }
-    if agent {
-        return Ok((true, "command line".to_owned()));
-    }
-    if let Some(enabled) = crate::config::parse_bool_env(
-        ctx,
-        "GOOSE_AGENT_MODE",
-        true,
-        "GOOSE_AGENT_MODE expects true, false, 1 or 0",
-    )? {
-        return Ok((enabled, "environment".to_owned()));
-    }
-    if !interactive && let Some(var) = detect_agent_env(ctx) {
-        return Ok((true, format!("environment ({var})")));
-    }
-    Ok((false, "default".to_owned()))
-}
-
-/// Whether an enabled agent mode was requested explicitly (`--agent` or `GOOSE_AGENT_MODE`)
-/// rather than inferred from a coding-agent environment variable.
-pub(crate) fn agent_mode_is_explicit(enabled: bool, source: &str) -> bool {
-    enabled && !source.starts_with("environment (")
-}
-
 /// Decides whether errors use the single-line JSON envelope.
 ///
-/// `--log-format json`, a JSON output format (`--format json`, `GOOSE_FORMAT=json` or
-/// `[client].format = "json"`) and an explicit agent mode (`--agent` or `GOOSE_AGENT_MODE`)
-/// select JSON; all other invocations render human errors on stderr even when non-TTY or
-/// when ambient coding-agent environment variables are present.
-pub(crate) fn decide_json_errors(
-    explicit_agent: bool,
-    configured_format: Option<OutputFormat>,
-    log_json: bool,
-) -> bool {
-    log_json || explicit_agent || matches!(configured_format, Some(OutputFormat::Json))
+/// Only explicit `--log-format json` or an explicit JSON output format (`--format json`,
+/// `GOOSE_FORMAT=json`, or `[client].format = "json"`) selects JSON errors; all other invocations
+/// render human-readable errors on stderr.
+pub(crate) fn decide_json_errors(configured_format: Option<OutputFormat>, log_json: bool) -> bool {
+    log_json || matches!(configured_format, Some(OutputFormat::Json))
 }
 
 /// Resolves the configured output format without defaults: `--format`, then `GOOSE_FORMAT`,
@@ -203,6 +109,7 @@ pub(crate) fn decide_json_errors(
 fn configured_output_format(
     ctx: &goose_ir::GlobalContext,
     opts: &SqlOptions,
+    files: &ConfigFiles,
 ) -> Option<OutputFormat> {
     opts.format
         .or_else(|| {
@@ -210,7 +117,7 @@ fn configured_output_format(
                 .and_then(|f| OutputFormat::parse(&f).ok())
         })
         .or_else(|| {
-            crate::config::layers::Settings::load_in(ctx, &opts.remote.files, false)
+            crate::config::layers::Settings::load_in(ctx, files, false)
                 .ok()?
                 .file
                 .client
@@ -219,41 +126,14 @@ fn configured_output_format(
 }
 
 /// Best-effort check for whether top-level error reporting should emit structured JSON.
-pub(crate) fn json_error_mode(
-    ctx: &goose_ir::GlobalContext,
-    command: &Command,
-    log_json: bool,
-) -> bool {
-    use std::io::IsTerminal;
-
-    let explicit_env_agent = crate::config::parse_bool_env(
-        ctx,
-        "GOOSE_AGENT_MODE",
-        true,
-        "GOOSE_AGENT_MODE expects true, false, 1 or 0",
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-
-    match command {
-        Command::Sql(args) => {
-            let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
-            let interactive =
-                !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let (agent_mode, source) =
-                resolve_agent_mode(ctx, args.options.agent, args.options.no_agent, interactive)
-                    .unwrap_or((args.options.agent, "command line".to_owned()));
-            decide_json_errors(
-                agent_mode_is_explicit(agent_mode, &source),
-                configured_output_format(ctx, &args.options),
-                log_json,
-            )
-        }
-        Command::Job(args) => {
+pub(crate) fn json_error_mode(ctx: &goose_ir::GlobalContext, cli: &Cli, log_json: bool) -> bool {
+    match &cli.command {
+        None => decide_json_errors(
+            configured_output_format(ctx, &cli.sql.options, &cli.files),
+            log_json,
+        ),
+        Some(Command::Job(args)) => {
             log_json
-                || args.agent
-                || (explicit_env_agent && !args.no_agent)
                 || matches!(
                     &args.operation,
                     JobCommand::Ls {
@@ -267,9 +147,8 @@ pub(crate) fn json_error_mode(
                     }
                 )
         }
-        Command::Flock(FlockArgs { command, .. }) => {
+        Some(Command::Flock(FlockArgs { command, .. })) => {
             log_json
-                || explicit_env_agent
                 || matches!(
                     command,
                     FlockCommand::Status {
@@ -287,7 +166,7 @@ pub(crate) fn json_error_mode(
                     }
                 )
         }
-        _ => log_json || explicit_env_agent,
+        Some(_) => log_json,
     }
 }
 
@@ -338,11 +217,11 @@ impl WriteOriginArg {
     }
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, PartialEq, Eq)]
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["explain", "perf", "perf_out", "timing"])]
+    #[arg(long, conflicts_with_all = ["explain", "perf", "perf_out", "timing", "output"])]
     pub detach: bool,
     /// Remember a detached job under this name for `@NAME`
     #[arg(long, requires = "detach", value_name = "NAME")]
@@ -377,14 +256,6 @@ pub struct SqlArgs {
     /// job instead of running the statement again. Requires --connect.
     #[arg(long, value_name = "KEY", help_heading = "Connection")]
     pub idempotency_key: Option<String>,
-    #[arg(skip)]
-    pub bare_invocation: bool,
-    #[arg(skip)]
-    pub shorthand_directory: bool,
-    #[arg(skip)]
-    pub shorthand_file: Option<PathBuf>,
-    #[arg(skip)]
-    pub explore_target: Option<ExploreTarget>,
     /// Input format for piped stdin (auto-detected by default)
     #[arg(
         long = "input-format",
@@ -408,22 +279,33 @@ pub struct SqlArgs {
         value_name = "PATH"
     )]
     pub perf_out: Option<PathBuf>,
+    /// Write query output to a local file (.parquet, .goose, .csv, .tsv, .json, .jsonl, .md)
+    #[arg(
+        help_heading = "Execution & Output",
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "detach"
+    )]
+    pub output: Option<PathBuf>,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",
         short = 'c',
         long = "command",
         value_name = "SQL",
-        conflicts_with = "sql",
         allow_hyphen_values = true
     )]
     pub command: Option<String>,
     /// Execute statements from a SQL script and exit
-    #[arg(help_heading = "Execution & Output", short = 'f', long = "file", value_name = "PATH", conflicts_with_all = ["command", "sql"])]
+    #[arg(
+        help_heading = "Execution & Output",
+        short = 'f',
+        long = "file",
+        value_name = "PATH",
+        conflicts_with = "command"
+    )]
     pub file: Option<PathBuf>,
-    /// Positional SQL statement to execute non-interactively (alternative to -c/--command)
-    #[arg(value_name = "SQL", conflicts_with = "command")]
-    pub sql: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -477,8 +359,6 @@ pub struct UiArgs {
         hide_short_help = true
     )]
     pub scratch_dir: Option<PathBuf>,
-    #[command(flatten)]
-    pub files: ConfigFiles,
 }
 
 impl std::fmt::Debug for SqlOptions {

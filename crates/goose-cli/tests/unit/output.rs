@@ -449,7 +449,8 @@ fn placement_renders_in_human_footers_and_agent_cost_summaries() {
         "{exp_text}"
     );
 
-    // Agent cost summary appends `placement=...`.
+    // Implicit piped TSV (headers=false, explicit_format=false) emits raw EXPLAIN text without
+    // borders, footers, or stderr chatter.
     let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
         "n",
         goose_ir::DataType::Int64,
@@ -475,19 +476,16 @@ fn placement_renders_in_human_footers_and_agent_cost_summaries() {
         plans: String::new(),
         profile: None,
         sink_summary: None,
-        explain_text: None,
+        explain_text: Some("TableScan [t]".to_owned()),
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut agent_opts = RenderOptions::new(&ctx, OutputFormat::Markdown);
-    agent_opts.agent_mode = true;
-    agent_opts.agent_table = true;
-    render_sql_output(&qout, &agent_opts, false, false, &mut stdout, &mut stderr).unwrap();
-    let summary = String::from_utf8(stderr).unwrap();
-    assert!(
-        summary.contains("placement=flock analytics (2 workers)"),
-        "{summary}"
-    );
+    let mut pipe_opts = RenderOptions::new(&ctx, OutputFormat::Tsv);
+    pipe_opts.headers = false;
+    pipe_opts.explicit_format = false;
+    render_sql_output(&qout, &pipe_opts, false, false, &mut stdout, &mut stderr).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), "TableScan [t]\n");
+    assert!(stderr.is_empty());
 }
 
 #[test]

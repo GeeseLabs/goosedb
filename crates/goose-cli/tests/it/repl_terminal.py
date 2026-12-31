@@ -108,7 +108,7 @@ def repl(binary, endpoint):
     if child == 0:
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 180, 0, 0))
-            os.execv(binary, [binary, "sql", "--no-workspace", "--threads", "2"])
+            os.execv(binary, [binary, "--no-workspace", "--threads", "2"])
         finally:
             os._exit(127)
     data = bytearray()
@@ -225,7 +225,7 @@ def repl(binary, endpoint):
 def slow_stdin(binary, terminal, no_color=False):
     # Block the reader on stdin until the observer has had time to draw.
     read_fd, write_fd = pty.openpty() if terminal else os.pipe()
-    command = [binary, "sql", "--no-workspace", "--format", "jsonl", "-c",
+    command = [binary, "--no-workspace", "--format", "jsonl", "-c",
                "SELECT COUNT(*) AS n FROM read_csv('-')"]
     environment = os.environ.copy()
     if no_color:

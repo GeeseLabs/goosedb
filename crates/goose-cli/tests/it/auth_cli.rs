@@ -129,7 +129,6 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
     }
     let sql = goose(&home.0)
         .args([
-            "sql",
             "--connect",
             &base,
             "--token",
@@ -152,7 +151,6 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
     );
     let failed = goose(&home.0)
         .args([
-            "sql",
             "--connect",
             &base,
             "--token",
@@ -165,7 +163,7 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
     assert!(!failed.status.success());
     let mut repl = ServerGuard(
         goose(&home.0)
-            .args(["sql", "--no-workspace", "--format", "jsonl"])
+            .args(["--no-workspace", "--format", "jsonl"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

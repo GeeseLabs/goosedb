@@ -37,13 +37,7 @@ pub(crate) fn format_setting(settings: &ReplSettings, key: &str) -> Option<Strin
     let e = &settings.editor;
     let on_off = |b: bool| if b { "on" } else { "off" }.to_owned();
     let val = match key.to_ascii_lowercase().as_str() {
-        "format" => {
-            if r.agent_table {
-                "agent-markdown".to_owned()
-            } else {
-                r.format.name().to_owned()
-            }
-        }
+        "format" => r.format.name(),
         "ascii" => on_off(r.ascii),
         "expanded" => r.expanded.name().to_owned(),
         "max_rows" => {
@@ -114,7 +108,6 @@ pub(crate) fn apply_setting(
     match key.trim().to_ascii_lowercase().as_str() {
         "format" => {
             settings.render.format = OutputFormat::parse(value)?;
-            settings.render.agent_table = false;
         }
         "ascii" => {
             settings.render.ascii = parse_bool(value)?;

@@ -40,13 +40,13 @@ fn csv_pipeline_preserves_empty_text_and_null() {
     let home = CliFixture::new();
     let csv = pipe(
         command(&home.0),
-        &["--format", "csv", "SELECT '' AS e, NULL AS n"],
+        &["--format", "csv", "-c", "SELECT '' AS e, NULL AS n"],
         "",
     );
     assert_eq!(csv, "e,n\n\"\",\n");
     let json = pipe(
         command(&home.0),
-        &["--format", "jsonl", "SELECT * FROM read_csv('-')"],
+        &["--format", "jsonl", "-c", "SELECT * FROM read_csv('-')"],
         &csv,
     );
     assert_eq!(json.trim(), r#"{"e":"","n":null}"#);
@@ -57,7 +57,7 @@ fn explain_and_scripts_emit_complete_json_records() {
     let home = CliFixture::new();
     let plan = pipe(
         command(&home.0),
-        &["--format", "jsonl", "EXPLAIN SELECT 42"],
+        &["--format", "jsonl", "-c", "EXPLAIN SELECT 42"],
         "",
     );
     assert_eq!(plan.lines().count(), 1);
@@ -65,7 +65,7 @@ fn explain_and_scripts_emit_complete_json_records() {
     assert!(!plan["explain"].as_str().unwrap().is_empty());
     let script = pipe(
         command(&home.0),
-        &["--format", "json", "EXPLAIN SELECT 42; SELECT 2 AS n"],
+        &["--format", "json", "-c", "EXPLAIN SELECT 42; SELECT 2 AS n"],
         "",
     );
     let records: Vec<serde_json::Value> = script
@@ -78,7 +78,7 @@ fn explain_and_scripts_emit_complete_json_records() {
 }
 
 #[test]
-fn explain_preserves_multiline_text_in_markdown_and_agent_modes() {
+fn explain_preserves_multiline_text_in_markdown_and_piped_modes() {
     let home = CliFixture::new();
     let exprs = (0..20)
         .map(|i| format!("{i} AS explain_col_{i:02}_padding_segment"))
@@ -86,7 +86,7 @@ fn explain_preserves_multiline_text_in_markdown_and_agent_modes() {
         .join(", ");
     let sql = format!("EXPLAIN VERBOSE SELECT {exprs}");
 
-    let jsonl = pipe(command(&home.0), &["--format", "jsonl", &sql], "");
+    let jsonl = pipe(command(&home.0), &["--format", "jsonl", "-c", &sql], "");
     assert_eq!(jsonl.lines().count(), 1);
     let record: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
     let expected_plan = record["explain"].as_str().unwrap();
@@ -100,7 +100,7 @@ fn explain_preserves_multiline_text_in_markdown_and_agent_modes() {
         "{expected_plan}"
     );
 
-    for args in [vec!["--format", "markdown", &sql], vec!["--agent", &sql]] {
+    for args in [vec!["--format", "markdown", "-c", &sql], vec!["-c", &sql]] {
         let output = command(&home.0).args(&args).output().unwrap();
         assert!(
             output.status.success(),
@@ -135,7 +135,7 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
     let query =
         "use sample.tpch; CREATE TEMP TABLE t AS SELECT count(*) AS n FROM nation; SELECT n FROM t";
     let output = command(&home.0)
-        .args(["sql", "--no-workspace", "--format", "jsonl", "-c", query])
+        .args(["--no-workspace", "--format", "jsonl", "-c", query])
         .output()
         .unwrap();
     assert!(
@@ -151,7 +151,6 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
     let data = pipe(
         command(&home.0),
         &[
-            "sql",
             "--no-workspace",
             "--format",
             "jsonl",
@@ -164,7 +163,6 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
     let array = pipe(
         command(&home.0),
         &[
-            "sql",
             "--no-workspace",
             "--format",
             "jsonl",
@@ -190,6 +188,7 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
     let output = pipe(
         command(&home.0),
         &[
+            "-d",
             db.to_str().unwrap(),
             "-w",
             startup.to_str().unwrap(),
@@ -204,7 +203,7 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
 }
 
 #[test]
-fn positional_sql_runs_samples_with_an_empty_workspace() {
+fn root_command_runs_samples_with_an_empty_workspace() {
     let home = CliFixture::new();
     for sql in [
         "CALL sample_query('tpch', 6)",
@@ -214,7 +213,7 @@ fn positional_sql_runs_samples_with_an_empty_workspace() {
     ] {
         let output = command(&home.0)
             .current_dir(&home.0)
-            .arg(sql)
+            .args(["-c", sql])
             .output()
             .unwrap();
         assert!(
@@ -234,6 +233,7 @@ fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
     let db = db.to_str().unwrap();
     let setup = command(&home.0)
         .args([
+            "-d",
             db,
             "-c",
             "CREATE TABLE turtles USING GOOSE AS SELECT 42 AS age; CREATE TABLE dogs USING GOOSE AS SELECT 18 AS age;",
@@ -245,11 +245,11 @@ fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
         "{}",
         String::from_utf8_lossy(&setup.stderr)
     );
-    let list = pipe(command(&home.0), &[db], ".tables;\n\\q;\n");
+    let list = pipe(command(&home.0), &["-d", db], ".tables;\n\\q;\n");
     assert!(list.contains("turtles") && list.contains("dogs"), "{list}");
     let filtered = pipe(
         command(&home.0),
-        &[db, "--format", "jsonl"],
+        &["-d", db, "--format", "jsonl"],
         "\\dt TURT%;\nexit;\n",
     );
     assert!(
@@ -258,7 +258,7 @@ fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
     );
     let details = pipe(
         command(&home.0),
-        &[db, "--format", "jsonl"],
+        &["-d", db, "--format", "jsonl"],
         ".schema main.turtles;\n\\d main.turtles;\n.describe main.turtles;\n.summarize main.turtles;\n\\l;\nquit;\n",
     );
     assert_eq!(
@@ -287,7 +287,10 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".headers on;\n.mode table;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
         "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.perf off;\n.perf on;\nSELECT 88;\n\\q;\n"
     );
-    for args in [&["sql"][..], &["sql", "--connect", &endpoint][..]] {
+    for args in [
+        &["--format", "table"][..],
+        &["--format", "table", "--connect", &endpoint][..],
+    ] {
         let result = pipe(command(&home.0), args, input);
         let report = home.0.join("last profile.html");
         let html = std::fs::read_to_string(&report).unwrap();
@@ -325,7 +328,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
 #[test]
 fn repl_help_lists_sample_discovery_and_queries() {
     let home = CliFixture::new();
-    let help = pipe(command(&home.0), &["sql"], ".help\n.quit\n");
+    let help = pipe(command(&home.0), &[], ".help\n.quit\n");
     assert!(help.contains("\nSamples\n"), "{help}");
     for example in [
         "SELECT * FROM sample_datasets()",
@@ -353,7 +356,7 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
     let starter = std::fs::read_to_string(&path).unwrap();
     assert!(starter.contains("[catalogs.lake]"));
     let discovered = command(&home.0)
-        .args(["sql", "--format", "jsonl", "-c", "SELECT 1 AS n"])
+        .args(["--format", "jsonl", "-c", "SELECT 1 AS n"])
         .output()
         .unwrap();
     assert!(discovered.status.success(), "{discovered:?}");
@@ -392,7 +395,7 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "# edited\n");
     let output = pipe(
         command(&home.0),
-        &["sql", "--format", "jsonl"],
+        &["--format", "jsonl"],
         ".workspace init 'example workspace.toml'\n.workspace load 'example workspace.toml'\nuse sample.tpch; SELECT count(*) AS countries FROM nation;\n",
     );
     assert!(output.contains(r#"{"countries":25}"#), "{output}");
@@ -419,7 +422,7 @@ fn connect_switches_local_and_remote_sessions_with_fresh_workspaces() {
     );
     let output = pipe(
         command(&home.0),
-        &["sql", "--no-workspace", "--format", "jsonl"],
+        &["--no-workspace", "--format", "jsonl"],
         &input,
     );
     for row in [
@@ -439,7 +442,7 @@ fn temporal_sql_preserves_types_and_resolves_zone_aliases() {
                       '%a %b %e %I:%M %p') AS local_time
                FROM (VALUES (DATE '2024-01-01', CAST('2024-01-01 23:00' AS TIMESTAMP)),
                             (DATE '2024-01-03', CAST('2024-01-02 01:00' AS TIMESTAMP))) v(d, t)";
-    let output = pipe(command(&home.0), &["--format", "csv", sql], "");
+    let output = pipe(command(&home.0), &["--format", "csv", "-c", sql], "");
     assert_eq!(output, "day,local_time\n2024-01-02,Mon Jan  1 07:00 PM\n");
 }
 
@@ -461,7 +464,7 @@ from repl_terminal import decode_utf8_prefix, strip_ansi, wait_for
 pid, fd = pty.fork()
 if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
-    os.execv(sys.argv[2], [sys.argv[2], "sql", "--no-workspace"])
+    os.execv(sys.argv[2], [sys.argv[2], "--no-workspace"])
 try:
     data = bytearray()
     wait_for(fd, b"F1 Help", data, 0, plain=True)
@@ -511,7 +514,7 @@ from repl_terminal import wait_for, respond_terminal_queries
 pid, fd = pty.fork()
 if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
-    os.execv(sys.argv[2], [sys.argv[2], "sql", "--no-workspace"])
+    os.execv(sys.argv[2], [sys.argv[2], "--no-workspace"])
 try:
     data = bytearray()
     wait_for(fd, b"F1 Help", data, 0, plain=True)
@@ -685,7 +688,7 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
         ] {
             std::fs::write(home.0.join("bad.sql"), script).unwrap();
             let mut cli = command(&home.0);
-            cli.args(["sql", "--no-workspace", "-f", "bad.sql"]);
+            cli.args(["--no-workspace", "-f", "bad.sql"]);
             if let Some(endpoint) = remote {
                 cli.args(["--connect", endpoint]);
             }
@@ -719,7 +722,6 @@ fn errors_omit_source_that_contains_credentials() {
     let home = CliFixture::new();
     let output = command(&home.0)
         .args([
-            "sql",
             "--no-workspace",
             "-c",
             "SELECT 'https://example.invalid/?access_token=private-example', )",
@@ -765,7 +767,7 @@ fn read_continues_after_statement_error() {
     )
     .unwrap();
     let mut cli = command(&home.0);
-    cli.args(["sql", "--no-workspace", "--format", "jsonl"]);
+    cli.args(["--no-workspace", "--format", "jsonl"]);
     let result = run_piped_script(cli, b".read mixed.sql\n");
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr).contains("not_exist"));
@@ -777,7 +779,7 @@ fn piped_read_reports_file_error_once_and_stops() {
     let home = CliFixture::new();
     std::fs::write(home.0.join("broken.sql"), "SELECT 1;\n SELECT 2 + )").unwrap();
     let mut cli = command(&home.0);
-    cli.args(["sql", "--no-workspace", "--format", "jsonl"]);
+    cli.args(["--no-workspace", "--format", "jsonl"]);
     let result = run_piped_script(cli, b".read broken.sql\nSELECT 42 AS answer;\n");
     assert_eq!(result.status.code(), Some(1));
     let diagnostic = String::from_utf8(result.stderr).unwrap();
@@ -819,7 +821,7 @@ fn settings_keep_credentials_with_the_named_coordinator() {
         "[client]\nformat='not-a-format'\n",
     )
     .unwrap();
-    let local_ok = run(&["sql", "--connect", "public", "--format", "json"]);
+    let local_ok = run(&["--connect", "public", "--format", "json"]);
     let _ = local_ok;
     for (invalid, reason) in [
         (
@@ -832,23 +834,17 @@ fn settings_keep_credentials_with_the_named_coordinator() {
         ),
     ] {
         std::fs::write(&explicit, invalid).unwrap();
-        let report = run(&[
-            "sql",
-            "--config",
-            explicit.to_str().unwrap(),
-            "-c",
-            "SELECT 1",
-        ]);
+        let report = run(&["--config", explicit.to_str().unwrap(), "-c", "SELECT 1"]);
         assert!(!report.status.success());
         let error = String::from_utf8(report.stderr).unwrap();
         assert!(error.contains(reason), "{error}");
         assert!(!error.contains("forbidden-value"));
     }
     let report = run(&[
-        "sql",
         "--no-config",
         "--token",
         "forbidden-value",
+        "-c",
         "SELECT 1",
     ]);
     let error = String::from_utf8(report.stderr).unwrap();
@@ -863,13 +859,12 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let bare = command(&fixture.0).output().unwrap();
     assert!(bare.status.success());
     let piped = pipe(command(&fixture.0), &[], "SELECT 42 AS n;\n");
-    assert!(piped.contains("42"), "{piped}");
+    assert_eq!(piped, "42\n");
     let help = command(&fixture.0).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).unwrap();
     assert!(
         help_text.contains("GooseDB by GeeseLabs")
-            && help_text.contains("sql")
             && help_text.contains("flock")
             && !help_text.contains("goose inspect")
     );
@@ -879,11 +874,11 @@ fn bare_command_and_timing_work_without_a_terminal() {
     assert!(
         String::from_utf8(directory.stderr)
             .unwrap()
-            .contains("goose sql <directory>")
+            .contains("goose -d \"./events\" -c")
     );
     for fmt in ["table", "markdown", "json", "jsonl", "csv", "tsv"] {
         let output = command(&fixture.0)
-            .args(["sql", "--timing", "--format", fmt, "SELECT 42 AS n"])
+            .args(["--timing", "--format", fmt, "-c", "SELECT 42 AS n"])
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -891,7 +886,7 @@ fn bare_command_and_timing_work_without_a_terminal() {
         assert!(String::from_utf8(output.stderr).unwrap().contains("Time:"));
     }
     let expanded_timing = command(&fixture.0)
-        .args(["sql", "--timing", "-x", "SELECT 42 AS n"])
+        .args(["--timing", "-x", "-c", "SELECT 42 AS n"])
         .output()
         .unwrap();
     assert!(expanded_timing.status.success());
@@ -907,13 +902,13 @@ fn bare_command_and_timing_work_without_a_terminal() {
     );
     let off = command(&fixture.0)
         .env("GOOSE_TIMING", "1")
-        .args(["sql", "--no-timing", "SELECT 1"])
+        .args(["--no-timing", "-c", "SELECT 1"])
         .output()
         .unwrap();
     assert!(off.status.success());
     assert!(!String::from_utf8(off.stderr).unwrap().contains("Time:"));
     let invalid = command(&fixture.0)
-        .args(["sql", "nonsense"])
+        .args(["-c", "nonsense"])
         .output()
         .unwrap();
     let error = String::from_utf8(invalid.stderr).unwrap();
@@ -1000,7 +995,7 @@ fn temporary_settings_restore_the_loaded_value() {
     .unwrap();
     let result = pipe(
         command(&home.0),
-        &["sql"],
+        &[],
         ".settings catalog\nuse second;\n.settings catalog\n.workspace reset\n.settings catalog\n",
     );
     assert_eq!(result.matches("catalog = \"first\"").count(), 2, "{result}");
@@ -1012,7 +1007,7 @@ fn piped_workspace_declaration_and_query_share_a_line() {
     let home = CliFixture::new();
     let output = pipe(
         command(&home.0),
-        &["sql", "--no-workspace", "--format", "jsonl"],
+        &["--no-workspace", "--format", "jsonl"],
         "use sample.tpch; SELECT count(*) AS n FROM nation;\n.SETTINGS stage_execution_mode\n",
     );
     assert!(output.lines().any(|line| line == r#"{"n":25}"#), "{output}");
@@ -1049,7 +1044,6 @@ fn explain_json_prints_one_document() {
     for (options, operator) in [("", "Explain"), ("ANALYZE VERBOSE ", "Execution Profile")] {
         let output = command(&home.0)
             .args([
-                "sql",
                 "--no-workspace",
                 "-c",
                 &format!("EXPLAIN {options}FORMAT JSON SELECT 1"),
@@ -1192,7 +1186,7 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     let commands = "ATTACH 'my data' AS lake; USE lake; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
     let out = pipe(
         command(&home.0),
-        &["sql", "--no-workspace", "--format", "jsonl"],
+        &["--no-workspace", "--format", "jsonl"],
         &format!("{commands}\n.workspace save\n"),
     );
     assert!(out.contains("Saved"), "{out}");
@@ -1203,7 +1197,6 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     );
     let result = command(&home.0)
         .args([
-            "sql",
             "-w",
             "Goosefile.toml",
             "--format",
@@ -1265,7 +1258,7 @@ fn workspace_online_contacts_remote_catalogs_only_for_explicit_files() {
     // Auto-discovered Goosefile in CWD cannot redirect SQL or read host auth without `-w`.
     let untrusted_sql = command(&home.0)
         .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
-        .args(["sql", "-c", "SELECT 1"])
+        .args(["-c", "SELECT 1"])
         .output()
         .unwrap();
     assert!(!untrusted_sql.status.success());
@@ -1276,7 +1269,6 @@ fn workspace_online_contacts_remote_catalogs_only_for_explicit_files() {
     let trusted_sql = command(&home.0)
         .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
         .args([
-            "sql",
             "-w",
             "Goosefile.toml",
             "-c",
@@ -1334,7 +1326,7 @@ fn headerless_script_generation_via_dot_header_and_no_header_flag() {
     // Piped REPL input supports `.headers off`.
     let piped = pipe(
         command(&home.0),
-        &["sql", "--format", "tsv"],
+        &["--format", "tsv"],
         &format!(".headers off\n{sql}"),
     );
     assert_eq!(piped, expected);
@@ -1357,7 +1349,7 @@ fn repl_expanded_cards_backslash_g_and_render_settings_work() {
         "SELECT CAST(3.14159 AS DOUBLE) AS pi, NULL::INT AS empty_col;\n",
         "\\q\n",
     );
-    let out = pipe(command(&home.0), &["sql", "--format", "table"], input);
+    let out = pipe(command(&home.0), &["--format", "table"], input);
     assert!(out.contains("──[ Row 1 ]"), "{out}");
     assert!(out.contains("  \"k\": 42"), "{out}");
     assert!(out.contains("float_digits = 2"), "{out}");
@@ -1374,7 +1366,6 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     // 1. DROP VIEW IF EXISTS removes a session view and subsequent SELECT fails.
     let drop_out = command(&home.0)
         .args([
-            "sql",
             "-c",
             "CREATE VIEW v AS SELECT 1 AS x; DROP VIEW IF EXISTS v; SELECT * FROM v;",
         ])
@@ -1389,11 +1380,10 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     assert!(drop_err.contains("not found"), "{drop_err}");
 
     // 2. REPL `.q` exits cleanly and unknown `\mode` suggests `.mode`.
-    let q_out = pipe(command(&home.0), &["sql"], "SELECT 7 AS n;\n.q\n");
+    let q_out = pipe(command(&home.0), &[], "SELECT 7 AS n;\n.q\n");
     assert!(q_out.contains("7"), "{q_out}");
 
     let typo = command(&home.0)
-        .args(["sql"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1410,7 +1400,7 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     assert!(typo_err.contains("Did you mean '.format'?"), "{typo_err}");
 
     // 3. REPL `.set` reports expanded/ascii and omits removed pager; `goose config` is removed.
-    let repl_set = pipe(command(&home.0), &["sql"], ".set\n.q\n");
+    let repl_set = pipe(command(&home.0), &[], ".set\n.q\n");
     assert!(repl_set.contains("expanded ="), "{repl_set}");
     assert!(repl_set.contains("ascii ="), "{repl_set}");
     assert!(!repl_set.contains("pager"), "{repl_set}");
@@ -1419,7 +1409,7 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
 
     // 4. `--profile` without Goosefile gives an actionable hint.
     let no_gf = command(&home.0)
-        .args(["sql", "--profile", "prod", "-c", "SELECT 1"])
+        .args(["--profile", "prod", "-c", "SELECT 1"])
         .output()
         .unwrap();
     assert!(!no_gf.status.success());
@@ -1592,7 +1582,6 @@ auth = "prod_token"
         let out = command(&home.0)
             .env("GOOSE_REMOTE_EVAL_TOKEN", "analyst-token")
             .args([
-                "sql",
                 "-w",
                 client_gf.to_str().unwrap(),
                 "--profile",
@@ -1722,11 +1711,7 @@ fn cli_ux_details_jsonl_line_readonly_create_scope_list_and_export_confirm() {
     let bad_jsonl = home.0.join("bad.jsonl");
     std::fs::write(&bad_jsonl, "{\"id\": 1}\n{\"id\": 2}\n{not valid json}\n").unwrap();
     let bad_read = command(&home.0)
-        .args([
-            "sql",
-            "-c",
-            &format!("SELECT * FROM '{}'", bad_jsonl.display()),
-        ])
+        .args(["-c", &format!("SELECT * FROM '{}'", bad_jsonl.display())])
         .output()
         .unwrap();
     assert!(!bad_read.status.success());
@@ -1751,7 +1736,6 @@ fn cli_ux_details_jsonl_line_readonly_create_scope_list_and_export_confirm() {
     .unwrap();
     let ro_create = command(&home.0)
         .args([
-            "sql",
             "-w",
             gf.to_str().unwrap(),
             "-c",
@@ -1797,10 +1781,9 @@ scopes = ["bad:scope"]
         assert!(scope_err.contains(expected), "{scope_err}");
     }
 
-    // 4. `goose sql --perf` runs cleanly and `--export` is removed in favor of `goose perf`.
+    // 4. `goose --perf` runs cleanly and `--export` is removed in favor of `--perf-out`.
     let perf_ok = command(&home.0)
         .args([
-            "sql",
             "--no-workspace",
             "--perf",
             "--format",
@@ -1814,7 +1797,6 @@ scopes = ["bad:scope"]
     let out_html = home.0.join("report.html");
     let removed_export = command(&home.0)
         .args([
-            "sql",
             "--no-workspace",
             "--perf",
             "--export",
@@ -1876,6 +1858,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
             &url,
             "--input",
             "raw=./big.parquet",
+            "-c",
             "CREATE TABLE lake.ns.big AS SELECT * FROM raw",
         ],
         "",
@@ -1887,6 +1870,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
             &url,
             "--format",
             "jsonl",
+            "-c",
             "SELECT count(*) AS n FROM lake.ns.big",
         ],
         "",
@@ -1923,6 +1907,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
             &url,
             "--format",
             "jsonl",
+            "-c",
             "SELECT count(*) AS n FROM lake.ns.events",
         ],
         "",
@@ -1932,6 +1917,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
         .args([
             "--connect",
             &url,
+            "-c",
             "SELECT * FROM read_parquet('./big.parquet')",
         ])
         .output()
@@ -1969,6 +1955,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
             &url,
             "--format",
             "jsonl",
+            "-c",
             r#"SELECT count(*) AS n FROM lake.ns."order""#,
         ],
         "",
