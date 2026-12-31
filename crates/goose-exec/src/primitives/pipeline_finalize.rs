@@ -697,12 +697,15 @@ pub(crate) fn finalize_fused_primitives(
         .metrics
         .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));
 
+    // All driver tables are gone. Charge the single completed stream as
+    // a blocking boundary with headroom for downstream operators.
     let mut buffer = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
         Arc::clone(&plan.agg_exec.metrics),
         "FusedPrimitivesOutput",
-    );
+    )
+    .boundary();
     // A failed partition can discard earlier batches and replay all the original tables.
     // Publish only the output that actually survived the merge.
     let output_bytes = crate::flow::is_active()
