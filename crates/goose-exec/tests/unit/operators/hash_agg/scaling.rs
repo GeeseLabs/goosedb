@@ -1096,8 +1096,14 @@ fn integer_group_reuse_merges_every_selected_partial() {
     )
     .unwrap();
     let mut state = agg.new_driver_state();
+    let missing = RowVector::new_with_rows(Arc::new(Schema::empty()), vec![], 1).unwrap();
+    let err = agg
+        .ingest_partial_batch(&mut state, &missing, None)
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Internal);
+
     let mut expected = HashMap::new();
-    for batch_number in 0..2 {
+    for (dictionary, constant) in [(false, false), (true, false), (false, true)] {
         let mut keys = vec![];
         let mut counts = vec![];
         let mut selected = vec![];
@@ -1107,7 +1113,7 @@ fn integer_group_reuse_merges_every_selected_partial() {
             } else {
                 ScalarValue::Int64((i / 8 % 5) as i64)
             };
-            let n = 17 * batch_number + i as i64 + 1;
+            let n = if constant { 7 } else { i as i64 + 1 };
             let active = i % 3 != 0;
             if active {
                 *expected.entry(k.clone()).or_insert(0i64) += n;
@@ -1116,9 +1122,22 @@ fn integer_group_reuse_merges_every_selected_partial() {
             counts.push(ScalarValue::Int64(n));
             selected.push(active);
         }
-        let batch = scalar_batch(agg.partial_state_schema(), &[&keys, &counts]).with_selection(
+        let mut batch = scalar_batch(agg.partial_state_schema(), &[&keys, &counts]).with_selection(
             goose_vector::SelectivityVector::from_bitmap(Bitmap::from_bools(&selected)),
         );
+        // Equivalent logical inputs can arrive as flat, dictionary or
+        // constant partials. Reverse both dictionary values and indices.
+        if dictionary {
+            counts.reverse();
+            batch.columns[1] = Vector::from_dictionary(
+                (0..batch.num_rows as u32).rev().collect::<Vec<_>>().into(),
+                Vector::from_scalars(&DataType::Int64, &counts).unwrap(),
+                None,
+            )
+            .unwrap();
+        } else if constant {
+            batch.columns[1] = Vector::new_constant(counts[0].clone(), batch.num_rows);
+        }
         agg.ingest_partial_batch(&mut state, &batch, None).unwrap();
     }
     for batch in agg.finalize_parallel(vec![state], 1, 11).unwrap() {

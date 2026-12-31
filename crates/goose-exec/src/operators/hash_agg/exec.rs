@@ -15,6 +15,7 @@
 mod finalize;
 mod ingest;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
@@ -271,8 +272,8 @@ pub(crate) fn should_use_radix_scatter_with_threshold(
     partitioned_extra >= radix_extra
 }
 
-pub(crate) enum IngestValues {
-    Final(Vec<Vector>),
+pub(crate) enum IngestValues<'a> {
+    Final(Cow<'a, [Vector]>),
     Raw {
         args: Vec<filtered::Argument>,
         /// Whether ARG_MIN / ARG_MAX may allocate their reserved ranking scratch.
@@ -280,7 +281,20 @@ pub(crate) enum IngestValues {
     },
 }
 
-impl IngestValues {
+impl<'a> IngestValues<'a> {
+    /// Partial decoders accept both flat and constant vectors. Dictionary
+    /// indices have to be resolved before a decoder can read a physical row.
+    fn partials(columns: &'a [Vector]) -> exn::Result<Self, ExecError> {
+        let mut values = Cow::Borrowed(columns);
+        for (i, column) in columns.iter().enumerate() {
+            if let Vector::Dictionary(_) = column {
+                let flat = column.try_to_flat().map_err(ExecError::from_vector)?;
+                values.to_mut()[i] = Vector::Flat(flat);
+            }
+        }
+        Ok(Self::Final(values))
+    }
+
     pub(crate) fn update_accs(
         &self,
         accs: &mut ColumnarAccs,
@@ -677,29 +691,36 @@ impl HashAggExec {
         self.perfect.used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Evaluates group keys and aggregate inputs for streaming operators like `OrderedAgg`.
-    pub(crate) fn prepare_ingest_values(
+    /// Partial frames already carry the grouping expressions in their
+    /// leading columns. Positional inputs obey the same layout.
+    fn ingest_keys<'a>(
         &self,
-        batch: &RowVector,
+        batch: &'a RowVector,
         final_stage: bool,
-    ) -> exn::Result<(Vec<Vector>, IngestValues), ExecError> {
-        let num_keys = self.group_exprs.len();
-        let key_vecs = if final_stage || self.positional_groups {
-            batch.columns[..num_keys].to_vec()
-        } else {
-            self.eval_group_exprs(batch)?
-        };
-        self.check_payloads(&key_vecs, batch, "group key")?;
-        let values_in = if final_stage {
-            IngestValues::Final(
-                batch.columns[num_keys..]
-                    .iter()
-                    .map(|v| match v {
-                        Vector::Flat(_) | Vector::Constant(_) => v.clone(),
-                        _ => Vector::Flat(v.to_flat()),
-                    })
-                    .collect(),
+    ) -> exn::Result<Cow<'a, [Vector]>, ExecError> {
+        let keys = if final_stage || self.positional_groups {
+            Cow::Borrowed(
+                batch
+                    .columns
+                    .get(..self.group_exprs.len())
+                    .ok_or_else(|| ExecError::internal("Missing positional aggregate key"))?,
             )
+        } else {
+            Cow::Owned(self.eval_group_exprs(batch)?)
+        };
+        self.check_payloads(&keys, batch, "group key")?;
+        Ok(keys)
+    }
+
+    /// Evaluates group keys and aggregate inputs for streaming operators like `OrderedAgg`.
+    pub(crate) fn prepare_ingest_values<'a>(
+        &self,
+        batch: &'a RowVector,
+        final_stage: bool,
+    ) -> exn::Result<(Cow<'a, [Vector]>, IngestValues<'a>), ExecError> {
+        let key_vecs = self.ingest_keys(batch, final_stage)?;
+        let values_in = if final_stage {
+            IngestValues::partials(&batch.columns[key_vecs.len()..])?
         } else {
             IngestValues::Raw {
                 args: filtered::arguments_for_execution(
