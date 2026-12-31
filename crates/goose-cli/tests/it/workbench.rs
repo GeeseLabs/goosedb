@@ -625,7 +625,7 @@ try:
     wait_for(master, b"955", transcript, mark6, find=find_cell)
     os.write(master, b"\x03")
     wait_for(master, b"Query cancelled.", transcript, mark6)
-    out6 = wait_for(master, b"goose>", transcript, mark6, after=b"Query cancelled.")
+    out6 = wait_for(master, "local ❯".encode(), transcript, mark6, after=b"Query cancelled.")
     assert find_cell(out6, b"955") >= 0, f"expected 955 before cancel:\n{out6.decode('utf-8', errors='replace')}"
     assert find_cell(out6, b"988") == -1, f"statement after Ctrl+C must not run:\n{out6.decode('utf-8', errors='replace')}"
 

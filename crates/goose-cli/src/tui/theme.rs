@@ -51,9 +51,7 @@ impl ThemeKind {
 pub struct Theme {
     pub kind: ThemeKind,
     pub bg: Color,
-    pub rail_bg: Color,
     pub surface: Color,
-    pub recess: Color,
     pub selection_bg: Color,
     pub row_alt_bg: Color,
     pub ink: Color,
@@ -90,7 +88,6 @@ impl Theme {
     pub(crate) fn with_transparent_bg(mut self) -> Self {
         if !self.is_mono() {
             self.bg = Color::Reset;
-            self.recess = Color::Reset;
             self.row_alt_bg = Color::Reset;
         }
         self
@@ -100,9 +97,7 @@ impl Theme {
         Self {
             kind: ThemeKind::StudioDark,
             bg: Color::Rgb(14, 15, 18),
-            rail_bg: Color::Rgb(17, 19, 23),
             surface: Color::Rgb(26, 29, 35),
-            recess: Color::Rgb(9, 10, 12),
             selection_bg: Color::Rgb(36, 42, 54),
             row_alt_bg: Color::Rgb(18, 20, 25),
             ink: Color::Rgb(240, 239, 234),
@@ -130,9 +125,7 @@ impl Theme {
         Self {
             kind: ThemeKind::PaperLight,
             bg: Color::Rgb(250, 249, 246),
-            rail_bg: Color::Rgb(243, 241, 235),
             surface: Color::Rgb(255, 255, 255),
-            recess: Color::Rgb(255, 255, 255),
             selection_bg: Color::Rgb(234, 231, 223),
             row_alt_bg: Color::Rgb(246, 244, 239),
             ink: Color::Rgb(20, 20, 19),
@@ -160,9 +153,7 @@ impl Theme {
         Self {
             kind: ThemeKind::Mono,
             bg: Color::Reset,
-            rail_bg: Color::Reset,
             surface: Color::Reset,
-            recess: Color::Reset,
             selection_bg: Color::Reset,
             row_alt_bg: Color::Reset,
             ink: Color::Reset,

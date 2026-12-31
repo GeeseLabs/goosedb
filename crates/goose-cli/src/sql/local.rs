@@ -23,6 +23,7 @@ use std::time::Duration;
 use goose_dataframe::Database;
 use goose_dataframe::Session;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
+#[cfg(feature = "test-utils")]
 use goose_io::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
@@ -60,8 +61,8 @@ pub struct LocalSql {
     posture: WorkspacePosture,
     write_origin: Option<crate::cli::WriteOriginArg>,
     pub session: Session,
+    #[cfg(feature = "test-utils")]
     pub baseline: WorkspaceSpec,
-    layers: Mutex<workspace::SessionSettings>,
     pub catalog: Mutex<Option<(u64, repl::CatalogSnapshot)>>,
 }
 
@@ -98,10 +99,7 @@ impl LocalSql {
             ctx: Arc::clone(ctx),
             posture,
             write_origin,
-            layers: Mutex::new(workspace::SessionSettings {
-                baseline: session.workspace().defaults,
-                ..Default::default()
-            }),
+            #[cfg(feature = "test-utils")]
             baseline: session.workspace(),
             session,
             catalog: Mutex::new(None),
@@ -277,16 +275,12 @@ impl LocalSql {
     }
 
     pub fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
-        let mut saved = self.layers.lock();
-        let mut layers = saved.clone();
         let current_spec = self.session.workspace();
-        let handled = workspace::edit(
+        workspace::edit(
             &self.ctx,
             text,
             workspace::WorkspaceEditState {
                 current: &current_spec,
-                baseline: &self.baseline,
-                layers: &mut layers,
                 posture: self.posture.clone(),
             },
             out,
@@ -297,9 +291,7 @@ impl LocalSql {
                 self.invalidate_catalog();
                 Ok(())
             },
-        )?;
-        *saved = layers;
-        Ok(handled)
+        )
     }
 
     pub(crate) fn invalidate_catalog(&self) {

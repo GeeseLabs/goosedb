@@ -14,11 +14,8 @@
 
 //! Terminal REPL workbench with default inline scrollback viewport and on-demand overlays.
 
-pub(crate) mod ai;
 pub(crate) mod app;
-pub(crate) mod catalog;
 pub(crate) mod editor;
-pub(crate) mod explore;
 pub(crate) mod grid;
 pub(crate) mod inline_table;
 pub(crate) mod modals;
@@ -29,8 +26,6 @@ pub(crate) mod transcript;
 
 use std::io;
 use std::io::Stdout;
-#[cfg(feature = "test-utils")]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
@@ -42,9 +37,7 @@ use crossterm::cursor::MoveTo;
 use crossterm::cursor::Show;
 use crossterm::event;
 use crossterm::event::DisableBracketedPaste;
-use crossterm::event::DisableMouseCapture;
 use crossterm::event::EnableBracketedPaste;
-use crossterm::event::EnableMouseCapture;
 use crossterm::event::Event;
 use crossterm::event::KeyEventKind;
 use crossterm::execute;
@@ -78,7 +71,7 @@ use crate::tui::app::WorkbenchApp;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_INTERVAL_NS: u64 = 100_000_000;
-const INITIAL_INLINE_HEIGHT: u16 = 4;
+const INITIAL_INLINE_HEIGHT: u16 = 2;
 
 static IN_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -361,7 +354,7 @@ fn restore_terminal_raw() {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, DisableBracketedPaste, Show);
     if IN_ALT_SCREEN.swap(false, Ordering::SeqCst) {
-        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(stdout, LeaveAlternateScreen);
     }
 }
 
@@ -409,7 +402,7 @@ impl TerminalSession {
         }
 
         // Fall back to alternate screen when DSR cursor reporting is unavailable (e.g. dumb PTY).
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
             restore_terminal_raw();
             return Err(term_error(err).into());
         }
@@ -443,7 +436,7 @@ impl TerminalSession {
 
     fn draw_inline_cycle(&mut self, app: &mut WorkbenchApp) -> io::Result<()> {
         let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
-        let max_inline_h = term_h.saturating_sub(1).max(4);
+        let max_inline_h = term_h.saturating_sub(1).max(2);
 
         if app.transcript.screen_clear_requested {
             app.transcript.screen_clear_requested = false;
@@ -461,6 +454,61 @@ impl TerminalSession {
         }
 
         self.terminal.draw(|frame| app.render_inline(frame))?;
+        Ok(())
+    }
+
+    fn run_external_editor(&mut self, app: &mut WorkbenchApp) -> io::Result<()> {
+        // Suspend TUI cleanly so `$VISUAL` / `$EDITOR` owns the controlling terminal.
+        match self.mode {
+            ViewportMode::Inline => {
+                let top_y = self.terminal.get_frame().area().y;
+                execute!(
+                    io::stdout(),
+                    MoveTo(0, top_y),
+                    Clear(ClearType::FromCursorDown),
+                    MoveTo(0, top_y)
+                )?;
+            }
+            ViewportMode::Fullscreen => {
+                if IN_ALT_SCREEN.swap(false, Ordering::SeqCst) {
+                    execute!(io::stdout(), LeaveAlternateScreen)?;
+                }
+            }
+        }
+        let _ = execute!(io::stdout(), DisableBracketedPaste, Show);
+        let _ = disable_raw_mode();
+
+        let current_sql = app.editor.text();
+        let edit_result = edit_sql_in_external_editor(app.ctx(), &current_sql);
+
+        // Always restore raw mode and inline/fullscreen viewport before returning.
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        match self.mode {
+            ViewportMode::Inline => {
+                let (_, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+                let max_inline_h = term_h.saturating_sub(1).max(2);
+                let desired = app.inline_viewport_height(max_inline_h);
+                self.terminal = create_inline_terminal(desired, None)?;
+                self.inline_height = desired;
+            }
+            ViewportMode::Fullscreen => {
+                execute!(io::stdout(), EnterAlternateScreen)?;
+                IN_ALT_SCREEN.store(true, Ordering::SeqCst);
+                self.terminal = Terminal::new(SafeCrosstermBackend::new(None))?;
+                self.terminal.clear()?;
+            }
+        }
+
+        match edit_result {
+            Ok(updated) => {
+                app.editor.set_text(&updated);
+                app.status_detail = "Loaded from $EDITOR".to_owned();
+            }
+            Err(err) => {
+                app.status_detail = format!("$EDITOR error: {err}");
+            }
+        }
         Ok(())
     }
 
@@ -554,19 +602,82 @@ fn term_error(error: io::Error) -> CliError {
     CliError::transport(format!("Terminal workbench error: {error}"))
 }
 
-/// Initial interaction mode when entering the terminal workbench.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum TuiStartupMode {
-    /// Standard prompt-first REPL workbench.
-    #[default]
-    Prompt,
-    /// Auto-preview a single bare data file and open `Modal::Inspector { tab: Results }` on
-    /// arrival.
-    #[cfg(feature = "test-utils")]
-    ExploreFile { path: PathBuf, preview_sql: String },
-    /// Focus the Catalog sidebar on discovered local data files when launching on a bare directory.
-    #[cfg(feature = "test-utils")]
-    ExploreDir,
+fn split_editor_command(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+/// Opens `initial_sql` in `$VISUAL` / `$EDITOR` (falling back to `vi` on Unix or `notepad` on
+/// Windows) via a temporary `.sql` file and returns the edited SQL buffer.
+pub fn edit_sql_in_external_editor(
+    ctx: &goose_ir::GlobalContext,
+    initial_sql: &str,
+) -> exn::Result<String, CliError> {
+    let raw_cmd = ctx
+        .env_var("VISUAL")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ctx.env_var("EDITOR").filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_owned()
+            } else {
+                "vi".to_owned()
+            }
+        });
+    let argv = split_editor_command(&raw_cmd);
+    let Some((program, extra_args)) = argv.split_first() else {
+        exn::bail!(CliError::invalid_arg("Editor command is empty"));
+    };
+    let mut temp = tempfile::Builder::new()
+        .prefix("goose-")
+        .suffix(".sql")
+        .tempfile()
+        .map_err(|e| CliError::transport(format!("Could not create temp SQL file: {e}")))?;
+    io::Write::write_all(&mut temp, initial_sql.as_bytes())
+        .and_then(|()| io::Write::flush(&mut temp))
+        .map_err(|e| CliError::transport(format!("Could not write temp SQL file: {e}")))?;
+    let path = temp.path().to_path_buf();
+    let status = std::process::Command::new(program)
+        .args(extra_args)
+        .arg(&path)
+        .status()
+        .map_err(|e| CliError::transport(format!("Could not launch editor '{program}': {e}")))?;
+    if !status.success() {
+        exn::bail!(CliError::transport(format!(
+            "Editor '{program}' exited with status {status}"
+        )));
+    }
+    let edited = std::fs::read_to_string(&path)
+        .map_err(|e| CliError::transport(format!("Could not read edited SQL: {e}")))?;
+    let trimmed = edited
+        .strip_suffix("\r\n")
+        .or_else(|| edited.strip_suffix('\n'))
+        .unwrap_or(&edited);
+    Ok(trimmed.to_owned())
 }
 
 pub(crate) fn run(
@@ -574,20 +685,10 @@ pub(crate) fn run(
     connection_origin: &str,
     settings: ReplSettings,
 ) -> exn::Result<(), CliError> {
-    run_with_startup(driver, connection_origin, settings, TuiStartupMode::Prompt)
-}
-
-pub(crate) fn run_with_startup(
-    driver: &mut dyn WorkbenchDriver,
-    connection_origin: &str,
-    settings: ReplSettings,
-    startup: TuiStartupMode,
-) -> exn::Result<(), CliError> {
     let ctx = Arc::clone(settings.ctx());
     let initial_label = driver.label();
     let initial_catalogs = driver.catalogs();
     let initial_snapshot = driver.catalog_snapshot();
-    let cwd = std::env::current_dir().ok();
     let color_enabled = settings.editor.color && crate::repl::color_enabled(&ctx);
 
     // Declare guards before entering raw mode so LIFO drop order restores terminal state first,
@@ -602,13 +703,8 @@ pub(crate) fn run_with_startup(
         initial_catalogs,
         initial_snapshot,
         settings,
-        cwd.as_deref(),
         detected_theme,
     );
-    app.apply_startup_mode(startup, ctx.monotonic_ns());
-    for req in app.drain_requests() {
-        driver.dispatch(req);
-    }
     let mut last_progress_ns = 0u64;
 
     let run_result: exn::Result<(), CliError> = 'main: loop {
@@ -720,14 +816,14 @@ pub(crate) fn run_with_startup(
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     app.handle_key(key, ctx.monotonic_ns());
                 }
-                Ok(Event::Mouse(mouse)) => {
-                    app.handle_mouse(mouse, ctx.monotonic_ns());
-                }
                 Ok(Event::Paste(text)) => {
                     app.handle_paste(&text);
                 }
-                Ok(Event::Resize(_, _)) | Ok(Event::FocusGained) | Ok(Event::FocusLost) => {}
-                Ok(Event::Key(_)) => {}
+                Ok(Event::Mouse(_))
+                | Ok(Event::Resize(_, _))
+                | Ok(Event::FocusGained)
+                | Ok(Event::FocusLost)
+                | Ok(Event::Key(_)) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     if termination_signaled() {
                         break 'main Ok(());
@@ -736,10 +832,19 @@ pub(crate) fn run_with_startup(
                 }
                 Err(err) => break 'main Err(term_error(err).into()),
             }
-            if app.should_quit {
+            if app.should_quit || app.external_editor_requested {
                 break;
             }
             timeout = Duration::ZERO;
+        }
+
+        if app.take_external_editor_request()
+            && let Err(err) = session.run_external_editor(&mut app)
+        {
+            if is_terminal_disconnect(&err) {
+                break 'main Ok(());
+            }
+            break 'main Err(term_error(err).into());
         }
 
         if app.take_cancel_request() {

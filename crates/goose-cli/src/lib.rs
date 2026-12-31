@@ -27,7 +27,6 @@ mod flock;
 mod internal_sql;
 mod job;
 mod job_ref;
-mod local_scan;
 mod mcp;
 mod output;
 mod platform;

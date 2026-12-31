@@ -16,25 +16,11 @@ use api::repl::commands::*;
 use goose_cli::test_utils as api;
 
 #[test]
-fn table_patterns_keep_snake_case_searches_literal() {
-    assert!(table_matches("lake.user_events", "USER_EVENTS"));
-    assert!(table_matches("user_events_v2", "user_events"));
-    assert!(!table_matches("userXevents", "user_events"));
-    assert!(table_matches("lake.user_events", "*.user_events"));
-    assert!(!table_matches("lake.userXevents", "*.user_events"));
-    assert!(table_matches("userXevents_v2", "user_events%"));
-    assert!(table_matches("user_events", "user?events"));
-}
-
-#[test]
-fn help_lists_backslash_shortcuts_and_routes_bare_question_mark_to_ai_hint() {
+fn help_lists_client_control_commands_shortcuts_and_sql_introspection() {
     let text = help("").unwrap();
     for shortcut in [
-        "\\l .catalogs",
-        "\\dn .schemas",
-        "\\dt .tables",
-        "\\dv .views",
-        "\\d .schema",
+        "\\x .expanded",
+        "\\i .read",
         "\\c .connect",
         "\\? .help",
         "\\h .help",
@@ -42,24 +28,22 @@ fn help_lists_backslash_shortcuts_and_routes_bare_question_mark_to_ai_hint() {
     ] {
         assert!(text.contains(shortcut), "missing {shortcut} in:\n{text}");
     }
+    assert!(text.contains("SHOW TABLES;"), "{text}");
+    assert!(text.contains("SUMMARIZE <table>;"), "{text}");
     assert!(text.contains("\\G"), "{text}");
     assert!(text.contains(".q"), "{text}");
     assert!(text.contains(".exit"), "{text}");
-    // Bare `?` must NOT be captured by `.help`, so the `? <question>` AI hint is reachable.
-    assert!(lookup_command("?").is_none());
+    assert!(!text.contains("GOOSE_AI_CMD"), "{text}");
     assert_eq!(canonical("\\h"), ".help");
-    assert_eq!(canonical("\\dn"), ".schemas");
-    assert_eq!(canonical("\\dv"), ".views");
     assert_eq!(canonical("\\c"), ".connect");
+    assert_eq!(canonical(".format"), ".mode");
     assert_eq!(canonical(".exit"), ".quit");
 }
 
 #[test]
-fn every_command_spec_and_alias_resolves_through_registry_help() {
-    assert!(!COMMANDS.is_empty());
-    assert_eq!(SETTINGS.len(), 18);
+fn every_command_spec_alias_and_removed_command_hint_resolves_cleanly() {
+    assert_eq!(COMMANDS.len(), 10);
     for spec in COMMANDS {
-        // Canonical name lookup + help
         assert_eq!(lookup_command(spec.name).map(|s| s.id), Some(spec.id));
         let canonical_help = help(spec.name).unwrap();
         assert!(
@@ -67,11 +51,9 @@ fn every_command_spec_and_alias_resolves_through_registry_help() {
             "help({}) missing usage: {canonical_help}",
             spec.name
         );
-        // Bare name without leading dot
         let bare = spec.name.trim_start_matches('.');
         let bare_help = help(bare).unwrap();
         assert_eq!(bare_help, canonical_help);
-        // Every registered alias resolves to the exact same spec and help text
         for &alias in spec.aliases {
             assert_eq!(canonical(alias), spec.name, "alias {alias}");
             assert_eq!(lookup_command(alias).map(|s| s.id), Some(spec.id));
@@ -79,21 +61,95 @@ fn every_command_spec_and_alias_resolves_through_registry_help() {
             assert_eq!(alias_help, canonical_help, "alias {alias}");
         }
     }
-    // Typo suggestions resolve close matches
-    assert_eq!(suggest_command(".tbles"), Some(".tables"));
-    assert_eq!(suggest_command(".catalogz"), Some(".catalogs"));
-    assert_eq!(suggest_command(".header"), Some(".headers"));
+
+    // Typo suggestions resolve close active commands.
+    assert_eq!(suggest_command(".mod"), Some(".mode"));
+    assert_eq!(suggest_command(".exi"), Some(".quit"));
+    assert_eq!(suggest_command(concat!(".out", "pu")), Some(".output"));
     assert_eq!(suggest_command(".completely_unrelated_xyz"), None);
 
-    // Every setting in SETTINGS resolves via lookup_setting
-    for spec in SETTINGS {
-        assert_eq!(lookup_setting(spec.key).map(|s| s.key), Some(spec.key));
+    // Removed SQL-duplicate dot-commands return one-line SQL pointers instead of generic errors.
+    for (removed, expected_sql) in [
+        (".catalogs", "SHOW CATALOGS;"),
+        (".databases", "SHOW CATALOGS;"),
+        ("\\l", "SHOW CATALOGS;"),
+        (".schemas", "SHOW SCHEMAS;"),
+        ("\\dn", "SHOW SCHEMAS;"),
+        (".use", "USE <catalog[.schema]>;"),
+        (".tables", "SHOW TABLES;"),
+        ("\\dt", "SHOW TABLES;"),
+        (".views", "SHOW VIEWS;"),
+        ("\\dv", "SHOW VIEWS;"),
+        (".schema", "DESCRIBE <table>;"),
+        ("\\d", "DESCRIBE <table>;"),
+        (".describe", "DESCRIBE <table>;"),
+        (".summarize", "SUMMARIZE <table>;"),
+        (".set", "SET <key> = <value>;"),
+        (".settings", "SHOW SETTINGS;"),
+        (".explain", "EXPLAIN <query>;"),
+        (".perf", "EXPLAIN ANALYZE <query>;"),
+        (".workspace", "goose workspace"),
+        (".config", "goose.toml"),
+        (".headers", "--header"),
+        (".timing", "--timing"),
+        (".timer", "--timing"),
+        (".maxrows", "LIMIT"),
+        (".nullvalue", "goose.toml"),
+        (".history", "Ctrl+R"),
+    ] {
+        assert!(
+            lookup_command(removed).is_none(),
+            "{removed} should be removed"
+        );
+        let hint = removed_command_hint(removed)
+            .unwrap_or_else(|| panic!("missing removed hint for {removed}"));
+        assert!(hint.contains(expected_sql), "{removed}: {hint}");
+        let err = help(removed).unwrap_err().to_string();
+        assert!(err.contains(expected_sql), "{removed}: {err}");
     }
 }
 
 #[test]
-fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
+fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_single_line_commands_and_splits()
+{
     use api::repl::lexer::*;
+
+    // Single-line SHOW / DESCRIBE / DESC / SUMMARIZE / USE / SET / RESET complete on Enter without
+    // `;`.
+    for complete in [
+        "SHOW TABLES",
+        "show catalogs",
+        "SHOW SCHEMAS FROM sample",
+        "SHOW VIEWS",
+        "SHOW SETTINGS",
+        "DESCRIBE orders",
+        "DESC 'data/orders.parquet'",
+        "SUMMARIZE sample.tpch.nation",
+        "USE sample.tpch",
+        "SET timezone = 'UTC'",
+        "RESET timezone",
+        "RESET ALL",
+    ] {
+        assert!(is_complete(complete), "expected complete: {complete:?}");
+    }
+    // Unclosed quotes, unclosed parens, bare keywords, or multiline statements stay incomplete.
+    for incomplete in [
+        "SHOW",
+        "DESCRIBE",
+        "SUMMARIZE",
+        "RESET",
+        "DESCRIBE 'unclosed",
+        "RESET 'unclosed",
+        "SHOW TABLES /* unclosed",
+        "SUMMARIZE (SELECT 1",
+        "SUMMARIZE SELECT *\nFROM orders",
+        "SELECT 1",
+    ] {
+        assert!(
+            !is_complete(incomplete),
+            "expected incomplete: {incomplete:?}"
+        );
+    }
 
     // Single quotes with escaped quotes & semicolons inside strings
     assert!(!is_complete("SELECT 'hello; world'"));
@@ -122,7 +178,6 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert!(is_complete(r"SELECT E'it\'s;';"));
     assert!(!is_complete(r"SELECT e'it\'s;'"));
     assert_eq!(split_statements(r"SELECT E'foo\\'; SELECT 2;").len(), 2);
-    // Elsewhere a backslash is an ordinary character, and `e` can end a name.
     assert_eq!(
         split_statements(r"SELECT 'foo\'; SELECT type'\'; SELECT 3;").len(),
         3
@@ -134,45 +189,36 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
         split_statements("SELECT $amount, a$b$; SELECT b$b$;").len(),
         2
     );
-    // EOF right after a `$name` parameter must never panic when checking for a dollar-quote tag.
     assert_eq!(split_statements("SELECT $amount").len(), 1);
     assert!(!is_complete("SELECT $amount"));
     assert_eq!(split_statements(r"SELECT $e'x\'; SELECT 2;").len(), 2);
     assert_eq!(split_statements("SELECT 1 -- note\r; SELECT 2;").len(), 2);
-    // Bare CR ends line comments in `is_only_ws_or_comments` and `is_complete`.
     assert_eq!(split_statements("-- note\rSELECT 1; SELECT 2;").len(), 2);
     assert!(!is_complete("SELECT 1; -- note\rSELECT 2"));
-    // Unicode dollar-quote tags and Unicode whitespace separators match `goose-parser`.
     assert!(is_complete("SELECT $é$a;b$é$;"));
     assert_eq!(split_statements("SELECT $é$a;b$é$;").len(), 1);
     assert!(!is_complete("SELECT $é$a;b$é$"));
     assert_eq!(split_statements("SELECT\u{00A0}$$a;b$$;").len(), 1);
+
     // Mixed SQL + standalone meta-command batches complete cleanly, while trailing SQL does not.
-    assert!(is_complete("SELECT 1;\n.timer off"));
-    assert!(is_complete("SELECT 1;\n-- note\n.timer off"));
-    assert!(is_complete("SELECT 1;\n/* note */\n.timer off"));
-    assert!(is_complete("SELECT 1; /* first\nsecond */\n.timer off"));
+    assert!(is_complete("SELECT 1;\n.mode csv"));
+    assert!(is_complete("SELECT 1;\n-- note\n.mode csv"));
+    assert!(is_complete("SELECT 1;\n/* note */\n.mode csv"));
+    assert!(is_complete("SELECT 1; /* first\nsecond */\n.mode csv"));
     assert!(!is_complete("SELECT 1;\n/* note */ .output report.txt"));
     assert!(!is_complete("SELECT 1;\n/* unclosed"));
-    assert!(is_complete("-- note\n.timer on"));
-    assert!(is_complete("/* note */\n.timer on"));
-    assert!(is_complete("SELECT 1;\n.nullvalue it's"));
+    assert!(is_complete("-- note\n.mode csv"));
+    assert!(is_complete("/* note */\n.mode csv"));
     assert!(!is_complete("-- comment only\n"));
-    assert!(is_complete(".timer on\n.mode json"));
-    assert!(!is_complete(".timer on\nSELECT 1"));
-    assert!(!is_complete(".timer on\nUSE sample\nDELETE FROM users"));
+    assert!(is_complete(".mode csv\n.expanded on"));
+    assert!(!is_complete(".mode csv\nSELECT 1"));
+    assert!(!is_complete(".mode csv\nUSE sample\nDELETE FROM users"));
     assert!(is_complete("USE memory -- example; DROP TABLE users;"));
     assert!(is_complete(
-        ".timer on\nUSE sample\nDELETE FROM users\nWHERE id = 1;"
+        ".mode csv\nUSE sample\nDELETE FROM users\nWHERE id = 1;"
     ));
-    assert!(is_complete(
-        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users;"
-    ));
-    assert!(!is_complete(
-        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users"
-    ));
-    assert!(!is_complete("SELECT 1;\n.timer off\nSELECT 2"));
-    assert!(is_complete("SELECT 1;\n.timer off\nSELECT 2;"));
+    assert!(!is_complete("SELECT 1;\n.mode csv\nSELECT 2"));
+    assert!(is_complete("SELECT 1;\n.mode csv\nSELECT 2;"));
 
     // Line comments & nested block comments containing semicolons
     assert!(!is_complete("SELECT 1 -- ; not a terminator"));
@@ -208,8 +254,6 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert!(!slices[2].expanded);
     assert!(script[slices[2].range.clone()].trim().ends_with("SELECT 3"));
 
-    // Commented declarations, multiline declarations, backtick-quoted declarations, and Unicode
-    // prefixes agree between `is_complete` and `split_workbench_statements`.
     assert!(is_complete("/* note */ USE memory\nSELECT 1;"));
     let commented_decl =
         api::repl::lexer::split_workbench_statements("/* note */ USE memory\nSELECT 1;");
@@ -230,13 +274,11 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert_eq!(backtick_decl[0].sql, "USE `a--b`");
     assert_eq!(backtick_decl[1].sql, "SELECT 1");
 
-    // Repeated multibyte UTF-8 input near byte 6 and repeated `#;` without newlines stay linear.
     let unicode_batch = "abcdeé;".repeat(256);
     assert!(is_complete(&unicode_batch));
     let hash_batch = "#;".repeat(1024);
     assert!(is_complete(&hash_batch));
 
-    // Mid-batch declarations agree between `is_complete` and `split_workbench_statements`.
     let mid_decl_sql = "SELECT 1;\nUSE memory\nSELECT 2;";
     assert!(is_complete(mid_decl_sql));
     let mid_decl = api::repl::lexer::split_workbench_statements(mid_decl_sql);
@@ -246,46 +288,4 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert_eq!(mid_decl[1].sql, "USE memory");
     assert!(!mid_decl[2].is_declaration);
     assert_eq!(mid_decl[2].sql, "SELECT 2");
-}
-
-#[test]
-fn quote_sql_identifier_preserves_quoted_spaces_and_never_treats_names_as_file_paths() {
-    use api::repl::commands::quote_sql_identifier;
-
-    assert_eq!(quote_sql_identifier("orders").unwrap(), "\"orders\"");
-    assert_eq!(
-        quote_sql_identifier("lake.sales.orders").unwrap(),
-        "\"lake\".\"sales\".\"orders\""
-    );
-    assert_eq!(
-        quote_sql_identifier("lake.a.b.orders").unwrap(),
-        "\"lake\".\"a\".\"b\".\"orders\""
-    );
-    assert_eq!(
-        quote_sql_identifier("\" a \".\"b\"\"c\"").unwrap(),
-        "\" a \".\"b\"\"c\""
-    );
-    assert_eq!(quote_sql_identifier("\"a.b\".c").unwrap(), "\"a.b\".\"c\"");
-    // Single-quoted file path literals are quoted as SQL identifiers, never file paths.
-    assert_eq!(
-        quote_sql_identifier("'/tmp/secret.csv'").unwrap(),
-        "\"'/tmp/secret\".\"csv'\""
-    );
-    for invalid in [
-        "",
-        "   ",
-        "a..b",
-        "a.",
-        ".a",
-        "\"\"",
-        "\"unclosed",
-        "\"a\" \"b\"",
-        "\"a\"b",
-        "foo\"bar\"",
-    ] {
-        assert!(
-            quote_sql_identifier(invalid).is_err(),
-            "expected error for {invalid:?}"
-        );
-    }
 }

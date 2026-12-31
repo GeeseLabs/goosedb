@@ -29,7 +29,6 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::secrets::SecretRegistry;
 use goose_io::workspace;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceDefaults;
 use goose_io::workspace::WorkspaceFormat;
 use goose_io::workspace::WorkspaceSpec;
 
@@ -298,15 +297,6 @@ pub(crate) async fn load_with_profile_with_console(
     }
 }
 
-pub(crate) fn parse_local_file(
-    ctx: &goose_ir::GlobalContext,
-    path: &Path,
-    profile: Option<&str>,
-    posture: WorkspacePosture,
-) -> exn::Result<WorkspaceSpec, CliError> {
-    parse_local_file_with_console(ctx, path, profile, posture, ConsoleLog::default())
-}
-
 pub(crate) fn parse_local_file_with_console(
     ctx: &goose_ir::GlobalContext,
     path: &Path,
@@ -382,12 +372,6 @@ fn parse_text_with_profile(
     Ok(spec)
 }
 
-#[derive(Default, Clone)]
-pub struct SessionSettings {
-    pub baseline: WorkspaceDefaults,
-    pub overrides: std::collections::BTreeSet<String>,
-}
-
 fn session_input(mut text: &str) -> &str {
     text = text.trim_start();
     while text.starts_with('#') || text.starts_with("//") {
@@ -437,32 +421,6 @@ pub(crate) fn is_use_statement(stmt: &str) -> bool {
     bytes.len() >= 3
         && bytes[..3].eq_ignore_ascii_case(b"use")
         && rest[3..].chars().next().is_none_or(char::is_whitespace)
-}
-
-/// Save only reusable configuration. A literal must never become a file
-/// on disk or be silently replaced by a nonfunctional redaction marker.
-pub(crate) fn save(
-    ctx: &goose_ir::GlobalContext,
-    path: &Path,
-    spec: &WorkspaceSpec,
-) -> exn::Result<(), CliError> {
-    if spec
-        .auth
-        .values()
-        .any(workspace::AuthSpec::contains_literal)
-    {
-        exn::bail!(CliError::invalid_arg(
-            "Cannot save literal credentials. Use an environment or file reference."
-        ));
-    }
-    let format = output_format(path)?;
-    goose_session::SessionContext::new()
-        .validate_workspace(spec, &WorkspacePosture::TrustedHost)
-        .map_err(CliError::from_dataframe)?;
-    let text = workspace::to_string(spec, format).map_err(CliError::from_io)?;
-    ctx.create_host_file(path, text.as_bytes()).map_err(|e| {
-        CliError::invalid_arg(format!("Cannot save workspace {}: {e}", path.display())).into()
-    })
 }
 
 fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
@@ -592,8 +550,6 @@ fn change_catalog(
 
 pub struct WorkspaceEditState<'a> {
     pub current: &'a WorkspaceSpec,
-    pub baseline: &'a WorkspaceSpec,
-    pub layers: &'a mut SessionSettings,
     pub posture: WorkspacePosture,
 }
 
@@ -601,45 +557,12 @@ pub fn edit(
     ctx: &goose_ir::GlobalContext,
     text: &str,
     state: WorkspaceEditState<'_>,
-    out: &mut dyn Write,
+    _out: &mut dyn Write,
     apply: impl FnOnce(WorkspaceSpec) -> exn::Result<(), CliError>,
 ) -> exn::Result<bool, CliError> {
-    let WorkspaceEditState {
-        current,
-        baseline,
-        layers,
-        posture,
-    } = state;
+    let WorkspaceEditState { current, posture } = state;
     let text = text.trim().trim_end_matches(';').trim_end();
-    // Dot commands match without regard to case, as the REPL dispatcher does.
-    let command_args = |name: &str| {
-        text.get(..name.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(name))
-            .map(|_| &text[name.len()..])
-            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-    };
-    if let Some(args) = command_args(".settings") {
-        let key = args.trim();
-        let defaults = serde_json::json!(current.defaults);
-        for (k, v) in defaults.as_object().into_iter().flatten() {
-            if key.is_empty() || key == k {
-                let source = if layers.overrides.contains(k) {
-                    "session"
-                } else {
-                    "Goosefile"
-                };
-                writeln!(out, "{k} = {v} ({source})").map_err(crate::repl::output_error)?;
-            }
-        }
-        if (key.is_empty() || key == "stage_execution_mode")
-            && posture == WorkspacePosture::TrustedHost
-        {
-            writeln!(out, "stage_execution_mode = auto (engine default)")
-                .map_err(crate::repl::output_error)?;
-        } else if !key.is_empty() && key != "stage_execution_mode" && defaults.get(key).is_none() {
-            writeln!(out, "{key} (no workspace value)").map_err(crate::repl::output_error)?;
-        }
-    } else if is_declaration(text) {
+    if is_declaration(text) {
         let mut next = current.clone();
         let (verb, _) = session_input(text)
             .split_once(char::is_whitespace)
@@ -679,65 +602,6 @@ pub fn edit(
         next.validate_resources(posture)
             .map_err(CliError::from_io)?;
         apply(next)?;
-    } else if let Some(args) = command_args(".workspace") {
-        let args = args.trim();
-        let (verb, path) = args
-            .split_once(char::is_whitespace)
-            .map_or((args, ""), |(verb, path)| (verb, path.trim()));
-        match (verb.to_ascii_lowercase().as_str(), path) {
-            ("" | "show", "") => writeln!(
-                out,
-                "{}",
-                workspace::to_string(&current.redacted(), WorkspaceFormat::Toml)
-                    .map_err(CliError::from_io)?
-            )
-            .map_err(crate::repl::output_error)?,
-            ("init", path) => {
-                let path = crate::repl::expand_path(
-                    ctx,
-                    if path.is_empty() {
-                        "Goosefile.toml"
-                    } else {
-                        path
-                    },
-                );
-                init(ctx, &path)?;
-                writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
-            }
-            ("save", path) => {
-                let path = crate::repl::expand_path(
-                    ctx,
-                    if path.is_empty() {
-                        "Goosefile.toml"
-                    } else {
-                        path
-                    },
-                );
-                save(ctx, &path, current)?;
-                writeln!(out, "Saved {}", path.display()).map_err(crate::repl::output_error)?;
-            }
-            ("reset", "") => {
-                apply(baseline.clone())?;
-                *layers = SessionSettings {
-                    baseline: baseline.defaults.clone(),
-                    ..Default::default()
-                };
-            }
-            ("load", path) if !path.is_empty() => {
-                let path = crate::repl::expand_path(ctx, path);
-                let selected = profile(ctx, None);
-                let spec = parse_local_file(ctx, &path, selected.as_deref(), posture)?;
-                let base = spec.defaults.clone();
-                apply(spec)?;
-                *layers = SessionSettings {
-                    baseline: base,
-                    ..Default::default()
-                };
-            }
-            _ => exn::bail!(CliError::invalid_arg(
-                "Expected .workspace [show|init [path]|load <file>|save [path]|reset]"
-            )),
-        }
     } else if posture == WorkspacePosture::TrustedHost
         && ["attach", "detach", "create", "drop"]
             .iter()

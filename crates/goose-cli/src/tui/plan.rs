@@ -150,7 +150,7 @@ impl PlanView {
         if self.lines.is_empty() {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "  No query plan captured yet. Press F6 to run EXPLAIN VERBOSE, or toggle `.explain on`.",
+                    "  No query plan captured yet. Press F6 to run EXPLAIN VERBOSE, or run `EXPLAIN <query>;`.",
                     theme.muted_style(),
                 )))
                 .style(Style::default().bg(theme.bg)),

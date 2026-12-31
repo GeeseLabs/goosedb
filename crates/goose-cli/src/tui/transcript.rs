@@ -210,15 +210,15 @@ impl Transcript {
         lines
     }
 
-    /// Builds the live in-flight progress lines shown inside the inline viewport while a query
-    /// runs.
-    pub(crate) fn running_progress_lines(
+    /// Builds the single self-erasing in-flight progress line shown inside the inline viewport
+    /// while a query runs.
+    pub(crate) fn running_progress_line(
         &self,
         live: &LiveTelemetry,
         width: usize,
         theme: Theme,
-    ) -> Vec<Line<'static>> {
-        live.render_inline_lines(width, theme)
+    ) -> Line<'static> {
+        live.render_inline_line(width, theme)
     }
 
     fn push_banner_lines(&self, theme: Theme, lines: &mut Vec<Line<'static>>) {
@@ -252,7 +252,7 @@ impl Transcript {
             },
         ]));
         lines.push(Line::from(Span::styled(
-            "    Run SQL ending with `;`, type `.` for commands, Tab to complete, Ctrl+B for Catalog, Ctrl+O to inspect.",
+            "    SQL ends with `;` (single-line SHOW/DESCRIBE/SUMMARIZE/USE/SET run on Enter) · .help · Tab complete · ^X^E editor · ^O inspect.",
             theme.muted_style(),
         )));
         lines.push(Line::raw(""));

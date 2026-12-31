@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use goose_io::TableSource as _;
+
 use crate::cli::OutputFormat;
 use crate::repl::catalog::CatalogSnapshot;
 use crate::repl::ident::resolve_path;
@@ -95,11 +97,14 @@ struct TableAlias {
     target_table: String,
 }
 
-/// Referenced tables and `FROM`/`JOIN` table aliases visible in the active query prefix.
+/// Referenced tables, local data files, and `FROM`/`JOIN` aliases visible in the active query.
 #[derive(Clone, Debug, Default)]
 struct QueryTableScope {
     referenced_tables: Vec<String>,
     aliases: Vec<TableAlias>,
+    /// Columns discovered from local data files referenced in `FROM`/`JOIN` clauses, keyed by
+    /// synthetic file key `file:<raw_path>`.
+    file_columns: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl QueryTableScope {
@@ -126,27 +131,110 @@ impl QueryTableScope {
     }
 }
 
-/// Extract referenced tables and `FROM`/`JOIN` aliases from `sql`.
-fn extract_query_tables(sql: &str, catalog: &CatalogSnapshot) -> QueryTableScope {
-    let mut words: Vec<String> = Vec::new();
+fn unquote_sql_string(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("''", "'"))
+}
+
+/// Inspects the schema of a local data file (`.parquet`, `.goose`, `.csv`, `.tsv`, `.jsonl`,
+/// `.ndjson`, `.json`) for `Tab` column completion without reading full table data.
+fn inspect_local_file_columns(
+    ctx: &goose_ir::GlobalContext,
+    raw_path: &str,
+) -> Option<Vec<(String, String)>> {
+    if raw_path.is_empty()
+        || raw_path == "-"
+        || raw_path.contains("://")
+        || raw_path.contains(['*', '?', '['])
+    {
+        return None;
+    }
+    let fmt = crate::dataset::format_name(raw_path)?;
+    let path = resolve_path(ctx, raw_path);
+    if !path.is_file() {
+        return None;
+    }
+    let schema = match fmt {
+        "parquet" => goose_io::read_parquet_schema(&path).ok()?,
+        "goose" => {
+            let loc = path.to_string_lossy();
+            goose_io::GooseFile::open_location(
+                &loc,
+                goose_io::credentials::StorageCredentials::default(),
+            )
+            .ok()?
+            .schema()
+            .clone()
+        }
+        "csv" | "tsv" | "jsonl" | "ndjson" | "json" => {
+            let loc = path.to_string_lossy().into_owned();
+            goose_io::TextTableSource::open_locations_with_options(
+                "complete",
+                vec![loc],
+                None,
+                goose_io::TextScanOptions::default(),
+                goose_io::credentials::StorageCredentials::default(),
+            )
+            .ok()?
+            .schema()
+            .clone()
+        }
+        _ => return None,
+    };
+    Some(
+        schema
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    goose_control::catalog::format_data_type(&f.data_type),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug)]
+enum ScopeToken {
+    Word(String),
+    StringLit(String),
+    Punct(String),
+}
+
+/// Extract referenced tables, local data files, and `FROM`/`JOIN` aliases from `sql`.
+fn extract_query_tables(
+    ctx: &goose_ir::GlobalContext,
+    sql: &str,
+    catalog: &CatalogSnapshot,
+) -> QueryTableScope {
+    let mut items: Vec<ScopeToken> = Vec::new();
     let mut cur = String::new();
     for (start, end, token) in tokens(sql) {
         let text = &sql[start..end];
         match token {
             Token::Word => cur.push_str(text),
             Token::Other if text == "." && !cur.is_empty() => cur.push('.'),
+            Token::String => {
+                if !cur.is_empty() {
+                    items.push(ScopeToken::Word(std::mem::take(&mut cur)));
+                }
+                if let Some(unquoted) = unquote_sql_string(text) {
+                    items.push(ScopeToken::StringLit(unquoted));
+                }
+            }
             _ => {
                 if !cur.is_empty() {
-                    words.push(std::mem::take(&mut cur));
+                    items.push(ScopeToken::Word(std::mem::take(&mut cur)));
                 }
                 if token == Token::Other && matches!(text, "," | "(" | ")" | ";") {
-                    words.push(text.to_owned());
+                    items.push(ScopeToken::Punct(text.to_owned()));
                 }
             }
         }
     }
     if !cur.is_empty() {
-        words.push(cur);
+        items.push(ScopeToken::Word(cur));
     }
 
     let resolve_table = |raw: &str| -> Option<String> {
@@ -161,24 +249,71 @@ fn extract_query_tables(sql: &str, catalog: &CatalogSnapshot) -> QueryTableScope
 
     let mut scope = QueryTableScope::default();
     let mut i = 0;
-    while i < words.len() {
-        if (words[i].eq_ignore_ascii_case("FROM") || words[i].eq_ignore_ascii_case("JOIN"))
-            && let Some(table_tok) = words.get(i + 1)
-            && let Some(resolved) = resolve_table(table_tok)
-        {
+    while i < items.len() {
+        let is_from_or_join = matches!(
+            &items[i],
+            ScopeToken::Word(w)
+                if w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN")
+        );
+        if !is_from_or_join {
+            i += 1;
+            continue;
+        }
+        let Some(next) = items.get(i + 1) else {
+            break;
+        };
+        let (target_key, after_source) = match next {
+            ScopeToken::Word(table_tok) => {
+                if let Some(resolved) = resolve_table(table_tok) {
+                    (Some(resolved), i + 2)
+                } else if matches!(items.get(i + 2), Some(ScopeToken::Punct(p)) if p == "(")
+                    && let Some(ScopeToken::StringLit(path)) = items.get(i + 3)
+                {
+                    let mut close = i + 4;
+                    let mut depth = 1usize;
+                    while close < items.len() && depth > 0 {
+                        if let ScopeToken::Punct(p) = &items[close] {
+                            if p == "(" {
+                                depth += 1;
+                            } else if p == ")" {
+                                depth -= 1;
+                            }
+                        }
+                        close += 1;
+                    }
+                    let key = inspect_local_file_columns(ctx, path).map(|cols| {
+                        let k = format!("file:{path}");
+                        scope.file_columns.insert(k.clone(), cols);
+                        k
+                    });
+                    (key, close)
+                } else {
+                    (None, i + 2)
+                }
+            }
+            ScopeToken::StringLit(path) => {
+                let key = inspect_local_file_columns(ctx, path).map(|cols| {
+                    let k = format!("file:{path}");
+                    scope.file_columns.insert(k.clone(), cols);
+                    k
+                });
+                (key, i + 2)
+            }
+            ScopeToken::Punct(_) => (None, i + 2),
+        };
+        if let Some(resolved) = target_key {
             if !scope.referenced_tables.contains(&resolved) {
                 scope.referenced_tables.push(resolved.clone());
             }
-            let mut alias_idx = i + 2;
-            if words
-                .get(alias_idx)
-                .is_some_and(|w| w.eq_ignore_ascii_case("AS"))
-            {
+            let mut alias_idx = after_source;
+            if matches!(
+                items.get(alias_idx),
+                Some(ScopeToken::Word(w)) if w.eq_ignore_ascii_case("AS")
+            ) {
                 alias_idx += 1;
             }
-            if let Some(cand) = words.get(alias_idx)
+            if let Some(ScopeToken::Word(cand)) = items.get(alias_idx)
                 && !cand.contains('.')
-                && !matches!(cand.as_str(), "," | "(" | ")" | ";")
                 && !KEYWORDS.iter().any(|kw| cand.eq_ignore_ascii_case(kw))
             {
                 scope.insert_alias(cand.to_ascii_lowercase(), resolved);
@@ -238,38 +373,6 @@ pub fn complete_sql(
                         matches(options.iter().copied(), value, false, CompletionKind::Value),
                     );
                 }
-                ArgCompleter::Setting => {
-                    if spec.id == registry::CommandId::Set
-                        && let Some((key, rest)) = value.split_once(char::is_whitespace)
-                    {
-                        let val_prefix = rest.trim_start();
-                        let val_offset = before.len() - val_prefix.len();
-                        let options = registry::setting_value_choices(key.trim());
-                        return (
-                            val_offset,
-                            matches(
-                                options.iter().copied(),
-                                val_prefix,
-                                false,
-                                CompletionKind::Value,
-                            ),
-                        );
-                    }
-                    let mut items = matches(
-                        registry::SETTINGS.iter().map(|s| s.key),
-                        value,
-                        false,
-                        CompletionKind::Value,
-                    );
-                    for item in &mut items {
-                        item.expandable = spec.id == registry::CommandId::Set
-                            && registry::setting_has_choices(&item.replacement);
-                        if let Some(setting) = registry::lookup_setting(&item.replacement) {
-                            item.detail = setting.summary.to_owned();
-                        }
-                    }
-                    return (offset, items);
-                }
                 ArgCompleter::Command => {
                     return (
                         offset,
@@ -280,29 +383,6 @@ pub fn complete_sql(
                             CompletionKind::Command,
                         ),
                     );
-                }
-                ArgCompleter::Catalog => {
-                    return (offset, complete_catalog_target(value, catalog));
-                }
-                ArgCompleter::Table => {
-                    let mut choices = if matches!(
-                        spec.id,
-                        registry::CommandId::Tables | registry::CommandId::Views
-                    ) {
-                        matches(
-                            catalog.tables.iter().map(|table| catalog.short_name(table)),
-                            value,
-                            false,
-                            CompletionKind::Table,
-                        )
-                    } else if let Some((qualifier, tail)) = value.rsplit_once('.') {
-                        complete_qualified(qualifier, tail, catalog, None)
-                    } else {
-                        catalog.table_completions(value)
-                    };
-                    let mut seen = BTreeSet::new();
-                    choices.retain(|choice| seen.insert(choice.replacement.clone()));
-                    return (offset, choices);
                 }
             }
         }
@@ -344,7 +424,7 @@ pub fn complete_sql(
     ]
     .iter()
     .any(|word| previous.eq_ignore_ascii_case(word));
-    let table_scope = extract_query_tables(before, catalog);
+    let table_scope = extract_query_tables(ctx, before, catalog);
     if let Some((qualifier, tail)) = prefix.rsplit_once('.') {
         return (
             start,
@@ -388,7 +468,7 @@ pub fn complete_sql(
     let mut result = Vec::new();
     let is_pipeline = is_scope_pipeline_query(before);
     let (pipeline_cols, dropped_cols) = if is_pipeline {
-        extract_pipeline_columns(&before[..start], &table_scope.referenced_tables, catalog)
+        extract_pipeline_columns(&before[..start], &table_scope, catalog)
     } else {
         (Vec::new(), BTreeSet::new())
     };
@@ -426,7 +506,17 @@ pub fn complete_sql(
         }
     } else {
         for table in &table_scope.referenced_tables {
-            if let Some(cols) = catalog.columns_by_table.get(table) {
+            if let Some(cols) = table_scope.file_columns.get(table) {
+                for (col, detail) in cols {
+                    if starts(col, prefix) {
+                        result.push(completion_with_detail(
+                            col.clone(),
+                            CompletionKind::Column,
+                            detail.clone(),
+                        ));
+                    }
+                }
+            } else if let Some(cols) = catalog.columns_by_table.get(table) {
                 result.extend(matches(
                     cols.iter().map(String::as_str),
                     prefix,
@@ -483,7 +573,17 @@ pub fn complete_sql(
             }
         } else {
             for table in &table_scope.referenced_tables {
-                if let Some(cols) = catalog.columns_by_table.get(table) {
+                if let Some(cols) = table_scope.file_columns.get(table) {
+                    for (col, detail) in cols {
+                        if contains_ci(col, prefix) {
+                            result.push(completion_with_detail(
+                                col.clone(),
+                                CompletionKind::Column,
+                                detail.clone(),
+                            ));
+                        }
+                    }
+                } else if let Some(cols) = catalog.columns_by_table.get(table) {
                     for col in cols {
                         if contains_ci(col, prefix) {
                             result.push(completion(col.clone(), CompletionKind::Column));
@@ -589,6 +689,29 @@ fn complete_qualified(
     let mut direct_tables: BTreeMap<String, Completion> = BTreeMap::new();
     let mut columns: BTreeMap<String, Completion> = BTreeMap::new();
     let alias_target = column_scope.and_then(|scope| scope.resolve_alias(qualifier));
+
+    if let Some(scope) = column_scope
+        && let Some(target) = alias_target
+        && let Some(cols) = scope.file_columns.get(target)
+    {
+        let mut hits: Vec<&(String, String)> =
+            cols.iter().filter(|(c, _)| starts(c, tail)).collect();
+        if hits.is_empty() && tail.len() >= 2 {
+            hits = cols.iter().filter(|(c, _)| contains_ci(c, tail)).collect();
+        }
+        for (col, detail) in hits {
+            let replacement = format!("{qualifier}.{col}");
+            columns
+                .entry(replacement.clone())
+                .or_insert_with(|| Completion {
+                    display: col.clone(),
+                    replacement,
+                    kind: CompletionKind::Column,
+                    detail: detail.clone(),
+                    expandable: false,
+                });
+        }
+    }
 
     for (table, cols) in &catalog.columns_by_table {
         if column_scope.is_some()
@@ -702,28 +825,13 @@ pub(crate) fn completion_scope(before: &str) -> String {
     if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
         if let Some((cmd, rest)) = trimmed.split_once(char::is_whitespace) {
             let value = rest.trim_start();
-            if let Some(spec) = registry::lookup_command(cmd) {
-                match spec.completer {
-                    ArgCompleter::Setting => {
-                        if spec.id == registry::CommandId::Set
-                            && let Some((key, _)) = value.split_once(char::is_whitespace)
-                        {
-                            return format!(".set {}", key.trim());
-                        }
-                    }
-                    ArgCompleter::Path { .. } => {
-                        let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
-                        let prefix = quote.map_or(value, |ch| &value[ch.len_utf8()..]);
-                        if let Some((dir, _)) = prefix.rsplit_once('/') {
-                            return format!("{dir}/");
-                        }
-                    }
-                    ArgCompleter::Table | ArgCompleter::Catalog => {
-                        if let Some((qual, _)) = value.rsplit_once('.') {
-                            return format!("{qual}.");
-                        }
-                    }
-                    _ => {}
+            if let Some(spec) = registry::lookup_command(cmd)
+                && let ArgCompleter::Path { .. } = spec.completer
+            {
+                let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
+                let prefix = quote.map_or(value, |ch| &value[ch.len_utf8()..]);
+                if let Some((dir, _)) = prefix.rsplit_once('/') {
+                    return format!("{dir}/");
                 }
             }
             return cmd.to_owned();
@@ -1075,13 +1183,19 @@ fn item_output_name(item: &[(&str, Token)]) -> Option<String> {
 
 fn extract_pipeline_columns(
     sql: &str,
-    referenced_tables: &[String],
+    scope: &QueryTableScope,
     catalog: &CatalogSnapshot,
 ) -> (Vec<(String, String)>, BTreeSet<String>) {
     let mut active: Vec<(String, String)> = Vec::new();
     let mut seen = BTreeSet::new();
-    for table in referenced_tables {
-        if let Some(cols) = catalog.columns_by_table.get(table) {
+    for table in &scope.referenced_tables {
+        if let Some(cols) = scope.file_columns.get(table) {
+            for (col, detail) in cols {
+                if seen.insert(col.to_ascii_lowercase()) {
+                    active.push((col.clone(), detail.clone()));
+                }
+            }
+        } else if let Some(cols) = catalog.columns_by_table.get(table) {
             for col in cols {
                 if seen.insert(col.to_ascii_lowercase()) {
                     let detail = catalog.column_type(Some(table), col);

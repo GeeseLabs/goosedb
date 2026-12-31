@@ -70,11 +70,6 @@ pub mod config {
         pub use crate::config::diagnostic::diagnostic;
         pub use crate::config::diagnostic::parse;
     }
-    pub mod export {
-        pub use crate::config::export::ConfigExportFormat;
-        pub use crate::config::export::render_redacted_config;
-        pub use crate::repl::settings::dispatch_repl_config;
-    }
     pub mod layers {
         pub use crate::config::layers::Layer;
         pub use crate::config::layers::Settings;
@@ -201,14 +196,11 @@ pub mod repl {
     pub use crate::repl::output_error;
     pub use crate::repl::run;
     pub mod commands {
-        pub use crate::repl::ident::quote_sql_identifier;
-        pub use crate::repl::ident::table_matches;
         pub use crate::repl::registry::COMMANDS;
-        pub use crate::repl::registry::SETTINGS;
         pub use crate::repl::registry::canonical;
         pub use crate::repl::registry::help;
         pub use crate::repl::registry::lookup_command;
-        pub use crate::repl::registry::lookup_setting;
+        pub use crate::repl::registry::removed_command_hint;
         pub use crate::repl::registry::suggest_command;
     }
     pub mod lexer {
@@ -230,7 +222,6 @@ pub mod repl {
     }
     pub mod history {
         pub use crate::repl::history::ReplHistory;
-        pub use crate::repl::history::clear;
         pub use crate::repl::history::load;
         pub use crate::repl::history::path;
         pub use crate::repl::history::save;
@@ -262,16 +253,14 @@ pub mod stdin_sniff {
 }
 pub mod tui {
     pub use crate::tui::PanicHookGuard;
-    pub use crate::tui::ai::extract_generated_sql;
     pub use crate::tui::app::BackendEvent;
     pub use crate::tui::app::BackendRequest;
-    pub use crate::tui::app::FocusPane;
     pub use crate::tui::app::InspectorTab;
     pub use crate::tui::app::Modal;
     pub use crate::tui::app::StatusKind;
     pub use crate::tui::app::WorkbenchApp;
+    pub use crate::tui::edit_sql_in_external_editor;
     pub use crate::tui::editor::highlight_sql_line;
-    pub use crate::tui::explore::ExplorePipeline;
     pub use crate::tui::theme::Theme;
     pub use crate::tui::theme::ThemeKind;
     pub use crate::tui::theme::has_dsr_cursor_reply;
@@ -290,7 +279,6 @@ pub mod worker {
 }
 pub mod workspace {
     pub use crate::workspace::Fallback;
-    pub use crate::workspace::SessionSettings;
     pub use crate::workspace::WorkspaceEditState;
     pub use crate::workspace::edit;
     pub use crate::workspace::load;

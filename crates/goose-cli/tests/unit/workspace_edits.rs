@@ -121,7 +121,7 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut submissions = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..4 {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut first = String::new();
@@ -204,27 +204,11 @@ dataset = "telemetry"
             .is_err()
     );
     remote
-        .query_timed(".settings catalog", &settings, &mut out, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(out.clone()).unwrap(),
-        "catalog = \"first\" (Goosefile)\n"
-    );
-    remote
         .query_timed("use second", &settings, &mut out, None)
         .await
         .unwrap();
     remote.submit("select 2").await.unwrap();
-    remote
-        .query_timed(".workspace reset", &settings, &mut out, None)
-        .await
-        .unwrap();
-    remote.submit("select 3").await.unwrap();
-    assert_eq!(
-        server.await.unwrap(),
-        vec![json!("first"), json!("second"), json!("first")]
-    );
+    assert_eq!(server.await.unwrap(), vec![json!("first"), json!("second")]);
 }
 
 #[test]
@@ -294,7 +278,6 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
 
     let host = goose_ir::GlobalContext::builder_from_host().build();
     let base = WorkspaceSpec::default();
-    let mut layers = api::workspace::SessionSettings::default();
     let mut out = Vec::new();
 
     // Catalog-qualified CREATE VIEW / DROP VIEW and DDL variants must pass through to SQL engine.
@@ -310,8 +293,6 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
             sql,
             api::workspace::WorkspaceEditState {
                 current: &base,
-                baseline: &base,
-                layers: &mut layers,
                 posture: goose_io::workspace::TrustPosture::TrustedHost,
             },
             &mut out,
@@ -328,8 +309,6 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
         "CREATE VIEW v_local AS SELECT 1 AS n",
         api::workspace::WorkspaceEditState {
             current: &base,
-            baseline: &base,
-            layers: &mut layers,
             posture: goose_io::workspace::TrustPosture::TrustedHost,
         },
         &mut out,
@@ -350,8 +329,6 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
         &attach_sql,
         api::workspace::WorkspaceEditState {
             current: &base,
-            baseline: &base,
-            layers: &mut layers,
             posture: goose_io::workspace::TrustPosture::TrustedHost,
         },
         &mut out,

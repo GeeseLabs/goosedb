@@ -35,7 +35,6 @@ fn tui_interactive_errors_do_not_poison_clean_exit() {
         vec![],
         Default::default(),
         settings,
-        None,
     );
     for error in [
         CliError::interrupted(),
@@ -113,7 +112,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         vec!["memory".into()],
         Default::default(),
         settings,
-        None,
     );
 
     // Emit intermediate message + expanded card + normal table + final table.
@@ -127,7 +125,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         BackendEvent::StatementOutput {
             sql: "SELECT 111 AS exp_col".into(),
             output: make_output("exp_col", 111),
-            table_pattern: None,
             plan_only: false,
             expanded: true,
         },
@@ -137,7 +134,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         BackendEvent::StatementOutput {
             sql: "SELECT 222 AS b".into(),
             output: make_output("b", 222),
-            table_pattern: None,
             plan_only: false,
             expanded: false,
         },
@@ -147,7 +143,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         BackendEvent::QueryFinished {
             sql: "SELECT 333 AS c".into(),
             output: make_output("c", 333),
-            table_pattern: None,
             plan_only: false,
             catalog: None,
             connection_label: "local".into(),
@@ -199,7 +194,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         BackendEvent::StatementOutput {
             sql: "SELECT 444 AS kept".into(),
             output: make_output("kept", 444),
-            table_pattern: None,
             plan_only: false,
             expanded: false,
         },
@@ -225,7 +219,6 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         BackendEvent::StatementOutput {
             sql: "SELECT 555 AS before_cancel".into(),
             output: make_output("before_cancel", 555),
-            table_pattern: None,
             plan_only: false,
             expanded: false,
         },

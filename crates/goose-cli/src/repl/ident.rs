@@ -132,22 +132,6 @@ pub(crate) fn split_dotted_first(name: &str) -> (&str, Option<&str>) {
     (name, None)
 }
 
-/// Splits a dotted qualified identifier into raw (quote-preserving) non-empty segments.
-pub(crate) fn split_qualified(name: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = name;
-    loop {
-        let (head, tail) = split_dotted_first(rest);
-        if !head.is_empty() {
-            parts.push(head.to_owned());
-        }
-        match tail {
-            Some(next) => rest = next,
-            None => return parts,
-        }
-    }
-}
-
 pub(crate) fn unquote(value: &str) -> &str {
     for quote in ['\'', '"'] {
         if let Some(inner) = value
@@ -187,93 +171,6 @@ pub(crate) fn resolve_path(ctx: &goose_ir::GlobalContext, value: &str) -> PathBu
     PathBuf::from(value)
 }
 
-fn single_quoted_path_literal(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
-    if inner.is_empty() {
-        return None;
-    }
-    let mut chars = inner.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            chars.next_if_eq(&'\'')?;
-        }
-    }
-    Some(trimmed.to_owned())
-}
-
-fn is_local_data_file(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.contains(['"', '\'']) {
-        return false;
-    }
-    crate::dataset::format_name(trimmed).is_some() && std::path::Path::new(trimmed).is_file()
-}
-
-/// Formats a `.use <catalog[.namespace]>` target for SQL `USE`, folding unquoted ASCII
-/// identifiers to lowercase while preserving explicit double-quoted identifiers.
-pub(crate) fn format_use_target(value: &str) -> exn::Result<String, CliError> {
-    let invalid = || {
-        CliError::invalid_arg(
-            "Expected a catalog or catalog.namespace target with nonempty segments",
-        )
-    };
-    let raw_parts = parse_dotted_segments(value.trim()).ok_or_else(invalid)?;
-    if raw_parts.len() > 2 {
-        return Err(invalid().into());
-    }
-    let mut parts = Vec::with_capacity(raw_parts.len());
-    for seg in raw_parts {
-        let text = if seg.was_quoted {
-            seg.text
-        } else {
-            seg.text.trim().to_ascii_lowercase()
-        };
-        if text.is_empty() {
-            return Err(invalid().into());
-        }
-        parts.push((text, seg.was_quoted));
-    }
-    let is_simple_ident = |s: &str| {
-        let mut bytes = s.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    Ok(parts
-        .into_iter()
-        .map(|(seg, explicit_quote)| {
-            if !explicit_quote && is_simple_ident(&seg) {
-                seg
-            } else {
-                quote_ident(&seg)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("."))
-}
-
-/// Quotes a table or catalog.namespace.table identifier (or preserves a quoted file path).
-pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
-    if let Some(literal) = single_quoted_path_literal(value) {
-        return Ok(literal);
-    }
-    if is_local_data_file(value) {
-        return Ok(quote_string_literal(value.trim()));
-    }
-    quote_sql_identifier(value)
-}
-
-/// Quotes each segment of a possibly qualified table name. A name never stands for a file, and a
-/// double-quoted segment keeps its spaces.
-pub fn quote_sql_identifier(value: &str) -> exn::Result<String, CliError> {
-    let segments = parse_dotted_segments(value.trim()).ok_or_else(|| {
-        CliError::invalid_arg("Expected a table name with nonempty identifier segments")
-    })?;
-    quote_qualified(&segments)
-}
-
 pub(crate) fn quote_qualified(parts: &[impl AsRef<str>]) -> exn::Result<String, CliError> {
     if parts.is_empty() {
         exn::bail!(CliError::invalid_arg(
@@ -291,31 +188,4 @@ pub(crate) fn quote_qualified(parts: &[impl AsRef<str>]) -> exn::Result<String, 
         formatted.push(quote_ident(name));
     }
     Ok(formatted.join("."))
-}
-
-/// Wildcard table filter matching (`*`, `%`, `?`, `_`).
-pub fn table_matches(table: &str, pattern: &str) -> bool {
-    let pattern = pattern.to_lowercase();
-    let table = table.to_lowercase();
-    if !pattern.contains(['*', '%', '?']) {
-        return table.contains(&pattern);
-    }
-    let sql_wildcard = pattern.contains('%');
-    let table: Vec<char> = table.chars().collect();
-    let mut matches = vec![false; table.len() + 1];
-    matches[0] = true;
-    for ch in pattern.chars() {
-        if matches!(ch, '*' | '%') {
-            for i in 1..matches.len() {
-                matches[i] |= matches[i - 1];
-            }
-        } else {
-            for i in (1..matches.len()).rev() {
-                matches[i] = matches[i - 1]
-                    && (ch == '?' || (sql_wildcard && ch == '_') || ch == table[i - 1]);
-            }
-            matches[0] = false;
-        }
-    }
-    matches[table.len()]
 }

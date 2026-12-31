@@ -12,69 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keyboard, mouse, and bracketed-paste input handlers for the TUI workbench.
+//! Keyboard and bracketed-paste input handlers for the TUI workbench.
 
 use std::sync::Arc;
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
-use crossterm::event::MouseButton;
-use crossterm::event::MouseEvent;
-use crossterm::event::MouseEventKind;
-use ratatui::layout::Rect;
 
-use crate::repl::ident::expand_path;
 use crate::repl::lexer::is_complete;
-use crate::tui::app::BackendRequest;
-use crate::tui::app::EXPORT_FORMATS;
-use crate::tui::app::FocusPane;
 use crate::tui::app::InspectorTab;
 use crate::tui::app::Modal;
 use crate::tui::app::StatusKind;
 use crate::tui::app::WorkbenchApp;
-use crate::tui::catalog::CatalogAction;
-use crate::tui::explore::FILTER_OPS;
-use crate::tui::grid::GridClick;
-use crate::tui::modals::replace_extension;
 use crate::tui::transcript::TurnBody;
 
 impl WorkbenchApp {
     pub fn handle_paste(&mut self, text: &str) {
         self.last_interrupt_empty = false;
+        self.pending_ctrl_x = false;
         match &mut self.modal {
             Some(Modal::HistorySearch { query, selected }) => {
                 query.push_str(&text.replace(['\r', '\n'], " "));
                 *selected = 0;
             }
-            Some(Modal::Export { path, error, .. }) => {
-                path.push_str(&text.replace(['\r', '\n'], ""));
-                *error = None;
-            }
-            Some(Modal::ColumnFilter { value, error, .. }) => {
-                value.push_str(&text.replace(['\r', '\n'], " "));
-                *error = None;
-            }
             Some(_) => {}
             None => {
-                if self.focus == FocusPane::Catalog && self.catalog.filtering {
-                    let mut next = self.catalog.filter.clone();
-                    next.push_str(&text.replace(['\r', '\n'], ""));
-                    self.catalog.set_filter(next);
-                } else {
-                    self.focus = FocusPane::Prompt;
-                    self.editor.insert_str(text);
-                }
+                self.editor.insert_str(text);
             }
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now_ns: u64) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         // Ctrl+Q always exits immediately without dispatching unsent queued requests.
         if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
-            if self.is_running() || self.pending_refresh {
+            self.pending_ctrl_x = false;
+            if self.is_running() {
                 self.cancel_requested = true;
             }
             self.pending_requests.clear();
@@ -85,33 +61,22 @@ impl WorkbenchApp {
 
         // Ctrl+C cancels running query, closes modal/completion, clears prompt, or double-exits.
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
-            if self.is_running() || self.pending_refresh {
-                let was_running = self.is_running();
+            self.pending_ctrl_x = false;
+            if self.is_running() {
                 let had_unsent = !self.pending_requests.is_empty();
                 self.clear_script_state();
-                self.auto_open_inspector = false;
                 self.last_interrupt_empty = false;
                 if had_unsent {
                     self.pending_requests.clear();
-                    self.pending_refresh = false;
-                    if was_running {
-                        self.live.stop();
-                        self.run_started_ns = None;
-                        self.pending_force_expanded = false;
-                        self.pending_meta_suffix = None;
-                        self.pending_connect = false;
-                        self.pending_context_switch = false;
-                        self.pending_explore_dispatch = false;
-                        if let Some(prev) = self.explore_rollback.take() {
-                            self.explore = prev;
-                        }
-                        self.session.once = None;
-                        self.status = StatusKind::Cancelled;
-                        self.status_detail = "Cancelled".to_owned();
-                        self.transcript.finish_running(TurnBody::Cancelled);
-                    } else {
-                        self.status_detail = "Cancelled".to_owned();
-                    }
+                    self.live.stop();
+                    self.run_started_ns = None;
+                    self.pending_force_expanded = false;
+                    self.pending_connect = false;
+                    self.pending_context_switch = false;
+                    self.session.once = None;
+                    self.status = StatusKind::Cancelled;
+                    self.status_detail = "Cancelled".to_owned();
+                    self.transcript.finish_running(TurnBody::Cancelled);
                 } else {
                     self.cancel_requested = true;
                     self.status_detail = "Cancelling…".to_owned();
@@ -144,8 +109,23 @@ impl WorkbenchApp {
         self.last_interrupt_empty = false;
 
         if self.modal.is_some() {
-            self.handle_modal_key(key, now_ns);
+            self.pending_ctrl_x = false;
+            self.handle_modal_key(key);
             return;
+        }
+
+        // Complete pending `Ctrl+X` chord (`Ctrl+X Ctrl+E` launches `$EDITOR`).
+        if std::mem::take(&mut self.pending_ctrl_x) {
+            if matches!(key.code, KeyCode::Char('e' | 'E')) && !alt && !self.is_running() {
+                self.editor.dismiss_completion();
+                self.external_editor_requested = true;
+                return;
+            }
+            if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('g' | 'G'))) {
+                self.status_detail = "Ready".to_owned();
+                return;
+            }
+            self.status_detail = "Ready".to_owned();
         }
 
         // Global shortcuts.
@@ -178,15 +158,6 @@ impl WorkbenchApp {
                 });
                 return;
             }
-            KeyCode::Char('b' | 'B') if ctrl => {
-                self.catalog.toggle_visible();
-                self.focus = if self.catalog.visible {
-                    FocusPane::Catalog
-                } else {
-                    FocusPane::Prompt
-                };
-                return;
-            }
             KeyCode::Char('r' | 'R') if ctrl => {
                 self.modal = Some(Modal::HistorySearch {
                     query: String::new(),
@@ -194,8 +165,9 @@ impl WorkbenchApp {
                 });
                 return;
             }
-            KeyCode::Char('s' | 'S') if ctrl => {
-                self.open_export_modal();
+            KeyCode::Char('x' | 'X') if ctrl && !self.is_running() => {
+                self.pending_ctrl_x = true;
+                self.status_detail = "^X- (^E edit in $EDITOR)".to_owned();
                 return;
             }
             KeyCode::Char('t' | 'T') if ctrl => {
@@ -220,123 +192,15 @@ impl WorkbenchApp {
                 return;
             }
             KeyCode::BackTab => {
-                if self.focus == FocusPane::Prompt
-                    && let Some(popup) = &mut self.editor.completion
-                {
+                if let Some(popup) = &mut self.editor.completion {
                     popup.prev();
-                    return;
-                }
-                if self.catalog.visible {
-                    self.focus = match self.focus {
-                        FocusPane::Prompt => FocusPane::Catalog,
-                        FocusPane::Catalog => FocusPane::Prompt,
-                    };
                 }
                 return;
             }
             _ => {}
         }
 
-        match self.focus {
-            FocusPane::Catalog => self.handle_catalog_key(key, now_ns),
-            FocusPane::Prompt => self.handle_prompt_key(key, now_ns),
-        }
-    }
-
-    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, now_ns: u64) {
-        let col = mouse.column;
-        let row = mouse.row;
-        let mut header_sort_col: Option<usize> = None;
-        match &mut self.modal {
-            Some(Modal::CellInspector { scroll }) => {
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
-                    MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3),
-                    _ => {}
-                }
-                return;
-            }
-            Some(Modal::Inspector { tab }) => {
-                match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        if contains(self.hitbox.inspector_tabs, col, row) {
-                            let rel_x = col.saturating_sub(self.hitbox.inspector_tabs.x);
-                            if rel_x < 18 {
-                                *tab = InspectorTab::Results;
-                            } else if rel_x < 30 {
-                                *tab = InspectorTab::Plan;
-                            } else {
-                                *tab = InspectorTab::Profile;
-                            }
-                        } else if contains(self.hitbox.inspector_body, col, row)
-                            && *tab == InspectorTab::Results
-                        {
-                            let rel_x =
-                                usize::from(col.saturating_sub(self.hitbox.inspector_body.x));
-                            let rel_y =
-                                usize::from(row.saturating_sub(self.hitbox.inspector_body.y));
-                            let show_types = self.session.settings.render.show_types
-                                && self.hitbox.inspector_body.height >= 6;
-                            if let GridClick::Header(col_idx) =
-                                self.grid.click_at(rel_x, rel_y, show_types)
-                            {
-                                header_sort_col = Some(col_idx);
-                            }
-                        }
-                    }
-                    MouseEventKind::ScrollUp => match tab {
-                        InspectorTab::Results => self.grid.move_up(3),
-                        InspectorTab::Plan => self.plan.scroll_up(3),
-                        InspectorTab::Profile => self.profile.scroll_up(3),
-                    },
-                    MouseEventKind::ScrollDown => match tab {
-                        InspectorTab::Results => self.grid.move_down(3),
-                        InspectorTab::Plan => self.plan.scroll_down(3),
-                        InspectorTab::Profile => self.profile.scroll_down(3),
-                    },
-                    _ => {}
-                }
-                if let Some(col_idx) = header_sort_col {
-                    self.explore_cycle_sort(col_idx, now_ns);
-                }
-                return;
-            }
-            Some(_) => return,
-            None => {}
-        }
-
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if self.catalog.visible && contains(self.hitbox.catalog, col, row) {
-                    self.focus = FocusPane::Catalog;
-                    let inner_y = row.saturating_sub(self.hitbox.catalog.y + 1);
-                    let offset =
-                        usize::from(self.catalog.filtering || !self.catalog.filter.is_empty());
-                    if usize::from(inner_y) >= offset {
-                        self.catalog.click_row(usize::from(inner_y) - offset);
-                    }
-                } else if contains(self.hitbox.composer, col, row)
-                    || contains(self.hitbox.transcript, col, row)
-                {
-                    self.focus = FocusPane::Prompt;
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                if self.catalog.visible && contains(self.hitbox.catalog, col, row) {
-                    self.catalog.scroll_up(3);
-                } else if contains(self.hitbox.transcript, col, row) {
-                    self.transcript.scroll_up(3);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                if self.catalog.visible && contains(self.hitbox.catalog, col, row) {
-                    self.catalog.scroll_down(3);
-                } else if contains(self.hitbox.transcript, col, row) {
-                    self.transcript.scroll_down(3);
-                }
-            }
-            _ => {}
-        }
+        self.handle_prompt_key(key, now_ns);
     }
 
     fn cycle_theme(&mut self) {
@@ -349,19 +213,7 @@ impl WorkbenchApp {
         self.modal = Some(Modal::Inspector { tab });
     }
 
-    fn open_export_modal(&mut self) {
-        if !self.grid.can_export() {
-            self.status_detail = "No query result to export".to_owned();
-            return;
-        }
-        self.modal = Some(Modal::Export {
-            path: "results.csv".to_owned(),
-            format_idx: 0,
-            error: None,
-        });
-    }
-
-    fn handle_modal_key(&mut self, key: KeyEvent, now_ns: u64) {
+    fn handle_modal_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(mut modal) = self.modal.take() else {
             return;
@@ -394,18 +246,6 @@ impl WorkbenchApp {
                     *tab = tab.prev();
                     true
                 }
-                KeyCode::Char('e') if !ctrl => {
-                    self.explore_edit_sql();
-                    return;
-                }
-                KeyCode::Char('x') if !ctrl => {
-                    self.open_export_modal();
-                    return;
-                }
-                KeyCode::Char('s' | 'S') if ctrl => {
-                    self.open_export_modal();
-                    return;
-                }
                 _ => {
                     match tab {
                         InspectorTab::Results => match key.code {
@@ -419,20 +259,6 @@ impl WorkbenchApp {
                             KeyCode::Char('G') | KeyCode::End => self.grid.jump_bottom(),
                             KeyCode::Char('0') => self.grid.jump_first_col(),
                             KeyCode::Char('$') => self.grid.jump_last_col(),
-                            KeyCode::Char('f') if !ctrl => {
-                                if self.open_column_filter_modal() {
-                                    return;
-                                }
-                            }
-                            KeyCode::Char('=') if !ctrl => self.explore_quick_match(now_ns),
-                            KeyCode::Char('s') if !ctrl => {
-                                self.explore_cycle_sort(self.grid.selected_col, now_ns);
-                            }
-                            KeyCode::Char('g') if !ctrl => self.explore_group_count(now_ns),
-                            KeyCode::Char('n') if !ctrl => self.explore_cycle_nulls(now_ns),
-                            KeyCode::Char('S') if !ctrl => self.explore_toggle_summarize(now_ns),
-                            KeyCode::Char('u') if !ctrl => self.explore_undo(now_ns),
-                            KeyCode::Backspace => self.explore_undo(now_ns),
                             KeyCode::Enter | KeyCode::Char(' ')
                                 if self.grid.selected_cell().is_some() =>
                             {
@@ -499,7 +325,6 @@ impl WorkbenchApp {
                     KeyCode::Enter => {
                         if let Some(entry) = matches.get(*selected) {
                             self.editor.set_text(entry);
-                            self.focus = FocusPane::Prompt;
                         }
                         false
                     }
@@ -526,222 +351,9 @@ impl WorkbenchApp {
                     _ => true,
                 }
             }
-            Modal::Export {
-                path,
-                format_idx,
-                error,
-            } => match key.code {
-                KeyCode::Esc => false,
-                KeyCode::Tab | KeyCode::Right => {
-                    *format_idx = (*format_idx + 1) % EXPORT_FORMATS.len();
-                    *path = replace_extension(path, EXPORT_FORMATS[*format_idx]);
-                    *error = None;
-                    true
-                }
-                KeyCode::BackTab | KeyCode::Left => {
-                    *format_idx = (*format_idx + EXPORT_FORMATS.len() - 1) % EXPORT_FORMATS.len();
-                    *path = replace_extension(path, EXPORT_FORMATS[*format_idx]);
-                    *error = None;
-                    true
-                }
-                KeyCode::Backspace => {
-                    path.pop();
-                    *error = None;
-                    true
-                }
-                KeyCode::Enter => {
-                    let trimmed = path.trim();
-                    if trimmed.is_empty() {
-                        *error = Some("Output path cannot be empty".to_owned());
-                        true
-                    } else {
-                        let expanded = expand_path(self.ctx(), trimmed);
-                        let fmt = EXPORT_FORMATS[*format_idx];
-                        match self
-                            .grid
-                            .export_to(&expanded, fmt, &self.session.settings.render)
-                        {
-                            Ok(rows) => {
-                                let msg = format!(
-                                    "Exported {rows} rows ({}) to {}",
-                                    fmt.name(),
-                                    expanded.display()
-                                );
-                                self.status_detail = msg.clone();
-                                self.transcript.push_notice(msg);
-                                false
-                            }
-                            Err(err) => {
-                                *error = Some(err.to_string());
-                                true
-                            }
-                        }
-                    }
-                }
-                KeyCode::Char(ch) if !ctrl => {
-                    path.push(ch);
-                    *error = None;
-                    true
-                }
-                _ => true,
-            },
-            Modal::ColumnFilter {
-                column,
-                kind,
-                op_idx,
-                value,
-                error,
-            } => match key.code {
-                KeyCode::Esc => {
-                    self.modal = Some(Modal::Inspector {
-                        tab: InspectorTab::Results,
-                    });
-                    return;
-                }
-                KeyCode::Tab | KeyCode::Right => {
-                    *op_idx = (*op_idx + 1) % FILTER_OPS.len();
-                    *error = None;
-                    true
-                }
-                KeyCode::BackTab | KeyCode::Left => {
-                    *op_idx = (*op_idx + FILTER_OPS.len() - 1) % FILTER_OPS.len();
-                    *error = None;
-                    true
-                }
-                KeyCode::Char('u') if ctrl => {
-                    value.clear();
-                    *error = None;
-                    true
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                    *error = None;
-                    true
-                }
-                KeyCode::Enter => {
-                    match self.apply_column_filter(
-                        column.clone(),
-                        *kind,
-                        *op_idx,
-                        value.clone(),
-                        now_ns,
-                    ) {
-                        Ok(()) => return,
-                        Err(msg) => {
-                            *error = Some(msg);
-                            true
-                        }
-                    }
-                }
-                KeyCode::Char(ch) if !ctrl => {
-                    value.push(ch);
-                    *error = None;
-                    true
-                }
-                _ => true,
-            },
         };
         if keep {
             self.modal = Some(modal);
-        }
-    }
-
-    fn handle_catalog_key(&mut self, key: KeyEvent, now_ns: u64) {
-        if self.catalog.filtering {
-            match key.code {
-                KeyCode::Esc => {
-                    self.catalog.filtering = false;
-                    self.catalog.set_filter(String::new());
-                }
-                KeyCode::Enter => {
-                    self.catalog.filtering = false;
-                }
-                KeyCode::Backspace => {
-                    let mut next = self.catalog.filter.clone();
-                    next.pop();
-                    self.catalog.set_filter(next);
-                }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let mut next = self.catalog.filter.clone();
-                    next.push(ch);
-                    self.catalog.set_filter(next);
-                }
-                _ => {}
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Tab | KeyCode::Esc => self.focus = FocusPane::Prompt,
-            KeyCode::Up | KeyCode::Char('k') => self.catalog.move_up(),
-            KeyCode::Down | KeyCode::Char('j') => self.catalog.move_down(),
-            KeyCode::Right | KeyCode::Char('l') => self.catalog.expand_selected(),
-            KeyCode::Left | KeyCode::Char('h') => self.catalog.collapse_selected(),
-            KeyCode::Char(' ') => self.catalog.toggle_expand(),
-            KeyCode::Char('/') => {
-                self.catalog.filtering = true;
-            }
-            KeyCode::Char('r') => {
-                if self.has_inflight_request() {
-                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
-                    return;
-                }
-                self.pending_refresh = true;
-                self.pending_requests.push(BackendRequest::RefreshCatalog);
-                self.status_detail = "Refreshing catalog…".to_owned();
-            }
-            KeyCode::Enter => {
-                if let Some(action) = self.catalog.activate_selected() {
-                    self.apply_catalog_action(action, now_ns);
-                }
-            }
-            KeyCode::Char('i') => {
-                if let Some(action) = self.catalog.insert_selected() {
-                    self.apply_catalog_action(action, now_ns);
-                }
-            }
-            KeyCode::Char('d') => {
-                if let Some(action) = self.catalog.describe_selected() {
-                    self.apply_catalog_action(action, now_ns);
-                }
-            }
-            KeyCode::Char('s') => {
-                if let Some(action) = self.catalog.summarize_selected() {
-                    self.apply_catalog_action(action, now_ns);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_catalog_action(&mut self, action: CatalogAction, now_ns: u64) {
-        self.focus = FocusPane::Prompt;
-        match action {
-            CatalogAction::InsertText(text) => {
-                self.editor.insert_str(&text);
-            }
-            CatalogAction::PreviewSql(sql) => {
-                if self.has_inflight_request() {
-                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
-                    return;
-                }
-                self.dispatch_sql(&sql, None, false, now_ns);
-            }
-            CatalogAction::Describe(table) => {
-                if self.has_inflight_request() {
-                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
-                    return;
-                }
-                let sql = format!("DESCRIBE {table};");
-                self.dispatch_sql(&sql, None, false, now_ns);
-            }
-            CatalogAction::Summarize(table) => {
-                if self.has_inflight_request() {
-                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
-                    return;
-                }
-                let sql = format!("SUMMARIZE {table};");
-                self.dispatch_sql(&sql, None, false, now_ns);
-            }
         }
     }
 
@@ -797,16 +409,12 @@ impl WorkbenchApp {
 
         match key.code {
             KeyCode::Tab => {
-                if self.editor.is_empty() && self.catalog.visible {
-                    self.focus = FocusPane::Catalog;
-                } else {
-                    self.editor.trigger_completion(&ctx, &self.catalog_snapshot);
-                    if let Some(popup) = &self.editor.completion
-                        && popup.items.len() == 1
-                    {
-                        self.editor
-                            .accept_completion(&ctx, &self.catalog_snapshot, false);
-                    }
+                self.editor.trigger_completion(&ctx, &self.catalog_snapshot);
+                if let Some(popup) = &self.editor.completion
+                    && popup.items.len() == 1
+                {
+                    self.editor
+                        .accept_completion(&ctx, &self.catalog_snapshot, false);
                 }
             }
             KeyCode::Char(' ') if ctrl => {
@@ -906,11 +514,4 @@ impl WorkbenchApp {
             _ => {}
         }
     }
-}
-
-fn contains(rect: Rect, x: u16, y: u16) -> bool {
-    x >= rect.x
-        && x < rect.x.saturating_add(rect.width)
-        && y >= rect.y
-        && y < rect.y.saturating_add(rect.height)
 }

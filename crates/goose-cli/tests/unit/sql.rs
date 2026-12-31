@@ -34,7 +34,7 @@ fn local_catalog_retains_component_names_and_invalidates_on_changes() {
     let before = sql.catalog_snapshot();
     assert!(before.columns_by_table.contains_key("sample.tpch.nation"));
     assert!(!before.tables.iter().any(|name| name == "nation"));
-    sql.edit_workspace(".workspace reset", &mut io::sink())
+    sql.execute("USE memory", false, &AtomicBool::new(false))
         .unwrap();
     let output = sql
         .execute(
@@ -51,6 +51,63 @@ fn local_catalog_retains_component_names_and_invalidates_on_changes() {
     sql.execute("SELECT 1", false, &AtomicBool::new(false))
         .unwrap();
     assert!(sql.catalog.lock().is_some());
+}
+
+#[test]
+fn read_only_sql_verbs_preserve_catalog_cache_while_ddl_invalidates() {
+    let sql = local(":memory:");
+    let cancel = AtomicBool::new(false);
+
+    sql.execute(
+        "CREATE TEMP TABLE ro_items (cat VARCHAR, metric VARCHAR, val INT)",
+        false,
+        &cancel,
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO ro_items VALUES ('a', 'x', 10), ('b', 'y', 20)",
+        false,
+        &cancel,
+    )
+    .unwrap();
+
+    let _ = sql.catalog_snapshot();
+    assert!(sql.catalog.lock().is_some());
+
+    for query in [
+        "SELECT * FROM ro_items",
+        "FROM ro_items LIMIT 5",
+        "-- comment\nFROM ro_items",
+        "/* block */ WITH cte AS (SELECT 1 AS n) SELECT * FROM cte",
+        "VALUES (1, 'a'), (2, 'b')",
+        "PIVOT ro_items ON metric USING SUM(val) GROUP BY cat",
+        "UNPIVOT (SELECT 'a' AS cat, 1 AS x, 2 AS y) ON x, y INTO NAME k VALUE v",
+        "SHOW TABLES",
+        "DESCRIBE ro_items",
+        "DESC ro_items",
+        "EXPLAIN SELECT * FROM ro_items",
+        "SUMMARIZE ro_items",
+    ] {
+        sql.execute(query, false, &cancel).unwrap();
+        assert!(
+            sql.catalog.lock().is_some(),
+            "read-only query must not invalidate catalog cache: {query}"
+        );
+    }
+
+    sql.execute(
+        "CREATE TEMP TABLE ro_items_2 AS SELECT 1 AS n",
+        false,
+        &cancel,
+    )
+    .unwrap();
+    assert!(sql.catalog.lock().is_none());
+
+    let _ = sql.catalog_snapshot();
+    assert!(sql.catalog.lock().is_some());
+    sql.execute("DROP TABLE ro_items_2", false, &cancel)
+        .unwrap();
+    assert!(sql.catalog.lock().is_none());
 }
 
 #[test]

@@ -88,19 +88,6 @@ impl ReplHistory {
         self.new_entries = self.new_entries.saturating_add(1).min(self.entries.len());
         true
     }
-
-    pub fn set_max_len(&mut self, len: usize) {
-        self.limit = len;
-        while self.entries.len() > len {
-            self.entries.pop_front();
-        }
-        self.new_entries = self.new_entries.min(self.entries.len());
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.new_entries = 0;
-    }
 }
 
 pub fn path(ctx: &goose_ir::GlobalContext) -> Option<PathBuf> {
@@ -366,26 +353,6 @@ pub fn save(history: &mut ReplHistory, path: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     write_entries(&file, merged.entries.iter())?;
     history.new_entries = 0;
-    Ok(())
-}
-
-pub fn clear(history: &mut ReplHistory, path: Option<&Path>) -> io::Result<()> {
-    if let Some(path) = path {
-        match OpenOptions::new().read(true).write(true).open(path) {
-            Ok(mut file) => {
-                file.lock()?;
-                restrict_permissions(&file)?;
-                let header = b"#GOOSE_HISTORY_1\n";
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(header)?;
-                file.flush()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    history.clear();
     Ok(())
 }
 

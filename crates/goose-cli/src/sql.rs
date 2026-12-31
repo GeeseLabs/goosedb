@@ -357,7 +357,6 @@ pub(crate) async fn run(
         );
     }
     mode.timer = settings.timing;
-    mode.ai_cmd = settings.ai_cmd.clone();
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
     mode.render.expanded = settings.expanded;
@@ -808,23 +807,11 @@ async fn run_remote_sql(
             let connection = std::cell::RefCell::new(Connection::remote(remote));
             let mut interrupt = repl::Interrupt::new()?;
             let reader = io::BufReader::new(io::Cursor::new(prefix).chain(io::stdin().lock()));
-            return repl::run_with_ai_context(
-                reader,
-                io::stdout(),
-                mode,
-                || {
-                    let conn = connection.borrow();
-                    (
-                        crate::tui::ai::active_catalog_from_label(&conn.label()),
-                        conn.catalog(),
-                    )
-                },
-                |text, mode, out| {
-                    connection
-                        .borrow_mut()
-                        .execute(text, mode, out, &mut interrupt)
-                },
-            );
+            return repl::run(reader, io::stdout(), mode, |text, mode, out| {
+                connection
+                    .borrow_mut()
+                    .execute(text, mode, out, &mut interrupt)
+            });
         }
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
@@ -1064,23 +1051,11 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 std::cell::RefCell::new(Connection::local(local, cfg.warehouse.as_deref()));
             let mut interrupt = repl::Interrupt::new()?;
             let reader = io::BufReader::new(io::Cursor::new(prefix).chain(io::stdin().lock()));
-            repl::run_with_ai_context(
-                reader,
-                io::stdout(),
-                cfg.mode,
-                || {
-                    let conn = connection.borrow();
-                    (
-                        crate::tui::ai::active_catalog_from_label(&conn.label()),
-                        conn.catalog(),
-                    )
-                },
-                |text, mode, out| {
-                    connection
-                        .borrow_mut()
-                        .execute(text, mode, out, &mut interrupt)
-                },
-            )
+            repl::run(reader, io::stdout(), cfg.mode, |text, mode, out| {
+                connection
+                    .borrow_mut()
+                    .execute(text, mode, out, &mut interrupt)
+            })
         } else {
             run_interactive_repl(
                 Connection::local(local, cfg.warehouse.as_deref()),

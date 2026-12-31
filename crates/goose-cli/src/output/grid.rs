@@ -26,7 +26,6 @@ use crate::output::cell::OutputColumn;
 use crate::output::cell::cell;
 use crate::output::cell::cell_text_human;
 use crate::output::cell::rows;
-use crate::output::filter_tables;
 
 pub(crate) struct PreviewGrid {
     pub(crate) columns: Vec<GridColumn>,
@@ -59,14 +58,9 @@ pub struct GridCell {
 
 fn filtered_columns_and_batches<'a>(
     output: &'a QueryOutput,
-    options: &RenderOptions,
+    _options: &RenderOptions,
 ) -> (Vec<GridColumn>, Cow<'a, [RowVector]>, usize) {
-    let batches = if let Some(pattern) = options.table_pattern.as_deref().filter(|p| !p.is_empty())
-    {
-        Cow::Owned(filter_tables(&output.schema, &output.batches, pattern))
-    } else {
-        Cow::Borrowed(output.batches.as_slice())
-    };
+    let batches = Cow::Borrowed(output.batches.as_slice());
     let columns = output
         .schema
         .fields

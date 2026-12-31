@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Modal and inline-drawer renderers for the REPL workbench (`Ctrl+O`, `Ctrl+R`, `Ctrl+S`, `F1`).
-
-use std::path::PathBuf;
+//! On-demand read-only overlays for the REPL workbench (`Ctrl+O`, `Ctrl+R`, `F1`).
 
 use ratatui::Frame;
 use ratatui::layout::Constraint;
@@ -34,15 +32,9 @@ use ratatui::widgets::ListItem;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
 
-use crate::cli::OutputFormat;
-use crate::output::GridCellKind;
-use crate::tui::app::EXPORT_FORMATS;
 use crate::tui::app::InspectorTab;
 use crate::tui::app::Modal;
 use crate::tui::app::WorkbenchApp;
-use crate::tui::explore::FILTER_OPS;
-use crate::tui::explore::INSPECTOR_EXPLORE_HINTS;
-use crate::tui::explore::format_filter_predicate;
 use crate::tui::grid::centered_rect;
 use crate::tui::grid::render_cell_inspector;
 use crate::tui::theme::Theme;
@@ -59,8 +51,6 @@ pub(crate) fn render_modal(
         Modal::Help => centered_rect(full, 78, 76),
         Modal::Inspector { .. } => centered_rect(full, 92, 86),
         Modal::CellInspector { .. } | Modal::HistorySearch { .. } => centered_rect(full, 76, 65),
-        Modal::Export { .. } => centered_rect(full, 62, 34),
-        Modal::ColumnFilter { .. } => centered_rect(full, 68, 38),
     };
     render_modal_in(app, frame, area, modal, theme);
 }
@@ -83,27 +73,6 @@ pub(crate) fn render_modal_in(
         Modal::HistorySearch { query, selected } => {
             render_history_modal(app, frame, area, query, *selected, theme);
         }
-        Modal::Export {
-            path,
-            format_idx,
-            error,
-        } => render_export_modal(frame, area, path, *format_idx, error.as_deref(), theme),
-        Modal::ColumnFilter {
-            column,
-            kind,
-            op_idx,
-            value,
-            error,
-        } => render_column_filter_modal(
-            frame,
-            area,
-            column,
-            *kind,
-            *op_idx,
-            value,
-            error.as_deref(),
-            theme,
-        ),
     }
 }
 
@@ -114,24 +83,11 @@ fn render_inspector_modal(
     tab: InspectorTab,
     theme: Theme,
 ) {
-    let title = if app.explore.step_count() > 0 {
-        format!(
-            " RESULT INSPECTOR (^O) · {} explore {} ",
-            app.explore.step_count(),
-            if app.explore.step_count() == 1 {
-                "step"
-            } else {
-                "steps"
-            }
-        )
-    } else {
-        " RESULT INSPECTOR (^O) ".to_owned()
-    };
     let inner = modal_frame(
         frame,
         area,
-        &title,
-        " 1-3 Tabs · ↑↓←→ Pan · ↵ Cell · e Edit SQL · x Export · Esc Back ",
+        " RESULT INSPECTOR (^O) ",
+        " 1-3 Tabs · ↑↓←→ Pan · ↵ Cell · q/Esc Close ",
         theme.bg,
         theme,
     );
@@ -140,19 +96,15 @@ fn render_inspector_modal(
     }
 
     let has_sql = !app.last_sql.is_empty() && inner.height >= 4;
-    let show_explore_hints = tab == InspectorTab::Results && inner.height >= 5;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(u16::from(has_sql)),
-            Constraint::Length(u16::from(show_explore_hints)),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
         .split(inner);
-    let (sql_area, hint_area, tab_area, body_area) = (chunks[0], chunks[1], chunks[2], chunks[3]);
-    app.hitbox.inspector_tabs = tab_area;
-    app.hitbox.inspector_body = body_area;
+    let (sql_area, tab_area, body_area) = (chunks[0], chunks[1], chunks[2]);
 
     if has_sql {
         let single_sql = app.last_sql.replace('\n', " ");
@@ -166,17 +118,6 @@ fn render_inspector_modal(
         frame.render_widget(
             Paragraph::new(sql_line).style(Style::default().bg(theme.bg)),
             sql_area,
-        );
-    }
-
-    if show_explore_hints {
-        let hint_line = Line::from(Span::styled(
-            truncate_ellipsis(INSPECTOR_EXPLORE_HINTS, usize::from(hint_area.width)),
-            theme.muted_style(),
-        ));
-        frame.render_widget(
-            Paragraph::new(hint_line).style(Style::default().bg(theme.bg)),
-            hint_area,
         );
     }
 
@@ -217,14 +158,12 @@ fn render_inspector_modal(
 
     match tab {
         InspectorTab::Results => {
-            let active_sort = app.explore.active_sort();
             app.grid.render(
                 frame,
                 body_area,
                 theme,
                 true,
                 app.session.settings.render.show_types,
-                active_sort,
             );
         }
         InspectorTab::Plan => app.plan.render(frame, body_area, theme),
@@ -325,136 +264,12 @@ fn modal_frame(
     inner
 }
 
-fn render_export_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    path: &str,
-    format_idx: usize,
-    error: Option<&str>,
-    theme: Theme,
-) {
-    let inner = modal_frame(
-        frame,
-        area,
-        " EXPORT RESULTS ",
-        " Tab Format · Enter Write · Esc Cancel ",
-        theme.surface,
-        theme,
-    );
-
-    let mut fmt_spans = vec![Span::styled(" Format: ", theme.secondary_style())];
-    for (idx, fmt) in EXPORT_FORMATS.iter().enumerate() {
-        let style = if idx == format_idx {
-            theme.active_cell_style()
-        } else {
-            theme.muted_style()
-        };
-        fmt_spans.push(Span::styled(format!(" {} ", fmt.name()), style));
-        fmt_spans.push(Span::raw(" "));
-    }
-
-    let mut lines = vec![
-        Line::raw(""),
-        Line::from(fmt_spans),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled(" Path  : ", theme.secondary_style()),
-            Span::styled(format!("{path}▏"), theme.fg(theme.ink)),
-        ]),
-    ];
-    if let Some(err) = error {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {err}"),
-            theme.fg(theme.err),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(theme.surface))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders all fields of Modal::ColumnFilter without borrowing WorkbenchApp"
-)]
-fn render_column_filter_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    column: &str,
-    kind: GridCellKind,
-    op_idx: usize,
-    value: &str,
-    error: Option<&str>,
-    theme: Theme,
-) {
-    let title = format!(" FILTER COLUMN · {column} ");
-    let inner = modal_frame(
-        frame,
-        area,
-        &title,
-        " Tab Op · ^U Clear · Enter Apply · Esc Back ",
-        theme.surface,
-        theme,
-    );
-
-    let mut op_spans = vec![Span::styled(" Op    : ", theme.secondary_style())];
-    for (idx, op) in FILTER_OPS.iter().enumerate() {
-        let style = if idx == op_idx {
-            theme.active_cell_style()
-        } else {
-            theme.muted_style()
-        };
-        op_spans.push(Span::styled(format!(" {} ", op.label()), style));
-        op_spans.push(Span::raw(" "));
-    }
-
-    let op = FILTER_OPS[op_idx % FILTER_OPS.len()];
-    let preview = format_filter_predicate(column, op, value, kind);
-    let mut lines = vec![
-        Line::raw(""),
-        Line::from(op_spans),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled(" Value : ", theme.secondary_style()),
-            Span::styled(format!("{value}▏"), theme.fg(theme.ink)),
-        ]),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled(" SQL   : ", theme.muted_style()),
-            Span::styled(
-                truncate_ellipsis(
-                    &format!("WHERE {preview}"),
-                    usize::from(inner.width).saturating_sub(10),
-                ),
-                theme.secondary_style(),
-            ),
-        ]),
-    ];
-    if let Some(err) = error {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {err}"),
-            theme.fg(theme.err),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(theme.surface))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
-}
-
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
     let inner = modal_frame(
         frame,
         area,
         " GOOSEDB REPL · SHORTCUTS & COMMANDS ",
-        " Esc / Enter / F1 to close ",
+        " Esc / q / Enter / F1 to close ",
         theme.surface,
         theme,
     );
@@ -469,68 +284,57 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
     };
 
     let lines = vec![
-        sec("REPL PROMPT & COMPLETION"),
+        sec("PROMPT, COMPLETION & EDITOR"),
         row(
             "Enter",
-            "Run complete SQL (`;` / dot-command), or continue multiline SQL",
+            "Run complete SQL (`;` / SHOW / DESCRIBE / SUMMARIZE / USE / SET)",
         ),
         row(
-            "Shift / Alt+Enter",
-            "Insert newline in prompt (F5 runs immediately, F6 EXPLAIN)",
+            "Shift/Alt+Enter",
+            "Insert newline (F5 run · F6 EXPLAIN VERBOSE)",
         ),
+        row("Ctrl+X Ctrl+E", "Edit SQL buffer in $VISUAL / $EDITOR"),
         row(
             "Tab / . / tbl.",
-            "Hierarchical completion (→/Enter expand, ← step back)",
+            "Complete tables, local files, columns, and dot-commands",
         ),
-        row("Right / End", "Accept dimmed inline history ghost hint"),
         row(
-            "Up / Down",
-            "Browse history on first/last line · Ctrl+R fuzzy search",
+            "Right / Up / ^R",
+            "Accept history hint · browse history · fuzzy search",
         ),
-        Line::raw(""),
-        sec("ON-DEMAND OVERLAYS & THEME"),
+        sec("VIEWER & SESSION"),
         row(
             "Ctrl+O / F2",
-            "Open interactive 2D Result Grid (f/= filter, s sort, g group, e edit SQL)",
+            "Open read-only 2D Result, Plan & Profile viewer (q/Esc exits)",
         ),
         row(
-            "? <question>",
-            "External NL-to-SQL hook via GOOSE_AI_CMD (populates prompt only)",
+            "Ctrl+T / ^L",
+            "Toggle Dark/Light theme · Clear terminal screen",
         ),
-        row(
-            "Ctrl+B",
-            "Open Catalog & Schema Explorer overlay (Enter previews)",
-        ),
-        row(
-            "Ctrl+S",
-            "Export full latest result (CSV, TSV, JSONL, JSON, Markdown)",
-        ),
-        row(
-            "Ctrl+T / F8",
-            "Toggle Studio Dark / Paper Light (auto-detected on start)",
-        ),
-        row("Ctrl+L", "Clear transcript screen"),
         row(
             "Ctrl+C / Ctrl+Q",
-            "Cancel running query · Clear prompt · Double ^C or ^Q exits",
+            "Cancel query · Clear prompt · Double ^C or ^Q exits",
         ),
-        Line::raw(""),
-        sec("DOT-COMMANDS & SAMPLES"),
+        sec("CLIENT COMMANDS & SAMPLES"),
         row(
-            ".connect [target]",
-            "Switch to `local`, local directory, or HTTP coordinator",
-        ),
-        row(
-            ".use / .tables",
-            "Switch catalog/ns (USE), list catalogs (\\l), tables (\\dt, \\d)",
+            ".mode / .expanded",
+            "Switch output format or expanded cards (\\x, \\G)",
         ),
         row(
-            ".explain / .perf",
-            "Toggle inline plans or white-box operator profile bars",
+            ".output / .once",
+            "Redirect results to a file or back to stdout",
+        ),
+        row(
+            ".read / .cd",
+            "Execute a SQL script (\\i) or change working directory",
+        ),
+        row(
+            ".connect / .quit",
+            "Switch connection target · exit REPL (\\q)",
         ),
         row(
             "Samples",
-            "SELECT * FROM sample_datasets();   CALL sample_query('tpch', 6);",
+            "SELECT * FROM sample_datasets(); CALL sample_query('tpch', 6);",
         ),
     ];
 
@@ -540,26 +344,4 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
             .wrap(Wrap { trim: false }),
         inner,
     );
-}
-
-pub(crate) fn replace_extension(path: &str, format: OutputFormat) -> String {
-    let ext = match format {
-        OutputFormat::Csv => "csv",
-        OutputFormat::Tsv => "tsv",
-        OutputFormat::Jsonl => "jsonl",
-        OutputFormat::Json => "json",
-        OutputFormat::Markdown => "md",
-        _ => "txt",
-    };
-    let pb = PathBuf::from(path);
-    let stem = pb
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("results");
-    if let Some(parent) = pb.parent().filter(|p| !p.as_os_str().is_empty()) {
-        parent.join(format!("{stem}.{ext}")).display().to_string()
-    } else {
-        format!("{stem}.{ext}")
-    }
 }

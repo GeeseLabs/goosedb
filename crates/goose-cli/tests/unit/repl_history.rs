@@ -93,15 +93,12 @@ fn history_persists_multiline_entries_with_private_permissions() {
     let mut reopened = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut reopened, &explicit).unwrap();
     assert_eq!(reopened.iter().collect::<Vec<_>>(), [entry]);
-    clear(&mut reopened, Some(&explicit)).unwrap();
-    assert!(reopened.is_empty());
-    assert_eq!(std::fs::read(&explicit).unwrap(), b"#GOOSE_HISTORY_1\n");
-    let after_clear = "SELECT\n  'back\\slash';";
-    assert!(reopened.add(after_clear));
+    let second = "SELECT\n  'back\\slash';";
+    assert!(reopened.add(second));
     save(&mut reopened, &explicit).unwrap();
     let mut reopened = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut reopened, &explicit).unwrap();
-    assert_eq!(reopened.iter().collect::<Vec<_>>(), [after_clear]);
+    assert_eq!(reopened.iter().collect::<Vec<_>>(), [entry, second]);
 
     std::fs::remove_file(&explicit).unwrap();
     save(&mut reopened, &explicit).unwrap();

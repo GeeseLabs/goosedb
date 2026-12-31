@@ -32,9 +32,6 @@ use crate::sql::connection::connection_catalog_names;
 use crate::sql::local::LocalSql;
 use crate::sql::local::is_read_only_sql_verb;
 use crate::sql::spawn_blocking_in_context;
-use crate::tui::ai::ActiveAiChild;
-use crate::tui::ai::active_catalog_from_label;
-use crate::tui::ai::run_configured_ai_cmd;
 
 enum WorkerOutcome {
     Intermediate(crate::tui::app::BackendEvent),
@@ -43,7 +40,6 @@ enum WorkerOutcome {
 
 struct WorkbenchSqlOpts {
     explain: bool,
-    table_pattern: Option<String>,
     plan_only: bool,
     allow_meta: bool,
 }
@@ -186,7 +182,6 @@ fn execute_workbench_sql(
 ) -> crate::tui::app::BackendEvent {
     let WorkbenchSqlOpts {
         explain,
-        table_pattern,
         plan_only,
         allow_meta,
     } = opts;
@@ -298,7 +293,6 @@ fn execute_workbench_sql(
                     return crate::tui::app::BackendEvent::QueryFinished {
                         sql: item.sql.to_owned(),
                         output: Arc::new(out),
-                        table_pattern,
                         plan_only,
                         catalog: snapshot,
                         connection_label: connection.label(),
@@ -308,7 +302,6 @@ fn execute_workbench_sql(
                 emit(crate::tui::app::BackendEvent::StatementOutput {
                     sql: item.sql.to_owned(),
                     output: Arc::new(out),
-                    table_pattern: table_pattern.clone(),
                     plan_only,
                     expanded: item.expanded,
                 });
@@ -378,8 +371,6 @@ struct ConnectionWorkbenchDriver {
     last_catalogs: Vec<String>,
     last_snapshot: repl::CatalogSnapshot,
     active_local: Option<Arc<LocalSql>>,
-    active_ai_child: ActiveAiChild,
-    ai_cmd: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<ManualResetEvent>,
     done_rx: Option<std::sync::mpsc::Receiver<WorkerOutcome>>,
@@ -389,7 +380,7 @@ struct ConnectionWorkbenchDriver {
 }
 
 impl ConnectionWorkbenchDriver {
-    fn new(connection: Connection, ai_cmd: Option<String>) -> Self {
+    fn new(connection: Connection) -> Self {
         let last_label = connection.label();
         let last_catalogs = connection_catalog_names(&connection);
         let last_snapshot = connection.catalog();
@@ -399,8 +390,6 @@ impl ConnectionWorkbenchDriver {
             last_catalogs,
             last_snapshot,
             active_local: None,
-            active_ai_child: ActiveAiChild::default(),
-            ai_cmd,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(ManualResetEvent::new()),
             done_rx: None,
@@ -436,8 +425,6 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(ManualResetEvent::new());
-        let active_ai_child = self.active_ai_child.clone();
-        let ai_cmd = self.ai_cmd.clone();
         self.cancel_flag = cancel.clone();
         self.cancel_notify = cancel_notify.clone();
         self.active_local = match &conn {
@@ -455,7 +442,6 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                 crate::tui::app::BackendRequest::Execute {
                     sql,
                     explain,
-                    table_pattern,
                     plan_only,
                     allow_meta,
                 } => execute_workbench_sql(
@@ -463,7 +449,6 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     &sql,
                     WorkbenchSqlOpts {
                         explain,
-                        table_pattern,
                         plan_only,
                         allow_meta,
                     },
@@ -501,39 +486,6 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                         },
                     }
                 }
-                crate::tui::app::BackendRequest::RefreshCatalog => {
-                    match &mut conn {
-                        Connection::Local { sql, .. } => sql.invalidate_catalog(),
-                        Connection::Remote(cache) => cache.reset(),
-                    }
-                    let snap = conn.catalog();
-                    let label = conn.label();
-                    let catalogs = connection_catalog_names(&conn);
-                    crate::tui::app::BackendEvent::CatalogRefreshed {
-                        snapshot: snap,
-                        connection_label: label,
-                        catalogs,
-                    }
-                }
-                crate::tui::app::BackendRequest::GenerateSql {
-                    prompt,
-                    catalog,
-                    snapshot,
-                } => match run_configured_ai_cmd(
-                    conn.ctx(),
-                    ai_cmd.as_deref(),
-                    &prompt,
-                    &catalog,
-                    &snapshot,
-                    &cancel,
-                    &active_ai_child,
-                ) {
-                    Ok(sql) => crate::tui::app::BackendEvent::SqlGenerated { sql },
-                    Err(err) => crate::tui::app::BackendEvent::Error {
-                        interrupted: err.is_interrupted(),
-                        message: err.to_string(),
-                    },
-                },
             };
             let _ = done_tx.send(WorkerOutcome::Finished(conn, event));
         }));
@@ -543,7 +495,6 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         self.pending.clear();
         self.cancel_flag.store(true, Ordering::Release);
         self.cancel_notify.set();
-        self.active_ai_child.kill();
         if let Some(local) = &self.active_local {
             local.session.cancel();
         }
@@ -640,24 +591,15 @@ pub(crate) fn run_interactive_repl(
         .env_var("TERM")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {
-        let mut driver = ConnectionWorkbenchDriver::new(connection, settings.ai_cmd.clone());
+        let mut driver = ConnectionWorkbenchDriver::new(connection);
         crate::tui::run(&mut driver, connection_label, settings)
     } else {
         let connection = std::cell::RefCell::new(connection);
         let mut interrupt = repl::Interrupt::new()?;
-        repl::run_with_ai_context(
-            stdin.lock(),
-            io::stdout(),
-            settings,
-            || {
-                let conn = connection.borrow();
-                (active_catalog_from_label(&conn.label()), conn.catalog())
-            },
-            |text, mode, out| {
-                connection
-                    .borrow_mut()
-                    .execute(text, mode, out, &mut interrupt)
-            },
-        )
+        repl::run(stdin.lock(), io::stdout(), settings, |text, mode, out| {
+            connection
+                .borrow_mut()
+                .execute(text, mode, out, &mut interrupt)
+        })
     }
 }
