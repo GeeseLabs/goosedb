@@ -260,7 +260,7 @@ impl<'a> PlanNormalizer<'a> {
                     self.normalize_expr(f);
                 }
             }
-            Expr::ScalarFunction { args, .. } => {
+            Expr::ExternalScalar { args, .. } | Expr::ScalarFunction { args, .. } => {
                 for arg in args {
                     self.normalize_expr(arg);
                 }
@@ -527,6 +527,18 @@ fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAcce
     }
 }
 
+fn hash_plan(hasher: &mut blake3::Hasher, mut plan: LogicalPlan) {
+    PlanNormalizer::new(hasher).normalize_plan(&mut plan);
+    hash_str(hasher, &format!("{plan:?}"));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn plan_fingerprint(plan: LogicalPlan) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hash_plan(&mut hasher, plan);
+    *hasher.finalize().as_bytes()
+}
+
 impl CacheProbe {
     /// Phase 2 (lock-free): resolves any pending filesystem/object-store stamps
     /// and hashes all identity, policy, session, plan, and source fingerprints.
@@ -538,7 +550,7 @@ impl CacheProbe {
         }
 
         let mut hasher = blake3::Hasher::new();
-        hash_str(&mut hasher, "goosedb-result-cache-v2");
+        hash_str(&mut hasher, "goosedb-result-cache-v3");
         // 1. Tenant, principal & policy domain
         hash_str(&mut hasher, &self.tenant_id);
         hash_str(&mut hasher, &self.principal_subject);
@@ -562,9 +574,7 @@ impl CacheProbe {
         hash_opt_u64(&mut hasher, self.memory_limit_bytes.map(|n| n as u64));
         // 3. Normalized output schema & alpha-normalized logical plan fingerprint
         hash_schema_semantic(&mut hasher, &self.out_schema);
-        let mut normalized_plan = self.plan;
-        PlanNormalizer::new(&mut hasher).normalize_plan(&mut normalized_plan);
-        hash_str(&mut hasher, &format!("{normalized_plan:?}"));
+        hash_plan(&mut hasher, self.plan);
         // 4. Deterministic referenced source version fingerprints
         hasher.update(&(source_fps.len() as u64).to_le_bytes());
         for (name, fp) in &source_fps {

@@ -52,7 +52,7 @@ fn try_merge_projects(
     inner_schema: &Schema,
     base_schema: &Schema,
 ) -> Option<Vec<Expr>> {
-    if inner_exprs.len() != inner_schema.len() {
+    if inner_exprs.len() != inner_schema.len() || inner_exprs.iter().any(Expr::contains_external) {
         return None;
     }
     // Count references from outer expressions into inner_schema; bail if any subquery or

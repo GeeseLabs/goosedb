@@ -372,6 +372,8 @@ impl Coordinator {
             None
         };
         let lease_server = self.lease_server(worker_addrs)?;
+        let required_udfs =
+            crate::distributed::protocol::plan_codec::validate_physical_plan(plan, 0)?;
         let start = run_workers(
             &stages.failure,
             job_id,
@@ -383,6 +385,7 @@ impl Coordinator {
                     job_id,
                     credit_server.as_ref(),
                     addr,
+                    &required_udfs,
                 )?,
             )
             .map_err(|e| (*e).clone())?
@@ -395,7 +398,8 @@ impl Coordinator {
             },
         );
         let roster =
-            crate::distributed::cluster::stage_recovery::StageRoster::new(worker_addrs, None);
+            crate::distributed::cluster::stage_recovery::StageRoster::new(worker_addrs, None)
+                .with_required_udfs(required_udfs);
         // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
         // or directory construction always broadcasts `ClearJob` to every opened worker.
         let mut guard = PagedTcpJobGuard {

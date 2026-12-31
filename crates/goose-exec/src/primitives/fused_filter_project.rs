@@ -112,6 +112,10 @@ impl FusedFilterProjectOp {
     ) -> Result<Box<Self>, Box<UnfusedParts>> {
         if !primitives_enabled_for_host(&host)
             || filters.is_empty()
+            || project.exprs.iter().any(goose_ir::Expr::contains_external)
+            || filters
+                .iter()
+                .any(|(op, _)| op.predicate.contains_external())
             || project.exprs.len() != project.output_schema.fields.len()
         {
             return Err(Box::new((filters, project, project_name)));

@@ -68,8 +68,9 @@ use crate::workspace;
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
-    run_sql_with_upload(ctx, args, None, None).await
+    run_sql_with_upload(ctx, args, None, None, udf_registry).await
 }
 
 pub(crate) async fn run_sql_with_upload(
@@ -77,6 +78,7 @@ pub(crate) async fn run_sql_with_upload(
     args: SqlArgs,
     format: Option<CopyFormat>,
     copy_append_target: Option<&str>,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     if let Some(ref perf_out) = args.perf_out {
         crate::profile::export::validate_profile_export_path(perf_out)
@@ -234,6 +236,7 @@ pub(crate) async fn run_sql_with_upload(
             let db = Database::open(
                 ":memory:",
                 DatabaseOptions::new()
+                    .with_udf_registry(udf_registry.clone())
                     .with_workspace_spec(spec)
                     .with_trust_posture(posture.clone()),
             )
@@ -692,6 +695,7 @@ pub(crate) async fn run_sql_with_upload(
     }
 
     run_local_sql(LocalSqlConfig {
+        udf_registry,
         ctx: std::sync::Arc::clone(ctx),
         posture,
         warehouse,
@@ -791,6 +795,7 @@ pub(crate) async fn run_remote_sql(
 }
 
 struct LocalSqlConfig {
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
     ctx: std::sync::Arc<goose_ir::GlobalContext>,
     posture: WorkspacePosture,
     warehouse: Option<String>,
@@ -830,6 +835,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
     spawn_blocking_in_context(&ctx, move || {
         let global = cfg.ctx;
         let mut db_opts = DatabaseOptions::new()
+            .with_udf_registry(cfg.udf_registry)
             .with_workspace_spec(cfg.spec)
             .with_trust_posture(cfg.posture.clone())
             .with_cache_settings(cache)

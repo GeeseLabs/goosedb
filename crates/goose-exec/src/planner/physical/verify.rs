@@ -299,6 +299,35 @@ fn outputs(context: &'static str, exprs: &[Expr], input: &Schema, schema: &Schem
     for expr in exprs {
         resolve(context, expr, input)?;
     }
+    // Verification is registry-free. Validate every non-external sibling
+    // through ExprCompiler::compile as usual, and verify external expressions
+    // against their declared descriptor types (re-checked against restore at
+    // pipeline compilation).
+    if exprs.iter().any(Expr::contains_external) {
+        let mut builtin_indices = Vec::new();
+        let mut builtin_exprs = Vec::new();
+        for (i, (field, expr)) in schema.fields.iter().zip(exprs).enumerate() {
+            if expr.contains_external() {
+                let produced = expr.data_type(input).map_err(invalid(context))?;
+                same_type(context, i, &field.data_type, &produced)?;
+            } else {
+                builtin_indices.push(i);
+                builtin_exprs.push(expr.clone());
+            }
+        }
+        if !builtin_exprs.is_empty() {
+            let program = ExprCompiler::compile(&builtin_exprs, input, None).map_err(|err| {
+                VerifyErrorKind::InvalidExpr {
+                    context,
+                    message: err.message.clone(),
+                }
+            })?;
+            for (i, produced) in builtin_indices.into_iter().zip(program.output_types()) {
+                same_type(context, i, &schema.fields[i].data_type, produced)?;
+            }
+        }
+        return Ok(());
+    }
     let program =
         ExprCompiler::compile(exprs, input, None).map_err(|err| VerifyErrorKind::InvalidExpr {
             context,

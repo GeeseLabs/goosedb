@@ -1,0 +1,23 @@
+== Initial Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+│     └─ TableScan: t projection=[*]
+└─ Body:
+   └─ UnionAll
+      ├─ CteRef 1
+      └─ CteRef 1
+
+== Optimization Passes ==
+[main iter 0] InlineCte (unchanged) -- why-not: 1 CTE(s) retained (shared/materialized or non-inlinable)
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+│     └─ TableScan: t projection=[*]
+└─ Body:
+   └─ UnionAll
+      ├─ CteRef 1
+      └─ CteRef 1

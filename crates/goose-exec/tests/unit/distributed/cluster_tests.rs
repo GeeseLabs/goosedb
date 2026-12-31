@@ -87,6 +87,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     let rpc = |msg: &WireMessage| send_rpc(&addr, msg);
     let stage = super::PREPARED_STAGE | 1;
     let open_job = WireMessage::OpenJob {
+        required_udfs: vec![],
         profile_shuffle: false,
         scan_credit: None,
         job_id: 81,
@@ -134,6 +135,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         send_rpc(
             &addr,
             &WireMessage::OpenJob {
+                required_udfs: vec![],
                 profile_shuffle: false,
                 scan_credit: None,
                 job_id: 82,
@@ -195,6 +197,7 @@ fn draining_one_job_reports_other_worker_reservations() {
     let rpc = |msg| send_rpc(&worker.addr(), &msg).unwrap();
     for job_id in [71, 72] {
         rpc(WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id,
@@ -793,6 +796,7 @@ fn first_worker_error_cancels_sibling_before_its_stage_returns() {
     send_rpc(
         &addr,
         &WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id: 77,
@@ -823,6 +827,7 @@ fn missing_pull_attempt_keeps_worker_reachable_and_cancelled_job_is_rejected() {
     send_rpc(
         &addr,
         &WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id: 5,
@@ -1194,6 +1199,7 @@ fn a_repeated_job_open_keeps_one_read_limit_per_worker() {
         stores: [("s3://logs".to_owned(), 1u32.try_into().unwrap())].into(),
     };
     let open = WireMessage::OpenJob {
+        required_udfs: vec![],
         profile_shuffle: false,
         scan_credit: None,
         job_id: 91,
@@ -1297,6 +1303,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     let response = send_rpc(
         &worker.addr(),
         &WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             job_id: job,
             scan_credit: None,

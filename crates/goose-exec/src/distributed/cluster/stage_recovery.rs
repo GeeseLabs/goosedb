@@ -225,6 +225,7 @@ struct InFlight {
 }
 
 pub struct StageRoster<'a> {
+    required_udfs: Arc<[goose_ir::FunctionId]>,
     pub(crate) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     pub members: Mutex<Members>,
@@ -238,6 +239,7 @@ pub struct StageRoster<'a> {
 impl<'a> StageRoster<'a> {
     pub fn new(initial: &[String], membership: Option<StageMembership<'a>>) -> Self {
         Self {
+            required_udfs: Arc::default(),
             restart_required: AtomicBool::new(false),
             membership,
             members: Mutex::new(Members {
@@ -377,6 +379,11 @@ impl<'a> StageRoster<'a> {
         !members.lost.contains(addr) && members.instances.get(addr).is_none_or(|id| *id == instance)
     }
 
+    pub fn with_required_udfs(mut self, required: Arc<[goose_ir::FunctionId]>) -> Self {
+        self.required_udfs = required;
+        self
+    }
+
     pub fn discovers_members(&self) -> bool {
         self.membership.is_some()
     }
@@ -451,10 +458,18 @@ impl<'a> StageRoster<'a> {
             if !replacement && m.lost.contains(&addr) {
                 continue;
             }
-            if replacement || !m.opened.contains(&addr) {
+            // When the job requires external UDFs, admit any worker whose
+            // current instance generation has not yet been verified on this
+            // roster (covers a same-address restart before first discovery).
+            let unverified_instance =
+                !self.required_udfs.is_empty() && !m.instances.contains_key(&addr);
+            if replacement || unverified_instance || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
                 let open = crate::distributed::cluster::scan_credit::CreditJob::open_message(
-                    job, credit_job, &addr,
+                    job,
+                    credit_job,
+                    &addr,
+                    &self.required_udfs,
                 )?;
                 let reply = parking_lot::MutexGuard::unlocked(&mut m, || send_rpc(&addr, &open));
                 match reply {
@@ -990,7 +1005,13 @@ impl<'a> StageRoster<'a> {
                 vec![preferred.to_owned()]
             } else {
                 self.workers_for(env.job_id, env.credit_job, require_direct)
-                    .map_err(|e| failures.take().unwrap_or(e))?
+                    .map_err(|e| {
+                        if e.code == ErrorCode::Transport {
+                            failures.take().unwrap_or(e)
+                        } else {
+                            e
+                        }
+                    })?
             };
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();

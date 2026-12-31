@@ -171,12 +171,7 @@ fn is_uncorrelated_scalar_with_fallible_outer(expr: &Expr) -> bool {
 }
 
 fn expr_contains_volatile(expr: &Expr) -> bool {
-    expr.any_expr(&mut |node| {
-        matches!(
-            node,
-            Expr::ScalarFunction { func, .. } if !func.is_deterministic()
-        )
-    })
+    !expr.intrinsic_properties().is_deterministic()
 }
 
 enum ChainRefinement {

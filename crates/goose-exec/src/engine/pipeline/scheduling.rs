@@ -26,11 +26,11 @@ use crate::engine::grouping::partial::PartialSink;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
+use crate::engine::steps::StepScratch;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
-use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 use crate::pool::MorselThreadPool;
 use crate::pool::QuantumStep;
@@ -54,7 +54,7 @@ pub(crate) fn run_driver_tasks<T: Send>(
 /// Keeps one sink, join scratch set, and source cursor with each logical driver.
 pub struct SinkDriverState<'a, S> {
     pub sink: DriverSink<'a>,
-    pub scratches: Vec<JoinProbeScratch>,
+    pub scratches: Vec<StepScratch>,
     pub cursor: S,
     pub blocked: Option<DriverBlock>,
     // A leased scan must acknowledge its claimed indices even after a sibling reaches LIMIT.
@@ -70,11 +70,12 @@ pub(crate) fn run_sink_driver_tasks_quanta<'a, S: Send>(
     cursor: impl Fn(usize) -> S + Sync,
     advance: impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync,
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    let base = StepScratch::driver_base(steps, count, ctx);
     let init = |driver| -> exn::Result<_, ExecError> {
         Ok(SinkDriverState {
             sink: build_driver_sink(sink_kind, driver, count, ctx, metrics)?,
             scratches: (0..steps.len())
-                .map(|_| JoinProbeScratch::default())
+                .map(|_| StepScratch::for_driver(base + driver, ctx))
                 .collect(),
             cursor: cursor(driver),
             blocked: None,

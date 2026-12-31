@@ -622,9 +622,11 @@ fn canonical_expr_with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Ex
 }
 
 fn canonicalize_positioned_expr(e: Expr) -> Option<Expr> {
+    if !e.intrinsic_properties().can_cse() {
+        return None;
+    }
     transform_expr_up_opt(e, &mut |mut e| match &mut e {
         Expr::Literal(v) if is_repr_sensitive(v) => None,
-        Expr::ScalarFunction { func, .. } if !func.is_deterministic() => None,
         _ => Some(Transformed::no(e)),
     })
     .map(|r| r.data)

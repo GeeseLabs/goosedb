@@ -724,6 +724,7 @@ fn execute_data_compaction_with_cancel(
             exn::bail!(DistributedError::transport("Compaction worker unavailable"));
         };
         let open = WireMessage::OpenJob {
+            required_udfs: vec![],
             job_id,
             profile_shuffle: false,
             scan_credit: None,

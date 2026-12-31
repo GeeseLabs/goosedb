@@ -15,7 +15,11 @@
 //! Derived `rkyv` wire codecs and post-decode semantic validators for physical plans,
 //! expressions, schemas, scalars, data types, sink specs, partitioning, and execution profiles.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use goose_ir::FunctionId;
 
 use goose_ir::AsofJoinType;
 use goose_ir::DataType;
@@ -137,13 +141,19 @@ pub(crate) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedEr
 }
 
 #[stacksafe::stacksafe]
-pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), DistributedError> {
+fn validate_expr(
+    expr: &Expr,
+    depth: usize,
+    mut required: Option<&mut BTreeSet<FunctionId>>,
+    allow_volatile: bool,
+) -> exn::Result<(), DistributedError> {
     if depth >= MAX_TREE_DEPTH {
         exn::bail!(DistributedError::data_corruption(
             "Wire nesting depth exceeds the decode limit"
         ));
     }
     let next = depth + 1;
+    let allow_volatile = allow_volatile && !expr.is_conditional();
     match expr {
         Expr::OuterColumn { .. }
         | Expr::ScalarSubquery(_)
@@ -155,14 +165,43 @@ pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
         }
         Expr::Column { data_type, .. } => validate_datatype(data_type),
         Expr::Literal(sv) => validate_scalar(sv),
+        Expr::ExternalScalar { udf, args } => {
+            if !udf.valid() || args.len() != udf.argument_types.len() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Malformed external scalar descriptor"
+                ));
+            }
+            for arg in args {
+                validate_expr(arg, next, required.as_deref_mut(), allow_volatile)?;
+            }
+            let Some(required) = required else {
+                exn::bail!(DistributedError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "External scalar requires ProjectExec or a non-volatile FilterExec"
+                ));
+            };
+            if !allow_volatile && udf.volatility == goose_ir::Volatility::Volatile {
+                exn::bail!(DistributedError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "Volatile external scalar requires an unconditional projection"
+                ));
+            }
+            required.insert(udf.id.clone());
+            if !udf.accepts(args) {
+                exn::bail!(DistributedError::data_corruption(
+                    "External scalar argument type mismatch"
+                ));
+            }
+            Ok(())
+        }
         Expr::BinaryExpr {
             left,
             right,
             data_type,
             ..
         } => {
-            validate_expr(left, next)?;
-            validate_expr(right, next)?;
+            validate_expr(left, next, required.as_deref_mut(), allow_volatile)?;
+            validate_expr(right, next, required.as_deref_mut(), allow_volatile)?;
             validate_datatype(data_type)
         }
         Expr::UnaryExpr {
@@ -170,11 +209,11 @@ pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
         }
         | Expr::Cast { expr, data_type }
         | Expr::TryCast { expr, data_type } => {
-            validate_expr(expr, next)?;
+            validate_expr(expr, next, required.as_deref_mut(), allow_volatile)?;
             validate_datatype(data_type)
         }
         Expr::Try(inner) | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            validate_expr(inner, next)
+            validate_expr(inner, next, required.as_deref_mut(), allow_volatile)
         }
         Expr::Aggregate {
             func,
@@ -205,13 +244,13 @@ pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
                 ));
             }
             for arg in args {
-                validate_expr(arg, next)?;
+                validate_expr(arg, next, required.as_deref_mut(), allow_volatile)?;
             }
             for sort in order_by {
-                validate_expr(&sort.expr, next)?;
+                validate_expr(&sort.expr, next, required.as_deref_mut(), allow_volatile)?;
             }
             if let Some(predicate) = filter {
-                validate_expr(predicate, next)?;
+                validate_expr(predicate, next, required.as_deref_mut(), allow_volatile)?;
             }
             validate_datatype(data_type)
         }
@@ -219,7 +258,7 @@ pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
             args, data_type, ..
         } => {
             for arg in args {
-                validate_expr(arg, next)?;
+                validate_expr(arg, next, required.as_deref_mut(), allow_volatile)?;
             }
             validate_datatype(data_type)
         }
@@ -230,38 +269,45 @@ pub(crate) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
             data_type,
         } => {
             if let Some(op) = operand {
-                validate_expr(op, next)?;
+                validate_expr(op, next, required.as_deref_mut(), allow_volatile)?;
             }
             for (when, then) in when_then {
-                validate_expr(when, next)?;
-                validate_expr(then, next)?;
+                validate_expr(when, next, required.as_deref_mut(), allow_volatile)?;
+                validate_expr(then, next, required.as_deref_mut(), allow_volatile)?;
             }
             if let Some(els) = else_expr {
-                validate_expr(els, next)?;
+                validate_expr(els, next, required.as_deref_mut(), allow_volatile)?;
             }
             validate_datatype(data_type)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_expr(expr, next)?;
-            validate_expr(low, next)?;
-            validate_expr(high, next)
+            validate_expr(expr, next, required.as_deref_mut(), allow_volatile)?;
+            validate_expr(low, next, required.as_deref_mut(), allow_volatile)?;
+            validate_expr(high, next, required.as_deref_mut(), allow_volatile)
         }
         Expr::InList { expr, list, .. } => {
-            validate_expr(expr, next)?;
+            validate_expr(expr, next, required.as_deref_mut(), allow_volatile)?;
             for item in list {
-                validate_expr(item, next)?;
+                validate_expr(item, next, required.as_deref_mut(), allow_volatile)?;
             }
             Ok(())
         }
     }
 }
 
+pub(crate) fn validate_builtin_expr(
+    expr: &Expr,
+    depth: usize,
+) -> exn::Result<(), DistributedError> {
+    validate_expr(expr, depth, None, false)
+}
+
 pub(crate) fn validate_partitioning(p: &Partitioning) -> exn::Result<(), DistributedError> {
     if let Partitioning::Hash(exprs, _) = p {
         for expr in exprs {
-            validate_expr(expr, 0)?;
+            validate_builtin_expr(expr, 0)?;
         }
     }
     Ok(())
@@ -274,13 +320,13 @@ fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedE
         ));
     }
     for arg in &w.args {
-        validate_expr(arg, depth)?;
+        validate_builtin_expr(arg, depth)?;
     }
     for expr in &w.partition_by {
-        validate_expr(expr, depth)?;
+        validate_builtin_expr(expr, depth)?;
     }
     for sort in &w.order_by {
-        validate_expr(&sort.expr, depth)?;
+        validate_builtin_expr(&sort.expr, depth)?;
     }
     if let Some(WindowFrame::Range { start, end }) = &w.frame {
         for bound in [start, end] {
@@ -292,7 +338,7 @@ fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedE
     }
     validate_datatype(&w.data_type)?;
     if let Some(predicate) = &w.filter {
-        validate_expr(predicate, depth)?;
+        validate_builtin_expr(predicate, depth)?;
     }
     Ok(())
 }
@@ -469,10 +515,21 @@ pub(crate) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
         .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
 }
 
-#[stacksafe::stacksafe]
+/// Every accepted external placement contributes its exact ID to OpenJob.
 pub(crate) fn validate_physical_plan(
     plan: &PhysicalPlan,
     depth: usize,
+) -> exn::Result<Arc<[FunctionId]>, DistributedError> {
+    let mut required = BTreeSet::new();
+    validate_plan_node(plan, depth, &mut required)?;
+    Ok(required.into_iter().collect())
+}
+
+#[stacksafe::stacksafe]
+fn validate_plan_node(
+    plan: &PhysicalPlan,
+    depth: usize,
+    required: &mut BTreeSet<FunctionId>,
 ) -> exn::Result<(), DistributedError> {
     if depth >= MAX_TREE_DEPTH {
         exn::bail!(DistributedError::data_corruption(
@@ -494,7 +551,7 @@ pub(crate) fn validate_physical_plan(
                 }
             }
             for filter in &spec.filters {
-                validate_expr(filter, next)?;
+                validate_builtin_expr(filter, next)?;
             }
             validate_scan_key_sets(&spec.key_sets, &spec.schema)
         }
@@ -509,17 +566,17 @@ pub(crate) fn validate_physical_plan(
         }
         PhysicalPlan::EmptyRelation { schema, .. } => validate_schema(schema),
         PhysicalPlan::Filter { input, predicate } => {
-            validate_physical_plan(input, next)?;
-            validate_expr(predicate, next)
+            validate_plan_node(input, next, required)?;
+            validate_expr(predicate, next, Some(required), false)
         }
         PhysicalPlan::Project {
             input,
             exprs,
             schema,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             for expr in exprs {
-                validate_expr(expr, next)?;
+                validate_expr(expr, next, Some(required), true)?;
             }
             validate_schema(schema)
         }
@@ -530,15 +587,15 @@ pub(crate) fn validate_physical_plan(
             exprs,
             fields,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             for field in fields {
                 validate_datatype(&field.data_type)?;
             }
             for expr in exprs {
-                validate_expr(expr, next)?;
+                validate_builtin_expr(expr, next)?;
             }
             if let Some(on) = outer_on {
-                validate_expr(on, next)?;
+                validate_builtin_expr(on, next)?;
             }
             goose_ir::plan::validate_unnest(
                 &input.schema(),
@@ -554,11 +611,11 @@ pub(crate) fn validate_physical_plan(
             projections,
             schema,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             validate_schema(schema)?;
             for set in projections {
                 for expr in set {
-                    validate_expr(expr, next)?;
+                    validate_builtin_expr(expr, next)?;
                 }
             }
             goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
@@ -573,17 +630,17 @@ pub(crate) fn validate_physical_plan(
             mode,
             schema,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             for group in default_groups {
                 for sv in group {
                     validate_scalar(sv)?;
                 }
             }
             for expr in group_exprs {
-                validate_expr(expr, next)?;
+                validate_builtin_expr(expr, next)?;
             }
             for expr in aggr_exprs {
-                validate_expr(expr, next)?;
+                validate_builtin_expr(expr, next)?;
             }
             match mode {
                 HashAggMode::RollupPartial(types) => {
@@ -685,14 +742,14 @@ pub(crate) fn validate_physical_plan(
             schema,
             ..
         } => {
-            validate_physical_plan(left, next)?;
-            validate_physical_plan(right, next)?;
+            validate_plan_node(left, next, required)?;
+            validate_plan_node(right, next, required)?;
             for (l, r) in on {
-                validate_expr(l, next)?;
-                validate_expr(r, next)?;
+                validate_builtin_expr(l, next)?;
+                validate_builtin_expr(r, next)?;
             }
             if let Some(f) = filter {
-                validate_expr(f, next)?;
+                validate_builtin_expr(f, next)?;
             }
             validate_schema(schema)?;
             if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
@@ -713,14 +770,14 @@ pub(crate) fn validate_physical_plan(
             output_projection,
             ..
         } => {
-            validate_physical_plan(left, next)?;
-            validate_physical_plan(right, next)?;
+            validate_plan_node(left, next, required)?;
+            validate_plan_node(right, next, required)?;
             for (l, r) in on {
-                validate_expr(l, next)?;
-                validate_expr(r, next)?;
+                validate_builtin_expr(l, next)?;
+                validate_builtin_expr(r, next)?;
             }
-            validate_expr(left_time, next)?;
-            validate_expr(right_time, next)?;
+            validate_builtin_expr(left_time, next)?;
+            validate_builtin_expr(right_time, next)?;
             validate_schema(schema)?;
             let mut left_schema = left.schema();
             let mut right_schema = right.schema();
@@ -753,18 +810,18 @@ pub(crate) fn validate_physical_plan(
             Ok(())
         }
         PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             for sort in exprs {
-                validate_expr(&sort.expr, next)?;
+                validate_builtin_expr(&sort.expr, next)?;
             }
             Ok(())
         }
         PhysicalPlan::Limit { input, .. }
         | PhysicalPlan::Distinct { input, .. }
-        | PhysicalPlan::OrderedProducer { input } => validate_physical_plan(input, next),
+        | PhysicalPlan::OrderedProducer { input } => validate_plan_node(input, next, required),
         PhysicalPlan::Union { inputs, schema } => {
             for input in inputs {
-                validate_physical_plan(input, next)?;
+                validate_plan_node(input, next, required)?;
             }
             validate_schema(schema)
         }
@@ -772,12 +829,12 @@ pub(crate) fn validate_physical_plan(
             input,
             partitioning,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             validate_partitioning(partitioning)
         }
         PhysicalPlan::ExchangeSource { schema, .. } => validate_schema(schema),
         PhysicalPlan::Sink { input, spec } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             validate_sink_spec(spec)
         }
         PhysicalPlan::Window {
@@ -787,7 +844,7 @@ pub(crate) fn validate_physical_plan(
             partial,
             schema,
         } => {
-            validate_physical_plan(input, next)?;
+            validate_plan_node(input, next, required)?;
             for w in window_exprs {
                 validate_window(w, next)?;
             }
@@ -829,16 +886,16 @@ pub(crate) fn validate_physical_plan(
         }
         PhysicalPlan::WithCtes { ctes, body } => {
             for cte in ctes {
-                validate_physical_plan(&cte.plan, next)?;
+                validate_plan_node(&cte.plan, next, required)?;
             }
-            validate_physical_plan(body, next)
+            validate_plan_node(body, next, required)
         }
         PhysicalPlan::RecursiveUnion {
             base, step, schema, ..
         } => {
             validate_schema(schema)?;
             for branch in [base, step] {
-                validate_physical_plan(branch, next)?;
+                validate_plan_node(branch, next, required)?;
                 let produced = branch.schema();
                 if produced.len() != schema.len()
                     || produced
@@ -926,7 +983,7 @@ pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
 #[cfg(feature = "test-utils")]
 pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
     let expr: Expr = decode_rkyv_from(r)?;
-    validate_expr(&expr, 0)?;
+    validate_expr(&expr, 0, Some(&mut BTreeSet::new()), true)?;
     Ok(expr)
 }
 

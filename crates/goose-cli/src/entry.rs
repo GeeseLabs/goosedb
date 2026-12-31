@@ -149,6 +149,10 @@ fn emit_cli_error(ctx: &goose_ir::GlobalContext, e: &crate::error::CliError, jso
 }
 
 pub fn main() {
+    main_with_udfs(Default::default());
+}
+
+pub fn main_with_udfs(udf_registry: std::sync::Arc<goose_exec::UdfRegistry>) {
     goose_dataframe::register_allocator_purge_hook();
     let ctx = std::sync::Arc::clone(goose_ir::GlobalContext::global());
     let cli = match cli::parse_cli_from(std::env::args_os()) {
@@ -214,11 +218,15 @@ pub fn main() {
             Command::Mcp(args) => crate::mcp::run(&ctx, args).await.map(|()| 0),
             Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
             Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console).await.map(|()| 0),
-            Command::Sql(args) => sql::run(&ctx, *args).await.map(|()| 0),
-            Command::Copy(args) => copy::run(&ctx, *args).await.map(|()| 0),
+            Command::Sql(args) => sql::run(&ctx, *args, udf_registry).await.map(|()| 0),
+            Command::Copy(args) => copy::run(&ctx, *args, udf_registry).await.map(|()| 0),
             Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
-            Command::Serve(args) => serve::run(&ctx, *args, console).await.map(|()| 0),
-            Command::Worker(args) => worker::run(&ctx, *args, console).await.map(|()| 0),
+            Command::Serve(args) => serve::run(&ctx, *args, console, udf_registry)
+                .await
+                .map(|()| 0),
+            Command::Worker(args) => worker::run(&ctx, *args, console, udf_registry)
+                .await
+                .map(|()| 0),
         };
         let error_code = default_error_exit;
         match res {

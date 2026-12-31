@@ -1229,6 +1229,7 @@ fn worker_open_encodes_read_caps_only_when_configured() {
             )),
         ] {
             let message = WireMessage::OpenJob {
+                required_udfs: vec![],
                 profile_shuffle: false,
                 job_id: 19,
                 read_limits: limits.clone(),

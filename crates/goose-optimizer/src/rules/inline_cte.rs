@@ -122,7 +122,8 @@ pub(crate) fn has_computed_filter_expr(expr: &Expr) -> bool {
 
 fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
     let safe_expr = |e: &Expr, schema: &goose_ir::Schema| {
-        e.is_deterministic_scalar()
+        !e.contains_external()
+            && e.is_deterministic_scalar()
             && if allow_registry {
                 expr_is_infallible(e, Some(schema))
             } else {

@@ -23,6 +23,7 @@
 
 mod builtins;
 mod special;
+mod sql_names;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -42,6 +43,9 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 pub use special::nullif_keep;
+pub use sql_names::SYNTAX_SQL_FUNCTIONS;
+pub use sql_names::TABLE_FUNCTIONS;
+pub use sql_names::TableFunctionSignature;
 use stacksafe::stacksafe;
 
 use crate::aggr::AggregateDescriptor;
@@ -595,6 +599,13 @@ impl FuncRegistry {
     /// runtime error (e.g. `1 / 0` inside an unselected `CASE` arm must not fail at plan time).
     #[stacksafe]
     pub fn eval_constant_expr(&self, expr: &Expr) -> Option<ScalarValue> {
+        if expr
+            .intrinsic_properties()
+            .effects
+            .contains(goose_ir::ExprEffects::EXTERNAL)
+        {
+            return None;
+        }
         let empty = Schema::empty();
         let vec = self.eval_const_vec_result(expr, &empty).ok()??;
         Some(vec.get_scalar(0))
@@ -784,7 +795,7 @@ impl FuncRegistry {
                 args,
                 data_type,
             } => {
-                if !func.is_deterministic() {
+                if !expr.intrinsic_properties().is_deterministic() {
                     return Ok(None);
                 }
                 let mut vectors = Vec::with_capacity(args.len());

@@ -789,6 +789,7 @@ fn expr_kind_rank(e: &Expr) -> u8 {
         Expr::Exists { .. } => 15,
         Expr::InSubquery { .. } => 16,
         Expr::Literal(_) => 17,
+        Expr::ExternalScalar { .. } => 18,
     }
 }
 
@@ -1009,6 +1010,9 @@ fn cmp_expr_by(a: &Expr, b: &Expr, slot_of: &impl Fn(&Expr) -> Option<usize>) ->
                 wa.len().cmp(&wb.len())
             })
             .then_with(|| cmp_opt_expr_by(ea.as_deref(), eb.as_deref(), slot_of)),
+        (Expr::ExternalScalar { udf: a, args: aa }, Expr::ExternalScalar { udf: b, args: ab }) => {
+            a.cmp(b).then_with(|| cmp_expr_slices_by(aa, ab, slot_of))
+        }
         (
             Expr::ScalarFunction {
                 func: fa,
@@ -1220,7 +1224,7 @@ fn check_expr_canonical_node(
                     .as_deref()
                     .and_then(|e| check_expr_canonical_node(e, schema, index, None))
             }),
-        Expr::ScalarFunction { args, .. } => args
+        Expr::ExternalScalar { args, .. } | Expr::ScalarFunction { args, .. } => args
             .iter()
             .find_map(|arg| check_expr_canonical_node(arg, schema, index, None)),
         Expr::Aggregate {

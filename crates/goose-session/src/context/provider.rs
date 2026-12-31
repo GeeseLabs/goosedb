@@ -342,6 +342,10 @@ fn df_to_sql(err: exn::Exn<DataFrameError>) -> exn::Exn<goose_sql::SqlError> {
 }
 
 impl SchemaProvider for SessionContext {
+    fn udf_registry(&self) -> Option<&goose_exec::UdfRegistry> {
+        Some(&self.config().udf_registry)
+    }
+
     fn allow_temp_view_local_sources(&self) -> bool {
         self.temp_view_allows_local_sources()
     }

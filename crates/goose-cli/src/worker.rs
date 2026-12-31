@@ -100,6 +100,7 @@ pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     mut args: WorkerArgs,
     console: ConsoleLog,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     if let Some(command) = args.command.take() {
         return match command {
@@ -134,9 +135,11 @@ pub(crate) async fn run(
     if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {
         exec_cfg.worker_inbox_limit_bytes = limit_bytes;
     }
+    exec_cfg.udf_registry = udf_registry;
     exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
 
     let wid = resolve_worker_id(ctx, args.id.as_deref());
+    exec_cfg.worker_id = Some(wid.clone());
     let scope = goose_io::caching::worker_cache_scope(&wid);
     open_cache(ctx, &resolved.cache, &scope, console).await?;
 

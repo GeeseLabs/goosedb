@@ -638,6 +638,19 @@ pub fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, Ex
             }
             Ok(checked)
         }
+        Expr::ExternalScalar { udf, args } => {
+            let args = args
+                .iter()
+                .map(|e| prepare_scalar_expr(e, schema))
+                .collect::<exn::Result<Vec<_>, _>>()?;
+            if !udf.valid() || !udf.accepts(&args) {
+                exn::bail!(ExecError::internal("Invalid bound external scalar input"));
+            }
+            Ok(Expr::ExternalScalar {
+                udf: udf.clone(),
+                args,
+            })
+        }
         other => exn::bail!(ExecError::invalid_sql(format!(
             "Unsupported expression in ExprCompiler: {other}"
         ))),
@@ -834,7 +847,7 @@ fn decimal_flat_within_precision(flat: &FlatVector, limit128: u128, limit64: Opt
     }
 }
 
-fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+pub(super) fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
     let limit128 = 10_u128.pow(u32::from(precision));
     let limit64 = (1..=18)
         .contains(&precision)

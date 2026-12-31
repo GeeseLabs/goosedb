@@ -216,34 +216,52 @@ impl PhysicalPlanner<'_> {
             Expr::Aggregate { filter, .. } => filter.as_deref().is_some_and(volatile),
             _ => false,
         };
+        let project_arg = |e: &Expr| e.contains_external();
+        let external_args = aggr_exprs.iter().any(|agg| {
+            matches!(agg,
+            Expr::Aggregate { args, .. } if args.iter().any(project_arg))
+        });
         let (mut groups, mut aggregates);
-        let (group_exprs, aggr_exprs) =
-            if group_exprs.iter().any(volatile) || aggr_exprs.iter().any(volatile_filter) {
-                groups = group_exprs.to_vec();
-                aggregates = aggr_exprs.to_vec();
-                let filters = aggregates.iter_mut().filter_map(|agg| match agg {
-                    Expr::Aggregate { filter, .. } => filter.as_deref_mut(),
-                    _ => None,
-                });
-                let mut projected = inp.schema();
-                let mut exprs: Vec<_> = projected.fields.iter().map(col_ref).collect();
-                for expr in groups.iter_mut().chain(filters).filter(|e| volatile(e)) {
-                    let field = expr
-                        .to_named_field(&projected, format!("__agg_input_{}", exprs.len()))
-                        .map_err(ExecError::from)?
-                        .with_id(next_column_id());
-                    exprs.push(std::mem::replace(expr, col_ref(&field)));
-                    projected.fields.push(field);
+        let (group_exprs, aggr_exprs) = if external_args
+            || group_exprs.iter().any(volatile)
+            || aggr_exprs.iter().any(volatile_filter)
+        {
+            groups = group_exprs.to_vec();
+            aggregates = aggr_exprs.to_vec();
+            // A CASE in the argument projection must read the already computed
+            // volatile filter, never a sibling expression or a second evaluation.
+            let filters = aggregates.iter_mut().filter_map(|agg| match agg {
+                Expr::Aggregate { filter, .. } => filter.as_deref_mut().filter(|e| volatile(e)),
+                _ => None,
+            });
+            inp = project_aggregate_inputs(
+                inp,
+                groups.iter_mut().filter(|e| volatile(e)).chain(filters),
+            )?;
+            if external_args {
+                let mut arguments = Vec::new();
+                for agg in &mut aggregates {
+                    let Expr::Aggregate { args, filter, .. } = agg else {
+                        continue;
+                    };
+                    for arg in args.iter_mut().filter(|e| project_arg(e)) {
+                        if let Some(predicate) = filter.as_deref() {
+                            *arg = Expr::Case {
+                                data_type: arg.get_type(),
+                                operand: None,
+                                when_then: vec![(predicate.clone(), arg.take())],
+                                else_expr: None,
+                            };
+                        }
+                        arguments.push(arg);
+                    }
                 }
-                inp = PhysicalPlan::Project {
-                    input: Box::new(inp),
-                    exprs,
-                    schema: projected,
-                };
-                (groups.as_slice(), aggregates.as_slice())
-            } else {
-                (group_exprs, aggr_exprs)
-            };
+                inp = project_aggregate_inputs(inp, arguments)?;
+            }
+            (groups.as_slice(), aggregates.as_slice())
+        } else {
+            (group_exprs, aggr_exprs)
+        };
         let expanded_groups;
         let group_exprs: &[Expr] = if !grouping_sets.is_empty() {
             let (expanded, groups) =
@@ -750,4 +768,29 @@ fn classify_agg_strategy(plan: &PhysicalPlan) -> (&'static str, Option<String>) 
         }
         _ => ("HashAgg(MultiStage)", None),
     }
+}
+
+fn project_aggregate_inputs<'a>(
+    input: PhysicalPlan,
+    inputs: impl IntoIterator<Item = &'a mut Expr>,
+) -> exn::Result<PhysicalPlan, ExecError> {
+    let mut inputs = inputs.into_iter().peekable();
+    if inputs.peek().is_none() {
+        return Ok(input);
+    }
+    let mut schema = input.schema();
+    let mut exprs: Vec<_> = schema.fields.iter().map(col_ref).collect();
+    for expr in inputs {
+        let field = expr
+            .to_named_field(&schema, format!("__agg_input_{}", exprs.len()))
+            .map_err(ExecError::from)?
+            .with_id(next_column_id());
+        exprs.push(std::mem::replace(expr, col_ref(&field)));
+        schema.fields.push(field);
+    }
+    Ok(PhysicalPlan::Project {
+        input: Box::new(input),
+        exprs,
+        schema,
+    })
 }

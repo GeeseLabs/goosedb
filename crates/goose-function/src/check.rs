@@ -73,13 +73,14 @@ fn check_cast_node(
     inner_expr: UntypedExpr,
     data_type: &mut DataType,
     schema: &Schema,
+    registry: Option<&crate::UdfRegistry>,
     try_cast: bool,
 ) -> exn::Result<Expr, FunctionError> {
     let dt = std::mem::replace(data_type, DataType::Null);
     if let DataType::Decimal(p, s) = dt {
         goose_ir::decimal::decimal_type(p.into(), s.into()).map_err(FunctionError::from_ir)?;
     }
-    let inner = type_check(inner_expr, schema)?;
+    let inner = check_node(inner_expr, schema, registry)?;
     let src = inner.get_type();
     if src == dt {
         return Ok(inner);
@@ -127,18 +128,51 @@ pub(crate) fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), Functi
 
 /// Type-checks a phase-1 [`UntypedExpr`] against `schema`, returning a fully-typed [`Expr`]
 /// with explicit [`Expr::Cast`] nodes and O(1) infallible [`Expr::get_type`].
+pub fn type_check(expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, FunctionError> {
+    checked(expr, schema, None)
+}
+
+pub fn type_check_with(
+    expr: UntypedExpr,
+    schema: &Schema,
+    registry: &crate::UdfRegistry,
+) -> exn::Result<Expr, FunctionError> {
+    checked(expr, schema, Some(registry))
+}
+
+fn checked(
+    expr: UntypedExpr,
+    schema: &Schema,
+    registry: Option<&crate::UdfRegistry>,
+) -> exn::Result<Expr, FunctionError> {
+    let typed = check_node(expr, schema, registry)?;
+    if typed.contains_volatile_external() && typed.conditional_volatile() {
+        exn::bail!(FunctionError::new(
+            goose_ir::ErrorCode::NotSupported,
+            "Volatile external scalar requires unconditional projection"
+        ));
+    }
+    Ok(typed)
+}
+
 #[stacksafe]
-pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, FunctionError> {
+fn check_node(
+    mut expr: UntypedExpr,
+    schema: &Schema,
+    registry: Option<&crate::UdfRegistry>,
+) -> exn::Result<Expr, FunctionError> {
     let reg = FuncRegistry::get();
     match &mut expr {
-        UntypedExpr::Located { expr, span } => type_check(expr.take(), schema).map_err(|err| {
-            if err.span.is_some() {
-                return err;
-            }
-            let mut diagnostic = (*err).clone();
-            diagnostic.span = Some(*span);
-            err.raise(diagnostic)
-        }),
+        UntypedExpr::Located { expr, span } => {
+            check_node(expr.take(), schema, registry).map_err(|err| {
+                if err.span.is_some() {
+                    return err;
+                }
+                let mut diagnostic = (*err).clone();
+                diagnostic.span = Some(*span);
+                err.raise(diagnostic)
+            })
+        }
         UntypedExpr::OuterColumn {
             id,
             qualifier,
@@ -173,7 +207,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             negated,
         } => {
             let site = InputSite::of(expr);
-            let typed_expr = type_check(expr.take(), schema)?;
+            let typed_expr = check_node(expr.take(), schema, registry)?;
             let right = subquery.schema();
             if right.len() != 1 {
                 exn::bail!(FunctionError::invalid_sql(
@@ -259,12 +293,12 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         ))),
         UntypedExpr::BinaryExpr { left, op, right } => {
             let sites = [InputSite::of(left), InputSite::of(right)];
-            let l = type_check(left.take(), schema)?;
-            let r = type_check(right.take(), schema)?;
+            let l = check_node(left.take(), schema, registry)?;
+            let r = check_node(right.take(), schema, registry)?;
             binary::check_binary(l, *op, r, sites)
         }
         UntypedExpr::UnaryExpr { op, expr } => {
-            let mut inner = type_check(expr.take(), schema)?;
+            let mut inner = check_node(expr.take(), schema, registry)?;
             let dt = match *op {
                 UnaryOp::Not => {
                     let t = inner.get_type();
@@ -302,13 +336,13 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             })
         }
         UntypedExpr::Cast { expr, data_type } => {
-            check_cast_node(expr.take(), data_type, schema, false)
+            check_cast_node(expr.take(), data_type, schema, registry, false)
         }
         UntypedExpr::TryCast { expr, data_type } => {
-            check_cast_node(expr.take(), data_type, schema, true)
+            check_cast_node(expr.take(), data_type, schema, registry, true)
         }
         UntypedExpr::JsonCast { expr, try_cast } => {
-            let inner = type_check(expr.take(), schema)?;
+            let inner = check_node(expr.take(), schema, registry)?;
             if inner.get_type() == DataType::Utf8 {
                 Ok(goose_ir::scalar_fn(
                     if *try_cast {
@@ -334,7 +368,14 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         }
         UntypedExpr::Try(expr) => {
             validate_try_operand(expr)?;
-            Ok(Expr::Try(Box::new(type_check(expr.take(), schema)?)))
+            let inner = check_node(expr.take(), schema, registry)?;
+            if inner.contains_external() && !inner.is_deterministic_scalar() {
+                exn::bail!(FunctionError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "TRY cannot replay a volatile expression containing an external scalar"
+                ));
+            }
+            Ok(Expr::Try(Box::new(inner)))
         }
         UntypedExpr::Aggregate {
             order_by,
@@ -347,7 +388,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         } => {
             let mut typed = Vec::with_capacity(args.len());
             for a in std::mem::take(args) {
-                typed.push(type_check(a, schema)?);
+                typed.push(check_node(a, schema, registry)?);
             }
             if *ignore_nulls && !func.supports_ignore_nulls() {
                 exn::bail!(FunctionError::invalid_sql(format!(
@@ -478,7 +519,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             }
             let filter = filter
                 .take()
-                .map(|expr| check_aggregate_filter(*expr, schema))
+                .map(|expr| check_aggregate_filter(registry, *expr, schema))
                 .transpose()?;
             let arg_types: Vec<DataType> = typed.iter().map(Expr::get_type).collect();
             let desc = reg.aggregate(*func).ok_or_else(|| {
@@ -493,7 +534,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             let order_by = std::mem::take(order_by)
                 .into_iter()
                 .map(|s| {
-                    let expr = type_check(s.expr, schema)?;
+                    let expr = check_node(s.expr, schema, registry)?;
                     if expr.contains_aggregate() {
                         exn::bail!(FunctionError::invalid_sql(
                             "Aggregate ORDER BY cannot contain aggregates or windows"
@@ -527,6 +568,31 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 data_type,
             })
         }
+        UntypedExpr::ExternalScalar { id, args } => {
+            let registry = registry
+                .ok_or_else(|| FunctionError::invalid_sql(format!("Unknown function {id}")))?;
+            let args = std::mem::take(args)
+                .into_iter()
+                .map(|a| check_node(a, schema, Some(registry)))
+                .collect::<exn::Result<_, _>>()?;
+            Ok(registry.bind(id, args)?)
+        }
+        UntypedExpr::BoundExternal { descriptor, args } => {
+            let args = std::mem::take(args)
+                .into_iter()
+                .map(|a| check_node(a, schema, registry))
+                .collect::<exn::Result<Vec<_>, _>>()?;
+            if !descriptor.accepts(&args) || !descriptor.valid() {
+                exn::bail!(FunctionError::new(
+                    goose_ir::ErrorCode::Internal,
+                    "Bound external scalar signature changed"
+                ));
+            }
+            Ok(Expr::ExternalScalar {
+                udf: descriptor.clone(),
+                args,
+            })
+        }
         UntypedExpr::ScalarFunction { func, args } => {
             let sites = if reg
                 .scalar(*func)
@@ -538,7 +604,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             };
             let mut typed = Vec::with_capacity(args.len());
             for a in std::mem::take(args) {
-                typed.push(type_check(a, schema)?);
+                typed.push(check_node(a, schema, registry)?);
             }
             scalar::check_scalar_function(*func, typed, &sites)
         }
@@ -558,32 +624,41 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 .chain(else_expr.as_deref().map(InputSite::of))
                 .collect::<Vec<_>>();
             let op = match operand.take() {
-                Some(mut o) => Some(type_check(o.take(), schema)?),
+                Some(mut o) => Some(check_node(o.take(), schema, registry)?),
                 None => None,
             };
             let mut wt = Vec::with_capacity(when_then.len());
             for (w, t) in std::mem::take(when_then) {
-                wt.push((type_check(w, schema)?, type_check(t, schema)?));
+                wt.push((
+                    check_node(w, schema, registry)?,
+                    check_node(t, schema, registry)?,
+                ));
             }
             let el = match else_expr.take() {
-                Some(mut e) => Some(type_check(e.take(), schema)?),
+                Some(mut e) => Some(check_node(e.take(), schema, registry)?),
                 None => None,
             };
             binary::check_case(op, wt, el, comparison_sites.as_deref(), &sites)
         }
-        UntypedExpr::IsNull(inner) => Ok(Expr::IsNull(Box::new(type_check(inner.take(), schema)?))),
-        UntypedExpr::IsNotNull(inner) => {
-            Ok(Expr::IsNotNull(Box::new(type_check(inner.take(), schema)?)))
-        }
+        UntypedExpr::IsNull(inner) => Ok(Expr::IsNull(Box::new(check_node(
+            inner.take(),
+            schema,
+            registry,
+        )?))),
+        UntypedExpr::IsNotNull(inner) => Ok(Expr::IsNotNull(Box::new(check_node(
+            inner.take(),
+            schema,
+            registry,
+        )?))),
         UntypedExpr::Between {
             expr,
             negated,
             low,
             high,
         } => {
-            let v = type_check(expr.take(), schema)?;
-            let lo = type_check(low.take(), schema)?;
-            let hi = type_check(high.take(), schema)?;
+            let v = check_node(expr.take(), schema, registry)?;
+            let lo = check_node(low.take(), schema, registry)?;
+            let hi = check_node(high.take(), schema, registry)?;
             binary::check_between(v, *negated, lo, hi)
         }
         UntypedExpr::InList {
@@ -594,10 +669,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             let sites = std::iter::once(InputSite::of(expr))
                 .chain(list.iter().map(InputSite::of))
                 .collect::<Vec<_>>();
-            let lhs = type_check(expr.take(), schema)?;
+            let lhs = check_node(expr.take(), schema, registry)?;
             let mut items = Vec::with_capacity(list.len());
             for item in std::mem::take(list) {
-                items.push(type_check(item, schema)?);
+                items.push(check_node(item, schema, registry)?);
             }
             binary::check_in_list(lhs, items, *negated, &sites)
         }
@@ -663,10 +738,11 @@ fn widen_u64_average(args: &mut [Expr]) {
 }
 
 pub(crate) fn check_aggregate_filter(
+    registry: Option<&crate::UdfRegistry>,
     expr: UntypedExpr,
     schema: &Schema,
 ) -> exn::Result<Box<Expr>, FunctionError> {
-    let expr = type_check(expr, schema)?;
+    let expr = check_node(expr, schema, registry)?;
     if !matches!(expr.get_type(), DataType::Boolean | DataType::Null) || expr.contains_aggregate() {
         exn::bail!(FunctionError::invalid_sql(
             "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"

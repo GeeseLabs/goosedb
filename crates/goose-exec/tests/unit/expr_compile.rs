@@ -1906,11 +1906,7 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
         nulls: None,
     });
     let batch = input(vec![("s", strings), ("flag", flags)]);
-    let frame = eval::Frame {
-        batch: &batch,
-        slots: None,
-        preserve_dictionaries: false,
-    };
+    let frame = eval::Frame::new(&batch);
     let flag = eval::selection_alloc(&mask).unwrap().0;
     assert!(!filter::borrows_bitmap(frame, &[0], payload));
     assert!(!filter::borrows_bitmap(frame, &[0], flag));

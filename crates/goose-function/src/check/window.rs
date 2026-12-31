@@ -116,7 +116,7 @@ pub fn type_check_window(
                     "FILTER is only supported on aggregate window functions"
                 ));
             }
-            check_aggregate_filter(*expr, schema)
+            check_aggregate_filter(None, *expr, schema)
         })
         .transpose()?;
     let arg_types: Vec<DataType> = args.iter().map(Expr::get_type).collect();

@@ -793,6 +793,9 @@ pub(crate) struct LaneFilterEval {
 
 impl LaneFilterEval {
     pub(crate) fn try_compile(predicate: &Expr, input_schema: Arc<Schema>) -> Option<Self> {
+        if predicate.contains_external() {
+            return None;
+        }
         let mut lowerer = LaneLowerer::new(&input_schema);
         lowerer.lower_filter(predicate, &input_schema)?;
         let program = lowerer.finish();
@@ -987,7 +990,7 @@ impl LaneProjectEval {
         input_schema: Arc<Schema>,
         output_schema: &Schema,
     ) -> Option<Self> {
-        if exprs.len() != output_schema.fields.len() {
+        if exprs.len() != output_schema.fields.len() || exprs.iter().any(Expr::contains_external) {
             return None;
         }
         let mut lowerer = LaneLowerer::new(&input_schema);

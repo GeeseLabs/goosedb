@@ -27,6 +27,8 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(feature = "test-utils")]
+pub use self::fingerprint::plan_fingerprint;
 pub(crate) use self::probe::CacheProbe;
 pub(crate) use self::probe::CacheProbeContext;
 pub(crate) use self::probe::extract_cache_probe;

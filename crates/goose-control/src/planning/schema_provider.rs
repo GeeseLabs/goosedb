@@ -56,6 +56,10 @@ impl ControlSchemaProvider<'_> {
 }
 
 impl SchemaProvider for ControlSchemaProvider<'_> {
+    fn udf_registry(&self) -> Option<&goose_exec::UdfRegistry> {
+        self.session.udf_registry()
+    }
+
     fn allow_temp_view_local_sources(&self) -> bool {
         self.session.allow_temp_view_local_sources()
     }

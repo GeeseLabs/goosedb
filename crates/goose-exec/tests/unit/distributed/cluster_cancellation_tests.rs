@@ -297,6 +297,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
     let stage_id = super::PREPARED_STAGE | 1;
     assert!(matches!(
         rpc(WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id,

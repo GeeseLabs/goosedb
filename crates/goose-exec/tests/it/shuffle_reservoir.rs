@@ -825,6 +825,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
     let ack = send_rpc(
         &addr,
         &WireMessage::OpenJob {
+            required_udfs: vec![],
             profile_shuffle: false,
             job_id,
             scan_credit: None,

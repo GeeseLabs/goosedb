@@ -858,6 +858,8 @@ impl Coordinator {
                         None
                     };
                 let lease_server = self.lease_server(worker_addrs)?;
+                let required_udfs =
+                    crate::distributed::protocol::plan_codec::validate_physical_plan(plan, 0)?;
                 let open_job_t0 = Instant::now();
                 let start = run_workers(
                     &stages.failure,
@@ -870,6 +872,7 @@ impl Coordinator {
                             job_id,
                             credit_server.as_ref(),
                             addr,
+                            &required_udfs,
                         )?,
                     )
                     .map_err(|e| (*e).clone())?
@@ -889,7 +892,8 @@ impl Coordinator {
                 let roster = crate::distributed::cluster::stage_recovery::StageRoster::new(
                     worker_addrs,
                     membership.filter(|_| !fixed),
-                );
+                )
+                .with_required_udfs(required_udfs);
                 let output_started = Arc::new(AtomicBool::new(false));
                 let guarded_output = output.map(|sink| {
                     let started = output_started.clone();
@@ -1288,11 +1292,16 @@ impl Coordinator {
                                 return Err(err);
                             }
                             tried_transport.insert(current_addr.clone());
-                            if let Ok(live) = env.roster.workers(env.job_id, env.credit_job)
-                                && let Some(alt) =
-                                    live.into_iter().find(|a| !tried_transport.contains(a))
-                            {
-                                current_addr = alt;
+                            match env.roster.workers(env.job_id, env.credit_job) {
+                                Ok(live) => {
+                                    if let Some(alt) =
+                                        live.into_iter().find(|a| !tried_transport.contains(a))
+                                    {
+                                        current_addr = alt;
+                                    }
+                                }
+                                Err(roster_err) if roster_err.code == ErrorCode::Transport => {}
+                                Err(roster_err) => return Err(roster_err),
                             }
                             last_err = Some(err);
                         }

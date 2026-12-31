@@ -1,0 +1,21 @@
+== Initial Logical Plan == [verify: ok]
+Filter: (a > 0)
+│ facts: const={b=7}, not_null=[a, b], bounds={a: [1, 9223372036854775807]}
+└─ Project: [x AS a, 7 AS b]
+   │ facts: const={b=7}, not_null=[b]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [x AS a, 7 AS b]
+│ facts: const={b=7}, not_null=[a, b], bounds={a: [1, 9223372036854775807]}
+└─ Filter: (x > 0)
+   │ facts: not_null=[x], bounds={x: [1, 9223372036854775807]}
+   └─ TableScan: t projection=[*], filters=[(x > 0)]
+
+== Final Logical Plan == [verify: ok]
+Project: [x AS a, 7 AS b]
+│ facts: const={b=7}, not_null=[a, b], bounds={a: [1, 9223372036854775807]}
+└─ Filter: (x > 0)
+   │ facts: not_null=[x], bounds={x: [1, 9223372036854775807]}
+   └─ TableScan: t projection=[*], filters=[(x > 0)]

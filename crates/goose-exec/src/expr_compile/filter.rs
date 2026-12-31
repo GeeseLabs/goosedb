@@ -552,7 +552,7 @@ fn null_selection(
     })
 }
 
-fn boolean_selection(
+pub(crate) fn boolean_selection(
     input: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<SelectivityVector, ExecError> {
@@ -762,6 +762,7 @@ impl CompiledFilter {
     ) -> exn::Result<SelectivityVector, ExecError> {
         let mut rollback = EvalRollback::enter();
         let frame = Frame {
+            udfs: None,
             batch,
             slots: None,
             preserve_dictionaries: false,
@@ -953,6 +954,7 @@ impl CompiledFilter {
                         .gather_selected(&cols, &rows)
                         .map_err(ExecError::from_vector)?;
                     let compact_frame = Frame {
+                        udfs: frame.udfs,
                         batch: &compact,
                         slots: Some(&values.used_slots),
                         preserve_dictionaries: frame.preserve_dictionaries,

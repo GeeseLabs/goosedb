@@ -31,6 +31,7 @@ fn error_code_roundtrip_http() {
         (ErrorCode::InvalidRequest, 18, 400),
         (ErrorCode::Conflict, 19, 409),
         (ErrorCode::CommitUnknown, 20, 500),
+        (ErrorCode::NotSupported, 21, 400),
         (ErrorCode::CasConflict, 8, 409),
         (ErrorCode::Cancelled, 9, 409),
         (ErrorCode::MemoryLimitExceeded, 10, 507),
@@ -47,7 +48,7 @@ fn error_code_roundtrip_http() {
     }
     assert_eq!(cases.len(), ErrorCode::ALL.len());
     assert_eq!(ErrorCode::from_u8(0), None);
-    assert_eq!(ErrorCode::from_u8(21), None);
+    assert_eq!(ErrorCode::from_u8(22), None);
     assert_eq!(
         IrError::ambiguous_column("x").code(),
         ErrorCode::AmbiguousColumn

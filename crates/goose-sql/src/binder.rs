@@ -188,6 +188,10 @@ impl SinkResolution {
 }
 
 pub trait SchemaProvider {
+    fn udf_registry(&self) -> Option<&goose_function::UdfRegistry> {
+        None
+    }
+
     /// Bind a persisted definition in its destination catalog, if supported.
     fn bind_catalog_definition(
         &self,

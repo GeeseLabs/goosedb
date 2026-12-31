@@ -443,6 +443,9 @@ pub type EngineConfig = ExecutionConfig;
 
 #[derive(Clone)]
 pub struct ExecutionConfig {
+    /// Stable deployment identity for job admission and restore diagnostics.
+    pub worker_id: Option<String>,
+    pub udf_registry: Arc<goose_function::UdfRegistry>,
     /// Query identity shared by local drivers and remote stages.
     pub tenant: goose_ir::TenantTag,
     /// Capacity used to size morsels when no query limit is set.
@@ -686,6 +689,8 @@ impl ExecutionConfig {
         let exchange_credit_window_bytes =
             default_exchange_credit_window_bytes(worker_inbox_limit_bytes);
         Self {
+            worker_id: None,
+            udf_registry: Arc::default(),
             tenant: Default::default(),
             host_memory_bytes,
             dispatch_observer: None,

@@ -30,7 +30,7 @@ fn worker_shares_one_refill_and_refunds_on_clear() {
         .register_credit_job(id, std::slice::from_ref(&addr))
         .unwrap()
         .unwrap();
-    let open = CreditJob::open_message(id, Some(&job), &addr).unwrap();
+    let open = CreditJob::open_message(id, Some(&job), &addr, &[]).unwrap();
     send_rpc(&addr, &open).unwrap();
     let charge = worker.state().inbox.scan_charge(id).unwrap();
     for _ in 0..100 {
@@ -62,7 +62,7 @@ fn remote_authority_debits_only_consumed_credit_and_can_deny_refills() {
             .register_credit_job(id, std::slice::from_ref(&addr))
             .unwrap()
             .unwrap();
-        let open = CreditJob::open_message(id, Some(&job), &addr).unwrap();
+        let open = CreditJob::open_message(id, Some(&job), &addr, &[]).unwrap();
         send_rpc(&addr, &open).unwrap();
         let charge = worker.state().inbox.scan_charge(id).unwrap();
         charge(3).unwrap();

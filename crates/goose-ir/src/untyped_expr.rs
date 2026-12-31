@@ -119,6 +119,14 @@ pub enum UntypedExpr {
         func: ScalarFunc,
         args: Vec<UntypedExpr>,
     },
+    ExternalScalar {
+        id: crate::FunctionId,
+        args: Vec<UntypedExpr>,
+    },
+    BoundExternal {
+        descriptor: Box<crate::ExternalScalarRef>,
+        args: Vec<UntypedExpr>,
+    },
     Case {
         operand: Option<Box<UntypedExpr>>,
         when_then: Vec<(UntypedExpr, UntypedExpr)>,
@@ -173,8 +181,8 @@ impl Drop for UntypedExpr {
     }
 }
 
-crate::expr::impl_ir_clone!(UntypedExpr; Located, JsonCast);
-crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast);
+crate::expr::impl_ir_clone!(UntypedExpr, id; Located, JsonCast, BoundExternal);
+crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast, BoundExternal);
 
 impl From<SortExpr> for UntypedSortExpr {
     fn from(s: SortExpr) -> Self {
@@ -296,6 +304,10 @@ impl From<Expr> for UntypedExpr {
                 ignore_nulls: *ignore_nulls,
                 limit: *limit,
                 filter: filter.take().map(|e| Box::new(UntypedExpr::from(*e))),
+            },
+            Expr::ExternalScalar { udf, args } => UntypedExpr::BoundExternal {
+                descriptor: udf.clone(),
+                args: std::mem::take(args).into_iter().map(Self::from).collect(),
             },
             Expr::ScalarFunction { func, args, .. } => UntypedExpr::ScalarFunction {
                 func: *func,

@@ -40,6 +40,7 @@ fn cancel_and_idle_expiry_release_sealed_shuffle() {
             send_rpc(
                 &worker.addr(),
                 &WireMessage::OpenJob {
+                    required_udfs: vec![],
                     job_id,
                     scan_credit: None,
                     profile_shuffle: false,

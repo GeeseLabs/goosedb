@@ -239,6 +239,24 @@ impl SqlBinder<'_> {
             ));
         }
         if fname == "TRY" && unquoted {
+            // Preserve the existing rejection of generic TRY for builtin SQL.
+            if self.provider.udf_registry().is_some_and(|r| !r.is_empty())
+                && !distinct
+                && func.over.is_none()
+                && func.filter.is_none()
+                && matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))])
+            {
+                let args = self.lower_fn_args(args_list, scope, aliases)?;
+                let schema = self.schema_with_specials(&scope.schema());
+                let arg = goose_function::type_check(
+                    args.into_iter().next().expect("one argument"),
+                    &schema,
+                )
+                .map_err(SqlError::from_function)?;
+                if arg.contains_external() {
+                    return Ok(UntypedExpr::Try(Box::new(arg.into())));
+                }
+            }
             exn::bail!(SqlError::invalid_sql(
                 "Unsupported SQL function: TRY. Use TRY_CAST, TRY_PARSE_JSON, TRY_STRPTIME, TRY_BASE64_DECODE, or DIV0 instead"
             ));
@@ -724,6 +742,20 @@ impl SqlBinder<'_> {
         }
         let entry = FuncRegistry::get().lookup_sql_scalar(fname);
         if entry.is_none() && !matches!(fname, "IF" | "MOD") {
+            if let Some(registry) = self.provider.udf_registry()
+                && let Some(id) = registry.sql_binding(fname)
+            {
+                let args = self.lower_fn_args(args_list, scope, aliases)?;
+                let schema = self.schema_with_specials(&scope.schema());
+                // Window and aggregate special forms may type-check operands during lowering.
+                let call = UntypedExpr::ExternalScalar {
+                    id: id.clone(),
+                    args,
+                };
+                return goose_function::type_check_with(call, &schema, registry)
+                    .map(UntypedExpr::from)
+                    .map_err(SqlError::from_function);
+            }
             exn::bail!(SqlError::invalid_sql(unsupported_sql_function_message(
                 fname,
                 args_list.len()
@@ -1028,24 +1060,7 @@ fn unsupported_sql_function_message(fname: &str, arg_count: usize) -> String {
 }
 
 fn suggest_sql_function(name: &str) -> Option<&'static str> {
-    const SYNTAX_SQL_FUNCTIONS: &[&str] = &[
-        "ARRAY",
-        "COUNT_IF",
-        "IF",
-        "MOD",
-        "NOW",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_DATE",
-        "CURRENT_CATALOG",
-        "CURRENT_DATABASE",
-        "CURRENT_SCHEMA",
-        "CURRENT_SCHEMAS",
-        "CURRENT_SETTING",
-        "CURRENT_USER",
-        "SESSION_USER",
-        "USER",
-        "VERSION",
-    ];
+    use goose_function::registry::SYNTAX_SQL_FUNCTIONS;
     let registered = FuncRegistry::get()
         .sql_function_names()
         .filter(|candidate| {

@@ -1,0 +1,15 @@
+== Initial Logical Plan == [verify: ok]
+Filter: (a > 0)
+│ facts: not_null=[a], bounds={a: [1, 9223372036854775807]}
+└─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: (a > 0)
+│ facts: not_null=[a], bounds={a: [1, 9223372036854775807]}
+└─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+   └─ TableScan: t projection=[*]

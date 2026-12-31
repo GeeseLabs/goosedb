@@ -71,6 +71,8 @@ pub use engine::execute_sink_plan;
 pub use engine::sink_summary_to_batch;
 pub use error::ExecError;
 pub use global::ExecGlobalContext;
+pub use goose_function::UdfRegistry;
+pub use goose_function::udf;
 pub use memory_pool::MemoryPool;
 pub use memory_pool::MemoryReservation;
 pub(crate) use memory_pool::spill_arbiter;

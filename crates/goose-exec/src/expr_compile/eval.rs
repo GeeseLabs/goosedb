@@ -46,12 +46,22 @@ pub(crate) type Mask<'a> = Option<&'a SelectivityVector>;
 
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
+    pub(crate) udfs: Option<super::external::Slots<'a>>,
     pub batch: &'a RowVector,
     pub slots: Option<&'a [usize]>,
     pub preserve_dictionaries: bool,
 }
 
 impl<'a> Frame<'a> {
+    pub fn new(batch: &'a RowVector) -> Self {
+        Self {
+            batch,
+            slots: None,
+            preserve_dictionaries: false,
+            udfs: None,
+        }
+    }
+
     pub(crate) fn index(self, slot: usize) -> usize {
         self.slots
             .map_or(slot, |s| s.binary_search(&slot).expect("projected slot"))
@@ -457,9 +467,20 @@ impl DagBlock {
         active: Mask<'_>,
         preserve_dictionaries: bool,
     ) -> exn::Result<Vec<Value>, ExecError> {
+        self.eval_with_slots(batch, active, preserve_dictionaries, None)
+    }
+
+    pub(crate) fn eval_with_slots(
+        &self,
+        batch: &RowVector,
+        active: Mask<'_>,
+        preserve_dictionaries: bool,
+        udfs: Option<super::external::Slots<'_>>,
+    ) -> exn::Result<Vec<Value>, ExecError> {
         let effective = resolve_active(batch, active)?;
         let result = self.run(
             Frame {
+                udfs,
                 batch,
                 slots: None,
                 preserve_dictionaries,
@@ -598,6 +619,7 @@ impl DagBlock {
         self.value(
             Frame {
                 batch: &batch,
+                udfs: frame.udfs,
                 slots: Some(&self.used_slots),
                 preserve_dictionaries: frame.preserve_dictionaries,
             },
@@ -1024,6 +1046,27 @@ impl DagNode {
                     out
                 }
             }
+            Op::ExternalScalar(slot, handling, nullable) => {
+                let slots = frame
+                    .udfs
+                    .ok_or_else(|| ExecError::internal("Missing external scalar state"))?;
+                let mut states = slots
+                    .states
+                    .try_borrow_mut()
+                    .map_err(|_| ExecError::internal("Recursive scalar invocation"))?;
+                let state = states
+                    .get_mut(*slot)
+                    .ok_or_else(|| ExecError::internal("Invalid external scalar slot"))?;
+                return invoke_external(
+                    state.as_mut(),
+                    args,
+                    active,
+                    n,
+                    ty,
+                    (*handling, *nullable),
+                    slots.context,
+                );
+            }
             Op::ScalarFn(entry) => scalar(entry, args, active, ty, n, frame.preserve_dictionaries)?,
             Op::VariantFieldPath(fields, text) => {
                 goose_function::variant::eval_variant_field_path(&args[0], fields, *text, active)
@@ -1162,6 +1205,98 @@ impl DagNode {
             }
         };
         Ok(result)
+    }
+}
+
+fn invoke_external(
+    state: &mut dyn goose_function::UdfState,
+    args: &[Vector],
+    active: Mask<'_>,
+    n: usize,
+    ty: &DataType,
+    (handling, nullable): (goose_ir::NullHandling, bool),
+    context: &goose_function::EvalContext<'_>,
+) -> exn::Result<Vector, ExecError> {
+    let mut mask_charge = EvalScratchGuard::default();
+    let strict;
+    let active =
+        if handling == goose_ir::NullHandling::Strict && args.iter().any(Vector::may_have_nulls) {
+            mask_charge
+                .try_reserve_total(bitmap_bytes(n))
+                .map_err(ExecError::from_vector)?;
+            let mut valid = goose_vector::MutableBitmap::new_all_unset(n);
+            for row in active.unwrap_or(&SelectivityVector::all(n)).iter_selected() {
+                if args.iter().all(|v| !v.is_null(row)) {
+                    valid.set(row);
+                }
+            }
+            strict = SelectivityVector::from_bitmap(valid.freeze());
+            Some(&strict)
+        } else {
+            active
+        };
+    if n == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(Vector::new_null(ty.clone(), n));
+    }
+    // Compact even stateless calls under a mask so a kernel cannot inspect or
+    // raise a value error on dead lanes. Scatter NULLs into the original shape.
+    let mask = active.filter(|m| !m.is_all_selected());
+    let rows = mask.map_or(n, SelectivityVector::active_count);
+    let mut scratch = EvalScratchGuard::default();
+    let decode = args
+        .iter()
+        .filter(|v| mask.is_some() || !matches!(v, Vector::Flat(_)))
+        .map(|v| v.decoded_bytes_for(0..v.len(), mask, rows))
+        .fold(0usize, usize::saturating_add);
+    let indices = if mask.is_some() {
+        n.saturating_add(rows).saturating_mul(size_of::<u32>())
+    } else {
+        0
+    };
+    scratch
+        .try_reserve_total(decode.saturating_add(indices))
+        .map_err(ExecError::from_vector)?;
+    let selected = mask.map(SelectivityVector::to_indices);
+    let mut flat = Vec::with_capacity(args.len());
+    for arg in args {
+        let gathered;
+        let arg = if let Some(indices) = &selected {
+            gathered = arg
+                .gather_with_indices(indices)
+                .map_err(ExecError::from_vector)?;
+            &gathered
+        } else {
+            arg
+        };
+        flat.push(Vector::Flat(
+            arg.try_to_flat().map_err(ExecError::from_vector)?,
+        ));
+    }
+    let batch = goose_function::ScalarBatch::new(&flat, rows);
+    let out = state
+        .invoke(&batch, context)
+        .map_err(super::external::exec_error)?;
+    if out.len() != rows
+        || out.data_type() != *ty
+        || (!nullable && out.may_have_nulls() && (0..rows).any(|i| out.is_null(i)))
+        || matches!(*ty, DataType::Decimal(p, _) if !super::prepare::decimal_column_within_precision(&out, p))
+    {
+        return Err(super::external::exec_error(
+            goose_function::UdfError::Fatal(goose_function::UdfFatalError::ContractViolation(
+                format!(
+                    "External scalar expected {rows} rows of {ty} (nullable={nullable}), got {} of {} with invalid shape, type, precision or nullability",
+                    out.len(),
+                    out.data_type()
+                ),
+            )),
+        ));
+    }
+    if let Some(indices) = selected {
+        let mut result = TryRecovery::new(n);
+        result.push(&indices, out);
+        result.finish(ty)
+    } else {
+        Ok(out)
     }
 }
 

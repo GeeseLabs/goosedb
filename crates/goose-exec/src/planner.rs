@@ -334,6 +334,9 @@ impl<'a> PhysicalPlanner<'a> {
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
+        if logical.any_expr(&mut |e| matches!(e, Expr::ExternalScalar { .. })) {
+            crate::distributed::protocol::plan_codec::validate_physical_plan(&phys, 0)?;
+        }
         #[cfg(debug_assertions)]
         phys.verify_for_workers(num_workers).map_err(|err| {
             exn::Exn::new(ExecError::internal(format!(

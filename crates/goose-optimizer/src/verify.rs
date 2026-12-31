@@ -71,6 +71,10 @@ fn boxed(child: &Expr) -> Box<UntypedExpr> {
 impl ExprTypeOracle for RegistryTypeOracle {
     fn derive_type(&self, node: &Expr) -> Result<Option<DataType>, IrError> {
         let shallow = match node {
+            Expr::ExternalScalar { udf, args } => UntypedExpr::BoundExternal {
+                descriptor: udf.clone(),
+                args: args.iter().map(argument).collect(),
+            },
             Expr::BinaryExpr {
                 left, op, right, ..
             } => UntypedExpr::BinaryExpr {

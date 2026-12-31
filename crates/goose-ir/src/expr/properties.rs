@@ -46,7 +46,20 @@ use crate::types::TemporalUnit;
 /// Evaluation stability of an expression with respect to repeated invocations.
 ///
 /// Forms a totally ordered join-semilattice: `Immutable < Stable < Volatile`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum Volatility {
     /// Pure function of its argument values alone; identical inputs always yield identical
     /// outputs across rows, batches, and queries.
@@ -75,7 +88,20 @@ impl Volatility {
 /// Runtime error totality of an expression over valid values of its input types.
 ///
 /// Forms a totally ordered join-semilattice: `Infallible < Fallible`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum Fallibility {
     /// Guaranteed never to raise a runtime error on any value of its input types.
     #[default]
@@ -119,6 +145,7 @@ impl ExprEffects {
     pub const SAMPLE_PRIORITY: Self = Self(1 << 5);
     /// Contains an explicit error-suppressing `Expr::Try` wrapper.
     pub const TRY: Self = Self(1 << 6);
+    pub const EXTERNAL: Self = Self(1 << 7);
 
     /// Effects that disqualify an expression from being a plain local scalar.
     pub const NON_SCALAR: Self =
@@ -220,7 +247,9 @@ impl ExprProperties {
     /// scope/multiplicity.
     #[inline]
     pub const fn can_speculate(self) -> bool {
-        self.is_deterministic_scalar() && self.is_infallible()
+        self.is_deterministic_scalar()
+            && self.is_infallible()
+            && !self.effects.contains(ExprEffects::EXTERNAL)
     }
 
     /// True when identical expressions within one query can safely be deduplicated via CSE
@@ -229,7 +258,10 @@ impl ExprProperties {
     /// share keys.
     #[inline]
     pub const fn can_cse(self) -> bool {
-        self.is_deterministic() && !self.effects.contains(ExprEffects::SUBQUERY)
+        self.is_deterministic()
+            && !self
+                .effects
+                .intersects(ExprEffects::SUBQUERY.union(ExprEffects::EXTERNAL))
     }
 
     /// True when the expression can safely be reordered or deduplicated inside associative /
@@ -244,9 +276,11 @@ impl ExprProperties {
     #[inline]
     pub const fn can_constant_fold(self) -> bool {
         matches!(self.volatility, Volatility::Immutable)
-            && !self
-                .effects
-                .intersects(ExprEffects::COLUMN.union(ExprEffects::NON_SCALAR))
+            && !self.effects.intersects(
+                ExprEffects::COLUMN
+                    .union(ExprEffects::NON_SCALAR)
+                    .union(ExprEffects::EXTERNAL),
+            )
     }
 
     /// True when the expression's volatility (including nested expression subqueries) permits
@@ -530,6 +564,14 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
             }
             combined
         }
+        Expr::ExternalScalar { udf, args } => args.iter().fold(
+            ExprProperties {
+                volatility: udf.volatility,
+                fallibility: udf.fallibility,
+                effects: ExprEffects::EXTERNAL,
+            },
+            |props, arg| props.join(fold_properties(arg, totality)),
+        ),
         Expr::ScalarFunction { func, args, .. } => {
             let mut combined = ExprProperties {
                 volatility: func.volatility(),

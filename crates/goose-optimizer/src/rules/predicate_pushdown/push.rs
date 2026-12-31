@@ -256,7 +256,10 @@ pub(crate) fn push_filter_through(
     let definitions = *definitions;
     // A scan can recheck a predicate, and a join can multiply its input rows.
     // Keep volatile calls and their short-circuit guards together at the filter.
-    if !predicate.is_deterministic_scalar() {
+    if !predicate.is_deterministic_scalar()
+        || predicate.contains_external()
+        || matches!(&input, LogicalPlan::Project { exprs, .. } if exprs.iter().any(Expr::contains_external))
+    {
         return Ok((
             Transformed::no(LogicalPlan::Filter {
                 input: Box::new(input),

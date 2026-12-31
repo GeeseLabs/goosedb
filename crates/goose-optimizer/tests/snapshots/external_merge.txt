@@ -1,0 +1,13 @@
+== Initial Logical Plan == [verify: ok]
+Project: [b AS u, b AS v]
+└─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] RedundantElimination (unchanged) -- why-not: no Sort, Aggregate, or empty-subtree simplification targets
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Project: [b AS u, b AS v]
+└─ Project: [x AS a, test.TEST_COUNTER@1() AS b]
+   └─ TableScan: t projection=[*]

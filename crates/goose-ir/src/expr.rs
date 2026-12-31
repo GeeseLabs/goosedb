@@ -14,6 +14,7 @@
 
 mod builders;
 pub mod decimal;
+mod external;
 mod ops;
 pub mod properties;
 mod walk;
@@ -24,6 +25,7 @@ use std::hash::Hasher;
 
 pub(crate) use builders::sum_output_type;
 pub use builders::*;
+pub use external::{ExternalScalarRef, FunctionId, NullHandling};
 pub use ops::*;
 pub use properties::ExprEffects;
 pub use properties::ExprProperties;
@@ -159,6 +161,12 @@ pub enum Expr {
         list: Vec<Expr>,
         negated: bool,
     },
+
+    ExternalScalar {
+        udf: Box<ExternalScalarRef>,
+        #[rkyv(omit_bounds)]
+        args: Vec<Expr>,
+    },
 }
 
 fn col_identity_eq(
@@ -211,11 +219,12 @@ macro_rules! impl_node_clone {
 
 // Bound expressions cache the result type of operators. Untyped expressions share their shape.
 macro_rules! impl_ir_clone {
-    ($ty:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident)?) => {
+    ($ty:ident, $identity:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident, $bound:ident)?) => {
         $crate::expr::impl_node_clone! {
             $ty;
             ScalarSubquery, Literal, Try, IsNull, IsNotNull;
-            $($located { expr, span }, $json_cast { expr, try_cast },)?
+            $($located { expr, span }, $json_cast { expr, try_cast }, $bound { descriptor, args },)?
+            ExternalScalar { $identity, args },
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
             InSubquery { expr, subquery, negated, comparison },
@@ -235,7 +244,7 @@ macro_rules! impl_ir_clone {
 pub(crate) use impl_ir_clone;
 pub(crate) use impl_node_clone;
 
-impl_ir_clone!(Expr, data_type);
+impl_ir_clone!(Expr, udf, data_type);
 
 /// Hash matching [`ScalarValue::structural_eq`]. Keeps `ScalarValue`'s existing hash order
 /// before appending representation-specific fields for consumers that fingerprint expressions.
@@ -297,6 +306,7 @@ macro_rules! for_each_expr_identity_variant {
             TryCast { expr, data_type },
             Aggregate { order_by, func, filter, args, distinct, ignore_nulls, limit } ignoring data_type,
             ScalarFunction { func, args } ignoring data_type,
+            ExternalScalar { udf, args },
             Case { operand, when_then, else_expr } ignoring data_type,
             Between { expr, negated, low, high },
             InList { expr, list, negated }
@@ -430,6 +440,7 @@ impl Expr {
             | Expr::InList { .. } => DataType::Boolean,
             Expr::Literal(v) => v.data_type(),
             Expr::Try(expr) => expr.get_type(),
+            Expr::ExternalScalar { udf, .. } => udf.return_type.clone(),
         }
     }
 
@@ -515,6 +526,7 @@ impl Expr {
     #[stacksafe]
     pub fn data_type(&self, schema: &Schema) -> Result<DataType, IrError> {
         match self {
+            Expr::ExternalScalar { udf, .. } => Ok(udf.return_type.clone()),
             Expr::OuterColumn { data_type, .. } => Ok(data_type.clone()),
             Expr::ScalarSubquery(plan) => match plan.schema().fields.as_slice() {
                 [field] => Ok(field.data_type.clone()),
@@ -718,6 +730,11 @@ impl Expr {
     pub fn nullable(&self, schema: &Schema) -> bool {
         match self {
             Expr::Exists { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
+            Expr::ExternalScalar { udf, args } => {
+                udf.nullable
+                    || (udf.null_handling == NullHandling::Strict
+                        && args.iter().any(|a| a.nullable(schema)))
+            }
             Expr::OuterColumn { nullable, .. } => *nullable,
             Expr::ScalarSubquery(_)
             | Expr::InSubquery { .. }

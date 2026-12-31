@@ -66,6 +66,7 @@ use crate::stdin_sniff;
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     mut args: CopyArgs,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     args.source = crate::dataset::normalize_file_uri(&args.source)?;
     args.target = crate::dataset::normalize_file_uri(&args.target)?;
@@ -97,14 +98,16 @@ pub(crate) async fn run(
     let dest = classify_destination(&args, has_table_context)?;
 
     match dest {
-        CopyDest::Table { quoted } => run_copy_to_table(ctx, args, quoted, text_opts).await,
+        CopyDest::Table { quoted } => {
+            run_copy_to_table(ctx, args, quoted, text_opts, udf_registry).await
+        }
         CopyDest::Stdout(format) => {
             let target = CopyFileTarget {
                 location: None,
                 format,
                 is_remote: false,
             };
-            run_copy_to_file_or_stdout(ctx, args, target, text_opts).await
+            run_copy_to_file_or_stdout(ctx, args, target, text_opts, udf_registry).await
         }
         CopyDest::File {
             location,
@@ -116,7 +119,7 @@ pub(crate) async fn run(
                 format,
                 is_remote,
             };
-            run_copy_to_file_or_stdout(ctx, args, target, text_opts).await
+            run_copy_to_file_or_stdout(ctx, args, target, text_opts, udf_registry).await
         }
     }
 }
@@ -126,6 +129,7 @@ async fn run_copy_to_table(
     mut args: CopyArgs,
     quoted_target: String,
     text_opts: CopyTextFormatOptions,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     if args.compression.is_some() {
         exn::bail!(CliError::invalid_arg(
@@ -236,7 +240,7 @@ async fn run_copy_to_table(
                 },
                 ..Default::default()
             };
-            return crate::sql::run_sql_with_upload(ctx, sql, None, None).await;
+            return crate::sql::run_sql_with_upload(ctx, sql, None, None, udf_registry).await;
         }
 
         let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
@@ -305,6 +309,7 @@ async fn run_copy_to_table(
             sql,
             Some(fmt),
             args.append.then_some(quoted_target.as_str()),
+            udf_registry,
         )
         .await;
     }
@@ -330,7 +335,7 @@ async fn run_copy_to_table(
         },
         ..Default::default()
     };
-    crate::sql::run_sql_with_upload(ctx, sql, None, None).await
+    crate::sql::run_sql_with_upload(ctx, sql, None, None, udf_registry).await
 }
 
 async fn run_copy_to_file_or_stdout(
@@ -338,6 +343,7 @@ async fn run_copy_to_file_or_stdout(
     args: CopyArgs,
     dst: CopyFileTarget,
     text_opts: CopyTextFormatOptions,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let to_stdout = dst.location.is_none();
 
@@ -418,7 +424,7 @@ async fn run_copy_to_file_or_stdout(
     }
 
     if let Some(target) = remote_target {
-        return run_remote_copy_to_file(ctx, args, target, dst, text_opts).await;
+        return run_remote_copy_to_file(ctx, args, target, dst, text_opts, udf_registry).await;
     }
 
     if args.idempotency_key.is_some() {
@@ -439,7 +445,8 @@ async fn run_copy_to_file_or_stdout(
     };
     let opts = selection
         .local_options_in(ctx, !pure_local_file_or_stdio)
-        .await?;
+        .await?
+        .with_udf_registry(udf_registry);
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
     let source_expr = match source_kind {
@@ -513,6 +520,7 @@ async fn run_remote_copy_to_file(
     target: config::CoordinatorTarget,
     dst: CopyFileTarget,
     text_opts: CopyTextFormatOptions,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let selection = crate::workspace::WorkspaceSelection {
         files: &args.remote.files,
@@ -609,8 +617,11 @@ async fn run_remote_copy_to_file(
     crate::drilldown::save(ctx, tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
     let staged_goose = tmp_dir.path().join(format!("{}.goose", output.query_id));
     let staged_src = RelationSource::file(&staged_goose.to_string_lossy(), Some("read_goose"));
-    let db =
-        Database::open(":memory:", DatabaseOptions::default()).map_err(CliError::from_dataframe)?;
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::default().with_udf_registry(udf_registry),
+    )
+    .map_err(CliError::from_dataframe)?;
     // Filter and limit were already applied remotely on the coordinator.
     let local_args = CopyArgs {
         filter: None,

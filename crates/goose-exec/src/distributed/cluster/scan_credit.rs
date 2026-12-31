@@ -59,11 +59,13 @@ impl CreditJob {
         job_id: u64,
         job: Option<&CreditJob>,
         addr: &str,
+        required_udfs: &[goose_ir::FunctionId],
     ) -> Result<WireMessage, DistributedError> {
         let budget = goose_vector::ScanByteBudget::current();
         let read_limits = budget.read_limits().cloned().unwrap_or_default();
         if !budget.requires_scan_credit() {
             return Ok(WireMessage::OpenJob {
+                required_udfs: required_udfs.to_vec(),
                 profile_shuffle: crate::metrics::shuffle::enabled(),
                 job_id,
                 scan_credit: None,
@@ -90,6 +92,7 @@ impl CreditJob {
             job.server.endpoint.clone()
         };
         Ok(WireMessage::OpenJob {
+            required_udfs: required_udfs.to_vec(),
             profile_shuffle: crate::metrics::shuffle::enabled(),
             job_id,
             scan_credit: Some((addr.into(), endpoint)),

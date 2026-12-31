@@ -85,6 +85,10 @@ pub(crate) fn apply(
     steps: &mut [StreamStep],
     sink: &mut PipelineSinkKind<'_>,
 ) {
+    // Keep the schema that was used to restore driver-local scalar programs.
+    if steps.iter().any(StreamStep::has_external) {
+        return;
+    }
     let PipelineSource::Table {
         output_schema,
         name,
@@ -229,11 +233,11 @@ pub(crate) fn apply(
             match step {
                 StreamStep::Filter { op, .. } => {
                     rewrite(&mut op.predicate);
-                    op.recompile(&schema);
+                    op.recompile_builtin(&schema);
                 }
                 StreamStep::Project { op, .. } => {
                     op.exprs.iter_mut().for_each(&mut rewrite);
-                    op.recompile(&schema);
+                    op.recompile_builtin(&schema);
                     break;
                 }
                 _ => {}

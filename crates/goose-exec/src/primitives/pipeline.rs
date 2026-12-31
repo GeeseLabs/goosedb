@@ -116,6 +116,7 @@ impl FusedAggPlan {
         // preserves its L2-bounded `Partitioned` promotion and high-cardinality protection while
         // avoiding dead-lane `Project`/`PackKey`/`HashMix` work on low-selectivity inputs.
         if !primitives_enabled_for_host(&host)
+            || steps[tail_start..].iter().any(StreamStep::has_external)
             || agg_exec.mode != HashAggMode::Single
             || agg_exec.positional_groups
             || agg_exec.output_schema.len() != agg_exec.key_types.len() + agg_exec.agg_specs.len()

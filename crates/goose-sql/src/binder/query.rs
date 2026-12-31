@@ -106,7 +106,45 @@ impl SqlBinder<'_> {
         let outer_windows = std::mem::take(&mut self.named_windows);
         let bound = self.bind_query_scoped(query, sites);
         self.named_windows = outer_windows;
-        bound
+        let plan = bound?;
+        if self
+            .provider
+            .udf_registry()
+            .is_some_and(|registry| !registry.is_empty())
+        {
+            plan.try_visit(&mut |node| {
+                let invalid = match node {
+                    LogicalPlan::Project { .. } => false,
+                    LogicalPlan::Aggregate {
+                        group_exprs,
+                        aggr_exprs,
+                        ..
+                    } => {
+                        group_exprs.iter().any(Expr::contains_volatile_external)
+                            || aggr_exprs.iter().any(|e| match e {
+                                Expr::Aggregate {
+                                    filter, order_by, ..
+                                } => {
+                                    filter.as_deref().is_some_and(Expr::contains_volatile_external)
+                                        || order_by.iter().any(|sort| sort.expr.contains_volatile_external())
+                                }
+                                _ => e.contains_volatile_external(),
+                            })
+                    }
+                    _ => node.any_direct_expr(
+                        &mut |e| matches!(e, Expr::ExternalScalar { udf, .. } if udf.volatility == goose_ir::Volatility::Volatile),
+                    ),
+                };
+                if invalid {
+                    return Err(SqlError::new(
+                        goose_ir::ErrorCode::NotSupported,
+                        "Volatile external scalar requires an unconditional projection",
+                    ));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(plan)
     }
 
     fn bind_query_scoped(

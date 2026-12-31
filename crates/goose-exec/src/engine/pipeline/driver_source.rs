@@ -36,13 +36,13 @@ use crate::engine::pipeline::scheduling::schedule_sink_drivers;
 use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StepScratch;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::apply_steps_and_feed;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::MetricsSnapshot;
 use crate::metrics::OperatorMetrics;
-use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::spill::GraceSource;
 use crate::planner::PhysicalPlan;
 use crate::pool::DriverBlock;
@@ -319,6 +319,7 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
                 .map(|sink| Mutex::new(Some(sink)))
                 .collect();
             let next_batch = std::sync::atomic::AtomicUsize::new(0);
+            let base = StepScratch::driver_base(tail, workers, ctx);
             let restored = schedule_sink_drivers(
                 kind,
                 workers,
@@ -326,7 +327,7 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
                     Ok(SinkDriverState {
                         sink: slots[d].lock().take().expect("prepared driver sink"),
                         scratches: (0..tail.len())
-                            .map(|_| JoinProbeScratch::default())
+                            .map(|_| StepScratch::for_driver(base + d, ctx))
                             .collect(),
                         cursor: (),
                         blocked: None,
@@ -364,8 +365,9 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
         } else {
             let sink = &mut sinks[0];
             emit_after_drivers(kind, || {
+                let ordinal = StepScratch::driver_base(tail, 1, ctx);
                 let mut scratches = (0..tail.len())
-                    .map(|_| JoinProbeScratch::default())
+                    .map(|_| StepScratch::for_driver(ordinal, ctx))
                     .collect::<Vec<_>>();
                 table.for_each_unmatched_right(
                     probe_schema,

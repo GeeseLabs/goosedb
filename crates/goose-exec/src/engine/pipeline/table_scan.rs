@@ -37,6 +37,7 @@ use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::ScanTopN;
 use crate::engine::pipeline::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::steps::DriverSink;
+use crate::engine::steps::StepScratch;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
@@ -44,7 +45,6 @@ use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::PrepaidEvalTracker;
 use crate::metrics::OperatorMetrics;
 use crate::metrics::ScanTiming;
-use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 use crate::pool::DriverTicket;
 use crate::pool::morsel::MorselDispatcher;
@@ -489,7 +489,7 @@ pub(crate) fn run_table_source<'a>(
 
     let poll_active_morsel = |slot: &mut Option<ActiveMorsel>,
                               prefetcher: Option<&mut Box<dyn LocalScanPrefetcher>>,
-                              scratches: &mut [JoinProbeScratch],
+                              scratches: &mut [StepScratch],
                               sink: &mut DriverSink|
      -> exn::Result<MorselStep, ExecError> {
         let active = slot.as_mut().expect("active morsel");

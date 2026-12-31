@@ -167,7 +167,7 @@ impl Factoring<'_> {
             Expr::ScalarFunction {
                 func, data_type, ..
             } => {
-                if !func.is_deterministic() {
+                if !expr.intrinsic_properties().can_cse() {
                     return None;
                 }
                 InternKey::Scalar(*func, data_type.clone(), ids)
@@ -188,7 +188,10 @@ impl Factoring<'_> {
                 ids,
             ),
             // Never clone opaque plans or use their SQL equality as physical identity.
-            Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => return None,
+            Expr::ExternalScalar { .. }
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. } => return None,
         };
         self.intern(key)
     }

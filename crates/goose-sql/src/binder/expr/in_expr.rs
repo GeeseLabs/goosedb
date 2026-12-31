@@ -164,10 +164,25 @@ impl SqlBinder<'_> {
                     negated,
                 });
             }
-            if rows.len() > 1 && keys.iter().any(untyped_is_volatile) {
+            if rows.len() > 1 {
                 let schema = self.schema_with_specials(&scope.schema());
-                let result = lower_volatile_tuple_in(keys, rows, &schema)?;
-                return Ok(maybe_negate(result, negated));
+                // Only volatile tuple keys require single-evaluation CASE
+                // lowering; non-volatile expressions stay on the linear path.
+                let once = keys
+                    .iter()
+                    .map(|key| {
+                        let typed = goose_function::type_check(key.clone(), &schema)
+                            .map_err(SqlError::from_function)?;
+                        Ok::<_, exn::Exn<SqlError>>(
+                            typed.intrinsic_properties().volatility
+                                == goose_ir::Volatility::Volatile,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if once.iter().any(|&v| v) {
+                    let result = lower_volatile_tuple_in(keys, rows, &schema, once)?;
+                    return Ok(maybe_negate(result, negated));
+                }
             }
             let mut disjunction: Option<UntypedExpr> = None;
             for row in rows {
@@ -256,26 +271,13 @@ fn ilike_pattern(pattern: UntypedExpr, escape: UntypedExpr) -> (UntypedExpr, Unt
     (pattern, token)
 }
 
-fn untyped_is_volatile(expr: &UntypedExpr) -> bool {
-    expr.any_expr(&mut |node| match node {
-        UntypedExpr::ScalarFunction { func, .. } => {
-            func.volatility() == goose_ir::Volatility::Volatile
-        }
-        UntypedExpr::ScalarSubquery(plan)
-        | UntypedExpr::Exists { subquery: plan, .. }
-        | UntypedExpr::InSubquery { subquery: plan, .. } => {
-            plan.volatility() == goose_ir::Volatility::Volatile
-        }
-        _ => false,
-    })
-}
-
 /// Evaluates volatile LHS tuple keys once per row via single-operand `CASE MAKE_ARRAY(k)`
 /// dispatch while preserving SQL three-valued equality across all list tuples.
 fn lower_volatile_tuple_in(
     keys: Vec<UntypedExpr>,
     rows: Vec<Vec<UntypedExpr>>,
     schema: &Schema,
+    once: Vec<bool>,
 ) -> exn::Result<UntypedExpr, SqlError> {
     let num_rows = rows.len();
     let num_cols = keys.len();
@@ -311,8 +313,8 @@ fn lower_volatile_tuple_in(
 
     let mut residuals: Vec<Option<UntypedExpr>> = vec![None; num_rows];
     let mut volatile_cols: Vec<(UntypedExpr, Vec<UntypedExpr>, DataType)> = Vec::new();
-    for (k, col_vals) in keys.into_iter().zip(cols) {
-        if !untyped_is_volatile(&k) {
+    for ((k, col_vals), once) in keys.into_iter().zip(cols).zip(once) {
+        if !once {
             for (r, v) in residuals.iter_mut().zip(col_vals) {
                 let cmp = UntypedExpr::BinaryExpr {
                     left: Box::new(k.clone()),

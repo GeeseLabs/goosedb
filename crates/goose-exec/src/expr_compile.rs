@@ -17,6 +17,7 @@
 pub(crate) mod case;
 pub(crate) mod dag;
 pub(crate) mod eval;
+pub(crate) mod external;
 pub(crate) mod filter;
 pub(crate) mod matchers;
 pub(crate) mod prepare;
@@ -329,14 +330,7 @@ impl CompiledProgram {
         rows: &[u32],
     ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
-        self.block.on_rows(
-            eval::Frame {
-                batch,
-                slots: None,
-                preserve_dictionaries: false,
-            },
-            rows,
-        )
+        self.block.on_rows(eval::Frame::new(batch), rows)
     }
 }
 
@@ -357,7 +351,7 @@ impl ExprCompiler {
         schema: Arc<Schema>,
         hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_with_options(exprs, schema, hints, CompileOptions::default())
+        Self::compile_with_options(exprs, schema, hints, CompileOptions::default(), None)
     }
 
     pub(crate) fn compile_one_untrusted_decimals(
@@ -369,6 +363,7 @@ impl ExprCompiler {
             schema,
             None,
             CompileOptions::untrusted_decimals(),
+            None,
         )
     }
 
@@ -386,7 +381,7 @@ impl ExprCompiler {
         exprs: &[Expr],
         schema: Arc<Schema>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_with_options(exprs, schema, None, CompileOptions::unspecialized())
+        Self::compile_with_options(exprs, schema, None, CompileOptions::unspecialized(), None)
     }
 
     fn compile_with_options(
@@ -394,6 +389,7 @@ impl ExprCompiler {
         schema: Arc<Schema>,
         hints: Option<&CompileHints>,
         options: CompileOptions,
+        bindings: Option<&mut external::Bindings<'_>>,
     ) -> exn::Result<CompiledProgram, ExecError> {
         prepare::validate_inputs(exprs, &schema, hints)?;
         let mut bound_slots = Vec::new();
@@ -425,7 +421,7 @@ impl ExprCompiler {
         }
         decimal_bound_slots.sort_unstable();
         decimal_bound_slots.dedup();
-        let block = DagBlock::compile_with_options(&checked_exprs, &schema, options)?;
+        let block = DagBlock::compile_with_options(&checked_exprs, &schema, options, bindings)?;
         let filter = matches!(
             output_types.as_slice(),
             [DataType::Boolean | DataType::Null]

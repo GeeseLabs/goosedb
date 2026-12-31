@@ -306,6 +306,7 @@ impl Expr {
                 }
                 Ok(())
             }
+            Expr::ExternalScalar { udf, args } => write!(f, "{}({})", udf.id, labels.list(args)),
             Expr::ScalarFunction { func, args, .. } => {
                 let arg_s = labels.list(args);
                 write!(f, "{func}({})", arg_s)

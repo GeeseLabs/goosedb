@@ -47,6 +47,7 @@ impl ControlPlane {
         let effective_shuffle_uri = cfg.shuffle_uri.clone().filter(|uri| !uri.trim().is_empty());
         let mut exec_cfg =
             ExecutionConfig::default().with_memory_limit_bytes(cfg.memory_limit_bytes);
+        exec_cfg.udf_registry = cfg.udf_registry.clone();
         if cfg.num_threads > 0 {
             exec_cfg = exec_cfg.with_num_drivers(cfg.num_threads);
         }

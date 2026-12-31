@@ -38,13 +38,13 @@ use crate::engine::pipeline::scheduling::SinkDriverState;
 use crate::engine::pipeline::scheduling::schedule_sink_drivers;
 use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::steps::DriverSink;
+use crate::engine::steps::StepScratch;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::apply_steps_and_feed_with_bytes;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::HashJoinTable;
-use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::ProbeSpec;
 
 /// Minimum projected pair work required before waking additional drivers.
@@ -132,6 +132,9 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             || steps
                 .iter()
                 .any(|s| matches!(s, StreamStep::RowNumbers { .. }))
+            // Fan-out reconstructs tail scratch for every batch. Stateful
+            // programs must stay on drivers with persistent slots.
+            || steps.iter().any(StreamStep::has_external)
             || !steps.iter().any(is_keyless_cross_step)
         {
             return None;
@@ -278,7 +281,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
                         .take()
                         .expect("prepared cross-join fanout sink"),
                     scratches: (0..tail.len())
-                        .map(|_| JoinProbeScratch::default())
+                        .map(|_| StepScratch::for_driver(self.source_drivers + d, self.ctx))
                         .collect(),
                     cursor: (),
                     blocked: None,

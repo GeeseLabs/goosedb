@@ -90,7 +90,9 @@ pub(crate) fn build_pushdown_map<'a>(
     for (target, expr) in slots.iter_mut().zip(exprs) {
         // Substitution evaluates the projected value again for surviving rows.
         if matches!(expr, Expr::Column { .. })
-            || (expr.is_deterministic_scalar() && expr_is_infallible(expr, Some(input)))
+            || (expr.is_deterministic_scalar()
+                && !expr.contains_external()
+                && expr_is_infallible(expr, Some(input)))
         {
             *target = Some(expr);
         }

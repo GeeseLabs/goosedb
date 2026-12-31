@@ -495,6 +495,7 @@ define_error_codes! {
     InvalidRequest      = 18 => ("invalid_request",       User,      400),
     Conflict            = 19 => ("conflict",              User,      409),
     CommitUnknown       = 20 => ("commit_unknown",        Storage,   500),
+    NotSupported        = 21 => ("not_supported",         User,      400),
 }
 
 impl fmt::Display for ErrorCode {

@@ -102,6 +102,13 @@ fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), Distrib
         }
     }
     validate_partitioning(&out.partitioning)?;
+    for sort in out
+        .sort_sample_exprs
+        .iter()
+        .chain(out.range_partition.iter().flat_map(|p| &p.exprs))
+    {
+        super::plan_codec::validate_builtin_expr(&sort.expr, 0)?;
+    }
     let n = out.target_addrs.len();
     if let Some(local_idx) = out.local_target_idx
         && local_idx >= n
@@ -274,6 +281,13 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
 
 pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
     match msg {
+        WireMessage::OpenJob { required_udfs, .. } => {
+            if required_udfs.iter().any(|id| !id.valid()) {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid required scalar name"
+                ));
+            }
+        }
         WireMessage::RunCompactionTaskV2 { tenant, .. } => validate_tenant(tenant)?,
         WireMessage::ShuffleProfile { edges, .. } => {
             if edges.edges.len() > MAX_PEERS {

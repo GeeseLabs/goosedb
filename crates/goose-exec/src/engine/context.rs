@@ -278,6 +278,8 @@ pub struct ExecutionContext<'a> {
     pub spill_runtime: Option<Arc<dyn goose_vector::SpillRuntime>>,
     /// Optional worker shard `(worker_id, num_workers)` for partitioned distributed table scans.
     pub worker_shard: Option<(usize, usize)>,
+    /// Shared by pipelines and post-probe drivers of this attempt only.
+    pub(crate) udf_driver_ordinals: Arc<std::sync::atomic::AtomicUsize>,
     /// `(num_virtual_buckets, assigned_buckets)` of each non-broadcast incoming exchange, keyed
     /// by exchange ID (used to synthesize missing `GROUPING SETS` default rows on exact owners).
     pub virtual_bucket_assignments: Arc<HashMap<u64, (usize, Vec<u16>)>>,
@@ -355,6 +357,7 @@ impl<'a> ExecutionContext<'a> {
             parent_cancelled: None,
             cte_results: None,
             worker_shard: None,
+            udf_driver_ordinals: Arc::default(),
             virtual_bucket_assignments: Arc::default(),
             paired_exchanges: None,
 

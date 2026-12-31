@@ -47,6 +47,7 @@ mod workspace_tools;
 
 mod entry;
 pub use entry::main;
+pub use entry::main_with_udfs;
 
 /// Integration test utilities.
 #[cfg(feature = "test-utils")]

@@ -88,6 +88,7 @@ impl_std_physical_identity!(
     UnaryOp,
     AggFunc,
     ScalarFunc,
+    crate::ExternalScalarRef,
     WindowFunc,
     JoinType,
     AsofJoinType,

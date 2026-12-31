@@ -131,6 +131,7 @@ pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: ServeArgs,
     console: ConsoleLog,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
     if server_file.auth.token.is_some() {
@@ -216,6 +217,7 @@ pub(crate) async fn run(
         .common_threads
         .unwrap_or_else(|| default_threads(ctx));
     let config = ControlPlaneConfig {
+        udf_registry,
         mode: "serve".into(),
         coordinator_advertise_host: advertised_host.clone(),
         allow_local_paths: resolved.allow_local_paths,
