@@ -51,6 +51,7 @@ use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::finish_sort_states_with_spill_output;
+use crate::primitives::radix_scatter::group_partition;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
@@ -61,8 +62,6 @@ use crate::spill_buffer::spill_working_bytes;
 
 /// Maximum recursive re-partitioning depth when a single skewed partition overflows memory.
 const MAX_SPILL_DEPTH: u8 = 6;
-
-use goose_ir::hash::hash_u64;
 
 #[inline]
 pub fn check_cancelled(
@@ -78,6 +77,13 @@ fn slice_partition_rows(batch: &RowVector, rows: &[u32]) -> RowVector {
     } else {
         batch.take(rows)
     }
+}
+
+/// Recursive runs need fresh bits to divide a bucket that already overflowed.
+#[inline]
+fn spill_partition(hash: u64, depth: u64, fanout: usize) -> usize {
+    let seed = depth.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    goose_ir::hash::hash_u64(hash ^ seed) as usize & (fanout - 1)
 }
 
 fn partition_batch_by_leading_keys(
@@ -99,18 +105,16 @@ fn partition_batch_by_leading_keys(
             goose_function::hash_key_column(col, hash_buf, ki, num_keys);
         }
     }
-    let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
     for (row, &h) in hash_buf.iter().enumerate() {
         // Use the in-memory partition bits on the first pass. Partial batches
         // from an already-partitioned table can then go to one writer intact.
         // Recursive passes need independent bits to split oversized buckets.
-        let mixed = if seed == 0 {
-            h >> 48
+        let part = if seed == 0 {
+            group_partition(h, parts)
         } else {
-            hash_u64(h ^ seed_mix)
+            spill_partition(h, seed, parts)
         };
-        let part = (mixed as usize) & (parts - 1);
         buckets[part].push(row as u32);
     }
     buckets
@@ -987,8 +991,7 @@ impl DistinctAggregation<'_> {
                         first = Some(key);
                     }
                 }
-                let p = hash_u64(h ^ u64::from(depth).wrapping_mul(0x9e3779b97f4a7c15)) as usize
-                    & (fan - 1);
+                let p = spill_partition(h, depth.into(), fan);
                 rows[p].push(r as u32);
             }
             for (part, indices) in children.iter_mut().zip(rows) {

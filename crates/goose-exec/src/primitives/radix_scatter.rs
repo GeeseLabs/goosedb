@@ -46,6 +46,14 @@ const RADIX_DEPTH_SEED_STEP: u64 = 0xe703_7ed1_a0b4_28db;
 const RESERVOIR_SEED: u64 = 0x517c_c1b7_2722_0a95;
 const SKEW_SAMPLE_CAP: usize = 4096;
 
+/// Initial aggregate partitions use hash bits starting at bit 48. Increasing
+/// the fanout keeps each existing bucket number in the low bits of the new one.
+#[inline(always)]
+pub(crate) const fn group_partition(hash: u64, fanout: usize) -> usize {
+    debug_assert!(fanout.is_power_of_two());
+    ((hash >> 48) as usize) & (fanout - 1)
+}
+
 /// Mixes a raw 64-bit key hash with a depth-specific orthogonal seed.
 ///
 /// The seed constants are independent of hash-table directory mixing so radix partition

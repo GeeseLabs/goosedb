@@ -68,6 +68,7 @@ use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::primitives::open_addr::LoadFactor::SevenTenths;
+use crate::primitives::radix_scatter::group_partition;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
 pub const MAX_ADOPTED_INPUT_SLAB_BYTES: usize = 16 * 1024 * 1024;
@@ -499,8 +500,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         if self.num_groups == 0 {
             return Vec::new();
         }
-        let mask = num_partitions - 1;
-        let bucket = |hash: u64| ((hash >> 48) as usize) & mask;
+        let bucket = |hash| group_partition(hash, num_partitions);
         let mut counts = vec![0usize; num_partitions];
         for gid in 0..self.num_groups {
             counts[bucket(self.partition_hash(gid))] += 1;
@@ -529,24 +529,23 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.split_uniform(num_partitions, 0)
     }
 
-    fn split_uniform(self, count: usize, shift: u32) -> Vec<Self> {
+    fn split_uniform(self, fanout: usize, shift: u32) -> Vec<Self> {
+        let count = fanout >> shift;
         let cfg = self.keys.config();
         let per_part = (self.num_groups / count).max(16);
         let init_cap = SevenTenths.slots_for(per_part);
         let mut parts: Vec<Self> = (0..count)
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();
-        let mask = count - 1;
-        self.split_groups(&mut parts, |hash| (((hash >> 48) as usize) >> shift) & mask);
+        self.split_groups(&mut parts, |hash| group_partition(hash, fanout) >> shift);
         parts
     }
 
     /// Splits a single partition from an `old_partitions`-way table into
     /// `factor = new_partitions / old_partitions` finer sub-partitions using the next
     /// `log2(factor)` hash bits above `old_partitions - 1`.
-    /// Each entry in partition `p` maps to sub-partition `sub` at global index `p + sub *
-    /// old_partitions`, which is bit-identical to `((h >> 48) as usize) & (new_partitions -
-    /// 1)`.
+    /// A sub-partition at index `sub` of bucket `p` has global index
+    /// `p + sub * old_partitions`.
     pub(crate) fn split_into_sub_partitions(
         self,
         old_partitions: usize,
@@ -561,7 +560,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), 16))
                 .collect();
         }
-        self.split_uniform(factor, old_partitions.trailing_zeros())
+        self.split_uniform(new_partitions, old_partitions.trailing_zeros())
     }
 
     pub(crate) fn emit_batches_with(

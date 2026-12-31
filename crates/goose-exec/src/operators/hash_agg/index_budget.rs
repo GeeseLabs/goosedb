@@ -26,6 +26,7 @@ use crate::operators::hash_agg::adaptive::DriverAggState;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::GroupKeyStore;
 use crate::operators::hash_agg::table::KeyColReader;
+use crate::primitives::radix_scatter::group_partition;
 
 // A batch can rehash several times or grow radix stage partitions. Reserve the
 // largest simultaneous old/new pair upfront, then transfer actual retained growth
@@ -196,7 +197,7 @@ fn admit_selected<K: GroupKeyStore>(
     retained: &mut MemoryReservation,
 ) -> exn::Result<(), ExecError> {
     const COUNTERS: usize = 64;
-    let mask = tables.len() - 1;
+    let fanout = tables.len();
     let static_layout = tables.first().and_then(|t| t.keys.static_packed_layout());
     for (block, tables) in tables.chunks_mut(COUNTERS).enumerate() {
         let first = block * COUNTERS;
@@ -213,7 +214,7 @@ fn admit_selected<K: GroupKeyStore>(
                     Some(layout) => layout.hash_input_row(columns, row),
                     None => goose_function::hash_key_row(columns, row),
                 };
-                let part = (hash >> 48) as usize & mask;
+                let part = group_partition(hash, fanout);
                 let Some(table) = part.checked_sub(first).and_then(|i| tables.get(i)) else {
                     continue;
                 };
@@ -234,7 +235,7 @@ fn admit_selected<K: GroupKeyStore>(
             }
             misses.sort_unstable_by_key(|&(hash, _)| hash);
             for bucket in misses.chunk_by_mut(|a, b| a.0 == b.0) {
-                let part = (bucket[0].0 >> 48) as usize & mask;
+                let part = group_partition(bucket[0].0, fanout);
                 let mut unique = 1;
                 for i in 1..bucket.len() {
                     if !bucket[..unique].iter().any(|&(_, prior)| {
