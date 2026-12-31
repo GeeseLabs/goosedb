@@ -914,4 +914,12 @@ impl StatisticsProvider for SessionContext {
         self.resident_source(table)
             .is_some_and(|s| s.supports_sub_column_projection(column_idx, projection))
     }
+
+    fn column_length_stats(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<goose_ir::ColumnLengthStats> {
+        self.resident_source(table)?.column_length_stats(column)
+    }
 }

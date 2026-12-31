@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod encoding;
 pub mod file;
 pub mod fsst;
+pub mod length_stats;
 pub mod paged;
 pub mod pruning;
 pub mod schema;
@@ -29,6 +30,10 @@ use std::io;
 
 pub use catalog::EncoderProfile;
 pub use catalog::WriteOptions;
+pub use length_stats::LENGTH_RANGE_PAYLOAD_BYTES;
+pub use length_stats::LENGTH_STATS_EXTENSION_KEY;
+pub use length_stats::LengthRange;
+pub use length_stats::MergedLengthStats;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 

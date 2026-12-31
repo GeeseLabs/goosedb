@@ -132,6 +132,7 @@ impl ZstdDictPageCompressor {
                 codec,
             },
             min_max: payload.min_max,
+            length_range: payload.length_range,
         })
     }
 }

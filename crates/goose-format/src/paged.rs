@@ -182,6 +182,8 @@ pub use self::zstd_dict::ZstdDictBudget;
 pub use self::zstd_dict::ZstdDictPageCompressor;
 pub use self::zstd_dict::train_zstd_dict;
 use crate::FormatError;
+pub use crate::length_stats::LENGTH_RANGE_PAYLOAD_BYTES;
+pub use crate::length_stats::LengthRange;
 use crate::schema::GooseField;
 use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
@@ -206,6 +208,7 @@ const SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS: u16 =
     PAGE_INDEX_INCOMPAT_SUB_BLOCKS | PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
 const STAT_KIND_MINMAX: u8 = 1;
 const STAT_KIND_SUB_BLOCKS: u8 = 2;
+const STAT_KIND_LENGTH_RANGE: u8 = 3;
 const SUB_BLOCK_ENTRY_BYTES: usize = 21;
 /// Byte-string min/max bounds longer than `MAX_MINMAX_BYTES` are truncated to a 64-byte prefix.
 pub const MAX_MINMAX_BYTES: usize = 64;

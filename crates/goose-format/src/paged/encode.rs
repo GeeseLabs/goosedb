@@ -31,6 +31,7 @@ use crate::encoding::ColumnCodec;
 use crate::encoding::DEFAULT_ZSTD_LEVEL;
 use crate::encoding::EncodingChoice;
 use crate::io_error;
+use crate::length_stats::LengthRange;
 use crate::paged::MAX_DICT_CARD;
 use crate::paged::PageCodec;
 use crate::paged::PageEncoding;
@@ -97,6 +98,7 @@ pub struct PagePayload<'a> {
     pub num_rows: usize,
     pub null_count: u32,
     pub min_max: PageMinMax,
+    pub length_range: Option<LengthRange>,
 }
 
 /// Appends the compressed, checksummed pages of one column chunk and builds its `PGI1` index.
@@ -186,6 +188,7 @@ impl PageSink {
             payload.num_rows,
             payload.null_count,
             payload.min_max,
+            payload.length_range,
         )
     }
 
@@ -196,6 +199,7 @@ impl PageSink {
         num_rows: usize,
         null_count: u32,
         min_max: PageMinMax,
+        length_range: Option<LengthRange>,
     ) -> Result<(), FormatError> {
         let StoredPage {
             bytes,
@@ -214,6 +218,7 @@ impl PageSink {
             null_count,
             layout: PageLayout::Single { encoding, codec },
             min_max,
+            length_range,
         })
     }
 
@@ -343,6 +348,8 @@ pub struct PagedColumnWriteResult {
     pub page_dict_masks: Option<Bytes>,
     /// Optional stripe Bloom filter, written in the stripe's trailing filter region.
     pub bloom_filter: Option<Bytes>,
+    /// Exact stripe-level byte/char length range for `Utf8` and `Binary` columns.
+    pub length_range: Option<LengthRange>,
 }
 
 #[derive(Clone, Copy)]
@@ -862,6 +869,7 @@ fn write_int_like_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             page_codec,
         )?;
@@ -927,6 +935,7 @@ fn write_int_like_column(
         hll,
         page_dict_masks,
         bloom_filter,
+        length_range: None,
     })
 }
 

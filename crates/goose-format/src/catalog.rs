@@ -22,6 +22,7 @@ use rkyv::rancor::Error;
 use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::EncodingChoice;
+use crate::length_stats::MergedLengthStats;
 use crate::paged;
 use crate::paged::PagedColumnMeta;
 use crate::schema::FormatScalar;
@@ -303,6 +304,7 @@ pub struct MergedColumnSummary {
     pub hll: Option<TableHll>,
     pub exact_distinct: Option<u64>,
     pub recorded_stripes: u32,
+    pub length_range: MergedLengthStats,
 }
 
 impl MergedColumnSummary {
@@ -362,6 +364,7 @@ impl MergedColumnSummary {
             hll,
             exact_distinct,
             recorded_stripes: if total_rows > 0 { 1 } else { 0 },
+            length_range: MergedLengthStats::Unknown,
         })
     }
 
@@ -377,6 +380,7 @@ impl MergedColumnSummary {
         self.recorded_stripes = self.recorded_stripes.saturating_add(other.recorded_stripes);
         self.min.merge_min(&other.min);
         self.max.merge_max(&other.max);
+        self.length_range.merge_from(&other.length_range);
         if let Some(other_hll) = &other.hll {
             match &mut self.hll {
                 Some(h) => h.merge_slice(&other_hll.regs),
@@ -407,6 +411,7 @@ impl MergedColumnSummary {
             self.min.record_min(col.min.as_ref());
             self.max.record_max(col.max.as_ref());
         }
+        self.length_range.record_stripe(col.length_range);
         if let Some(regs) = hll_regs {
             match &mut self.hll {
                 Some(h) => h.merge_slice(regs),
@@ -869,6 +874,7 @@ impl<'a> ColumnChunkView<'a> {
             paged: self.paged_meta()?,
             bloom: self.bloom_span(),
             page_dict_mask: self.page_dict_mask_span(),
+            length_range: None,
             metadata: kvs[start..]
                 .iter()
                 .take_while(|kv| kv.0.to_native() == idx)

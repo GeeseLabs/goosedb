@@ -15,6 +15,7 @@
 use exn::Result;
 
 use crate::FormatError;
+use crate::length_stats::LengthRange;
 use crate::paged::PAGE_INDEX_FIXED_ENTRY_BYTES;
 use crate::paged::PAGE_INDEX_HEADER_BYTES;
 use crate::paged::PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
@@ -23,6 +24,7 @@ use crate::paged::PAGE_INDEX_MAGIC;
 use crate::paged::PAGE_INDEX_VERSION;
 use crate::paged::PageCodec;
 use crate::paged::PageEncoding;
+use crate::paged::STAT_KIND_LENGTH_RANGE;
 use crate::paged::STAT_KIND_MINMAX;
 use crate::paged::STAT_KIND_SUB_BLOCKS;
 use crate::paged::SUB_BLOCK_ENTRY_BYTES;
@@ -211,6 +213,7 @@ pub struct PageEntry {
     pub null_count: u32,
     pub layout: PageLayout,
     pub min_max: PageMinMax,
+    pub length_range: Option<LengthRange>,
 }
 
 impl PageEntry {
@@ -290,6 +293,14 @@ impl PageIndex {
                     stats_block.extend_from_slice(&stat_len.to_le_bytes());
                     stats_block.extend_from_slice(&tlv_buf);
                 }
+            }
+            if let Some(length_range) = &p.length_range {
+                tlv_buf.clear();
+                length_range.encode_payload(&mut tlv_buf);
+                let stat_len = u16::try_from(tlv_buf.len()).expect("fixed 17-byte length range");
+                stats_block.push(STAT_KIND_LENGTH_RANGE);
+                stats_block.extend_from_slice(&stat_len.to_le_bytes());
+                stats_block.extend_from_slice(&tlv_buf);
             }
             if let PageLayout::SubBlocks(sub_blocks) = &p.layout
                 && !sub_blocks.is_empty()
@@ -398,8 +409,10 @@ impl PageIndex {
                 .filter(|&e| e <= src.len())
                 .ok_or_else(|| FormatError::data_corruption("Truncated Goose page stats block"))?;
             let mut min_max = PageMinMax::None;
+            let mut length_range = None;
             let mut sub_blocks = Vec::new();
             let mut seen_minmax = false;
+            let mut seen_length_range = false;
             let mut seen_sub_blocks = false;
             let mut spos = pos;
             while spos < stats_end {
@@ -427,6 +440,14 @@ impl PageIndex {
                     }
                     seen_minmax = true;
                     min_max = PageMinMax::decode_payload(&src[hdr_end..payload_end])?;
+                } else if stat_kind == STAT_KIND_LENGTH_RANGE {
+                    if seen_length_range {
+                        exn::bail!(FormatError::data_corruption(
+                            "Duplicate Goose page length range TLV record"
+                        ));
+                    }
+                    seen_length_range = true;
+                    length_range = Some(LengthRange::decode_payload(&src[hdr_end..payload_end])?);
                 } else if stat_kind == STAT_KIND_SUB_BLOCKS {
                     if seen_sub_blocks {
                         exn::bail!(FormatError::data_corruption(
@@ -541,6 +562,13 @@ impl PageIndex {
                     "DictBitPack page cannot carry split-offsets flag"
                 ));
             }
+            if let Some(lr) = length_range
+                && lr.has_non_null != (null_count < num_rows)
+            {
+                exn::bail!(FormatError::data_corruption(
+                    "Goose page length range non-null flag disagrees with page null_count"
+                ));
+            }
             let layout = if encoding == PageEncoding::SubBlocks {
                 PageLayout::SubBlocks(sub_blocks.into_boxed_slice())
             } else {
@@ -555,6 +583,7 @@ impl PageIndex {
                 null_count,
                 layout,
                 min_max,
+                length_range,
             });
         }
         if pos != src.len() {

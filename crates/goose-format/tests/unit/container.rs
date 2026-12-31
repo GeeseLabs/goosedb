@@ -80,6 +80,7 @@ mod tests {
                     num_rows: vals.len(),
                     null_count: nulls,
                     min_max: PageMinMax::I64(10, 50),
+                    length_range: None,
                 },
                 PageCodec::None,
             )
@@ -95,6 +96,7 @@ mod tests {
                 paged: summary.meta(PhysicalType::Int64),
                 bloom: None,
                 page_dict_mask: None,
+                length_range: None,
                 metadata: BTreeMap::new(),
             };
             (col, Bytes::from(summary.page_index_bytes))

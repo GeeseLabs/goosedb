@@ -25,6 +25,8 @@ use bytes::Bytes;
 use exn::Result;
 
 use crate::FormatError;
+use crate::length_stats::LengthRange;
+use crate::length_stats::utf8_continuation_bytes;
 use crate::paged::BitSlice;
 use crate::paged::ByteViewSink;
 use crate::paged::INLINE_VIEW_MAX;
@@ -58,14 +60,6 @@ const PAGE_FLAG_HAS_UTF8_DELTA: u8 = 1 << 3;
 const PAGE_FLAG_RESERVED_MASK: u8 = 0xF0;
 
 const MAX_OFFSETS_PAGE_UNCOMPRESSED_BYTES: usize = 16 << 20;
-
-#[inline]
-fn utf8_continuation_bytes(bytes: &[u8]) -> u32 {
-    if bytes.is_ascii() {
-        return 0;
-    }
-    bytes.iter().filter(|&&b| (b & 0xC0) == 0x80).count() as u32
-}
 
 fn encode_for_u32_stream(vals: &[u32], out: &mut Vec<u8>) {
     if vals.is_empty() {
@@ -199,10 +193,11 @@ impl OffsetsBlockBuilder {
         Ok(())
     }
 
-    pub fn push_all_null(&mut self) -> Result<(), FormatError> {
+    pub fn push_all_null(&mut self) -> Result<LengthRange, FormatError> {
         self.scratch.clear();
         self.scratch.push(PAGE_KIND_ALL_NULL);
-        self.push_raw_record()
+        self.push_raw_record()?;
+        Ok(LengthRange::all_null(self.is_utf8))
     }
 
     pub fn push_constant(
@@ -211,7 +206,7 @@ impl OffsetsBlockBuilder {
         has_nulls: bool,
         is_valid: impl Fn(usize) -> bool,
         value: &[u8],
-    ) -> Result<(), FormatError> {
+    ) -> Result<LengthRange, FormatError> {
         let byte_len = u32::try_from(value.len())
             .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
         let is_ascii = !self.is_utf8 || value.is_ascii();
@@ -227,11 +222,21 @@ impl OffsetsBlockBuilder {
         self.scratch.push(flags);
         let _ = encode_null_header_with(num_rows, has_nulls, is_valid, &mut self.scratch);
         self.scratch.extend_from_slice(&byte_len.to_le_bytes());
-        if has_delta {
+        let char_len = if has_delta {
             let delta = utf8_continuation_bytes(value);
             self.scratch.extend_from_slice(&delta.to_le_bytes());
-        }
-        self.push_raw_record()
+            byte_len.saturating_sub(delta)
+        } else {
+            byte_len
+        };
+        self.push_raw_record()?;
+        Ok(LengthRange::from_bounds(
+            byte_len,
+            byte_len,
+            char_len,
+            char_len,
+            self.is_utf8 && is_ascii,
+        ))
     }
 
     pub fn push_variable<'a>(
@@ -240,15 +245,21 @@ impl OffsetsBlockBuilder {
         has_nulls: bool,
         is_valid: impl Fn(usize) -> bool,
         get_row: impl Fn(usize) -> &'a [u8],
-    ) -> Result<(), FormatError> {
+    ) -> Result<LengthRange, FormatError> {
         let mut byte_lens = Vec::with_capacity(num_rows);
         let mut all_ascii = true;
+        let mut any_non_null = false;
+        let mut min_byte_len = u32::MAX;
+        let mut max_byte_len = 0u32;
         for i in 0..num_rows {
             if !has_nulls || is_valid(i) {
                 let s = get_row(i);
                 let l = u32::try_from(s.len())
                     .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
                 byte_lens.push(l);
+                any_non_null = true;
+                min_byte_len = min_byte_len.min(l);
+                max_byte_len = max_byte_len.max(l);
                 if self.is_utf8 && all_ascii && !s.is_ascii() {
                     all_ascii = false;
                 }
@@ -269,18 +280,37 @@ impl OffsetsBlockBuilder {
         self.scratch.push(flags);
         let _ = encode_null_header_with(num_rows, has_nulls, &is_valid, &mut self.scratch);
         encode_for_u32_stream(&byte_lens, &mut self.scratch);
-        if has_delta {
+        let (min_char_len, max_char_len) = if has_delta {
             let mut deltas = Vec::with_capacity(num_rows);
-            for i in 0..num_rows {
+            let mut min_c = u32::MAX;
+            let mut max_c = 0u32;
+            for (i, &b_len) in byte_lens.iter().enumerate() {
                 if !has_nulls || is_valid(i) {
-                    deltas.push(utf8_continuation_bytes(get_row(i)));
+                    let delta = utf8_continuation_bytes(get_row(i));
+                    deltas.push(delta);
+                    let c_len = b_len.saturating_sub(delta);
+                    min_c = min_c.min(c_len);
+                    max_c = max_c.max(c_len);
                 } else {
                     deltas.push(0);
                 }
             }
             encode_for_u32_stream(&deltas, &mut self.scratch);
+            (min_c, max_c)
+        } else {
+            (min_byte_len, max_byte_len)
+        };
+        self.push_raw_record()?;
+        if !any_non_null {
+            return Ok(LengthRange::all_null(self.is_utf8));
         }
-        self.push_raw_record()
+        Ok(LengthRange::from_bounds(
+            min_byte_len,
+            max_byte_len,
+            min_char_len,
+            max_char_len,
+            self.is_utf8 && all_ascii,
+        ))
     }
 
     pub fn finish(self) -> Result<Vec<u8>, FormatError> {

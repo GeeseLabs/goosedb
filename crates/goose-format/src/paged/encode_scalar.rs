@@ -125,6 +125,7 @@ pub fn write_wide_i128_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             codec,
         )?;
@@ -147,6 +148,7 @@ pub fn write_wide_i128_column(
         hll,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -219,6 +221,7 @@ pub fn write_u64_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             codec,
         )?;
@@ -239,6 +242,7 @@ pub fn write_u64_column(
         hll,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -343,6 +347,7 @@ pub fn write_f32_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             codec,
         )?;
@@ -366,6 +371,7 @@ pub fn write_f32_column(
         hll: None,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -470,6 +476,7 @@ pub fn write_f64_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             codec,
         )?;
@@ -493,6 +500,7 @@ pub fn write_f64_column(
         hll: None,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -562,6 +570,7 @@ pub fn write_bool_column(
                 num_rows: len,
                 null_count: pnulls,
                 min_max,
+                length_range: None,
             },
             codec,
         )?;
@@ -582,6 +591,7 @@ pub fn write_bool_column(
         hll: None,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -609,6 +619,7 @@ pub fn write_null_column(
                 num_rows: len,
                 null_count: len as u32,
                 min_max: PageMinMax::None,
+                length_range: None,
             },
             PageCodec::None,
         )?;
@@ -626,6 +637,7 @@ pub fn write_null_column(
         hll: None,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 
@@ -684,6 +696,7 @@ pub fn write_variant_column<'a>(
                     num_rows: len,
                     null_count: pnulls,
                     min_max: PageMinMax::None,
+                    length_range: None,
                 },
                 PageCodec::None,
             )?;
@@ -703,6 +716,7 @@ pub fn write_variant_column<'a>(
                     num_rows: len,
                     null_count: pnulls,
                     min_max: PageMinMax::None,
+                    length_range: None,
                 },
                 PageCodec::None,
             )?;
@@ -776,6 +790,7 @@ pub fn write_variant_column<'a>(
                 null_count: pnulls,
                 layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
                 min_max: PageMinMax::None,
+                length_range: None,
             })?;
             continue;
         }
@@ -803,7 +818,7 @@ pub fn write_variant_column<'a>(
                 best = shredded;
             }
         }
-        sink.push_stored(out, best, len, pnulls, PageMinMax::None)?;
+        sink.push_stored(out, best, len, pnulls, PageMinMax::None, None)?;
     }
     let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
@@ -818,6 +833,7 @@ pub fn write_variant_column<'a>(
         hll: None,
         page_dict_masks: None,
         bloom_filter: None,
+        length_range: None,
     })
 }
 

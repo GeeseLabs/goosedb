@@ -236,6 +236,23 @@ impl TableSource for GooseTableSource {
             .clone()
     }
 
+    fn column_length_stats(&self, name: &str) -> Option<goose_ir::ColumnLengthStats> {
+        let index = self.schema.index_of(name)?;
+        let sum = self.column_summaries.get(index)?;
+        let lr = sum.length_range.known()?;
+        Some(goose_ir::ColumnLengthStats {
+            min_byte_len: lr.min_byte_len,
+            max_byte_len: lr.max_byte_len,
+            min_char_len: lr.min_char_len,
+            max_char_len: lr.max_char_len,
+            total_rows: self.total_rows,
+            null_count: sum.null_count,
+            has_non_null: lr.has_non_null,
+            all_ascii: lr.all_ascii,
+            exact: lr.exact,
+        })
+    }
+
     fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
         let index = self.schema.index_of(name)?;
         Some(self.cached_ndv(index)?.including_null)

@@ -425,6 +425,7 @@ mod tests {
                 codec: PageCodec::None,
             },
             min_max: PageMinMax::None,
+            length_range: None,
         };
         (entry, raw)
     }
@@ -692,6 +693,7 @@ mod tests {
             null_count: 1,
             layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
             min_max: PageMinMax::None,
+            length_range: None,
         };
         let expected: Vec<ScalarValue> = rows
             .iter()

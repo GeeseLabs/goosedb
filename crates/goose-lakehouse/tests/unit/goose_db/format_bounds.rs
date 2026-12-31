@@ -640,6 +640,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
                 .into_boxed_slice(),
             ),
             min_max: PageMinMax::None,
+            length_range: None,
         }],
         split_offsets: false,
     };
@@ -685,6 +686,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
                 .into_boxed_slice(),
             ),
             min_max: PageMinMax::None,
+            length_range: None,
         }],
         split_offsets: false,
     };
@@ -712,6 +714,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
                 .into_boxed_slice(),
             ),
             min_max: PageMinMax::None,
+            length_range: None,
         }],
         split_offsets: false,
     }

@@ -29,6 +29,8 @@ use crate::encoding::EncodingChoice;
 use crate::fsst::FsstTable;
 use crate::fsst::encode_utf8_fsst_rows;
 use crate::io_error;
+use crate::length_stats::LengthRange;
+use crate::length_stats::utf8_continuation_bytes;
 use crate::paged::DICT_ENTRIES_ZSTD;
 use crate::paged::MAX_DICT_CARD;
 use crate::paged::MAX_MINMAX_BYTES;
@@ -563,6 +565,60 @@ pub fn write_bytes_column<'a>(
         .transpose()?;
     let mut stripe_min: Option<&'a [u8]> = None;
     let mut stripe_max: Option<&'a [u8]> = None;
+    let mut stripe_length_range = LengthRange::all_null(is_utf8);
+    let dict_lens: Option<Vec<(u32, u32, bool)>> = dict_entries
+        .as_deref()
+        .map(|dv| {
+            dv.iter()
+                .map(|s| {
+                    let b = u32::try_from(s.len())
+                        .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
+                    let ascii = is_utf8 && s.is_ascii();
+                    let c = if is_utf8 && !ascii {
+                        b.saturating_sub(utf8_continuation_bytes(s))
+                    } else {
+                        b
+                    };
+                    Ok((b, c, ascii))
+                })
+                .collect::<Result<Vec<_>, FormatError>>()
+        })
+        .transpose()?;
+    let compute_page_length_range =
+        |page_start: usize, len: usize| -> Result<LengthRange, FormatError> {
+            let mut min_b = u32::MAX;
+            let mut max_b = 0u32;
+            let mut min_c = u32::MAX;
+            let mut max_c = 0u32;
+            let mut any = false;
+            let mut all_ascii = is_utf8;
+            for i in 0..len {
+                if nulls.is_none_or(|b| b.is_set(page_start + i)) {
+                    let s = get_row(page_start + i);
+                    let b = u32::try_from(s.len())
+                        .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
+                    let ascii = is_utf8 && s.is_ascii();
+                    let c = if is_utf8 && !ascii {
+                        b.saturating_sub(utf8_continuation_bytes(s))
+                    } else {
+                        b
+                    };
+                    any = true;
+                    all_ascii &= ascii;
+                    min_b = min_b.min(b);
+                    max_b = max_b.max(b);
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c);
+                }
+            }
+            if !any {
+                Ok(LengthRange::all_null(is_utf8))
+            } else {
+                Ok(LengthRange::from_bounds(
+                    min_b, max_b, min_c, max_c, all_ascii,
+                ))
+            }
+        };
     let mut raw = Vec::with_capacity(64 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -621,14 +677,17 @@ pub fn write_bytes_column<'a>(
             && page_payload_bytes > MAX_PAGE_SUB_BLOCK_BYTES;
 
         if use_sub_blocks {
-            if let Some(ob) = offsets_builder.as_mut() {
+            let page_length_range = if let Some(ob) = offsets_builder.as_mut() {
                 ob.push_variable(
                     len,
                     nulls.is_some(),
                     |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
                     |i| get_row(page_start + i),
-                )?;
-            }
+                )?
+            } else {
+                compute_page_length_range(page_start, len)?
+            };
+            stripe_length_range = stripe_length_range.merge(page_length_range);
             let mut sub_blocks = Vec::new();
             let mut sub_rel = 0u32;
             let mut page_ulen = 0u64;
@@ -729,33 +788,38 @@ pub fn write_bytes_column<'a>(
                 null_count: pnulls,
                 layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
                 min_max,
+                length_range: Some(page_length_range),
             })?;
             continue;
         }
 
         raw.clear();
-        let (page_enc, page_codec) = if pnulls as usize == len {
-            if let Some(ob) = offsets_builder.as_mut() {
-                ob.push_all_null()?;
-            }
+        let (page_enc, page_codec, page_length_range) = if pnulls as usize == len {
+            let lr = if let Some(ob) = offsets_builder.as_mut() {
+                ob.push_all_null()?
+            } else {
+                LengthRange::all_null(is_utf8)
+            };
             let _ = encode_nulls(len, nulls, page_start, &mut raw);
-            (PageEncoding::Constant, PageCodec::None)
+            (PageEncoding::Constant, PageCodec::None, lr)
         } else if pmin.is_some() && pmin == pmax {
             let s = pmin.unwrap();
-            if let Some(ob) = offsets_builder.as_mut() {
+            let lr = if let Some(ob) = offsets_builder.as_mut() {
                 ob.push_constant(
                     len,
                     nulls.is_some(),
                     |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
                     s,
-                )?;
-            }
+                )?
+            } else {
+                LengthRange::from_single_value(s, is_utf8)?
+            };
             let _ = encode_nulls(len, nulls, page_start, &mut raw);
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             raw.extend_from_slice(s);
-            (PageEncoding::Constant, PageCodec::None)
+            (PageEncoding::Constant, PageCodec::None, lr)
         } else if use_split_offsets {
-            offsets_builder
+            let lr = offsets_builder
                 .as_mut()
                 .expect("split offsets builder")
                 .push_variable(
@@ -783,42 +847,73 @@ pub fn write_bytes_column<'a>(
                     }
                 }
             }
-            (chosen_enc, chosen_codec)
+            (chosen_enc, chosen_codec, lr)
         } else {
             let _ = encode_nulls(len, nulls, page_start, &mut raw);
-            match chosen_enc {
-                PageEncoding::DictBitPack => encode_dict_codes_body(
-                    &dict_codes.as_ref().unwrap()[page_start..page_start + len],
-                    &mut raw,
-                ),
-                PageEncoding::Fsst => encode_utf8_fsst_rows(
-                    len,
-                    |i| {
-                        nulls
-                            .is_none_or(|b| b.is_set(page_start + i))
-                            .then(|| get_row(page_start + i))
-                    },
-                    fsst_table.as_ref().unwrap(),
-                    &mut raw,
-                ),
-                _ => encode_utf8_plain_body(
-                    len,
-                    |i| {
-                        nulls
-                            .is_none_or(|b| b.is_set(page_start + i))
-                            .then(|| get_row(page_start + i))
-                    },
-                    &mut raw,
-                ),
-            }
-            (chosen_enc, chosen_codec)
+            let lr = match chosen_enc {
+                PageEncoding::DictBitPack => {
+                    let page_codes = &dict_codes.as_ref().unwrap()[page_start..page_start + len];
+                    encode_dict_codes_body(page_codes, &mut raw);
+                    let dl = dict_lens.as_deref().expect("dict entry lengths");
+                    let mut min_b = u32::MAX;
+                    let mut max_b = 0u32;
+                    let mut min_c = u32::MAX;
+                    let mut max_c = 0u32;
+                    let mut any = false;
+                    let mut all_ascii = is_utf8;
+                    for (i, &code) in page_codes.iter().enumerate() {
+                        if nulls.is_none_or(|b| b.is_set(page_start + i)) {
+                            let (b, c, ascii) = dl[code as usize];
+                            any = true;
+                            all_ascii &= ascii;
+                            min_b = min_b.min(b);
+                            max_b = max_b.max(b);
+                            min_c = min_c.min(c);
+                            max_c = max_c.max(c);
+                        }
+                    }
+                    if any {
+                        LengthRange::from_bounds(min_b, max_b, min_c, max_c, all_ascii)
+                    } else {
+                        LengthRange::all_null(is_utf8)
+                    }
+                }
+                PageEncoding::Fsst => {
+                    encode_utf8_fsst_rows(
+                        len,
+                        |i| {
+                            nulls
+                                .is_none_or(|b| b.is_set(page_start + i))
+                                .then(|| get_row(page_start + i))
+                        },
+                        fsst_table.as_ref().unwrap(),
+                        &mut raw,
+                    );
+                    compute_page_length_range(page_start, len)?
+                }
+                _ => {
+                    encode_utf8_plain_body(
+                        len,
+                        |i| {
+                            nulls
+                                .is_none_or(|b| b.is_set(page_start + i))
+                                .then(|| get_row(page_start + i))
+                        },
+                        &mut raw,
+                    );
+                    compute_page_length_range(page_start, len)?
+                }
+            };
+            (chosen_enc, chosen_codec, lr)
         };
+        stripe_length_range = stripe_length_range.merge(page_length_range);
         let payload = PagePayload {
             raw: &raw,
             encoding: page_enc,
             num_rows: len,
             null_count: pnulls,
             min_max,
+            length_range: Some(page_length_range),
         };
         match zstd_dict_pages.as_mut() {
             Some(pages) if page_codec == PageCodec::ZstdDict => {
@@ -916,6 +1011,7 @@ pub fn write_bytes_column<'a>(
         hll,
         page_dict_masks,
         bloom_filter,
+        length_range: Some(stripe_length_range),
     })
 }
 

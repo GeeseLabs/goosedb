@@ -29,6 +29,7 @@ use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::EncodingChoice;
 use crate::io_error;
+use crate::length_stats::LengthRange;
 use crate::paged::ColumnInput;
 use crate::paged::PagedColumnMeta;
 use crate::paged::write_block_span;
@@ -287,6 +288,8 @@ pub struct ColumnChunkMeta {
     pub bloom: Option<BlockSpan>,
     /// Data-area span of the chunk's optional page-level dictionary bitmap (see `skip_index`).
     pub page_dict_mask: Option<BlockSpan>,
+    /// Exact stripe-level byte/char length range for `Utf8` and `Binary` columns.
+    pub length_range: Option<LengthRange>,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -550,6 +553,7 @@ fn encode_column_chunk(
         paged: res.meta,
         bloom: None,
         page_dict_mask,
+        length_range: res.length_range,
         metadata: BTreeMap::new(),
     };
     Ok((
