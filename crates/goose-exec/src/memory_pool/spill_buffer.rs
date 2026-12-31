@@ -107,14 +107,18 @@ impl BatchCursor {
         index: usize,
         pool: Option<Arc<MemoryPool>>,
         label: &'static str,
+        check_cancelled: CheckCancelled<'_>,
     ) -> exn::Result<BufferedBatch, ExecError> {
         let pool = pool.or_else(|| self.replay_pool.clone());
         let mut decode = MemoryReservation::new(pool.clone(), label);
         let batch = match &self.backing {
             BatchBacking::Resident(batches) => batches[index].batch.clone(),
             BatchBacking::Disk(reader) => {
-                if let Some(bytes) = pool.as_ref().and_then(|_| reader.read_working_bytes(index)) {
+                let working_bytes = pool.as_ref().and_then(|_| reader.read_working_bytes(index));
+                check_cancelled()?;
+                if let Some(bytes) = working_bytes {
                     decode.try_grow(bytes)?;
+                    check_cancelled()?;
                 }
                 reader.read_batch(index).map_err(ExecError::from_io)?
             }
@@ -614,12 +618,23 @@ impl BatchStream {
     pub fn visit_batches(
         &self,
         pool: Option<&Arc<MemoryPool>>,
+        visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        self.visit_batches_checking(pool, &|| Ok(()), visit)
+    }
+
+    pub(crate) fn visit_batches_checking(
+        &self,
+        pool: Option<&Arc<MemoryPool>>,
+        check_cancelled: CheckCancelled<'_>,
         mut visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        check_cancelled()?;
         self.ensure_memory_slabs_shared()?;
         for (segment, seg_transform) in self.segments.read().iter() {
             let combined = seg_transform.then(&self.transform);
             let mut visit = |mut batch: RowVector| {
+                check_cancelled()?;
                 combined.apply(&mut batch);
                 visit(batch)
             };
@@ -637,7 +652,12 @@ impl BatchStream {
                         let BufferedBatch {
                             batch,
                             mut reservation,
-                        } = cursor.read(index, pool.cloned(), "BatchStream replay")?;
+                        } = cursor.read(
+                            index,
+                            pool.cloned(),
+                            "BatchStream replay",
+                            check_cancelled,
+                        )?;
                         if let Some(res) = reservation.as_mut() {
                             res.promote_exclusive_slabs(&batch)?;
                         }
@@ -719,7 +739,7 @@ impl BatchStream {
                 PopAction::Indexed(cursor, seg_transform) => {
                     // The shared cursor already points past this frame. Keep the claimed index
                     // until decoding succeeds, so reclaiming memory cannot duplicate or skip rows.
-                    let read = || cursor.read(cursor.next, pool.clone(), label);
+                    let read = || cursor.read(cursor.next, pool.clone(), label, check_cancelled);
                     let mut slot = match (
                         &cursor.backing,
                         pool.as_ref().or(cursor.replay_pool.as_ref()),
@@ -1438,14 +1458,33 @@ impl SpillableBatchBuffer {
         {
             self.push_uncoalesced(batch, None)?;
         }
+        let reader = self
+            .writer
+            .map(|writer| writer.finish())
+            .transpose()
+            .map_err(ExecError::from_io)?;
+        Ok(BatchStream::from_parts(self.in_memory, reader, self.rows))
+    }
+}
+
+impl BatchStream {
+    #[cfg(feature = "test-utils")]
+    pub fn from_spill_reader(reader: Box<dyn SpillFileReader>, rows: usize) -> Self {
+        Self::from_parts(VecDeque::new(), Some(reader), rows)
+    }
+
+    fn from_parts(
+        memory: VecDeque<BufferedBatch>,
+        reader: Option<Box<dyn SpillFileReader>>,
+        rows: usize,
+    ) -> Self {
         let mut segments = VecDeque::new();
-        let mem_batches = self.in_memory.len();
-        if !self.in_memory.is_empty() {
-            segments.push_back((Segment::Memory(self.in_memory), BatchTransform::default()));
+        let mem_batches = memory.len();
+        if !memory.is_empty() {
+            segments.push_back((Segment::Memory(memory), BatchTransform::default()));
         }
         let mut disk_batches = 0usize;
-        if let Some(writer) = self.writer {
-            let reader = writer.finish().map_err(ExecError::from_io)?;
+        if let Some(reader) = reader {
             disk_batches = reader.num_batches();
             segments.push_back((
                 Segment::Indexed(BatchCursor {
@@ -1458,11 +1497,11 @@ impl SpillableBatchBuffer {
                 BatchTransform::default(),
             ));
         }
-        Ok(BatchStream {
+        Self {
             segments: RwLock::new(segments),
             batches: mem_batches.saturating_add(disk_batches),
-            rows: self.rows,
+            rows,
             transform: BatchTransform::default(),
-        })
+        }
     }
 }

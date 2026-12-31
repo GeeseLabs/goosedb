@@ -102,6 +102,123 @@ fn tight_headroom_partition_coalesces_compact_frames() {
 }
 
 #[test]
+fn distinct_replay_checks_cancellation_before_reads_and_before_processing() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_vector::IoError;
+    use goose_vector::SpillFileReader;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Cancel {
+        BeforeReplay,
+        BeforeAdmission,
+        BeforeSecond,
+        DuringRead,
+        Never,
+    }
+
+    struct Frames {
+        batch: RowVector,
+        cancel: Cancel,
+        flag: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl SpillFileReader for Frames {
+        fn num_batches(&self) -> usize {
+            if self.cancel == Cancel::DuringRead {
+                1
+            } else {
+                2
+            }
+        }
+
+        fn read_working_bytes(&self, index: usize) -> Option<usize> {
+            // The index lookup separates processing frame zero from admitting frame one.
+            if index == 1 && matches!(self.cancel, Cancel::BeforeAdmission | Cancel::BeforeSecond) {
+                self.flag.store(true, Ordering::Relaxed);
+                if self.cancel == Cancel::BeforeAdmission {
+                    return Some(2 << 20);
+                }
+            }
+            Some(4096)
+        }
+
+        fn read_batch(&self, index: usize) -> exn::Result<RowVector, IoError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if index == 1 || self.cancel == Cancel::BeforeReplay {
+                exn::bail!(IoError::data_corruption("unreadable spill frame"));
+            }
+            if self.cancel == Cancel::DuringRead {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            Ok(self.batch.clone())
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::new_constant(ScalarValue::Int64(7), 1)],
+    )
+    .unwrap();
+    let pool = MemoryPool::new(1 << 20);
+    let exec = HashAggExec::new(
+        vec![],
+        &[goose_ir::count_distinct(col("x"))],
+        &schema,
+        HashAggMode::Single,
+        schema.clone(),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+
+    for finish_group in [false, true] {
+        for (cancel, expected_reads, code) in [
+            (Cancel::BeforeReplay, 0, ErrorCode::Cancelled),
+            (Cancel::BeforeAdmission, 1, ErrorCode::Cancelled),
+            (Cancel::BeforeSecond, 1, ErrorCode::Cancelled),
+            (Cancel::DuringRead, 1, ErrorCode::Cancelled),
+            (Cancel::Never, 2, ErrorCode::DataCorruption),
+        ] {
+            let flag = Arc::new(AtomicBool::new(cancel == Cancel::BeforeReplay));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader = Frames {
+                batch: batch.clone(),
+                cancel,
+                flag: flag.clone(),
+                reads: reads.clone(),
+            };
+            let rows = reader.num_batches();
+            let input = BatchStream::from_spill_reader(Box::new(reader), rows);
+            let distinct = DistinctAggregation {
+                exec: &exec,
+                resources: goose_exec::test_utils::operators::distinct::SetResources {
+                    pool: Some(pool.clone()),
+                    spill: None,
+                    metrics: OperatorMetrics::new_arc(),
+                },
+                batch_size: 1,
+                cancelled: (!finish_group).then_some(flag.as_ref()),
+                parent_cancelled: finish_group.then_some(flag.as_ref()),
+            };
+            let error = if finish_group {
+                distinct.finish_group(&input, &[]).unwrap_err()
+            } else {
+                distinct.evaluate(input, 1).err().unwrap()
+            };
+            assert_eq!(error.code, code, "{cancel:?} finish_group={finish_group}");
+            assert_eq!(reads.load(Ordering::Relaxed), expected_reads);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Utf8, false),
