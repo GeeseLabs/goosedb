@@ -20,6 +20,7 @@ use goose_ir::Expr;
 use goose_ir::PartitionTransform as Transform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::properties::physical_column_slot;
 use goose_ir::types::days_from_civil_wide;
 use goose_vector::DataRange;
 
@@ -344,15 +345,7 @@ impl<'a> PartitionPruner<'a> {
 
 impl ProjectedBounds {
     fn prunes(&self, filter: &Expr, schema: &Schema) -> bool {
-        let column = |expr: &Expr| match expr {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => schema.resolve_column(*id, qualifier.as_deref(), name) == Some(self.column),
-            _ => false,
-        };
+        let column = |expr: &Expr| physical_column_slot(expr, schema) == Some(self.column);
         let dt = &schema.field(self.column).data_type;
         match filter {
             Expr::IsNull(inner) if column(inner) => !self.contains_null,

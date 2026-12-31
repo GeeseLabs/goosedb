@@ -20,9 +20,11 @@ pub mod decimal;
 pub mod temporal;
 pub mod types;
 
+pub use types::BoundColumnId;
 pub use types::ColumnId;
 pub use types::DataType;
 pub use types::Field;
 pub use types::IndexedFields;
 pub use types::Schema;
+pub use types::next_bound_column_id;
 pub use types::next_column_id;

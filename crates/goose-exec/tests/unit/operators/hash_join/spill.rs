@@ -1082,12 +1082,16 @@ fn chunked_join_packs_build_frames_into_few_probe_passes() {
 fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
     // One hot key with wide payloads: the spilled frame decodes into one shared slab.
     const ROWS: usize = 2048;
-    let probe_schema = Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, false)]));
-    let build_schema = Arc::new(Schema::new(
-        (0..16)
-            .map(|i| Field::new(format!("b{i}"), DataType::Int64, false))
-            .collect(),
-    ));
+    let probe_schema =
+        Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, false)]).with_global_ids());
+    let build_schema = Arc::new(
+        Schema::new(
+            (0..16)
+                .map(|i| Field::new(format!("b{i}"), DataType::Int64, false))
+                .collect(),
+        )
+        .with_global_ids(),
+    );
     let runtime: Arc<dyn SpillRuntime> =
         Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
     let spill = |batch: RowVector| {
@@ -1116,7 +1120,7 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
         vec![frame.slice(0, 1)],
         goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
             build_schema: build_schema.clone(),
-            build_key_exprs: &[goose_ir::col("b0")],
+            build_key_exprs: &[goose_ir::col_ref(build_schema.field(0))],
             join_type: JoinType::Inner,
             right_output_indices: None,
             metrics: OperatorMetrics::new_arc(),
@@ -1139,8 +1143,8 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
         probe_schema: probe_schema.clone(),
         build_schema: build_schema.clone(),
         output_schema: Arc::new(probe_schema.merge(&build_schema)),
-        probe_keys: vec![goose_ir::col("pk")].into(),
-        build_keys: vec![goose_ir::col("b0")].into(),
+        probe_keys: vec![goose_ir::col_ref(probe_schema.field(0))].into(),
+        build_keys: vec![goose_ir::col_ref(build_schema.field(0))].into(),
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
@@ -1230,7 +1234,7 @@ fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
         vec![build.read_batch(0).unwrap()],
         goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
             build_schema: build_schema.clone(),
-            build_key_exprs: &[goose_ir::col("b0")],
+            build_key_exprs: &[goose_ir::col_ref(build_schema.field(0))],
             join_type: JoinType::Inner,
             right_output_indices: None,
             metrics: OperatorMetrics::new_arc(),

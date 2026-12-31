@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::AggFunc;
+use crate::BoundColumnId;
 use crate::ColumnId;
 use crate::DataType;
 use crate::Expr;
@@ -141,6 +142,19 @@ impl<'a> SchemaSlotIndex<'a> {
         #[cfg(feature = "test-utils")]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         self.by_id.get(id).map(|s| s.first)
+    }
+
+    pub fn first_by_bound_id(&self, id: BoundColumnId) -> Option<usize> {
+        #[cfg(feature = "test-utils")]
+        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
+        self.by_id.get_bound(id).map(|s| s.first)
+    }
+
+    pub fn unique_by_bound_id(&self, id: BoundColumnId) -> Option<usize> {
+        #[cfg(feature = "test-utils")]
+        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
+        let slot = self.by_id.get_bound(id)?;
+        slot.unique.then_some(slot.first)
     }
 
     fn lookup_id(&self, id: ColumnId) -> Option<ColumnMatch> {

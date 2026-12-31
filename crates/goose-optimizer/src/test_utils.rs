@@ -86,7 +86,7 @@ fn bind_expr(expr: Expr, schema: &Schema) -> Expr {
             ..
         } = &e
             && !id.is_bound()
-            && let Some(idx) = schema.resolve_column(*id, qualifier.as_deref(), name)
+            && let Some(idx) = schema.index_of_column(qualifier.as_deref(), name)
             && schema.field(idx).column_id().is_bound()
         {
             return Transformed::yes(col_ref(schema.field(idx)));

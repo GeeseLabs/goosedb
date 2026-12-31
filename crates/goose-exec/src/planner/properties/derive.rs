@@ -50,8 +50,8 @@ pub fn remap_delivered_project(
         let Some(out_field) = output_schema.fields.get(out_slot) else {
             continue;
         };
-        let out_key = if out_field.column_id().is_bound() {
-            PropKey::Column(out_field.column_id())
+        let out_key = if let Some(bound) = out_field.column_id().to_bound() {
+            PropKey::Column(bound)
         } else {
             PropKey::from_expr(&col_ref(out_field), output_schema)
         };

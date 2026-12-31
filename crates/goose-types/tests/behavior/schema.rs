@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_types::BoundColumnId;
 use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
+use goose_types::next_bound_column_id;
 
 #[test]
 fn unique_id_lookup_tracks_repeated_columns_across_index_rebuilds() {
@@ -81,5 +83,43 @@ fn qualified_lookup_never_matches_a_dotted_column_name() {
         assert_eq!(both.index_of_column(Some("a.b"), "c.d"), Some(padding + 2));
         assert_eq!(both.index_of_column(Some("a"), "b.c.d"), None);
         assert_eq!(both.index_of_column(Some("a.b.c"), "d"), None);
+    }
+}
+
+#[test]
+fn bound_column_id_typestate_niche_and_schema_lookup() {
+    assert_eq!(std::mem::size_of::<BoundColumnId>(), 4);
+    assert_eq!(std::mem::size_of::<Option<BoundColumnId>>(), 4);
+    assert_eq!(BoundColumnId::new(0), None);
+    assert_eq!(ColumnId::UNBOUND.to_bound(), None);
+
+    let b1 = next_bound_column_id();
+    let b2 = next_bound_column_id();
+    assert_ne!(b1, b2);
+    let c1: ColumnId = b1.into();
+    assert_eq!(c1.to_bound(), Some(b1));
+    assert_eq!(b1, c1);
+    assert_eq!(c1, b1);
+    assert_eq!(format!("{b1}"), format!("{c1}"));
+
+    for padding in [0, 20] {
+        let mut fields = vec![
+            Field::new("k", DataType::Int64, false).with_id(b1.into()),
+            Field::new("k", DataType::Int64, false).with_id(b2.into()),
+        ];
+        fields.extend((0..padding).map(|i| Field::new(format!("p{i}"), DataType::Int64, false)));
+        let schema = Schema::new(fields);
+        assert_eq!(schema.index_of_bound_id(b1), Some(0));
+        assert_eq!(schema.unique_index_of_bound_id(b1), Some(0));
+        assert_eq!(schema.index_of_bound_id(b2), Some(1));
+        assert_eq!(schema.unique_index_of_bound_id(b2), Some(1));
+        assert_eq!(
+            schema.column_id_index().get_bound(b1).map(|m| m.first),
+            Some(0)
+        );
+        assert_eq!(
+            schema.column_id_index().get_bound(b2).map(|m| m.first),
+            Some(1)
+        );
     }
 }

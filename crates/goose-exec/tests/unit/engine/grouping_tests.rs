@@ -27,7 +27,6 @@ use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::col;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -47,6 +46,12 @@ fn build_sparse_int64_join(
             .collect::<Vec<_>>(),
     )
     .unwrap();
+    let build_schema = if build_schema.fields.iter().all(|f| f.column_id().is_bound()) {
+        build_schema
+    } else {
+        build_schema.with_global_ids()
+    };
+    let key_expr = goose_ir::col_ref(build_schema.field(0));
     let batch = RowVector::new_with_rows(
         Arc::new(build_schema.clone()),
         vec![key_vec, payload_col],
@@ -58,7 +63,7 @@ fn build_sparse_int64_join(
         vec![batch],
         goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
             build_schema: Arc::new(build_schema),
-            build_key_exprs: &[col("o_orderkey")],
+            build_key_exprs: &[key_expr],
             join_type: JoinType::Inner,
             right_output_indices: None,
             metrics: OperatorMetrics::new_join(),

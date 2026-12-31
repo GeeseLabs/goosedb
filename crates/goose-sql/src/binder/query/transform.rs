@@ -643,15 +643,7 @@ fn find_ungrouped(
     let mut ungrouped = None;
     root.any_expr(&mut |e| match e {
         Expr::Column { id, .. } if specials.windows.contains_key(id) => false,
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } if schema
-            .resolve_column(*id, qualifier.as_deref(), name)
-            .is_none() =>
-        {
+        Expr::Column { id, name, .. } if schema.index_of_id(*id).is_none() => {
             ungrouped = Some(name.clone());
             true
         }
@@ -735,15 +727,8 @@ fn ungrouped_outer_reference(
 fn expr_ungrouped_outer(expr: &Expr, input: &Schema, grouped: &Schema) -> Option<String> {
     match expr {
         Expr::Aggregate { .. } => return None,
-        Expr::OuterColumn {
-            id,
-            qualifier,
-            name,
-            ..
-        } if input.index_of_id(*id).is_some()
-            && grouped
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .is_none() =>
+        Expr::OuterColumn { id, name, .. }
+            if input.index_of_id(*id).is_some() && grouped.index_of_id(*id).is_none() =>
         {
             return Some(name.clone());
         }
