@@ -18,7 +18,7 @@ mod tests {
     use goose_format::test_utils::FlPredicate;
     use goose_format::test_utils::PackedLanes;
     use goose_format::test_utils::decode_fastlanes_1024;
-    use goose_format::test_utils::eval_fastlanes_1024_cmp_bitmap;
+    use goose_format::test_utils::eval_fastlanes_1024_cmp_words;
     use goose_format::test_utils::fastlanes_packed_len;
     use goose_format::test_utils::low_bits_mask;
     use goose_format::test_utils::pack_fastlanes_1024;
@@ -167,10 +167,11 @@ mod tests {
                     i64::MAX,
                 ] {
                     for pred in preds(threshold) {
-                        let bits = eval_fastlanes_1024_cmp_bitmap(lanes, base, &pred);
-                        assert_eq!(bits.len(), n);
+                        let words = eval_fastlanes_1024_cmp_words(lanes, base, &pred);
+                        assert_eq!(words.len(), n.div_ceil(64));
                         for (i, &v) in decoded.iter().enumerate() {
-                            assert_eq!(bits.is_set(i), pred.matches(v), "{pred:?} bw {bw} n {n}");
+                            let set = (words[i / 64] >> (i % 64)) & 1 != 0;
+                            assert_eq!(set, pred.matches(v), "{pred:?} bw {bw} n {n}");
                         }
                     }
                 }

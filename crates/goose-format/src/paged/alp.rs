@@ -42,8 +42,6 @@
 //! every lane keeps only its `ceil(blocks*bw/8) % 8` low bytes, stored lane after lane.
 
 use exn::Result;
-use goose_vector::Bitmap;
-use goose_vector::MutableBuffer;
 
 use crate::IoError;
 use crate::paged::bitpack::bit_width_u64;
@@ -314,9 +312,8 @@ impl PackedLayout {
 
 /// Picks `(e, f)` from up to [`MAX_SAMPLES`] evenly spaced non-null finite values, minimizing
 /// the estimated packed bits plus exception overhead.
-fn choose_exponents<T: AlpFloat>(vals: &[T], nulls: Option<&Bitmap>, start: usize) -> (u8, u8) {
-    let eligible =
-        |i: usize, v: T| v.is_finite_value() && nulls.is_none_or(|b| b.is_set(start + i));
+fn choose_exponents<T: AlpFloat>(vals: &[T], is_valid: impl Fn(usize) -> bool) -> (u8, u8) {
+    let eligible = |i: usize, v: T| v.is_finite_value() && is_valid(i);
     let count = vals
         .iter()
         .enumerate()
@@ -414,18 +411,15 @@ fn pack_deltas(deltas: &[u64], bw: u8, out: &mut Vec<u8>) {
 
 fn try_encode_body<T: AlpFloat>(
     vals: &[T],
-    nulls: Option<&Bitmap>,
-    start: usize,
+    is_valid: impl Fn(usize) -> bool,
     out: &mut Vec<u8>,
 ) -> bool {
     let n = vals.len();
-    if n > MAX_PAGE_ROWS
-        || nulls.is_some_and(|b| start.checked_add(n).is_none_or(|end| b.len() < end))
-    {
+    if n > MAX_PAGE_ROWS {
         return false;
     }
     let entry = out.len();
-    let (e, f) = choose_exponents(vals, nulls, start);
+    let (e, f) = choose_exponents(vals, &is_valid);
     let factors = Factors::<T>::new(e, f);
     let exception_limit = n / 8 + 4;
 
@@ -435,7 +429,7 @@ fn try_encode_body<T: AlpFloat>(
     let mut min = i64::MAX;
     let mut max = i64::MIN;
     for (i, (&v, slot)) in vals.iter().zip(encs.iter_mut()).enumerate() {
-        if nulls.is_some_and(|b| !b.is_set(start + i)) {
+        if !is_valid(i) {
             continue;
         }
         if let Some(enc) = factors.encode_exact(v) {
@@ -496,21 +490,19 @@ fn try_encode_body<T: AlpFloat>(
 /// would not shrink below 6 bytes per row.
 pub fn try_encode_alp_f64_body(
     vals: &[f64],
-    nulls: Option<&Bitmap>,
-    start: usize,
+    is_valid: impl Fn(usize) -> bool,
     out: &mut Vec<u8>,
 ) -> bool {
-    try_encode_body(vals, nulls, start, out)
+    try_encode_body(vals, is_valid, out)
 }
 
 /// `f32` counterpart of [`try_encode_alp_f64_body`]; declines at 3 bytes per row.
 pub fn try_encode_alp_f32_body(
     vals: &[f32],
-    nulls: Option<&Bitmap>,
-    start: usize,
+    is_valid: impl Fn(usize) -> bool,
     out: &mut Vec<u8>,
 ) -> bool {
-    try_encode_body(vals, nulls, start, out)
+    try_encode_body(vals, is_valid, out)
 }
 
 /// A validated body.
@@ -659,12 +651,10 @@ fn parse_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<ParsedBody<'_
     })
 }
 
-fn decode_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<MutableBuffer<T>, IoError> {
-    let parsed = parse_body::<T>(body, num_rows)?;
+fn decode_body_into<T: AlpFloat>(body: &[u8], dst: &mut [T]) -> Result<(), IoError> {
+    let parsed = parse_body::<T>(body, dst.len())?;
     let (fac, inv) = T::unscale_factors(parsed.e, parsed.f);
     let min_enc = parsed.min_enc;
-    let mut buf = MutableBuffer::<T>::zeroed(num_rows);
-    let dst = buf.as_mut_slice();
     let bw = parsed.layout.bw;
     if bw == 0 {
         dst.fill(T::reconstruct(min_enc, fac, inv));
@@ -717,28 +707,28 @@ fn decode_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<MutableBuffe
     for (j, &row) in parsed.exc_rows.iter().enumerate() {
         dst[usize::from(row)] = parsed.exception::<T>(j);
     }
-    Ok(buf)
+    Ok(())
 }
 
-fn decode_body_selected<T: AlpFloat>(
+fn decode_body_selected_into<T: AlpFloat>(
     body: &[u8],
     num_rows: usize,
     active_rows: &[u32],
-) -> Result<MutableBuffer<T>, IoError> {
+    dst: &mut [T],
+) -> Result<(), IoError> {
+    debug_assert_eq!(dst.len(), active_rows.len());
     let parsed = parse_body::<T>(body, num_rows)?;
     if active_rows.iter().any(|&r| r as usize >= num_rows) {
         exn::bail!(corrupt::<T>("selected row out of range"));
     }
     let (fac, inv) = T::unscale_factors(parsed.e, parsed.f);
-    let mut buf = MutableBuffer::<T>::zeroed(active_rows.len());
-    let dst = buf.as_mut_slice();
     for (out, &row) in dst.iter_mut().zip(active_rows) {
         let delta = parsed.delta_at(row as usize);
         *out = T::reconstruct(parsed.min_enc.wrapping_add(delta as i64), fac, inv);
     }
     let exc_rows = &parsed.exc_rows;
     if exc_rows.is_empty() {
-        return Ok(buf);
+        return Ok(());
     }
     if active_rows.is_sorted() {
         let mut j = 0usize;
@@ -760,41 +750,31 @@ fn decode_body_selected<T: AlpFloat>(
             }
         }
     }
-    Ok(buf)
+    Ok(())
 }
 
-/// Decodes a body written by `try_encode_alp_f64_body` into `num_rows` values. Null rows
-/// hold unspecified values.
-pub fn decode_alp_f64_to_buffer(
-    body: &[u8],
-    num_rows: usize,
-) -> Result<MutableBuffer<f64>, IoError> {
-    decode_body(body, num_rows)
+pub fn decode_alp_f64_into(body: &[u8], dst: &mut [f64]) -> Result<(), IoError> {
+    decode_body_into(body, dst)
 }
 
-/// Decodes a body written by `try_encode_alp_f32_body` into `num_rows` values.
-pub fn decode_alp_f32_to_buffer(
-    body: &[u8],
-    num_rows: usize,
-) -> Result<MutableBuffer<f32>, IoError> {
-    decode_body(body, num_rows)
+pub fn decode_alp_f32_into(body: &[u8], dst: &mut [f32]) -> Result<(), IoError> {
+    decode_body_into(body, dst)
 }
 
-/// Decodes only `active_rows` (in the given order) from an `f64` body, without unpacking the
-/// other rows.
-pub fn decode_alp_f64_selected(
+pub fn decode_alp_f64_selected_into(
     body: &[u8],
     num_rows: usize,
     active_rows: &[u32],
-) -> Result<MutableBuffer<f64>, IoError> {
-    decode_body_selected(body, num_rows, active_rows)
+    dst: &mut [f64],
+) -> Result<(), IoError> {
+    decode_body_selected_into(body, num_rows, active_rows, dst)
 }
 
-/// `f32` counterpart of [`decode_alp_f64_selected`].
-pub fn decode_alp_f32_selected(
+pub fn decode_alp_f32_selected_into(
     body: &[u8],
     num_rows: usize,
     active_rows: &[u32],
-) -> Result<MutableBuffer<f32>, IoError> {
-    decode_body_selected(body, num_rows, active_rows)
+    dst: &mut [f32],
+) -> Result<(), IoError> {
+    decode_body_selected_into(body, num_rows, active_rows, dst)
 }

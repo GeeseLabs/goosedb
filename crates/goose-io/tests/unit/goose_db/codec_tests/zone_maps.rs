@@ -18,7 +18,7 @@ mod tests {
     use goose_format::EncoderProfile;
     use goose_format::test_utils::CodecChoice;
     use goose_format::test_utils::EncodingChoice;
-    use goose_format::test_utils::write_paged_column;
+    use goose_io::test_utils::goose_db::codec::write_paged_column;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;

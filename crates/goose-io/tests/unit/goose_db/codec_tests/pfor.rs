@@ -13,16 +13,16 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::test_utils::IntLikeKind;
     use goose_format::test_utils::PforPage;
-    use goose_format::test_utils::encode_null_header;
-    use goose_format::test_utils::encode_pfor_body;
     use goose_format::test_utils::fastlanes_packed_len;
     use goose_format::test_utils::low_bits_mask;
     use goose_function::predicate::EarlyPredicate;
     use goose_function::predicate::eval_early_predicates;
+    use goose_io::test_utils::goose_db::codec::IntLikeKind;
     use goose_io::test_utils::goose_db::codec::decode_pfor_selected;
     use goose_io::test_utils::goose_db::codec::decode_pfor_to_vector;
+    use goose_io::test_utils::goose_db::codec::encode_null_header;
+    use goose_io::test_utils::goose_db::codec::encode_pfor_body;
     use goose_io::test_utils::goose_db::codec::eval_pfor_predicates;
     use goose_io::test_utils::goose_db::codec::pfor_supports_predicate;
     use goose_ir::BinaryOp;

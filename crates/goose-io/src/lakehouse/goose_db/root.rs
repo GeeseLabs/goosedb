@@ -27,6 +27,7 @@ use goose_format::file::FileTrailer;
 use goose_format::file::GooseFileView;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::file::MIN_FILE_BYTES;
+use goose_vector::eval_memory::ReadBudget;
 
 use crate::IoError;
 use crate::PreadFile;
@@ -73,11 +74,16 @@ pub(crate) fn read_local_file_view(
         file.read_exact_at(0, &mut header)?;
         FileHeader::decode(&header)?;
     }
-    let view = GooseFileView::open_from_tail(len, &tail, |offset, size| {
-        let mut buf = vec![0u8; size];
-        file.read_exact_at(offset, &mut buf)?;
-        Ok(Bytes::from(buf))
-    })?;
+    let view = GooseFileView::open_from_tail_with_reserve(
+        len,
+        &tail,
+        |offset, size| {
+            let mut buf = vec![0u8; size];
+            file.read_exact_at(offset, &mut buf)?;
+            Ok(Bytes::from(buf))
+        },
+        |bytes| ReadBudget::current().reserve(bytes, "Goose footer"),
+    )?;
     Ok(Arc::new(view))
 }
 
@@ -159,9 +165,12 @@ fn decode_remote_tail(
     if let Some(view) = cache.get(version) {
         return Ok(view);
     }
-    let view = Arc::new(GooseFileView::open_from_tail(len, &tail, |_, _| {
-        Ok(payload.clone())
-    })?);
+    let view = Arc::new(GooseFileView::open_from_tail_with_reserve(
+        len,
+        &tail,
+        |_, _| Ok(payload.clone()),
+        |bytes| ReadBudget::current().reserve(bytes, "Goose footer"),
+    )?);
     cache.insert(
         version,
         view.clone(),

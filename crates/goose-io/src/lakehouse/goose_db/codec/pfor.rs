@@ -17,15 +17,13 @@
 use exn::Result;
 use goose_format::paged::FlCmp;
 use goose_format::paged::FlPredicate;
-use goose_format::paged::IntLikeFill;
-use goose_format::paged::IntLikeKind;
 use goose_format::paged::PforPage;
 use goose_format::paged::decode_fastlanes_1024;
-use goose_format::paged::eval_fastlanes_1024_cmp_bitmap;
 use goose_format::paged::unpack_fastlanes_1024_selected;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::compile_early_predicates;
 use goose_function::predicate::eval_compiled_early_predicates;
+use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
@@ -33,6 +31,21 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::bitpack::eval_fastlanes_1024_cmp_bitmap;
+use crate::goose_db::codec::int_like::IntLikeFill;
+use crate::goose_db::codec::int_like::IntLikeKind;
+
+fn fl_cmp_from_binary_op(op: BinaryOp) -> Option<FlCmp> {
+    Some(match op {
+        BinaryOp::Eq => FlCmp::Eq,
+        BinaryOp::NotEq => FlCmp::NotEq,
+        BinaryOp::Lt => FlCmp::Lt,
+        BinaryOp::LtEq => FlCmp::LtEq,
+        BinaryOp::Gt => FlCmp::Gt,
+        BinaryOp::GtEq => FlCmp::GtEq,
+        _ => return None,
+    })
+}
 
 /// Every row of a page: lanes decode straight into the output, then exceptions scatter.
 struct PforRows<'a>(PforPage<'a>);
@@ -145,7 +158,7 @@ impl PforTest {
             EarlyPredicate::IsNull => Self::IsNull,
             EarlyPredicate::IsNotNull => Self::IsNotNull,
             EarlyPredicate::Cmp { op, lit } => Self::Values(vec![(
-                FlCmp::from_binary_op(*op)?,
+                fl_cmp_from_binary_op(*op)?,
                 stored_literal(kind, lit)?,
             )]),
             EarlyPredicate::Between { low, high } => Self::Values(vec![

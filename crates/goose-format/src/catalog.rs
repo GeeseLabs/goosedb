@@ -141,7 +141,7 @@ impl WriteOptions {
         self.validate(schema)
     }
 
-    pub(crate) fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
+    pub fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
         fn dimension(value: u64, key: &str) -> Result<usize, IoError> {
             usize::try_from(value)
                 .ok()
@@ -1047,7 +1047,7 @@ pub(crate) fn decode_summaries(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OwnedTableEntry {
+pub struct OwnedTableEntry {
     pub schema: GooseSchema,
     pub next_stripe_id: u64,
     pub total_rows: u64,
@@ -1269,7 +1269,7 @@ pub(crate) fn encode_stripes(
 
 /// Table metadata key marking field IDs a writer assigned from an external schema (such as an
 /// Apache Iceberg table's) rather than by column position.
-pub(crate) const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
+pub const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
 
 /// Format-native column zone-map bounds and null count for a stripe chunk or merged file summary.
 #[derive(Clone, Debug, PartialEq)]

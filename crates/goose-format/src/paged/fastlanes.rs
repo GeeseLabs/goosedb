@@ -35,9 +35,6 @@
 //! vector shifts, masks, adds and compares without architecture-specific code.
 
 use exn::Result;
-use goose_ir::BinaryOp;
-use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 
 use crate::IoError;
 use crate::paged::bitpack::low_bits_mask;
@@ -144,8 +141,12 @@ impl<'a> PackedLanes<'a> {
         })
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
     }
 
     pub fn bit_width(&self) -> u8 {
@@ -295,18 +296,6 @@ pub enum FlCmp {
 }
 
 impl FlCmp {
-    pub fn from_binary_op(op: BinaryOp) -> Option<Self> {
-        Some(match op {
-            BinaryOp::Eq => Self::Eq,
-            BinaryOp::NotEq => Self::NotEq,
-            BinaryOp::Lt => Self::Lt,
-            BinaryOp::LtEq => Self::LtEq,
-            BinaryOp::Gt => Self::Gt,
-            BinaryOp::GtEq => Self::GtEq,
-            _ => return None,
-        })
-    }
-
     #[inline(always)]
     fn eval<T: Ord>(self, v: T, threshold: T) -> bool {
         match self {
@@ -418,13 +407,13 @@ fn eval_into_words(lanes: PackedLanes<'_>, words: &mut [u64], test: impl Fn(u64)
 /// The threshold `threshold` becomes the unsigned delta `threshold - base` after a range check
 /// against `[base, base + max_delta]`, so each lane compares raw deltas; a threshold outside the
 /// frame resolves to a constant answer without reading the lanes.
-pub fn eval_fastlanes_1024_cmp_bitmap(
+pub fn eval_fastlanes_1024_cmp_words(
     lanes: PackedLanes<'_>,
     base: i64,
     pred: &FlPredicate<'_>,
-) -> MutableBitmap {
+) -> Vec<u64> {
     let n = lanes.len();
-    let mut words = MutableBuffer::<u64>::zeroed(n.div_ceil(64));
+    let mut words = vec![0u64; n.div_ceil(64)];
     match DeltaTest::plan(pred, base, low_bits_mask(lanes.bit_width())) {
         DeltaTest::Const(false) => {}
         DeltaTest::Const(true) => words.fill(u64::MAX),
@@ -440,9 +429,10 @@ pub fn eval_fastlanes_1024_cmp_bitmap(
             eval_into_words(lanes, &mut words, |d| set.binary_search(&d).is_ok());
         }
     }
-    let mut bits = MutableBitmap::with_capacity(n);
-    for (w, &word) in words.iter().enumerate() {
-        bits.append_bits(word, (n - w * 64).min(64));
+    let rem = n & 63;
+    if rem != 0 && !words.is_empty() {
+        let last = words.len() - 1;
+        words[last] &= (1u64 << rem) - 1;
     }
-    bits
+    words
 }

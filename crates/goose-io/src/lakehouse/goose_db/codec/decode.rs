@@ -15,21 +15,12 @@
 use exn::Result;
 use goose_format::fsst::FsstTable;
 use goose_format::paged::DecodedPageOffsets;
-use goose_format::paged::IntLikeFill;
-use goose_format::paged::IntLikeKind;
 use goose_format::paged::PAGE_ROWS;
 use goose_format::paged::PageDecompressor;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageEntry;
 use goose_format::paged::StripeDecomp;
 use goose_format::paged::SubBlockEntry;
-use goose_format::paged::bitmap_from_le_bytes;
-use goose_format::paged::decode_alp_f32_selected;
-use goose_format::paged::decode_alp_f32_to_buffer;
-use goose_format::paged::decode_alp_f64_selected;
-use goose_format::paged::decode_alp_f64_to_buffer;
-use goose_format::paged::decode_null_header;
-use goose_format::paged::decode_null_header_selected;
 use goose_format::paged::low_bits_mask;
 use goose_format::paged::read_packed_bits;
 use goose_format::paged::read_varint_u32;
@@ -60,6 +51,14 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::bitpack::bitmap_from_le_bytes;
+use crate::goose_db::codec::bitpack::bitmap_from_validity_mask;
+use crate::goose_db::codec::bitpack::decode_alp_f32_selected;
+use crate::goose_db::codec::bitpack::decode_alp_f32_to_buffer;
+use crate::goose_db::codec::bitpack::decode_alp_f64_selected;
+use crate::goose_db::codec::bitpack::decode_alp_f64_to_buffer;
+use crate::goose_db::codec::bitpack::decode_null_header;
+use crate::goose_db::codec::bitpack::decode_null_header_selected;
 use crate::goose_db::codec::decode_bytes::SharedDict;
 use crate::goose_db::codec::decode_bytes::decode_dict_codes;
 use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
@@ -77,6 +76,8 @@ use crate::goose_db::codec::fsst::eval_fsst_eq_page;
 use crate::goose_db::codec::fsst::eval_fsst_like_page;
 use crate::goose_db::codec::fsst::eval_fsst_prefix_page;
 use crate::goose_db::codec::fsst::literal_like_prefix;
+use crate::goose_db::codec::int_like::IntLikeFill;
+use crate::goose_db::codec::int_like::IntLikeKind;
 use crate::goose_db::codec::offsets::DecodedPageOffsetsExt as _;
 use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
 use crate::goose_db::codec::pfor::decode_pfor_selected;
@@ -916,7 +917,7 @@ fn decode_page_inner(
                     .fsst
                     .ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
                 let nulls = match active_rows {
-                    None => page_offsets.nulls.clone(),
+                    None => page_offsets.nulls.as_ref().map(bitmap_from_validity_mask),
                     Some(rows) => page_offsets.selected_nulls(rows),
                 };
                 return match active_rows {
@@ -1189,7 +1190,11 @@ pub fn eval_page_predicates(
         && let Some(tbl) = ctx.fsst
     {
         let (nulls, body, all_null) = if let Some(po) = ctx.page_offsets {
-            (po.nulls.clone(), raw, po.all_null)
+            (
+                po.nulls.as_ref().map(bitmap_from_validity_mask),
+                raw,
+                po.all_null,
+            )
         } else {
             let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
             (nulls, &raw[body_start..], all_null)

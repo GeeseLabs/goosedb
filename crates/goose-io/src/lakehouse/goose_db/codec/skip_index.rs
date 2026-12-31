@@ -12,17 +12,106 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Engine predicate evaluation over `.goose` advisory skip indexes (Bloom filters & page masks).
+//! Engine build and predicate evaluation over `.goose` advisory skip indexes.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
-use goose_format::skip_index::bloom_supported;
+use bytes::Bytes;
+use goose_format::skip_index::MAX_BLOOM_KEYS;
+use goose_format::skip_index::MIN_BLOOM_VALUES;
+use goose_format::skip_index::build_page_dict_masks_with;
 use goose_format::skip_index::decode_bloom;
+use goose_format::skip_index::encode_bloom;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+
+pub fn build_page_dict_masks(
+    codes: &[u32],
+    nulls: Option<&Bitmap>,
+    page_rows: usize,
+    dict_len: usize,
+) -> Option<Bytes> {
+    build_page_dict_masks_with(
+        codes,
+        |row| nulls.is_none_or(|b| b.is_set(row)),
+        page_rows,
+        dict_len,
+    )
+}
+
+pub(crate) fn bloom_supported(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int32
+            | DataType::Date32
+            | DataType::Int64
+            | DataType::UInt64
+            | DataType::Decimal(..)
+            | DataType::Utf8
+            | DataType::Binary
+    )
+}
+
+fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> {
+    Some(match (data_type, flat) {
+        (DataType::Int32, FlatVector::Int32 { values, .. })
+        | (DataType::Date32, FlatVector::Date32 { values, .. }) => {
+            hash_bytes(&i64::from(values.as_slice()[row]).to_le_bytes())
+        }
+        (DataType::Int64, FlatVector::Int64 { values, .. }) => {
+            hash_bytes(&values.as_slice()[row].to_le_bytes())
+        }
+        (DataType::UInt64, FlatVector::UInt64 { values, .. }) => {
+            hash_bytes(&values.as_slice()[row].to_le_bytes())
+        }
+        (DataType::Decimal(..), FlatVector::Decimal128 { values, .. }) => {
+            hash_bytes(&values.as_slice()[row].to_le_bytes())
+        }
+        (DataType::Utf8, FlatVector::Utf8 { views, buffers, .. }) => {
+            hash_bytes(views.as_slice()[row].as_bytes(buffers))
+        }
+        (DataType::Binary, FlatVector::Binary { views, buffers, .. }) => {
+            hash_bytes(views.as_slice()[row].0.as_bytes(buffers))
+        }
+        _ => return None,
+    })
+}
+
+/// Builds a stripe Bloom filter for a non-dictionary column chunk of a supported type.
+pub fn build_flat_bloom(
+    data_type: &DataType,
+    flat: &FlatVector,
+    nulls: Option<&Bitmap>,
+) -> Option<Bytes> {
+    if !bloom_supported(data_type) {
+        return None;
+    }
+    let rows = flat.len();
+    let non_null = nulls.map_or(rows, Bitmap::count_ones);
+    if non_null < MIN_BLOOM_VALUES {
+        return None;
+    }
+    let mut hashes = HashSet::with_capacity(non_null.min(MAX_BLOOM_KEYS + 1));
+    for row in 0..rows {
+        if nulls.is_some_and(|b| !b.is_set(row)) {
+            continue;
+        }
+        hashes.insert(hash_row(data_type, flat, row)?);
+        if hashes.len() > MAX_BLOOM_KEYS {
+            return None;
+        }
+    }
+    if hashes.len() < 2 {
+        return None;
+    }
+    Some(encode_bloom(hashes.into_iter()))
+}
 
 /// True when every predicate is false for a NULL value, so a NULL row can never be selected.
 pub fn predicates_reject_nulls(preds: &[EarlyPredicate]) -> bool {
@@ -39,7 +128,6 @@ pub fn predicates_reject_nulls(preds: &[EarlyPredicate]) -> bool {
         })
 }
 
-/// Hashes a normalized probe exactly as the stripe Bloom writer hashes an equal column value.
 fn hash_literal(value: &ScalarValue) -> Option<u64> {
     Some(match value {
         ScalarValue::Int32(v) | ScalarValue::Date32(v) => hash_bytes(&i64::from(*v).to_le_bytes()),
@@ -63,16 +151,10 @@ fn bloom_candidates<'a>(
         .filter_map(move |pred| pred.bloom_probes(data_type, MAX_BLOOM_PROBES))
 }
 
-/// True when a filter of a `data_type` column could prune a stripe for `preds`: the type is
-/// supported, no predicate can select NULL rows, and some conjunct is an equality or a bounded
-/// `IN` list. Planning reads a stripe's filter only when this holds.
 pub fn bloom_can_prune(data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
     bloom_candidates(data_type, preds).next().is_some()
 }
 
-/// True when some conjunct is an equality or `IN` list whose every literal is definitely absent
-/// from the stripe. Never prunes when a predicate can select NULL rows, the type is unsupported,
-/// a literal does not convert exactly, or the filter is malformed.
 pub fn bloom_excludes(filter: &[u8], data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
     let Some(filter) = decode_bloom(filter) else {
         return false;

@@ -13,13 +13,70 @@
 // limitations under the License.
 
 use exn::Result;
-use goose_vector::Bitmap;
-use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 
 use crate::IoError;
 use crate::paged::MAX_ZSTD_WINDOW_LOG;
 use crate::paged::PageCodec;
+
+/// Compact LSB-first validity bitmask bytes (`bit i == 1` means row `i` is valid / non-null).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidityMask {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl ValidityMask {
+    pub fn from_le_bytes(src: &[u8], len: usize) -> Self {
+        let nbytes = len.div_ceil(8);
+        let mut bytes = vec![0u8; nbytes];
+        let copy = src.len().min(nbytes);
+        bytes[..copy].copy_from_slice(&src[..copy]);
+        let rem = len & 7;
+        if rem != 0 && nbytes > 0 {
+            bytes[nbytes - 1] &= (1u8 << rem) - 1;
+        }
+        Self { bytes, len }
+    }
+
+    pub fn all_unset(len: usize) -> Self {
+        Self {
+            bytes: vec![0u8; len.div_ceil(8)],
+            len,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub fn is_set(&self, i: usize) -> bool {
+        (self.bytes[i >> 3] & (1u8 << (i & 7))) != 0
+    }
+
+    pub fn count_ones(&self) -> usize {
+        self.bytes.iter().map(|b| b.count_ones() as usize).sum()
+    }
+}
+
+/// Raw decoded page null header before materializing into an engine bitmap.
+#[derive(Clone, Copy, Debug)]
+pub enum NullHeaderRaw<'a> {
+    AllValid,
+    AllNull,
+    Bitmap(&'a [u8]),
+}
 
 #[inline]
 pub const fn bit_width_u64(max_val: u64) -> u8 {
@@ -203,19 +260,19 @@ pub fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, IoError> {
 // Page null header encoding / decoding
 // =============================================================================
 
-pub fn encode_null_header(
+pub fn encode_null_header_with(
     num_rows: usize,
-    nulls: Option<&Bitmap>,
-    start: usize,
+    has_nulls: bool,
+    is_valid: impl Fn(usize) -> bool,
     out: &mut Vec<u8>,
 ) -> u32 {
-    let Some(bm) = nulls else {
+    if !has_nulls {
         out.push(0);
         return 0;
-    };
+    }
     let mut null_count = 0u32;
     for i in 0..num_rows {
-        if !bm.is_set(start + i) {
+        if !is_valid(i) {
             null_count += 1;
         }
     }
@@ -230,7 +287,7 @@ pub fn encode_null_header(
         out.resize(base + nbytes, 0);
         let dst = &mut out[base..];
         for i in 0..num_rows {
-            if bm.is_set(start + i) {
+            if is_valid(i) {
                 dst[i >> 3] |= 1u8 << (i & 7);
             }
         }
@@ -238,97 +295,40 @@ pub fn encode_null_header(
     null_count
 }
 
-pub fn bitmap_from_le_bytes(src: &[u8], num_rows: usize) -> Bitmap {
-    let nwords = num_rows.div_ceil(64);
-    let mut words = MutableBuffer::<u64>::with_capacity(nwords);
-    words.resize(nwords, 0);
-    let full = src.len() / 8;
-    for (dst, chunk) in words[..full.min(nwords)]
-        .iter_mut()
-        .zip(src.as_chunks::<8>().0.iter())
-    {
-        *dst = u64::from_le_bytes(*chunk);
-    }
-    if full < nwords && full * 8 < src.len() {
-        let mut last = 0u64;
-        for (k, &b) in src[full * 8..].iter().enumerate() {
-            last |= u64::from(b) << (k * 8);
-        }
-        words[full] = last;
-    }
-    // Mask any trailing bits past num_rows in the final word.
-    let rem = num_rows & 63;
-    if rem != 0 && nwords > 0 {
-        words[nwords - 1] &= (1u64 << rem) - 1;
-    }
-    Bitmap::from_raw_words(words.freeze(), num_rows)
-}
-
-pub fn decode_null_header(
+pub fn decode_null_header_raw(
     raw: &[u8],
     num_rows: usize,
-) -> Result<(Option<Bitmap>, usize, bool), IoError> {
+) -> Result<(NullHeaderRaw<'_>, usize), IoError> {
     if raw.is_empty() {
         exn::bail!(IoError::data_corruption("Empty Goose page"));
     }
     match raw[0] {
-        0 => Ok((None, 1, false)),
-        1 => Ok((Some(Bitmap::new_all_unset(num_rows)), 1, true)),
+        0 => Ok((NullHeaderRaw::AllValid, 1)),
+        1 => Ok((NullHeaderRaw::AllNull, 1)),
         2 => {
             let nbytes = num_rows.div_ceil(8);
             let end = 1usize
                 .checked_add(nbytes)
                 .filter(|&e| e <= raw.len())
                 .ok_or_else(|| IoError::data_corruption("Truncated Goose null bitmap"))?;
-            let bm = bitmap_from_le_bytes(&raw[1..end], num_rows);
-            Ok((Some(bm), end, false))
+            Ok((NullHeaderRaw::Bitmap(&raw[1..end]), end))
         }
         _ => exn::bail!(IoError::data_corruption("Invalid Goose null header mode")),
     }
 }
 
-/// Decodes the page null header for ONLY the rows named in `active_rows`, returning
-/// `(dense_nulls, body_start, all_selected_null)`.
-pub fn decode_null_header_selected(
+pub fn decode_null_header_mask(
     raw: &[u8],
     num_rows: usize,
-    active_rows: &[u32],
-) -> Result<(Option<Bitmap>, usize, bool), IoError> {
-    if raw.is_empty() {
-        exn::bail!(IoError::data_corruption("Empty Goose page"));
-    }
-    match raw[0] {
-        0 => Ok((None, 1, false)),
-        1 => Ok((Some(Bitmap::new_all_unset(active_rows.len())), 1, true)),
-        2 => {
-            let nbytes = num_rows.div_ceil(8);
-            let end = 1usize
-                .checked_add(nbytes)
-                .filter(|&e| e <= raw.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose null bitmap"))?;
-            let bm_bytes = &raw[1..end];
-            let mut out = MutableBitmap::with_capacity(active_rows.len());
-            let mut any_null = false;
-            let mut any_valid = false;
-            for &r in active_rows {
-                let idx = r as usize;
-                let valid = (bm_bytes[idx >> 3] & (1u8 << (idx & 7))) != 0;
-                out.push(valid);
-                if valid {
-                    any_valid = true;
-                } else {
-                    any_null = true;
-                }
-            }
-            if !any_null {
-                Ok((None, end, false))
-            } else if !any_valid {
-                Ok((Some(out.freeze()), end, true))
-            } else {
-                Ok((Some(out.freeze()), end, false))
-            }
-        }
-        _ => exn::bail!(IoError::data_corruption("Invalid Goose null header mode")),
+) -> Result<(Option<ValidityMask>, usize, bool), IoError> {
+    match decode_null_header_raw(raw, num_rows)? {
+        (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
+        (NullHeaderRaw::AllNull, end) => Ok((Some(ValidityMask::all_unset(num_rows)), end, true)),
+        (NullHeaderRaw::Bitmap(bytes), end) => Ok((
+            Some(ValidityMask::from_le_bytes(bytes, num_rows)),
+            end,
+            false,
+        )),
     }
 }
 

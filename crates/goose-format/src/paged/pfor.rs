@@ -35,7 +35,6 @@
 //! same width.
 
 use exn::Result;
-use goose_vector::Bitmap;
 
 use crate::IoError;
 use crate::paged::bitpack::bit_width_u64;
@@ -100,8 +99,8 @@ fn choose_bit_width(hist: &[usize; 65], n: usize) -> (u8, usize) {
 }
 
 /// Appends the PFOR body of `vals` (rows `start..start + vals.len()` of `nulls`).
-pub fn encode_pfor_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
-    let valid = |i: usize| nulls.is_none_or(|b| b.is_set(start + i));
+pub fn encode_pfor_body(vals: &[i64], is_valid: impl Fn(usize) -> bool, out: &mut Vec<u8>) {
+    let valid = is_valid;
     let base = vals
         .iter()
         .enumerate()

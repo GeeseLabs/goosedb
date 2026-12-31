@@ -23,16 +23,16 @@
 
 use bytes::Bytes;
 use exn::Result;
-use goose_vector::Bitmap;
 
 use crate::IoError;
 use crate::paged::PageCodec;
 use crate::paged::bitpack::PageDecompressor;
 use crate::paged::bitpack::StripeDecomp;
+use crate::paged::bitpack::ValidityMask;
 use crate::paged::bitpack::bit_width_u64;
 use crate::paged::bitpack::compress_page;
-use crate::paged::bitpack::decode_null_header;
-use crate::paged::bitpack::encode_null_header;
+use crate::paged::bitpack::decode_null_header_mask;
+use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::unpack_u64_lanes;
 
@@ -140,7 +140,7 @@ struct OffsetsPageDirEntry {
 
 /// Encodes per-page validity, byte lengths, and optional UTF-8 char-length deltas for one
 /// non-dictionary variable-width column chunk into a `GOF1` physical block.
-pub(crate) struct OffsetsBlockBuilder {
+pub struct OffsetsBlockBuilder {
     is_utf8: bool,
     preferred_codec: PageCodec,
     zstd_level: i32,
@@ -150,7 +150,7 @@ pub(crate) struct OffsetsBlockBuilder {
 }
 
 impl OffsetsBlockBuilder {
-    pub(crate) fn new(
+    pub fn new(
         is_utf8: bool,
         page_count_hint: usize,
         preferred_codec: PageCodec,
@@ -191,17 +191,17 @@ impl OffsetsBlockBuilder {
         Ok(())
     }
 
-    pub(crate) fn push_all_null(&mut self) -> Result<(), IoError> {
+    pub fn push_all_null(&mut self) -> Result<(), IoError> {
         self.scratch.clear();
         self.scratch.push(PAGE_KIND_ALL_NULL);
         self.push_raw_record()
     }
 
-    pub(crate) fn push_constant(
+    pub fn push_constant(
         &mut self,
         num_rows: usize,
-        nulls: Option<&Bitmap>,
-        start: usize,
+        has_nulls: bool,
+        is_valid: impl Fn(usize) -> bool,
         value: &[u8],
     ) -> Result<(), IoError> {
         let byte_len = u32::try_from(value.len())
@@ -217,7 +217,7 @@ impl OffsetsBlockBuilder {
         }
         self.scratch.clear();
         self.scratch.push(flags);
-        let _ = encode_null_header(num_rows, nulls, start, &mut self.scratch);
+        let _ = encode_null_header_with(num_rows, has_nulls, is_valid, &mut self.scratch);
         self.scratch.extend_from_slice(&byte_len.to_le_bytes());
         if has_delta {
             let delta = utf8_continuation_bytes(value);
@@ -226,18 +226,18 @@ impl OffsetsBlockBuilder {
         self.push_raw_record()
     }
 
-    pub(crate) fn push_variable<'a>(
+    pub fn push_variable<'a>(
         &mut self,
         num_rows: usize,
-        nulls: Option<&Bitmap>,
-        start: usize,
+        has_nulls: bool,
+        is_valid: impl Fn(usize) -> bool,
         get_row: impl Fn(usize) -> &'a [u8],
     ) -> Result<(), IoError> {
         let mut byte_lens = Vec::with_capacity(num_rows);
         let mut all_ascii = true;
         for i in 0..num_rows {
-            if nulls.is_none_or(|b| b.is_set(start + i)) {
-                let s = get_row(start + i);
+            if !has_nulls || is_valid(i) {
+                let s = get_row(i);
                 let l = u32::try_from(s.len())
                     .map_err(|_| IoError::overflow("Goose string length exceeds u32"))?;
                 byte_lens.push(l);
@@ -259,13 +259,13 @@ impl OffsetsBlockBuilder {
         }
         self.scratch.clear();
         self.scratch.push(flags);
-        let _ = encode_null_header(num_rows, nulls, start, &mut self.scratch);
+        let _ = encode_null_header_with(num_rows, has_nulls, &is_valid, &mut self.scratch);
         encode_for_u32_stream(&byte_lens, &mut self.scratch);
         if has_delta {
             let mut deltas = Vec::with_capacity(num_rows);
             for i in 0..num_rows {
-                if nulls.is_none_or(|b| b.is_set(start + i)) {
-                    deltas.push(utf8_continuation_bytes(get_row(start + i)));
+                if !has_nulls || is_valid(i) {
+                    deltas.push(utf8_continuation_bytes(get_row(i)));
                 } else {
                     deltas.push(0);
                 }
@@ -275,7 +275,7 @@ impl OffsetsBlockBuilder {
         self.push_raw_record()
     }
 
-    pub(crate) fn finish(self) -> Result<Vec<u8>, IoError> {
+    pub fn finish(self) -> Result<Vec<u8>, IoError> {
         let page_count = u32::try_from(self.entries.len())
             .map_err(|_| IoError::overflow("Goose offsets page count exceeds u32"))?;
         let dir_bytes = self.entries.len().saturating_mul(OFFSETS_DIR_ENTRY_BYTES);
@@ -444,12 +444,13 @@ impl OffsetsBlock {
                     is_utf8: self.is_utf8,
                     is_ascii: true,
                     all_null: true,
-                    nulls: Some(Bitmap::new_all_unset(num_rows)),
+                    nulls: Some(ValidityMask::all_unset(num_rows)),
                     kind: OffsetsPageKind::AllNull,
                 })
             }
             PAGE_KIND_CONSTANT => {
-                let (mut nulls, body_start, mut all_null) = decode_null_header(rest, num_rows)?;
+                let (mut nulls, body_start, mut all_null) =
+                    decode_null_header_mask(rest, num_rows)?;
                 let observed_nulls = match &nulls {
                     None => 0,
                     Some(bm) => num_rows - bm.count_ones(),
@@ -495,7 +496,8 @@ impl OffsetsBlock {
                 })
             }
             PAGE_KIND_VARIABLE => {
-                let (mut nulls, body_start, mut all_null) = decode_null_header(rest, num_rows)?;
+                let (mut nulls, body_start, mut all_null) =
+                    decode_null_header_mask(rest, num_rows)?;
                 let observed_nulls = match &nulls {
                     None => 0,
                     Some(bm) => num_rows - bm.count_ones(),
@@ -587,6 +589,6 @@ pub struct DecodedPageOffsets {
     pub is_utf8: bool,
     pub is_ascii: bool,
     pub all_null: bool,
-    pub nulls: Option<Bitmap>,
+    pub nulls: Option<ValidityMask>,
     pub kind: OffsetsPageKind,
 }

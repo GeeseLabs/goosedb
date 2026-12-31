@@ -29,25 +29,25 @@ mod tests {
     use goose_format::test_utils::CodecChoice;
     use goose_format::test_utils::DEFAULT_ZSTD_LEVEL;
     use goose_format::test_utils::EncodingChoice;
-    use goose_format::test_utils::PagedColumnWriteResult;
-    use goose_format::test_utils::WriteColOpts;
     use goose_format::test_utils::compress_page;
     use goose_format::test_utils::dict_pays_off;
     use goose_format::test_utils::dict_prefix_too_distinct;
     use goose_format::test_utils::encode_dict_sidecar;
-    use goose_format::test_utils::encode_plain_page;
     use goose_format::test_utils::sample_page_ranges;
     use goose_format::test_utils::spread_sample_too_distinct;
-    use goose_format::test_utils::write_bytes_column;
     use goose_function::predicate::EarlyPredicate;
     use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
     use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
     use goose_io::test_utils::goose_db::codec::PagePredicates;
+    use goose_io::test_utils::goose_db::codec::PagedColumnWriteResult;
     use goose_io::test_utils::goose_db::codec::SharedDict;
+    use goose_io::test_utils::goose_db::codec::WriteColOpts;
     use goose_io::test_utils::goose_db::codec::decode_dict_vector;
     use goose_io::test_utils::goose_db::codec::decode_page;
+    use goose_io::test_utils::goose_db::codec::encode_plain_page;
     use goose_io::test_utils::goose_db::codec::eval_page_predicates;
     use goose_io::test_utils::goose_db::codec::precompute_dict_pred_mask;
+    use goose_io::test_utils::goose_db::codec::write_bytes_column;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;
@@ -342,12 +342,12 @@ mod tests {
         assert!(!spread_sample_too_distinct(
             ROWS,
             &|i| mid[i].as_bytes(),
-            None
+            |_| true,
         ));
         assert!(spread_sample_too_distinct(
             ROWS,
             &|i| unique[i].as_bytes(),
-            None
+            |_| true,
         ));
 
         let written = write_utf8(&mid, PAGE_ROWS);

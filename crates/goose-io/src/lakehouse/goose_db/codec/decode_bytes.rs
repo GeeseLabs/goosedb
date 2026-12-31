@@ -16,11 +16,9 @@ use std::sync::Arc;
 
 use exn::Result;
 use goose_format::paged::DICT_ENTRIES_ZSTD;
-use goose_format::paged::IntLikeKind;
 use goose_format::paged::MAX_DICT_CARD;
 use goose_format::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
 use goose_format::paged::MAX_ZSTD_WINDOW_LOG;
-use goose_format::paged::decode_null_header;
 use goose_format::paged::low_bits_mask;
 use goose_format::paged::read_packed_bits;
 use goose_format::paged::unpack_bits_with;
@@ -46,7 +44,9 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::bitpack::decode_null_header;
 use crate::goose_db::codec::decode::PageDecodeScratch;
+use crate::goose_db::codec::int_like::IntLikeKind;
 
 fn read_dict_entries(
     body: &[u8],

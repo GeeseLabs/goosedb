@@ -33,8 +33,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use exn::Result;
 use goose_ir::Schema;
-use goose_vector::RowVector;
-use goose_vector::eval_memory::ReadBudget;
 use rkyv::rancor::Error;
 use rkyv::util::AlignedVec;
 
@@ -63,7 +61,6 @@ use crate::paged::write_block_span;
 use crate::schema::GooseSchema;
 use crate::stripe::BlockSpan;
 use crate::stripe::StripeMeta;
-use crate::stripe::StripeWriter;
 
 /// Format version for pure self-describing single-table `.goose` files.
 pub const FILE_VERSION: u16 = 1;
@@ -521,7 +518,18 @@ impl GooseFileView {
     pub fn open_from_tail(
         file_len: u64,
         tail: &[u8],
+        read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+    ) -> Result<Self, IoError> {
+        Self::open_from_tail_with_reserve(file_len, tail, read_range, |_| Ok(()))
+    }
+
+    /// Opens and validates a `.goose` file from its trailing bytes while invoking `reserve`
+    /// with the simultaneous compressed + decompressed footer byte budget before allocating.
+    pub fn open_from_tail_with_reserve<G>(
+        file_len: u64,
+        tail: &[u8],
         mut read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+        reserve: impl FnOnce(usize) -> Result<G, IoError>,
     ) -> Result<Self, IoError> {
         let trailer = FileTrailer::decode(tail, file_len)?;
         let comp_len = trailer.footer_comp_len as usize;
@@ -540,7 +548,7 @@ impl GooseFileView {
         } else {
             0
         };
-        let _footer = ReadBudget::current().reserve(fetched_len + uncomp_len, "Goose footer")?;
+        let _footer = reserve(fetched_len + uncomp_len)?;
         let fetched: Bytes;
         let payload: &[u8] = if trailer.footer_offset >= tail_start {
             let rel = (trailer.footer_offset - tail_start) as usize;
@@ -897,7 +905,7 @@ fn compute_page_index_region(
     (lo < hi).then_some((lo, hi))
 }
 
-/// Receipt returned when [`GooseFileWriter::finish`] completes a single-table `.goose` file.
+/// Receipt returned when `GooseContainerWriter::finish` completes a single-table `.goose` file.
 #[derive(Clone, Debug)]
 pub struct GooseFileWriteReceipt {
     pub schema: GooseSchema,
@@ -910,9 +918,27 @@ pub struct GooseFileWriteReceipt {
 
 /// The stripe encoder only queries the current position. Keep that offset for
 /// append-only outputs, including short writes from multipart uploads.
-struct CountingWriter<W> {
+pub struct CountingWriter<W> {
     inner: W,
     offset: u64,
+}
+
+impl<W> CountingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, offset: 0 }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn inner(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
 }
 
 impl<W: Write> Write for CountingWriter<W> {
@@ -936,27 +962,20 @@ impl<W> Seek for CountingWriter<W> {
     }
 }
 
-/// Pure sequential streaming writer for an immutable single-table `.goose` file.
+/// Pure sequential container writer for an immutable single-table `.goose` file.
 ///
-/// Writes the 12-byte [`FileHeader`] at offset 0 on creation, streams immutable stripes without
-/// ever seeking back to offset 0, and terminates with a single `GooseFileFooter` + 56-byte
-/// [`FileTrailer`].
-pub struct GooseFileWriter<W> {
+/// Writes the 12-byte [`FileHeader`] at offset 0 on creation, tracks sequentially written stripes
+/// and their deferred `PGI1` page indexes without seeking back to offset 0, flushes all `PGI1`
+/// indexes contiguously right before the footer, and seals the file with `FooterEnvelope::V1`
+/// plus the 56-byte [`FileTrailer`].
+pub struct GooseContainerWriter<W> {
     out: CountingWriter<W>,
-    ir_schema: Schema,
     table: OwnedTableEntry,
-    stripes: StripeWriter,
 }
 
-impl<W> GooseFileWriter<W> {
-    pub fn pending_bytes(&self) -> usize {
-        self.stripes.pending_bytes()
-    }
-
-    pub fn estimated_bytes_written(&self) -> u64 {
-        self.out
-            .offset
-            .saturating_add(self.stripes.pending_bytes() as u64)
+impl<W> GooseContainerWriter<W> {
+    pub fn bytes_written(&self) -> u64 {
+        self.out.offset
     }
 
     pub fn stripe_count(&self) -> usize {
@@ -971,15 +990,20 @@ impl<W> GooseFileWriter<W> {
         &self.out.inner
     }
 
-    /// Sets the maximum number of threads this writer may draw from the shared stripe-encoder
-    /// budget when flushing multi-column stripes (`>= 4,096` rows).
-    pub fn with_parallelism(mut self, parallelism: usize) -> Self {
-        self.stripes.set_parallelism(parallelism);
+    pub fn parts_mut(&mut self) -> (&mut CountingWriter<W>, &mut OwnedTableEntry) {
+        (&mut self.out, &mut self.table)
+    }
+
+    pub fn with_assigned_schema(mut self, schema: GooseSchema) -> Self {
+        self.table.schema = schema;
+        self.table
+            .metadata
+            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
         self
     }
 }
 
-impl<W: Seek + Write> GooseFileWriter<W> {
+impl<W: Seek + Write> GooseContainerWriter<W> {
     pub fn new(
         mut out: W,
         schema: &Schema,
@@ -999,7 +1023,7 @@ impl<W: Seek + Write> GooseFileWriter<W> {
     }
 }
 
-impl<W: Write> GooseFileWriter<W> {
+impl<W: Write> GooseContainerWriter<W> {
     /// Start a fresh stream. The first byte written must be byte zero of the object.
     pub fn new_stream(
         out: W,
@@ -1008,46 +1032,29 @@ impl<W: Write> GooseFileWriter<W> {
         sort_keys: Vec<SortKey>,
         metadata: BTreeMap<String, String>,
     ) -> Result<Self, IoError> {
-        let mut out = CountingWriter {
-            inner: out,
-            offset: 0,
-        };
-        let stripe_opts = options.prepare(schema)?;
+        let mut out = CountingWriter::new(out);
         let header = FileHeader::v1().encode();
         out.write_all(&header).map_err(io_error)?;
         let mut table = OwnedTableEntry::new(schema, options);
         table.sort_keys = sort_keys;
         table.metadata = metadata;
-        Ok(Self {
-            out,
-            ir_schema: schema.clone(),
-            table,
-            stripes: StripeWriter::new(schema, stripe_opts),
-        })
+        Ok(Self { out, table })
     }
 
-    pub fn with_assigned_field_ids(mut self, field_ids: &[i32]) -> Result<Self, IoError> {
-        self.table.schema = GooseSchema::from_ir_with_field_ids(&self.ir_schema, field_ids)?;
-        self.table
-            .metadata
-            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
-        Ok(self)
+    /// Appends a pre-encoded stripe, its per-column HLL sketches, and deferred `PGI1` page indexes.
+    pub fn push_stripe(
+        &mut self,
+        meta: StripeMeta,
+        hlls: &[Option<crate::schema::TableHll>],
+        page_indexes: Vec<Bytes>,
+    ) -> Result<(), IoError> {
+        self.table.push_stripe(meta, hlls, page_indexes)
     }
 
-    pub fn flush_stripe(&mut self) -> Result<(), IoError> {
-        self.stripes.flush_to_table(&mut self.out, &mut self.table)
-    }
-
-    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
-        self.stripes
-            .push_to_table(&mut self.out, &mut self.table, batch)
-    }
-
+    /// Flushes contiguous trailing `PGI1` page indexes, writes
+    /// `FooterEnvelope::V1(GooseFileFooter)` and the 56-byte [`FileTrailer`], and returns the
+    /// inner writer and write receipt.
     pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), IoError> {
-        self.stripes
-            .flush_to_table(&mut self.out, &mut self.table)?;
-        // Flush all chunks' `PGI1` page indexes contiguously right before the footer in
-        // column-major order so a single tail read or one contiguous Range GET hits them all.
         let num_cols = self.table.schema.fields.len();
         let num_stripes = self.table.stripes.len();
         for col_idx in 0..num_cols {

@@ -43,13 +43,13 @@ const BASE_ZSTD_DICT_TRAINING_BYTES: usize = 128 << 10;
 /// it. The capacity is an eighth of a page, from `MIN_TRAINED_ZSTD_DICT_BYTES` to
 /// `MAX_TRAINED_ZSTD_DICT_BYTES`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ZstdDictBudget {
-    pub(crate) capacity: usize,
-    pub(crate) training_bytes: usize,
+pub struct ZstdDictBudget {
+    pub capacity: usize,
+    pub training_bytes: usize,
 }
 
 impl ZstdDictBudget {
-    pub(crate) fn for_page_bytes(avg_page_bytes: usize) -> Self {
+    pub fn for_page_bytes(avg_page_bytes: usize) -> Self {
         let capacity =
             (avg_page_bytes / 8).clamp(MIN_TRAINED_ZSTD_DICT_BYTES, MAX_TRAINED_ZSTD_DICT_BYTES);
         Self {
@@ -62,7 +62,7 @@ impl ZstdDictBudget {
 /// Trains a Zstd dictionary of at most `budget.capacity` bytes from row samples, each row being
 /// one training sample, stopping at `budget.training_bytes`. Returns `None` when the rows hold
 /// fewer than `MIN_ZSTD_DICT_TRAINING_BYTES` or training finds no useful content.
-pub(crate) fn train_zstd_dict<'a>(
+pub fn train_zstd_dict<'a>(
     rows: impl IntoIterator<Item = &'a [u8]>,
     budget: ZstdDictBudget,
 ) -> Option<Vec<u8>> {
@@ -87,18 +87,18 @@ pub(crate) fn train_zstd_dict<'a>(
 }
 
 /// Compresses the pages of one column chunk against a trained dictionary, reusing one context.
-pub(crate) struct ZstdDictPageCompressor {
+pub struct ZstdDictPageCompressor {
     inner: zstd::bulk::Compressor<'static>,
 }
 
 impl ZstdDictPageCompressor {
-    pub(crate) fn new(level: i32, dictionary: &[u8]) -> Result<Self, IoError> {
+    pub fn new(level: i32, dictionary: &[u8]) -> Result<Self, IoError> {
         let inner = zstd::bulk::Compressor::with_dictionary(level, dictionary)
             .map_err(|e| IoError::internal(format!("Failed to init Zstd dict compressor: {e}")))?;
         Ok(Self { inner })
     }
 
-    pub(crate) fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, IoError> {
+    pub fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, IoError> {
         self.inner
             .compress(raw)
             .map_err(|e| IoError::internal(format!("Failed to compress ZstdDict page: {e}")).into())
@@ -106,7 +106,7 @@ impl ZstdDictPageCompressor {
 
     /// Appends `payload.raw` as one `ZstdDict` page, or uncompressed when compression does not
     /// shrink it.
-    pub(crate) fn push_page(
+    pub fn push_page(
         &mut self,
         sink: &mut PageSink,
         out: &mut impl Write,

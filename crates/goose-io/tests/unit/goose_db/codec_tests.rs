@@ -21,4 +21,6 @@ mod pfor;
 mod pruning;
 mod roundtrip_hardening;
 mod skip_index;
+mod stripe;
 mod variant_shredded;
+mod zone_maps;

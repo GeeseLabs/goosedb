@@ -13,13 +13,85 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::test_utils::decode_alp_f32_selected;
-    use goose_format::test_utils::decode_alp_f32_to_buffer;
-    use goose_format::test_utils::decode_alp_f64_selected;
-    use goose_format::test_utils::decode_alp_f64_to_buffer;
-    use goose_format::test_utils::try_encode_alp_f32_body;
-    use goose_format::test_utils::try_encode_alp_f64_body;
-    use goose_vector::Bitmap;
+    use goose_format::IoError;
+    use goose_format::test_utils::decode_alp_f32_into;
+    use goose_format::test_utils::decode_alp_f32_selected_into;
+    use goose_format::test_utils::decode_alp_f64_into;
+    use goose_format::test_utils::decode_alp_f64_selected_into;
+    use goose_format::test_utils::try_encode_alp_f32_body as raw_try_encode_alp_f32_body;
+    use goose_format::test_utils::try_encode_alp_f64_body as raw_try_encode_alp_f64_body;
+
+    struct Bitmap(Vec<bool>);
+
+    impl Bitmap {
+        fn from_bools(bools: &[bool]) -> Self {
+            Self(bools.to_vec())
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn is_set(&self, i: usize) -> bool {
+            self.0[i]
+        }
+    }
+
+    fn try_encode_alp_f64_body(
+        vals: &[f64],
+        nulls: Option<&Bitmap>,
+        start: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if nulls.is_some_and(|b| start.checked_add(vals.len()).is_none_or(|e| b.len() < e)) {
+            return false;
+        }
+        raw_try_encode_alp_f64_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out)
+    }
+
+    fn try_encode_alp_f32_body(
+        vals: &[f32],
+        nulls: Option<&Bitmap>,
+        start: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if nulls.is_some_and(|b| start.checked_add(vals.len()).is_none_or(|e| b.len() < e)) {
+            return false;
+        }
+        raw_try_encode_alp_f32_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out)
+    }
+
+    fn decode_alp_f64_to_buffer(body: &[u8], num_rows: usize) -> exn::Result<Vec<f64>, IoError> {
+        let mut out = vec![0.0; num_rows];
+        decode_alp_f64_into(body, &mut out)?;
+        Ok(out)
+    }
+
+    fn decode_alp_f32_to_buffer(body: &[u8], num_rows: usize) -> exn::Result<Vec<f32>, IoError> {
+        let mut out = vec![0.0; num_rows];
+        decode_alp_f32_into(body, &mut out)?;
+        Ok(out)
+    }
+
+    fn decode_alp_f64_selected(
+        body: &[u8],
+        num_rows: usize,
+        active_rows: &[u32],
+    ) -> exn::Result<Vec<f64>, IoError> {
+        let mut out = vec![0.0; active_rows.len()];
+        decode_alp_f64_selected_into(body, num_rows, active_rows, &mut out)?;
+        Ok(out)
+    }
+
+    fn decode_alp_f32_selected(
+        body: &[u8],
+        num_rows: usize,
+        active_rows: &[u32],
+    ) -> exn::Result<Vec<f32>, IoError> {
+        let mut out = vec![0.0; active_rows.len()];
+        decode_alp_f32_selected_into(body, num_rows, active_rows, &mut out)?;
+        Ok(out)
+    }
 
     const LANES: usize = 16;
     const LANE_ROW_BYTES: usize = LANES * 8;

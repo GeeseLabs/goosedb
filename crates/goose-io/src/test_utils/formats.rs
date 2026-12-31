@@ -66,6 +66,8 @@ pub mod goose_db {
     pub use crate::goose_db::write::GooseFragment;
 
     pub mod codec {
+        pub use crate::goose_db::codec::bitpack::encode_null_header;
+        pub use crate::goose_db::codec::bitpack::encode_pfor_body;
         pub use crate::goose_db::codec::catalog::ColumnViewStatsExt;
         pub use crate::goose_db::codec::catalog::summarize_columns;
         pub use crate::goose_db::codec::decode::ColumnDecodeContext;
@@ -83,6 +85,13 @@ pub mod goose_db {
         pub use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
         pub use crate::goose_db::codec::decode_bytes::decode_dict_vector;
         pub use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
+        pub use crate::goose_db::codec::encode::PagedColumnWriteResult;
+        pub use crate::goose_db::codec::encode::WriteColOpts;
+        pub use crate::goose_db::codec::encode::write_paged_column_with_pgi as write_paged_column;
+        pub use crate::goose_db::codec::encode_bytes::encode_plain_page;
+        pub use crate::goose_db::codec::encode_bytes::write_bytes_column_with_pgi as write_bytes_column;
+        pub use crate::goose_db::codec::encode_scalar::write_u64_column_with_pgi as write_u64_column;
+        pub use crate::goose_db::codec::file::GooseFileWriter;
         pub use crate::goose_db::codec::fsst::FsstPageRef;
         pub use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
         pub use crate::goose_db::codec::fsst::decode_utf8_fsst_to_vector;
@@ -90,6 +99,7 @@ pub mod goose_db {
         pub use crate::goose_db::codec::fsst::eval_fsst_like_page;
         pub use crate::goose_db::codec::fsst::eval_fsst_prefix_page;
         pub use crate::goose_db::codec::fsst::literal_like_prefix;
+        pub use crate::goose_db::codec::int_like::IntLikeKind;
         pub use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
         pub use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
         pub use crate::goose_db::codec::pfor::decode_pfor_selected;
@@ -99,7 +109,13 @@ pub mod goose_db {
         pub use crate::goose_db::codec::pruning::page_pruned_by_predicates;
         pub use crate::goose_db::codec::skip_index::bloom_can_prune;
         pub use crate::goose_db::codec::skip_index::bloom_excludes;
+        pub use crate::goose_db::codec::skip_index::build_flat_bloom;
+        pub use crate::goose_db::codec::skip_index::build_page_dict_masks;
         pub use crate::goose_db::codec::skip_index::predicates_reject_nulls;
+        pub use crate::goose_db::codec::stripe::EncodeThreads;
+        pub use crate::goose_db::codec::stripe::column_type_compatible;
+        pub use crate::goose_db::codec::stripe::write_stripe_with_pgi as write_stripe;
+        pub use crate::goose_db::codec::stripe::write_stripe_with_threads_and_pgi as write_stripe_with_threads;
     }
 
     pub trait GooseFileTestExt {
