@@ -473,7 +473,7 @@ pub(crate) fn finalize_aggregate(
         for outcome in outcomes {
             match outcome {
                 AggregateOutcome::Evicted => debug_assert!(spilled().is_some()),
-                AggregateOutcome::Ordinary(st, res) => pairs.push((*st, res)),
+                AggregateOutcome::Ordinary(st, res) => pairs.push((st, res)),
                 AggregateOutcome::Primitive(mut mode, mut source) => {
                     check()?;
                     if !mode.has_groups() {
@@ -522,7 +522,7 @@ pub(crate) fn finalize_aggregate(
     let t0_ns = plan.host.monotonic_ns();
     let driver_count = outcomes.len();
     let drivers = outcomes.into_iter().filter_map(|outcome| match outcome {
-        AggregateOutcome::Primitive(mode, charge) => Some((*mode, charge)),
+        AggregateOutcome::Primitive(mode, charge) => Some((mode, charge)),
         AggregateOutcome::Evicted | AggregateOutcome::Ordinary(..) => None,
     });
     let mut out_batches: Vec<RowVector> = Vec::new();

@@ -566,7 +566,7 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
 }
 
 pub(crate) struct PrimitiveDriverInner {
-    pub mode: Box<PrimitiveMode>,
+    pub mode: PrimitiveMode,
     regs: TileRegisterFile,
     register_charge: MemoryReservation,
 }
@@ -637,7 +637,7 @@ impl PrimitiveDriverInner {
             },
         };
         Self {
-            mode: Box::new(mode),
+            mode,
             regs: TileRegisterFile::for_program(program),
             register_charge,
         }
@@ -645,7 +645,7 @@ impl PrimitiveDriverInner {
 
     /// Migration and finalization read only the accumulated state. Drop the
     /// register file and its reservation before admitting any merge buffers.
-    pub(crate) fn into_mode(self) -> Box<PrimitiveMode> {
+    pub(crate) fn into_mode(self) -> PrimitiveMode {
         self.mode
     }
 
@@ -832,7 +832,7 @@ impl AggregateDriver {
                     self.reservation
                         .try_resize(plan.grouped_bytes(bytes, groups))
                 };
-                let result = match (&plan.grouping, inner.mode.as_mut()) {
+                let result = match (&plan.grouping, &mut inner.mode) {
                     (None, PrimitiveMode::Global { accs, has_rows }) => {
                         *has_rows = true;
                         global_reduce(accs, &plan.agg_arg_regs, &inner.regs, active, tile_len);

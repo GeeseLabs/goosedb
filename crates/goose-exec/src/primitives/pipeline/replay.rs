@@ -117,7 +117,7 @@ impl PackedPartition<'_> {
             let valid_mask = replay.keys.validity(regs, outcome.active_mask);
             let gids = &mut groups[..len];
             let admit = |bytes, capacity| charge.try_resize(plan.grouped_bytes(bytes, capacity));
-            let accs = match self.inner.mode.as_mut() {
+            let accs = match &mut self.inner.mode {
                 PrimitiveMode::Grouped64 { table, accs } => {
                     probe_groups(
                         table,
@@ -171,7 +171,7 @@ impl PackedPartition<'_> {
     ) -> exn::Result<(), ExecError> {
         let plan = self.replay.plan;
         let output = GroupedOutput::Final(self.replay.exec, batch_size);
-        match *self.inner.into_mode() {
+        match self.inner.into_mode() {
             PrimitiveMode::Grouped64 { table, accs } => {
                 emit_grouped_chunks(&table, &accs, plan, output, check, emit)
             }

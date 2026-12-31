@@ -38,7 +38,7 @@ use crate::spill_arbiter::SpillWork;
 
 /// Exactly one representation owns the groups between ingestion and finish.
 pub(crate) enum DriverStateKind {
-    Ordinary(Box<DriverAggState>),
+    Ordinary(DriverAggState),
     Primitive(PrimitiveDriverInner),
     /// All committed groups are on disk. Readmit a table on the next input.
     Evicted,
@@ -56,8 +56,8 @@ impl DriverStateKind {
 }
 
 pub enum AggregateOutcome {
-    Ordinary(Box<DriverAggState>, MemoryReservation),
-    Primitive(Box<PrimitiveMode>, MemoryReservation),
+    Ordinary(DriverAggState, MemoryReservation),
+    Primitive(PrimitiveMode, MemoryReservation),
     Evicted,
 }
 
@@ -66,7 +66,7 @@ impl AggregateOutcome {
         let Self::Ordinary(state, charge) = self else {
             unreachable!("ordinary aggregation cannot produce packed groups")
         };
-        (*state, charge)
+        (state, charge)
     }
 }
 
@@ -85,7 +85,7 @@ impl AggregateDriver {
         pool: Option<Arc<MemoryPool>>,
     ) -> Self {
         Self {
-            state: DriverStateKind::Ordinary(Box::new(exec.new_driver_state())),
+            state: DriverStateKind::Ordinary(exec.new_driver_state()),
             reservation: MemoryReservation::new(pool, "HashAggExec"),
             exec,
             lanes: None,
