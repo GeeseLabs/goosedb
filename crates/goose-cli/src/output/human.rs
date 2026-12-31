@@ -25,6 +25,7 @@ use unicode_width::UnicodeWidthChar as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::cli::OutputFormat;
+use crate::output::Placement;
 use crate::output::RenderOptions;
 use crate::output::cell::Cell;
 use crate::output::cell::OutputColumn;
@@ -390,7 +391,7 @@ fn render_expanded(
     columns: &[OutputColumn],
     result: &HumanRows<'_>,
     options: &RenderOptions,
-    wall_ms: Option<f64>,
+    timing: Option<(f64, &Placement)>,
     auto_triggered: bool,
 ) -> io::Result<()> {
     let limit = terminal_width(options).min(if options.max_width == 0 && !options.terminal {
@@ -520,8 +521,8 @@ fn render_expanded(
     if auto_triggered {
         write!(out, " · expanded (auto)")?;
     }
-    if let Some(ms) = wall_ms {
-        write!(out, " · {ms:.2} ms")?;
+    if let Some((ms, placement)) = timing {
+        write!(out, " · {ms:.2} ms · {placement}")?;
     }
     writeln!(out, "{reset}")
 }
@@ -531,7 +532,7 @@ pub fn render_human(
     columns: &[OutputColumn],
     result: &HumanRows<'_>,
     options: &RenderOptions,
-    wall_ms: Option<f64>,
+    timing: Option<(f64, &Placement)>,
 ) -> io::Result<()> {
     let format = options.format;
     let is_box = format == OutputFormat::Table && options.terminal && !options.ascii;
@@ -547,7 +548,7 @@ pub fn render_human(
     let null = options.human_null();
     let mut scratch = String::new();
     if options.expanded == crate::config::ExpandedMode::On {
-        return render_expanded(out, columns, result, options, wall_ms, false);
+        return render_expanded(out, columns, result, options, timing, false);
     }
 
     let minimum = if markdown && options.headers { 4 } else { 1 };
@@ -598,7 +599,7 @@ pub fn render_human(
             || headers_clipped
             || (result.shown() > 0 && result.shown() <= 3 && total_desired > limit)
         {
-            return render_expanded(out, columns, result, options, wall_ms, true);
+            return render_expanded(out, columns, result, options, timing, true);
         }
     }
     let ascii = ("+", "+", "+", "-");
@@ -679,8 +680,8 @@ pub fn render_human(
         if shown_columns < count {
             write!(out, " ({shown_columns} shown)")?;
         }
-        if let Some(ms) = wall_ms {
-            write!(out, " · {ms:.2} ms")?;
+        if let Some((ms, placement)) = timing {
+            write!(out, " · {ms:.2} ms · {placement}")?;
         }
         writeln!(out, "{reset}")
     } else if markdown {

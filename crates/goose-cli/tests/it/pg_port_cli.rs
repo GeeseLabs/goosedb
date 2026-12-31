@@ -98,7 +98,7 @@ fn check_shutdown(connected: bool) {
 fn flock_up_reports_its_pg_address() {
     let home = CliFixture::new();
     let flock = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_goose"))
+        let output = crate::common::goose_bin()
             .env("HOME", &home.0)
             .env("GOOSE_FLOCK_DIR", home.0.join("flocks"))
             .args(["flock"])

@@ -16,8 +16,6 @@
 //! - Local zero-catalog SQL piped as compact JSONL with native unescaped nested `Variant` JSON.
 //! - Remote coordinator query streamed as JSONL.
 
-use std::process::Command;
-
 use serde_json::Value;
 
 use crate::common::CliFixture;
@@ -27,7 +25,7 @@ use crate::common::start_server;
 fn cli_pipe_closure_is_success_without_stderr_in_every_output_format() {
     use std::process::Stdio;
     for format in ["table", "json", "jsonl", "csv"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_goose"))
+        let mut child = crate::common::goose_bin()
             .args([
                 "sql",
                 "--format",
@@ -63,14 +61,12 @@ fn cli_local_format_jsonl_and_ndjson_emit_unescaped_variant_json() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_goose");
     let sql = format!(
         "SELECT id, service, meta FROM '{}' ORDER BY id",
         jsonl_input.display()
     );
-
     for fmt in ["jsonl", "ndjson"] {
-        let out = Command::new(bin)
+        let out = crate::common::goose_bin()
             .args([sql.as_str(), "--format", fmt])
             .output()
             .unwrap();
@@ -124,10 +120,9 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_goose");
     let cfg_home = dir.join("cfg_home");
     std::fs::create_dir_all(&cfg_home).unwrap();
-    let mut server = Command::new(bin);
+    let mut server = crate::common::goose_bin();
     server
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &cfg_home);
@@ -137,7 +132,7 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
         "SELECT id, payload FROM '{}' ORDER BY id",
         jsonl_input.display()
     );
-    let submit = Command::new(bin)
+    let submit = crate::common::goose_bin()
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &cfg_home)
         .args(["sql", "--connect", &url, "-c", &sql, "--format", "jsonl"])
@@ -164,7 +159,6 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
 
 #[test]
 fn cli_format_jsonl_disambiguates_duplicate_columns_without_dropping_data() {
-    let bin = env!("CARGO_BIN_EXE_goose");
     let fixture = CliFixture::new();
     let dir = &fixture.0;
 
@@ -186,7 +180,7 @@ fn cli_format_jsonl_disambiguates_duplicate_columns_without_dropping_data() {
     ];
 
     for (sql, expected) in queries {
-        let out = Command::new(bin)
+        let out = crate::common::goose_bin()
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir)
             .args(["sql", "--no-workspace", "--format", "jsonl", "-c", sql])
@@ -207,12 +201,11 @@ fn cli_format_jsonl_disambiguates_duplicate_columns_without_dropping_data() {
 
 #[test]
 fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
-    let bin = env!("CARGO_BIN_EXE_goose");
     let fixture = CliFixture::new();
     let dir = &fixture.0;
 
     // Dropping a nonexistent view with IF EXISTS must succeed cleanly.
-    let missing = Command::new(bin)
+    let missing = crate::common::goose_bin()
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
         .args([
@@ -230,7 +223,7 @@ fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
     );
 
     // Dropping a workspace view with IF EXISTS twice is idempotent.
-    let ws_view = Command::new(bin)
+    let ws_view = crate::common::goose_bin()
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
         .args([
@@ -248,7 +241,7 @@ fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
     );
 
     // Dropping a TEMP VIEW via DROP VIEW IF EXISTS must actually remove it.
-    let temp_view = Command::new(bin)
+    let temp_view = crate::common::goose_bin()
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
         .args([

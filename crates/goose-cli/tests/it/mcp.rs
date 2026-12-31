@@ -23,7 +23,7 @@ use crate::common::pipe;
 use crate::common::start_server;
 
 fn goose(home: &CliFixture) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
+    let mut cmd = crate::common::goose_bin();
     cmd.current_dir(&home.0).env("HOME", &home.0);
     for var in [
         "GOOSE_WORKSPACE",

@@ -144,6 +144,7 @@ pub mod mcp {
 pub mod output {
     pub use crate::output::HumanRows;
     pub use crate::output::OutputColumn;
+    pub use crate::output::Placement;
     pub use crate::output::QueryOutput;
     pub use crate::output::RenderOptions;
     pub use crate::output::clipped;

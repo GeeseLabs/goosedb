@@ -240,7 +240,13 @@ impl Remote {
                     .map(sum_profile_io_bytes)
                     .filter(|&n| n > 0)
             });
+        let placement = crate::output::Placement::Remote {
+            name: self.display_name(),
+            distributed: job.routing_mode == Some(goose_control::RoutingMode::DistributedCluster),
+            workers: job.needed_workers,
+        };
         let mut result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        result.placement = placement;
         result.io_bytes = io_bytes;
         Ok((result, total_job_rows, job_coordinator, stored_sql))
     }

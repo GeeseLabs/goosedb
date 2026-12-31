@@ -375,6 +375,7 @@ fn operator_report_and_empty_svg_always_have_positive_height_and_escaped_xml() {
     );
 
     let ddl_out = QueryOutput {
+        placement: api::output::Placement::Local,
         query_id: "job_ddl_1".to_owned(),
         wall_ms: f64::NAN,
         schema: Schema::new(Vec::new()),
