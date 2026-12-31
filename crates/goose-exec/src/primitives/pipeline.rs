@@ -69,6 +69,7 @@ use crate::primitives::scatter_agg::ingest_tile_grouped_64;
 use crate::primitives::scatter_agg::ingest_tile_grouped_128;
 use crate::primitives::scatter_agg::required_arg_lane_type;
 use crate::primitives::span::HostBatchView;
+use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillWork;
 
@@ -370,6 +371,7 @@ impl PrimitiveMode {
     pub(crate) fn for_each_partial_chunk(
         &self,
         plan: &FusedAggPlan,
+        check: CheckCancelled<'_>,
         mut on_chunk: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         let partial_schema = plan.agg_exec.partial_state_schema();
@@ -378,6 +380,7 @@ impl PrimitiveMode {
                 if !*has_rows {
                     return Ok(());
                 }
+                check()?;
                 let mut cols = Vec::with_capacity(partial_schema.len());
                 for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
                     cols.extend(col.emit_slice(0, 1, spec, HashAggMode::Partial)?);
@@ -386,12 +389,22 @@ impl PrimitiveMode {
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
             }
-            Self::Grouped64 { table, accs } => {
-                emit_grouped_partial_chunks(table, accs, plan, &partial_schema, &mut on_chunk)
-            }
-            Self::Grouped128 { table, accs } => {
-                emit_grouped_partial_chunks(table, accs, plan, &partial_schema, &mut on_chunk)
-            }
+            Self::Grouped64 { table, accs } => emit_grouped_partial_chunks(
+                table,
+                accs,
+                plan,
+                &partial_schema,
+                check,
+                &mut on_chunk,
+            ),
+            Self::Grouped128 { table, accs } => emit_grouped_partial_chunks(
+                table,
+                accs,
+                plan,
+                &partial_schema,
+                check,
+                &mut on_chunk,
+            ),
         }
     }
 }
@@ -401,6 +414,7 @@ pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
     accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
     partial_schema: &Arc<Schema>,
+    check: CheckCancelled<'_>,
     on_chunk: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
     let ng = table.num_groups();
@@ -410,6 +424,8 @@ pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
     let layout = plan.key_layout.as_ref().expect("grouped layout");
     let mut start = 0usize;
     while start < ng {
+        // Check before unpacking keys or serializing the next accumulator range.
+        check()?;
         let len = (ng - start).min(PARTIAL_CHUNK_GROUPS);
         let slice_null = table
             .null_group
@@ -498,6 +514,7 @@ impl FusedAggDriver {
         plan: Arc<FusedAggPlan>,
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
+        check: CheckCancelled<'_>,
     ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
         let state_bytes = match &plan.key_layout {
@@ -513,10 +530,8 @@ impl FusedAggDriver {
         let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
         let initial = state_bytes.saturating_add(register_bytes);
         if let Some(pool) = spill.as_ref().and(pool.as_ref()) {
-            pool.spill_arbiter.retry(
-                || reservation.try_resize(initial),
-                || crate::operators::hash_agg::spill::check_cancelled(None, None),
-            )?;
+            pool.spill_arbiter
+                .retry(|| reservation.try_resize(initial), check)?;
         } else {
             reservation.try_resize(initial)?;
         }
@@ -548,6 +563,7 @@ impl FusedAggDriver {
         &mut self,
         batch: RowVector,
         flow_bytes: Option<u64>,
+        check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
         self.check_poison()?;
         if batch.num_rows == 0 || batch.active_rows() == 0 {
@@ -557,7 +573,7 @@ impl FusedAggDriver {
         if matches!(self.state, DriverStateKind::Fallback(_))
             || !self.plan.program.matches_input(&batch)
         {
-            return self.ingest_fallback(batch, flow_bytes);
+            return self.ingest_fallback(batch, flow_bytes, check);
         }
 
         let flow_active = crate::flow::is_active();
@@ -566,7 +582,7 @@ impl FusedAggDriver {
 
         let Some(view) = HostBatchView::from_row_vector(&batch, Some(&self.plan.program.used_cols))
         else {
-            return self.ingest_fallback(batch, flow_bytes);
+            return self.ingest_fallback(batch, flow_bytes, check);
         };
 
         let DriverStateKind::Primitive(inner) = &mut self.state else {
@@ -733,7 +749,7 @@ impl FusedAggDriver {
             } else {
                 batch.slice(base, total - base)
             };
-            return self.ingest_fallback(remainder, None);
+            return self.ingest_fallback(remainder, None, check);
         }
 
         // Hand off high-cardinality multi-driver grouping to `HashAggExec`'s lock-free radix
@@ -745,7 +761,7 @@ impl FusedAggDriver {
             if ng >= RADIX_HANDOFF_MIN_GROUPS
                 && (ng as u64).saturating_mul(4) >= self.rows_seen.saturating_mul(3)
             {
-                return self.transition_to_fallback();
+                return self.transition_to_fallback(check, None);
             }
         }
 
@@ -759,6 +775,7 @@ impl FusedAggDriver {
         &mut self,
         mut batch: RowVector,
         mut flow_bytes: Option<u64>,
+        check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
         let flow_active = crate::flow::is_active();
         for step in &self.plan.tail_steps {
@@ -798,7 +815,7 @@ impl FusedAggDriver {
         if matches!(&self.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups()) {
             self.plan.agg_exec.prepare_ingest_values(&batch, false)?;
         }
-        self.transition_to_fallback()?;
+        self.transition_to_fallback(check, None)?;
         let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
             unreachable!()
         };
@@ -808,12 +825,9 @@ impl FusedAggDriver {
     /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded
     /// chunks (or streams directly into `AggSpillCoordinator` if `work` is provided or memory
     /// admission fails under tight pools).
-    pub(crate) fn transition_to_fallback(&mut self) -> exn::Result<(), ExecError> {
-        self.transition_to_fallback_inner(None)
-    }
-
-    fn transition_to_fallback_inner(
+    pub(crate) fn transition_to_fallback(
         &mut self,
+        check: CheckCancelled<'_>,
         mut spill_work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
         self.check_poison()?;
@@ -841,7 +855,7 @@ impl FusedAggDriver {
         let mut direct_spill = spill_work.is_some() && spill.is_some();
         let mut hash_buf = Vec::new();
         let migrate_res = (|| -> exn::Result<(), ExecError> {
-            mode.for_each_partial_chunk(&self.plan, |chunk| {
+            mode.for_each_partial_chunk(&self.plan, check, |chunk| {
                 if direct_spill {
                     let sp = spill.expect("direct_spill requires spill coordinator");
                     return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
@@ -899,7 +913,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
                 if freed == 0 {
                     return Ok(0);
                 }
-                driver.transition_to_fallback_inner(Some(work))?;
+                driver.transition_to_fallback(work.cancellation(), Some(work))?;
                 Ok(freed)
             }
             DriverStateKind::Fallback(agg_sink) => match agg_sink.spill_with_work(work) {

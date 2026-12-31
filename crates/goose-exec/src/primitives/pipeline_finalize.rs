@@ -45,6 +45,7 @@ use crate::primitives::pipeline::PrimitiveMode;
 use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::probe_groups;
+use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillRegistration;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -81,7 +82,9 @@ impl HashAggExec {
     ) -> Option<FusedAggSink> {
         let host = MemoryPool::resolve_host(Some(&pool));
         let plan = FusedAggPlan::try_compile(self, input, &mut Vec::new(), 0, 1, host)?;
-        Some(FusedAggSink::new(plan, spill, Some(pool)))
+        Some(FusedAggSink::new(plan, spill, Some(pool), &|| {
+            crate::operators::hash_agg::spill::check_cancelled(None, None)
+        }))
     }
 
     /// Aggregates each element of `inputs` in a driver of its own and merges the drivers.
@@ -106,9 +109,13 @@ impl HashAggExec {
         });
         let mut sinks = Vec::with_capacity(drivers);
         for input in inputs {
-            let mut sink =
-                FusedAggSink::new(Arc::clone(&plan), spill.clone(), ctx.memory_pool.clone());
-            sink.ingest(input, None)?;
+            let mut sink = FusedAggSink::new(
+                Arc::clone(&plan),
+                spill.clone(),
+                ctx.memory_pool.clone(),
+                &|| ctx.check_cancelled(),
+            );
+            sink.ingest_with_cancel(input, None, &|| ctx.check_cancelled())?;
             sinks.push(sink);
         }
         let outcomes = sinks
@@ -125,9 +132,10 @@ impl FusedAggSink {
         plan: Arc<FusedAggPlan>,
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
+        check: CheckCancelled<'_>,
     ) -> Self {
         let arbiter = spill.as_ref().and(pool.as_ref()).map(|p| &p.spill_arbiter);
-        let driver = match FusedAggDriver::new(plan, spill, pool.clone()) {
+        let driver = match FusedAggDriver::new(plan, spill, pool.clone(), check) {
             Ok(driver) => driver,
             Err(err) => return Self::Failed((*err).clone()),
         };
@@ -141,19 +149,31 @@ impl FusedAggSink {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn ingest(
         &mut self,
         batch: RowVector,
         flow_bytes: Option<u64>,
     ) -> exn::Result<(), ExecError> {
+        self.ingest_with_cancel(batch, flow_bytes, &|| {
+            crate::operators::hash_agg::spill::check_cancelled(None, None)
+        })
+    }
+
+    pub(crate) fn ingest_with_cancel(
+        &mut self,
+        batch: RowVector,
+        flow_bytes: Option<u64>,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
         match self {
             Self::Failed(err) => Err(err.clone().into()),
-            Self::Local(d) => d.ingest(batch, flow_bytes),
-            Self::Spillable(d, _) => d.lock().ingest(batch, flow_bytes),
+            Self::Local(d) => d.ingest(batch, flow_bytes, check),
+            Self::Spillable(d, _) => d.lock().ingest(batch, flow_bytes, check),
         }
     }
 
-    pub fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
+    pub fn flush_memory(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {
         match self {
             Self::Failed(err) => Err(err.clone().into()),
             Self::Local(d) => d.check_poison(),
@@ -162,7 +182,7 @@ impl FusedAggSink {
                 driver.check_poison()?;
                 if matches!(&driver.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups())
                 {
-                    driver.transition_to_fallback()?;
+                    driver.transition_to_fallback(check, None)?;
                 }
                 if let DriverStateKind::Fallback(agg_sink) = &mut driver.state {
                     agg_sink.flush_memory()?;
@@ -248,10 +268,14 @@ fn spill_grouped_tables<K: PackedKey>(
     let partial_schema = plan.agg_exec.partial_state_schema();
     let mut hash_buf = Vec::new();
     for (table, accs, charge) in tables {
-        emit_grouped_partial_chunks(&table, &accs, plan, &partial_schema, &mut |chunk| {
-            ctx.check_cancelled()?;
-            spill.spill_partial_batch(chunk, &mut hash_buf, None)
-        })?;
+        emit_grouped_partial_chunks(
+            &table,
+            &accs,
+            plan,
+            &partial_schema,
+            &|| ctx.check_cancelled(),
+            &mut |chunk| spill.spill_partial_batch(chunk, &mut hash_buf, None),
+        )?;
         drop((table, accs, charge));
     }
     spill.flush_staged()?;
@@ -525,8 +549,7 @@ pub(crate) fn finalize_fused_primitives(
                 FusedDriverOutcome::Primitive(mode, source) => {
                     let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
                     let mut st = plan.agg_exec.new_driver_state();
-                    mode.for_each_partial_chunk(plan, |chunk| {
-                        ctx.check_cancelled()?;
+                    mode.for_each_partial_chunk(plan, &|| ctx.check_cancelled(), |chunk| {
                         ingest_partial_chunk_with_spill(
                             &plan.agg_exec,
                             spill_coord,

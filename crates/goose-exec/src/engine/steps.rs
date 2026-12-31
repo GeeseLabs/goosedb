@@ -911,7 +911,9 @@ pub(crate) fn feed_sink_with_bytes(
             buffer.push_with_charge(batch, donor)?;
         }
         DriverSink::HashAgg(agg) => agg.ingest(&batch, in_bytes)?,
-        DriverSink::FusedPrimitives(agg) => agg.ingest(batch, in_bytes)?,
+        DriverSink::FusedPrimitives(agg) => {
+            agg.ingest_with_cancel(batch, in_bytes, &|| ctx.check_cancelled())?
+        }
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);

@@ -296,7 +296,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                             agg.flush_memory()?;
                         }
                         Some((DriverSink::FusedPrimitives(agg), _)) => {
-                            agg.flush_memory()?;
+                            agg.flush_memory(&|| ctx.check_cancelled())?;
                         }
                         _ => {}
                     }
@@ -482,7 +482,9 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                         match sink {
                             DriverSink::HashAggStreamingPartial(agg) => agg.flush_groups(ctx)?,
                             DriverSink::HashAgg(agg) => agg.flush_memory()?,
-                            DriverSink::FusedPrimitives(agg) => agg.flush_memory()?,
+                            DriverSink::FusedPrimitives(agg) => {
+                                agg.flush_memory(&|| ctx.check_cancelled())?
+                            }
                             _ => {}
                         }
                     }
