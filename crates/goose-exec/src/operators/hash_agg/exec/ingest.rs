@@ -49,6 +49,7 @@ use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::shared;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::table::GenericAggTable;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 
@@ -280,6 +281,17 @@ impl HashAggExec {
             key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+        let prepare = |tables: &mut [GenericAggTable], hashes: &mut Vec<u64>| {
+            let scratch = tables[0].keys.batch_scratch.take();
+            packed::Packed::prepare(
+                tables,
+                &readers,
+                num_rows,
+                scratch,
+                packed::Layout::static_fixed(&self.key_types),
+                Some((key_vecs, hashes)),
+            )
+        };
         match adaptive {
             AdaptiveState::Local {
                 table,
@@ -288,24 +300,7 @@ impl HashAggExec {
                 rows_seen,
             } => {
                 *rows_seen += active_n;
-                let static_layout = packed::Layout::static_fixed(&self.key_types);
-                let reuse = table.keys.batch_scratch.take();
-                let packed = if let Some(layout) = static_layout {
-                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
-                    batch.fill_hashes(hash_buf);
-                    Some(batch)
-                } else {
-                    hash_buf.resize(num_rows, 0);
-                    for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                    }
-                    packed::Packed::batch(
-                        std::slice::from_ref(table),
-                        &readers,
-                        hash_buf.len(),
-                        reuse,
-                    )
-                };
+                let packed = prepare(std::slice::from_mut(table), hash_buf);
                 table.keys.prepare_batch_readers(
                     &readers,
                     crate::operators::hash_agg::table::StringArena::headroom(
@@ -336,19 +331,7 @@ impl HashAggExec {
                 ..
             } => {
                 *rows_seen += active_n;
-                let static_layout = packed::Layout::static_fixed(&self.key_types);
-                let reuse = partitions[0].keys.batch_scratch.take();
-                let packed = if let Some(layout) = static_layout {
-                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
-                    batch.fill_hashes(hash_buf);
-                    Some(batch)
-                } else {
-                    hash_buf.resize(num_rows, 0);
-                    for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                    }
-                    packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse)
-                };
+                let packed = prepare(partitions, hash_buf);
                 let num_parts = partitions.len();
                 scatter_partition_rows(
                     part_rows,
@@ -432,9 +415,7 @@ impl HashAggExec {
             &mut stage.packed_scratch,
         ) {
             stage.hash_buf.resize(num_rows, 0);
-            for (ki, kv) in key_vecs.iter().enumerate() {
-                goose_function::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
-            }
+            packed::hash_columns(key_vecs, &mut stage.hash_buf);
         }
         stage.scatter_batch(key_vecs, &arg_vecs, active_indices, num_rows)?;
         // Bounded external aggregation can flush these raw pieces directly. An

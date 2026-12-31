@@ -48,7 +48,6 @@ pub use self::stage::DriverRadixStage;
 pub use self::stage::PartitionPiece;
 pub(crate) use self::stage::StageCol;
 pub use self::stage::StagePart;
-pub(crate) use self::stage::fill_row_hashes;
 pub(crate) use self::stage::pre_adopt_partition_utf8_slabs;
 pub(crate) use self::stage::radix_stage_needs_hashes;
 use crate::memory_pool::SharedSlabs;

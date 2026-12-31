@@ -21,6 +21,7 @@ use crate::operators::hash_agg::GenericAggTable;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::canonical_f32_bits;
 use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::table;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
@@ -286,20 +287,15 @@ impl GenericAggTable {
         let readers = resolved.each_ref().map(ResolvedKeyVec::as_reader);
         self.keys.prepare_batch_readers(&readers, 0);
         let mut hashes = [0; SLOTS];
-        if let Some(layout) =
-            crate::operators::hash_agg::packed::Layout::static_fixed(&self.keys.key_types)
-        {
+        let layout = packed::Layout::static_fixed(&self.keys.key_types);
+        let use_packed_key_cols = self.keys.row_store.is_empty() && layout.is_some();
+        if let Some(layout) = layout {
             for (i, dst) in hashes[..used].iter_mut().enumerate() {
                 *dst = layout.hash_readers_row(&readers, i);
             }
         } else {
-            for (i, key) in unique.iter().enumerate() {
-                goose_function::hash_key_column(key, &mut hashes[..used], i, unique.len());
-            }
+            packed::hash_columns(&unique, &mut hashes[..used]);
         }
-        let use_packed_key_cols = self.keys.row_store.is_empty()
-            && crate::operators::hash_agg::packed::Layout::static_fixed(&self.keys.key_types)
-                .is_some();
         for (i, hash) in hashes[..used].iter().enumerate() {
             seen[i] = if use_packed_key_cols {
                 self.find_or_insert_key_cols_row(&readers, i, *hash)

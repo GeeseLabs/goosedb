@@ -605,18 +605,14 @@ impl PerfectAggState {
             key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-        let static_layout = packed::Layout::static_fixed(&key_types);
-        let packed_batch = if let Some(layout) = static_layout {
-            let batch = packed::Packed::batch_static(layout, &readers, num_groups, None);
-            batch.fill_hashes(hash_buf);
-            Some(batch)
-        } else {
-            hash_buf.resize(num_groups, 0);
-            for (ki, kv) in key_vecs.iter().enumerate() {
-                goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-            }
-            packed::Packed::batch(std::slice::from_ref(table), &readers, num_groups, None)
-        };
+        let packed_batch = packed::Packed::prepare(
+            std::slice::from_ref(table),
+            &readers,
+            num_groups,
+            None,
+            packed::Layout::static_fixed(&key_types),
+            Some((&key_vecs, hash_buf)),
+        );
         table.keys.prepare_batch_readers(
             &readers,
             crate::operators::hash_agg::table::StringArena::headroom(memory_pool),

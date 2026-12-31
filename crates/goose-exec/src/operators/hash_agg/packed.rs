@@ -595,10 +595,33 @@ impl Packed {
         n: usize,
         scratch: Option<Self>,
     ) -> Option<Self> {
-        let types = &tables.first()?.keys.key_types;
-        if let Some(layout) = Layout::static_fixed(types) {
-            return Some(Self::batch_static(layout, readers, n, scratch));
+        let layout = Layout::static_fixed(&tables.first()?.keys.key_types);
+        Self::prepare(tables, readers, n, scratch, layout, None)
+    }
+
+    /// Hash static words directly. Dynamic layouts can widen between batches,
+    /// so they must use column hashes even when packing succeeds.
+    /// A staged radix partition may already carry those hashes.
+    pub(super) fn prepare(
+        tables: &[GenericAggTable],
+        readers: &[KeyColReader<'_>],
+        n: usize,
+        scratch: Option<Self>,
+        static_layout: Option<Layout>,
+        hash_output: Option<(&[Vector], &mut Vec<u64>)>,
+    ) -> Option<Self> {
+        if let Some(layout) = static_layout {
+            let batch = Self::batch_static(layout, readers, n, scratch);
+            if let Some((_, hashes)) = hash_output {
+                batch.fill_hashes(hashes);
+            }
+            return Some(batch);
         }
+        if let Some((columns, hashes)) = hash_output {
+            hashes.resize(n, 0);
+            hash_columns(columns, hashes);
+        }
+        let types = &tables.first()?.keys.key_types;
         let (fields, words) = scratch
             .map(|s| (s.layout.fields, Some(s.words)))
             .unwrap_or_default();
@@ -606,6 +629,13 @@ impl Packed {
         let mut batch = Self::reuse_or_empty(layout, words);
         batch.append(n, readers);
         Some(batch)
+    }
+}
+
+#[inline]
+pub(super) fn hash_columns(columns: &[Vector], hashes: &mut [u64]) {
+    for (index, column) in columns.iter().enumerate() {
+        goose_function::hash_key_column(column, hashes, index, columns.len());
     }
 }
 
