@@ -1,6 +1,6 @@
 [
   {
-    "path": "crates/goose-io/examples/tpchgen.rs",
+    "path": "crates/goose-lakehouse/examples/tpchgen.rs",
     "rule": "rust-epsilon-compare",
     "symbol": "finite_zipf_frequencies_and_correlated_segments",
     "justification": "Data generator distribution: observed Zipf key counts over 100,000 generated orders must fall within six standard deviations of the expected counts."

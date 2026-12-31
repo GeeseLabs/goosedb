@@ -236,7 +236,7 @@ fn static_glob_root(uri: &str) -> exn::Result<PathBuf, CliError> {
 /// Validates that every local catalog mount and local table path declared in `spec` exists on
 /// disk.
 fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
-    use goose_io::workspace::CatalogSpec;
+    use goose_lakehouse::workspace::CatalogSpec;
     for (name, catalog) in &spec.catalogs {
         match catalog {
             CatalogSpec::Directory { uri, .. }

@@ -74,7 +74,7 @@ AREA_RULES = {
     "optimizer": r"crates/goose-optimizer/",
     "exec": r"crates/goose-(?:exec|distributed|bench|common)/",
     "vector": r"crates/goose-(?:vector|variant|types|value)/",
-    "io": r"crates/goose-(?:io|parquet|format|sample|test-s3)/",
+    "io": r"crates/goose-(?:io|lakehouse|parquet|format|sample|test-s3)/",
     "control": r"crates/goose-control/",
     "cli": r"crates/goose-cli/",
     "clients": r"(?:crates/(?:goose-dataframe|goosedb)|(?:^|[\s\"'`(/])(?:python|sdks|console))/",
