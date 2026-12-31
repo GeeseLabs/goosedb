@@ -1528,7 +1528,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
         let result = op.fused_merge(inputs, &ctx);
         if swap_slots {
-            let error = result.err().expect("reordered spill columns");
+            let error = result.expect_err("reordered spill columns");
             assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
             drop((op, ctx));
             assert_eq!(pool.reserved_bytes(), 0);

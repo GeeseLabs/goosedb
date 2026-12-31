@@ -51,8 +51,6 @@ use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::finish_sort_states_with_spill_output;
-use crate::primitives::pipeline::PackedPartition;
-use crate::primitives::pipeline::PackedReplay;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
@@ -527,7 +525,7 @@ impl AggSpillCoordinator {
         memory_pool: Option<Arc<MemoryPool>>,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
-        packed: Option<&PackedReplay<'_>>,
+        packed: Option<&crate::primitives::pipeline::PackedReplay<'_>>,
     ) -> exn::Result<BatchStream, ExecError> {
         let t0 = Instant::now();
         for (state, mut reservation) in remaining_states {
@@ -602,7 +600,7 @@ impl AggSpillCoordinator {
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
         enum Partition<'a> {
             Ordinary(Box<DriverAggState>),
-            Packed(PackedPartition<'a>),
+            Packed(crate::primitives::pipeline::PackedPartition<'a>),
         }
 
         let SpillReplayCtx {
@@ -850,7 +848,7 @@ impl AggSpillCoordinator {
 }
 
 struct SpillReplayCtx<'a> {
-    packed: Option<&'a PackedReplay<'a>>,
+    packed: Option<&'a crate::primitives::pipeline::PackedReplay<'a>>,
     depth: u8,
     parallel: bool,
     memory_pool: Option<Arc<MemoryPool>>,
