@@ -325,8 +325,9 @@ class DatabaseTest(unittest.TestCase):
             self.assertFalse(hasattr(sandbox, "execute"))
             self.assertFalse(hasattr(sandbox, "import_arrow_stream"))
             self.assertFalse(hasattr(result, "arrow"))
-            self.assertFalse(hasattr(result, "pl"))
-            self.assertFalse(hasattr(result, "df"))
+            self.assertTrue(callable(result.to_arrow))
+            self.assertTrue(callable(result.pl))
+            self.assertTrue(callable(result.df))
             self.assertEqual(sandbox.sql("SELECT n + 2 AS x FROM items").to_pydict(), {"x": [42]})
             with self.assertRaisesRegex(goose.GooseError, "already consumed"):
                 sandbox.register("again", capsule)

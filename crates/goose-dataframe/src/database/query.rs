@@ -253,6 +253,23 @@ impl Session {
         self.query_with_tables(sql, params, Vec::new(), self.cancel_epoch(), None)
     }
 
+    pub(crate) fn query_with_owned_params(
+        &self,
+        sql: &str,
+        params: &[(String, ScalarValue)],
+    ) -> exn::Result<QueryStream, DataFrameError> {
+        let borrowed: Vec<(&str, &ScalarValue)> =
+            params.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        self.run_statements(
+            sql,
+            &borrowed,
+            Vec::new(),
+            "Expected a SQL statement",
+            self.cancel_epoch(),
+            None,
+        )
+    }
+
     pub(crate) fn query_with_tables(
         &self,
         sql: &str,
@@ -261,9 +278,10 @@ impl Session {
         epoch: u64,
         timeout_ms: Option<u64>,
     ) -> exn::Result<QueryStream, DataFrameError> {
+        let borrowed: Vec<(&str, &ScalarValue)> = params.iter().map(|(k, v)| (*k, v)).collect();
         self.run_statements(
             sql,
-            params,
+            &borrowed,
             tables,
             "Expected a SQL statement",
             epoch,
@@ -285,7 +303,7 @@ impl Session {
     fn run_statements(
         &self,
         sql: &str,
-        params: &[(&str, ScalarValue)],
+        params: &[(&str, &ScalarValue)],
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
         empty_error: &'static str,
         epoch: u64,
@@ -509,14 +527,14 @@ impl QueryContext<'_> {
 }
 
 fn bind_params<'a>(
-    params: &'a [(&str, ScalarValue)],
+    params: &[(&'a str, &'a ScalarValue)],
 ) -> exn::Result<HashMap<&'a str, &'a ScalarValue>, DataFrameError> {
     let mut values = HashMap::with_capacity(params.len());
-    for (name, value) in params {
+    for &(name, value) in params {
         if name.is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Empty parameter name"));
         }
-        if values.insert(*name, value).is_some() {
+        if values.insert(name, value).is_some() {
             exn::bail!(DataFrameError::invalid_sql(format!(
                 "Duplicate parameter '{name}'"
             )));
@@ -680,7 +698,8 @@ pub fn bind_params_for_test<'a>(
     sql: &'a str,
     params: &[(&str, ScalarValue)],
 ) -> exn::Result<std::borrow::Cow<'a, str>, DataFrameError> {
-    let values = bind_params(params)?;
+    let borrowed: Vec<(&str, &ScalarValue)> = params.iter().map(|(k, v)| (*k, v)).collect();
+    let values = bind_params(&borrowed)?;
     if sql.contains('$') {
         SqlBinder::new(&SessionContext::new())
             .with_params(&values)

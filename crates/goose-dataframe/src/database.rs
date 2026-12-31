@@ -12,16 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod ergonomics;
 mod placement;
 mod query;
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+pub use ergonomics::FromScalar;
+pub use ergonomics::IntoParam;
+pub use ergonomics::IntoParams;
+pub use ergonomics::Query;
+pub use ergonomics::Row;
+pub use ergonomics::RowIndex;
 use goose_exec::ExecutionConfig;
 use goose_io::ArrowArrayStream;
 use goose_io::LocalFileStore;
@@ -199,6 +207,22 @@ pub struct Database {
 }
 
 impl Database {
+    /// Opens an in-memory embedded database with default [`DatabaseOptions`].
+    pub fn in_memory() -> exn::Result<Arc<Self>, DataFrameError> {
+        Self::open(":memory:", DatabaseOptions::default())
+    }
+
+    /// Opens an embedded database at `uri_or_path` (local path, directory, `sample://...`, or
+    /// `:memory:`) with default [`DatabaseOptions`].
+    pub fn open_default(uri_or_path: impl AsRef<Path>) -> exn::Result<Arc<Self>, DataFrameError> {
+        let Some(text) = uri_or_path.as_ref().to_str() else {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Database path must be valid UTF-8"
+            ));
+        };
+        Self::open(text, DatabaseOptions::default())
+    }
+
     pub fn open(
         uri_or_path: &str,
         mut opts: DatabaseOptions,
@@ -409,6 +433,25 @@ impl Database {
         self.session(SessionOptions::default())?.query(sql, params)
     }
 
+    /// Starts a fluent [`Query`] builder executed in a fresh default session on this database.
+    pub fn sql<'a>(self: &'a Arc<Self>, sql: &'a str) -> Query<'a> {
+        Query::for_database(self, sql)
+    }
+
+    /// Executes SQL in a fresh default session with native Rust parameters via [`IntoParams`].
+    pub fn query_with(
+        self: &Arc<Self>,
+        sql: &str,
+        params: impl IntoParams,
+    ) -> exn::Result<QueryStream, DataFrameError> {
+        self.sql(sql).params(params).execute()
+    }
+
+    /// Opens a session with default [`SessionOptions`].
+    pub fn default_session(self: &Arc<Self>) -> exn::Result<Session, DataFrameError> {
+        self.session(SessionOptions::default())
+    }
+
     /// Builds an embedded database from an engine catalog and execution configuration.
     pub fn from_context(mut ctx: SessionContext) -> Arc<Self> {
         crate::register_allocator_purge_hook();
@@ -606,6 +649,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// Starts a fluent [`Query`] builder bound to this session.
+    pub fn sql<'a>(&'a self, sql: &'a str) -> Query<'a> {
+        Query::for_session(self, sql)
+    }
+
+    /// Executes SQL on this session with native Rust parameters via [`IntoParams`].
+    pub fn query_with(
+        &self,
+        sql: &str,
+        params: impl IntoParams,
+    ) -> exn::Result<QueryStream, DataFrameError> {
+        self.sql(sql).params(params).execute()
+    }
+
     /// Cancel the most recently started query. Earlier streams retain their own handles.
     pub fn cancel(&self) {
         let state = {
