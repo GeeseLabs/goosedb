@@ -57,6 +57,17 @@ impl LoadFactor {
             Self::SevenEighths => slots - slots.div_ceil(8),
         }
     }
+
+    /// Minimum power-of-two capacity for this many entries.
+    pub(crate) fn slots_for(self, entries: usize) -> usize {
+        let mut slots = entries
+            .checked_next_power_of_two()
+            .expect("slot capacity overflow");
+        while entries > self.limit(slots) {
+            slots = slots.checked_mul(2).expect("slot capacity overflow");
+        }
+        slots
+    }
 }
 
 /// Round the initial request up or double an existing table. Check the byte layout too.
