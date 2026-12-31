@@ -28,9 +28,11 @@ use std::process::Command;
 use self::allowlists::CORE_CRATES;
 use self::allowlists::HOST_BOUNDARIES;
 use self::allowlists::LIBRARIES;
+use self::allowlists::MAX_SRC_FILE_LINES;
 use self::allowlists::NON_BLOCKING_SCAN_CURSORS;
 use self::allowlists::PORTABLE_CORE;
 use self::allowlists::SIMD_DISPATCH_BOUNDARY;
+use self::allowlists::SRC_FILE_LINE_ALLOWLIST;
 use self::allowlists::STD_LOCKS;
 use self::allowlists::UNMANAGED_ALLOWLIST;
 use self::globals::AMBIENT_GLOBAL_CONTEXT;
@@ -52,6 +54,8 @@ use self::source::check_core_io;
 use self::source::check_host_source;
 use self::source::check_src_cfg;
 use self::source::check_src_directories;
+use self::source::check_src_file_line_allowlist;
+use self::source::check_src_file_lines;
 use self::source::check_src_snapshot_path;
 use self::source::crate_source_path;
 use self::source::has_string_error;
@@ -227,6 +231,7 @@ fn check_repository() -> Result<(), String> {
         });
         check_file(path, source, test_only)?;
         if !test_only && crate_source_path(path).is_some() {
+            check_src_file_lines(path, source)?;
             let tokens = production_tokens(source);
             TASK_LOCALS.check_sites(path, source, &task_local_sites(&tokens))?;
             THREAD_LOCALS.check_sites(path, source, &thread_local_sites(&tokens))?;
@@ -243,6 +248,7 @@ fn check_repository() -> Result<(), String> {
         }
     }
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
+    check_src_file_line_allowlist(SRC_FILE_LINE_ALLOWLIST, MAX_SRC_FILE_LINES, &checked_src)?;
     CORE_NET.check_entries(&checked_src)?;
     DISCARDED_RESERVATIONS.check_entries(&checked_src)?;
     TASK_LOCALS.check_entries(&checked_src)?;

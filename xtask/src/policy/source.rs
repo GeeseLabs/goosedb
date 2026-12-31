@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::policy::allowlists::CORE_NET_ALLOWLIST;
+use crate::policy::allowlists::MAX_SRC_FILE_LINES;
 use crate::policy::allowlists::Ratchet;
+use crate::policy::allowlists::SRC_FILE_LINE_ALLOWLIST;
 use crate::policy::tokens::Imports;
 use crate::policy::tokens::Token;
 use crate::policy::tokens::after_pair;
@@ -414,6 +416,63 @@ pub fn check_src_snapshot_path(path: &str) -> Result<(), String> {
         return Err(format!(
             "{path}: snapshot files must live under crate tests/ rather than src/"
         ));
+    }
+    Ok(())
+}
+
+pub fn check_src_file_lines(path: &str, source: &str) -> Result<(), String> {
+    check_src_file_lines_with_allowlist(path, source, MAX_SRC_FILE_LINES, SRC_FILE_LINE_ALLOWLIST)
+}
+
+pub fn check_src_file_lines_with_allowlist(
+    path: &str,
+    source: &str,
+    max_lines: usize,
+    allowlist: &[(&str, usize)],
+) -> Result<(), String> {
+    if crate_source_path(path).is_none() {
+        return Ok(());
+    }
+    let lines = source.lines().count();
+    let allowed = allowlist
+        .iter()
+        .find(|(entry, _)| *entry == path)
+        .map(|&(_, limit)| limit);
+    match allowed {
+        None => {
+            if lines >= max_lines {
+                return Err(format!(
+                    "{path}: production source file has {lines} lines (limit is < {max_lines}); split cohesive submodules instead"
+                ));
+            }
+        }
+        Some(limit) => {
+            if lines > limit {
+                return Err(format!(
+                    "{path}: production source file grew to {lines} lines (one-way ceiling is {limit} in SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check_src_file_line_allowlist(
+    allowlist: &[(&str, usize)],
+    max_lines: usize,
+    checked_src: &BTreeSet<&str>,
+) -> Result<(), String> {
+    for &(path, limit) in allowlist {
+        if !checked_src.contains(path) {
+            return Err(format!(
+                "{path}: SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs names a file that is missing or that the policy does not check; remove the entry"
+            ));
+        }
+        if limit < max_lines {
+            return Err(format!(
+                "{path}: SRC_FILE_LINE_ALLOWLIST entry ({limit}) is already below {max_lines}; remove the entry"
+            ));
+        }
     }
     Ok(())
 }
