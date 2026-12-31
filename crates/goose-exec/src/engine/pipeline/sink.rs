@@ -114,6 +114,7 @@ pub fn build_driver_sink<'a>(
                 Arc::clone(plan),
                 spill.clone(),
                 ctx.memory_pool.clone(),
+                &|| ctx.check_cancelled(),
             ),
         )),
         PipelineSinkKind::HashAggStreamingPartial(exec, target) => {

@@ -189,7 +189,9 @@ fn writer_growth_does_not_prevent_retrying_a_frame_or_other_victims() {
 }
 
 #[test]
-fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_loss() {
+fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
+    use std::cell::Cell;
+
     use goose_exec::MemoryPool;
     use goose_exec::metrics::OperatorMetrics;
     use goose_exec::test_utils::ext::MemoryPoolTestExt;
@@ -265,7 +267,7 @@ fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_l
         RowVector::new_with_rows(Arc::clone(&schema), vec![col], rows).unwrap()
     };
 
-    let pool = MemoryPool::new(512 * 1024);
+    let pool = MemoryPool::new(8 * 1024 * 1024);
     // Measure the same table after normal ingestion releases its register file.
     let mut probe = agg.fused_sink(&schema, Arc::clone(&pool)).unwrap();
     probe.ingest(make_batch(0, 128), None).unwrap();
@@ -274,75 +276,65 @@ fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_l
     assert!(table_bytes > 0);
     drop(outcome);
     assert_eq!(pool.reserved_bytes(), 0);
-    let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpill {
-        pool: Arc::clone(&pool),
-        table_bytes,
-    });
-    let spill = Arc::new(AggSpillCoordinator::new(
-        Arc::clone(&agg),
-        runtime,
-        64,
-        Some(&pool),
-        1,
-    ));
-    let mut sink = agg
-        .fused_sink_with_spill(&schema, Some(spill), Arc::clone(&pool))
-        .expect("fusible grouped count");
+    // Direct eviction fails its first write. A normal flush can be cancelled
+    // before any chunk or after transferring one or two chunks of 512 groups.
+    for cancel_at in [None, Some(0), Some(1), Some(2)] {
+        let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpill {
+            pool: Arc::clone(&pool),
+            table_bytes,
+        });
+        let spill = Arc::new(AggSpillCoordinator::new(
+            Arc::clone(&agg),
+            runtime,
+            64,
+            Some(&pool),
+            1,
+        ));
+        let mut sink = agg
+            .fused_sink_with_spill(&schema, Some(spill), Arc::clone(&pool))
+            .expect("fusible grouped count");
+        let groups = if cancel_at.is_some() { 1025 } else { 128 };
+        sink.ingest(make_batch(0, groups), None).unwrap();
+        let evict = || {
+            pool.spill_arbiter_ref()
+                .retry(denied, || Ok(()))
+                .unwrap_err()
+        };
+        let error = if let Some(n) = cancel_at {
+            let polls = Cell::new(0);
+            let err = sink
+                .flush_memory(&|| {
+                    let i = polls.get();
+                    polls.set(i + 1);
+                    if i == n {
+                        return Err(exn::Exn::new(ExecError::cancelled("cancel migration")));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Cancelled);
+            assert_eq!(polls.get(), n + 1);
+            err
+        } else {
+            let err = evict();
+            assert!(
+                err.to_string()
+                    .contains("disk full during fused agg eviction"),
+                "{err}"
+            );
+            err
+        };
 
-    // Driver A accumulates 128 distinct groups in `DriverStateKind::Primitive`.
-    sink.ingest(make_batch(0, 128), None).unwrap();
-
-    // Thread B triggers `SpillArbiter` eviction on Driver A's `Mutex<FusedAggDriver>`, failing
-    // mid-spill after `Primitive(inner)` was taken.
-    let evict_err = pool
-        .spill_arbiter_ref()
-        .retry(denied, || Ok(()))
-        .unwrap_err();
-    assert!(
-        evict_err
-            .to_string()
-            .contains("disk full during fused agg eviction"),
-        "unexpected eviction error: {evict_err}"
-    );
-
-    // Subsequent arbiter passes must see 0 reclaimable bytes on the poisoned driver (returning the
-    // caller's `denied` admission error directly rather than re-entering the broken spill).
-    let second_arbiter_err = pool
-        .spill_arbiter_ref()
-        .retry(denied, || Ok(()))
-        .unwrap_err();
-    assert!(
-        second_arbiter_err
-            .to_string()
-            .contains("blocked frame admission"),
-        "poisoned driver must report 0 reclaimable bytes: {second_arbiter_err}"
-    );
-
-    // Every entry point on Driver A (`ingest`, `flush_memory`, `finish`) must return the latched
-    // spill error rather than silently succeeding with missing groups.
-    let ingest_err = sink.ingest(make_batch(1000, 8), None).unwrap_err();
-    assert!(
-        ingest_err
-            .to_string()
-            .contains("disk full during fused agg eviction"),
-        "poisoned ingest must fail: {ingest_err}"
-    );
-    let flush_err = sink.flush_memory().unwrap_err();
-    assert!(
-        flush_err
-            .to_string()
-            .contains("disk full during fused agg eviction"),
-        "poisoned flush_memory must fail: {flush_err}"
-    );
-    let finish_err = match sink.finish() {
-        Ok(_) => panic!("poisoned FusedAggSink::finish must not succeed with lost groups"),
-        Err(err) => err,
-    };
-    assert!(
-        finish_err
-            .to_string()
-            .contains("disk full during fused agg eviction"),
-        "poisoned finish must return latched spill error: {finish_err}"
-    );
-    assert_eq!(pool.reserved_bytes(), 0);
+        // Neither the arbiter nor the driver may resume a partially transferred table.
+        assert!(evict().to_string().contains("blocked frame admission"));
+        for subsequent in [
+            sink.ingest(make_batch(2000, 8), None).unwrap_err(),
+            sink.flush_memory(&|| Ok(())).unwrap_err(),
+            sink.finish().err().expect("lost aggregate groups"),
+        ] {
+            assert_eq!(subsequent.code, error.code);
+            assert_eq!(subsequent.message, error.message);
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
