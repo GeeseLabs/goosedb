@@ -8665,10 +8665,7 @@ WithCtesExec
 │     │              │        │  │  │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
 │     │              │        │  │  │        │  └─ ProjectExec
 │     │              │        │  │  │        │     └─ CteRefExec 11
-│     │              │        │  │  │        └─ LimitExec: skip=0, fetch=1
-│     │              │        │  │  │           └─ ProjectExec
-│     │              │        │  │  │              └─ FilterExec
-│     │              │        │  │  │                 └─ CteRefExec 11
+│     │              │        │  │  │        └─ EmptyRelationExec: one_row=false
 │     │              │        │  │  └─ LimitExec: skip=0, fetch=1
 │     │              │        │  │     └─ ProjectExec
 │     │              │        │  │        └─ CteRefExec 11
@@ -8946,12 +8943,7 @@ WithCtesExec
 │     │                    │        │  │     │        │     └─ ProjectExec
 │     │                    │        │  │     │        │        └─ CteRefExec 11
 │     │                    │        │  │     │        └─ ShuffleExchangeExec: Broadcast
-│     │                    │        │  │     │           └─ LimitExec: skip=0, fetch=1
-│     │                    │        │  │     │              └─ ShuffleExchangeExec: Single
-│     │                    │        │  │     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    │        │  │     │                    └─ ProjectExec
-│     │                    │        │  │     │                       └─ FilterExec
-│     │                    │        │  │     │                          └─ CteRefExec 11
+│     │                    │        │  │     │           └─ EmptyRelationExec: one_row=false
 │     │                    │        │  │     └─ ShuffleExchangeExec: Broadcast
 │     │                    │        │  │        └─ LimitExec: skip=0, fetch=1
 │     │                    │        │  │           └─ ShuffleExchangeExec: Single
@@ -9273,12 +9265,7 @@ WithCtesExec
 │     │                    │        │  │     │        │     └─ ProjectExec
 │     │                    │        │  │     │        │        └─ CteRefExec 11
 │     │                    │        │  │     │        └─ ShuffleExchangeExec: Broadcast
-│     │                    │        │  │     │           └─ LimitExec: skip=0, fetch=1
-│     │                    │        │  │     │              └─ ShuffleExchangeExec: Single
-│     │                    │        │  │     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    │        │  │     │                    └─ ProjectExec
-│     │                    │        │  │     │                       └─ FilterExec
-│     │                    │        │  │     │                          └─ CteRefExec 11
+│     │                    │        │  │     │           └─ EmptyRelationExec: one_row=false
 │     │                    │        │  │     └─ ShuffleExchangeExec: Broadcast
 │     │                    │        │  │        └─ LimitExec: skip=0, fetch=1
 │     │                    │        │  │           └─ ShuffleExchangeExec: Single

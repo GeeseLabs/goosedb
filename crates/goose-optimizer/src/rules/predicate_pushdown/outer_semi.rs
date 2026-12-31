@@ -40,16 +40,15 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::Volatility;
 use goose_ir::col_ref;
 use goose_ir::join_condition;
 use goose_ir::next_column_id;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::is_substitutable_eq_type;
 
 use crate::algebra::CteBlockAnalysis;
-use crate::algebra::join_exprs_safe_with_output;
-use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::rules::constant_folding::fold_expr;
+use crate::rules::predicate_pushdown::safety::aggr_exprs_non_volatile;
 use crate::support::bindings::expr_has_subquery_or_outer;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::slot;
@@ -114,9 +113,7 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
             } => {
                 let ls = left.schema();
                 let rs = right.schema();
-                if schema.len() != ls.len() + rs.len()
-                    || !join_exprs_safe_with_output(&ls, &rs, None, Some(cond))
-                {
+                if schema.len() != ls.len() + rs.len() || !cond.is_deterministic_scalar() {
                     break;
                 }
                 for slots in pending_projects.drain(..) {
@@ -396,29 +393,10 @@ fn aggregate_pushdown_slots(
     if !default_groups.is_empty() || !grouping_sets.is_empty() || group_exprs.is_empty() {
         return None;
     }
+    if !aggr_exprs_non_volatile(group_exprs, aggr_exprs) {
+        return None;
+    }
     let agg_in_schema = input.schema();
-    if !group_exprs
-        .iter()
-        .all(|e| e.is_deterministic_scalar() && expr_is_infallible(e, Some(&agg_in_schema)))
-    {
-        return None;
-    }
-    let aggr_args_infallible = aggr_exprs.iter().all(|e| match e {
-        Expr::Aggregate {
-            args,
-            filter,
-            order_by,
-            ..
-        } => args
-            .iter()
-            .chain(filter.as_deref())
-            .chain(order_by.iter().map(|s| &s.expr))
-            .all(|a| a.is_deterministic_scalar() && expr_is_infallible(a, Some(&agg_in_schema))),
-        _ => false,
-    });
-    if !aggr_args_infallible {
-        return None;
-    }
     let mut agg_in_slots = Vec::with_capacity(mapped.len());
     for g_idx in mapped {
         let g_expr = group_exprs.get(g_idx)?;
@@ -496,7 +474,6 @@ pub(crate) fn try_derive_outer_disjunctive_semi(
     keep_above: &[Expr],
     definitions: &HashMap<u64, &LogicalPlan>,
     analysis: &mut CteBlockAnalysis,
-    scope: &mut HashMap<u64, LogicalProperties>,
 ) -> Option<Vec<CteDef>> {
     let top_schema = input.schema();
     let chain = analyze_left_join_chain(input)?;
@@ -563,7 +540,7 @@ pub(crate) fn try_derive_outer_disjunctive_semi(
             return None;
         }
     }
-    if !plan_is_infallible_subquery_mut(target_ref, scope) {
+    if target_ref.volatility() == Volatility::Volatile {
         return None;
     }
     if already_has_semi_filter(target_ref, &target_slots) {

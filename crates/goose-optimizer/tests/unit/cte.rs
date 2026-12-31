@@ -154,7 +154,7 @@ fn fallible_producers_require_direct_key_and_slot_agreement() {
 }
 
 #[test]
-fn rejected_values_in_a_shared_producer_survive_consumer_filters() {
+fn non_volatile_fallible_producers_accept_consumer_filters_while_volatile_stays_guarded() {
     let shared = |producer: LogicalPlan| {
         let schema = producer.schema();
         let site = |k: i64| {
@@ -184,8 +184,10 @@ fn rejected_values_in_a_shared_producer_survive_consumer_filters() {
             vec![(col("k"), "k"), (value, "n")],
         ))
     };
-    // Dropping `k = 3` first would hide a value that these expressions reject.
-    for rejecting in [
+    // Under one-way algebraic refinement, non-volatile sibling expressions inside a CTE
+    // producer (including fallible casts and division) no longer block pushing infallible
+    // consumer bounds into the producer.
+    for non_volatile in [
         goose_ir::cast(col("s"), DataType::Int8),
         goose_ir::binary(lit(1i64), goose_ir::BinaryOp::IntDiv, col("s")),
         goose_ir::binary(
@@ -193,23 +195,36 @@ fn rejected_values_in_a_shared_producer_survive_consumer_filters() {
             goose_ir::BinaryOp::Add,
             goose_ir::cast(col("s"), DataType::Int8),
         ),
-    ] {
-        let plan = produce(rejecting);
-        assert_eq!(
-            PredicatePushdown.optimize(plan.clone()).unwrap(),
-            (plan, false)
-        );
-    }
-    for accepting in [
         goose_ir::try_cast(col("s"), DataType::Int8),
         goose_ir::binary(col("s"), goose_ir::BinaryOp::Mul, lit(2i64)),
     ] {
-        assert!(PredicatePushdown.optimize(produce(accepting)).unwrap().1);
+        let (out, changed) = PredicatePushdown.optimize(produce(non_volatile)).unwrap();
+        assert!(changed);
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!("{out}")
+        };
+        assert!(
+            ctes[0].plan.display_tree().contains("filters=["),
+            "expected consumer bounds pushed to scan below non-volatile CTE projection:\n{}",
+            ctes[0].plan.display_tree()
+        );
     }
+    // Volatile sibling expressions inside the producer stay a pushdown barrier so the scan
+    // never receives consumer bounds across RANDOM().
+    let volatile_plan = produce(scalar_fn(ScalarFunc::Random, vec![]));
+    let (vol_out, _) = PredicatePushdown.optimize(volatile_plan).unwrap();
+    let LogicalPlan::WithCtes { ctes, .. } = &vol_out else {
+        panic!("{vol_out}")
+    };
+    assert!(
+        !ctes[0].plan.display_tree().contains("filters=["),
+        "volatile producer projection must block pushing consumer bounds to scan:\n{}",
+        ctes[0].plan.display_tree()
+    );
 }
 
 #[test]
-fn only_predicates_ahead_of_a_fallible_conjunct_restrict_a_producer() {
+fn infallible_consumer_conjuncts_restrict_a_producer_while_fallible_and_volatile_stay_out() {
     let producer = scan("t", &["k"]);
     let schema = producer.schema();
     let k = || goose_ir::col_ref(schema.field(0));
@@ -228,23 +243,38 @@ fn only_predicates_ahead_of_a_fallible_conjunct_restrict_a_producer() {
         )),
     };
     let fallible = goose_ir::binary(lit(10i64), goose_ir::BinaryOp::IntDiv, k()).gt(lit(0i64));
-    // The division has to see `k = 0` unless an earlier conjunct already rejected it.
-    let after = plan(fallible.clone().and(k().gt(lit(0i64))));
+    // Infallible non-volatile `k > 0` restricts the producer regardless of order relative to
+    // fallible `10 DIV k > 0`, while the fallible conjunct itself never moves into the producer.
+    for predicate in [
+        fallible.clone().and(k().gt(lit(0i64))),
+        k().gt(lit(0i64)).and(fallible.clone()),
+    ] {
+        let (out, changed) = PredicatePushdown.optimize(plan(predicate)).unwrap();
+        assert!(changed);
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!()
+        };
+        let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+            panic!()
+        };
+        assert_eq!(predicate, &k().gt(lit(0i64)));
+    }
+    // A fallible conjunct alone must never restrict the producer.
+    let only_fallible = plan(fallible);
     assert_eq!(
-        PredicatePushdown.optimize(after.clone()).unwrap(),
-        (after, false)
+        PredicatePushdown.optimize(only_fallible.clone()).unwrap(),
+        (only_fallible, false)
     );
-    let (out, changed) = PredicatePushdown
-        .optimize(plan(k().gt(lit(0i64)).and(fallible)))
-        .unwrap();
-    assert!(changed);
-    let LogicalPlan::WithCtes { ctes, .. } = &out else {
-        panic!()
-    };
-    let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
-        panic!()
-    };
-    assert_eq!(predicate, &k().gt(lit(0i64)));
+    // A leading volatile conjunct blocks trailing predicates from restricting the producer.
+    let volatile_prefix = plan(
+        scalar_fn(ScalarFunc::Random, vec![])
+            .gt(lit(0.5_f64))
+            .and(k().gt(lit(0i64))),
+    );
+    assert_eq!(
+        PredicatePushdown.optimize(volatile_prefix.clone()).unwrap(),
+        (volatile_prefix, false)
+    );
 }
 
 #[test]

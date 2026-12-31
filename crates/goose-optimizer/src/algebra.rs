@@ -46,16 +46,9 @@ pub(crate) use infallibility::expr_is_infallible_folded;
 pub(crate) use infallibility::expr_is_structurally_infallible;
 pub(crate) use infallibility::expr_with_subqueries_infallible;
 pub(crate) use infallibility::is_guaranteed_single_row;
+#[cfg(feature = "test-utils")]
 pub(crate) use infallibility::join_exprs_safe;
-pub(crate) use infallibility::join_exprs_safe_with_output;
-pub(crate) use infallibility::node_is_infallible;
-pub(crate) use infallibility::node_is_infallible_with_schemas;
-pub(crate) use infallibility::node_is_structurally_infallible;
-pub(crate) use infallibility::node_is_structurally_infallible_with_schemas;
-pub(crate) use infallibility::plan_is_infallible_memo;
 pub(crate) use infallibility::plan_is_infallible_subquery_mut;
-pub(crate) use infallibility::plan_is_structurally_infallible;
-pub(crate) use infallibility::plan_is_structurally_infallible_memo;
 pub(crate) use infallibility::restore_scope;
 
 // ---------------------------------------------------------------------------

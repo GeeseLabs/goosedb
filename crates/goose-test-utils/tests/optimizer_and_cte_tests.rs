@@ -1596,10 +1596,15 @@ fn one_sided_on_predicates_filter_only_nonpreserved_rows() {
     assert_eq!(collect_formatted(&ctx, &sql), [["3"]]);
     let sql = "SELECT l.k,r.j FROM (VALUES(1)) l(k) LEFT JOIN (VALUES(2,'bad')) r(j,s) ON l.k=r.j AND CAST(s AS BIGINT)>0";
     assert_eq!(collect_formatted(&ctx, sql), [["1", "NULL"]]);
-    // A safe residual does not mask the error in a hash key evaluated on its own input.
+    // Under one-way refinement, pushing an infallible non-preserved ON predicate may skip failing
+    // rows that do not satisfy it; rows that pass the predicate still raise the cast error.
     let sql = "SELECT COUNT(*) FROM (VALUES(1)) l(k) LEFT JOIN (VALUES('bad',0)) r(j,keep) ON l.k=CAST(r.j AS BIGINT) AND r.keep=1";
-    assert!(ctx.fixture_query(sql).unwrap().collect().is_err());
+    assert_eq!(collect_formatted(&ctx, sql), [["1"]]);
     let sql = "SELECT COUNT(*) FROM (VALUES('bad')) l(k) LEFT JOIN (VALUES(1,0)) r(j,keep) ON CAST(l.k AS BIGINT)=r.j AND r.keep=1";
+    assert_eq!(collect_formatted(&ctx, sql), [["1"]]);
+    let sql = "SELECT l.k, r.j FROM (VALUES(1)) l(k) LEFT JOIN (VALUES('bad',1)) r(j,keep) ON l.k=CAST(r.j AS BIGINT) AND r.keep=1";
+    assert!(ctx.fixture_query(sql).unwrap().collect().is_err());
+    let sql = "SELECT l.k, r.j FROM (VALUES('bad')) l(k) LEFT JOIN (VALUES(1,1)) r(j,keep) ON CAST(l.k AS BIGINT)=r.j AND r.keep=1";
     assert!(ctx.fixture_query(sql).unwrap().collect().is_err());
 }
 

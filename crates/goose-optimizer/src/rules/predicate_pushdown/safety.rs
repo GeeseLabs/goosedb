@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_function::expr_is_infallible;
-use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::IrError;
@@ -26,20 +23,15 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
-use goose_ir::Volatility;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::domain::ProvenDomain;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
-use goose_ir::properties::expr_proven_numeric_bound;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::properties::sum_bound;
 use goose_ir::split_conjunction;
+#[cfg(feature = "test-utils")]
 use goose_ir::variant::VariantRef;
 
-use crate::rules::predicate_pushdown::JoinColumns;
 use crate::rules::predicate_pushdown::PartitionKeys;
 use crate::rules::predicate_pushdown::factor::factor_predicate;
 #[cfg(feature = "test-utils")]
@@ -57,7 +49,6 @@ use crate::support::bindings::map_columns;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
 use crate::support::disjunction::fold_equalities;
-use crate::support::offset;
 
 pub(crate) fn normalize_predicate(
     predicate: Expr,
@@ -309,30 +300,6 @@ pub(crate) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
     true
 }
 
-/// Returns slot indices whose `ColumnId` collides with another field (duplicate
-/// `ColumnId`, or an unbound field shadowed by an earlier field of the same name),
-/// in O(W) time.
-pub(crate) fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
-    let mut first_key: HashMap<ColumnId, usize> = HashMap::with_capacity(schema.len());
-    let mut seen_names: HashSet<&str> = HashSet::with_capacity(schema.len());
-    let mut collisions = HashSet::new();
-    for (i, field) in schema.fields.iter().enumerate() {
-        let id = field.column_id();
-        if id.is_bound() {
-            if let Some(&prev) = first_key.get(&id) {
-                collisions.insert(prev);
-                collisions.insert(i);
-            } else {
-                first_key.insert(id, i);
-            }
-        } else if seen_names.contains(field.name.as_str()) {
-            collisions.insert(i);
-        }
-        seen_names.insert(field.name.as_str());
-    }
-    collisions
-}
-
 pub(crate) fn conjuncts_need_new_key_proof<E: std::borrow::Borrow<Expr>>(
     conjuncts: &[E],
     schema: &Schema,
@@ -349,33 +316,8 @@ pub(crate) fn conjuncts_need_new_key_proof<E: std::borrow::Borrow<Expr>>(
     })
 }
 
-pub(crate) fn legacy_key_sets<'a>(
-    cache: &'a mut Option<(HashSet<ColumnId>, HashSet<ColumnId>)>,
-    columns: &JoinColumns,
-) -> &'a (HashSet<ColumnId>, HashSet<ColumnId>) {
-    cache.get_or_insert_with(|| {
-        (
-            columns
-                .left_schema
-                .fields
-                .iter()
-                .map(goose_ir::Field::column_id)
-                .filter(|id| id.is_bound())
-                .collect(),
-            columns
-                .right_schema
-                .fields
-                .iter()
-                .map(goose_ir::Field::column_id)
-                .filter(|id| id.is_bound())
-                .collect(),
-        )
-    })
-}
-
 pub(crate) struct MappedConjunctOptions<'a> {
     pub(crate) coarse: Option<&'a [bool]>,
-    pub(crate) exact_keys_only: bool,
     pub(crate) existing_nodes: usize,
 }
 
@@ -391,7 +333,6 @@ pub(crate) fn split_mapped_conjuncts(
 ) -> (Vec<Expr>, Vec<Expr>) {
     let MappedConjunctOptions {
         coarse,
-        exact_keys_only,
         existing_nodes,
     } = options;
     let input_schema = child.schema_ref();
@@ -400,9 +341,6 @@ pub(crate) fn split_mapped_conjuncts(
     let output = SchemaSlotIndex::new(schema);
     let replacement = |e: &Expr| {
         let i = output.unique_slot(e)?;
-        if exact_keys_only && column_id(e) != Some(schema.field(i).column_id()) {
-            return None;
-        }
         *slots.get(i)?
     };
     let (push, keep) = split_ordered(conjuncts, schema, |c| {
@@ -640,10 +578,10 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
     }
 }
 
-/// Splits conjuncts into those `movable` below a node and those kept above it. AND
-/// evaluates a conjunct only where every earlier one is not FALSE, so a conjunct that
-/// can fail moves only while no earlier conjunct stays behind. Subqueries and outer
-/// references always stay above.
+/// Splits conjuncts into those `movable` below a node and those kept above it.
+/// Under one-way algebraic refinement, an infallible non-volatile conjunct commutes ahead
+/// of earlier kept conjuncts, while a fallible conjunct must never hoist ahead of a prior
+/// guarding conjunct (`keep_refs` non-empty). Subqueries and outer references stay above.
 pub(crate) fn split_ordered(
     conjuncts: &[&Expr],
     schema: &goose_ir::Schema,
@@ -651,16 +589,13 @@ pub(crate) fn split_ordered(
 ) -> (Vec<Expr>, Vec<Expr>) {
     let mut push = Vec::new();
     let mut keep_refs: Vec<&Expr> = Vec::new();
-    let mut saw_fallible_keep = false;
     for &c in conjuncts {
-        if !saw_fallible_keep
-            && !expr_has_subquery_or_outer(c)
+        if !expr_has_subquery_or_outer(c)
             && (keep_refs.is_empty() || goose_function::expr_is_infallible(c, Some(schema)))
             && let Some(moved) = map_movable(c)
         {
             push.push(moved);
         } else {
-            saw_fallible_keep |= !expr_is_total_for_filter(c, schema);
             keep_refs.push(c);
         }
     }
@@ -716,6 +651,7 @@ pub(crate) fn rejected_constants<'a, E: std::borrow::Borrow<Expr>>(
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
     let safe_literal = |v: &ScalarValue| {
         v.is_null()
@@ -742,92 +678,9 @@ pub(crate) fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
     }
 }
 
-pub(crate) fn window_exprs_are_infallible(windows: &[WindowExpr], schema: &Schema) -> bool {
-    windows.iter().all(|w| {
-        matches!(
-            w.func,
-            WindowFunc::RowNumber
-                | WindowFunc::Rank
-                | WindowFunc::DenseRank
-                | WindowFunc::Count
-                | WindowFunc::Min
-                | WindowFunc::Max
-                | WindowFunc::FirstValue
-                | WindowFunc::LastValue
-        ) && w
-            .partition_by
-            .iter()
-            .chain(&w.args)
-            .chain(w.order_by.iter().map(|s| &s.expr))
-            .chain(w.filter.as_deref())
-            .all(|e| {
-                // Every signed microsecond timestamp fits in an i32 count of days.
-                expr_is_infallible(e, Some(schema))
-                    || matches!(e,
-                        Expr::Cast {expr, data_type: DataType::Date32}
-                        if expr.data_type(schema).ok() == Some(DataType::TimestampMicros)
-                        && expr_is_infallible(expr, Some(schema)))
-            })
-    })
-}
-
-pub(crate) fn aggr_exprs_safe_for_pushdown(
-    exprs: &[Expr],
-    input: &LogicalPlan,
-    schema: &Schema,
-    output: &Schema,
-    group_len: usize,
-) -> bool {
-    let mut max_rows = None;
-    exprs.iter().enumerate().all(|(i, e)| {
-        let Expr::Aggregate {
-            func,
-            args,
-            filter,
-            order_by,
-            ..
-        } = e
-        else {
-            return false;
-        };
-        if !args
-            .iter()
-            .chain(filter.as_deref())
-            .chain(order_by.iter().map(|s| &s.expr))
-            .all(|e| expr_is_infallible(e, Some(schema)))
-        {
-            return false;
-        }
-        match func {
-            AggFunc::Count
-            | AggFunc::Min
-            | AggFunc::Max
-            | AggFunc::AnyValue
-            | AggFunc::BoolAnd
-            | AggFunc::BoolOr
-            | AggFunc::ArgMin
-            | AggFunc::ArgMax => true,
-            AggFunc::Sum | AggFunc::Avg => {
-                let (Some(arg), Some(out)) = (
-                    args.first().and_then(|a| a.data_type(schema).ok()),
-                    output.fields.get(group_len + i),
-                ) else {
-                    return false;
-                };
-                arg.is_float()
-                    || out.data_type.is_float()
-                    || max_rows
-                        .get_or_insert_with(|| LogicalProperties::derive(input).max_rows)
-                        .is_some_and(|rows| sum_bound(&arg, &out.data_type, rows as u64).is_some())
-            }
-            _ => false,
-        }
-    })
-}
-
-/// Returns whether `expr` has non-volatile evaluation semantics.
+/// Returns whether `expr` has non-volatile, non-set-returning evaluation semantics.
 pub(crate) fn expr_is_non_volatile(expr: &Expr) -> bool {
-    expr.intrinsic_properties().volatility != Volatility::Volatile
+    expr.intrinsic_properties().is_deterministic()
 }
 
 /// Returns whether every expression in a `Project` is non-volatile so a filter
@@ -836,37 +689,16 @@ pub(crate) fn project_exprs_non_volatile(exprs: &[Expr]) -> bool {
     exprs.iter().all(expr_is_non_volatile)
 }
 
-fn project_exprs_infallible(
-    exprs: &[Expr],
-    schema: &Schema,
-    props: Option<&LogicalProperties>,
-) -> bool {
-    exprs.iter().all(|e| {
-        expr_is_infallible(e, Some(schema))
-            || props.is_some_and(|p| {
-                expr_proven_numeric_bound(e, schema, p, false).is_some()
-                    || offset::date_offset(e, schema, p).is_some()
-            })
-    })
+/// Returns whether every window expression is non-volatile.
+pub(crate) fn window_exprs_non_volatile(windows: &[WindowExpr]) -> bool {
+    windows
+        .iter()
+        .all(|w| w.expressions().all(expr_is_non_volatile))
 }
 
-pub(crate) fn project_siblings_infallible(
-    exprs: &[Expr],
-    schema: &Schema,
-    props: &LogicalProperties,
-) -> bool {
-    project_exprs_infallible(exprs, schema, Some(props))
-}
-
-/// Single SSOT predicate for whether all sibling expressions of a `Project` may
-/// be skipped when a filter crosses the projection: every expression must be
-/// both infallible and non-volatile.
-pub(crate) fn project_siblings_crossable(
-    exprs: &[Expr],
-    schema: &Schema,
-    props: Option<&LogicalProperties>,
-) -> bool {
-    project_exprs_non_volatile(exprs) && project_exprs_infallible(exprs, schema, props)
+/// Returns whether every grouping and aggregate expression is non-volatile.
+pub(crate) fn aggr_exprs_non_volatile(group_exprs: &[Expr], aggr_exprs: &[Expr]) -> bool {
+    group_exprs.iter().all(expr_is_non_volatile) && aggr_exprs.iter().all(expr_is_non_volatile)
 }
 
 impl PartitionKeys {

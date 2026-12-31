@@ -15,16 +15,10 @@
 //! Narrows a shared definition to the rows its consumers keep.
 //!
 //! Every consumer of a definition `D` filters it by some `P_i`, so `D` only has to produce
-//! rows satisfying `P_1 OR ... OR P_n`. The consumers keep their own filters, which leaves
-//! two ways to change a result, and both are ruled out here:
-//!
-//! * An expression that can fail must still see every row it saw before. [`collect`] only gathers
-//!   predicates that run before any such expression on the path from the consumer, so an operator
-//!   above them never observes a row the restriction removes.
-//! * An error inside `D` must not disappear. A materialized `D` therefore has to be infallible. An
-//!   inlinable `D` may also contain arithmetic and aggregates that can overflow, provided nothing
-//!   in it rejects an input value, such as a cast or a division. An overflow among rows that no
-//!   consumer reads then goes unreported, as it does when a filter moves below a sum.
+//! rows satisfying `P_1 OR ... OR P_n`. The consumers keep their own filters; under one-way
+//! algebraic refinement, only infallible non-volatile predicates collected before any volatile
+//! consumer boundary restrict `D`, so valid queries never gain spurious errors or alter
+//! volatile draw counts.
 //!
 //! The restriction then moves through `D` as an ordinary filter.
 
@@ -33,18 +27,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_function::expr_is_infallible;
-use goose_ir::BinaryOp;
 use goose_ir::CteDef;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::IrError;
-use goose_ir::JoinKind;
-use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
-use goose_ir::Transformed;
-use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::memo::CteEnv;
@@ -52,17 +39,13 @@ use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
-use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::widen_domain;
 use goose_ir::split_conjunction;
 use goose_ir::split_conjunction_ref;
-use goose_ir::tree::map_expr_children_infallible;
 
 use crate::algebra::CteBlockAnalysis;
-use crate::algebra::join_exprs_safe;
-use crate::algebra::node_is_infallible;
 use crate::rules::equivalence;
 use crate::rules::predicate_pushdown::NodeMemoHint;
 use crate::rules::predicate_pushdown::PushArgs;
@@ -72,10 +55,8 @@ use crate::rules::predicate_pushdown::push_in_scope;
 use crate::rules::predicate_pushdown::safety::MAX_PROJECTED_PREDICATE_BYTES;
 use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
 use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
-use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
 use crate::rules::predicate_pushdown::safety::predicate_bytes;
-use crate::rules::predicate_pushdown::safety::project_siblings_crossable;
-use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
+use crate::rules::predicate_pushdown::safety::project_exprs_non_volatile;
 #[cfg(feature = "test-utils")]
 use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
 #[cfg(feature = "test-utils")]
@@ -86,7 +67,6 @@ use crate::rules::predicate_pushdown::test_counters::TEST_CTE_REBOUND_COLUMNS;
 use crate::rules::predicate_pushdown::test_counters::TEST_CTE_SITE_INTERVALS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::Replay;
-use crate::support::bindings::column_id;
 use crate::support::bindings::count_slot_fields;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::single_slot;
@@ -136,9 +116,7 @@ pub(crate) fn restrict_definitions(
         let def = &mut rest[0];
         // A definition cannot see itself, so hide its facts while it is rewritten.
         let props = ctx.scope.remove(&def.id);
-        ctx.structural_scope.remove(&def.id);
         if let (Some(consumers), Some(props)) = (uses.remove(&def.id), props)
-            && (props.infallible || (!def.materialized && plan_only_overflows(&def.plan)))
             && let Some(bounds) = consumer_bounds(&def.plan, consumers, &props, ctx.scope)
         {
             let mut definitions = enclosing.clone();
@@ -161,72 +139,6 @@ pub(crate) fn restrict_definitions(
         collect(&def.plan, Some(states[i].id), vec![], ctx.memo, &mut uses);
     }
     Ok(changed)
-}
-
-/// Whether numeric overflow is the only error `plan` can raise. Definitions behind a
-/// reference are judged on their own.
-#[stacksafe::stacksafe]
-fn plan_only_overflows(plan: &LogicalPlan) -> bool {
-    let all = |input: &LogicalPlan, exprs: &[&[Expr]]| {
-        let source = input.schema_ref();
-        let mut exprs = exprs.iter().copied().flatten();
-        exprs.all(|e| expr_only_overflows(e, &source))
-    };
-    let node_ok = match plan {
-        LogicalPlan::CteRef { .. } | LogicalPlan::WithCtes { .. } => true,
-        LogicalPlan::Filter { input, predicate } => all(input, &[std::slice::from_ref(predicate)]),
-        LogicalPlan::Project { input, exprs, .. } => all(input, &[exprs]),
-        LogicalPlan::Aggregate {
-            input,
-            group_exprs,
-            aggr_exprs,
-            ..
-        } => all(input, &[group_exprs, aggr_exprs]),
-        // Only a scalar-subquery join rejects an input, when a second row matches.
-        LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Regular(kind),
-            condition,
-            ..
-        } if *kind != JoinType::Single => {
-            join_exprs_safe(&left.schema_ref(), &right.schema_ref(), condition.as_ref())
-        }
-        _ => node_is_infallible(plan, &HashMap::new()),
-    };
-    node_ok && plan.children().into_iter().all(plan_only_overflows)
-}
-
-/// Whether numeric overflow is the only error `expr` can raise. A column in place of each
-/// computed operand isolates the errors of the operator itself.
-#[stacksafe::stacksafe]
-fn expr_only_overflows(expr: &Expr, schema: &Schema) -> bool {
-    if expr_is_total_for_filter(expr, schema) {
-        return true;
-    }
-    let operator_ok = match expr {
-        Expr::Aggregate { .. } => true,
-        Expr::BinaryExpr {
-            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
-            ..
-        } => expr.data_type(schema).is_ok_and(|ty| ty.is_numeric()),
-        _ => {
-            let mut operands = Schema::empty();
-            let operator = map_expr_children_infallible(expr.clone(), |operand| {
-                if matches!(operand, Expr::Literal(_)) {
-                    return Transformed::no(operand);
-                }
-                let ty = operand.data_type(schema).unwrap_or(DataType::Null);
-                let field =
-                    Field::new(operands.len().to_string(), ty, true).with_id(next_column_id());
-                let column = col_ref(&field);
-                operands.fields.push(field);
-                Transformed::yes(column)
-            });
-            expr_is_infallible(&operator.data, Some(&operands))
-        }
-    };
-    operator_ok && !expr.any_child(|operand| !expr_only_overflows(operand, schema))
 }
 
 /// Pushes `bounds` into `producer` within the node budget. Substitution through computed
@@ -334,13 +246,11 @@ fn collect(
             exprs,
             schema,
         } => {
-            let source = input.schema_ref();
-            let restrictions =
-                if restrictions.is_empty() || !project_siblings_crossable(exprs, &source, None) {
-                    vec![]
-                } else {
-                    project_restrictions(&restrictions, schema, exprs)
-                };
+            let restrictions = if restrictions.is_empty() || !project_exprs_non_volatile(exprs) {
+                vec![]
+            } else {
+                project_restrictions(&restrictions, schema, exprs)
+            };
             collect(input, first_id, restrictions, memo, uses);
         }
         _ => {
@@ -351,18 +261,15 @@ fn collect(
     }
 }
 
-/// Conjuncts that run before the first one that can fail. Once a conjunct can fail, rows
-/// rejected `above` this filter have already been evaluated by it.
+/// Collects infallible non-volatile conjuncts before any volatile conjunct. A volatile
+/// conjunct acts as a barrier so predicates above it do not shift its evaluation count.
 fn filter_restrictions(input: &LogicalPlan, predicate: &Expr, above: Vec<Expr>) -> Vec<Expr> {
     let schema = input.schema_ref();
     let parts = split_conjunction_ref(predicate);
     let index = (parts.len() > 1).then(|| SchemaSlotIndex::new(&schema));
     // The totality check resolves operand types too. For a single-slot restriction, give
     // it just the field that the input index resolved.
-    let total = |e: &Expr| {
-        if !expr_is_non_volatile(e) {
-            return false;
-        }
+    let is_infallible = |e: &Expr| {
         if let Some(index) = &index
             && let Some(i) = single_slot(e, |c| index.unique_slot(c))
         {
@@ -370,12 +277,19 @@ fn filter_restrictions(input: &LogicalPlan, predicate: &Expr, above: Vec<Expr>) 
         }
         expr_is_infallible(e, Some(&schema))
     };
-    let safe = parts.iter().take_while(|e| total(e)).count();
-    if safe < parts.len() {
-        return parts[..safe].iter().copied().cloned().collect();
-    }
-    let mut restrictions = above;
-    restrictions.extend(parts.into_iter().cloned());
+    let non_volatile = parts.iter().take_while(|e| expr_is_non_volatile(e)).count();
+    let mut restrictions = if non_volatile < parts.len() {
+        Vec::new()
+    } else {
+        above
+    };
+    restrictions.extend(
+        parts[..non_volatile]
+            .iter()
+            .copied()
+            .filter(|e| is_infallible(e))
+            .cloned(),
+    );
     restrictions
 }
 
@@ -394,14 +308,9 @@ fn project_restrictions(restrictions: &[Expr], schema: &Schema, exprs: &[Expr]) 
 
 /// Rewrites a consumer predicate over the producer's columns. `None` when a column does not
 /// replay the producer slot it reads.
-fn rebind(
-    predicate: &Expr,
-    consumer: &Schema,
-    replay: &Replay<'_>,
-    producer_infallible: bool,
-) -> Option<Expr> {
-    let schema = replay.producer();
+fn rebind(predicate: &Expr, consumer: &Schema, replay: &Replay<'_>) -> Option<Expr> {
     let producer_index = replay.index();
+    debug_assert_eq!(producer_index.schema(), replay.producer());
     let agrees = replay.matches(consumer);
     count_slot_fields(consumer.len());
     let consumer_index = SchemaSlotIndex::new(consumer);
@@ -412,27 +321,6 @@ fn rebind(
         let i = consumer_index.unique_slot(c)?;
         if !agrees(i) {
             return None;
-        }
-        // Rebinding must not enable a new filter below a fallible producer,
-        // except when the consumer carries fresh SSA ColumnIds with identical
-        // name, type, and nullability at the same positional slot.
-        if !producer_infallible {
-            let id = column_id(c)?;
-            count_slot_fields(2);
-            let exact_same_key = producer_index.unique_slot(c) == Some(i)
-                && producer_index.first_by_id(id) == Some(i)
-                && schema.field(i).column_id() == id;
-            let cf = consumer.field(i);
-            let pf = schema.field(i);
-            let fresh_ssa = cf.column_id().is_bound()
-                && id == cf.column_id()
-                && producer_index.first_by_id(id).is_none()
-                && cf.name == pf.name
-                && cf.data_type == pf.data_type
-                && cf.nullable == pf.nullable;
-            if !exact_same_key && !fresh_ssa {
-                return None;
-            }
         }
         count_slot_fields(1);
         producer_index.resolved_col_ref(i)
@@ -483,9 +371,6 @@ fn consumer_bounds(
     scope: &mut HashMap<u64, LogicalProperties>,
 ) -> Option<Vec<Expr>> {
     let schema = plan.schema();
-    if !props.infallible && !schema_has_unique_legacy_keys(&schema) {
-        return None;
-    }
     let mut unique = Vec::new();
     let mut unique_keys = Vec::new();
     let mut sites = Vec::with_capacity(consumers.len());
@@ -494,7 +379,7 @@ fn consumer_bounds(
         if site.schema.len() != schema.len() {
             return None;
         }
-        let p = rebind(&site.predicate?, &site.schema, &replay, props.infallible)?;
+        let p = rebind(&site.predicate?, &site.schema, &replay)?;
         // One extra distinct predicate rules out building an OR. Domain
         // union is idempotent, so it can still consume all sites below.
         if unique.len() <= MAX_CTE_DISJUNCTS {
@@ -553,13 +438,13 @@ fn consumer_bounds(
             let columns = column_side_predicates(
                 &or,
                 &schema,
-                props.infallible,
+                true,
                 MAX_CTE_PREDICATE_NODES * MAX_CTE_DISJUNCTS,
             );
             has_budget = has_budget && columns.into_iter().all(|b| add(b, &mut implied));
         }
     }
-    if has_budget && props.infallible {
+    if has_budget {
         for (i, domain) in common_domains(sites, index) {
             count_slot_fields(1);
             let Some(col) = index.resolved_col_ref(i) else {

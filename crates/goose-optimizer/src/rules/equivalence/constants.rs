@@ -31,13 +31,14 @@ use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction_ref;
 
-use crate::algebra::join_exprs_safe;
+#[cfg(feature = "test-utils")]
 use crate::rules::equivalence::DirectConsts;
+#[cfg(feature = "test-utils")]
 use crate::rules::equivalence::bound;
-use crate::rules::equivalence::classes::bare_resolves;
 use crate::rules::equivalence::classes::key_constraints;
 use crate::rules::equivalence::classes::rename_constraint;
 use crate::rules::equivalence::classes::transfer_directed_bound;
+#[cfg(feature = "test-utils")]
 use crate::rules::equivalence::compact;
 use crate::rules::equivalence::implied;
 use crate::rules::equivalence::resolved_slot;
@@ -51,6 +52,7 @@ use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
 use crate::support::bindings::substitute_columns;
 
+#[cfg(feature = "test-utils")]
 impl DirectConsts {
     pub fn new() -> Self {
         Self::default()
@@ -81,6 +83,7 @@ impl DirectConsts {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn derive_direct_consts(
     plan: &LogicalPlan,
     mut children: Vec<DirectConsts>,
@@ -193,39 +196,6 @@ pub(crate) fn derive_direct_consts(
     }
 }
 
-pub(crate) fn derive_direct_if_needed(
-    plan: &LogicalPlan,
-    children: Vec<DirectConsts>,
-    allow_ineq: bool,
-) -> DirectConsts {
-    if allow_ineq {
-        DirectConsts::new()
-    } else {
-        derive_direct_consts(plan, children)
-    }
-}
-
-pub(crate) fn derive_post_rewrite_direct(
-    rewritten: &LogicalPlan,
-    transformed: bool,
-    child_directs: Vec<DirectConsts>,
-    allow_ineq: bool,
-) -> DirectConsts {
-    if allow_ineq {
-        return DirectConsts::new();
-    }
-    if transformed {
-        if let LogicalPlan::Filter { input, .. } = rewritten {
-            let base = derive_direct_consts(input, child_directs);
-            derive_direct_consts(rewritten, vec![base])
-        } else {
-            DirectConsts::new()
-        }
-    } else {
-        derive_direct_consts(rewritten, child_directs)
-    }
-}
-
 pub(crate) fn drop_redundant_const_join_keys(
     plan: &mut LogicalPlan,
     ls: &Schema,
@@ -285,64 +255,40 @@ pub(crate) fn drop_redundant_const_join_keys(
 
 pub(crate) struct ConstRewriteCustom {
     pub(crate) plan: LogicalPlan,
-    pub(crate) safe: bool,
     pub(crate) props: Arc<LogicalProperties>,
     pub(crate) schema: Arc<Schema>,
-    pub(crate) direct_consts: DirectConsts,
 }
 
 #[derive(Default)]
 pub(crate) struct ChildOutputs {
     pub(crate) props: Vec<Arc<LogicalProperties>>,
     pub(crate) schemas: Vec<Arc<Schema>>,
-    pub(crate) safes: Vec<bool>,
-    pub(crate) directs: Vec<DirectConsts>,
 }
 
 pub(crate) fn apply_constant_rewrites(
     plan: &mut LogicalPlan,
-    allow_ineq: bool,
-    orig_safe: bool,
     children: &mut ChildOutputs,
 ) -> Result<(bool, Option<ConstRewriteCustom>), goose_ir::IrError> {
     let ChildOutputs {
         props: child_props,
         schemas: child_schemas,
-        safes: child_safes,
-        directs: child_directs,
     } = children;
     match plan {
-        // Even an empty branch can prevent a filter from entering a fallible
-        // sibling. Check all branches before changing the set of inputs.
-        LogicalPlan::Union { inputs, schema }
-            if allow_ineq
-                && child_props
-                    .iter()
-                    .zip(child_safes.iter())
-                    .all(|(prop, safe)| {
-                        #[cfg(feature = "test-utils")]
-                        TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + 1));
-                        prop.infallible || *safe
-                    }) =>
-        {
+        LogicalPlan::Union { inputs, schema } => {
+            #[cfg(feature = "test-utils")]
+            TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + child_props.len()));
             if !child_props.iter().any(|p| p.is_contradictory()) {
                 return Ok((false, None));
             }
             let mut kept_inputs = Vec::with_capacity(inputs.len());
             let mut kept_props = Vec::with_capacity(inputs.len());
-            let mut kept_safes = Vec::with_capacity(inputs.len());
-            let mut kept_directs = Vec::with_capacity(inputs.len());
-            for (((branch, prop), &csafe), cdir) in std::mem::take(inputs)
+            for (branch, prop) in std::mem::take(inputs)
                 .into_iter()
                 .zip(std::mem::take(child_props))
-                .zip(child_safes.iter())
-                .zip(std::mem::take(child_directs))
             {
                 if !prop.is_contradictory() {
                     kept_inputs.push(branch);
                     kept_props.push(prop);
-                    kept_safes.push(csafe);
-                    kept_directs.push(cdir);
                 }
             }
             if kept_inputs.is_empty() {
@@ -353,10 +299,8 @@ pub(crate) fn apply_constant_rewrites(
                     true,
                     Some(ConstRewriteCustom {
                         plan: empty,
-                        safe: true,
                         props,
                         schema: out_schema,
-                        direct_consts: DirectConsts::new(),
                     }),
                 ));
             }
@@ -378,10 +322,8 @@ pub(crate) fn apply_constant_rewrites(
                         true,
                         Some(ConstRewriteCustom {
                             plan: only_branch,
-                            safe: kept_safes[0],
                             props: only_prop,
                             schema: only_schema,
-                            direct_consts: kept_directs.pop().unwrap(),
                         }),
                     ));
                 }
@@ -394,10 +336,8 @@ pub(crate) fn apply_constant_rewrites(
                 true,
                 Some(ConstRewriteCustom {
                     plan: union_plan,
-                    safe: kept_safes.iter().all(|&s| s),
                     props,
                     schema: out_schema,
-                    direct_consts: DirectConsts::new(),
                 }),
             ))
         }
@@ -406,7 +346,6 @@ pub(crate) fn apply_constant_rewrites(
             if in_consts.is_empty() {
                 return Ok((false, None));
             }
-            let in_direct = &child_directs[0];
             let in_schema = child_schemas[0].as_ref();
             let mut changed = false;
             for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
@@ -415,9 +354,7 @@ pub(crate) fn apply_constant_rewrites(
                     let i = slot(column, in_schema)?;
                     let val = in_consts.get(&i)?;
                     let ty = &in_schema.field(i).data_type;
-                    ((allow_ineq || in_direct.get(i) == Some(val))
-                        && is_substitutable_eq_type(ty)
-                        && val.data_type() == *ty)
+                    (is_substitutable_eq_type(ty) && val.data_type() == *ty)
                         .then(|| lit(val.clone()))
                 });
                 // Skip substitutions that alter the expression's or any subexpression's
@@ -445,20 +382,13 @@ pub(crate) fn apply_constant_rewrites(
             schema,
         } if default_groups.is_empty() && grouping_sets.is_empty() && group_exprs.len() >= 2 => {
             let in_consts = &child_props[0].constants;
-            let in_direct = &child_directs[0];
             let in_schema = child_schemas[0].as_ref();
             let mut const_slots: Vec<Option<ScalarValue>> = Vec::with_capacity(group_exprs.len());
             let mut const_count = 0usize;
             for (i, g) in group_exprs.iter().enumerate() {
                 let c = expression_constant(g, in_schema, in_consts)
                     .cloned()
-                    .filter(|v| {
-                        v.data_type() == schema.field(i).data_type
-                            && (allow_ineq
-                                || matches!(g, Expr::Literal(lv) if lv == v)
-                                || resolved_slot(g, in_schema)
-                                    .is_some_and(|s| in_direct.get(s) == Some(v)))
-                    });
+                    .filter(|v| v.data_type() == schema.field(i).data_type);
                 if c.is_some() {
                     const_count += 1;
                 }
@@ -498,8 +428,6 @@ pub(crate) fn apply_constant_rewrites(
                     &agg,
                     &std::mem::take(child_props),
                 ));
-                let agg_direct =
-                    derive_direct_if_needed(&agg, std::mem::take(child_directs), allow_ineq);
                 let proj = LogicalPlan::Project {
                     input: Box::new(agg),
                     exprs: proj_exprs,
@@ -507,15 +435,12 @@ pub(crate) fn apply_constant_rewrites(
                 };
                 let proj_props = Arc::new(LogicalProperties::from_shared(&proj, &[agg_props]));
                 let proj_schema = proj_props.schema.clone().expect("derived schema");
-                let proj_direct = derive_direct_if_needed(&proj, vec![agg_direct], allow_ineq);
                 Ok((
                     true,
                     Some(ConstRewriteCustom {
                         plan: proj,
-                        safe: orig_safe,
                         props: proj_props,
                         schema: proj_schema,
-                        direct_consts: proj_direct,
                     }),
                 ))
             } else {
@@ -526,25 +451,16 @@ pub(crate) fn apply_constant_rewrites(
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct KeyBoundFlags {
-    pub(crate) reverse: bool,
-    pub(crate) allow_ineq: bool,
-    pub(crate) target_infallible: bool,
-}
-
 pub(crate) fn propagate_key_bounds(
     (source, source_props): (&LogicalPlan, &LogicalProperties),
     (target, target_props): (&mut LogicalPlan, &mut Arc<LogicalProperties>),
     condition: Option<&Expr>,
     asof_edge: Option<(&Expr, &Expr, BinaryOp)>,
-    flags: KeyBoundFlags,
+    reverse: bool,
 ) -> Result<bool, goose_ir::IrError> {
-    let KeyBoundFlags {
-        reverse,
-        allow_ineq,
-        target_infallible,
-    } = flags;
+    if condition.is_some_and(|c| !c.is_deterministic_scalar()) {
+        return Ok(false);
+    }
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     let mut keys = HashSet::new();
@@ -557,9 +473,6 @@ pub(crate) fn propagate_key_bounds(
     } else {
         (&src_schema, &dst_schema)
     };
-    if !join_exprs_safe(l, r, condition) {
-        return Ok(false);
-    }
     let (on, residual) = crate::support::bindings::split_join_condition_infallible(condition, l, r);
     // Collect `(src_slot, dst_slot, edge_op)` where `edge_op` relates `dst <edge_op> src`.
     let mut edges: Vec<(usize, usize, BinaryOp)> = Vec::with_capacity(on.len() + 2);
@@ -572,42 +485,40 @@ pub(crate) fn propagate_key_bounds(
             edges.push((li, ri, BinaryOp::Eq));
         }
     }
-    if allow_ineq && target_infallible {
-        if let Some(res) = &residual {
-            for term in split_conjunction_ref(res) {
-                if let Expr::BinaryExpr {
-                    left,
-                    op: op @ (BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq),
-                    right,
-                    ..
-                } = term
-                {
-                    if let (Some(li), Some(ri)) = (
-                        resolved_slot(left, &src_schema),
-                        resolved_slot(right, &dst_schema),
-                    ) {
-                        if let Some(flipped) = op.flip_comparison() {
-                            edges.push((li, ri, flipped));
-                        }
-                    } else if let (Some(ri), Some(li)) = (
-                        resolved_slot(left, &dst_schema),
-                        resolved_slot(right, &src_schema),
-                    ) {
-                        edges.push((li, ri, *op));
+    if let Some(res) = &residual {
+        for term in split_conjunction_ref(res) {
+            if let Expr::BinaryExpr {
+                left,
+                op: op @ (BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq),
+                right,
+                ..
+            } = term
+            {
+                if let (Some(li), Some(ri)) = (
+                    resolved_slot(left, &src_schema),
+                    resolved_slot(right, &dst_schema),
+                ) {
+                    if let Some(flipped) = op.flip_comparison() {
+                        edges.push((li, ri, flipped));
                     }
+                } else if let (Some(ri), Some(li)) = (
+                    resolved_slot(left, &dst_schema),
+                    resolved_slot(right, &src_schema),
+                ) {
+                    edges.push((li, ri, *op));
                 }
             }
         }
-        if let Some((left_time, right_time, op)) = asof_edge
-            && !reverse
-            && let (Some(li), Some(ri)) = (
-                resolved_slot(left_time, &src_schema),
-                resolved_slot(right_time, &dst_schema),
-            )
-            && let Some(flipped) = op.flip_comparison()
-        {
-            edges.push((li, ri, flipped));
-        }
+    }
+    if let Some((left_time, right_time, op)) = asof_edge
+        && !reverse
+        && let (Some(li), Some(ri)) = (
+            resolved_slot(left_time, &src_schema),
+            resolved_slot(right_time, &dst_schema),
+        )
+        && let Some(flipped) = op.flip_comparison()
+    {
+        edges.push((li, ri, flipped));
     }
     'keys: for (li, ri, edge_op) in edges {
         let (lf, rf) = (src_schema.field(li), dst_schema.field(ri));
@@ -620,18 +531,13 @@ pub(crate) fn propagate_key_bounds(
         if edge_op != BinaryOp::Eq && matches!(lf.data_type, DataType::Boolean | DataType::Null) {
             continue;
         }
-        if !target_infallible
-            && (!bare_resolves(&src_schema, li) || !bare_resolves(&dst_schema, ri))
-        {
-            continue;
-        }
         if !keys.insert((li, ri, edge_op)) {
             continue;
         }
         if keys.len() > MAX_SUBSTITUTED_PREDICATE_NODES {
             break;
         }
-        let preds = key_constraints(source, source_props, li, target_infallible);
+        let preds = key_constraints(source, source_props, li);
         let Some(column) = resolved_col_ref(&dst_schema, ri) else {
             continue;
         };

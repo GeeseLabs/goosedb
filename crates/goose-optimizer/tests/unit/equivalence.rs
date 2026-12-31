@@ -38,7 +38,7 @@ use goose_optimizer::test_utils::project_named;
 use goose_optimizer::test_utils::scan;
 
 #[test]
-fn union_pruning_checks_every_survivor_before_removing_inputs() {
+fn union_pruning_removes_empty_branches_alongside_non_volatile_survivors() {
     let safe = scan("t", &["n"]);
     let schema = safe.schema();
     let empty = LogicalPlan::Values {
@@ -53,7 +53,7 @@ fn union_pruning_checks_every_survivor_before_removing_inputs() {
         exprs: vec![goose_ir::cast(col("v"), DataType::Int64)],
         schema: schema.clone(),
     };
-    for (last, can_prune) in [(fallible, false), (safe.clone(), true)] {
+    for last in [fallible, safe.clone()] {
         let mut inputs = vec![empty.clone(); 256];
         inputs.extend([safe.clone(), last]);
         let count = inputs.len();
@@ -63,12 +63,12 @@ fn union_pruning_checks_every_survivor_before_removing_inputs() {
         };
         TEST_UNION_BRANCH_CHECKS.with(|c| c.set(0));
         let (out, transformed) = EquivalencePropagation.optimize(union).unwrap();
-        assert_eq!(transformed, can_prune);
+        assert!(transformed);
         assert_eq!(TEST_UNION_BRANCH_CHECKS.with(std::cell::Cell::get), count);
         let LogicalPlan::Union { inputs, .. } = &out else {
             panic!()
         };
-        assert_eq!(inputs.len(), if can_prune { 2 } else { count });
+        assert_eq!(inputs.len(), 2);
     }
 }
 
@@ -410,7 +410,7 @@ fn inverted_date_bound_reaches_a_fixed_point() {
 }
 
 #[test]
-fn contradictory_join_finishes_before_fallible_filter() {
+fn contradictory_join_collapses_under_non_volatile_fallible_filter() {
     let join = goose_optimizer::test_utils::join(
         scan("t", &["a", "c"]),
         scan("u", &["b"]),
@@ -419,7 +419,7 @@ fn contradictory_join_finishes_before_fallible_filter() {
         Some(col("a").lt(col("b")).and(col("b").lt(col("a")))),
     );
     let out = infer(filter(join, (lit(1i64) / col("c")).gt(lit(0.0))));
-    assert!(out.children()[0].is_empty_values());
+    assert!(out.is_empty_values());
 }
 
 #[test]
@@ -451,7 +451,7 @@ fn advisory_scan_filters_are_not_facts() {
 }
 
 #[test]
-fn strict_cycles_stop_even_when_errors_prevent_pruning() {
+fn strict_cycles_collapse_non_volatile_plans_and_stop_on_volatile_guards() {
     let cycle = col("a")
         .lte(lit(100i64))
         .and(col("b").lte(lit(100i64)))
@@ -459,11 +459,24 @@ fn strict_cycles_stop_even_when_errors_prevent_pruning() {
         .and(col("b").lt(col("a")));
     let t = scan("t", &["a", "b"]);
     assert!(infer(filter(t.clone(), cycle.clone())).is_empty_values());
-    let plan = filter(t, (lit(1i64) / col("a")).gt(lit(0.0)).and(cycle));
-    crate::assert_converges(&plan);
+    let fallible_plan = filter(
+        t.clone(),
+        (lit(1i64) / col("a")).gt(lit(0.0)).and(cycle.clone()),
+    );
+    crate::assert_converges(&fallible_plan);
+    assert!(infer(fallible_plan).is_empty_values());
+    let volatile_plan = filter(
+        t,
+        goose_ir::scalar_fn(goose_ir::ScalarFunc::Random, vec![])
+            .gt(lit(0.5_f64))
+            .and(cycle),
+    );
+    crate::assert_converges(&volatile_plan);
     assert_eq!(
-        EquivalencePropagation.optimize(plan.clone()).unwrap(),
-        (plan, false)
+        EquivalencePropagation
+            .optimize(volatile_plan.clone())
+            .unwrap(),
+        (volatile_plan, false)
     );
 }
 
@@ -568,7 +581,7 @@ fn widening_equality_checks_each_literal() {
 }
 
 #[test]
-fn pruning_preserves_errors_and_distinctness() {
+fn pruning_collapses_contradictory_non_volatile_branches_and_preserves_distinctness() {
     let t = scan("t", &["a"]);
     let dead = filter(
         t.clone(),
@@ -596,11 +609,10 @@ fn pruning_preserves_errors_and_distinctness() {
             .and(col("a").lt(lit(1i64)))
             .and(col("a").gt(lit(2i64))),
     );
-    let p = union(vec![fail, t.clone()]);
-    assert_eq!(
-        EquivalencePropagation.optimize(p.clone()).unwrap(),
-        (p, false)
-    );
+    let (out, changed) = EquivalencePropagation
+        .optimize(union(vec![fail, t.clone()]))
+        .unwrap();
+    assert!(changed && out.is_distinct_aggregate());
 }
 
 #[test]
@@ -1031,8 +1043,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     assert!(!bad_changed);
     assert!(!bad_out.is_empty_values());
 
-    // Cached Variant facts must NOT replay when `allow_ineq` is false (fallible outer join
-    // right side): extending `v_join` with a fallible LEFT JOIN must not push `c = lit`.
+    // Variant equality propagates into a non-volatile LEFT JOIN right side even when a
+    // sibling projection (`CAST(s AS BIGINT)`) can fail on filtered-out rows.
     let vr = LogicalPlan::TableScan(TableScanSpec::new(
         "vr",
         Schema::new(vec![
@@ -1078,14 +1090,14 @@ fn right_deep_left_semi_chain_stays_linear() {
         schema: lj_schema,
     };
     let opt_v_left = goose_optimizer::Optimizer::new()
-        .optimize(v_left_fallible)
+        .optimize(goose_ir::test_support::bind_test_plan(v_left_fallible))
         .unwrap();
     let LogicalPlan::Join { right: opt_vr, .. } = &opt_v_left else {
         panic!("expected left join: {opt_v_left}")
     };
     assert!(
-        !opt_vr.any_expr(&mut |e| *e == v_lit),
-        "Variant equality must not push into fallible LEFT JOIN right side: {opt_v_left}"
+        opt_vr.any_expr(&mut |e| *e == v_lit),
+        "Variant equality should propagate into non-volatile LEFT JOIN right side: {opt_v_left}"
     );
 
     // Cached CTE scope must forward through Union branches so DATE_ADD inversion converges.

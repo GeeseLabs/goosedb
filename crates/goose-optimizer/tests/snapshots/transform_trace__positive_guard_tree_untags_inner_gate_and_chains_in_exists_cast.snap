@@ -650,7 +650,7 @@ WithCtes
 │                 │ facts: const={__subquery_6=true}, not_null=[__subquery_6]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -703,11 +703,9 @@ WithCtes
 │        │        └─ Limit: skip=0, fetch=Some(1)
 │        │           │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
 │        │           └─ Project: [true AS __subquery_14]
-│        │              │ facts: rows=0 (empty), fallible, const={__subquery_14=true}, not_null=[__subquery_14]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │              │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
+│        │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│        │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__subquery_16=true}, not_null=[__subquery_16]
 │           └─ Project: [true AS __subquery_16]
@@ -776,7 +774,7 @@ WithCtes
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_25 AS __subquery_27]
+│        └─ Project: [true AS __subquery_27]
 │           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
 │           └─ CteRef 7
 │                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
@@ -810,11 +808,9 @@ WithCtes
 │     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │  │           │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
 │     │        │  │  │           └─ Project: [true AS __subquery_14]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__subquery_14=true}, not_null=[__subquery_14]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │              │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
+│     │        │  │  │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│     │        │  │  │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │     └─ Project: [true AS __subquery_16]
@@ -847,7 +843,7 @@ WithCtes
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
-│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        ├─ Project: [true AS __subquery_36]
 │        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
 │        │  └─ CteRef 10
 │        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
@@ -947,7 +943,7 @@ WithCtes
 │                 │ facts: const={__subquery_6=true}, not_null=[__subquery_6]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -1000,11 +996,9 @@ WithCtes
 │        │        └─ Limit: skip=0, fetch=Some(1)
 │        │           │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
 │        │           └─ Project: [true AS __subquery_14]
-│        │              │ facts: rows=0 (empty), fallible, const={__subquery_14=true}, not_null=[__subquery_14]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │              │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
+│        │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│        │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__subquery_16=true}, not_null=[__subquery_16]
 │           └─ Project: [true AS __subquery_16]
@@ -1073,7 +1067,7 @@ WithCtes
 │     └─ Join (LeftAnti): on=[]
 │        │ facts: fallible
 │        ├─ TableScan: fact projection=[*]
-│        └─ Project: [__subquery_25 AS __subquery_27]
+│        └─ Project: [true AS __subquery_27]
 │           │ facts: rows=0..=1, fallible, const={__subquery_27=true}, not_null=[__subquery_27]
 │           └─ CteRef 7
 │                facts: rows=0..=1, const={__subquery_25=true}, not_null=[__subquery_25]
@@ -1107,11 +1101,9 @@ WithCtes
 │     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │  │           │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
 │     │        │  │  │           └─ Project: [true AS __subquery_14]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__subquery_14=true}, not_null=[__subquery_14]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │              │ facts: rows=0 (empty), const={__subquery_14=true}, not_null=[__subquery_14]
+│     │        │  │  │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│     │        │  │  │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__subquery_16=true}, not_null=[__subquery_16]
 │     │        │  │     └─ Project: [true AS __subquery_16]
@@ -1144,7 +1136,7 @@ WithCtes
 │     │ facts: rows=0..=1, fallible
 │     └─ Join (Single): on=[]
 │        │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
-│        ├─ Project: [__subquery_34 AS __subquery_36]
+│        ├─ Project: [true AS __subquery_36]
 │        │  │ facts: rows=0..=1, fallible, const={__subquery_36=true}, not_null=[__subquery_36]
 │        │  └─ CteRef 10
 │        │       facts: rows=0..=1, const={__subquery_34=true}, not_null=[__subquery_34]
@@ -1243,7 +1235,7 @@ WithCtes
 │                 │ facts: const={__const=true}, not_null=[__const]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -1296,11 +1288,9 @@ WithCtes
 │        │        └─ Limit: skip=0, fetch=Some(1)
 │        │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
 │        │           └─ Project: [true AS __const]
-│        │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │              │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
+│        │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│        │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │           └─ Project: [true AS __const]
@@ -1403,11 +1393,9 @@ WithCtes
 │     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │  │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
 │     │        │  │  │           └─ Project: [true AS __const]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │              │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
+│     │        │  │  │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│     │        │  │  │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │        │  │     └─ Project: [true AS __const]
@@ -1540,7 +1528,7 @@ WithCtes
 │                 │ facts: const={__const=true}, not_null=[__const]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -1593,11 +1581,9 @@ WithCtes
 │        │        └─ Limit: skip=0, fetch=Some(1)
 │        │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
 │        │           └─ Project: [true AS __const]
-│        │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │              │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
+│        │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│        │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │           └─ Project: [true AS __const]
@@ -1700,11 +1686,9 @@ WithCtes
 │     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │  │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
 │     │        │  │  │           └─ Project: [true AS __const]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │              │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
+│     │        │  │  │              └─ Values: 0 rows, schema=[__subquery_9: Int64]
+│     │        │  │  │                   facts: rows=0 (empty), not_null=[__subquery_9], bounds={__subquery_9: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │        │  │     └─ Project: [true AS __const]
@@ -1839,7 +1823,7 @@ WithCtes
 │                 │ facts: const={__const=true}, not_null=[__const]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -1889,14 +1873,8 @@ WithCtes
 │        │        │     │ facts: fallible, not_null=[__subquery_12]
 │        │        │     └─ CteRef 4
 │        │        │          facts: not_null=[__subquery_9]
-│        │        └─ Limit: skip=0, fetch=Some(1)
-│        │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│        │           └─ Project: [true AS __const]
-│        │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │        └─ Values: 0 rows, schema=[__const: Boolean]
+│        │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │           └─ Project: [true AS __const]
@@ -1992,14 +1970,8 @@ WithCtes
 │     │        │  │  │        │     │ facts: fallible, not_null=[__subquery_12]
 │     │        │  │  │        │     └─ CteRef 4
 │     │        │  │  │        │          facts: not_null=[__subquery_9]
-│     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
-│     │        │  │  │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│     │        │  │  │           └─ Project: [true AS __const]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │        └─ Values: 0 rows, schema=[__const: Boolean]
+│     │        │  │  │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │        │  │     └─ Project: [true AS __const]
@@ -2134,7 +2106,7 @@ WithCtes
 │                 │ facts: const={__const=true}, not_null=[__const]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -2184,14 +2156,8 @@ WithCtes
 │        │        │     │ facts: fallible, not_null=[__subquery_12]
 │        │        │     └─ CteRef 4
 │        │        │          facts: not_null=[__subquery_9]
-│        │        └─ Limit: skip=0, fetch=Some(1)
-│        │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│        │           └─ Project: [true AS __const]
-│        │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │        └─ Values: 0 rows, schema=[__const: Boolean]
+│        │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │           └─ Project: [true AS __const]
@@ -2287,14 +2253,8 @@ WithCtes
 │     │        │  │  │        │     │ facts: fallible, not_null=[__subquery_12]
 │     │        │  │  │        │     └─ CteRef 4
 │     │        │  │  │        │          facts: not_null=[__subquery_9]
-│     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
-│     │        │  │  │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│     │        │  │  │           └─ Project: [true AS __const]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │        └─ Values: 0 rows, schema=[__const: Boolean]
+│     │        │  │  │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │        │  │     └─ Project: [true AS __const]
@@ -2449,7 +2409,7 @@ WithCtes
 │                 │ facts: const={__const=true}, not_null=[__const]
 │                 └─ CteRef 1
 ├─ CTE 3:
-│  └─ Project: [__subquery_7 AS __subquery_8]
+│  └─ Project: [true AS __subquery_8]
 │     │ facts: rows=0..=1, fallible, const={__subquery_8=true}, not_null=[__subquery_8]
 │     └─ CteRef 2
 │          facts: rows=0..=1, const={__subquery_7=true}, not_null=[__subquery_7]
@@ -2499,14 +2459,8 @@ WithCtes
 │        │        │     │ facts: fallible, not_null=[__subquery_12]
 │        │        │     └─ CteRef 4
 │        │        │          facts: not_null=[__subquery_9]
-│        │        └─ Limit: skip=0, fetch=Some(1)
-│        │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│        │           └─ Project: [true AS __const]
-│        │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│        │              └─ Filter: (__subquery_9 IS NULL)
-│        │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│        │                 └─ CteRef 4
-│        │                      facts: not_null=[__subquery_9]
+│        │        └─ Values: 0 rows, schema=[__const: Boolean]
+│        │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │        └─ Limit: skip=0, fetch=Some(1)
 │           │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │           └─ Project: [true AS __const]
@@ -2602,14 +2556,8 @@ WithCtes
 │     │        │  │  │        │     │ facts: fallible, not_null=[__subquery_12]
 │     │        │  │  │        │     └─ CteRef 4
 │     │        │  │  │        │          facts: not_null=[__subquery_9]
-│     │        │  │  │        └─ Limit: skip=0, fetch=Some(1)
-│     │        │  │  │           │ facts: rows=0 (empty), const={__const=true}, not_null=[__const]
-│     │        │  │  │           └─ Project: [true AS __const]
-│     │        │  │  │              │ facts: rows=0 (empty), fallible, const={__const=true}, not_null=[__const]
-│     │        │  │  │              └─ Filter: (__subquery_9 IS NULL)
-│     │        │  │  │                 │ facts: rows=0 (empty), fallible, not_null=[__subquery_9], bounds={__subquery_9: empty}
-│     │        │  │  │                 └─ CteRef 4
-│     │        │  │  │                      facts: not_null=[__subquery_9]
+│     │        │  │  │        └─ Values: 0 rows, schema=[__const: Boolean]
+│     │        │  │  │             facts: rows=0 (empty), not_null=[__const], bounds={__const: empty}
 │     │        │  │  └─ Limit: skip=0, fetch=Some(1)
 │     │        │  │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
 │     │        │  │     └─ Project: [true AS __const]

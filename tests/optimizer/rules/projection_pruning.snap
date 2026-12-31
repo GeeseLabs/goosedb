@@ -46,19 +46,14 @@ Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
 └─ TableScan: dim projection=[id, region]
 
 
-== retain_left_join_with_fallible_sum
+== positive_eliminate_unneeded_left_join_with_unused_sum
 SELECT d.id, d.region
 FROM dim d
 LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
 ORDER BY d.id NULLS LAST, d.region NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
-└─ Project: [id, region]
-   └─ Join (Left): on=[id = k]
-      ├─ TableScan: dim projection=[id, region]
-      └─ Project: [k]
-         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
-            └─ TableScan: fact projection=[k, qty]
+└─ TableScan: dim projection=[id, region]
 
 
 == positive_prune_unused_columns_from_shared_materialized_cte
@@ -166,15 +161,25 @@ Sort: [id ASC NULLS LAST]
 └─ TableScan: null_only projection=[*]
 
 
-== negative_unused_fallible_projection_retained
+== positive_prune_unused_fallible_non_volatile_projection
 SELECT t.id
 FROM (SELECT id, 100 % val AS rem FROM null_only) t
 ORDER BY t.id
 ---- optimized
 Sort: [id ASC NULLS LAST]
-└─ Project: [id]
-   └─ Project: [id, (100 % val) AS rem]
-      └─ TableScan: null_only projection=[*]
+└─ TableScan: null_only projection=[id]
+
+
+== negative_unused_volatile_projection_retained
+SELECT t.id, t.val
+FROM (SELECT id, val, RANDOM() AS r FROM null_only LIMIT 10) t
+ORDER BY t.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, val]
+   └─ Limit: skip=0, fetch=Some(10)
+      └─ Project: [id, val, RANDOM() AS r]
+         └─ TableScan: null_only projection=[*], limit=10
 
 
 == positive_narrow_intermediate_join_payload_after_join_reorder
