@@ -12,15 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Compile a bound expression DAG into lane registers. Start with
+//! `LaneLowerer` for expressions and `keys` for aggregate key layouts.
+
+mod keys;
+mod literal;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+pub(in crate::primitives) use keys::KeyRegisters;
+pub(in crate::primitives) use keys::KeySource;
 
 use crate::expr_compile::CompiledProgram;
 #[cfg(feature = "test-utils")]
@@ -29,10 +36,6 @@ use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
 use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::simple_predicate;
-use crate::primitives::hash::DEFAULT_HASH_SEED;
-use crate::primitives::key_pack::KeyPackLayout;
-use crate::primitives::key_pack::PackedKeyKind;
-use crate::primitives::key_pack::PackedKeyWidth;
 use crate::primitives::lane_ir::CmpOp;
 use crate::primitives::lane_ir::LaneInst;
 use crate::primitives::lane_ir::LaneProgram;
@@ -323,11 +326,7 @@ impl LaneLowerer {
         self.lower_str_column(slot, max_bytes)
     }
 
-    pub(in crate::primitives) fn lower_str_column(
-        &mut self,
-        slot: usize,
-        max_bytes: u8,
-    ) -> Option<LoweredVal> {
+    fn lower_str_column(&mut self, slot: usize, max_bytes: u8) -> Option<LoweredVal> {
         if max_bytes > 12 {
             return None;
         }
@@ -427,11 +426,7 @@ impl LaneLowerer {
         self.lower_node(&mut LaneRegion::new(block), id)
     }
 
-    pub(in crate::primitives) fn lower_column(
-        &mut self,
-        base_idx: usize,
-        dt: &DataType,
-    ) -> Option<LoweredVal> {
+    fn lower_column(&mut self, base_idx: usize, dt: &DataType) -> Option<LoweredVal> {
         if let Some(bound) = self.env.get(base_idx)? {
             return (bound.data_type == *dt).then(|| bound.clone());
         }
@@ -799,116 +794,6 @@ impl LaneLowerer {
         }
         region.values[id] = Some(lowered.clone());
         Some(lowered)
-    }
-
-    fn lower_literal(&mut self, sv: &ScalarValue, dt: &DataType) -> Option<LoweredVal> {
-        if sv.is_null() {
-            let lane_ty = Self::lane_type_of(dt)?;
-            return Some(LoweredVal {
-                reg: self.emit_null(lane_ty)?,
-                lane_ty,
-                data_type: dt.clone(),
-            });
-        }
-        match sv {
-            ScalarValue::Boolean(b) => {
-                let reg = self.const64(u64::from(*b), LaneType::Bool)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
-                })
-            }
-            ScalarValue::Int8(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int16(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => {
-                let reg = self.const64(*v as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt8(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt16(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt32(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt64(v) => {
-                let reg = self.const64(*v, LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Float32(v) => {
-                let reg = self.const64((*v as f64).to_bits(), LaneType::F64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::F64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Float64(v) => {
-                let reg = self.const64(v.to_bits(), LaneType::F64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::F64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Decimal128(v, p, s) => {
-                let reg = self.const128(Wide128::from_i128(*v))?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::Wide128,
-                    data_type: DataType::Decimal(*p, *s),
-                })
-            }
-            _ => None,
-        }
     }
 
     fn lower_cast(
@@ -1342,170 +1227,6 @@ impl LaneLowerer {
             lane_ty: LaneType::Bool,
             data_type: DataType::Boolean,
         })
-    }
-
-    /// Emits `PackKey64` / `PackKey128` + `HashMix64` instructions for `key_vals` under `layout`.
-    /// Returns `(key_reg, hash_reg)`.
-    pub fn emit_key_pack_and_hash(
-        &mut self,
-        layout: &KeyPackLayout,
-        key_vals: &[LoweredVal],
-    ) -> Option<(Reg, Reg)> {
-        if layout.kind == PackedKeyKind::Direct64 {
-            let k = &key_vals[0];
-            let key_reg = if k.data_type.is_narrow_decimal() && k.lane_ty == LaneType::Wide128 {
-                let dst = self.alloc_reg(LaneType::I64)?;
-                self.emit(LaneInst::Narrow128To64 {
-                    dst,
-                    src: k.reg,
-                    to: LaneType::I64,
-                    from_precision: None,
-                    decimal_scale: 0,
-                    try_cast: false,
-                });
-                dst
-            } else if k.data_type == DataType::Float64 {
-                let dst = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::PackKey64 {
-                    dst,
-                    parts: [k.reg, Reg(0), Reg(0), Reg(0)],
-                    shifts: [0; 4],
-                    payload_masks: [u64::MAX, 0, 0, 0],
-                    null_bits: [0; 4],
-                    is_float: [2, 0, 0, 0],
-                    count: 1,
-                });
-                dst
-            } else {
-                k.reg
-            };
-            let hash_reg = self.alloc_reg(LaneType::U64)?;
-            self.emit(LaneInst::HashMix64 {
-                dst: hash_reg,
-                src: key_reg,
-                src_is_128: false,
-                seed: DEFAULT_HASH_SEED,
-            });
-            return Some((key_reg, hash_reg));
-        }
-        if layout.kind == PackedKeyKind::Direct128 {
-            let k = &key_vals[0];
-            let hash_reg = self.alloc_reg(LaneType::U64)?;
-            self.emit(LaneInst::HashMix64 {
-                dst: hash_reg,
-                src: k.reg,
-                src_is_128: true,
-                seed: DEFAULT_HASH_SEED,
-            });
-            return Some((k.reg, hash_reg));
-        }
-
-        match layout.width() {
-            PackedKeyWidth::U64 => {
-                let key_reg = self.emit_pack64_word(layout, key_vals, 0, 64)?;
-                let hash_reg = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::HashMix64 {
-                    dst: hash_reg,
-                    src: key_reg,
-                    src_is_128: false,
-                    seed: DEFAULT_HASH_SEED,
-                });
-                Some((key_reg, hash_reg))
-            }
-            PackedKeyWidth::W128 => {
-                let lo_reg = self.emit_pack64_word(layout, key_vals, 0, 64)?;
-                let hi_reg = self.emit_pack64_word(layout, key_vals, 64, 128)?;
-                let key_reg = self.alloc_reg(LaneType::Wide128)?;
-                self.emit(LaneInst::PackKey128 {
-                    dst: key_reg,
-                    lo_reg,
-                    hi_reg,
-                });
-                let hash_reg = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::HashMix64 {
-                    dst: hash_reg,
-                    src: key_reg,
-                    src_is_128: true,
-                    seed: DEFAULT_HASH_SEED,
-                });
-                Some((key_reg, hash_reg))
-            }
-        }
-    }
-
-    fn emit_pack64_word(
-        &mut self,
-        layout: &KeyPackLayout,
-        key_vals: &[LoweredVal],
-        min_bit: u8,
-        max_bit: u8,
-    ) -> Option<Reg> {
-        let mut parts = [Reg(0); 4];
-        let mut shifts = [0u8; 4];
-        let mut payload_masks = [0u64; 4];
-        let mut null_bits = [0u64; 4];
-        let mut is_float = [0u8; 4];
-        let mut count = 0usize;
-
-        for (field, val) in layout.fields.iter().zip(key_vals.iter()) {
-            if field.bit_offset < min_bit || field.bit_offset >= max_bit {
-                continue;
-            }
-            if count >= 4 {
-                return None;
-            }
-            let src_reg = if field.data_type.is_narrow_decimal() && val.lane_ty == LaneType::Wide128
-            {
-                let narrowed = self.alloc_reg(LaneType::I64)?;
-                self.emit(LaneInst::Narrow128To64 {
-                    dst: narrowed,
-                    src: val.reg,
-                    to: LaneType::I64,
-                    from_precision: None,
-                    decimal_scale: 0,
-                    try_cast: false,
-                });
-                narrowed
-            } else {
-                val.reg
-            };
-            parts[count] = src_reg;
-            shifts[count] = field.bit_offset - min_bit;
-            if field.inline_str_max_bytes > 0 {
-                // `LoadStrPack64` already embeds length + non-null tag.
-                let w = field.bit_width;
-                payload_masks[count] = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                null_bits[count] = 0;
-            } else {
-                let pbits = field.payload_bits();
-                payload_masks[count] = if pbits >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << pbits) - 1
-                };
-                null_bits[count] = if field.has_null_bit { 1u64 << pbits } else { 0 };
-            }
-            is_float[count] = match field.data_type {
-                DataType::Float32 => 1,
-                DataType::Float64 => 2,
-                _ => 0,
-            };
-            count += 1;
-        }
-        if count == 0 {
-            return self.const64(0, LaneType::U64);
-        }
-        let dst = self.alloc_reg(LaneType::U64)?;
-        self.emit(LaneInst::PackKey64 {
-            dst,
-            parts,
-            shifts,
-            payload_masks,
-            null_bits,
-            is_float,
-            count: count as u8,
-        });
-        Some(dst)
     }
 
     #[cfg(feature = "test-utils")]

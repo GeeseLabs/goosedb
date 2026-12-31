@@ -851,7 +851,9 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     use ScalarValue::Float64;
     use ScalarValue::Int64;
     use ScalarValue::Utf8;
+    use goose_exec::OperatorMetrics;
     use goose_exec::expr_compile::ExprCompiler;
+    use goose_exec::test_utils::operators::hash_agg::HashAggExec;
     use goose_exec::test_utils::primitives::lane_ir;
     use goose_ir::binary;
     use goose_ir::cast;
@@ -961,18 +963,23 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     // The ordinary evaluator validates every input column, even unused ones.
     columns[3][0] = Decimal128(1i128 << 63, 18, 0);
     let malformed = goose_test_kit::fixtures::row_batch(&schema, &columns);
-    for n in [1, 2] {
-        let mut lowerer = LaneLowerer::new(&schema);
-        let keys = [col(&schema, 3), d.clone()];
-        let types = keys.each_ref().map(Expr::get_type);
-        let layout = KeyPackLayout::plan(&types[..n], &[true; 2][..n]).unwrap();
-        let values = keys.map(|key| lowerer.lower_expr(&key, &schema).unwrap());
-        lowerer
-            .emit_key_pack_and_hash(&layout, &values[..n])
-            .unwrap();
-        let (out, error, _) = evaluate(&lowerer.finish(), &malformed);
+    for indices in [&[3usize][..], &[3, 1]] {
+        let keys = indices.iter().map(|&i| col(&schema, i)).collect();
+        let output = Schema::from_fields(indices.iter().map(|&i| schema.field(i).clone()));
+        let agg = HashAggExec::new(
+            keys,
+            &[],
+            &schema,
+            goose_exec::HashAggMode::Single,
+            Arc::new(output),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let plan = lane_ir::aggregate_plan(&Arc::new(agg), &schema).unwrap();
+        let (out, error, _) = evaluate(&plan.program, &malformed);
         assert_eq!(out.error_mask, 1);
-        assert!(error.is_none(), "{layout:?}");
+        assert!(error.is_none(), "{indices:?}");
     }
 
     // Integer widening can overflow on multiplication or in the subsequent
