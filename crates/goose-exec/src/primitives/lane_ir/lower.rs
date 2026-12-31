@@ -16,6 +16,7 @@
 //! `LaneLowerer` for expressions and `keys` for aggregate key layouts.
 
 mod keys;
+mod literal;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +24,6 @@ use std::sync::Arc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 pub(in crate::primitives) use keys::KeyRegisters;
@@ -794,116 +794,6 @@ impl LaneLowerer {
         }
         region.values[id] = Some(lowered.clone());
         Some(lowered)
-    }
-
-    fn lower_literal(&mut self, sv: &ScalarValue, dt: &DataType) -> Option<LoweredVal> {
-        if sv.is_null() {
-            let lane_ty = Self::lane_type_of(dt)?;
-            return Some(LoweredVal {
-                reg: self.emit_null(lane_ty)?,
-                lane_ty,
-                data_type: dt.clone(),
-            });
-        }
-        match sv {
-            ScalarValue::Boolean(b) => {
-                let reg = self.const64(u64::from(*b), LaneType::Bool)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
-                })
-            }
-            ScalarValue::Int8(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int16(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
-                let reg = self.const64((*v as i64) as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => {
-                let reg = self.const64(*v as u64, LaneType::I64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::I64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt8(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt16(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt32(v) => {
-                let reg = self.const64(u64::from(*v), LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::UInt64(v) => {
-                let reg = self.const64(*v, LaneType::U64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::U64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Float32(v) => {
-                let reg = self.const64((*v as f64).to_bits(), LaneType::F64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::F64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Float64(v) => {
-                let reg = self.const64(v.to_bits(), LaneType::F64)?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::F64,
-                    data_type: dt.clone(),
-                })
-            }
-            ScalarValue::Decimal128(v, p, s) => {
-                let reg = self.const128(Wide128::from_i128(*v))?;
-                Some(LoweredVal {
-                    reg,
-                    lane_ty: LaneType::Wide128,
-                    data_type: DataType::Decimal(*p, *s),
-                })
-            }
-            _ => None,
-        }
     }
 
     fn lower_cast(
