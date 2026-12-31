@@ -488,12 +488,12 @@ fn merge_attempt(
         while intermediate.index_of(&name).is_some() {
             name.push('_');
         }
-        intermediate
-            .fields
-            .push(goose_ir::Field::new(&name, DataType::UInt64, false));
+        let rank_field = goose_ir::Field::new(&name, DataType::UInt64, false)
+            .with_id(goose_ir::next_column_id());
+        intermediate.fields.push(rank_field.clone());
         // The augmented input has a different schema and one additional key.
         let mut merge_keys = compiled.exprs.as_ref().clone();
-        merge_keys.push(SortExpr::new(goose_ir::col(&name), true, false));
+        merge_keys.push(SortExpr::new(goose_ir::col_ref(&rank_field), true, false));
         compiled = SortPrograms::new(Arc::new(merge_keys));
         // The ordinal occupies cursor and builder space throughout every pass.
         (spill_bs, fan_in) =
