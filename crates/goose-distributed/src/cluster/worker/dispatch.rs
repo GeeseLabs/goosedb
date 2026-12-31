@@ -35,6 +35,7 @@ use crate::cluster::worker::WorkerScanCreditLease;
 use crate::cluster::worker::WorkerState;
 use crate::cluster::worker::stage_exec::execute_worker_stage;
 use crate::job_registry::WorkerJobRegistry;
+use crate::job_registry::WorkerStageGuard;
 use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
 use crate::result_stream::ResultChannel;
@@ -58,14 +59,20 @@ pub fn handle_stage_request(
     stage_reply(msg, state, shutdown, socket).0
 }
 
+/// Fields drop in order so a drain cannot acknowledge the job while its reply is charged.
+pub(crate) struct ReplyGuard {
+    _charge: MemoryReservation,
+    _stage: WorkerStageGuard,
+}
+
 /// The transport holds the root payload reservation through the reply write.
 pub(crate) fn stage_reply(
     msg: WireMessage,
     state: &WorkerState,
     shutdown: &AtomicBool,
     socket: Option<ResultChannel>,
-) -> (WireMessage, Option<MemoryReservation>) {
-    let mut charge = None;
+) -> (WireMessage, Option<ReplyGuard>) {
+    let mut guard = None;
     let finished = match (&state.observer, &msg) {
         (
             Some(observe),
@@ -99,13 +106,13 @@ pub(crate) fn stage_reply(
         _ => None,
     };
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_worker_request(msg, state, shutdown, socket, &mut charge)
+        dispatch_worker_request(msg, state, shutdown, socket, &mut guard)
     }))
     .unwrap_or_else(|_| WireMessage::error(ErrorCode::Internal, "Worker request panicked"));
     if let Some(finish) = finished {
         finish(&reply);
     }
-    (reply, charge)
+    (reply, guard)
 }
 
 /// The listener bounds each shuffle transfer by its job's cancellation and query deadline
@@ -120,7 +127,7 @@ fn dispatch_worker_request(
     state: &WorkerState,
     shutdown: &AtomicBool,
     socket: Option<ResultChannel>,
-    charge: &mut Option<MemoryReservation>,
+    reply_guard: &mut Option<ReplyGuard>,
 ) -> WireMessage {
     // Close admission at the job boundary. Leased queries may be between stages.
     if let WireMessage::OpenJob { job_id, .. } = &msg
@@ -138,7 +145,7 @@ fn dispatch_worker_request(
     } else {
         None
     };
-    let _job_stage = match &msg {
+    let job_stage = match &msg {
         WireMessage::RunCompactionTaskV2 { job_id, .. } => {
             match state.inbox.enter_stage(*job_id, false) {
                 Ok(guard) => Some(guard),
@@ -500,8 +507,17 @@ fn dispatch_worker_request(
                 .as_ref()
                 .expect("a stage has an attempt")
                 .cancelled();
-            execute_worker_stage(state, stage, socket, Arc::clone(cancelled), charge)
-                .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)))
+            let mut charge = None;
+            let reply =
+                execute_worker_stage(state, stage, socket, Arc::clone(cancelled), &mut charge)
+                    .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)));
+            if let Some(charge) = charge {
+                *reply_guard = Some(ReplyGuard {
+                    _charge: charge,
+                    _stage: job_stage.expect("stage acquired its job guard"),
+                });
+            }
+            reply
         }
         WireMessage::RunCompactionTaskV2 { task_json, .. } => {
             let result = state.cpu_pool.map(1, 1, |_| {
