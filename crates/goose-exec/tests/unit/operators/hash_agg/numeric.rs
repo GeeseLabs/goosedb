@@ -1199,7 +1199,6 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
         .build()
         .enter();
-    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let catalog = Default::default();
     let schema = Schema::from_fields([
         Field::new("a", DataType::Int64, false),
@@ -1217,7 +1216,8 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         let keys = schema.fields[..width].iter().map(col_ref).collect();
         let agg = single_aggregate(&schema, keys, &[count_star()]);
         let inputs = [input(groups), input(65)];
-        let run = |configured, limit| {
+        let run = |drivers, configured, limit| {
+            let config = goose_exec::ExecutionConfig::default().with_num_drivers(drivers);
             let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
             let mut op = agg.as_ref().clone().with_memory_pool(Some(&budget.pool()));
             op.metrics = OperatorMetrics::new_arc();
@@ -1251,8 +1251,15 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
             budget.assert_clean();
             budget.peak_bytes()
         };
-        let packed = run(false, 32 << 20);
-        assert_eq!(run(true, packed), packed);
+        // The simulator runs one partition at a time. Keep its table and gid
+        // index within a quarter of the sequential merge's peak.
+        let serial = run(1, false, 32 << 20);
+        let packed = run(2, false, 32 << 20);
+        assert!(
+            packed <= serial + serial / 4,
+            "{width} keys: {packed} vs {serial}"
+        );
+        assert_eq!(run(2, true, packed), packed);
     }
 }
 
@@ -1304,6 +1311,10 @@ fn fused_merge_charges_the_merged_tables() {
             .unwrap(),
         );
         let largest = table_bytes(8192, key_bytes, 8192);
+        // With 8,400 input groups, at least one of the two partitions must
+        // admit 4,200 entries beside the input tables and the gid index.
+        let indexed = 2 * largest + 8400 * size_of::<u32>();
+        let parallel = indexed + table_bytes(8192, key_bytes, 4200);
         for (inputs, merged_bytes) in [
             // All 200 groups exist already. The two input drivers fit exactly.
             (
@@ -1317,12 +1328,8 @@ fn fused_merge_charges_the_merged_tables() {
                 [0..4000, 4000..4200],
                 largest + table_bytes(512, key_bytes, 256),
             ),
-            // Above 8192 groups in total, two hash partitions merge beside the inputs.
-            // One of them holds at least half of the groups.
-            (
-                [0..4200, 0..4200],
-                2 * largest + 8400 * 4 + table_bytes(16384, key_bytes, 4200),
-            ),
+            ([0..4200, 0..4200], parallel),
+            ([0..4200, 4200..8400], parallel),
         ] {
             let label = format!("{key_bytes}-byte keys, {inputs:?}");
             let groups = inputs[0].end.max(inputs[1].end) as usize;
@@ -1382,18 +1389,26 @@ fn fused_merge_charges_the_merged_tables() {
             if groups == 4000 {
                 continue;
             }
-            let refused = run(merged_bytes - 1, false).0.err();
-            assert_eq!(
-                refused.map(|err| err.code),
-                Some(goose_ir::ErrorCode::MemoryLimitExceeded),
-                "{label}"
-            );
+            if inputs[0] == inputs[1] {
+                // Refuse the index, then a partition. The original tables still
+                // merge in place, with every contribution applied exactly once.
+                for limit in [indexed - 1, merged_bytes - 1] {
+                    assert!(run(limit, false).0.unwrap() == expected, "{label}");
+                }
+            } else {
+                let refused = run(merged_bytes - 1, false).0.err();
+                assert_eq!(
+                    refused.map(|err| err.code),
+                    Some(goose_ir::ErrorCode::MemoryLimitExceeded),
+                    "{label}"
+                );
+            }
             let (rows, spilled) = run(merged_bytes - 1, true);
             assert!(rows.unwrap() == expected && spilled > 0, "{label}");
 
             cancelled.store(true, std::sync::atomic::Ordering::Release);
             // Deny the bucket allocation so no partition can see cancellation first.
-            let cancel_at = merged_bytes.min(2 * largest + 8400 * 4) - 1;
+            let cancel_at = merged_bytes.min(indexed) - 1;
             let (cancelled, spilled) = run(cancel_at, true);
             assert_eq!(
                 cancelled.unwrap_err().code,
