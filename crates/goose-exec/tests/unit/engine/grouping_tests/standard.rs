@@ -341,113 +341,156 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
 #[test]
 fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() {
     use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
     use goose_io::TableSource;
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
-    use goose_ir::Field;
+    use goose_ir::GlobalContext;
     use goose_ir::binary;
+    use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_test_kit::ResultPolicy;
+    use goose_test_kit::comparison::compare_rows;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("g", DataType::Int32, true),
-        Field::new("d", DataType::Int64, true),
-    ]));
+    let schema = Schema::from_fields([
+        Field::nullable("g", DataType::Int32),
+        Field::nullable("x", DataType::Int64),
+        Field::nullable("p", DataType::Boolean),
+    ])
+    .with_global_ids();
 
-    // Build dataset with NULL group keys, all-NULL distinct groups, duplicates, and many pairs.
+    // The short batches straddle a tile. The key and one BIGINT alone
+    // occupy 22,400 * 12 bytes, more than the 256 KiB spill budget.
+    let mut reference = BTreeMap::<ScalarValue, (BTreeSet<i64>, i64)>::new();
     let mut batches = Vec::new();
-    for chunk in 0..8usize {
-        let mut gs = Vec::with_capacity(2_048);
-        let mut ds = Vec::with_capacity(2_048);
-        for i in 0..2_048usize {
-            let row = chunk * 2_048 + i;
-            let g = match row % 64 {
-                0 => ScalarValue::Null(DataType::Int32),
-                m => ScalarValue::Int32(m as i32),
+    for (chunk, size) in [63, 64, 65, 2048].into_iter().cycle().take(40).enumerate() {
+        let mut columns = [const { Vec::new() }; 3];
+        for i in 0..size {
+            let row = chunk * 2048 + i;
+            let (g, x, p) = if i == 0 || i + 1 == size {
+                // Group 64 sees {2,3} then {3,5}. Its final count and sum must be 3 and 10.
+                let pair = if chunk.is_multiple_of(2) {
+                    [2, 3]
+                } else {
+                    [3, 5]
+                };
+                (
+                    ScalarValue::Int32(64),
+                    Some(pair[usize::from(i != 0)]),
+                    Some(true),
+                )
+            } else {
+                let key = row % 64;
+                let g = if key == 0 {
+                    ScalarValue::Null(DataType::Int32)
+                } else {
+                    ScalarValue::Int32(key as i32)
+                };
+                // Group 1 has only NULL arguments. Group 2 has no true predicate.
+                let x = (key != 1 && !row.is_multiple_of(17))
+                    .then_some(((row * 13) % 500) as i64 - 100);
+                let p = (!row.is_multiple_of(11)).then_some(key != 2 && !row.is_multiple_of(5));
+                (g, x, p)
             };
-            let d = if row % 64 == 1 || row % 17 == 0 {
-                // Group 1 has ONLY NULL distinct values -> COUNT(DISTINCT d) = 0, SUM = NULL.
+            let (values, rows) = reference.entry(g.clone()).or_default();
+            *rows += 1;
+            if p == Some(true)
+                && let Some(v) = x
+            {
+                values.insert(v);
+            }
+            columns[0].push(g);
+            columns[1].push(x.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+            columns[2].push(p.map_or(ScalarValue::Null(DataType::Boolean), ScalarValue::Boolean));
+        }
+        batches.push(row_batch(&schema, &columns));
+    }
+    let filtered_rows: Vec<_> = reference
+        .into_iter()
+        .map(|(g, (values, rows))| {
+            let sum = if values.is_empty() {
                 ScalarValue::Null(DataType::Int64)
             } else {
-                ScalarValue::Int64(((row * 13) % 500) as i64 - 100)
+                ScalarValue::Int64(values.iter().copied().sum())
             };
-            gs.push(g);
-            ds.push(d);
-        }
-        batches.push(
-            RowVector::new(
-                Arc::clone(&schema),
-                vec![
-                    Vector::from_scalars(&DataType::Int32, &gs).unwrap(),
-                    Vector::from_scalars(&DataType::Int64, &ds).unwrap(),
-                ],
-            )
-            .unwrap(),
-        );
-    }
+            vec![
+                g,
+                ScalarValue::Int64(values.len() as i64),
+                sum,
+                ScalarValue::Int64(rows),
+            ]
+        })
+        .collect();
 
     let table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
         "t",
-        schema.as_ref().clone(),
+        schema.clone(),
         batches,
     ));
     let empty_table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
         "empty_t",
-        schema.as_ref().clone(),
+        schema.clone(),
         vec![],
     ));
     let mut catalog = HashMap::new();
     catalog.insert("t".to_string(), table);
     catalog.insert("empty_t".to_string(), empty_table);
 
-    let count_distinct = Expr::Aggregate {
-        func: AggFunc::Count,
-        args: vec![col("d")],
+    let distinct = |func, filtered: bool| Expr::Aggregate {
+        func,
+        args: vec![col_ref(schema.field(1))],
         distinct: true,
-        filter: None,
+        filter: filtered.then(|| Box::new(col_ref(schema.field(2)))),
         order_by: vec![],
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
     };
-    let sum_distinct = Expr::Aggregate {
-        func: AggFunc::Sum,
-        args: vec![col("d")],
-        distinct: true,
-        filter: None,
-        order_by: vec![],
-        data_type: DataType::Int64,
-        ignore_nulls: false,
-        limit: None,
+    let grouped = |filtered: bool| {
+        let mut aggr_exprs = vec![
+            distinct(AggFunc::Count, filtered),
+            distinct(AggFunc::Sum, filtered),
+        ];
+        let mut fields = vec![
+            schema.field(0).clone(),
+            Field::new("cnt", DataType::Int64, false),
+            Field::nullable("tot", DataType::Int64),
+        ];
+        if filtered {
+            aggr_exprs.push(goose_ir::count_star());
+            fields.push(Field::new("rows", DataType::Int64, false));
+        }
+        PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("t", schema.clone()),
+            }),
+            group_exprs: vec![col_ref(schema.field(0))],
+            aggr_exprs,
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(fields),
+        }
     };
-    let grouped_schema = Schema::new(vec![
-        Field::new("g", DataType::Int32, true),
-        Field::new("cnt", DataType::Int64, false),
-        Field::new("tot", DataType::Int64, true),
-    ]);
-    let grouped_plan = PhysicalPlan::HashAgg {
-        input: Box::new(PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
-        }),
-        group_exprs: vec![col("g")],
-        aggr_exprs: vec![count_distinct.clone(), sum_distinct.clone()],
-        mode: HashAggMode::Single,
-        default_groups: vec![],
-        default_key_positions: vec![],
-        schema: grouped_schema.clone(),
-    };
+    let grouped_plan = grouped(false);
+    let filtered_plan = grouped(true);
     let having_plan = PhysicalPlan::Filter {
         input: Box::new(grouped_plan.clone()),
         predicate: binary(col("cnt"), BinaryOp::Gt, lit(ScalarValue::Int64(0))),
     };
+    let count_distinct = distinct(AggFunc::Count, false);
+    let sum_distinct = distinct(AggFunc::Sum, false);
     let global_schema = Schema::new(vec![
         Field::new("cnt", DataType::Int64, false),
         Field::new("tot", DataType::Int64, true),
     ]);
     let global_plan = PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
+            spec: goose_ir::TableScanSpec::new("t", schema.clone()),
         }),
         group_exprs: vec![],
         aggr_exprs: vec![count_distinct.clone(), sum_distinct.clone()],
@@ -458,7 +501,7 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     };
     let global_empty_plan = PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new("empty_t", schema.as_ref().clone()),
+            spec: goose_ir::TableScanSpec::new("empty_t", schema.clone()),
         }),
         group_exprs: vec![],
         aggr_exprs: vec![count_distinct, sum_distinct],
@@ -470,33 +513,56 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
 
     let collect_sorted = |plan: &PhysicalPlan, ctx: &ExecutionContext<'_>| {
         let (out, _) = goose_exec::execute_physical_plan(plan, ctx).unwrap();
-        let mut rows = Vec::new();
-        for b in &out {
-            for r in b.active_indices() {
-                rows.push(b.get_row(r));
-            }
-        }
-        rows.sort();
+        let mut rows = batches_to_rows(&out);
+        rows.sort_unstable();
         rows
     };
+
+    const LIMIT: usize = 256 * 1024;
+    let spill_dir = tempfile::tempdir().unwrap();
+    for primitives in ["0", "1"] {
+        let host = GlobalContext::isolated()
+            .independent_runtime()
+            .parallelism(4)
+            .env("GOOSE_EXEC_PRIMITIVES", primitives)
+            .build();
+        let _guard = host.enter();
+        for drivers in [1, 4] {
+            for limit in [None, Some(LIMIT)] {
+                let cfg = ExecutionConfig::for_host(&host)
+                    .with_num_drivers(drivers)
+                    .with_batch_size(256)
+                    .with_memory_limit_bytes(limit);
+                let pool =
+                    goose_exec::MemoryPool::for_host(limit.unwrap_or(usize::MAX), host.clone());
+                let mut ctx =
+                    ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+                if limit.is_some() {
+                    ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(
+                        spill_dir.path(),
+                    )));
+                }
+                let actual = collect_sorted(&filtered_plan, &ctx);
+                let case = format!("primitives={primitives}, drivers={drivers}, limit={limit:?}");
+                compare_rows(&filtered_rows, &actual, &ResultPolicy::ordered())
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                if let Some(runtime) = &ctx.spill_runtime {
+                    assert!(runtime.bytes_spilled() > 0, "{case}");
+                    assert!(pool.peak_bytes() <= LIMIT, "{case}");
+                }
+                assert_eq!(pool.reserved_bytes(), 0, "{case}");
+            }
+        }
+    }
 
     let serial_cfg = ExecutionConfig::default().with_num_drivers(1);
     let serial_ctx = ExecutionContext::local(&serial_cfg, &catalog);
     let par_cfg = ExecutionConfig::default().with_num_drivers(4);
     let par_ctx = ExecutionContext::local(&par_cfg, &catalog);
-    let spill_dir = std::env::temp_dir().join(format!(
-        "goose_streaming_distinct_spill_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&spill_dir);
-    let spill_cfg = ExecutionConfig {
-        num_drivers: 4,
-        memory_limit_bytes: Some(256 * 1024),
-        ..Default::default()
-    };
-    let mut spill_ctx = ExecutionContext::local(&spill_cfg, &catalog);
-    spill_ctx.memory_pool = Some(goose_exec::memory_pool::MemoryPool::new(256 * 1024));
-    spill_ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+    let spill_cfg = par_cfg.clone().with_memory_limit_bytes(Some(LIMIT));
+    let spill_ctx = ExecutionContext::local(&spill_cfg, &catalog)
+        .with_memory_pool(goose_exec::MemoryPool::new(LIMIT))
+        .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(spill_dir.path())));
 
     for (label, plan) in [
         ("grouped", &grouped_plan),
@@ -535,7 +601,6 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
             ScalarValue::Null(DataType::Int64)
         ]]
     );
-    let _ = std::fs::remove_dir_all(&spill_dir);
 }
 
 #[test]

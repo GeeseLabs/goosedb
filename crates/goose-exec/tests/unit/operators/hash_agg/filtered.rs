@@ -41,6 +41,19 @@ mod tests {
 
     use crate::unit::operators::scalar_batch;
 
+    fn mask_id(arg: &Argument, rows: &[u32]) -> usize {
+        let Argument::Filtered { selected, .. } = arg else {
+            panic!()
+        };
+        assert_eq!(selected.to_indices(), rows);
+        let mut id = None;
+        selected
+            .bitmap()
+            .unwrap()
+            .visit_allocation(&mut |ptr, _| id = Some(ptr));
+        id.unwrap()
+    }
+
     #[test]
     fn compiled_filters_and_case_share_one_mask_and_ordinary_outputs_share_vectors() {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
@@ -67,21 +80,106 @@ mod tests {
         assert_eq!(p.compiled_ordinary_segments.len(), 1);
         assert_eq!(p.compiled_ordinary_segments[0].program.len(), 2);
         let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
-        let mask_id = |arg: &Argument| {
-            let Argument::Filtered { selected, .. } = arg else {
-                panic!()
-            };
-            assert_eq!(selected.to_indices(), [1]);
-            let mut id = None;
-            selected
-                .bitmap()
-                .unwrap()
-                .visit_allocation(&mut |ptr, _| id = Some(ptr));
-            id.unwrap()
-        };
-        assert_eq!(mask_id(&args[0]), mask_id(&args[2]));
+        assert_eq!(mask_id(&args[0], &[1]), mask_id(&args[2], &[1]));
         assert!(matches!((&args[1], &args[3]),
             (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) if a.storage_identity() == b.storage_identity()));
+    }
+
+    #[test]
+    fn filtered_distinct_shares_checked_columns_and_keeps_unmatched_groups() {
+        use ScalarValue::Int64;
+        use ScalarValue::Null;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::nullable("x", DataType::Int64),
+            Field::nullable("p", DataType::Boolean),
+        ]));
+        let x = goose_ir::col_ref(schema.field(0));
+        let mut specs = [
+            sum(x.clone()),
+            goose_ir::count_distinct(x),
+            goose_ir::count_star(),
+        ]
+        .map(|e| AggSpec::from_expr(&e, &schema).unwrap());
+        for spec in &mut specs[..2] {
+            spec.distinct = true;
+            spec.filter_expr = Some(goose_ir::col_ref(schema.field(1)));
+        }
+        let specs = Arc::new(specs.to_vec());
+        let prepared =
+            PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        let [segment] = prepared.compiled_ordinary_segments.as_slice() else {
+            panic!("expected one shared argument program")
+        };
+        assert_eq!(
+            (segment.program.len(), segment.program.node_count()),
+            (2, 1)
+        );
+        let input = scalar_batch(
+            schema.clone(),
+            &[
+                &[
+                    Int64(9),
+                    Int64(2),
+                    Null(DataType::Int64),
+                    Int64(2),
+                    Int64(4),
+                    Int64(8),
+                ],
+                &[
+                    true.into(),
+                    true.into(),
+                    true.into(),
+                    true.into(),
+                    false.into(),
+                    Null(DataType::Boolean),
+                ],
+            ],
+        );
+        let mut dictionary = input.clone();
+        dictionary.columns[0] = Vector::from_dictionary(
+            goose_vector::AlignedBuffer::from_slice(&[0, 1, 2, 3, 4, 5]),
+            input.column(0).clone(),
+            None,
+        )
+        .unwrap();
+        let reordered = RowVector::new(
+            Arc::new(Schema::new(vec![
+                schema.field(1).clone(),
+                schema.field(0).clone(),
+            ])),
+            vec![input.column(1).clone(), input.column(0).clone()],
+        )
+        .unwrap();
+        let rows = [1, 2, 3, 4, 5];
+        for (batch, direct) in [(input, true), (dictionary, false), (reordered, false)] {
+            let batch =
+                batch.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+                    false, true, true, true, true, true,
+                ])));
+            let args = arguments_for_execution(&specs, &batch, Some(&prepared), true).unwrap();
+            assert_eq!(mask_id(&args[0], &[1, 2, 3]), mask_id(&args[1], &[1, 2, 3]));
+            for arg in &args[..2] {
+                let Argument::Filtered { value, .. } = arg else {
+                    panic!()
+                };
+                match value {
+                    Value::Column(v) if direct => {
+                        assert_eq!(v.storage_identity(), batch.column(0).storage_identity());
+                    }
+                    Value::Compact { .. } if !direct => {}
+                    _ => panic!("unexpected filtered argument layout"),
+                }
+            }
+            let mut acc = ColumnarAccs::new(specs.clone());
+            acc.push_group();
+            acc.push_group();
+            update(&mut acc, rows.len(), Some(&[0, 0, 0, 1, 1]), &rows, &args);
+            let out = acc.emit_columns(0, 2, HashAggMode::Single).unwrap();
+            let row = |r| out.iter().map(|v| v.get_scalar(r)).collect::<Vec<_>>();
+            assert_eq!(row(0), [Int64(2), Int64(1), Int64(3)]);
+            assert_eq!(row(1), [Null(DataType::Int64), Int64(0), Int64(2)]);
+        }
     }
 
     #[test]

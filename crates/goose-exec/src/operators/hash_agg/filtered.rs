@@ -735,8 +735,15 @@ impl PreparedArguments {
                     && compiled_pred.as_ref().is_none_or(|c| !c.is_infallible());
                 compiled_filters.push(compiled_pred);
                 let ordinary = spec.arg_expr.as_ref().filter(|expr| {
-                    predicate.is_none()
-                        && !spec.func.is_extended()
+                    if predicate.is_some() {
+                        // A bare BIGINT column can keep its source row numbers under FILTER.
+                        return !pred_fallible
+                            && spec.distinct
+                            && matches!(spec.func, AggFunc::Sum | AggFunc::Count)
+                            && spec.input_type == DataType::Int64
+                            && matches!(expr, Expr::Column { .. });
+                    }
+                    !spec.func.is_extended()
                         && !matches!(programs[index], Some(Program::ShiftedSum(_)))
                         && (spec.distinct
                             || !spec.order_by.is_empty()
@@ -850,6 +857,23 @@ fn arguments_with_programs<'a>(
 ) -> exn::Result<Vec<Argument>, ExecError> {
     let segment_count = prepared.map_or(0, |p| p.compiled_ordinary_segments.len());
     let mut segment_values: Vec<Option<Option<Vec<Vector>>>> = vec![None; segment_count];
+    let mut segment_output = |index: usize| -> exn::Result<Option<Vector>, ExecError> {
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let Some((segment, output)) = prepared.compiled_ordinary_slot[index] else {
+            return Ok(None);
+        };
+        let cached = &mut segment_values[segment];
+        let values = match cached {
+            Some(values) => values,
+            None => {
+                let program = &prepared.compiled_ordinary_segments[segment].program;
+                cached.insert(program.try_eval_trusted(batch).transpose()?)
+            }
+        };
+        Ok(values.as_ref().map(|v| v[output].clone()))
+    };
     let mut subtotals = TableMap::default();
     let mut masks = Vec::new();
     let mut cache: Vec<(&Expr, Vector)> = Vec::new();
@@ -888,7 +912,16 @@ fn arguments_with_programs<'a>(
                         .map(Value::Column)
                 }
             };
-            let arg = value(spec.arg_expr.as_ref(), &spec.input_type)?;
+            let arg = if selected
+                .as_ref()
+                .is_some_and(|mask| !mask.is_empty_selection())
+                && let Some(column @ Vector::Flat(FlatVector::Int64 { .. })) =
+                    segment_output(index)?
+            {
+                Value::Column(column)
+            } else {
+                value(spec.arg_expr.as_ref(), &spec.input_type)?
+            };
             if extended {
                 let extra = spec
                     .extra_arg
@@ -978,26 +1011,8 @@ fn arguments_with_programs<'a>(
         {
             return Ok(Argument::Ordinary(Some(value.clone())));
         }
-        if let Some((seg_idx, out_idx)) =
-            prepared.and_then(|p| p.compiled_ordinary_slot.get(index).copied().flatten())
-        {
-            let cached = &mut segment_values[seg_idx];
-            let values = match cached {
-                Some(v) => v.as_ref(),
-                None => {
-                    let seg = &prepared
-                        .expect("segment prepared")
-                        .compiled_ordinary_segments[seg_idx];
-                    let computed = match seg.program.try_eval_trusted(batch) {
-                        Some(res) => Some(res?),
-                        None => None,
-                    };
-                    cached.insert(computed).as_ref()
-                }
-            };
-            if let Some(values) = values {
-                return Ok(Argument::Ordinary(Some(values[out_idx].clone())));
-            }
+        if let Some(vector) = segment_output(index)? {
+            return Ok(Argument::Ordinary(Some(vector)));
         }
         if let Some(result) = prepared
             .and_then(|p| p.compiled_ordinary_fallible.get(index)?.as_ref())
