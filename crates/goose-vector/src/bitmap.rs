@@ -107,6 +107,12 @@ impl Bitmap {
         self.words.visit_backing_classified(parent_exclusive, visit);
     }
 
+    /// Returns `(words, bit_offset, len)` for zero-copy bit inspection across crate boundaries.
+    #[inline]
+    pub fn raw_parts(&self) -> (&[u64], usize, usize) {
+        (self.words.as_slice(), self.bit_offset, self.len)
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

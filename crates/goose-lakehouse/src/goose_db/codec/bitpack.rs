@@ -25,15 +25,11 @@ use goose_format::paged::decode_alp_f32_selected_into;
 use goose_format::paged::decode_alp_f64_into;
 use goose_format::paged::decode_alp_f64_selected_into;
 use goose_format::paged::decode_null_header_raw;
-use goose_format::paged::encode_i64_delta_body as format_encode_i64_delta_body;
 use goose_format::paged::encode_i64_for_body as format_encode_i64_for_body;
-use goose_format::paged::encode_i64_rle_body as format_encode_i64_rle_body;
 use goose_format::paged::encode_null_header_with;
+#[cfg(feature = "test-utils")]
 use goose_format::paged::encode_pfor_body as format_encode_pfor_body;
-use goose_format::paged::encode_u64_for_body as format_encode_u64_for_body;
 use goose_format::paged::eval_fastlanes_1024_cmp_words;
-use goose_format::paged::try_encode_alp_f32_body as format_try_encode_alp_f32_body;
-use goose_format::paged::try_encode_alp_f64_body as format_try_encode_alp_f64_body;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -146,61 +142,13 @@ pub(crate) fn eval_fastlanes_1024_cmp_bitmap(
     bits
 }
 
-pub fn encode_u64_for_body(vals: &[u64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
-    format_encode_u64_for_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
-}
-
 pub fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
     format_encode_i64_for_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
 }
 
-pub fn encode_i64_delta_body(
-    vals: &[i64],
-    nulls: Option<&Bitmap>,
-    start: usize,
-    out: &mut Vec<u8>,
-) {
-    format_encode_i64_delta_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
-}
-
-pub fn encode_i64_rle_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
-    format_encode_i64_rle_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
-}
-
+#[cfg(feature = "test-utils")]
 pub fn encode_pfor_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
     format_encode_pfor_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out);
-}
-
-pub(crate) fn try_encode_alp_f64_body(
-    vals: &[f64],
-    nulls: Option<&Bitmap>,
-    start: usize,
-    out: &mut Vec<u8>,
-) -> bool {
-    if nulls.is_some_and(|b| {
-        start
-            .checked_add(vals.len())
-            .is_none_or(|end| b.len() < end)
-    }) {
-        return false;
-    }
-    format_try_encode_alp_f64_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out)
-}
-
-pub(crate) fn try_encode_alp_f32_body(
-    vals: &[f32],
-    nulls: Option<&Bitmap>,
-    start: usize,
-    out: &mut Vec<u8>,
-) -> bool {
-    if nulls.is_some_and(|b| {
-        start
-            .checked_add(vals.len())
-            .is_none_or(|end| b.len() < end)
-    }) {
-        return false;
-    }
-    format_try_encode_alp_f32_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out)
 }
 
 pub(crate) fn decode_alp_f64_to_buffer(

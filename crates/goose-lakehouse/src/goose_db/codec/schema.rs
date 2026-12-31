@@ -237,29 +237,6 @@ pub fn format_scalar_to_ir(s: FormatScalar) -> ScalarValue {
     }
 }
 
-pub fn ir_scalar_to_format(s: &ScalarValue) -> Option<FormatScalar> {
-    Some(match s {
-        ScalarValue::Boolean(v) => FormatScalar::Boolean(*v),
-        ScalarValue::Int8(v) => FormatScalar::Int8(*v),
-        ScalarValue::Int16(v) => FormatScalar::Int16(*v),
-        ScalarValue::Int32(v) => FormatScalar::Int32(*v),
-        ScalarValue::Int64(v) => FormatScalar::Int64(*v),
-        ScalarValue::UInt8(v) => FormatScalar::UInt8(*v),
-        ScalarValue::UInt16(v) => FormatScalar::UInt16(*v),
-        ScalarValue::UInt32(v) => FormatScalar::UInt32(*v),
-        ScalarValue::UInt64(v) => FormatScalar::UInt64(*v),
-        ScalarValue::Float32(v) => FormatScalar::Float32(*v),
-        ScalarValue::Float64(v) => FormatScalar::Float64(*v),
-        ScalarValue::Date32(v) => FormatScalar::Date32(*v),
-        ScalarValue::TimestampMicros(v) => FormatScalar::TimestampMicros(*v),
-        ScalarValue::Decimal128(v, p, sc) => FormatScalar::Decimal128(*v, *p, *sc),
-        ScalarValue::Utf8(v) => FormatScalar::Utf8(v.clone()),
-        ScalarValue::Binary(v) => FormatScalar::Binary(v.clone()),
-        ScalarValue::Null(_) | ScalarValue::Variant(_) => return None,
-        _ => return None,
-    })
-}
-
 #[inline]
 pub fn format_profile_from_ir(p: IrEncoderProfile) -> FormatEncoderProfile {
     match p {

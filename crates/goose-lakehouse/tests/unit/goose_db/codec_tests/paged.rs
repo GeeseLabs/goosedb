@@ -27,6 +27,7 @@ mod tests {
     use goose_format::paged::PagedColumnMeta;
     use goose_format::paged::StripeDecomp;
     use goose_format::paged::SubBlockEntry;
+    use goose_format::schema::FormatScalar;
     use goose_format::schema::PhysicalType;
     use goose_format::test_utils::CodecChoice;
     use goose_format::test_utils::ColumnCodec;
@@ -217,8 +218,8 @@ mod tests {
                 .zip(validity)
                 .filter(|(_, ok)| *ok)
                 .map(|(v, _)| *v);
-            assert_eq!(written.min, valid.clone().min().map(ScalarValue::UInt64));
-            assert_eq!(written.max, valid.max().map(ScalarValue::UInt64));
+            assert_eq!(written.min, valid.clone().min().map(FormatScalar::UInt64));
+            assert_eq!(written.max, valid.max().map(FormatScalar::UInt64));
         }
     }
 
@@ -1153,8 +1154,16 @@ mod tests {
                     _ => None,
                 })
             };
-            assert_eq!(written.min, values().min().map(dec), "{name}");
-            assert_eq!(written.max, values().max().map(dec), "{name}");
+            assert_eq!(
+                written.min,
+                values().min().map(|v| FormatScalar::Decimal128(v, 38, 2)),
+                "{name}"
+            );
+            assert_eq!(
+                written.max,
+                values().max().map(|v| FormatScalar::Decimal128(v, 38, 2)),
+                "{name}"
+            );
             if name == "fitting" {
                 assert!(
                     encodings.iter().all(|e| matches!(
@@ -1284,8 +1293,8 @@ mod tests {
                 written.meta.physical_type,
                 goose_format::schema::PhysicalType::Int128
             );
-            assert_eq!(written.min, Some(ScalarValue::TimestampMicros(wide_lo)));
-            assert_eq!(written.max, Some(ScalarValue::TimestampMicros(wide_hi)));
+            assert_eq!(written.min, Some(FormatScalar::TimestampMicros(wide_lo)));
+            assert_eq!(written.max, Some(FormatScalar::TimestampMicros(wide_hi)));
             let pages = column_pages(out.get_ref(), &written.meta);
             assert_eq!(pages[0].0.encoding(), expected_enc);
             assert_eq!(
