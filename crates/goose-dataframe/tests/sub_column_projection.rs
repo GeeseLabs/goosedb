@@ -333,7 +333,7 @@ fn make_hits_batch() -> (Arc<Schema>, RowVector) {
         ],
     )
     .unwrap();
-    let referers = Vector::from_scalars(
+    let referrers = Vector::from_scalars(
         &DataType::Utf8,
         &[
             ScalarValue::Utf8("Alpha".to_owned()),
@@ -387,7 +387,7 @@ fn make_hits_batch() -> (Arc<Schema>, RowVector) {
 
     let batch = RowVector::new_with_rows(
         Arc::clone(&schema),
-        vec![user_ids, urls, phrases, referers, payloads, dict_tag],
+        vec![user_ids, urls, phrases, referrers, payloads, dict_tag],
         8,
     )
     .unwrap();

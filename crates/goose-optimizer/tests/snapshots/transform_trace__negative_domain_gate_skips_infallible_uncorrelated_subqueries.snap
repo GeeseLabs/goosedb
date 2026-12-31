@@ -250,6 +250,7 @@ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
 [post-layout iter 4] ProjectionPruning (unchanged)
 [post-layout iter 4] RedundantElimination (unchanged)
 [post-layout iter 4] EagerDistinctPushdown (unchanged)
+[post-layout iter 4] SubColumnProjection (unchanged)
 [post-layout iter 4] Canonicalize (unchanged) [verify: ok]
 
 == Join Search Trace ==

@@ -1,0 +1,34 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_avg_length_and_non_empty_shares_char_len
+SELECT AVG(LENGTH(url)), COUNT(*) FROM pages WHERE url <> ''
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[AVG(url:CharLen) AS AVG(LENGTH(url)), COUNT(*)]]
+└─ Filter: (url:CharLen > 0)
+   └─ TableScan: pages projection=[url:CharLen], filters=[(url:CharLen > 0)]
+
+
+== positive_empty_test_lowers_to_byte_len
+SELECT id, COUNT(*) FROM pages WHERE phrase <> '' GROUP BY id ORDER BY id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Aggregate: groupBy=[[id]], aggr=[[COUNT(*)]]
+   └─ Filter: (phrase:ByteLen > 0)
+      └─ TableScan: pages projection=[id, phrase:ByteLen], filters=[(phrase:ByteLen > 0)]
+
+
+== positive_null_check_lowers_to_is_valid
+SELECT COUNT(*) FILTER (WHERE url IS NULL), COUNT(*) FILTER (WHERE url IS NOT NULL) FROM pages
+---- optimized
+Project: [COUNT(*) FILTER (WHERE (url IS NULL)) AS COUNT(*) FILTER (WHERE url IS NULL), COUNT(*) FILTER (WHERE (url IS NOT NULL)) AS COUNT(*) FILTER (WHERE url IS NOT NULL)]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) FILTER (WHERE (url:IsValid = false)) AS COUNT(*) FILTER (WHERE (url IS NULL)), COUNT(*) FILTER (WHERE (url:IsValid = true)) AS COUNT(*) FILTER (WHERE (url IS NOT NULL))]]
+   └─ TableScan: pages projection=[url:IsValid]
+
+
+== negative_full_and_length_keeps_full_column
+SELECT LOWER(url), AVG(LENGTH(url)) FROM pages GROUP BY 1 ORDER BY 1 NULLS LAST
+---- optimized
+Sort: [LOWER(url) ASC NULLS LAST]
+└─ Aggregate: groupBy=[[LOWER(url)]], aggr=[[AVG(LENGTH(url))]]
+   └─ TableScan: pages projection=[url]
