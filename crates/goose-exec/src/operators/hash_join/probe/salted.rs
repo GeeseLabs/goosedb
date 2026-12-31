@@ -408,6 +408,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                         &mut out,
                     )?;
                     count = 0;
+                    if self.stopped {
+                        break;
+                    }
                 }
             }
             if count > 0 {
@@ -420,7 +423,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             }
         } else {
             let mut base = 0usize;
-            while base < batch.num_rows {
+            while base < batch.num_rows && !self.stopped {
                 let count = (batch.num_rows - base).min(BLOCK);
                 for (k, slot) in rows_buf[..count].iter_mut().enumerate() {
                     *slot = base + k;
@@ -488,7 +491,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                         }
                     }
                     self.push_pair(row, hit, out_probe, out_build)?;
-                    Ok(!SEMI)
+                    Ok(!SEMI && !self.stopped)
                 })?
             } else {
                 false
@@ -497,6 +500,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 self.push_pair(row, NULL_ROW_SENTINEL, out_probe, out_build)?;
             }
             *identity &= !self.flushed_any && out_probe.len() == start + 1;
+            if self.stopped {
+                break;
+            }
         }
         Ok(())
     }

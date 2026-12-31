@@ -13,8 +13,8 @@
 // limitations under the License.
 
 mod aggregate_errors;
-mod join_limit;
 mod narrow_types;
+mod probe_limit;
 #[path = "../common/rows.rs"]
 mod rows;
 
