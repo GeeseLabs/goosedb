@@ -1242,7 +1242,9 @@ fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
                 })
                 .collect();
             let batch = RowVector::new(Arc::new(input), cols).unwrap();
+            let before = agg.metrics.snapshot().batches_in;
             let output = agg.fused_merge(vec![initial.clone(), batch], &ctx).unwrap();
+            assert_eq!(agg.metrics.snapshot().batches_in - before, 2);
             let mut actual = goose_test_kit::fixtures::batches_to_rows(&output);
             actual.sort_unstable();
             assert_eq!(actual, expected, "width={width} qualified={qualified}");
