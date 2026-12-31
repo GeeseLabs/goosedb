@@ -285,6 +285,14 @@ impl ColumnarAccs {
         }
     }
 
+    /// Resize the live prefix of fixed-width columns within the admitted capacity.
+    pub(crate) fn resize_fixed(&mut self, groups: usize, capacity: usize) {
+        debug_assert!(groups <= capacity);
+        for col in &mut self.cols {
+            col.resize_fixed(groups, capacity);
+        }
+    }
+
     #[inline]
     pub fn merge_group_from(&mut self, dst_gid: usize, src: &ColumnarAccs, src_gid: usize) {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {

@@ -408,7 +408,7 @@ mod slot_tests {
         use goose_exec::test_utils::primitives::lane_ir::Reg;
         use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
         use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
-        use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
+        use goose_exec::test_utils::primitives::scatter_agg::fixed_accumulators;
         use goose_exec::test_utils::primitives::scatter_agg::scatter_agg;
 
         let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
@@ -420,8 +420,7 @@ mod slot_tests {
         ]
         .map(|expr| AggSpec::from_expr(&expr, &schema).unwrap());
         let specs = Arc::new(Vec::from(specs));
-        let mut packed = PrimitiveAccTable::new(&specs, 0);
-        packed.resize_groups(4);
+        let mut packed = fixed_accumulators(&specs, 4);
         let mut values = [0; TILE_LANES];
         values[..6].copy_from_slice(&[7i64, -3, -5, -6, 0, 99].map(|v| v as u64));
         let regs = TileRegisterFile {
@@ -439,10 +438,7 @@ mod slot_tests {
         for (start, expected_count, expected_sum, expected_avg) in
             [(0, 3, -1, -1.0 / 3.0), (1, 4, -14, -3.5), (2, 2, -6, -3.0)]
         {
-            let partials = packed
-                .columns
-                .emit_columns(start, 2, HashAggMode::Partial)
-                .unwrap();
+            let partials = packed.emit_columns(start, 2, HashAggMode::Partial).unwrap();
             // Both counts and the two high words can be shared only in the middle pair.
             for i in [0, 2, 4, 5] {
                 assert_eq!(matches!(&partials[i], Vector::Constant(_)), start == 1);

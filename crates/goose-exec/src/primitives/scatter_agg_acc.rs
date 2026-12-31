@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use goose_ir::AggFunc;
 use goose_ir::DataType;
-use goose_vector::Vector;
 
-use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::ColumnarAccs;
 use crate::primitives::lane_ir::LaneLowerer;
@@ -104,77 +102,17 @@ pub fn required_arg_lane_type(spec: &PrimitiveAccSpec) -> Option<LaneType> {
     }
 }
 
-/// A single admitted group capacity covers every fixed-width accumulator buffer.
-/// Tail rollback shortens the live prefix while retaining its reservation.
-pub struct PrimitiveAccTable {
-    pub columns: ColumnarAccs,
-    capacity: usize,
-}
-
-impl PrimitiveAccTable {
-    pub fn new(specs: &Arc<Vec<AggSpec>>, initial_cap: usize) -> Self {
-        assert!(
-            specs
-                .iter()
-                .all(|s| PrimitiveAccSpec::from_agg_spec(s).is_some()),
-            "tile aggregation requires fixed-width aggregate inputs"
-        );
-        let mut columns = ColumnarAccs::unpaired(Arc::clone(specs));
-        for col in &mut columns.cols {
-            col.resize_fixed(0, initial_cap);
-        }
-        Self {
-            columns,
-            // GROUP BY without aggregates never grows accumulator storage.
-            capacity: if specs.is_empty() {
-                usize::MAX
-            } else {
-                initial_cap
-            },
-        }
+/// Build the ordinary accumulator columns for a fixed number of lane groups.
+pub fn fixed_accumulators(specs: &Arc<Vec<AggSpec>>, groups: usize) -> ColumnarAccs {
+    assert!(
+        specs
+            .iter()
+            .all(|s| PrimitiveAccSpec::from_agg_spec(s).is_some()),
+        "tile aggregation requires fixed-width aggregate inputs"
+    );
+    let mut accs = ColumnarAccs::unpaired(Arc::clone(specs));
+    if groups != 0 {
+        accs.resize_fixed(groups, groups);
     }
-
-    pub(crate) fn header_bytes(spec_count: usize) -> usize {
-        ColumnarAccs::header_bytes(spec_count)
-    }
-
-    #[inline]
-    pub(super) fn group_capacity(&self) -> usize {
-        self.capacity
-    }
-
-    pub(super) fn capacity_after(&self, groups: usize) -> usize {
-        if groups <= self.capacity {
-            self.capacity
-        } else {
-            groups.next_power_of_two()
-        }
-    }
-
-    #[inline]
-    pub fn resize_groups(&mut self, new_groups: usize) {
-        self.capacity = self.capacity_after(new_groups);
-        for col in &mut self.columns.cols {
-            col.resize_fixed(new_groups, self.capacity);
-        }
-    }
-
-    pub fn approx_memory_bytes(&self) -> usize {
-        self.columns.approx_memory_bytes()
-    }
-
-    pub fn merge_partials(
-        &mut self,
-        gids: &[u32],
-        selected: &[usize],
-        columns: &[Vector],
-    ) -> exn::Result<(), ExecError> {
-        self.columns.merge_partials(gids, selected, columns)
-    }
-
-    #[inline]
-    pub fn merge_group_from(&mut self, dst_gid: usize, other: &Self, src_gid: usize) {
-        self.columns
-            .merge_group_from(dst_gid, &other.columns, src_gid);
-    }
+    accs
 }

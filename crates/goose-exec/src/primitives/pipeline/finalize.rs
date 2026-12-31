@@ -37,6 +37,7 @@ use crate::error::ExecError;
 #[cfg(feature = "test-utils")]
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::adaptive::take_largest;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
@@ -52,7 +53,7 @@ use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::open_addr::next_capacity;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
 use crate::primitives::radix_scatter::group_partition;
-use crate::primitives::scatter_agg::PrimitiveAccTable;
+use crate::primitives::scatter_agg::fixed_accumulators;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -369,7 +370,7 @@ fn admit_donor<K: PackedKey>(
         let slots = merge_slots(dst.slots.len(), groups)?;
         charge.try_resize(plan.grouped_bytes(
             OpenAddrTable::<K>::bytes_for_slots(slots),
-            dst.accs.capacity_after(groups),
+            dst.acc_capacity_after(groups),
         ))
     };
     match admit(src.num_groups()) {
@@ -561,7 +562,7 @@ pub(crate) fn finalize_aggregate(
     } else {
         // Global output still owns the merged accumulators until emission.
         let mut reservations = Vec::with_capacity(driver_count);
-        let mut merged_accs: Option<PrimitiveAccTable> = None;
+        let mut merged_accs: Option<ColumnarAccs> = None;
         for (mode, charge) in drivers {
             reservations.push(charge);
             if let PrimitiveMode::Global { accs, has_rows } = mode
@@ -575,12 +576,10 @@ pub(crate) fn finalize_aggregate(
         }
         ctx.check_cancelled()?;
         if merged_accs.is_none() && !nonowner_global {
-            let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
-            empty_accs.resize_groups(1);
-            merged_accs = Some(empty_accs);
+            merged_accs = Some(fixed_accumulators(&plan.agg_specs, 1));
         }
         if let Some(accs) = merged_accs {
-            let cols = accs.columns.emit_columns(0, 1, exec.mode.clone())?;
+            let cols = accs.emit_columns(0, 1, exec.mode.clone())?;
             let batch = RowVector::new_with_rows(Arc::clone(&exec.output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             out_batches.push(batch);

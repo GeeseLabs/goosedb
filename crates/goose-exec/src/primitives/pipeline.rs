@@ -44,6 +44,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
@@ -72,8 +73,8 @@ use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
-use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::TileGroupInput;
+use crate::primitives::scatter_agg::fixed_accumulators;
 use crate::primitives::scatter_agg::global_reduce;
 use crate::primitives::scatter_agg::ingest_tile_grouped_64;
 use crate::primitives::scatter_agg::ingest_tile_grouped_128;
@@ -127,7 +128,7 @@ impl FusedAggPlan {
 
     /// Heap bytes for the typed column headers and their fixed-width group arrays.
     pub fn accumulator_bytes(&self, capacity: usize) -> usize {
-        PrimitiveAccTable::header_bytes(self.agg_specs.len())
+        ColumnarAccs::header_bytes(self.agg_specs.len())
             .saturating_add(capacity.saturating_mul(self.acc_bytes_per_group))
     }
 
@@ -320,10 +321,7 @@ pub(crate) fn prefix_steps_schema(
 }
 
 pub enum PrimitiveMode {
-    Global {
-        accs: PrimitiveAccTable,
-        has_rows: bool,
-    },
+    Global { accs: ColumnarAccs, has_rows: bool },
     Grouped64(OpenAddrTable64),
     Grouped128(OpenAddrTable128),
 }
@@ -487,7 +485,7 @@ impl PrimitiveMode {
                     return Ok(());
                 }
                 check()?;
-                let cols = accs.columns.emit_columns(0, 1, HashAggMode::Partial)?;
+                let cols = accs.emit_columns(0, 1, HashAggMode::Partial)?;
                 let batch = RowVector::new_with_rows(chunks.schema.clone(), cols, 1)
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
@@ -544,7 +542,7 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
         let len = (ng - start).min(chunk_size);
         let nulls = null_group_bitmap(table.keys.null_group, start, len);
         let mut cols = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
-        cols.extend(table.accs.columns.emit_columns(start, len, mode.clone())?);
+        cols.extend(table.accs.emit_columns(start, len, mode.clone())?);
         let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
             .map_err(ExecError::from_vector)?;
         on_chunk(batch)?;
@@ -605,14 +603,10 @@ impl PrimitiveDriverInner {
 
     fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
         let mode = match plan.key_layout() {
-            None => {
-                let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
-                accs.resize_groups(1);
-                PrimitiveMode::Global {
-                    accs,
-                    has_rows: false,
-                }
-            }
+            None => PrimitiveMode::Global {
+                accs: fixed_accumulators(&plan.agg_specs, 1),
+                has_rows: false,
+            },
             Some(layout) => match layout.width() {
                 PackedKeyWidth::U64 => {
                     PrimitiveMode::Grouped64(OpenAddrTable64::with_accumulators(
