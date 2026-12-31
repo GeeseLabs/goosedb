@@ -34,6 +34,7 @@ use crate::engine::ExchangeBatchStream;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::inputs::AggregateInputs;
 use crate::engine::grouping::partial::DriverPartialAgg;
+use crate::engine::grouping::sink::AggregateOutcome;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::pipeline::CrossJoinFanout;
 use crate::engine::pull::PhysicalPullSink;
@@ -44,7 +45,6 @@ use crate::metrics::MetricsSnapshot;
 use crate::metrics::OperatorMetrics;
 use crate::operators::expand::ExpandOp;
 use crate::operators::filter::FilterOp;
-use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinKeys;
@@ -240,7 +240,6 @@ pub enum DriverSink<'a> {
 
     HashAgg(AggregateSink),
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
-    FusedPrimitives(crate::primitives::pipeline::FusedAggSink),
 
     TopN(LocalTopNState, Arc<OperatorMetrics>),
     Sort(LocalSortState),
@@ -261,8 +260,7 @@ pub enum DriverSink<'a> {
 pub enum GlobalSinkResult {
     Batches(BatchStream),
 
-    AggStates(Vec<(DriverAggState, MemoryReservation)>),
-    FusedPrimitives(Vec<crate::primitives::pipeline::FusedDriverOutcome>),
+    AggStates(Vec<AggregateOutcome>),
 
     TopNStates(Vec<LocalTopNState>),
     SortStates(Vec<LocalSortState>),
@@ -839,8 +837,8 @@ pub(crate) fn feed_sink_with_bytes(
             DriverSink::Witness(_) => "JoinWitness",
             DriverSink::Collect(_) => "Collect",
             DriverSink::WindowInput(..) => "WindowInput",
+            DriverSink::HashAgg(agg) if agg.is_fused() => "FusedPrimitivesAgg",
             DriverSink::HashAgg(_) => "AggregateDispatch",
-            DriverSink::FusedPrimitives(_) => "FusedPrimitivesAgg",
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
             DriverSink::TopN(..) => "TopN",
             DriverSink::Sort(_) | DriverSink::SpillableSort(..) => "Sort",
@@ -902,8 +900,7 @@ pub(crate) fn feed_sink_with_bytes(
             }
             buffer.push_with_charge(batch, donor)?;
         }
-        DriverSink::HashAgg(agg) => agg.ingest(&batch, in_bytes)?,
-        DriverSink::FusedPrimitives(agg) => {
+        DriverSink::HashAgg(agg) => {
             agg.ingest_with_cancel(batch, in_bytes, &|| ctx.check_cancelled())?
         }
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,

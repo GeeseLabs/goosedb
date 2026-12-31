@@ -55,13 +55,14 @@ fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {
         Some(&pool),
         1,
     ));
-    let mut sink = AggregateSink::new(exec.clone(), Some(coordinator.clone()), Some(pool.clone()));
+    let mut sink =
+        AggregateSink::ordinary(exec.clone(), Some(coordinator.clone()), Some(pool.clone()));
     let keys = (0..65536)
         .map(goose_ir::ScalarValue::Int64)
         .collect::<Vec<_>>();
     let column = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
     let input = RowVector::new(schema, vec![column]).unwrap();
-    sink.ingest(&input, None).unwrap();
+    sink.ingest_ordinary(&input, None).unwrap();
     for cancel in [true, false] {
         let fail_scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
         let fail_writer = Arc::new(AggSpillCoordinator::new(
@@ -71,8 +72,9 @@ fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {
             Some(&pool),
             1,
         ));
-        let mut failed = AggregateSink::new(exec.clone(), Some(fail_writer), Some(pool.clone()));
-        failed.ingest(&input, None).unwrap();
+        let mut failed =
+            AggregateSink::ordinary(exec.clone(), Some(fail_writer), Some(pool.clone()));
+        failed.ingest_ordinary(&input, None).unwrap();
         let AggregateSink::Spillable(driver, _) = &failed else {
             unreachable!()
         };
@@ -93,8 +95,11 @@ fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {
         };
         assert_eq!(driver.spill(&mut work).unwrap_err().code, expected);
         assert!(fail_scratch.bytes_spilled() > 0);
-        assert_eq!(failed.ingest(&input, None).unwrap_err().code, expected);
-        assert!(failed.finish().is_err());
+        assert_eq!(
+            failed.ingest_ordinary(&input, None).unwrap_err().code,
+            expected
+        );
+        assert!(failed.finish_ordinary().is_err());
     }
     assert_eq!(scratch.bytes_spilled(), 0);
     let needed = pool.available_bytes() + 1;
@@ -113,7 +118,13 @@ fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {
     assert!(scratch.bytes_spilled() > 0);
     let mut seen = vec![false; keys.len()];
     let stream = coordinator
-        .finalize(vec![sink.finish().unwrap()], None, Some(pool), None, None)
+        .finalize(
+            vec![sink.finish_ordinary().unwrap()],
+            None,
+            Some(pool),
+            None,
+            None,
+        )
         .unwrap();
     while let Some(batch) = stream.next_batch().unwrap() {
         for row in 0..batch.active_rows() {

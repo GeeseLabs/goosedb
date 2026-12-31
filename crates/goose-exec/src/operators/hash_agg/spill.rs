@@ -268,7 +268,7 @@ impl AggSpillCoordinator {
             )?;
         }
         if work.is_some() {
-            // The arbiter asked for memory back: hand over staged slices too.
+            // Both explicit flush and forced eviction must also release staged slices.
             self.flush_staged_with(work)?;
         }
         self.exec
@@ -458,7 +458,7 @@ impl AggSpillCoordinator {
         let mut buckets: Vec<_> = buckets.into_iter().enumerate().collect();
         buckets.rotate_left(start);
         // A forced spill must return memory, so it writes its slices at once.
-        let direct = work.is_some();
+        let direct = work.as_deref().is_some_and(SpillWork::is_forced);
         for (part, rows) in buckets {
             if rows.is_empty() {
                 continue;
@@ -598,7 +598,7 @@ impl AggSpillCoordinator {
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
         enum Partition<'a> {
-            Ordinary(Box<DriverAggState>),
+            Ordinary(DriverAggState),
             Packed(crate::primitives::pipeline::PackedPartition<'a>),
         }
 
@@ -617,7 +617,7 @@ impl AggSpillCoordinator {
             check()?;
             let mut state = match packed {
                 Some(plan) => Partition::Packed(plan.start(&mut reservation)?),
-                None => Partition::Ordinary(Box::new(self.exec.new_spill_partition_state())),
+                None => Partition::Ordinary(self.exec.new_spill_partition_state()),
             };
             for index in 0..reader.num_batches() {
                 check()?;

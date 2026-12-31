@@ -402,7 +402,7 @@ mod aggregate {
     use goose_exec::HashAggMode;
     use goose_exec::MemoryReservation;
     use goose_exec::test_utils::operators::hash_agg::HashAggExec;
-    use goose_exec::test_utils::primitives::FusedDriverOutcome;
+    use goose_exec::test_utils::primitives::AggregateOutcome;
     use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
     use goose_ir::ScalarValue::Int64;
     use goose_ir::ScalarValue::Null;
@@ -536,7 +536,7 @@ mod aggregate {
             sink.ingest(batch.clone(), None).unwrap();
             assert!(matches!(
                 sink.finish().unwrap(),
-                FusedDriverOutcome::Primitive(..)
+                AggregateOutcome::Primitive(..)
             ));
             assert_eq!(check.reserved_bytes(), 0);
             let config = ExecutionConfig::default().with_num_drivers(1);

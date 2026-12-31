@@ -23,7 +23,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
-use goose_exec::test_utils::primitives::FusedDriverOutcome;
+use goose_exec::test_utils::primitives::AggregateOutcome;
 use goose_exec::test_utils::primitives::lane_ir::LaneInst;
 use goose_exec::test_utils::primitives::lane_ir::Reg;
 use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
@@ -1003,7 +1003,7 @@ fn aggregate_filter_distinguishes_narrowed_masks_from_scalar_truth() {
                 // Replay could hide a spurious error in the second tile.
                 assert!(matches!(
                     sink.finish().unwrap(),
-                    FusedDriverOutcome::Primitive(..)
+                    AggregateOutcome::Primitive(..)
                 ));
                 let ordinary = agg.finalize_parallel(vec![state], 1, 1024).unwrap();
                 let fused = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
@@ -1116,7 +1116,7 @@ fn aggregate_filters_share_values_without_removing_groups() {
             let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
             sink.ingest(batch.clone(), None).unwrap();
             assert_eq!(
-                matches!(sink.finish().unwrap(), FusedDriverOutcome::Fallback(..)),
+                matches!(sink.finish().unwrap(), AggregateOutcome::Ordinary(..)),
                 width == 2 && replay
             );
             assert_eq!(pool.reserved_bytes(), 0);
@@ -1253,6 +1253,213 @@ fn fused_groups_distinguish_late_nulls_from_zero_across_key_widths() {
             assert_eq!(actual, expected, "width={width} qualified={qualified}");
         }
     }
+}
+
+#[test]
+fn mixed_group_drivers_keep_cancelling_float_subtotals_in_order() {
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Utf8, false),
+        Field::new("v", DataType::Float64, false),
+    ])
+    .with_global_ids();
+    let key = ScalarValue::Utf8("k".into());
+    let packed = row_batch(
+        &schema,
+        &[vec![key.clone()], vec![ScalarValue::Float64(f64::MAX)]],
+    );
+    // The long key switches just the middle driver to ordinary grouping.
+    let ordinary = row_batch(
+        &schema,
+        &[
+            vec![key.clone(), ScalarValue::Utf8("long key".into())],
+            vec![ScalarValue::Float64(-f64::MAX), ScalarValue::Float64(0.)],
+        ],
+    );
+    let inputs = vec![packed.clone(), ordinary, packed];
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(inputs.len());
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let v = col_ref(schema.field(1));
+    for (expr, expected) in [(sum(v.clone()), f64::MAX), (avg(v), f64::MAX / 3.)] {
+        let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[expr]);
+        let rows = batches_to_rows(&agg.fused_merge(inputs.clone(), &ctx).unwrap());
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|row| row[0] == key).unwrap();
+        assert_eq!(row[1], ScalarValue::Float64(expected));
+    }
+}
+
+#[test]
+fn untracked_lane_driver_survives_explicit_flush() {
+    use goose_exec::test_utils::engine::pipeline::PipelineSinkKind;
+    use goose_exec::test_utils::engine::pipeline::sink::build_driver_sink;
+    use goose_exec::test_utils::engine::steps::DriverSink;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let exec = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let spill = Arc::new(AggSpillCoordinator::new(exec.clone(), runtime, 64, None, 1));
+    let kind = PipelineSinkKind::HashAgg {
+        lanes: Some(aggregate_plan(&exec, &schema).unwrap()),
+        spill: Some(spill.clone()),
+        exec,
+    };
+    let config = goose_exec::ExecutionConfig::default();
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let DriverSink::HashAgg(mut sink) =
+        build_driver_sink(&kind, 0, 1, &ctx, &OperatorMetrics::new_arc()).unwrap()
+    else {
+        unreachable!()
+    };
+    let batch = row_batch(&schema, &[vec![ScalarValue::Int64(42)]]);
+    sink.ingest(batch.clone(), None).unwrap();
+    sink.flush_memory(&|| Ok(())).unwrap();
+    sink.ingest(batch, None).unwrap();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        AggregateOutcome::Primitive(..)
+    ));
+    assert!(!spill.has_spilled());
+}
+
+#[test]
+fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([Field::nullable("k", DataType::Utf8)]).with_global_ids();
+    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let keys = (0..640)
+        .map(|i| ScalarValue::Utf8(format!("{i:03}")))
+        .collect::<Vec<_>>();
+    let packed = row_batch(&schema, std::slice::from_ref(&keys));
+    let other = ScalarValue::Utf8("long key".into());
+    let null = ScalarValue::Null(DataType::Utf8);
+    let ordinary = row_batch(
+        &schema,
+        &[vec![other.clone(), null.clone(), keys[0].clone()]],
+    );
+
+    let probe = FailAfterNBytes::new(1 << 20);
+    let mut sink = agg.fused_sink(&schema, probe.pool()).unwrap();
+    sink.ingest(packed.clone(), None).unwrap();
+    let source = probe.reserved_bytes();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        AggregateOutcome::Primitive(..)
+    ));
+    probe.assert_clean();
+
+    let catalog = Default::default();
+    let run = |drivers: usize, limit| {
+        let budget = FailAfterNBytes::new(limit);
+        let mut inputs = vec![packed.clone(); drivers];
+        inputs.insert(1, ordinary.clone());
+        let config = goose_exec::ExecutionConfig::default().with_num_drivers(inputs.len());
+        let ctx =
+            goose_exec::ExecutionContext::local(&config, &catalog).with_memory_pool(budget.pool());
+        let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&budget.pool())));
+        let output = op.fused_merge(inputs, &ctx).unwrap();
+        let mut expected = std::collections::BTreeMap::from_iter(
+            keys.iter().cloned().map(|key| (key, drivers as i64)),
+        );
+        *expected.get_mut(&keys[0]).unwrap() += 1;
+        expected.insert(other.clone(), 1);
+        expected.insert(null.clone(), 1);
+        for row in batches_to_rows(&output) {
+            let count = expected.remove(&row[0]).expect("unique input key");
+            assert_eq!(row[1], ScalarValue::Int64(count));
+        }
+        assert!(expected.is_empty());
+        drop((output, op, ctx));
+        budget.assert_clean();
+        budget.peak_bytes()
+    };
+
+    // Each extra driver owns its packed input. Identical keys require no
+    // additional groups in the ordinary table during the mixed merge.
+    let one = run(1, 1 << 20);
+    run(16, one + 15 * source);
+}
+
+#[test]
+fn evicted_and_resident_groups_merge_with_a_late_null_key() {
+    use goose_exec::MemoryPool;
+    use goose_vector::SpillRuntime;
+
+    const GROUPS: i64 = 4096;
+    let schema =
+        Schema::from_fields(["k", "v"].map(|name| Field::new(name, DataType::Int64, false)))
+            .with_global_ids();
+    let agg = single_aggregate(
+        &schema,
+        vec![col_ref(schema.field(0))],
+        &[count_star(), sum(col_ref(schema.field(1)))],
+    );
+    let mut expected = std::collections::BTreeMap::new();
+    let mut batch = |keys: Vec<ScalarValue>, value| {
+        for key in &keys {
+            let (count, sum) = expected.entry(key.clone()).or_insert((0i64, 0i64));
+            *count += 1;
+            *sum += value;
+        }
+        let mut input = schema.clone();
+        input.fields[0] = schema
+            .field(0)
+            .clone()
+            .with_nullable(keys.iter().any(ScalarValue::is_null));
+        let values = vec![ScalarValue::Int64(value); keys.len()];
+        goose_test_kit::fixtures::row_batch(&input, &[keys, values])
+    };
+    let keys: Vec<_> = (0..GROUPS).map(ScalarValue::Int64).collect();
+    let first = batch(keys.clone(), 1);
+    // The first driver fills this budget. Admitting the next one evicts it.
+    let probe = MemoryPool::new(8 << 20);
+    let mut sink = agg.fused_sink(&schema, probe.clone()).unwrap();
+    sink.ingest(first.clone(), None).unwrap();
+    let pool = MemoryPool::new(probe.reserved_bytes());
+    drop(sink);
+    assert_eq!(probe.reserved_bytes(), 0);
+
+    // Driver two fills the same table. Its next tile needs one new group,
+    // then revisits zero 63 times. The following tile adds a late NULL.
+    // Driver three finishes with a packed zero still resident.
+    let mut second = keys;
+    second.push(ScalarValue::Int64(GROUPS));
+    second.extend(std::iter::repeat_n(ScalarValue::Int64(0), 63));
+    second.extend([ScalarValue::Null(DataType::Int64), ScalarValue::Int64(0)]);
+    let inputs = vec![
+        first,
+        batch(second, 10),
+        batch(vec![ScalarValue::Int64(0)], 100),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(3);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(disk.clone());
+    let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
+    let output = op.fused_merge(inputs, &ctx).unwrap();
+    assert!(disk.bytes_spilled() > 0);
+    for row in goose_test_kit::fixtures::batches_to_rows(&output) {
+        let (count, sum) = expected.remove(&row[0]).expect("unique input key");
+        assert_eq!(
+            row[1..],
+            [ScalarValue::Int64(count), ScalarValue::Int64(sum)]
+        );
+    }
+    assert!(expected.is_empty());
+    drop((output, op, ctx));
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]
@@ -1461,7 +1668,7 @@ fn evicted_packed_driver_can_reclaim_a_sibling_table() {
         driver.flush_memory(&|| Ok(())).unwrap();
         assert!(matches!(
             driver.finish().unwrap(),
-            FusedDriverOutcome::Evicted
+            AggregateOutcome::Evicted
         ));
     }
     let output = spill
@@ -1857,7 +2064,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     sink.ingest(input(65, true), None).unwrap();
     assert!(matches!(
         sink.finish().unwrap(),
-        FusedDriverOutcome::Primitive(..)
+        AggregateOutcome::Primitive(..)
     ));
     drop((spill, probe));
     assert_eq!(pool.reserved_bytes(), 0);
@@ -1914,10 +2121,7 @@ fn split_spill_tile_preserves_the_second_half_of_the_validity_bitmap() {
     assert!(spill.has_spilled());
     drop(held);
     sink.flush_memory(&|| Ok(())).unwrap();
-    assert!(matches!(
-        sink.finish().unwrap(),
-        FusedDriverOutcome::Evicted
-    ));
+    assert!(matches!(sink.finish().unwrap(), AggregateOutcome::Evicted));
     let output = spill
         .finalize(Vec::new(), None, Some(pool.clone()), None, None)
         .unwrap();

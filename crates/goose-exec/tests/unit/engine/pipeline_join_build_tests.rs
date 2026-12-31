@@ -175,28 +175,41 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
         .with_memory_pool(Some(&pool)),
     );
     let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
-    let spill = Arc::new(AggSpillCoordinator::new(
-        exec.clone(),
-        runtime.clone(),
-        256,
-        Some(&pool),
-        1,
-    ));
-    let mut sink = AggregateSink::new(exec.clone(), Some(spill.clone()), Some(pool.clone()));
-    let key = Vector::new_constant(ScalarValue::Int64(42), 1);
-    let input = RowVector::new(schema.clone(), vec![key.clone(), key]).unwrap();
-    sink.ingest(&input, None).unwrap();
+    let coordinator = || {
+        Arc::new(AggSpillCoordinator::new(
+            exec.clone(),
+            runtime.clone(),
+            1,
+            Some(&pool),
+            1,
+        ))
+    };
+    let mut sink = AggregateSink::ordinary(exec.clone(), Some(coordinator()), Some(pool.clone()));
+    let keys = (0..64).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let input = goose_test_kit::fixtures::row_batch(&schema, &[keys.clone(), keys]);
+    sink.ingest_ordinary(&input, None).unwrap();
     assert!(pool.reserved_bytes() > 0);
-    sink.flush_memory().unwrap();
+    // Poll after each physical write without forcing one frame per group.
+    let last = std::cell::Cell::new(0);
+    let frames = std::cell::Cell::new(0);
+    sink.flush_memory(&|| {
+        let bytes = runtime.bytes_spilled();
+        if last.replace(bytes) != bytes {
+            frames.set(frames.get() + 1);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        (1..input.num_rows).contains(&frames.get()),
+        "writes={}",
+        frames.get()
+    );
     assert!(runtime.files_created() > 0);
     assert_eq!(pool.reserved_bytes(), 0);
     drop(sink);
 
     // A NULL that cannot fit the packed key switches to ordinary aggregation.
-    // Reject its staged write after the ordinary table has been consumed.
-    let mut fallback = exec
-        .fused_sink_with_spill(&schema, Some(spill), pool.clone())
-        .unwrap();
     let nullable = Schema::from_fields([
         schema.field(0).clone().with_nullable(true),
         schema.field(1).clone(),
@@ -208,20 +221,56 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
             vec![ScalarValue::Int64(42)],
         ],
     );
-    fallback.ingest(null, None).unwrap();
-    runtime.account().mark_finished();
-    let error = fallback.flush_memory(&|| Ok(())).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
-    for next in [
-        fallback.ingest(input.slice(0, 0), None).unwrap_err(),
-        fallback.flush_memory(&|| Ok(())).unwrap_err(),
-        fallback
-            .finish()
-            .err()
-            .expect("failed groups cannot be published"),
-    ] {
-        assert_eq!(next.code, error.code);
-        assert_eq!(next.message, error.message);
+    enum Fault {
+        BeforeTransfer,
+        AfterWrite,
+        ClosedAccount,
     }
-    assert_eq!(pool.reserved_bytes(), 0);
+    for fault in [
+        Fault::BeforeTransfer,
+        Fault::AfterWrite,
+        Fault::ClosedAccount,
+    ] {
+        let spill = coordinator();
+        let mut fallback = exec
+            .fused_sink_with_spill(&schema, Some(spill.clone()), pool.clone())
+            .unwrap();
+        fallback.ingest(null.clone(), None).unwrap();
+        let before = runtime.bytes_spilled();
+        if matches!(fault, Fault::ClosedAccount) {
+            runtime.account().mark_finished();
+        }
+        let error = fallback
+            .flush_memory(&|| {
+                let cancel = match fault {
+                    Fault::BeforeTransfer => true,
+                    Fault::AfterWrite => runtime.bytes_spilled() > before,
+                    Fault::ClosedAccount => false,
+                };
+                if cancel {
+                    exn::bail!(goose_exec::ExecError::cancelled("cancel fallback flush"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        if !matches!(fault, Fault::ClosedAccount) {
+            assert_eq!(error.message, "cancel fallback flush");
+            let written = matches!(fault, Fault::AfterWrite);
+            assert_eq!(runtime.bytes_spilled() > before, written);
+        }
+        for next in [
+            fallback.ingest(input.slice(0, 0), None).unwrap_err(),
+            fallback.flush_memory(&|| Ok(())).unwrap_err(),
+            fallback
+                .finish()
+                .err()
+                .expect("failed groups cannot be published"),
+        ] {
+            assert_eq!(next.code, error.code);
+            assert_eq!(next.message, error.message);
+        }
+        drop(spill);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

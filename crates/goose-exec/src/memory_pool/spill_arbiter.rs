@@ -37,7 +37,7 @@ pub trait SpillConsumer: Send + Sync {
 /// holding the partition writer lock so concurrent drivers cannot affect the delta.
 pub struct SpillWork<'a> {
     cancelled: CheckCancelled<'a>,
-    remaining: u64,
+    remaining: Option<u64>,
     written: u64,
     writer_growth: usize,
 }
@@ -45,11 +45,23 @@ pub struct SpillWork<'a> {
 impl<'a> SpillWork<'a> {
     pub fn new(remaining: u64, cancelled: CheckCancelled<'a>) -> Self {
         Self {
+            remaining: Some(remaining),
+            ..Self::explicit_flush(cancelled)
+        }
+    }
+
+    // An explicit flush polls each write but may still stage small slices.
+    pub(crate) fn explicit_flush(cancelled: CheckCancelled<'a>) -> Self {
+        Self {
             cancelled,
-            remaining,
+            remaining: None,
             written: 0,
             writer_growth: 0,
         }
+    }
+
+    pub(crate) fn is_forced(&self) -> bool {
+        self.remaining.is_some()
     }
 
     pub(crate) fn cancellation(&self) -> CheckCancelled<'a> {
@@ -67,7 +79,7 @@ impl<'a> SpillWork<'a> {
             .saturating_add(after.saturating_sub(before));
         self.written = self.written.saturating_add(written);
         (self.cancelled)()?;
-        if self.written > self.remaining {
+        if self.remaining.is_some_and(|limit| self.written > limit) {
             exn::bail!(ExecError::memory_limit_exceeded(
                 "Disk replay exhausted its query-wide forced spill byte budget"
             ));

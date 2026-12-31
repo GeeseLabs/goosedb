@@ -287,45 +287,33 @@ pub(crate) fn execute_standard_grouping(
                 )
             })
     };
-    if let Some(plan) = fused_plan {
-        let pipe_res = run_decomposed_pipeline(
-            source,
-            steps,
-            false,
-            PipelineSinkKind::FusedPrimitives(Arc::clone(&plan), spill_coord.clone()),
-            ctx,
-        )?;
-        let GlobalSinkResult::FusedPrimitives(outcomes) = pipe_res.sink_result else {
-            unreachable!()
-        };
-        let out_batches = crate::primitives::pipeline::finalize_fused_primitives(
-            &plan,
-            spill_coord.as_ref(),
-            outcomes,
-            nonowner_global,
-            ctx,
-        )?;
-        return Ok((plan.tail_profile(pipe_res.profile), out_batches, agg_exec));
-    }
-
     let pipe_res = run_decomposed_pipeline(
         source,
         steps,
         false,
-        PipelineSinkKind::HashAgg(Arc::clone(&agg_exec), spill_coord.clone()),
+        PipelineSinkKind::HashAgg {
+            exec: Arc::clone(&agg_exec),
+            spill: spill_coord.clone(),
+            lanes: fused_plan.clone(),
+        },
         ctx,
     )?;
-    let GlobalSinkResult::AggStates(state_pairs) = pipe_res.sink_result else {
+    let GlobalSinkResult::AggStates(outcomes) = pipe_res.sink_result else {
         unreachable!()
     };
-    let out_batches = finalize_standard_grouping_states(
+    let out_batches = crate::primitives::pipeline::finalize_aggregate(
         &agg_exec,
+        fused_plan.as_deref(),
         spill_coord.as_ref(),
-        state_pairs,
+        outcomes,
         nonowner_global,
         ctx,
     )?;
-    Ok((pipe_res.profile, out_batches, agg_exec))
+    let profile = match fused_plan {
+        Some(plan) => plan.tail_profile(pipe_res.profile),
+        None => pipe_res.profile,
+    };
+    Ok((profile, out_batches, agg_exec))
 }
 
 pub(crate) fn finalize_standard_grouping_states(
