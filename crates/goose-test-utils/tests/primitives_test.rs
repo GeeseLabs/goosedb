@@ -960,7 +960,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
             keys,
             &[],
             &schema,
-            HashAggMode::Single,
+            goose_exec::HashAggMode::Single,
             Arc::new(output),
             1,
             OperatorMetrics::new_arc(),
