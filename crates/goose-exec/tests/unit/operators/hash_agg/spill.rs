@@ -59,6 +59,113 @@ fn pressured_partition_writes_each_frame_immediately() {
 }
 
 #[test]
+fn forced_spill_accounts_for_each_split_write() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_exec::error::ExecError;
+    use goose_exec::test_utils::spill_arbiter::SpillWork;
+    use goose_vector::IoError;
+    use goose_vector::SpillFileReader;
+    use goose_vector::SpillFileWriter;
+    use goose_vector::SpillRuntime;
+
+    #[derive(Clone, Default)]
+    struct FailSecond {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl SpillRuntime for FailSecond {
+        fn create_spill_file(&self, _tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
+            assert_eq!(
+                self.attempts.load(Ordering::Relaxed),
+                0,
+                "expected one partition"
+            );
+            Ok(Box::new(self.clone()))
+        }
+        fn bytes_spilled(&self) -> u64 {
+            u64::from(self.attempts.load(Ordering::Relaxed) > 0)
+        }
+        fn files_created(&self) -> u64 {
+            1
+        }
+    }
+
+    impl SpillFileWriter for FailSecond {
+        fn retained_bytes(&self) -> usize {
+            0
+        }
+        fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            assert_eq!(batch.num_rows, 1);
+            if self.attempts.fetch_add(1, Ordering::Relaxed) != 0 {
+                exn::bail!(IoError::internal("second split write"));
+            }
+            Ok(1)
+        }
+        fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
+            panic!("a failed spill cannot publish a reader")
+        }
+    }
+
+    // A key and COUNT frame exceeds 4 KiB of encoder workspace even for two
+    // groups. Force a multi-group partition down to single-row writes.
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]);
+    let batch =
+        goose_test_kit::fixtures::row_batch(&schema, &[(0..64).map(ScalarValue::Int64).collect()]);
+    let pool = MemoryPool::new(4096);
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![col("k")],
+            &[goose_ir::count_star()],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(Schema::from_fields([
+                schema.field(0).clone(),
+                Field::new("cnt", DataType::Int64, false),
+            ])),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool)),
+    );
+
+    for (budget, expected, writes) in [
+        (0, ErrorCode::MemoryLimitExceeded, 1),
+        (1, ErrorCode::Cancelled, 1),
+        (1, ErrorCode::Internal, 2),
+    ] {
+        let runtime = Arc::new(FailSecond::default());
+        let spill =
+            AggSpillCoordinator::new(agg.clone(), runtime.clone(), batch.num_rows, Some(&pool), 1);
+        let mut state = agg.new_driver_state();
+        agg.ingest_batch(&mut state, &batch).unwrap();
+        let mut charge = MemoryReservation::new(None, "driver");
+        let check = || {
+            if expected == ErrorCode::Cancelled && runtime.bytes_spilled() > 0 {
+                exn::bail!(ExecError::cancelled("cancel after first split write"));
+            }
+            Ok(())
+        };
+        let mut work = SpillWork::new(budget, &check);
+        let err = spill
+            .spill_driver_state(state, &mut charge, Some(&mut work))
+            .unwrap_err();
+        assert_eq!(err.code, expected, "{err}");
+        assert_eq!(runtime.attempts.load(Ordering::Relaxed), writes);
+        if writes == 2 {
+            // The first write spent the entire budget even though its sibling failed.
+            assert_eq!(
+                work.record(1, 0, 0).unwrap_err().code,
+                ErrorCode::MemoryLimitExceeded
+            );
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn tight_headroom_partition_coalesces_compact_frames() {
     let pool = MemoryPool::new(16 << 20);
     let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");

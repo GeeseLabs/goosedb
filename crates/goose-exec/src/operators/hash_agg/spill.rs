@@ -402,30 +402,6 @@ impl AggSpillCoordinator {
         }
     }
 
-    fn write_partial(
-        &self,
-        writer: &mut dyn SpillFileWriter,
-        batch: &RowVector,
-    ) -> exn::Result<u64, ExecError> {
-        if batch.num_rows > 1
-            && self.exec.memory_limit().is_some_and(|limit| {
-                goose_vector::GooseFrame::encode_workspace_bound(batch) > limit
-            })
-        {
-            // Keep frames independently replayable on a constrained reader. A
-            // single row is indivisible and the codec index supplies its exact read size.
-            let mid = batch.num_rows / 2;
-            let left = self.write_partial(writer, &batch.slice(0, mid))?;
-            let right = self.write_partial(writer, &batch.slice(mid, batch.num_rows - mid))?;
-            return Ok(left.saturating_add(right));
-        }
-        let written = writer
-            .write_streaming_batch(batch)
-            .map_err(ExecError::from_io)?;
-        self.exec.metrics.add_spilled_bytes(written);
-        Ok(written)
-    }
-
     fn open_spill_writer<'a>(
         &self,
         slot: &'a mut Option<Box<dyn SpillFileWriter>>,
@@ -485,14 +461,36 @@ impl AggSpillCoordinator {
         depth: u64,
         part: usize,
         frame: &RowVector,
-        work: Option<&mut SpillWork>,
+        mut work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
+        if frame.num_rows > 1
+            && self.exec.memory_limit().is_some_and(|limit| {
+                goose_vector::GooseFrame::encode_workspace_bound(frame) > limit
+            })
+        {
+            // Split oversized frames for replay. Account for each successful write
+            // and observe cancellation before attempting the next one.
+            let mid = frame.num_rows / 2;
+            for (start, len) in [(0, mid), (mid, frame.num_rows - mid)] {
+                self.write_frame(
+                    slot,
+                    depth,
+                    part,
+                    &frame.slice(start, len),
+                    work.as_deref_mut(),
+                )?;
+            }
+            return Ok(());
+        }
         let before = work
             .as_ref()
             .and(slot.as_ref())
             .map_or(0, |w| w.retained_bytes());
         let writer = self.open_spill_writer(slot, depth, part)?;
-        let written = self.write_partial(writer, frame)?;
+        let written = writer
+            .write_streaming_batch(frame)
+            .map_err(ExecError::from_io)?;
+        self.exec.metrics.add_spilled_bytes(written);
         if let Some(work) = work {
             work.record(written, before, writer.retained_bytes())?;
         }
