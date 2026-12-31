@@ -33,6 +33,7 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::unary;
 
+use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::rules::subquery::InnerColumns;
 use crate::rules::subquery::Kind;
 use crate::rules::subquery::Pulled;
@@ -41,6 +42,10 @@ use crate::rules::subquery::bind_outer_in;
 use crate::rules::subquery::conditional;
 use crate::rules::subquery::dependent::DependentJoin;
 use crate::rules::subquery::dependent::has_deep_binding;
+use crate::rules::subquery::domain::contains_join;
+use crate::rules::subquery::domain::contains_with_ctes;
+use crate::rules::subquery::domain::is_guaranteed_non_empty;
+use crate::rules::subquery::domain::is_plain_grouped_sum_in_subquery;
 use crate::rules::subquery::has_outer;
 use crate::rules::subquery::has_parent_reference;
 use crate::rules::subquery::project;
@@ -63,19 +68,25 @@ impl Rewrite {
     pub(crate) fn attach_selected(
         &mut self,
         mut left: LogicalPlan,
-        inner: LogicalPlan,
+        mut inner: LogicalPlan,
         kind: Kind,
         negative: bool,
         probe: Option<Expr>,
         usage: (bool, Option<&Expr>),
     ) -> Result<(LogicalPlan, Expr), IrError> {
         let (top, guard) = usage;
-        let mut inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
+        let initially_correlated =
+            has_parent_reference(&inner) || has_deep_binding(&inner, &left.schema());
+        if initially_correlated {
+            inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
+        }
         // LIMIT and OFFSET observe row counts only. Drop the select list before
         // lifting any nested scalar subqueries or their cardinality checks.
         if kind == Kind::Exists {
             let mut node = &mut inner;
-            while let LogicalPlan::Limit { input, .. } = node {
+            while let LogicalPlan::Limit { input, .. } | LogicalPlan::WithCtes { body: input, .. } =
+                node
+            {
                 node = input;
             }
             if let LogicalPlan::Project { input, .. } = node {
@@ -83,17 +94,33 @@ impl Rewrite {
             }
         }
         let original = inner.schema();
-        let (inner, deep_keys) = if has_deep_binding(&inner, &left.schema()) {
-            self.share_outer(&mut left);
-            let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
-            let binding = DependentJoin::new(source, &inner, self)?;
-            let lowered = binding.eliminate(inner, self)?;
-            (lowered.plan, Some(lowered.predicates))
+        let (inner, deep_keys) = if initially_correlated {
+            let (inner, deep_keys) = if has_deep_binding(&inner, &left.schema()) {
+                self.share_outer(&mut left);
+                let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
+                let binding = DependentJoin::new(source, &inner, self)?;
+                let lowered = binding.eliminate(inner, self)?;
+                (lowered.plan, Some(lowered.predicates))
+            } else {
+                (inner, None)
+            };
+            let inner = self.plan(inner)?;
+            let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
+            (inner, deep_keys)
         } else {
+            // Keep CTEs synthesized while planning an uncorrelated subquery scoped inside that
+            // subquery so an enclosing Domain Gate short-circuits them cleanly when empty.
+            let saved_ctes = std::mem::take(&mut self.lifted_ctes);
+            let planned = self.plan(inner);
+            let inner_ctes = std::mem::replace(&mut self.lifted_ctes, saved_ctes);
+            let planned = planned?;
+            let inner = if inner_ctes.is_empty() {
+                planned
+            } else {
+                crate::rules::inline_cte::wrap_or_merge_ctes(planned, inner_ctes)
+            };
             (inner, None)
         };
-        let inner = self.plan_unshared(inner)?;
-        let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
                 "Subquery requires exactly one output column",
@@ -108,7 +135,7 @@ impl Rewrite {
                     "Invalid scalar subquery projection width",
                 ));
             };
-            if has_outer(expression) || (guard.is_some() && !expression.is_infallible()) {
+            if has_outer(expression) {
                 return self.attach_scalar_correlated_project(
                     left,
                     input,
@@ -121,47 +148,118 @@ impl Rewrite {
         let mut outer = HashSet::new();
         inner.outer_references(1, &mut outer);
         let correlated = !outer.is_empty() || deep_keys.is_some();
-        let Pulled {
-            mut plan,
-            predicates,
-            empty,
-            valid,
-        } = if let Some(predicates) = deep_keys {
-            Pulled {
-                predicates,
-                ..Pulled::plain(inner)
-            }
+        let outer_always_active = guard.is_none() && is_guaranteed_non_empty(&left);
+        let inner_infallible = !correlated
+            && kind == Kind::Scalar
+            && plan_is_infallible_subquery_mut(&inner, &mut self.safe_ctes);
+        let scalar_needs_gate = !correlated
+            && kind == Kind::Scalar
+            && !outer_always_active
+            && !self.uncorrelated_subquery_is_safe(&inner, kind)
+            && (guard.is_some()
+                || (!left.any_expr(&mut has_outer)
+                    && (!inner_infallible
+                        || contains_join(&left)
+                        || matches!(left, LogicalPlan::Filter { .. }))));
+        if scalar_needs_gate {
+            let inner_schema = inner.schema();
+            let mut names = InnerColumns::new(&inner_schema);
+            let value_slot = inner_schema
+                .fields
+                .iter()
+                .position(|f| Some(f.column_id()) == out_col)
+                .ok_or_else(|| IrError::invalid_plan("Missing subquery result column"))?;
+            let required = BTreeSet::from([value_slot]);
+            let right =
+                self.rename_subquery_fields(inner, required, Some(value_slot), &mut names)?;
+            let (gated_scalar, out_field) = if inner_infallible
+                && !left.any_expr(&mut has_outer)
+                && left.volatility() != goose_ir::Volatility::Volatile
+                && !contains_with_ctes(&left)
+            {
+                self.build_optimistic_scalar_gate(&left, right, guard)
+            } else {
+                let gate = self.build_domain_gate(&mut left, guard);
+                let out_field = right.schema().field(0).clone().with_nullable(true);
+                let gated_scalar = LogicalPlan::Join {
+                    left: Box::new(gate),
+                    right: Box::new(right),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                    condition: None,
+                    schema: Schema::new(vec![out_field.clone()]),
+                };
+                (gated_scalar, out_field)
+            };
+            let mut fields = left.schema().fields.into_vec();
+            fields.push(out_field.clone());
+            let join = LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(gated_scalar),
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
+                condition: None,
+                schema: Schema::new(fields),
+            };
+            return Ok((join, col_ref(&out_field)));
+        }
+        let (plan, predicates, empty, valid, residual_guard) = if let Some(predicates) = deep_keys {
+            (inner, predicates, None, None, guard.cloned())
         } else if correlated {
             let outputs = (kind == Kind::Exists).then(Vec::new);
-            self.pull_for_outer(&mut left, inner, guard, outputs)?
+            let Pulled {
+                plan,
+                predicates,
+                empty,
+                valid,
+            } = self.pull_for_outer(&mut left, inner, guard, outputs)?;
+            (plan, predicates, empty, valid, guard.cloned())
         } else {
-            Pulled::plain(match guard {
-                Some(mask) => {
-                    let evaluated = self.guard_evaluation(inner, &mut left, mask)?;
-                    if kind == Kind::Scalar {
-                        self.share_outer(&mut left);
-                        let schema = evaluated.schema();
+            let safe = self.uncorrelated_subquery_is_safe(&inner, kind);
+            let plan = match kind {
+                Kind::Scalar => inner,
+                Kind::Exists => {
+                    let limited = LogicalPlan::Limit {
+                        input: Box::new(inner),
+                        skip: 0,
+                        fetch: Some(1),
+                    };
+                    if !safe && let Some(mask) = guard {
+                        let gate = self.build_domain_gate(&mut left, Some(mask));
                         LogicalPlan::Join {
-                            left: Box::new(evaluated),
-                            right: Box::new(wrap_filter(left.clone(), vec![mask.clone()])),
+                            left: Box::new(gate),
+                            right: Box::new(limited),
                             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                             condition: None,
-                            schema,
+                            schema: Schema::empty(),
                         }
                     } else {
-                        evaluated
+                        limited
                     }
                 }
-                None => inner,
-            })
-        };
-        if kind == Kind::Exists && !correlated {
-            plan = LogicalPlan::Limit {
-                input: Box::new(plan),
-                skip: 0,
-                fetch: Some(1),
+                Kind::In => {
+                    let skip_grouped_sum = guard.is_none()
+                        && !matches!(left, LogicalPlan::Filter { .. })
+                        && is_plain_grouped_sum_in_subquery(&inner);
+                    let needs_gate = !safe
+                        && !outer_always_active
+                        && !skip_grouped_sum
+                        && (guard.is_some()
+                            || (!left.any_expr(&mut has_outer)
+                                && !matches!(
+                                    left,
+                                    LogicalPlan::TableScan(_)
+                                        | LogicalPlan::Values { .. }
+                                        | LogicalPlan::CteRef { .. }
+                                )));
+                    if needs_gate {
+                        let gate = self.build_domain_gate(&mut left, guard);
+                        self.gate_plan_with_domain(inner, gate)
+                    } else {
+                        inner
+                    }
+                }
             };
-        }
+            (plan, Vec::new(), None, None, None)
+        };
         let inner_schema = plan.schema();
         let mut names = InnerColumns::new(&inner_schema);
         let value_slot = if kind != Kind::Exists {
@@ -187,7 +285,7 @@ impl Rewrite {
         let left_schema = left.schema();
         let (mut keys, mut residual) =
             split_correlation_predicates_in(renamed_predicates, &left_schema)?;
-        residual.extend(guard.cloned());
+        residual.extend(residual_guard);
         let right_value = value_slot.map(|i| names.replacements[&i].clone());
         let (join_kind, ty, output, mut result) = if let Some(defaults) = empty {
             let (ty, output, result) = self.attach_empty_group_defaults(
@@ -328,7 +426,10 @@ impl Rewrite {
             // A volatile input is evaluated once and shared by every read.
             let source = if volatile {
                 let mut shared = match guard {
-                    Some(mask) => self.guard_evaluation(input.clone(), &mut base, mask)?,
+                    Some(mask) => {
+                        let gate = self.build_domain_gate(&mut base, Some(mask));
+                        self.gate_plan_with_domain(input.clone(), gate)
+                    }
                     None => input.clone(),
                 };
                 self.share_outer(&mut shared);

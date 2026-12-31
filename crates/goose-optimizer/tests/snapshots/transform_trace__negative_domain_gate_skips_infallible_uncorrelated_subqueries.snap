@@ -1,0 +1,296 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: neg_result.render_trace(&neg_options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Filter: ((((fk = dk) AND dseq IN (TableScan: safe_in projection=[*])) AND EXISTS(TableScan: safe_exists projection=[*])) AND (dseq <= scalar(Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+└─ TableScan: safe_max projection=[*])))
+   │ facts: fallible, not_null=[fk, dk], equiv=[[fk, dk]]
+   └─ Join (Cross): on=[]
+      ├─ TableScan: fact projection=[*]
+      └─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[normalize iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [fk, dk, dseq]
+   │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+   └─ Filter: (dseq <= __subquery_2)
+      │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      └─ Join (Single): on=[]
+         │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+         ├─ Join (LeftSemi): on=[]
+         │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+         │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+         │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+         │  │  ├─ Filter: (fk = dk)
+         │  │  │  │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+         │  │  │  └─ Join (Cross): on=[]
+         │  │  │     ├─ TableScan: fact projection=[*]
+         │  │  │     └─ TableScan: dim projection=[*]
+         │  │  └─ Project: [v AS __subquery_0]
+         │  │     └─ TableScan: safe_in projection=[*]
+         │  └─ Project: [true]
+         │     │ facts: rows=0..=1, const={true=true}, not_null=[true]
+         │     └─ Limit: skip=0, fetch=Some(1)
+         │        │ facts: rows=0..=1
+         │        └─ TableScan: safe_exists projection=[*]
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[normalize iter 0] InlineCte (unchanged)
+[normalize iter 1] SubqueryDecorrelation (unchanged) -- why-not: no subquery expressions in plan
+[normalize iter 1] InlineCte (unchanged)
+[main iter 0] InlineCte (unchanged)
+[main iter 0] ConstantFolding (unchanged)
+[main iter 0] MergeSameTableAggregates (unchanged)
+[main iter 0] Canonicalize (unchanged) [verify: ok]
+[main iter 0] JoinReductions (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [fk, dk, dseq]
+   │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  │  ├─ Filter: (fk = dk)
+      │  │  │  │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+      │  │  │  └─ Join (Cross): on=[]
+      │  │  │     ├─ TableScan: fact projection=[*]
+      │  │  │     └─ TableScan: dim projection=[*]
+      │  │  └─ Project: [v AS __subquery_0]
+      │  │     └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true]
+      │     │ facts: rows=0..=1, const={true=true}, not_null=[true]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[*]
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[main iter 0] EquivalencePropagation (unchanged)
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [fk, dk, dseq]
+   │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  │  ├─ Join (Inner): on=[fk = dk]
+      │  │  │  │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+      │  │  │  ├─ TableScan: fact projection=[*]
+      │  │  │  └─ TableScan: dim projection=[*]
+      │  │  └─ Project: [v AS __subquery_0]
+      │  │     └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true]
+      │     │ facts: rows=0..=1, const={true=true}, not_null=[true]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[*]
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[main iter 0] WindowTopNPushdown (unchanged)
+[main iter 0] ReorderWindows (unchanged)
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [true AS __const]
+   │ facts: fallible, const={__const=true}, not_null=[__const]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[dseq]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[dseq]
+      │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │  │ facts: fallible, not_null=[dseq]
+      │  │  ├─ Project: [dseq]
+      │  │  │  └─ Join (Inner): on=[fk = dk]
+      │  │  │     │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+      │  │  │     ├─ TableScan: fact projection=[*]
+      │  │  │     └─ TableScan: dim projection=[*]
+      │  │  └─ Project: [v AS __subquery_0]
+      │  │     └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true AS __const]
+      │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[]
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[main iter 0] ExistentialSelfJoin (unchanged)
+[main iter 0] LimitPushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [true AS __const]
+   │ facts: fallible, const={__const=true}, not_null=[__const]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[dseq]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[dseq]
+      │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │  │ facts: fallible, not_null=[dseq]
+      │  │  ├─ Project: [dseq]
+      │  │  │  └─ Join (Inner): on=[fk = dk]
+      │  │  │     │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+      │  │  │     ├─ TableScan: fact projection=[*]
+      │  │  │     └─ TableScan: dim projection=[*]
+      │  │  └─ Project: [v AS __subquery_0]
+      │  │     └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true AS __const]
+      │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[], limit=1
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[main iter 0] RedundantElimination (unchanged)
+[main iter 1] InlineCte (unchanged)
+[main iter 1] ConstantFolding (unchanged)
+[main iter 1] MergeSameTableAggregates (unchanged)
+[main iter 1] Canonicalize (unchanged) [verify: ok]
+[main iter 1] JoinReductions (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [true AS __const]
+   │ facts: fallible, const={__const=true}, not_null=[__const]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[dseq]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[dseq]
+      │  ├─ Project: [dseq]
+      │  │  │ facts: fallible, not_null=[dseq]
+      │  │  └─ Join (Inner): on=[fk = dk]
+      │  │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  │     ├─ TableScan: fact projection=[*]
+      │  │     └─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │        │ facts: fallible, not_null=[dseq]
+      │  │        ├─ TableScan: dim projection=[*]
+      │  │        └─ Project: [v AS __subquery_0]
+      │  │           └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true AS __const]
+      │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[], limit=1
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]
+[main iter 1] EquivalencePropagation (unchanged)
+[main iter 1] PredicatePushdown (unchanged)
+[main iter 1] WindowTopNPushdown (unchanged)
+[main iter 1] ReorderWindows (unchanged)
+[main iter 1] ProjectionPruning (unchanged)
+[main iter 1] ExistentialSelfJoin (unchanged)
+[main iter 1] LimitPushdown (unchanged)
+[main iter 1] RedundantElimination (unchanged)
+[main iter 2] InlineCte (unchanged)
+[main iter 2] ConstantFolding (unchanged)
+[main iter 2] MergeSameTableAggregates (unchanged)
+[main iter 2] Canonicalize (unchanged) [verify: ok]
+[main iter 2] JoinReductions (unchanged)
+[main iter 2] EquivalencePropagation (unchanged)
+[main iter 2] PredicatePushdown (unchanged)
+[main iter 2] WindowTopNPushdown (unchanged)
+[main iter 2] ReorderWindows (unchanged)
+[main iter 2] ProjectionPruning (unchanged)
+[main iter 2] ExistentialSelfJoin (unchanged)
+[main iter 2] LimitPushdown (unchanged)
+[main iter 2] RedundantElimination (unchanged)
+[pre-reorder iter 3] GroupedMembership (unchanged)
+[pre-reorder iter 3] IntersectInputs (unchanged)
+[pre-reorder iter 3] CommonSubplans (unchanged)
+[pre-reorder iter 3] ProjectionPruning (unchanged)
+[pre-reorder iter 3] RedundantElimination (unchanged)
+[join-reorder iter 3] JoinReorder (unchanged)
+[post-layout iter 4] CommonSubplans (unchanged)
+[post-layout iter 4] ProjectionPruning (unchanged)
+[post-layout iter 4] RedundantElimination (unchanged)
+[post-layout iter 4] EagerDistinctPushdown (unchanged)
+[post-layout iter 4] Canonicalize (unchanged) [verify: ok]
+
+== Join Search Trace ==
+join path=abandoned reason=disconnected equijoin graph
+join component=0 path=two-table leaves=2
+leaf id=0 table=fact base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+leaf id=1 table=<subplan> base=10000 rows=10000 base_evidence=stats(mixed:statistics-and-default):point=10000 rows_evidence=stats(mixed:statistics-and-default):point=10000
+edge left=0 right=1 keys=fk=dk
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=10000 floor_source=default:max-base-selectivity risk=97876.06036044384 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Project: [true AS __const]
+   │ facts: fallible, const={__const=true}, not_null=[__const]
+   └─ Join (Inner): on=[], filter=(dseq <= __subquery_2)
+      │ facts: fallible, not_null=[dseq]
+      ├─ Join (LeftSemi): on=[]
+      │  │ facts: fallible, not_null=[dseq]
+      │  ├─ Project: [dseq]
+      │  │  │ facts: fallible, not_null=[dseq]
+      │  │  └─ Join (Inner): on=[fk = dk]
+      │  │     │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+      │  │     ├─ TableScan: fact projection=[*]
+      │  │     └─ Join (LeftSemi): on=[dseq = __subquery_0]
+      │  │        │ facts: fallible, not_null=[dseq]
+      │  │        ├─ TableScan: dim projection=[*]
+      │  │        └─ Project: [v AS __subquery_0]
+      │  │           └─ TableScan: safe_in projection=[*]
+      │  └─ Project: [true AS __const]
+      │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+      │     └─ Limit: skip=0, fetch=Some(1)
+      │        │ facts: rows=0..=1
+      │        └─ TableScan: safe_exists projection=[], limit=1
+      └─ Join (Single): on=[]
+         │ facts: rows=1..=1, fallible
+         ├─ Values: 1 rows, schema=[]
+         │    facts: rows=1..=1
+         └─ Project: [mx AS __subquery_2]
+            │ facts: rows=1..=1
+            └─ Aggregate: groupBy=[[]], aggr=[[MAX(m) AS mx]]
+               │ facts: rows=1..=1
+               └─ TableScan: safe_max projection=[*]

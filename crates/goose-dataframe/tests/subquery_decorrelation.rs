@@ -421,7 +421,7 @@ fn semi_and_anti_joins_evaluate_subqueries_in_on() {
 }
 
 #[test]
-fn multi_table_null_join_guard_respects_empty_and_unknown_semantics() {
+fn multi_table_domain_gate_avoids_cross_join_and_guards_dead_branches() {
     let register = |ctx: &mut SessionContext, name: &str, cols: &[(&str, Vec<Option<i64>>)]| {
         let fields: Vec<Field> = cols
             .iter()
@@ -479,79 +479,312 @@ fn multi_table_null_join_guard_respects_empty_and_unknown_semantics() {
         let plan = ctx.optimize_logical(&bound).unwrap().display_tree();
         assert!(
             !plan.contains("Join (Cross)"),
-            "expected non-Cross guard plan for {sql}:\n{plan}"
+            "expected non-Cross domain-gate plan for {sql}:\n{plan}"
         );
         let res = ctx.execute_etl_sql(sql);
         assert_eq!(res.is_err(), expect_err, "{sql}: {res:?}\nplan:\n{plan}");
     };
 
-    // 1. Left has NULL + right empty => 0 outer tuples => must NOT error.
-    run(
-        "SELECT l.k FROM t_null l, t_empty r
-         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
-        false,
-    );
-    // 2. Left has NULL + right non-empty => UNKNOWN row => MUST error.
-    run(
-        "SELECT l.k FROM t_null l, t_two r
-         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
-        true,
-    );
-    // 3. Left non-null + right non-null non-matching => FALSE => must NOT error.
-    run(
-        "SELECT l.k FROM t_one l, t_two r
-         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
-        false,
-    );
-    // 4. Left has NULL + right has false single-table predicate => FALSE => must NOT error.
-    run(
-        "SELECT l.k FROM t_null l, t_two r
-         WHERE l.k = r.k AND r.k = 99 AND l.k = (SELECT k FROM t_dup)",
-        false,
-    );
-    // 5. 3-table chain: a(1) = b(2) is FALSE, b(2) = c(NULL) is UNKNOWN => FALSE => must NOT error.
-    run(
-        "SELECT a.k FROM t_one a, t_two b, t_null c
-         WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
-        false,
-    );
-    // 6. 3-table chain: a(1) = b(1) is TRUE, b(1) = c(NULL) is UNKNOWN => UNKNOWN => MUST error.
-    run(
-        "SELECT a.k FROM t_one a, t_one b, t_null c
-         WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
-        true,
-    );
-    // 7. 2-key join: (1, NULL) vs (2, NULL) => FALSE => must NOT error; (1, NULL) vs (1, 99) =>
-    //    UNKNOWN => MUST error.
-    run(
-        "SELECT a.k1 FROM p_1_null a, p_2_null b
-         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
-        false,
-    );
-    run(
-        "SELECT a.k1 FROM p_1_null a, p_1_99 b
-         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
-        true,
-    );
-    run(
-        "SELECT a.k1 FROM p_null_null a, p_empty b
-         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
-        false,
-    );
-    run(
-        "SELECT a.k1 FROM p_null_null a, p_1_99 b
-         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
-        true,
-    );
-    // 8. IN subquery containing a fallible scalar subquery (DS58 pattern).
-    run(
-        "SELECT l.k FROM t_null l, t_empty r
-         WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
-        false,
-    );
-    run(
-        "SELECT l.k FROM t_null l, t_two r
-         WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
-        true,
-    );
+    // Dead outer join (empty, disjoint, or NULL join key) yields 0 domain rows => no spurious
+    // cardinality error. Matched outer join yields >= 1 domain row => raises cardinality error.
+    for (sql, expect_err) in [
+        (
+            "SELECT l.k FROM t_null l, t_empty r
+             WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT l.k FROM t_null l, t_two r
+             WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT l.k FROM t_one l, t_two r
+             WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT l.k FROM t_one l, t_one r
+             WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+            true,
+        ),
+        (
+            "SELECT l.k FROM t_null l, t_two r
+             WHERE l.k = r.k AND r.k = 99 AND l.k = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT a.k FROM t_one a, t_two b, t_null c
+             WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT a.k FROM t_one a, t_one b, t_one c
+             WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
+            true,
+        ),
+        (
+            "SELECT a.k1 FROM p_1_null a, p_2_null b
+             WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT a.k1 FROM p_1_null a, p_1_99 b
+             WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT a.k1 FROM p_1_99 a, p_1_99 b
+             WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+            true,
+        ),
+        (
+            "SELECT a.k1 FROM p_null_null a, p_empty b
+             WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+            false,
+        ),
+        (
+            "SELECT l.k FROM t_null l, t_empty r
+             WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
+            false,
+        ),
+        (
+            "SELECT l.k FROM t_one l, t_one r
+             WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
+            true,
+        ),
+    ] {
+        run(sql, expect_err);
+    }
+}
+
+#[test]
+fn domain_gate_guards_valid_queries_and_preserves_live_errors() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+
+    for workers in [1usize, 4usize] {
+        let cfg = if workers == 1 {
+            ExecutionConfig::default()
+        } else {
+            ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            })
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.execute_etl_sql("CREATE TEMP TABLE t_false (flag BOOLEAN, x BIGINT, y BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO t_false VALUES (false, 0, 10), (false, -1, 20)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE t_mixed (flag BOOLEAN, x BIGINT, y BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO t_mixed VALUES (false, 0, 10), (true, 5, 20)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE t_null_bool (a BOOLEAN)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO t_null_bool VALUES (NULL)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE one_row (x BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO one_row VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE two_rows (z BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO two_rows VALUES (10), (20)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE sub_zero (sk BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE sub_one (sk BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO sub_one VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE outer_a (k BIGINT, x BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_a VALUES (1, 2)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE fact_d (k BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_d VALUES (1), (2), (3), (4)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_d (dk BIGINT, dseq BIGINT, dyr BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "INSERT INTO dim_d VALUES \
+             (1, 10, 1998), (2, 11, 2000), (3, 12, 2000), (4, 13, 2000), (5, 10, 1999)",
+        )
+        .unwrap();
+
+        let query_scalars = |ctx: &mut SessionContext, sql: &str| -> Vec<Vec<ScalarValue>> {
+            let output = ctx
+                .execute_etl_sql(sql)
+                .unwrap_or_else(|e| panic!("{}\n{sql}", e.message));
+            let SqlOutput::Rows { batches, .. } = output else {
+                panic!("expected rows from {sql}")
+            };
+            rows::collect_rows(&batches)
+        };
+
+        // 1. Statically dead scalar subquery.
+        assert!(query_scalars(&mut ctx, "SELECT (SELECT 1 / 0) WHERE FALSE").is_empty());
+
+        // 2. CASE WHEN guarding fallible scalar subquery: dead arm succeeds, live arm errors.
+        assert_eq!(
+            query_scalars(
+                &mut ctx,
+                "SELECT CASE WHEN flag THEN (SELECT 1 / 0) ELSE 0 END FROM t_false"
+            ),
+            vec![
+                vec![ScalarValue::Float64(0.0)],
+                vec![ScalarValue::Float64(0.0)],
+            ]
+        );
+        assert!(
+            ctx.execute_etl_sql(
+                "SELECT CASE WHEN flag THEN (SELECT 1 / 0) ELSE 0 END FROM t_mixed"
+            )
+            .is_err(),
+            "workers={workers}: live CASE arm must still error"
+        );
+
+        // 3. Leading filter rejects all rows before a 2-row scalar subquery.
+        assert!(
+            query(
+                &mut ctx,
+                "SELECT y FROM t_false WHERE x > 0 AND y = (SELECT z FROM two_rows)"
+            )
+            .is_empty()
+        );
+        assert!(
+            ctx.execute_etl_sql(
+                "SELECT y FROM t_mixed WHERE x > 0 AND y = (SELECT z FROM two_rows)"
+            )
+            .is_err(),
+            "workers={workers}: live outer row reaching 2-row scalar subquery must error"
+        );
+
+        // 4. COALESCE / OR short-circuiting and 3VL `NULL AND FALSE = FALSE`, `NULL OR TRUE =
+        //    TRUE`.
+        assert_eq!(
+            query_scalars(
+                &mut ctx,
+                "SELECT COALESCE(CAST(y AS DOUBLE), (SELECT 1 / 0)) AS c FROM t_false ORDER BY c"
+            ),
+            vec![
+                vec![ScalarValue::Float64(10.0)],
+                vec![ScalarValue::Float64(20.0)],
+            ]
+        );
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT (NOT flag) OR ((SELECT 1 / 0) = 1) FROM t_false"
+            ),
+            vec![vec![Some(1)], vec![Some(1)]]
+        );
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT a AND ((SELECT x FROM one_row) = 99) FROM t_null_bool"
+            ),
+            vec![vec![Some(0)]]
+        );
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT a OR ((SELECT x FROM one_row) = 1) FROM t_null_bool"
+            ),
+            vec![vec![Some(1)]]
+        );
+
+        // 5. Chained multi-subquery non-Cartesian join without CrossJoin blowup.
+        let chained_sql = "\
+            SELECT COUNT(*) FROM fact_d f, dim_d d \
+            WHERE f.k = d.dk \
+              AND d.dseq >= (SELECT DISTINCT dseq + 1 FROM dim_d WHERE dyr = 1998) \
+              AND d.dseq <= (SELECT DISTINCT dseq + 3 FROM dim_d WHERE dyr = 1999)";
+        let bound = ctx.query_logical_plan(chained_sql).unwrap();
+        let plan = ctx.optimize_logical(&bound).unwrap().display_tree();
+        assert!(
+            !plan.contains("Join (Cross)"),
+            "workers={workers}: chained join must not produce CrossJoin:\n{plan}"
+        );
+        assert_eq!(query(&mut ctx, chained_sql), vec![vec![Some(3)]]);
+
+        // First subquery filters out all rows -> second 2-row scalar subquery is short-circuited.
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT COUNT(*) FROM fact_d f, dim_d d \
+                 WHERE f.k = d.dk \
+                   AND d.dseq >= (SELECT DISTINCT dseq + 100 FROM dim_d WHERE dyr = 1998) \
+                   AND d.dseq <= (SELECT z FROM two_rows)"
+            ),
+            vec![vec![Some(0)]]
+        );
+
+        // 6. Fallible outer filter/CASE before multi-table IN subquery with internal join.
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_a a \
+                 WHERE 1 / a.x = 1 \
+                   AND a.k IN (SELECT d.sk FROM sub_one d JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON d.sk = u.v)"
+            ),
+            vec![vec![Some(0)]]
+        );
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT CASE WHEN 1 / a.x = 1 \
+                   THEN a.k IN (SELECT d.sk FROM sub_one d JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON d.sk = u.v) \
+                   ELSE FALSE END \
+                 FROM outer_a a"
+            ),
+            vec![vec![Some(0)]]
+        );
+
+        // 7. Inner empty join short-circuits fallible sibling under live outer join.
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_a a, one_row b WHERE a.k = b.x \
+                 AND NOT EXISTS (SELECT 1 FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)"
+            ),
+            vec![vec![Some(1)]]
+        );
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_a a, one_row b WHERE a.k = b.x \
+                 AND a.k IN (SELECT t.sk FROM sub_zero t JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON t.sk = u.v)"
+            ),
+            vec![vec![Some(0)]]
+        );
+
+        // 8. Correlated + guarded uncorrelated mix.
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT f.k, CAST((SELECT CASE WHEN d.dseq > 100 THEN (SELECT 1 / 0) ELSE CAST(d.dseq AS DOUBLE) END \
+                              FROM dim_d d WHERE d.dk = f.k LIMIT 1) AS BIGINT) \
+                 FROM fact_d f"
+            ),
+            vec![
+                vec![Some(1), Some(10)],
+                vec![Some(2), Some(11)],
+                vec![Some(3), Some(12)],
+                vec![Some(4), Some(13)],
+            ]
+        );
+
+        // 9. Volatile outer projection with guarded fallible subquery evaluates UUID() once/row.
+        assert_eq!(
+            query(
+                &mut ctx,
+                "SELECT CAST(CASE WHEN u = 'never' THEN (SELECT 1 / 0) ELSE CASE WHEN u = u THEN CAST(1 AS DOUBLE) ELSE CAST(0 AS DOUBLE) END END AS BIGINT) \
+                 FROM (SELECT UUID() AS u FROM t_false) s"
+            ),
+            vec![vec![Some(1)], vec![Some(1)]]
+        );
+    }
 }

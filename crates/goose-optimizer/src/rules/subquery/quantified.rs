@@ -36,6 +36,7 @@ use goose_ir::unary;
 
 use crate::rules::subquery::Rewrite;
 use crate::rules::subquery::conditional;
+use crate::rules::subquery::has_outer;
 
 impl Rewrite {
     pub(crate) fn summarize_quantified(
@@ -47,12 +48,33 @@ impl Rewrite {
         negated: bool,
         guard: Option<&Expr>,
     ) -> Result<Expr, IrError> {
-        let mut right = self.lift_subquery_ctes(right, input, guard)?;
-        right = self.plan(right)?;
+        let saved_ctes = std::mem::take(&mut self.lifted_ctes);
+        let planned = self.plan(right);
+        let inner_ctes = std::mem::replace(&mut self.lifted_ctes, saved_ctes);
+        let planned = planned?;
+        let mut right = if inner_ctes.is_empty() {
+            planned
+        } else {
+            crate::rules::inline_cte::wrap_or_merge_ctes(planned, inner_ctes)
+        };
         if let Some(mask) = guard {
             let null = lit(ScalarValue::Null(probe.get_type()));
             probe = conditional(mask.clone(), probe, null);
-            right = self.guard_evaluation(right, input, mask)?;
+        }
+        let infallible =
+            crate::algebra::plan_is_infallible_subquery_mut(&right, &mut self.safe_ctes);
+        let needs_gate = !infallible
+            && (guard.is_some()
+                || (!input.any_expr(&mut has_outer)
+                    && !matches!(
+                        input,
+                        LogicalPlan::TableScan(_)
+                            | LogicalPlan::Values { .. }
+                            | LogicalPlan::CteRef { .. }
+                    )));
+        if needs_gate {
+            let gate = self.build_domain_gate(input, guard);
+            right = self.gate_plan_with_domain(right, gate);
         }
         let probe = self.guard_slot(input, probe)?;
         let value = col_ref(right.schema().field(0));
