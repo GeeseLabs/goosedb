@@ -3523,3 +3523,97 @@ fn positive_and_negative_subquery_domain_gate_snapshots() {
         neg_result.render_trace(&neg_options)
     );
 }
+
+#[test]
+fn positive_and_negative_dependent_join_lowering_trace_snapshots() {
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+
+    let build_correlated_sum = |qty_ty: DataType, divide_sum: bool| {
+        let outer_id = Field::new("id", DataType::Int64, false).with_id(next_column_id());
+        let outer = LogicalPlan::TableScan(TableScanSpec::new(
+            "dim",
+            Schema::new(vec![outer_id.clone()]),
+        ));
+        let fk = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+        let qty = Field::new("qty", qty_ty, false).with_id(next_column_id());
+        let fact = LogicalPlan::TableScan(TableScanSpec::new(
+            "fact",
+            Schema::new(vec![fk.clone(), qty.clone()]),
+        ));
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(fact),
+            predicate: col_ref(&fk).eq(outer_ref(&outer_id)),
+        };
+        let sum_expr = goose_ir::sum(col_ref(&qty));
+        let sum_field = Field::new("s", sum_expr.get_type(), true).with_id(next_column_id());
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(filtered),
+            group_exprs: vec![],
+            grouping_sets: vec![],
+            default_groups: vec![],
+            aggr_exprs: vec![sum_expr],
+            schema: Schema::new(vec![sum_field.clone()]),
+        };
+        let sub_plan = if divide_sum {
+            let div_field = Field::new("q", DataType::Float64, true).with_id(next_column_id());
+            LogicalPlan::Project {
+                input: Box::new(agg),
+                exprs: vec![binary(lit(10.0_f64), BinaryOp::Div, col_ref(&sum_field))],
+                schema: Schema::new(vec![div_field]),
+            }
+        } else {
+            agg
+        };
+        let res_field = Field::new("res", sub_plan.schema().field(0).data_type.clone(), true)
+            .with_id(next_column_id());
+        LogicalPlan::Project {
+            input: Box::new(outer),
+            exprs: vec![col_ref(&outer_id), Expr::ScalarSubquery(Box::new(sub_plan))],
+            schema: Schema::new(vec![outer_id, res_field]),
+        }
+    };
+
+    // Positive: fallible post-aggregate expression routes through standard `DependentJoin`
+    // (`WithCtes` + distinct outer binding domain + `IS NOT DISTINCT FROM`).
+    let pos_result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
+        .optimize_with_trace_options(build_correlated_sum(DataType::Int64, true), None, &options)
+        .unwrap();
+    assert!(
+        !pos_result.has_verify_errors(),
+        "unexpected verify failure:\n{}",
+        pos_result.render_trace(&options)
+    );
+    let pos_tree = pos_result.plan.display_tree();
+    assert!(
+        pos_tree.contains("WithCtes") && pos_tree.contains("IS NOT DISTINCT FROM"),
+        "expected DependentJoin lowering with binding domain CTE:\n{pos_tree}"
+    );
+    insta::assert_snapshot!(
+        "positive_dependent_join_lowers_fallible_correlated_subquery",
+        pos_result.render_trace(&options)
+    );
+
+    // Negative: infallible equi-correlated `SUM(Float64)` stays on direct predicate lifting
+    // with no shared outer CTE and no binding domain.
+    let neg_result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
+        .optimize_with_trace_options(
+            build_correlated_sum(DataType::Float64, false),
+            None,
+            &options,
+        )
+        .unwrap();
+    assert!(
+        !neg_result.has_verify_errors(),
+        "unexpected verify failure:\n{}",
+        neg_result.render_trace(&options)
+    );
+    let neg_tree = neg_result.plan.display_tree();
+    assert!(
+        !neg_tree.contains("WithCtes") && !neg_tree.contains("CteRef"),
+        "infallible equi-correlated subquery must skip DependentJoin:\n{neg_tree}"
+    );
+    insta::assert_snapshot!(
+        "negative_direct_lifting_skips_dependent_join_for_infallible_correlated_subquery",
+        neg_result.render_trace(&options)
+    );
+}

@@ -220,34 +220,53 @@ fn table_scan_post_agg_fallible_keeps_guarded_domain() {
 }
 
 #[test]
-fn values_sum_overflow_guards_domain_while_safe_values_skips_guard() {
-    let make_values = |rows: Vec<Vec<ScalarValue>>| LogicalPlan::Values {
+fn values_sum_overflow_guards_domain_while_infallible_sum_skips_guard() {
+    let make_values = |qty_ty: DataType, rows: Vec<Vec<ScalarValue>>| LogicalPlan::Values {
         schema: Schema::new(vec![
             Field::new("k", DataType::Int64, false).with_id(next_column_id()),
-            Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("v", qty_ty, false).with_id(next_column_id()),
         ]),
         rows,
     };
 
-    let overflowing = make_values(vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(i64::MAX)],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(1)],
-    ]);
+    let overflowing = make_values(
+        DataType::Int64,
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(i64::MAX)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(1)],
+        ],
+    );
     let overflow_tree =
         decorrelate(correlated_sum_subquery_plan(overflowing, false)).display_tree();
     assert!(
         overflow_tree.contains("WithCtes"),
-        "Values literal SUM exceeding i64::MAX must keep guarded domain CTE:\n{overflow_tree}"
+        "Values SUM(Int64) must route through DependentJoin domain CTE:\n{overflow_tree}"
     );
 
-    let safe = make_values(vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(2)],
-    ]);
-    let safe_tree = decorrelate(correlated_sum_subquery_plan(safe, false)).display_tree();
+    let float_values = make_values(
+        DataType::Float64,
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Float64(1.0)],
+            vec![ScalarValue::Int64(2), ScalarValue::Float64(2.0)],
+        ],
+    );
+    let float_tree = decorrelate(correlated_sum_subquery_plan(float_values, false)).display_tree();
     assert!(
-        !safe_tree.contains("WithCtes"),
-        "Values literal SUM statically bounded within i64 must skip guarded domain CTE:\n{safe_tree}"
+        !float_tree.contains("WithCtes"),
+        "Values SUM(Float64) is infallible and must skip DependentJoin domain CTE:\n{float_tree}"
+    );
+
+    let bounded_decimal = make_values(
+        DataType::Decimal(12, 2),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Decimal128(100, 12, 2)],
+            vec![ScalarValue::Int64(2), ScalarValue::Decimal128(200, 12, 2)],
+        ],
+    );
+    let dec_tree = decorrelate(correlated_sum_subquery_plan(bounded_decimal, false)).display_tree();
+    assert!(
+        !dec_tree.contains("WithCtes"),
+        "Values SUM(Decimal(12,2)) is infallible and must skip DependentJoin domain CTE:\n{dec_tree}"
     );
 }

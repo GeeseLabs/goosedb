@@ -17,6 +17,9 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
+use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
+use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -26,6 +29,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::is_null;
@@ -42,17 +46,239 @@ use crate::rules::subquery::bind_outer_in;
 use crate::rules::subquery::conditional;
 use crate::rules::subquery::dependent::DependentJoin;
 use crate::rules::subquery::dependent::has_deep_binding;
-use crate::rules::subquery::domain::contains_join;
-use crate::rules::subquery::domain::contains_with_ctes;
-use crate::rules::subquery::domain::is_guaranteed_non_empty;
-use crate::rules::subquery::domain::is_plain_grouped_sum_in_subquery;
 use crate::rules::subquery::has_outer;
 use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::is_at_most_one_row_in_scope;
 use crate::rules::subquery::project;
 use crate::rules::subquery::split_correlation_predicates_in;
 use crate::support::bindings::wrap_filter;
 
+/// Returns `true` when `plan` contains any join operator.
+fn contains_join(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.try_visit(&mut |p| {
+        if matches!(p, LogicalPlan::Join { .. }) {
+            found = true;
+            return Err(());
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Returns `true` when `plan` is statically guaranteed to produce at least one row.
+#[stacksafe::stacksafe]
+fn is_guaranteed_non_empty(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Values { rows, .. } => !rows.is_empty(),
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            ..
+        } => group_exprs.is_empty() && grouping_sets.is_empty(),
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::WithCtes { body: input, .. } => is_guaranteed_non_empty(input),
+        LogicalPlan::Limit {
+            input,
+            skip: 0,
+            fetch,
+        } => fetch.is_none_or(|n| n >= 1) && is_guaranteed_non_empty(input),
+        LogicalPlan::Join {
+            left,
+            kind:
+                goose_ir::JoinKind::Regular(
+                    JoinType::Left | JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn,
+                ),
+            ..
+        } => is_guaranteed_non_empty(left),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `plan` contains an embedded `WithCtes` block.
+fn contains_with_ctes(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.try_visit(&mut |p| {
+        if matches!(p, LogicalPlan::WithCtes { .. }) {
+            found = true;
+            return Err(());
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Returns `true` when an uncorrelated `IN` subquery is a single-table grouped aggregate whose
+/// expressions are infallible except for potential `SUM` accumulation overflow, so bare `JOIN`
+/// inputs stay unwrapped for `GroupedMembership` fusion.
+fn is_plain_grouped_sum_in_subquery(mut plan: &LogicalPlan) -> bool {
+    while let LogicalPlan::Project { input, exprs, .. } = plan {
+        if exprs.iter().any(|e| !e.is_infallible()) {
+            return false;
+        }
+        plan = input;
+    }
+    while let LogicalPlan::Filter { input, predicate } = plan {
+        if !predicate.is_infallible() {
+            return false;
+        }
+        plan = input;
+    }
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        aggr_exprs,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if group_exprs.is_empty() || group_exprs.iter().any(|e| !e.is_infallible()) {
+        return false;
+    }
+    let aggs_ok = aggr_exprs.iter().all(|agg| match agg {
+        Expr::Aggregate {
+            func: AggFunc::Sum, ..
+        } => !agg.any_child(|c| !c.is_infallible()),
+        _ => agg.is_infallible(),
+    });
+    if !aggs_ok {
+        return false;
+    }
+    let mut src = input.as_ref();
+    while let LogicalPlan::Filter { input, predicate } = src {
+        if !predicate.is_infallible() {
+            return false;
+        }
+        src = input;
+    }
+    matches!(
+        src,
+        LogicalPlan::TableScan(scan) if scan.filters.iter().all(Expr::is_infallible)
+    )
+}
+
 impl Rewrite {
+    /// Returns `true` when an uncorrelated subquery of `kind` is infallible and cannot raise a
+    /// scalar-subquery cardinality error, so it may be lifted without a domain gate.
+    fn uncorrelated_subquery_is_safe(&mut self, inner: &LogicalPlan, kind: Kind) -> bool {
+        let cardinality_safe =
+            kind != Kind::Scalar || is_at_most_one_row_in_scope(inner, &self.safe_ctes);
+        cardinality_safe && plan_is_infallible_subquery_mut(inner, &mut self.safe_ctes)
+    }
+
+    /// Optimistically gates an infallible uncorrelated scalar subquery whose only possible error
+    /// is `MaxOneRow` cardinality (`COUNT(*) > 1`), without materializing `left` into a CTE so
+    /// join reordering, eager partial aggregation, and exact runtime filter pushdown remain intact.
+    fn build_optimistic_scalar_gate(
+        &mut self,
+        left: &LogicalPlan,
+        right: LogicalPlan,
+        guard: Option<&Expr>,
+    ) -> (LogicalPlan, Field) {
+        let right_field = right.schema().field(0).clone();
+        let s_id = self.alloc_cte_id();
+        let s_plan = LogicalPlan::Limit {
+            input: Box::new(right),
+            skip: 0,
+            fetch: Some(2),
+        };
+        let s_schema = s_plan.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id: s_id,
+            plan: s_plan,
+        });
+        let s_ref = LogicalPlan::CteRef {
+            id: s_id,
+            schema: s_schema,
+        };
+
+        let cnt_field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+        let c_id = self.alloc_cte_id();
+        let c_plan = LogicalPlan::Aggregate {
+            input: Box::new(s_ref.clone()),
+            group_exprs: Vec::new(),
+            aggr_exprs: vec![goose_ir::count_star()],
+            grouping_sets: Vec::new(),
+            default_groups: Vec::new(),
+            schema: Schema::new(vec![cnt_field.clone()]),
+        };
+        let c_schema = c_plan.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id: c_id,
+            plan: c_plan,
+        });
+        let c_ref = LogicalPlan::CteRef {
+            id: c_id,
+            schema: c_schema,
+        };
+
+        let ok_flag = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let ok_gate = LogicalPlan::Project {
+            input: Box::new(wrap_filter(
+                c_ref.clone(),
+                vec![binary(col_ref(&cnt_field), BinaryOp::LtEq, lit(1_i64))],
+            )),
+            exprs: vec![lit(true)],
+            schema: Schema::new(vec![ok_flag]),
+        };
+
+        let over = wrap_filter(
+            c_ref,
+            vec![binary(col_ref(&cnt_field), BinaryOp::Gt, lit(1_i64))],
+        );
+        let active_outer = match guard {
+            Some(mask) => wrap_filter(left.clone(), vec![mask.clone()]),
+            None => left.clone(),
+        };
+        let outer_schema = active_outer.schema();
+        let err_flag = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let err_gate = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(LogicalPlan::Join {
+                    left: Box::new(active_outer),
+                    right: Box::new(over),
+                    kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+                    condition: None,
+                    schema: outer_schema,
+                }),
+                exprs: vec![lit(true)],
+                schema: Schema::new(vec![err_flag]),
+            }),
+            skip: 0,
+            fetch: Some(1),
+        };
+
+        let union_flag =
+            Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let gate = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Union {
+                inputs: vec![ok_gate, err_gate],
+                schema: Schema::new(vec![union_flag.clone()]),
+            }),
+            skip: 0,
+            fetch: Some(1),
+        };
+
+        let out_field = right_field.with_nullable(true);
+        let single = LogicalPlan::Join {
+            left: Box::new(gate),
+            right: Box::new(s_ref),
+            kind: goose_ir::JoinKind::Regular(JoinType::Single),
+            condition: None,
+            schema: Schema::new(vec![union_flag, out_field.clone()]),
+        };
+        let gated_scalar = LogicalPlan::Project {
+            input: Box::new(single),
+            exprs: vec![col_ref(&out_field)],
+            schema: Schema::new(vec![out_field.clone()]),
+        };
+        (gated_scalar, out_field)
+    }
+
     pub(crate) fn attach(
         &mut self,
         left: LogicalPlan,

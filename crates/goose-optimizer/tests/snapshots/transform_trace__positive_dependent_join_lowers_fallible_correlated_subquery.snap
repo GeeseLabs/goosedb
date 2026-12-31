@@ -1,0 +1,82 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: pos_result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [id, scalar(Project: [(10 / s) AS q]
+└─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS s]]
+   └─ Filter: (k = outer[1].id)
+      └─ TableScan: fact projection=[*]) AS res]
+│ facts: fallible
+└─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[main iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: dim projection=[*]
+└─ Body:
+   └─ Project: [id, __subquery_2 AS res]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=(id IS NOT DISTINCT FROM __subquery_3)
+         │ facts: fallible
+         ├─ CteRef 1
+         └─ Project: [q AS __subquery_2, __subquery_0 AS __subquery_3]
+            │ facts: fallible
+            └─ Project: [(10 / s) AS q, __subquery_0]
+               │ facts: fallible
+               └─ Project: [s, __subquery_1 AS __subquery_0]
+                  │ facts: fallible
+                  └─ Join (Left): on=[], filter=(__subquery_0 IS NOT DISTINCT FROM __subquery_1)
+                     │ facts: fallible
+                     ├─ Project: [__subquery_0 AS __subquery_1]
+                     │  │ facts: unique=[(__subquery_1)]
+                     │  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
+                     │     │ facts: unique=[(__subquery_0)]
+                     │     └─ Project: [id AS __subquery_0]
+                     │        └─ CteRef 1
+                     └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[SUM(qty) AS s]]
+                        │ facts: fallible, unique=[(__subquery_0)], not_null=[__subquery_0]
+                        └─ Filter: (k = __subquery_0)
+                           │ facts: not_null=[k, __subquery_0], equiv=[[k, __subquery_0]]
+                           └─ Join (Cross): on=[]
+                              ├─ TableScan: fact projection=[*]
+                              └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
+                                 │ facts: unique=[(__subquery_0)]
+                                 └─ Project: [id AS __subquery_0]
+                                    └─ CteRef 1
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: dim projection=[*]
+└─ Body:
+   └─ Project: [id, __subquery_2 AS res]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=(id IS NOT DISTINCT FROM __subquery_3)
+         │ facts: fallible
+         ├─ CteRef 1
+         └─ Project: [q AS __subquery_2, __subquery_0 AS __subquery_3]
+            │ facts: fallible
+            └─ Project: [(10 / s) AS q, __subquery_0]
+               │ facts: fallible
+               └─ Project: [s, __subquery_1 AS __subquery_0]
+                  │ facts: fallible
+                  └─ Join (Left): on=[], filter=(__subquery_0 IS NOT DISTINCT FROM __subquery_1)
+                     │ facts: fallible
+                     ├─ Project: [__subquery_0 AS __subquery_1]
+                     │  │ facts: unique=[(__subquery_1)]
+                     │  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
+                     │     │ facts: unique=[(__subquery_0)]
+                     │     └─ Project: [id AS __subquery_0]
+                     │        └─ CteRef 1
+                     └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[SUM(qty) AS s]]
+                        │ facts: fallible, unique=[(__subquery_0)], not_null=[__subquery_0]
+                        └─ Filter: (k = __subquery_0)
+                           │ facts: not_null=[k, __subquery_0], equiv=[[k, __subquery_0]]
+                           └─ Join (Cross): on=[]
+                              ├─ TableScan: fact projection=[*]
+                              └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
+                                 │ facts: unique=[(__subquery_0)]
+                                 └─ Project: [id AS __subquery_0]
+                                    └─ CteRef 1

@@ -17,7 +17,6 @@ pub(crate) mod attach;
 pub(crate) mod cte;
 pub(crate) mod decorrelate;
 pub(crate) mod dependent;
-pub(crate) mod domain;
 pub(crate) mod join_on;
 pub(crate) mod lift;
 pub(crate) mod quantified;
@@ -69,7 +68,7 @@ impl OptimizerRule for SubqueryDecorrelation {
             return Ok((plan, false, Some(root_id)));
         }
         let mut rewrite = Rewrite::default();
-        domain::reserve_cte_ids(&plan, &mut rewrite.cte_ids);
+        reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
             result = crate::rules::inline_cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
@@ -94,8 +93,6 @@ pub(crate) struct Rewrite {
     pub(crate) lifted_ctes: Vec<CteDef>,
     pub(crate) cte_ids: HashSet<u64>,
     pub(crate) safe_ctes: crate::algebra::Scope,
-    pub(crate) domain_source: Option<LogicalPlan>,
-    pub(crate) guarded_domain: bool,
 }
 
 impl Rewrite {
@@ -107,6 +104,76 @@ impl Rewrite {
                 return name;
             }
         }
+    }
+
+    pub(crate) fn alloc_cte_id(&mut self) -> u64 {
+        let mut id = self.cte_ids.len() as u64;
+        while !self.cte_ids.insert(id) {
+            id += 1;
+        }
+        id
+    }
+
+    pub(crate) fn share_outer(&mut self, outer: &mut LogicalPlan) {
+        if has_parent_reference(outer) {
+            return;
+        }
+        if let LogicalPlan::CteRef { id, .. } = outer
+            && self
+                .lifted_ctes
+                .iter()
+                .any(|cte| cte.id == *id && cte.materialized)
+        {
+            return;
+        }
+        // Both consumers read the same outer rows, including any non-deterministic outputs.
+        let id = self.alloc_cte_id();
+        let schema = outer.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id,
+            plan: outer.take(),
+        });
+        *outer = LogicalPlan::CteRef { id, schema };
+    }
+}
+
+#[stacksafe::stacksafe]
+pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
+    match plan {
+        LogicalPlan::WithCtes { ctes, .. } => ids.extend(ctes.iter().map(|cte| cte.id)),
+        LogicalPlan::CteRef { id, .. } => {
+            ids.insert(*id);
+        }
+        _ => {}
+    }
+    plan.visit_direct_subqueries(&mut |sub| reserve_cte_ids(sub, ids));
+    for child in plan.children() {
+        reserve_cte_ids(child, ids);
+    }
+}
+
+/// Returns `true` when `plan` is statically guaranteed to emit at most one row, using known
+/// CTE row bounds in `scope` when available.
+#[stacksafe::stacksafe]
+pub(crate) fn is_at_most_one_row_in_scope(
+    plan: &LogicalPlan,
+    scope: &crate::algebra::Scope,
+) -> bool {
+    if crate::algebra::is_guaranteed_single_row(plan) {
+        return true;
+    }
+    match plan {
+        LogicalPlan::Values { rows, .. } => rows.len() <= 1,
+        LogicalPlan::CteRef { id, .. } => scope
+            .get(id)
+            .is_some_and(|props| props.max_rows.is_some_and(|m| m <= 1)),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::WithCtes { body: input, .. } => is_at_most_one_row_in_scope(input, scope),
+        LogicalPlan::Limit { fetch: Some(n), .. } => *n <= 1,
+        _ => false,
     }
 }
 
