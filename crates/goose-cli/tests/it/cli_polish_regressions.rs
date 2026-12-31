@@ -13,13 +13,10 @@
 // limitations under the License.
 
 //! Consolidated end-to-end integration tests for CLI/REPL/TUI polish contracts:
-//! 1. Non-empty SVG profile export (`--perf-out` local/multi-stmt/remote & `.perf export`) with
-//!    strict XML escaping.
-//! 2. Zero open-pipe `stdin` hang on `goose ./file.parquet` and TTY-stdout `goose ./dir`,
-//!    deterministic EOF / slow-pipe handling for non-TTY or explicit `--format` `goose ./dir`, and
-//!    skipping internal `_catalog` / `_gooseflow` directories in inventory scans.
-//! 3. Backslash shortcuts (`\h`, `\dn`, `\dv`, `\c`), bare `.connect` / `\c` parity, and bare `?`
-//!    AI usage/setup hint.
+//! 1. Non-empty SVG profile export (`--perf-out` local/multi-stmt/remote) with strict XML escaping.
+//! 2. Deterministic error hints for bare positional paths (`goose ./file.parquet`, `goose ./dir`).
+//! 3. Backslash shortcuts (`\h`, `\c`), bare `.connect` / `\c` parity, and removed dot-command
+//!    SQL/CLI hints (`.perf`, `\dn`, `\dv`).
 //! 4. Ad-hoc `-C http://...` URL persistence in `recent_jobs.jsonl` for `--detach --tag` (`@<tag>`
 //!    & `@last`) with `-C` override support.
 //! 5. `invalid_request` error code for non-SQL CLI/TOML arguments and clean `0` exit code when an
@@ -134,53 +131,9 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         "{}",
         String::from_utf8_lossy(&file_pos.stderr)
     );
-    let (scanned, _) =
-        goose_cli::test_utils::tui::WorkbenchApp::scan_local_data_files_for_test(&lake);
-    let names: Vec<&str> = scanned.iter().map(|(rel, _)| rel.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "_catalog_user.csv",
-            "nested/mart/events.csv",
-            "sales.parquet"
-        ],
-        "internal _catalog and _gooseflow directories must be skipped: {scanned:?}"
-    );
 
-    let cas_only = root.join("cas_only");
-    fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
-    fs::create_dir_all(cas_only.join("_gooseflow")).unwrap();
-    fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
-    fs::write(cas_only.join("_gooseflow/run.json"), "{}").unwrap();
-
-    // TUI startup `ExploreDir` also skips `_catalog` and `_gooseflow`.
-    {
-        use goose_cli::test_utils::cli::OutputFormat;
-        use goose_cli::test_utils::repl::ReplSettings;
-        use goose_cli::test_utils::tui::FocusPane;
-        use goose_cli::test_utils::tui::WorkbenchApp;
-
-        let ctx = goose_ir::GlobalContext::builder_from_host().build();
-        let mut settings = ReplSettings::new(&ctx, OutputFormat::Table, false, false, true);
-        settings.editor.history_file = None;
-        let mut cas_app = WorkbenchApp::new(
-            "local:memory/default".into(),
-            "local".into(),
-            Vec::new(),
-            Default::default(),
-            settings.clone(),
-            Some(&cas_only),
-        );
-        cas_app.apply_startup_explore_dir(0);
-        assert_eq!(
-            cas_app.focus,
-            FocusPane::Prompt,
-            "CAS-only directory with _catalog/_gooseflow must not open LOCAL FILES"
-        );
-    }
-
-    // 3. Multi-statement local `--perf-out`, trivial `SELECT 1` `--perf-out`, and REPL `.perf
-    //    export` (both normal and `--no-sql`) produce valid `height > 0` SVGs.
+    // 3. Multi-statement local `--perf-out`, trivial `SELECT 1` `--perf-out` produce valid `height
+    //    > 0` SVGs.
     let multi_svg_path = root.join("multi.svg");
     let multi_out = goose(root)
         .args([
@@ -222,19 +175,25 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
     let (trivial_h, _) = assert_valid_nonzero_svg(&trivial_svg_path);
     assert!(trivial_h >= 70);
 
-    let repl_svg_path = root.join("repl.svg");
-    let repl_nosql_path = root.join("repl_nosql.svg");
-    let repl_input = format!(
-        ".perf export '{}'\nSELECT i FROM generate_series(1, 10) t(i) WHERE i < 5;\n.perf export --no-sql '{}'\nSELECT 'secret_svg_literal' AS s;\n\\q\n",
-        repl_svg_path.display(),
-        repl_nosql_path.display()
+    let mut child = goose(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        b".perf export 'out.svg'\n\\q\n",
+    )
+    .unwrap();
+    drop(child.stdin.take());
+    let removed_perf = child.wait_with_output().unwrap();
+    assert!(!removed_perf.status.success());
+    assert!(
+        String::from_utf8_lossy(&removed_perf.stderr).contains("EXPLAIN ANALYZE"),
+        "{}",
+        String::from_utf8_lossy(&removed_perf.stderr)
     );
-    let _ = pipe(goose(root), &[], &repl_input);
-    let (_, repl_svg) = assert_valid_nonzero_svg(&repl_svg_path);
-    assert!(repl_svg.contains("Operator wall time"), "{repl_svg}");
-    assert!(repl_svg.contains("i &lt; 5"), "{repl_svg}");
-    let (_, nosql_svg) = assert_valid_nonzero_svg(&repl_nosql_path);
-    assert!(!nosql_svg.contains("secret_svg_literal"), "{nosql_svg}");
 }
 
 #[test]
@@ -398,20 +357,15 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
         String::from_utf8_lossy(&cancel_out.stderr)
     );
 
-    // 3. Line-REPL `\h`, `\dn` (+ pattern), `\dv` (+ pattern), `\c` / bare `.connect`, `.exit`, and
-    //    bare `?` AI usage/setup hint.
+    // 3. Line-REPL `\h`, `\c` / bare `.connect`, `.exit`, and removed dot-command hints.
     let repl_script = format!(
         concat!(
             ".connect\n",
             "\\c\n",
-            "\\dn\n",
-            "\\dn sample.*\n",
+            "SHOW SCHEMAS FROM sample;\n",
             "CREATE TEMP VIEW v_orders AS SELECT 10 AS id;\n",
-            "CREATE TEMP VIEW v_users AS SELECT 20 AS id;\n",
-            "\\dv\n",
-            "\\dv *orders*\n",
-            "\\h \\dn\n",
-            "?\n",
+            "SHOW VIEWS;\n",
+            "\\h \\c\n",
             "\\c {ep}\n",
             "\\c\n",
             "\\c local\n",
@@ -432,43 +386,36 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
     );
     assert!(
         repl_out.contains(r#""schema_name":"tpch""#),
-        "\\dn sample.* must list sample schemas:\n{repl_out}"
-    );
-    assert_eq!(
-        repl_out.matches(r#""view_name":"v_orders""#).count(),
-        2,
-        "\\dv and \\dv *orders* should both include v_orders:\n{repl_out}"
-    );
-    assert_eq!(
-        repl_out.matches(r#""view_name":"v_users""#).count(),
-        1,
-        "\\dv *orders* must filter out v_users:\n{repl_out}"
+        "SHOW SCHEMAS FROM sample must list sample schemas:\n{repl_out}"
     );
     assert!(
-        repl_out.contains(".schemas [pattern]"),
-        "\\h \\dn must print .schemas usage:\n{repl_out}"
+        repl_out.contains(r#""view_name":"v_orders""#),
+        "SHOW VIEWS must list v_orders:\n{repl_out}"
     );
     assert!(
-        repl_out.contains("? <question>") && repl_out.contains("GOOSE_AI_CMD"),
-        "bare ? must print AI usage/setup hint:\n{repl_out}"
+        repl_out.contains(".connect [target|local]"),
+        "\\h \\c must print .connect usage:\n{repl_out}"
     );
 
-    // Configured `GOOSE_AI_CMD` with bare `?` prints usage hint without spawning the command.
-    let marker = root.join("ai_must_not_run");
-    let mut ai_cmd = goose(root);
-    ai_cmd.env(
-        "GOOSE_AI_CMD",
-        format!("touch '{}' && echo 'SELECT 1'", marker.display()),
-    );
-    let ai_bare_q = pipe(ai_cmd, &[], "?\n\\q\n");
-    assert!(
-        ai_bare_q.contains("Usage: ? <question>") && ai_bare_q.contains("GOOSE_AI_CMD"),
-        "{ai_bare_q}"
-    );
-    assert!(
-        !marker.exists(),
-        "bare `?` must never invoke GOOSE_AI_CMD subprocess"
-    );
+    // Removed SQL-duplicate dot-commands emit crisp one-line SQL hints.
+    for (removed, sql_hint) in [("\\dn\n", "SHOW SCHEMAS;"), ("\\dv\n", "SHOW VIEWS;")] {
+        let mut proc = goose(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        proc.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(removed.as_bytes())
+            .unwrap();
+        let out = proc.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{removed}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(sql_hint), "{removed}: {err}");
+    }
 
     // 4. Non-SQL CLI flag, `--config` TOML, and `-w` Goosefile errors emit `invalid_request` (while
     //    real SQL syntax errors continue to emit `sql_syntax_error`).

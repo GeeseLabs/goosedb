@@ -283,7 +283,7 @@ pub(crate) fn render_completion_menu(
         return;
     }
     let frame_top = frame.area().y;
-    let avail_above = composer_area.y.saturating_sub(frame_top.saturating_add(1));
+    let avail_above = composer_area.y.saturating_sub(frame_top);
     if avail_above < 3 {
         return;
     }
@@ -305,7 +305,7 @@ pub(crate) fn render_completion_menu(
     };
     let popup_w = desired_w.max(24).min(usize::from(composer_area.width)) as u16;
     let x = composer_area.x.saturating_add(1);
-    let y = composer_area.y.saturating_sub(popup_h + 1).max(frame_top);
+    let y = composer_area.y.saturating_sub(popup_h).max(frame_top);
     let rect = Rect::new(
         x,
         y,
@@ -429,14 +429,9 @@ fn parent_completion_step(before: &str) -> Option<(usize, String)> {
     let trimmed = before.trim_start();
     let leading = before.len() - trimmed.len();
     if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
-        if let Some((cmd, rest)) = trimmed.split_once(char::is_whitespace) {
+        if let Some((_cmd, rest)) = trimmed.split_once(char::is_whitespace) {
             let value = rest.trim_start();
             let val_offset = before.len() - value.len();
-            if cmd.eq_ignore_ascii_case(".set")
-                && let Some((_, _)) = value.split_once(char::is_whitespace)
-            {
-                return Some((val_offset, String::new()));
-            }
             if value.contains('/') {
                 let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
                 let quote_len = quote.map_or(0, char::len_utf8);

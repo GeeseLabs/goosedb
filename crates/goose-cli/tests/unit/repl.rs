@@ -76,23 +76,23 @@ fn file_output_failure_allows_later_statements_to_use_stdout() {
     };
 
     let err = session
-        .execute("SELECT 1", None, &mut bytes, &mut execute)
+        .execute("SELECT 1", &mut bytes, &mut execute)
         .unwrap_err();
     assert!(!err.is_output_error());
     assert!(err.message.contains(&*path.to_string_lossy()));
     session
-        .execute("SELECT 2", None, &mut bytes, &mut execute)
+        .execute("SELECT 2", &mut bytes, &mut execute)
         .unwrap();
     assert_eq!(bytes, b"SELECT 2\n");
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn piped_repl_flushes_sql_and_supports_mode_timer_and_read() {
+fn piped_repl_flushes_sql_and_supports_mode_and_read() {
     let path = std::env::temp_dir().join(format!("{}.sql", goose_io::new_run_id()));
     std::fs::write(&path, "SELECT 7; SELECT 'from file'").unwrap();
     let input = format!(
-        ".mode csv\n.timer on\n.read {}\nSELECT ';'; SELECT 2; /*\ncomment ; */ SELECT 3",
+        ".mode csv\n.read {}\nSELECT ';'; SELECT 2; /*\ncomment ; */ SELECT 3",
         path.display()
     );
     let mut out = Vec::new();
@@ -198,10 +198,10 @@ fn piped_declarations_and_sql_on_one_line_run_separately() {
 }
 
 #[test]
-fn interruption_in_a_piped_catalog_command_stops_the_script() {
+fn interruption_in_a_piped_sql_statement_stops_the_script() {
     let mut seen = Vec::new();
     let error = run(
-        &b".tables\nSELECT 2;"[..],
+        &b"SHOW TABLES;\nSELECT 2;"[..],
         Vec::new(),
         ReplSettings::new(
             &goose_ir::GlobalContext::builder_from_host().build(),
@@ -269,18 +269,23 @@ fn interactive_errors_continue_reading_and_exit_cleanly_on_normal_termination() 
 #[test]
 fn workspace_input_and_help_groups() {
     let help = commands::help("").unwrap();
-    assert!(help.contains("Catalog & Exploration"), "{help}");
-    assert!(help.contains("Workspace & Connection"), "{help}");
-    assert!(help.contains("Execution & I/O"), "{help}");
     assert!(help.contains("Display"), "{help}");
+    assert!(help.contains("I/O & Scripts"), "{help}");
     assert!(help.contains("Session"), "{help}");
     assert!(
-        help.contains(".catalogs")
-            && help.contains(".use <catalog[.ns]>")
-            && help.contains(".summarize")
+        help.contains(".mode")
+            && help.contains(".expanded")
+            && help.contains(".output")
+            && help.contains(".once")
+            && help.contains(".read")
+            && help.contains(".connect")
+            && help.contains(".cd")
+            && help.contains(".clear")
+            && help.contains(".help")
             && help.contains(".quit"),
         "{help}"
     );
+    assert!(help.contains("SHOW TABLES;"), "{help}");
     let dsl = r#"set timezone = "UTC""#;
     assert!(!helper::is_complete(dsl.trim_end_matches('"')));
     assert!(helper::is_complete(dsl));
@@ -346,61 +351,32 @@ fn echo_flushes_sql_before_execution_writes_to_stderr() {
 }
 
 #[test]
-fn headers_toggle_and_registry_typo_suggestions() {
-    let mut out = Vec::new();
-    let mut header_states = Vec::new();
-    run(
-        b".headers\n.headers off\n.headers\nSELECT 1;\n.set headers on\nSELECT 2;\n"[..].as_ref(),
-        &mut out,
-        ReplSettings::new(
-            &goose_ir::GlobalContext::builder_from_host().build(),
-            OutputFormat::Tsv,
-            false,
-            false,
-            false,
-        ),
-        |_, mode, _| {
-            header_states.push(mode.render.headers);
-            Ok(None)
-        },
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "on\noff\n");
-    assert_eq!(header_states, [false, true]);
-    for topic in [".headers", "headers"] {
-        let text = commands::help(topic).unwrap();
-        assert!(text.contains(".headers [on|off]"), "{topic}: {text}");
+fn removed_dot_commands_return_one_line_sql_hints_and_help_suggestions() {
+    for (cmd, expected) in [
+        (".tables\n", "use SQL: SHOW TABLES;"),
+        (".summarize orders\n", "use SQL: SUMMARIZE <table>;"),
+        (".describe orders\n", "use SQL: DESCRIBE <table>;"),
+        (".settings\n", "use SQL: SHOW SETTINGS;"),
+        (".catalogs\n", "use SQL: SHOW CATALOGS;"),
+    ] {
+        let err = run(
+            cmd.as_bytes(),
+            Vec::new(),
+            ReplSettings::new(
+                &goose_ir::GlobalContext::builder_from_host().build(),
+                OutputFormat::Tsv,
+                false,
+                false,
+                false,
+            ),
+            |_, _, _| Ok(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(expected), "{cmd:?}: {err}");
     }
-    let err = commands::help(".header").unwrap_err().to_string();
-    assert!(err.contains("Did you mean '.headers'?"), "{err}");
-}
-
-#[test]
-fn echo_dot_command_toggles_setting_and_help() {
-    let mut out = Vec::new();
-    let mut echo_states = Vec::new();
-    run(
-        b".echo\n.echo on\n.echo\nSELECT 1;\n.echo off\n.echo\nSELECT 2;\n"[..].as_ref(),
-        &mut out,
-        ReplSettings::new(
-            &goose_ir::GlobalContext::builder_from_host().build(),
-            OutputFormat::Tsv,
-            false,
-            false,
-            false,
-        ),
-        |_, mode, _| {
-            echo_states.push(mode.echo);
-            Ok(None)
-        },
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "off\non\nSELECT 1\noff\n");
-    assert_eq!(echo_states, [true, false]);
-    for topic in [".echo", "echo"] {
-        let text = commands::help(topic).unwrap();
-        assert!(text.contains(".echo [on|off]"), "{topic}: {text}");
-    }
+    let err = commands::help(".mod").unwrap_err().to_string();
+    assert!(err.contains("Did you mean '.mode'?"), "{err}");
 }
 
 #[test]

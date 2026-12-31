@@ -120,16 +120,11 @@ fn completion_uses_context_case_and_the_live_catalog() {
         ["mixedtable.MixedColumn"]
     );
     assert_eq!(replacements(&catalog, "SELECT MixedC"), ["MixedColumn"]);
-    assert_eq!(replacements(&catalog, "\\d Cat"), ["Cat."]);
-    assert_eq!(replacements(&catalog, "\\d Cat."), ["Cat.MixedTable"]);
     assert_eq!(replacements(&catalog, "SELECT * FROM Mix"), ["MixedTable"]);
     assert_eq!(replacements(&catalog, ".mode ma"), ["markdown"]);
-    assert_eq!(replacements(&catalog, ".set format ma"), ["markdown"]);
-    assert_eq!(replacements(&catalog, ".use C"), ["Cat"]);
+    assert_eq!(replacements(&catalog, ".format ma"), ["markdown"]);
     assert_eq!(replacements(&catalog, "USE C"), ["Cat"]);
     assert_eq!(replacements(&catalog, "UNMOUNT C"), ["Cat"]);
-    assert_eq!(replacements(&catalog, ".timer o"), ["on", "off"]);
-    assert_eq!(replacements(&catalog, ".history cl"), ["clear"]);
     assert!(replacements(&catalog, "SELECT * FROM rece").is_empty());
 
     catalog = CatalogSnapshot::new(
@@ -321,10 +316,50 @@ fn expanded_terminator_and_context_aware_completion_work() {
 
     assert_eq!(replacements(&catalog, ".expanded a"), ["auto"]);
     assert_eq!(replacements(&catalog, ".format ma"), ["markdown"]);
-    assert_eq!(replacements(&catalog, ".timing o"), ["on", "off"]);
-    assert_eq!(replacements(&catalog, ".echo o"), ["on", "off"]);
-    assert_eq!(replacements(&catalog, ".set max_col"), ["max_col_width"]);
-    assert_eq!(replacements(&catalog, ".workspace sh"), ["show"]);
+    assert_eq!(replacements(&catalog, ".mode ma"), ["markdown"]);
+    assert_eq!(replacements(&catalog, ".connect lo"), ["local"]);
+}
+
+#[test]
+fn completion_inspects_local_file_columns_for_csv_parquet_and_goose() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("sales.csv");
+    std::fs::write(&csv_path, "order_id,customer_city,amount\n1,NYC,42\n").unwrap();
+
+    let parquet_path = dir.path().join("metrics.parquet");
+    let schema = std::sync::Arc::new(goose_ir::Schema::new(vec![
+        goose_ir::Field::new("device_id", goose_ir::DataType::Int64, false),
+        goose_ir::Field::new("temperature", goose_ir::DataType::Float64, true),
+    ]));
+    let batch = goose_vector::RowVector::new(
+        schema.clone(),
+        vec![
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int64,
+                &[goose_ir::ScalarValue::Int64(1)],
+            )
+            .unwrap(),
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Float64,
+                &[goose_ir::ScalarValue::Float64(21.5)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&parquet_path, &schema, &[batch], 1024).unwrap();
+
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let catalog = CatalogSnapshot::default();
+    let csv_sql = format!("FROM '{}' WHERE cust", csv_path.display());
+    assert_eq!(replacements_in(&ctx, &catalog, &csv_sql), ["customer_city"]);
+    let alias_sql = format!("SELECT * FROM '{}' AS s WHERE s.ord", csv_path.display());
+    assert_eq!(replacements_in(&ctx, &catalog, &alias_sql), ["s.order_id"]);
+    let pq_sql = format!(
+        "SELECT * FROM read_parquet('{}') m WHERE m.temp",
+        parquet_path.display()
+    );
+    assert_eq!(replacements_in(&ctx, &catalog, &pq_sql), ["m.temperature"]);
 }
 
 #[test]
@@ -425,11 +460,11 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     // Direct leaf shortcut still works when typing a known leaf prefix.
     assert_eq!(replacements(&catalog, "SELECT * FROM nat"), ["nation"]);
 
-    // `.set` marks setting keys with option lists as expandable.
-    let (_, set_keys) = complete_sql(&ctx, ".set for", &catalog);
-    assert_eq!(set_keys.len(), 1);
-    assert_eq!(set_keys[0].replacement, "format");
-    assert!(set_keys[0].expandable);
+    // `.mode` is marked expandable into output formats.
+    let (_, mode_cmds) = complete_sql(&ctx, ".mo", &catalog);
+    assert_eq!(mode_cmds.len(), 1);
+    assert_eq!(mode_cmds[0].replacement, ".mode");
+    assert!(mode_cmds[0].expandable);
 }
 
 #[test]
@@ -560,7 +595,6 @@ fn scope_pipeline_completion_tracks_columns_and_highlights_keywords() {
         vec!["sample".to_owned()],
         snapshot,
         settings,
-        None,
     );
     app.handle_paste("FROM sample.tpch.nation GROUP BY");
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);

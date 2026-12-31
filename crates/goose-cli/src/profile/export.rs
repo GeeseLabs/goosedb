@@ -151,10 +151,6 @@ pub(crate) fn validate_profile_export_path(path: &Path) -> Result<(), &'static s
     }
 }
 
-pub(crate) fn validate_html_path(path: &Path) -> Result<(), &'static str> {
-    validate_profile_export_path(path)
-}
-
 fn write_json_report(path: &Path, report: &Report) -> io::Result<()> {
     let mut file = File::create(path)?;
     serde_json::to_writer_pretty(&mut file, report).map_err(io::Error::other)?;

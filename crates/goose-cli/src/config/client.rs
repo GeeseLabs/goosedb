@@ -64,7 +64,6 @@ pub struct ClientSettings {
     pub json_errors: bool,
     pub max_rows: Option<usize>,
     pub null_value: Option<String>,
-    pub ai_cmd: Option<String>,
     pub threads: usize,
     pub memory_limit: Option<usize>,
     pub scratch: Option<PathBuf>,
@@ -119,6 +118,7 @@ pub(crate) fn resolve_remote_target_with_console(
         return Ok(Some(crate::config::CoordinatorTarget {
             endpoint: target.to_owned(),
             token: explicit_token,
+            name: None,
         }));
     }
     let settings = Settings::load_in(ctx, files, false)?;
@@ -134,6 +134,7 @@ pub(crate) fn resolve_remote_target_with_console(
         return Ok(Some(crate::config::CoordinatorTarget {
             endpoint: conn.endpoint.clone(),
             token,
+            name: Some(target.to_owned()),
         }));
     }
     Ok(None)
@@ -165,6 +166,7 @@ impl ResolvedConnection {
         Ok(Some(CoordinatorTarget {
             endpoint: endpoint.value.trim_end_matches('/').to_owned(),
             token,
+            name: self.named.map(|v| v.value),
         }))
     }
 }
@@ -370,7 +372,6 @@ impl ClientSettings {
         let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
         let max_rows = opts.max_rows.or(file.client.max_rows);
         let null_value = file.client.null_value.clone();
-        let ai_cmd = non_empty_env_in(ctx, "GOOSE_AI_CMD").or_else(|| file.client.ai_cmd.clone());
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
@@ -541,7 +542,11 @@ impl ClientSettings {
             );
             add(
                 "client.edit_mode",
-                editor.edit_mode.name().to_owned(),
+                match editor.edit_mode {
+                    crate::config::EditMode::Emacs => "emacs",
+                    crate::config::EditMode::Vi => "vi",
+                }
+                .to_owned(),
                 configured("client", "edit_mode"),
             );
             add(
@@ -656,7 +661,6 @@ impl ClientSettings {
             json_errors,
             max_rows,
             null_value,
-            ai_cmd,
             threads,
             memory_limit,
             scratch,
@@ -704,6 +708,7 @@ impl ClientSettings {
         Ok(Some(CoordinatorTarget {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             token,
+            name: self.connection.clone(),
         }))
     }
 

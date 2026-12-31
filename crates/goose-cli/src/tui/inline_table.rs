@@ -367,10 +367,7 @@ pub(crate) fn render_inline_table(
             Span::styled(meta, theme.secondary_style()),
         ];
         if is_latest {
-            footer.push(Span::styled(
-                "   ^O inspect · ^S export",
-                theme.muted_style(),
-            ));
+            footer.push(Span::styled("   ^O inspect", theme.muted_style()));
         }
         out.push(Line::from(footer));
     } else {
@@ -486,10 +483,7 @@ fn render_inline_expanded(
         Span::styled(meta, theme.secondary_style()),
     ];
     if is_latest {
-        footer.push(Span::styled(
-            "   ^O inspect · ^S export",
-            theme.muted_style(),
-        ));
+        footer.push(Span::styled("   ^O inspect", theme.muted_style()));
     }
     out.push(Line::from(footer));
 }

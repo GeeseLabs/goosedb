@@ -136,10 +136,9 @@ pub struct Remote {
     pub(crate) ctx: std::sync::Arc<goose_ir::GlobalContext>,
     pub(crate) http: Client,
     pub(crate) base: String,
+    connection_name: Option<String>,
     pub(crate) token: Option<String>,
     workspace: WorkspaceSpec,
-    baseline: WorkspaceSpec,
-    layers: crate::workspace::SessionSettings,
     max_recursion_depth: Option<u64>,
     stage_execution_mode: Option<crate::config::StageExecutionModeArg>,
     job_options: JobOptions,
@@ -176,7 +175,10 @@ impl Remote {
         ctx: &std::sync::Arc<goose_ir::GlobalContext>,
         target: &CoordinatorTarget,
     ) -> exn::Result<Self, CliError> {
-        Self::from_endpoint_and_token(ctx, &target.endpoint, target.token.clone())
+        let mut remote =
+            Self::from_endpoint_and_token(ctx, &target.endpoint, target.token.clone())?;
+        remote.connection_name = target.name.clone();
+        Ok(remote)
     }
 
     pub(crate) async fn from_workspace_route(
@@ -236,10 +238,9 @@ impl Remote {
             ctx: std::sync::Arc::clone(ctx),
             http,
             base: url.as_str().trim_end_matches('/').into(),
+            connection_name: None,
             token,
             workspace: WorkspaceSpec::default(),
-            baseline: Default::default(),
-            layers: Default::default(),
             max_recursion_depth: None,
             stage_execution_mode: None,
             job_options: JobOptions::default(),
@@ -269,8 +270,6 @@ impl Remote {
     pub fn with_workspace(mut self, spec: WorkspaceSpec) -> exn::Result<Self, CliError> {
         spec.validate_resources(WorkspacePosture::RemoteUntrusted)
             .map_err(CliError::from_io)?;
-        self.layers.baseline = spec.defaults.clone();
-        self.baseline = spec.clone();
         self.sync_active_catalog_from_workspace(&spec);
         self.workspace = spec;
         Ok(self)
@@ -567,15 +566,12 @@ impl Remote {
         mut out: impl Write,
     ) -> exn::Result<bool, CliError> {
         let current = &self.workspace;
-        let mut layers = self.layers.clone();
         let mut proposed = None;
         if crate::workspace::edit(
             &self.ctx,
             sql,
             crate::workspace::WorkspaceEditState {
                 current,
-                baseline: &self.baseline,
-                layers: &mut layers,
                 posture: WorkspacePosture::RemoteUntrusted,
             },
             &mut out,
@@ -584,26 +580,6 @@ impl Remote {
                 Ok(())
             },
         )? {
-            if let Some(key) = sql
-                .trim()
-                .trim_end_matches(';')
-                .trim_end()
-                .strip_prefix(".settings")
-                && matches!(key.trim(), "" | "stage_execution_mode")
-            {
-                let validated = self
-                    .call(
-                        Method::POST,
-                        "/api/v1/query",
-                        Some(&json!({"sql": "SELECT 1", "dry_run": true, "workspace": current})),
-                    )
-                    .await?;
-                let mode = validated["default_stage_execution_mode"]
-                    .as_str()
-                    .unwrap_or("(unspecified)");
-                writeln!(out, "stage_execution_mode = {mode} (coordinator)")
-                    .map_err(crate::repl::output_error)?;
-            }
             if let Some(spec) = proposed {
                 self.call(
                     Method::POST,
@@ -611,16 +587,10 @@ impl Remote {
                     Some(&json!({"sql": "SELECT 1", "dry_run": true, "workspace": &spec})),
                 )
                 .await?;
-                if spec.defaults.catalog != self.workspace.defaults.catalog
-                    || sql
-                        .trim_start()
-                        .get(..".workspace".len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(".workspace"))
-                {
+                if spec.defaults.catalog != self.workspace.defaults.catalog {
                     self.sync_active_catalog_from_workspace(&spec);
                 }
                 self.workspace = spec;
-                self.layers = layers;
             }
             return Ok(true);
         }
@@ -1128,9 +1098,11 @@ impl Remote {
     }
 
     pub(crate) fn label(&self) -> &str {
-        self.base
-            .split_once("://")
-            .map_or(&self.base, |(_, host)| host)
+        self.connection_name.as_deref().unwrap_or_else(|| {
+            self.base
+                .split_once("://")
+                .map_or(&self.base, |(_, host)| host)
+        })
     }
 
     pub(crate) fn workspace(&self) -> &WorkspaceSpec {

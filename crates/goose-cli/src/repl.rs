@@ -21,10 +21,8 @@ pub(crate) mod ident;
 pub(crate) mod lexer;
 pub(crate) mod progress;
 pub(crate) mod registry;
-pub(crate) mod settings;
 pub(crate) mod syntax;
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::io::BufRead;
@@ -43,7 +41,6 @@ pub(crate) use history::path as history_path;
 pub(crate) use history::safe_to_echo_sql;
 pub(crate) use ident::expand_path;
 pub(crate) use ident::parse_dotted_segments;
-pub(crate) use ident::table_matches;
 pub(crate) use progress::ProgressLine;
 pub(crate) use syntax::first_sql_word;
 
@@ -85,7 +82,6 @@ pub struct ReplSettings {
     pub(crate) timer: bool,
     pub editor: EditorSettings,
     pub echo: bool,
-    pub ai_cmd: Option<String>,
 }
 
 impl ReplSettings {
@@ -117,7 +113,6 @@ impl ReplSettings {
             timer: false,
             editor: EditorSettings::for_context(ctx),
             echo: false,
-            ai_cmd: None,
         }
     }
 }
@@ -190,55 +185,23 @@ pub fn output_error(error: io::Error) -> CliError {
     CliError::from_output(error)
 }
 
-#[cfg(feature = "test-utils")]
 pub fn run(
-    input: impl BufRead,
-    out: impl Write,
-    settings: ReplSettings,
-    execute: impl FnMut(&str, &ReplSettings, &mut dyn Write) -> exn::Result<Option<f64>, CliError>,
-) -> exn::Result<(), CliError> {
-    run_with_ai_context(
-        input,
-        out,
-        settings,
-        || ("default".to_owned(), CatalogSnapshot::default()),
-        execute,
-    )
-}
-
-pub(crate) fn run_with_ai_context(
     mut input: impl BufRead,
     mut out: impl Write,
     settings: ReplSettings,
-    mut ai_context: impl FnMut() -> (String, CatalogSnapshot),
     mut execute: impl FnMut(&str, &ReplSettings, &mut dyn Write) -> exn::Result<Option<f64>, CliError>,
 ) -> exn::Result<(), CliError> {
     let mut pending = String::new();
     let mut line = String::new();
     let interactive = settings.render.terminal;
-    let history_size = settings.editor.history_size;
     let mut session = Session::new(settings, None);
-    let mut history = history::ReplHistory::with_limit(history_size);
     let mut first_error = None;
     loop {
         line.clear();
         let eof = input.read_line(&mut line).map_err(input_error)? == 0;
         let result = if pending.trim().is_empty() && !eof && registry::is_meta(line.trim()) {
             pending.clear();
-            session.submit(line.trim(), &mut out, &mut history, &mut execute)
-        } else if pending.trim().is_empty()
-            && !eof
-            && let Some(prompt) = crate::tui::ai::parse_ai_prompt(line.trim())
-        {
-            pending.clear();
-            handle_repl_ai_prompt(
-                session.settings.ctx(),
-                prompt,
-                session.settings.ai_cmd.as_deref(),
-                &mut ai_context,
-                &mut out,
-            )
-            .map(|()| false)
+            session.submit(line.trim(), &mut out, &mut execute)
         } else {
             pending.push_str(&line);
             let mut statements = Vec::new();
@@ -297,38 +260,6 @@ pub(crate) fn run_with_ai_context(
     } else {
         first_error.map_or(Ok(()), Err)
     }
-}
-
-fn handle_repl_ai_prompt(
-    ctx: &goose_ir::GlobalContext,
-    prompt: &str,
-    ai_cmd: Option<&str>,
-    ai_context: &mut impl FnMut() -> (String, CatalogSnapshot),
-    out: &mut dyn Write,
-) -> exn::Result<(), CliError> {
-    let resolved = ai_cmd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| crate::tui::ai::configured_ai_cmd(ctx));
-    if prompt.is_empty() {
-        return write_message(
-            out,
-            &format!(
-                "{}\n",
-                crate::tui::ai::usage_or_setup_hint_for(ctx, resolved.as_deref())
-            ),
-        );
-    }
-    let Some(cmd) = resolved else {
-        return write_message(out, &format!("{}\n", crate::tui::ai::setup_hint()));
-    };
-    let (catalog, snapshot) = ai_context();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let active_child = crate::tui::ai::ActiveAiChild::default();
-    let sql =
-        crate::tui::ai::run_ai_command(&cmd, prompt, &catalog, &snapshot, &cancel, &active_child)?;
-    write_message(out, &format!("-- Suggested SQL (not executed):\n{sql}\n"))
 }
 
 fn report_repl_error(error: &CliError, json_errors: bool) -> exn::Result<(), CliError> {
@@ -418,29 +349,10 @@ pub(crate) enum ScriptEntry {
 pub(crate) enum MetaPlan {
     Quit,
     Clear,
-    Print {
-        command: String,
-        text: String,
-    },
-    Updated {
-        command: String,
-        value: String,
-        changed_cwd: bool,
-    },
-    PerfExport {
-        path: PathBuf,
-        no_sql: bool,
-    },
-    RunSql {
-        sql: String,
-        table_pattern: Option<String>,
-        trailing_output: Option<String>,
-    },
+    Print { command: String, text: String },
+    Updated { command: String },
     Connect(Option<String>),
-    ReadScript {
-        path: PathBuf,
-        display_arg: String,
-    },
+    ReadScript { path: PathBuf, display_arg: String },
 }
 
 /// Splits a script into ordered dot-command lines and SQL statements in a single O(N) forward
@@ -596,7 +508,6 @@ impl Session {
     pub fn execute(
         &mut self,
         sql: &str,
-        table_pattern: Option<&str>,
         output: &mut dyn Write,
         execute: &mut impl FnMut(
             &str,
@@ -607,7 +518,6 @@ impl Session {
         let mut once = self.once.take();
         let file = once.as_mut().or(self.output.as_mut());
         let mut mode = self.settings.clone();
-        mode.render.table_pattern = table_pattern.map(str::to_owned);
         if file.is_some() {
             mode.render.terminal = false;
         }
@@ -661,7 +571,7 @@ impl Session {
             self.settings.render.expanded = crate::config::ExpandedMode::On;
         }
         let result = self
-            .execute(sql, None, output, execute)
+            .execute(sql, output, execute)
             .map_err(|e| CliError::at_source(e, source, start..start + sql.len(), name));
         self.settings.render.expanded = saved_expanded;
         result
@@ -669,11 +579,7 @@ impl Session {
 
     /// Parses and applies local state mutations for one meta-command line, returning a converged
     /// [`MetaPlan`] that both line-oriented REPL and the TUI workbench execute uniformly.
-    pub(crate) fn plan_meta(
-        &mut self,
-        text: &str,
-        history: &mut history::ReplHistory,
-    ) -> exn::Result<MetaPlan, CliError> {
+    pub(crate) fn plan_meta(&mut self, text: &str) -> exn::Result<MetaPlan, CliError> {
         let (command, value) = registry::parse(text);
         let Some(spec) = registry::lookup_command(&command) else {
             return Err(registry::unknown_command_error(&command).into());
@@ -683,97 +589,16 @@ impl Session {
             command: command.clone(),
             text,
         };
-        let updated = |changed_cwd: bool| MetaPlan::Updated {
+        let updated = || MetaPlan::Updated {
             command: command.clone(),
-            value: value.to_owned(),
-            changed_cwd,
         };
         match spec.id {
             registry::CommandId::Quit => Ok(MetaPlan::Quit),
             registry::CommandId::Clear => Ok(MetaPlan::Clear),
             registry::CommandId::Help => Ok(print(registry::help(value)?)),
-            registry::CommandId::Config => Ok(print(settings::dispatch_repl_config(
-                &self.settings,
-                value,
-            )?)),
-            registry::CommandId::Workspace => Ok(MetaPlan::RunSql {
-                sql: text.to_owned(),
-                table_pattern: None,
-                trailing_output: None,
-            }),
             registry::CommandId::Connect => {
                 let target = (!value.is_empty()).then(|| value.to_owned());
                 Ok(MetaPlan::Connect(target))
-            }
-            registry::CommandId::Settings => {
-                if !value.is_empty()
-                    && let Some(val) = settings::format_setting(&self.settings, value)
-                {
-                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
-                    return Ok(print(format!("{canonical_key} = {val}\n")));
-                }
-                let trailing_output = value
-                    .is_empty()
-                    .then(|| settings::format_all_settings(&self.settings));
-                Ok(MetaPlan::RunSql {
-                    sql: text.to_owned(),
-                    table_pattern: None,
-                    trailing_output,
-                })
-            }
-            registry::CommandId::Catalogs => Ok(MetaPlan::RunSql {
-                sql: "SHOW CATALOGS".to_owned(),
-                table_pattern: None,
-                trailing_output: None,
-            }),
-            registry::CommandId::Schemas => Ok(MetaPlan::RunSql {
-                sql: "SHOW SCHEMAS".to_owned(),
-                table_pattern: (!value.is_empty()).then(|| ident::unquote(value).to_owned()),
-                trailing_output: None,
-            }),
-            registry::CommandId::Use => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                let target = ident::format_use_target(value)?;
-                Ok(MetaPlan::RunSql {
-                    sql: format!("USE {target}"),
-                    table_pattern: None,
-                    trailing_output: None,
-                })
-            }
-            registry::CommandId::Tables => Ok(MetaPlan::RunSql {
-                sql: "SHOW TABLES".to_owned(),
-                table_pattern: Some(ident::unquote(value).to_owned()),
-                trailing_output: None,
-            }),
-            registry::CommandId::Views => Ok(MetaPlan::RunSql {
-                sql: "SHOW VIEWS".to_owned(),
-                table_pattern: (!value.is_empty()).then(|| ident::unquote(value).to_owned()),
-                trailing_output: None,
-            }),
-            registry::CommandId::Schema if value.is_empty() => Ok(MetaPlan::RunSql {
-                sql: "SHOW TABLES".to_owned(),
-                table_pattern: None,
-                trailing_output: None,
-            }),
-            registry::CommandId::Schema
-            | registry::CommandId::Describe
-            | registry::CommandId::Summarize => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                let table = ident::quote_table(value)?;
-                let verb = if spec.id == registry::CommandId::Summarize {
-                    "SUMMARIZE"
-                } else {
-                    "DESCRIBE"
-                };
-                Ok(MetaPlan::RunSql {
-                    sql: format!("{verb} {table}"),
-                    table_pattern: None,
-                    trailing_output: None,
-                })
             }
             registry::CommandId::Read => {
                 if value.is_empty() {
@@ -784,12 +609,12 @@ impl Session {
                     display_arg: value.to_owned(),
                 })
             }
-            registry::CommandId::Mode => self.plan_setting("format", value, &command, history),
-            registry::CommandId::MaxRows => {
+            registry::CommandId::Mode => {
                 if value.is_empty() {
-                    Ok(print(format!("{}\n", self.settings.render.max_rows)))
+                    Ok(print(format!("{}\n", self.settings.render.format.name())))
                 } else {
-                    self.plan_setting("max_rows", value, &command, history)
+                    self.settings.render.format = OutputFormat::parse(ident::unquote(value))?;
+                    Ok(updated())
                 }
             }
             registry::CommandId::Expanded => {
@@ -809,68 +634,9 @@ impl Session {
                         Ok(print(format!("{}\n", self.settings.render.expanded.name())))
                     }
                 } else {
-                    self.plan_setting("expanded", value, &command, history)
-                }
-            }
-            registry::CommandId::NullValue => {
-                self.plan_setting("null_value", value, &command, history)
-            }
-            registry::CommandId::Headers => self.plan_setting("headers", value, &command, history),
-            registry::CommandId::Timer => self.plan_setting("timing", value, &command, history),
-            registry::CommandId::Echo => self.plan_setting("echo", value, &command, history),
-            registry::CommandId::Set => {
-                if value.is_empty() {
-                    Ok(print(settings::format_all_settings(&self.settings)))
-                } else if let Some((key, raw)) =
-                    value.split_once(|c: char| c == '=' || c.is_whitespace())
-                {
-                    let raw = raw.trim_start();
-                    let rhs = raw.strip_prefix('=').unwrap_or(raw).trim();
-                    self.apply_setting(key.trim(), rhs, history)?;
-                    Ok(updated(false))
-                } else if let Some(val) = settings::format_setting(&self.settings, value) {
-                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
-                    Ok(print(format!("{canonical_key} = {val}\n")))
-                } else {
-                    exn::bail!(CliError::invalid_arg(format!(
-                        "Unknown REPL setting '{value}'. Run `.set` to list available settings."
-                    )));
-                }
-            }
-            registry::CommandId::Perf => {
-                let first = value.split_whitespace().next();
-                if matches!(first, Some("export" | "--export")) {
-                    let token = first.unwrap();
-                    let args = value.trim_start()[token.len()..].trim();
-                    let (path, no_sql) = if args.split_whitespace().next() == Some("--no-sql") {
-                        (args["--no-sql".len()..].trim_start(), true)
-                    } else if args.split_whitespace().last() == Some("--no-sql") {
-                        (args[..args.len() - "--no-sql".len()].trim_end(), true)
-                    } else {
-                        (args, false)
-                    };
-                    if ident::unquote(path).is_empty() {
-                        exn::bail!(CliError::invalid_arg(".perf export requires a file path"));
-                    }
-                    let path = ident::expand_path(self.settings.ctx(), path);
-                    crate::profile::export::validate_html_path(&path)
-                        .map_err(CliError::invalid_arg)?;
-                    Ok(MetaPlan::PerfExport { path, no_sql })
-                } else if let Some(line) = toggle(value, &mut self.settings.profile)? {
-                    Ok(print(line))
-                } else {
-                    if !self.settings.profile {
-                        self.settings.render.profile_export = None;
-                        self.settings.render.no_sql = false;
-                    }
-                    Ok(updated(false))
-                }
-            }
-            registry::CommandId::Explain => {
-                if let Some(line) = toggle(value, &mut self.settings.explain)? {
-                    Ok(print(line))
-                } else {
-                    Ok(updated(false))
+                    self.settings.render.expanded =
+                        crate::config::ExpandedMode::parse(ident::unquote(value))?;
+                    Ok(updated())
                 }
             }
             registry::CommandId::Output => {
@@ -882,10 +648,10 @@ impl Session {
                     }
                 } else if value.eq_ignore_ascii_case("stdout") {
                     self.output = None;
-                    Ok(updated(false))
+                    Ok(updated())
                 } else {
                     self.output = Some(OutputFile::open(self.settings.ctx(), value)?);
-                    Ok(updated(false))
+                    Ok(updated())
                 }
             }
             registry::CommandId::Once => {
@@ -893,30 +659,7 @@ impl Session {
                     return Err(missing().into());
                 }
                 self.once = Some(OutputFile::open(self.settings.ctx(), value)?);
-                Ok(updated(false))
-            }
-            registry::CommandId::History => {
-                if value.eq_ignore_ascii_case("clear") {
-                    history::clear(history, self.history_path.as_deref())
-                        .map_err(|e| history::error("clear", e))?;
-                    Ok(updated(false))
-                } else {
-                    let count = if value.is_empty() {
-                        20
-                    } else {
-                        settings::parse_limit(value, &[])?
-                    };
-                    let start = history.len().saturating_sub(count);
-                    let mut out = String::new();
-                    for (index, entry) in history.iter().enumerate().skip(start) {
-                        writeln!(out, "{:>4}  {entry}", index + 1).expect("write to String");
-                    }
-                    if out.is_empty() {
-                        Ok(updated(false))
-                    } else {
-                        Ok(print(out))
-                    }
-                }
+                Ok(updated())
             }
             registry::CommandId::Cd => {
                 let path = if value.is_empty() {
@@ -933,7 +676,7 @@ impl Session {
                         path.display()
                     ))
                 })?;
-                Ok(updated(true))
+                Ok(updated())
             }
         }
     }
@@ -942,21 +685,19 @@ impl Session {
         &mut self,
         text: &str,
         output: &mut dyn Write,
-        history: &mut history::ReplHistory,
         execute: &mut impl FnMut(
             &str,
             &ReplSettings,
             &mut dyn Write,
         ) -> exn::Result<Option<f64>, CliError>,
     ) -> exn::Result<bool, CliError> {
-        self.submit_with_depth(text, output, history, execute, 0)
+        self.submit_with_depth(text, output, execute, 0)
     }
 
     fn submit_with_depth(
         &mut self,
         text: &str,
         output: &mut dyn Write,
-        history: &mut history::ReplHistory,
         execute: &mut impl FnMut(
             &str,
             &ReplSettings,
@@ -972,7 +713,7 @@ impl Session {
                 0
             };
             if offset > 0 {
-                self.execute(text[..offset].trim(), None, output, execute)?;
+                self.execute(text[..offset].trim(), output, execute)?;
             }
             let tail = &text[offset..];
             let ranges = split_sql_statement_ranges(tail);
@@ -996,7 +737,7 @@ impl Session {
             }
             return first.map_or(Ok(false), Err);
         }
-        match self.plan_meta(text, history)? {
+        match self.plan_meta(text)? {
             MetaPlan::Quit => return Ok(true),
             MetaPlan::Clear => {
                 if self.settings.render.terminal {
@@ -1007,27 +748,12 @@ impl Session {
                 write_message(output, &text)?;
             }
             MetaPlan::Updated { .. } => {}
-            MetaPlan::PerfExport { path, no_sql } => {
-                self.settings.render.no_sql = no_sql;
-                self.settings.render.profile_export = Some(path);
-                self.settings.profile = true;
-            }
             MetaPlan::Connect(target) => {
                 let normalized = match target {
                     Some(args) => format!(".connect {args}"),
                     None => ".connect".to_owned(),
                 };
-                self.execute(&normalized, None, output, execute)?;
-            }
-            MetaPlan::RunSql {
-                sql,
-                table_pattern,
-                trailing_output,
-            } => {
-                self.execute(&sql, table_pattern.as_deref(), output, execute)?;
-                if let Some(trailing) = trailing_output {
-                    write_message(output, &trailing)?;
-                }
+                self.execute(&normalized, output, execute)?;
             }
             MetaPlan::ReadScript { path, .. } => {
                 if read_depth >= MAX_READ_DEPTH {
@@ -1040,13 +766,7 @@ impl Session {
                 for entry in split_script_entries(&script) {
                     match entry {
                         ScriptEntry::Meta(line) => {
-                            if self.submit_with_depth(
-                                &line,
-                                output,
-                                history,
-                                execute,
-                                read_depth + 1,
-                            )? {
+                            if self.submit_with_depth(&line, output, execute, read_depth + 1)? {
                                 return Ok(true);
                             }
                         }
@@ -1080,69 +800,4 @@ impl Session {
         }
         Ok(false)
     }
-
-    fn plan_setting(
-        &mut self,
-        key: &str,
-        value: &str,
-        command: &str,
-        history: &mut history::ReplHistory,
-    ) -> exn::Result<MetaPlan, CliError> {
-        if value.is_empty() {
-            if let Some(current) = settings::format_setting(&self.settings, key) {
-                return Ok(MetaPlan::Print {
-                    command: command.to_owned(),
-                    text: format!("{current}\n"),
-                });
-            }
-            return Ok(MetaPlan::Updated {
-                command: command.to_owned(),
-                value: String::new(),
-                changed_cwd: false,
-            });
-        }
-        self.apply_setting(key, value, history)?;
-        Ok(MetaPlan::Updated {
-            command: command.to_owned(),
-            value: value.to_owned(),
-            changed_cwd: false,
-        })
-    }
-
-    fn apply_setting(
-        &mut self,
-        key: &str,
-        raw_value: &str,
-        history: &mut history::ReplHistory,
-    ) -> exn::Result<(), CliError> {
-        let color_ok = color_enabled(self.settings.ctx());
-        match settings::apply_setting(&mut self.settings, key, raw_value, color_ok)? {
-            settings::SettingMutation::Applied => {}
-            settings::SettingMutation::HistorySize(size) => {
-                history.set_max_len(size);
-            }
-            settings::SettingMutation::HistoryFile(path) => {
-                if self.history_path.as_ref() != Some(&path) {
-                    let mut next =
-                        history::ReplHistory::with_limit(self.settings.editor.history_size);
-                    history::load(&mut next, &path).map_err(|e| history::error("load", e))?;
-                    if let Some(old) = &self.history_path {
-                        history::save(history, old).map_err(|e| history::error("save", e))?;
-                    }
-                    *history = next;
-                    self.settings.editor.history_file = Some(path.clone());
-                    self.history_path = Some(path);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn toggle(value: &str, flag: &mut bool) -> exn::Result<Option<String>, CliError> {
-    if value.is_empty() {
-        return Ok(Some(format!("{}\n", if *flag { "on" } else { "off" })));
-    }
-    *flag = settings::parse_bool(value)?;
-    Ok(None)
 }

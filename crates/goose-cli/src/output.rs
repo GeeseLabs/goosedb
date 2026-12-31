@@ -86,7 +86,7 @@ pub struct RenderOptions {
     pub ascii: bool,
     /// Report statement errors as single-line JSON envelopes instead of human text.
     pub json_errors: bool,
-    pub(crate) max_rows: usize,
+    pub max_rows: usize,
     pub max_width: usize,
     pub max_col_width: Option<usize>,
     pub headers: bool,
@@ -96,7 +96,6 @@ pub struct RenderOptions {
     pub terminal: bool,
     pub color: bool,
     pub null_value: Option<String>,
-    pub table_pattern: Option<String>,
 }
 
 impl RenderOptions {
@@ -190,7 +189,6 @@ impl RenderOptions {
             terminal: false,
             color: true,
             null_value: None,
-            table_pattern: None,
         }
     }
 
@@ -270,68 +268,6 @@ fn validate_batch_widths(schema: &Schema, batches: &[RowVector]) -> io::Result<(
         ));
     }
     Ok(())
-}
-
-fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<RowVector> {
-    let Some((target_name, column)) = ["table_name", "view_name", "schema_name"]
-        .into_iter()
-        .find_map(|target| {
-            schema
-                .fields
-                .iter()
-                .position(|field| field.name == target)
-                .map(|idx| (target, idx))
-        })
-    else {
-        return batches.to_vec();
-    };
-    let qualifier_col = if pattern.contains('.') {
-        let qual_field = if target_name == "schema_name" {
-            "catalog_name"
-        } else {
-            "schema_name"
-        };
-        schema
-            .fields
-            .iter()
-            .position(|field| field.name == qual_field)
-    } else {
-        None
-    };
-    batches
-        .iter()
-        .map(|batch| {
-            let mut selected = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
-            for row in 0..batch.num_rows {
-                let matches = batch
-                    .selection
-                    .as_ref()
-                    .is_none_or(|mask| mask.is_selected(row))
-                    && match cell::cell(&batch.columns[column], row) {
-                        cell::Cell::Text(name) => {
-                            crate::repl::table_matches(name, pattern)
-                                || qualifier_col.is_some_and(|q_idx| {
-                                    matches!(
-                                        cell::cell(&batch.columns[q_idx], row),
-                                        cell::Cell::Text(qual)
-                                            if crate::repl::table_matches(
-                                                &format!("{qual}.{name}"),
-                                                pattern,
-                                            )
-                                    )
-                                })
-                        }
-                        _ => false,
-                    };
-                selected.push(matches);
-            }
-            batch
-                .clone()
-                .with_selection(goose_vector::SelectivityVector::from_bitmap(
-                    selected.freeze(),
-                ))
-        })
-        .collect()
 }
 
 /// Where a query ran, shown in human result footers and agent cost summaries.
@@ -480,14 +416,7 @@ pub fn render_sql_output(
         (&res.schema, res.batches.as_slice())
     };
     validate_batch_widths(schema, rows)?;
-    let filtered;
-    let batches = if let Some(pattern) = options.table_pattern.as_deref().filter(|p| !p.is_empty())
-    {
-        filtered = filter_tables(schema, rows, pattern);
-        filtered.as_slice()
-    } else {
-        rows
-    };
+    let batches = rows;
     let format = options.format;
     match format {
         OutputFormat::Table | OutputFormat::Markdown => {
@@ -541,22 +470,6 @@ pub fn render_sql_output(
             // Keep one complete JSON document per statement, including in scripts.
             writeln!(out, "{response}")?;
         }
-    }
-
-    if options.terminal
-        && options.table_pattern.as_deref() == Some("")
-        && res.total_rows == 0
-        && res
-            .schema
-            .fields
-            .first()
-            .is_some_and(|field| field.name == "table_name")
-    {
-        out.flush()?;
-        writeln!(
-            err,
-            "Hint: no tables in the default session; try 'SHOW TABLES FROM sample' or 'use sample.tpch'."
-        )?;
     }
 
     if let Some(sink) = res.sink_summary.as_ref().filter(|_| {

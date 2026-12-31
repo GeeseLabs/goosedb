@@ -35,26 +35,26 @@ use crate::tui::editor::display_width_up_to;
 use crate::tui::theme::Theme;
 use crate::tui::theme::truncate_ellipsis;
 
-/// Formats the context-aware interactive prompt prefix reflecting target and active catalog:
-/// - Embedded default: `" goose> "`
-/// - Embedded with non-default catalog/namespace: `" goose (lake)> "` / `" goose (lake.ns)> "`
-/// - Connected cluster/server: `" goose [host]> "` / `" goose [host:lake]> "`
+/// Formats the lightweight context-aware interactive prompt prefix:
+/// - Local default: `" local ❯ "`
+/// - Local with non-default catalog/namespace: `" local (lake) ❯ "` / `" local (lake.ns) ❯ "`
+/// - Connected remote Flock/coordinator: `" flock:<name> ❯ "` / `" flock:<name>:<cat> ❯ "`
 pub(crate) fn format_prompt(connection_label: &str) -> String {
     if let Some(rest) = connection_label.strip_prefix("remote:") {
         let (host, cat) = rest.split_once('/').unwrap_or((rest, "default"));
         if cat.is_empty() || cat == "default" {
-            return format!(" goose [{host}]> ");
+            return format!(" flock:{host} ❯ ");
         }
-        return format!(" goose [{host}:{cat}]> ");
+        return format!(" flock:{host}:{cat} ❯ ");
     }
     if let Some(rest) = connection_label.strip_prefix("local:") {
         let (_, cat) = rest.split_once('/').unwrap_or((rest, "default"));
         if cat.is_empty() || cat == "default" {
-            return " goose> ".to_owned();
+            return " local ❯ ".to_owned();
         }
-        return format!(" goose ({cat})> ");
+        return format!(" local ({cat}) ❯ ");
     }
-    " goose> ".to_owned()
+    " local ❯ ".to_owned()
 }
 
 /// Visual rendering context passed to [`SqlEditor::render_composer`].
@@ -185,7 +185,7 @@ impl SqlEditor {
             rendered.push(Line::from(spans));
         }
 
-        let para = Paragraph::new(rendered).style(Style::default().fg(theme.ink).bg(theme.recess));
+        let para = Paragraph::new(rendered).style(Style::default().fg(theme.ink).bg(theme.bg));
         frame.render_widget(para, area);
 
         let cursor_pos = if ctx.focused && self.cursor_row >= self.scroll_row {

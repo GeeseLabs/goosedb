@@ -136,6 +136,106 @@ impl LiveTelemetry {
         })
     }
 
+    /// Renders a single self-erasing inline progress line shown above the prompt while running:
+    /// spinner, elapsed time, compact bar, scan % / stage, live throughput / spill, and cancel
+    /// hint.
+    pub(crate) fn render_inline_line(&self, width: usize, theme: Theme) -> Line<'static> {
+        let clock = self.elapsed_clock();
+        let tick = (self.elapsed.as_millis() / 100) as usize;
+        let bar_w = if width >= 100 {
+            16
+        } else if width >= 72 {
+            12
+        } else {
+            8
+        };
+
+        let mut spans = vec![
+            Span::styled(
+                format!(" {} ", self.spinner()),
+                theme.fg_bold(theme.brand_orange),
+            ),
+            Span::styled(format!("{clock} "), theme.fg_bold(theme.ink)),
+        ];
+        let mut used_w = 3 + clock.len() + 1 + bar_w;
+        let cancel_hint = " · Ctrl+C to cancel";
+        let budget = width.saturating_sub(cancel_hint.width());
+
+        if let Some(p) = &self.snapshot {
+            if p.phase == "queued" {
+                spans.extend(pulsing_bar(bar_w, tick, theme));
+                let phase = if self.requested_workers == 0 {
+                    " queued…"
+                } else {
+                    " waiting for workers…"
+                };
+                let avail = budget.saturating_sub(used_w);
+                if avail > 0 {
+                    let text = truncate_ellipsis(phase, avail);
+                    used_w += text.width();
+                    spans.push(Span::styled(text, theme.fg(theme.warn)));
+                }
+            } else if let Some(total) = p.planned_scan_bytes.filter(|&n| n > 0)
+                && p.completed_scan_bytes < total
+            {
+                let ratio = (p.completed_scan_bytes as f64 / total as f64).clamp(0.0, 0.99);
+                let pct =
+                    ((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u32;
+                spans.extend(determinate_bar(bar_w, ratio, theme));
+                let pct_str = format!(" scan {pct:>2}%");
+                used_w += pct_str.len();
+                spans.push(Span::styled(pct_str, theme.fg_bold(theme.ink)));
+                if let Some(eta) = self.eta_label(ratio)
+                    && used_w + eta.len() < budget
+                {
+                    used_w += eta.len() + 1;
+                    spans.push(Span::styled(format!(" {eta}"), theme.muted_style()));
+                }
+                let stage = format!(" · {}", format_stage_splits(p));
+                if used_w + stage.width() <= budget {
+                    used_w += stage.width();
+                    spans.push(Span::styled(stage, theme.secondary_style()));
+                }
+            } else {
+                spans.extend(pulsing_bar(bar_w, tick, theme));
+                let stage = format!(" {}", format_stage_splits(p));
+                let avail = budget.saturating_sub(used_w);
+                if avail > 0 {
+                    let text = truncate_ellipsis(&stage, avail);
+                    used_w += text.width();
+                    spans.push(Span::styled(text, theme.secondary_style()));
+                }
+            }
+
+            if self.last_mb_s > 0.01 {
+                let seg = format!(" · {:.1} MB/s", self.last_mb_s);
+                if used_w + seg.width() <= budget {
+                    used_w += seg.width();
+                    spans.push(Span::styled(seg, theme.fg(theme.ok)));
+                }
+            }
+            if p.spilled_bytes > 0 {
+                let seg = format!(" · spill {}", crate::output::bytes(p.spilled_bytes));
+                if used_w + seg.width() <= budget {
+                    used_w += seg.width();
+                    spans.push(Span::styled(seg, theme.fg_bold(theme.warn)));
+                }
+            }
+        } else {
+            spans.extend(pulsing_bar(bar_w, tick, theme));
+            let text = " starting…";
+            if used_w + text.len() <= budget {
+                used_w += text.len();
+                spans.push(Span::styled(text, theme.muted_style()));
+            }
+        }
+
+        if used_w + cancel_hint.width() <= width {
+            spans.push(Span::styled(cancel_hint, theme.muted_style()));
+        }
+        Line::from(spans)
+    }
+
     /// Renders a compact 2-line instrument strip:
     /// - Line 1: spinner, elapsed time, determinate or pulsing progress bar, percentage/ETA,
     ///   stage/splits

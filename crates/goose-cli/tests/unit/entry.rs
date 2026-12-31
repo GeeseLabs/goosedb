@@ -304,41 +304,18 @@ fn all_subcommands_accept_both_version_flags() {
 }
 
 #[test]
-fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
-    let ctx = goose_ir::GlobalContext::isolated().build();
-    let control = goose_control::ControlPlane::new(Default::default());
-    let mut result =
-        api::output::QueryOutput::from(control.execute_sql("SHOW TABLES", None).unwrap());
-    assert_eq!(result.total_rows, 0);
-    for (terminal, pattern, expected) in [
-        (true, Some(""), true),
-        (false, Some(""), false),
-        (true, Some("missing"), false),
-        (true, None, false),
-    ] {
-        let mut mode = api::output::RenderOptions::new(&ctx, OutputFormat::Table);
-        mode.terminal = terminal;
-        mode.table_pattern = pattern.map(str::to_owned);
-        let mut err = Vec::new();
-        api::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(err).unwrap().contains("Hint: no tables"),
-            expected
-        );
-    }
-    result = api::output::QueryOutput::from(
-        control
-            .execute_sql("SHOW TABLES FROM sample.tpch", None)
-            .unwrap(),
-    );
-    let mut mode = api::output::RenderOptions::new(&ctx, OutputFormat::Table);
-    mode.terminal = true;
-    mode.table_pattern = Some(String::new());
-    let mut err = Vec::new();
-    api::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
-        .unwrap();
-    assert!(err.is_empty());
+fn top_level_config_subcommand_is_removed() {
+    assert!(api::cli::parse_cli_from(["goose", "config", "show"]).is_err());
+    assert!(api::cli::parse_cli_from(["goose", "config", "export"]).is_err());
+
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let top_level: Vec<&str> = root_cmd
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    assert!(!top_level.contains(&"export"), "{top_level:?}");
+    assert!(!top_level.contains(&"grant"), "{top_level:?}");
+    assert!(!top_level.contains(&"config"), "{top_level:?}");
 }
 
 #[test]

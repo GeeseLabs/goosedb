@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single declarative registry for REPL meta-commands and session settings.
+//! Single declarative registry for client-control REPL meta-commands.
 //!
-//! Help output, dispatch, tab-completion, and typo suggestions all read from [`COMMANDS`] and
-//! [`SETTINGS`] so they can never drift.
+//! Only client operations that SQL itself cannot express live here; removed SQL-duplicate
+//! dot-commands return a one-line pointer to the equivalent SQL statement.
 
 use std::fmt::Write as _;
 
@@ -25,28 +25,18 @@ use crate::error::CliError;
 /// Logical grouping shown in `.help`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandCategory {
-    Catalog,
-    Workspace,
-    Execution,
     Display,
+    Io,
     Session,
 }
 
 impl CommandCategory {
-    const ALL: [Self; 5] = [
-        Self::Catalog,
-        Self::Workspace,
-        Self::Execution,
-        Self::Display,
-        Self::Session,
-    ];
+    const ALL: [Self; 3] = [Self::Display, Self::Io, Self::Session];
 
     const fn heading(self) -> &'static str {
         match self {
-            Self::Catalog => "Catalog & Exploration",
-            Self::Workspace => "Workspace & Connection",
-            Self::Execution => "Execution & I/O",
             Self::Display => "Display",
+            Self::Io => "I/O & Scripts",
             Self::Session => "Session",
         }
     }
@@ -56,10 +46,7 @@ impl CommandCategory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgCompleter {
     None,
-    Catalog,
-    Table,
     Command,
-    Setting,
     Format,
     Path { allow_stdout: bool },
     Values(&'static [&'static str]),
@@ -68,33 +55,13 @@ pub enum ArgCompleter {
 /// Typed dispatch identifier for every canonical REPL meta-command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
-    Catalogs,
-    Schemas,
-    Use,
-    Tables,
-    Views,
-    Schema,
-    Describe,
-    Summarize,
-    Workspace,
-    Connect,
-    Read,
-    Output,
-    Once,
-    Cd,
-    Explain,
-    Perf,
     Mode,
     Expanded,
-    Headers,
-    Timer,
-    Echo,
-    MaxRows,
-    NullValue,
-    Set,
-    Settings,
-    Config,
-    History,
+    Output,
+    Once,
+    Read,
+    Connect,
+    Cd,
     Clear,
     Help,
     Quit,
@@ -143,135 +110,58 @@ const fn cmd(
     }
 }
 
-const ON_OFF: &[&str] = &["on", "off"];
 const EXPANDED_CHOICES: &[&str] = &["off", "on", "auto"];
 
-/// Single source of truth for all REPL meta-commands.
+/// Single source of truth for all client-control REPL meta-commands.
 pub const COMMANDS: &[CommandSpec] = &[
-    // Catalog & exploration
+    // Display
     cmd(
-        CommandId::Catalogs,
-        ".catalogs",
-        &[".databases", "\\l"],
-        CommandCategory::Catalog,
-        ".catalogs",
-        "List active catalogs (aliases `.databases`, \\l)",
-        ArgCompleter::None,
+        CommandId::Mode,
+        ".mode",
+        &[".format"],
+        CommandCategory::Display,
+        ".mode [format]",
+        "Set or show output format (table, markdown, csv, tsv, json, jsonl)",
+        ArgCompleter::Format,
     ),
     cmd(
-        CommandId::Schemas,
-        ".schemas",
-        &["\\dn"],
-        CommandCategory::Catalog,
-        ".schemas [pattern]",
-        "List schemas, optionally filtered without regard to case",
-        ArgCompleter::Catalog,
+        CommandId::Expanded,
+        ".expanded",
+        &["\\x"],
+        CommandCategory::Display,
+        ".expanded [off|on|auto]",
+        "Set or show expanded single-row cards (\\x toggles, \\G one-shot)",
+        ArgCompleter::Values(EXPANDED_CHOICES),
     ),
-    cmd(
-        CommandId::Use,
-        ".use",
-        &[],
-        CommandCategory::Catalog,
-        ".use <catalog[.ns]>",
-        "Switch active catalog or namespace (SQL `USE`)",
-        ArgCompleter::Catalog,
-    )
-    .required(),
-    cmd(
-        CommandId::Tables,
-        ".tables",
-        &["\\dt"],
-        CommandCategory::Catalog,
-        ".tables [pattern]",
-        "List tables, optionally filtered without regard to case",
-        ArgCompleter::Table,
-    ),
-    cmd(
-        CommandId::Views,
-        ".views",
-        &["\\dv"],
-        CommandCategory::Catalog,
-        ".views [pattern]",
-        "List views, optionally filtered without regard to case",
-        ArgCompleter::Table,
-    ),
-    cmd(
-        CommandId::Schema,
-        ".schema",
-        &["\\d"],
-        CommandCategory::Catalog,
-        ".schema [table]",
-        "Show the schema of a table or list tables",
-        ArgCompleter::Table,
-    ),
-    cmd(
-        CommandId::Describe,
-        ".describe",
-        &[],
-        CommandCategory::Catalog,
-        ".describe <target>",
-        "Describe a table or file",
-        ArgCompleter::Table,
-    )
-    .required(),
-    cmd(
-        CommandId::Summarize,
-        ".summarize",
-        &[],
-        CommandCategory::Catalog,
-        ".summarize <target>",
-        "Summarize column statistics for a table",
-        ArgCompleter::Table,
-    )
-    .required(),
-    // Workspace & target
-    cmd(
-        CommandId::Workspace,
-        ".workspace",
-        &[],
-        CommandCategory::Workspace,
-        ".workspace [show|init [path]|load <file>|save [path]|reset]",
-        "Inspect, load, save, or reset the workspace",
-        ArgCompleter::Values(&["show", "init", "load", "save", "reset"]),
-    ),
-    cmd(
-        CommandId::Connect,
-        ".connect",
-        &["\\c"],
-        CommandCategory::Workspace,
-        ".connect [target|local] [--token <token>|--token-file <path>]",
-        "Open a local database or connect to an HTTP coordinator",
-        ArgCompleter::Values(&["local"]),
-    ),
-    // Execution & I/O
-    cmd(
-        CommandId::Read,
-        ".read",
-        &["\\i"],
-        CommandCategory::Execution,
-        ".read <path>",
-        "Execute a SQL script file",
-        ArgCompleter::Path {
-            allow_stdout: false,
-        },
-    )
-    .required(),
+    // I/O & scripts
     cmd(
         CommandId::Output,
         ".output",
         &[],
-        CommandCategory::Execution,
+        CommandCategory::Io,
         ".output [path|stdout]",
-        "Set or show the result destination",
+        "Write query results to a file or back to stdout",
         ArgCompleter::Path { allow_stdout: true },
     ),
     cmd(
         CommandId::Once,
         ".once",
         &[],
-        CommandCategory::Execution,
+        CommandCategory::Io,
         ".once <path>",
-        "Write the next statement result to a file",
+        "Write the next query result to a file",
+        ArgCompleter::Path {
+            allow_stdout: false,
+        },
+    )
+    .required(),
+    cmd(
+        CommandId::Read,
+        ".read",
+        &["\\i"],
+        CommandCategory::Io,
+        ".read <path>",
+        "Execute a SQL script file",
         ArgCompleter::Path {
             allow_stdout: false,
         },
@@ -281,131 +171,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandId::Cd,
         ".cd",
         &[],
-        CommandCategory::Execution,
+        CommandCategory::Io,
         ".cd [path]",
         "Change the working directory",
         ArgCompleter::Path {
             allow_stdout: false,
         },
     ),
+    // Session
     cmd(
-        CommandId::Explain,
-        ".explain",
-        &[],
-        CommandCategory::Execution,
-        ".explain [on|off]",
-        "Toggle query plan display",
-        ArgCompleter::Values(ON_OFF),
-    ),
-    cmd(
-        CommandId::Perf,
-        ".perf",
-        &[],
-        CommandCategory::Execution,
-        ".perf [on|off|export [--no-sql] <file>]",
-        "Toggle or export operator performance profiles",
-        ArgCompleter::Values(&["on", "off", "export"]),
-    ),
-    // Display quick-toggles (delegating to ReplSettings)
-    cmd(
-        CommandId::Mode,
-        ".format",
-        &[".mode"],
-        CommandCategory::Display,
-        ".format [format]",
-        "Set or show the output format (`.set format`, alias `.mode`)",
-        ArgCompleter::Format,
-    ),
-    cmd(
-        CommandId::Expanded,
-        ".expanded",
-        &["\\x"],
-        CommandCategory::Display,
-        ".expanded [off|on|auto]",
-        "Set or show expanded single-row card display (\\x toggles, \\G one-shot)",
-        ArgCompleter::Values(EXPANDED_CHOICES),
-    ),
-    cmd(
-        CommandId::Headers,
-        ".headers",
-        &[],
-        CommandCategory::Display,
-        ".headers [on|off]",
-        "Show or hide column headers (`.set headers`)",
-        ArgCompleter::Values(ON_OFF),
-    ),
-    cmd(
-        CommandId::Timer,
-        ".timing",
-        &[".timer", "\\timing"],
-        CommandCategory::Display,
-        ".timing [on|off]",
-        "Show or hide statement timing (`.set timing`, alias `.timer`)",
-        ArgCompleter::Values(ON_OFF),
-    ),
-    cmd(
-        CommandId::Echo,
-        ".echo",
-        &[],
-        CommandCategory::Display,
-        ".echo [on|off]",
-        "Echo SQL statements before executing them (`.set echo`)",
-        ArgCompleter::Values(ON_OFF),
-    ),
-    cmd(
-        CommandId::MaxRows,
-        ".maxrows",
-        &[],
-        CommandCategory::Display,
-        ".maxrows [n|off]",
-        "Set or show the row limit for human-readable output (`.set max_rows`)",
-        ArgCompleter::Values(&["off", "unlimited"]),
-    ),
-    cmd(
-        CommandId::NullValue,
-        ".nullvalue",
-        &[],
-        CommandCategory::Display,
-        ".nullvalue [str|default]",
-        "Set or show the display text for NULL (`.set null_value`)",
-        ArgCompleter::Values(&["default"]),
-    ),
-    // Session control
-    cmd(
-        CommandId::Set,
-        ".set",
-        &[],
+        CommandId::Connect,
+        ".connect",
+        &["\\c"],
         CommandCategory::Session,
-        ".set [key [value]]",
-        "Show or change a REPL setting for this session",
-        ArgCompleter::Setting,
-    ),
-    cmd(
-        CommandId::Settings,
-        ".settings",
-        &[],
-        CommandCategory::Session,
-        ".settings [key]",
-        "Show current REPL and workspace settings",
-        ArgCompleter::Setting,
-    ),
-    cmd(
-        CommandId::Config,
-        ".config",
-        &[],
-        CommandCategory::Session,
-        ".config [show|export [--format toml|json] [path]]",
-        "Show or export effective session configuration as redacted TOML/JSON",
-        ArgCompleter::Values(&["show", "export"]),
-    ),
-    cmd(
-        CommandId::History,
-        ".history",
-        &[],
-        CommandCategory::Session,
-        ".history [n|clear]",
-        "Show recent entries or clear history",
-        ArgCompleter::Values(&["clear"]),
+        ".connect [target|local] [--token <token>|--token-file <path>]",
+        "Open a local database or connect to an HTTP coordinator / named connection",
+        ArgCompleter::Values(&["local"]),
     ),
     cmd(
         CommandId::Clear,
@@ -436,96 +217,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-/// Declarative specification for one unified `.set` / `.settings` key.
-#[derive(Clone, Copy, Debug)]
-pub struct SettingSpec {
-    pub key: &'static str,
-    pub summary: &'static str,
-    pub value_choices: &'static [&'static str],
-}
-
-const fn setting(
-    key: &'static str,
-    summary: &'static str,
-    value_choices: &'static [&'static str],
-) -> SettingSpec {
-    SettingSpec {
-        key,
-        summary,
-        value_choices,
-    }
-}
-
-/// Single source of truth for all unified REPL settings.
-pub const SETTINGS: &[SettingSpec] = &[
-    setting(
-        "format",
-        "Output format (table, markdown, csv, tsv, json, jsonl)",
-        &[],
-    ),
-    setting(
-        "ascii",
-        "Use plain ASCII borders instead of Unicode box borders for table output",
-        ON_OFF,
-    ),
-    setting(
-        "expanded",
-        "Expanded single-row card display",
-        EXPANDED_CHOICES,
-    ),
-    setting(
-        "max_rows",
-        "Maximum rows shown in human-readable output",
-        &["off", "unlimited", "40"],
-    ),
-    setting("max_width", "Maximum display width in columns", &["auto"]),
-    setting(
-        "max_col_width",
-        "Maximum display width per column",
-        &["auto", "off"],
-    ),
-    setting(
-        "null_value",
-        "Display string rendered for NULL values",
-        &["default"],
-    ),
-    setting("headers", "Show or hide column headers", ON_OFF),
-    setting("show_types", "Show or hide column type subtitles", ON_OFF),
-    setting(
-        "float_digits",
-        "Decimal precision for floating-point values (auto or 0..=15)",
-        &["auto"],
-    ),
-    setting("timing", "Print elapsed time after each statement", ON_OFF),
-    setting("echo", "Echo SQL statements before executing them", ON_OFF),
-    setting("color", "Enable or disable colored terminal output", ON_OFF),
-    setting(
-        "edit_mode",
-        "Keybinding mode for the prompt editor",
-        &["emacs", "vi"],
-    ),
-    setting(
-        "completion",
-        "Tab-completion cycling behavior",
-        &["list", "circular"],
-    ),
-    setting(
-        "history_hints",
-        "Show inline ghost hints from command history",
-        ON_OFF,
-    ),
-    setting(
-        "history_size",
-        "Maximum number of history entries retained",
-        &[],
-    ),
-    setting(
-        "history_file",
-        "Path to persistent history file (interactive terminal)",
-        &[],
-    ),
-];
-
 /// Looks up a command by canonical name or any registered alias (case-insensitive).
 pub fn lookup_command(token: &str) -> Option<&'static CommandSpec> {
     let trimmed = token.trim();
@@ -541,25 +232,31 @@ pub fn lookup_command(token: &str) -> Option<&'static CommandSpec> {
     })
 }
 
-/// Looks up a setting spec by key (case-insensitive).
-pub fn lookup_setting(key: &str) -> Option<&'static SettingSpec> {
-    let trimmed = key.trim();
-    SETTINGS
-        .iter()
-        .find(|spec| spec.key.eq_ignore_ascii_case(trimmed))
-}
-
-/// Returns completion options for a setting key.
-pub(crate) fn setting_value_choices(key: &str) -> &'static [&'static str] {
-    if key.eq_ignore_ascii_case("format") {
-        return OutputFormat::names();
+/// Returns a one-line SQL or CLI hint when `token` matches a removed legacy dot-command.
+pub fn removed_command_hint(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        ".catalogs" | ".databases" | "\\l" => Some("use SQL: SHOW CATALOGS;"),
+        ".schemas" | "\\dn" => Some("use SQL: SHOW SCHEMAS;"),
+        ".use" => Some("use SQL: USE <catalog[.schema]>;"),
+        ".tables" | "\\dt" => Some("use SQL: SHOW TABLES;"),
+        ".views" | "\\dv" => Some("use SQL: SHOW VIEWS;"),
+        ".schema" | "\\d" => Some("use SQL: DESCRIBE <table>; (or SHOW TABLES;)"),
+        ".describe" => Some("use SQL: DESCRIBE <table>;"),
+        ".summarize" => Some("use SQL: SUMMARIZE <table>;"),
+        ".set" => Some("use SQL: SET <key> = <value>; (or .mode / .expanded for display)"),
+        ".settings" => Some("use SQL: SHOW SETTINGS;"),
+        ".explain" => Some("use SQL: EXPLAIN <query>;"),
+        ".perf" => Some("use SQL: EXPLAIN ANALYZE <query>; (or pass --perf / --perf-out)"),
+        ".workspace" => Some("use CLI: goose workspace {init,check} or SQL: ATTACH / DETACH / USE"),
+        ".config" => Some("edit ~/.config/goose/goose.toml directly"),
+        ".headers" => Some("pass --header or --no-header on the command line"),
+        ".timing" | ".timer" | "\\timing" => Some("pass --timing on the command line"),
+        ".echo" => Some("run SQL scripts with `goose -f <file>`"),
+        ".maxrows" => Some("use SQL: LIMIT <n>; (or pass --max-rows)"),
+        ".nullvalue" => Some("configure [client].null_value in goose.toml"),
+        ".history" => Some("use Ctrl+R to search history or Up/Down in the REPL"),
+        _ => None,
     }
-    lookup_setting(key).map_or(&[], |spec| spec.value_choices)
-}
-
-/// Returns true when `key` has predefined completion choices.
-pub(crate) fn setting_has_choices(key: &str) -> bool {
-    !setting_value_choices(key).is_empty()
 }
 
 /// Resolves `command` (canonical or alias) to its canonical name, or returns the original token.
@@ -629,8 +326,11 @@ pub fn suggest_command(input: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
-/// Formats an "Unknown command" error with a typo suggestion when one is close.
+/// Formats an error for an unrecognized or removed command with a direct hint when available.
 pub(crate) fn unknown_command_error(command: &str) -> CliError {
+    if let Some(hint) = removed_command_hint(command) {
+        return CliError::invalid_arg(format!("Command '{command}' was removed — {hint}"));
+    }
     match suggest_command(command) {
         Some(suggestion) => CliError::invalid_arg(format!(
             "Unknown command '{command}'. Did you mean '{suggestion}'?"
@@ -663,9 +363,6 @@ pub fn help(topic: &str) -> exn::Result<String, CliError> {
         if spec.id == CommandId::Mode {
             writeln!(out, "  Formats: {}", OutputFormat::names().join(", "))
                 .expect("write to String");
-        } else if spec.id == CommandId::Set {
-            let keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
-            writeln!(out, "  Keys: {}", keys.join(", ")).expect("write to String");
         }
         return Ok(out);
     }
@@ -690,8 +387,10 @@ pub fn help(topic: &str) -> exn::Result<String, CliError> {
     writeln!(text, "\nShortcuts\n  {}", slash_aliases.join("   ")).expect("write to String");
     writeln!(
         text,
-        "\n.help <command> shows detailed usage for any command or shortcut.\n\
-         ? <question> runs GOOSE_AI_CMD with schema-only JSON and loads SQL into the prompt (never auto-executes)."
+        "\nSQL Introspection (single-line runs on Enter without `;`)\n\
+         \x20 SHOW CATALOGS;  SHOW SCHEMAS;  SHOW TABLES;  SHOW VIEWS;  SHOW SETTINGS;\n\
+         \x20 DESCRIBE <table>;  SUMMARIZE <table>;  USE <catalog[.schema]>;  SET <key> = <value>;\n\
+         \n.help <command> shows detailed usage for any command or shortcut."
     )
     .expect("write to String");
     text.push_str(concat!(

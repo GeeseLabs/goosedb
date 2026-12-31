@@ -175,7 +175,7 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
 }
 
 #[test]
-fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
+fn local_workspace_use_switches_catalogs_and_queries_startup_fixture() {
     let home = CliFixture::new();
     let startup = home.0.join("startup.toml");
     std::fs::write(
@@ -195,10 +195,10 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
             "--format",
             "jsonl",
         ],
-        "use main;\n.workspace reset\n.workspace show\nSELECT count(*) AS n FROM nation;\n",
+        "use main;\nSHOW CATALOGS;\nuse fixture;\nSELECT count(*) AS n FROM nation;\n",
     );
-    assert!(output.contains("[catalogs.main]"), "{output}");
-    assert!(output.contains("[catalogs.fixture]"), "{output}");
+    assert!(output.contains("\"catalog_name\":\"main\""), "{output}");
+    assert!(output.contains("\"catalog_name\":\"fixture\""), "{output}");
     assert!(output.contains(r#"{"n":25}"#), "{output}");
 }
 
@@ -226,7 +226,7 @@ fn root_command_runs_samples_with_an_empty_workspace() {
 }
 
 #[test]
-fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
+fn repl_sql_introspection_and_removed_catalog_dot_command_hints() {
     let home = CliFixture::new();
     let db = home.0.join("test_catalog");
     std::fs::create_dir(&db).unwrap();
@@ -245,82 +245,65 @@ fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
         "{}",
         String::from_utf8_lossy(&setup.stderr)
     );
-    let list = pipe(command(&home.0), &["-d", db], ".tables;\n\\q;\n");
+    let list = pipe(command(&home.0), &["-d", db], "SHOW TABLES;\n\\q;\n");
     assert!(list.contains("turtles") && list.contains("dogs"), "{list}");
-    let filtered = pipe(
-        command(&home.0),
-        &["-d", db, "--format", "jsonl"],
-        "\\dt TURT%;\nexit;\n",
-    );
-    assert!(
-        filtered.contains("turtles") && !filtered.contains("dogs"),
-        "{filtered}"
-    );
     let details = pipe(
         command(&home.0),
         &["-d", db, "--format", "jsonl"],
-        ".schema main.turtles;\n\\d main.turtles;\n.describe main.turtles;\n.summarize main.turtles;\n\\l;\nquit;\n",
+        "DESCRIBE main.turtles;\nSUMMARIZE main.turtles;\nSHOW CATALOGS;\nquit;\n",
     );
     assert_eq!(
         details.matches("\"column_name\":\"age\"").count(),
-        4,
+        2,
         "{details}"
     );
     assert!(details.contains("\"catalog_name\":\"main\""), "{details}");
+
+    for (removed, expected_sql) in [
+        (".tables\n", "use SQL: SHOW TABLES;"),
+        ("\\dt\n", "use SQL: SHOW TABLES;"),
+        (".summarize main.turtles\n", "use SQL: SUMMARIZE <table>;"),
+        (".describe main.turtles\n", "use SQL: DESCRIBE <table>;"),
+        ("\\l\n", "use SQL: SHOW CATALOGS;"),
+    ] {
+        let out = run_piped_script(command(&home.0), removed.as_bytes());
+        assert!(!out.status.success(), "{removed}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expected_sql), "{removed}: {err}");
+    }
 }
 
 #[test]
-fn local_and_remote_repls_share_settings_and_output_destinations() {
+fn local_and_remote_repls_share_client_commands_and_output_destinations() {
     let home = CliFixture::new();
     std::fs::write(home.0.join("it's a file.sql"), "SELECT 22 AS from_file;").unwrap();
     std::fs::create_dir(home.0.join("warehouse")).unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &["-d", "warehouse"]);
     let input = concat!(
-        ".mode;\n.maxrows;\n.set max_width;\n.nullvalue;\n.headers;\n.timer;\n",
-        ".perf;\n.explain;\n.set echo;\n.output;\n",
-        ".mode tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
+        ".mode;\n.expanded;\n.output;\n",
+        ".mode tsv;\n",
         "SET max_recursion_depth = 20000;\nRESET max_recursion_depth;\n",
         ".output results.tsv;\nSELECT NULL AS n, 11 AS v;\n",
-        ".once 'once file.tsv';\n.set echo on;\n\\i 'it''s a file.sql';\n.set echo off;\n",
+        ".once 'once file.tsv';\n\\i 'it''s a file.sql';\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
-        ".output stdout;\n\\timing on;\nSELECT 66 AS answer;\n\\timing off;\n",
-        ".headers on;\n.mode table;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
-        "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.perf off;\n.perf on;\nSELECT 88;\n\\q;\n"
+        ".output stdout;\nSELECT 66 AS answer;\n",
+        ".mode table;\nSELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n\\q;\n"
     );
     for args in [
-        &["--format", "table"][..],
-        &["--format", "table", "--connect", &endpoint][..],
+        &["--format", "table", "--no-header"][..],
+        &["--format", "table", "--no-header", "--connect", &endpoint][..],
     ] {
         let result = pipe(command(&home.0), args, input);
-        let report = home.0.join("last profile.html");
-        let html = std::fs::read_to_string(&report).unwrap();
-        let (_, data) = html
-            .split_once("<script id=\"goose-profile\" type=\"application/json\">")
-            .unwrap();
-        let profile: serde_json::Value =
-            serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
-        assert!(profile["sql"].is_null());
-        assert!(profile["profile"].to_string().contains("Agg"));
-        std::fs::remove_file(report).unwrap();
-        assert!(
-            result.starts_with(
-                "table\n0\nmax_width = auto\nNULL\non\noff\noff\noff\necho = off\nstdout\n"
-            ),
-            "{result}"
-        );
-        assert!(result.contains("66\n"));
-        assert!(!result.contains("Time: "));
-        assert!(
-            result.contains("+---") && result.contains("value") && result.contains("77"),
-            "{result}"
-        );
+        assert!(result.starts_with("table\noff\nstdout\n"), "{result}");
+        assert!(result.contains("66\n"), "{result}");
+        assert!(result.contains("+---") && result.contains("77"), "{result}");
         assert_eq!(
             std::fs::read_to_string(home.0.join("results.tsv")).unwrap(),
-            "empty\t11\n33\n44\n55\n"
+            "\t11\n33\n44\n55\n"
         );
         assert_eq!(
             std::fs::read_to_string(home.0.join("once file.tsv")).unwrap(),
-            "SELECT 22 AS from_file\n22\n"
+            "22\n"
         );
     }
 }
@@ -395,14 +378,10 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "# edited\n");
     let output = pipe(
         command(&home.0),
-        &["--format", "jsonl"],
-        ".workspace init 'example workspace.toml'\n.workspace load 'example workspace.toml'\nuse sample.tpch; SELECT count(*) AS countries FROM nation;\n",
+        &["-w", "starter.toml", "--format", "jsonl"],
+        "use sample.tpch; SELECT count(*) AS countries FROM nation;\n",
     );
     assert!(output.contains(r#"{"countries":25}"#), "{output}");
-    assert_eq!(
-        std::fs::read_to_string(home.0.join("example workspace.toml")).unwrap(),
-        starter
-    );
     let removed = command(&home.0)
         .args(["serve", "--state-dir", "."])
         .output()
@@ -471,7 +450,7 @@ try:
     start = len(data)
     os.write(fd, "SELECT '北京市' AS city UNION ALL SELECT 'London';\r".encode())
     wait_for(fd, b"2 rows", data, start, plain=True)
-    wait_for(fd, b"^S export", data, start, plain=True)
+    wait_for(fd, b"^O inspect", data, start, plain=True)
     screen = decode_utf8_prefix(strip_ansi(bytes(data[start:])))
     city = re.search(r"│ 北京市( +)│", screen)
     assert city and f"│ London{city[1]}│" in screen, screen
@@ -986,7 +965,7 @@ fn workspace_tools_check_and_report_declared_settings() {
 }
 
 #[test]
-fn temporary_settings_restore_the_loaded_value() {
+fn sql_use_switches_active_workspace_catalog_and_show_settings_reports_engine_settings() {
     let home = CliFixture::new();
     std::fs::write(
         home.0.join("Goosefile"),
@@ -995,11 +974,12 @@ fn temporary_settings_restore_the_loaded_value() {
     .unwrap();
     let result = pipe(
         command(&home.0),
-        &[],
-        ".settings catalog\nuse second;\n.settings catalog\n.workspace reset\n.settings catalog\n",
+        &["--format", "jsonl"],
+        "SELECT count(*) AS n FROM nation;\nuse second;\nSELECT count(*) > 0 AS ok FROM trades;\nSHOW SETTINGS;\n",
     );
-    assert_eq!(result.matches("catalog = \"first\"").count(), 2, "{result}");
-    assert!(result.contains("catalog = \"second\""), "{result}");
+    assert!(result.contains(r#"{"n":25}"#), "{result}");
+    assert!(result.contains(r#"{"ok":true}"#), "{result}");
+    assert!(result.contains("max_recursion_depth"), "{result}");
 }
 
 #[test]
@@ -1008,13 +988,9 @@ fn piped_workspace_declaration_and_query_share_a_line() {
     let output = pipe(
         command(&home.0),
         &["--no-workspace", "--format", "jsonl"],
-        "use sample.tpch; SELECT count(*) AS n FROM nation;\n.SETTINGS stage_execution_mode\n",
+        "use sample.tpch; SELECT count(*) AS n FROM nation;\n",
     );
     assert!(output.lines().any(|line| line == r#"{"n":25}"#), "{output}");
-    assert!(
-        output.contains("stage_execution_mode = auto (engine default)"),
-        "{output}"
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1179,35 +1155,17 @@ fn workspace_plan_and_save_preserve_sources_and_reject_embedded_credentials() {
 }
 
 #[test]
-fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
+fn workspace_session_attach_and_view_work_in_one_session() {
     let home = CliFixture::new();
     std::fs::create_dir(home.0.join("my data")).unwrap();
     std::fs::write(home.0.join("my data/sales.csv"), "id\n1\n2\n").unwrap();
-    let commands = "ATTACH 'my data' AS lake; USE lake; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
+    let commands = "ATTACH 'my data' AS lake; USE lake; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales; SELECT * FROM totals;";
     let out = pipe(
         command(&home.0),
         &["--no-workspace", "--format", "jsonl"],
-        &format!("{commands}\n.workspace save\n"),
+        &format!("{commands}\n"),
     );
-    assert!(out.contains("Saved"), "{out}");
-    let content = std::fs::read_to_string(home.0.join("Goosefile.toml")).unwrap();
-    assert!(
-        content.contains("lake") && content.contains("totals"),
-        "{content}"
-    );
-    let result = command(&home.0)
-        .args([
-            "-w",
-            "Goosefile.toml",
-            "--format",
-            "jsonl",
-            "-c",
-            "SELECT * FROM totals",
-        ])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), r#"{"n":2}"#);
+    assert_eq!(out.trim(), r#"{"n":2}"#);
 }
 
 #[test]
@@ -1323,39 +1281,35 @@ fn headerless_script_generation_via_dot_header_and_no_header_flag() {
         );
     }
 
-    // Piped REPL input supports `.headers off`.
-    let piped = pipe(
-        command(&home.0),
-        &["--format", "tsv"],
-        &format!(".headers off\n{sql}"),
-    );
+    // Implicit non-TTY piped stdout defaults to headerless TSV.
+    let piped = pipe(command(&home.0), &[], sql);
     assert_eq!(piped, expected);
 }
 
 #[test]
-fn repl_expanded_cards_backslash_g_and_render_settings_work() {
+fn repl_expanded_cards_backslash_g_and_client_config_render_settings_work() {
     let home = CliFixture::new();
+    let cfg = home.0.join("render.toml");
+    std::fs::write(
+        &cfg,
+        "[client]\nfloat_digits = 2\nshow_types = false\nmax_col_width = 10\n",
+    )
+    .unwrap();
     let input = concat!(
         "SELECT 1 AS id, PARSE_JSON('{\"k\":42}') AS payload\\G\n",
         "\\x on\n",
         "SELECT 2 AS id, CAST(3.14159 AS DOUBLE) AS pi;\n",
         "\\x off\n",
-        ".set float_digits 2\n",
-        ".set show_types off\n",
-        ".set max_col_width 10\n",
-        ".nullvalue '-'\n",
-        ".nullvalue default\n",
-        ".set\n",
         "SELECT CAST(3.14159 AS DOUBLE) AS pi, NULL::INT AS empty_col;\n",
         "\\q\n",
     );
-    let out = pipe(command(&home.0), &["--format", "table"], input);
+    let out = pipe(
+        command(&home.0),
+        &["--config", cfg.to_str().unwrap(), "--format", "table"],
+        input,
+    );
     assert!(out.contains("──[ Row 1 ]"), "{out}");
     assert!(out.contains("  \"k\": 42"), "{out}");
-    assert!(out.contains("float_digits = 2"), "{out}");
-    assert!(out.contains("show_types = off"), "{out}");
-    assert!(out.contains("max_col_width = 10"), "{out}");
-    assert!(out.contains("null_value = NULL"), "{out}");
     assert!(out.contains("| 3.14 |      NULL |"), "{out}");
 }
 
@@ -1397,13 +1351,12 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
         .unwrap();
     let typo_out = typo.wait_with_output().unwrap();
     let typo_err = String::from_utf8_lossy(&typo_out.stderr);
-    assert!(typo_err.contains("Did you mean '.format'?"), "{typo_err}");
+    assert!(typo_err.contains("Did you mean '.mode'?"), "{typo_err}");
 
-    // 3. REPL `.set` reports expanded/ascii and omits removed pager; `goose config` is removed.
-    let repl_set = pipe(command(&home.0), &[], ".set\n.q\n");
-    assert!(repl_set.contains("expanded ="), "{repl_set}");
-    assert!(repl_set.contains("ascii ="), "{repl_set}");
-    assert!(!repl_set.contains("pager"), "{repl_set}");
+    // 3. Removed `.set` points to SQL `SET`; `goose config` is removed.
+    let removed_set = run_piped_script(command(&home.0), b".set\n.q\n");
+    assert!(!removed_set.status.success());
+    assert!(String::from_utf8_lossy(&removed_set.stderr).contains("use SQL: SET <key> = <value>;"));
     let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();
     assert!(!cfg_show.status.success());
 

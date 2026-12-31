@@ -18,63 +18,6 @@ use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
 #[test]
-fn dot_commands_match_without_regard_to_case() {
-    let posture = WorkspacePosture::TrustedHost;
-    let current = parse_text(
-        "[defaults]\ncatalog = \"demo\"\nread_only = true\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\n",
-        posture.clone(),
-    )
-    .unwrap();
-    let host = goose_ir::GlobalContext::isolated().build();
-    let baseline = WorkspaceSpec::default();
-    let run = |command: &str| {
-        let mut layers = SessionSettings::default();
-        let mut out = Vec::new();
-        let mut applied = false;
-        let handled = edit(
-            &host,
-            command,
-            WorkspaceEditState {
-                current: &current,
-                baseline: &baseline,
-                layers: &mut layers,
-                posture: posture.clone(),
-            },
-            &mut out,
-            |_| {
-                applied = true;
-                Ok(())
-            },
-        );
-        handled.map(|handled| (handled, String::from_utf8(out).unwrap(), applied))
-    };
-    for command in [".SETTINGS", ".Settings catalog", ".settings;"] {
-        let (handled, out, applied) = run(command).unwrap();
-        assert!(handled && !applied, "{command}");
-        assert!(out.contains("catalog = \"demo\""), "{command}: {out}");
-    }
-    for command in [".WORKSPACE", ".Workspace SHOW", ".workspace show;"] {
-        let (handled, out, applied) = run(command).unwrap();
-        assert!(handled && !applied, "{command}");
-        assert!(out.contains("catalog = \"demo\""), "{command}: {out}");
-    }
-    let (handled, out, applied) = run(".workspace RESET").unwrap();
-    assert!(handled && applied && out.is_empty());
-    for command in [
-        ".workspace load",
-        ".workspace reset now",
-        ".workspace show all",
-    ] {
-        let error = run(command).unwrap_err();
-        assert!(
-            error.message.starts_with("Expected .workspace"),
-            "{command}"
-        );
-    }
-    assert!(!run(".settingsx").unwrap().0);
-}
-
-#[test]
 fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {
     let host = goose_ir::GlobalContext::isolated()
         .env("GOOSE_WORKSPACE_AUTH_FILE", "/etc/goose/bootstrap.goose")
@@ -204,8 +147,6 @@ fn writable_default_routes_create_view_to_sql() {
             "CREATE VIEW v AS SELECT 1 AS i",
             WorkspaceEditState {
                 current: &current,
-                baseline: &current,
-                layers: &mut SessionSettings::default(),
                 posture: posture.clone(),
             },
             &mut Vec::new(),
@@ -226,8 +167,6 @@ fn writable_default_routes_create_view_to_sql() {
             "CREATE VIEW v AS SELECT 1 AS i",
             WorkspaceEditState {
                 current: &directory,
-                baseline: &directory,
-                layers: &mut SessionSettings::default(),
                 posture,
             },
             &mut Vec::new(),
@@ -253,8 +192,6 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
         },
     );
     let host = goose_ir::GlobalContext::isolated().build();
-    let baseline = WorkspaceSpec::default();
-    let mut layers = SessionSettings::default();
     let mut out = Vec::new();
     let mut saved = None;
     let handled = edit(
@@ -262,8 +199,6 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
         "DROP VIEW IF EXISTS existing",
         WorkspaceEditState {
             current: &current,
-            baseline: &baseline,
-            layers: &mut layers,
             posture: posture.clone(),
         },
         &mut out,
@@ -282,8 +217,6 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
         "DROP VIEW IF EXISTS nonexistent_v",
         WorkspaceEditState {
             current: &current,
-            baseline: &baseline,
-            layers: &mut layers,
             posture,
         },
         &mut out,

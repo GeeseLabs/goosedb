@@ -24,6 +24,7 @@ use std::ops::Range;
 use crate::repl::registry;
 
 /// Parsed statement boundary returned by [`split_statements`].
+#[cfg(feature = "test-utils")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementSlice {
     pub range: Range<usize>,
@@ -76,103 +77,110 @@ impl<'a> SqlScanner<'a> {
     /// Advances until the next top-level `;` or `\G` terminator, or EOF.
     pub(crate) fn next_terminator(&mut self) -> Option<ScanEvent> {
         while self.pos < self.bytes.len() {
-            let i = self.pos;
-            match self.state {
-                ScanState::Normal => match self.bytes[i] {
-                    quote @ (b'\'' | b'"' | b'`') => {
-                        self.state = ScanState::Quoted(quote);
+            if let Some(ev) = self.step_one() {
+                return Some(ev);
+            }
+        }
+        None
+    }
+
+    fn step_one(&mut self) -> Option<ScanEvent> {
+        let i = self.pos;
+        match self.state {
+            ScanState::Normal => match self.bytes[i] {
+                quote @ (b'\'' | b'"' | b'`') => {
+                    self.state = ScanState::Quoted(quote);
+                    self.pos += 1;
+                }
+                b'e' | b'E' if self.bytes.get(i + 1) == Some(&b'\'') => {
+                    self.state = ScanState::EscapeString;
+                    self.pos += 2;
+                }
+                // Consume a word whole using Unicode identifier rules so non-ASCII whitespace
+                // (e.g. `\u{00A0}`) stays a separator and an `e` or `$` inside a word cannot
+                // open another literal.
+                _ if self.starts_word(i) => {
+                    while let Some(ch) = self.input[self.pos..].chars().next() {
+                        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                            self.pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                b'-' if self.bytes.get(i + 1) == Some(&b'-') => {
+                    self.state = ScanState::LineComment;
+                    self.pos += 2;
+                }
+                b'/' if self.bytes.get(i + 1) == Some(&b'*') => {
+                    self.state = ScanState::BlockComment(1);
+                    self.pos += 2;
+                }
+                b'$' => {
+                    if let Some((tag, next)) = match_dollar_tag(self.input, i) {
+                        self.state = ScanState::DollarQuote(tag);
+                        self.pos = next;
+                    } else {
+                        // Consume a `$name` / `$1` parameter token whole so `$e'...'` cannot
+                        // trigger an `E'...'` escape string.
                         self.pos += 1;
-                    }
-                    b'e' | b'E' if self.bytes.get(i + 1) == Some(&b'\'') => {
-                        self.state = ScanState::EscapeString;
-                        self.pos += 2;
-                    }
-                    // Consume a word whole using Unicode identifier rules so non-ASCII whitespace
-                    // (e.g. `\u{00A0}`) stays a separator and an `e` or `$` inside a word cannot
-                    // open another literal.
-                    _ if self.starts_word(i) => {
                         while let Some(ch) = self.input[self.pos..].chars().next() {
-                            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                            if ch.is_alphanumeric() || ch == '_' {
                                 self.pos += ch.len_utf8();
                             } else {
                                 break;
                             }
                         }
                     }
-                    b'-' if self.bytes.get(i + 1) == Some(&b'-') => {
-                        self.state = ScanState::LineComment;
-                        self.pos += 2;
-                    }
-                    b'/' if self.bytes.get(i + 1) == Some(&b'*') => {
-                        self.state = ScanState::BlockComment(1);
-                        self.pos += 2;
-                    }
-                    b'$' => {
-                        if let Some((tag, next)) = match_dollar_tag(self.input, i) {
-                            self.state = ScanState::DollarQuote(tag);
-                            self.pos = next;
-                        } else {
-                            // Consume a `$name` / `$1` parameter token whole so `$e'...'` cannot
-                            // trigger an `E'...'` escape string.
-                            self.pos += 1;
-                            while let Some(ch) = self.input[self.pos..].chars().next() {
-                                if ch.is_alphanumeric() || ch == '_' {
-                                    self.pos += ch.len_utf8();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    b';' => {
-                        self.pos += 1;
-                        return Some(ScanEvent::Semicolon(i));
-                    }
-                    b'\\' if self.bytes.get(i + 1) == Some(&b'G') => {
-                        self.pos += 2;
-                        return Some(ScanEvent::Expanded(i));
-                    }
-                    _ => {
-                        let step = self.input[i..].chars().next().map_or(1, char::len_utf8);
-                        self.pos += step;
-                    }
-                },
-                ScanState::Quoted(quote) => self.advance_quoted(quote),
-                ScanState::EscapeString if self.bytes[i] == b'\\' => {
-                    self.pos = i + 1;
-                    if let Some(ch) = self.input[self.pos..].chars().next() {
-                        self.pos += ch.len_utf8();
-                    }
                 }
-                ScanState::EscapeString => self.advance_quoted(b'\''),
-                ScanState::LineComment => {
-                    if self.bytes[i] == b'\n' || self.bytes[i] == b'\r' {
-                        self.state = ScanState::Normal;
-                    }
+                b';' => {
+                    self.pos += 1;
+                    return Some(ScanEvent::Semicolon(i));
+                }
+                b'\\' if self.bytes.get(i + 1) == Some(&b'G') => {
+                    self.pos += 2;
+                    return Some(ScanEvent::Expanded(i));
+                }
+                _ => {
+                    let step = self.input[i..].chars().next().map_or(1, char::len_utf8);
+                    self.pos += step;
+                }
+            },
+            ScanState::Quoted(quote) => self.advance_quoted(quote),
+            ScanState::EscapeString if self.bytes[i] == b'\\' => {
+                self.pos = i + 1;
+                if let Some(ch) = self.input[self.pos..].chars().next() {
+                    self.pos += ch.len_utf8();
+                }
+            }
+            ScanState::EscapeString => self.advance_quoted(b'\''),
+            ScanState::LineComment => {
+                if self.bytes[i] == b'\n' || self.bytes[i] == b'\r' {
+                    self.state = ScanState::Normal;
+                }
+                self.pos += 1;
+            }
+            ScanState::BlockComment(depth) => {
+                if self.bytes[i] == b'/' && self.bytes.get(i + 1) == Some(&b'*') {
+                    self.state = ScanState::BlockComment(depth + 1);
+                    self.pos += 2;
+                } else if self.bytes[i] == b'*' && self.bytes.get(i + 1) == Some(&b'/') {
+                    self.state = if depth == 1 {
+                        ScanState::Normal
+                    } else {
+                        ScanState::BlockComment(depth - 1)
+                    };
+                    self.pos += 2;
+                } else {
                     self.pos += 1;
                 }
-                ScanState::BlockComment(depth) => {
-                    if self.bytes[i] == b'/' && self.bytes.get(i + 1) == Some(&b'*') {
-                        self.state = ScanState::BlockComment(depth + 1);
-                        self.pos += 2;
-                    } else if self.bytes[i] == b'*' && self.bytes.get(i + 1) == Some(&b'/') {
-                        self.state = if depth == 1 {
-                            ScanState::Normal
-                        } else {
-                            ScanState::BlockComment(depth - 1)
-                        };
-                        self.pos += 2;
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-                ScanState::DollarQuote(tag) => {
-                    if self.bytes[i..].starts_with(tag.as_bytes()) {
-                        self.pos += tag.len();
-                        self.state = ScanState::Normal;
-                    } else {
-                        self.pos += 1;
-                    }
+            }
+            ScanState::DollarQuote(tag) => {
+                if self.bytes[i..].starts_with(tag.as_bytes()) {
+                    self.pos += tag.len();
+                    self.state = ScanState::Normal;
+                } else {
+                    self.pos += 1;
                 }
             }
         }
@@ -404,9 +412,6 @@ pub fn is_complete(input: &str) -> bool {
         if stripped.is_empty() {
             return saw_complete_entry || !saw_comment_only;
         }
-        if at_line_start && crate::tui::ai::is_ai_prompt(stripped) {
-            return true;
-        }
         if at_line_start {
             let first_line = split_lines_inclusive(stripped).next().unwrap_or(stripped);
             let first_trimmed = first_line.trim();
@@ -426,6 +431,9 @@ pub fn is_complete(input: &str) -> bool {
             saw_complete_entry = true;
             continue;
         }
+        if at_line_start && !saw_complete_entry && is_complete_single_line_command(stripped) {
+            return true;
+        }
         let mut scanner = SqlScanner::new(stripped);
         match scanner.next_terminator() {
             Some(_) => {
@@ -436,6 +444,62 @@ pub fn is_complete(input: &str) -> bool {
             None => return false,
         }
     }
+}
+
+/// Returns true for a standalone single-line `SHOW`, `DESCRIBE`/`DESC`, or `SUMMARIZE` command
+/// with balanced quotes, comments, and parentheses so pressing Enter submits without `;`.
+fn is_complete_single_line_command(stripped: &str) -> bool {
+    if stripped.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some((first, rest)) = stripped.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !matches!(
+        first.to_ascii_uppercase().as_str(),
+        "SHOW" | "DESCRIBE" | "DESC" | "SUMMARIZE"
+    ) {
+        return false;
+    }
+    let Some(arg) = strip_leading_ws_and_comments(rest) else {
+        return false;
+    };
+    if arg.is_empty() {
+        return false;
+    }
+    let mut scanner = SqlScanner::new(stripped);
+    while scanner.next_terminator().is_some() {}
+    if !matches!(scanner.state, ScanState::Normal) {
+        return false;
+    }
+    // Also ensure parentheses/brackets are balanced outside quotes/comments.
+    let mut depth = 0i32;
+    let mut s = SqlScanner::new(stripped);
+    while s.pos < s.bytes.len() {
+        let i = s.pos;
+        if matches!(s.state, ScanState::Normal) {
+            match s.bytes[i] {
+                b'(' | b'[' => {
+                    depth += 1;
+                    s.pos += 1;
+                    continue;
+                }
+                b')' | b']' => {
+                    depth -= 1;
+                    s.pos += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Step one token via the exact same lexer rules.
+        let prev = s.pos;
+        let _ = s.step_one();
+        if s.pos == prev {
+            break;
+        }
+    }
+    depth == 0
 }
 
 /// Keeps each session declaration distinct when several share a line with SQL.
@@ -590,6 +654,7 @@ fn declaration_end(input: &str) -> Option<usize> {
 
 /// Splits a multi-statement SQL script into non-empty statement slices while respecting quotes,
 /// dollar-quoted strings, nested block comments, line comments, and `\G` terminators.
+#[cfg(feature = "test-utils")]
 pub fn split_statements(script: &str) -> Vec<StatementSlice> {
     let mut scanner = SqlScanner::new(script);
     let mut out = Vec::new();

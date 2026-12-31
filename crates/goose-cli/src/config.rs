@@ -19,7 +19,6 @@ use std::str::FromStr;
 
 pub(crate) mod client;
 pub(crate) mod diagnostic;
-pub(crate) mod export;
 pub(crate) mod layers;
 
 use std::collections::BTreeMap;
@@ -249,10 +248,11 @@ impl<'de> Deserialize<'de> for DurationSecs {
     }
 }
 
-/// Resolved coordinator URL and bearer credential.
+/// Resolved coordinator URL, optional configured name, and bearer credential.
 pub struct CoordinatorTarget {
     pub endpoint: String,
     pub token: Option<String>,
+    pub name: Option<String>,
 }
 
 /// TOML settings shared by SQL clients and coordinators (5 orthogonal sections).
@@ -304,7 +304,6 @@ pub struct ClientSection {
     pub ascii: Option<bool>,
     pub expanded: Option<ExpandedMode>,
     pub timing: Option<bool>,
-    pub ai_cmd: Option<String>,
     pub max_rows: Option<usize>,
     pub null_value: Option<String>,
     pub show_types: Option<bool>,
@@ -337,12 +336,6 @@ impl CompletionStyle {
     pub fn parse(value: &str) -> exn::Result<Self, CliError> {
         <Self as clap::ValueEnum>::from_str(value, true)
             .map_err(|_| CliError::invalid_arg("completion expects list or circular").into())
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::List => "list",
-            Self::Circular => "circular",
-        }
     }
 }
 
@@ -395,12 +388,6 @@ impl EditMode {
     pub fn parse(value: &str) -> exn::Result<Self, CliError> {
         <Self as clap::ValueEnum>::from_str(value, true)
             .map_err(|_| CliError::invalid_arg("edit_mode expects emacs or vi").into())
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Emacs => "emacs",
-            Self::Vi => "vi",
-        }
     }
 }
 

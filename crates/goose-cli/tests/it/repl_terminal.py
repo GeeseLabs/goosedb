@@ -117,8 +117,9 @@ def repl(binary, endpoint):
         # 1. Verify default inline REPL mode renders without entering alternate screen.
         wait_for(fd, b"F1 Help", data, 0, plain=True)
         assert b"\x1b[?1049h" not in data, "default inline mode must not enter alternate screen on startup"
+        assert b"\x1b[?1000h" not in data, "inline mode must never enable mouse capture"
         screen = strip_ansi(bytes(data))
-        for item in [b"GooseDB", b"local:memory/default", b"catalogs: sample", b"GOOSE"]:
+        for item in [b"GooseDB", b"local:memory/default", b"catalogs: sample", "local ❯".encode()]:
             assert item in screen, f"Missing {item!r} in initial TUI frame"
 
         # 2. Open Help panel with F1 and dismiss with Esc, staying inline without entering alt screen.
@@ -127,6 +128,11 @@ def repl(binary, endpoint):
         wait_for(fd, b"CALL sample_query('tpch', 6)", data, start, plain=True)
         os.write(fd, b"\x1b")
         drain(fd, data, 0.1)
+
+        # 2b. Single-line SHOW CATALOGS submits on Enter without a trailing semicolon.
+        start = len(data)
+        os.write(fd, b"SHOW CATALOGS\r")
+        wait_for(fd, b"sample", data, start, plain=True)
 
         # 3. Multiline REPL Enter: incomplete SQL continues, `;` + Enter runs immediately!
         start = len(data)
@@ -137,10 +143,18 @@ def repl(binary, endpoint):
         wait_for(fd, b"42", data, start, plain=True)
         wait_for(fd, b"1 row", data, start, plain=True)
 
-        # 4. Switch to remote coordinator via .connect + Enter.
+        # 3b. Ctrl+O opens read-only Result Inspector and `q` exits immediately.
+        start = len(data)
+        os.write(fd, b"\x0f")
+        wait_for(fd, b"RESULT INSPECTOR", data, start, plain=True)
+        os.write(fd, b"q")
+        drain(fd, data, 0.1)
+
+        # 4. Switch to remote coordinator via .connect + Enter and verify `flock:<host> ❯` prompt.
         start = len(data)
         os.write(fd, f".connect {endpoint}\r".encode())
         wait_for(fd, remote_label, data, start, plain=True)
+        wait_for(fd, f"flock:{endpoint.split('://')[1]}".encode(), data, start, plain=True)
 
         # 5. Execute distributed join query with `;` + Enter, verify live workers, cancel via Ctrl+C.
         start = len(data)

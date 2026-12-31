@@ -344,7 +344,7 @@ dataset="tpch""#,
     let local = checked_output(
         command(&home.0)
             .env("GOOSE_WORKSPACE", &startup)
-            .args(["-c", ".workspace show"])
+            .args(["workspace", "check", "--show"])
             .output()
             .unwrap(),
     );
