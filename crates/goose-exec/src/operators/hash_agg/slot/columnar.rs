@@ -25,19 +25,55 @@ use goose_vector::concrete;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::Int64Col;
+use crate::operators::hash_agg::numeric::NumericAcc;
 use crate::operators::hash_agg::numeric::PartialCol;
+use crate::operators::hash_agg::numeric::check_decimal_sum;
 use crate::operators::hash_agg::numeric::merge_avg;
+use crate::operators::hash_agg::numeric::merge_decimal_total;
 use crate::operators::hash_agg::numeric::non_negative_count;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::operators::hash_agg::slot::TypedAccCol;
+use crate::operators::hash_agg::slot::finish_unsigned_sum;
 use crate::operators::hash_agg::slot::signed_sum_from_parts;
 use crate::operators::hash_agg::slot::typed::encode_u64_extremum;
 use crate::operators::hash_agg::slot::typed::update_float_extremum;
 use crate::operators::hash_agg::slot::typed::update_integer_extremum;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::GroupKeyStore;
+
+fn add_count(total: &mut u64, count: u64) -> Result<(), ExecError> {
+    *total = total
+        .checked_add(count)
+        .filter(|&n| n <= i64::MAX as u64)
+        .ok_or_else(|| ExecError::overflow("COUNT partial state exceeds BIGINT"))?;
+    Ok(())
+}
+
+fn add_sum(total: &mut i128, present: &mut u8, value: i128, signed: bool) -> Result<(), ExecError> {
+    *total = total.checked_add(value).ok_or_else(|| {
+        ExecError::overflow(if signed {
+            "Signed SUM partial state exceeds 128 bits"
+        } else {
+            "Unsigned SUM overflow"
+        })
+    })?;
+    *present = 1;
+    Ok(())
+}
+
+fn group_rows<'a>(
+    gids: &'a [u32],
+    selected: &'a [usize],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    gids.iter().enumerate().map(move |(i, &gid)| {
+        (
+            gid as usize,
+            if selected.is_empty() { i } else { selected[i] },
+        )
+    })
+}
 
 /// One aggregate's partial columns and the mapping from source rows to destination groups.
 /// Merge operations return the number of state columns consumed, including any carry word.
@@ -49,13 +85,7 @@ struct PartialRows<'a> {
 
 impl<'a> PartialRows<'a> {
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
-        let selected = self.selected;
-        self.gids.iter().enumerate().map(move |(i, &gid)| {
-            (
-                gid as usize,
-                if selected.is_empty() { i } else { selected[i] },
-            )
-        })
+        group_rows(self.gids, self.selected)
     }
 
     fn int64(&self, i: usize, invalid: &'static str) -> exn::Result<Int64Col<'_>, ExecError> {
@@ -67,25 +97,18 @@ impl<'a> PartialRows<'a> {
     }
 
     fn merge_count(&self, counts: &mut [u64]) -> exn::Result<usize, ExecError> {
-        let mut add = |group: usize, count: u64| -> Result<(), ExecError> {
-            counts[group] = counts[group]
-                .checked_add(count)
-                .filter(|&total| total <= i64::MAX as u64)
-                .ok_or_else(|| ExecError::overflow("COUNT partial state exceeds BIGINT"))?;
-            Ok(())
-        };
         match self.int64(0, "Invalid partial COUNT")? {
             Int64Col::Flat { values, nulls } => {
                 for (group, row) in self.pairs() {
                     if nulls.is_none_or(|n| n.is_set(row)) {
-                        add(group, non_negative_count(values[row])?)?;
+                        add_count(&mut counts[group], non_negative_count(values[row])?)?;
                     }
                 }
             }
             Int64Col::Const(Some(value)) if !self.gids.is_empty() => {
                 let count = non_negative_count(value)?;
                 for &gid in self.gids {
-                    add(gid as usize, count)?;
+                    add_count(&mut counts[gid as usize], count)?;
                 }
             }
             Int64Col::Const(_) => {}
@@ -98,12 +121,13 @@ impl<'a> PartialRows<'a> {
         sums: &mut [i128],
         has_val: &mut [u8],
     ) -> exn::Result<usize, ExecError> {
-        let mut add = |group: usize, lo, hi| -> Result<(), ExecError> {
-            sums[group] = sums[group]
-                .checked_add(signed_sum_from_parts(lo, hi))
-                .ok_or_else(|| ExecError::overflow("Signed SUM partial state exceeds 128 bits"))?;
-            has_val[group] = 1;
-            Ok(())
+        let mut add = |group: usize, lo, hi| {
+            add_sum(
+                &mut sums[group],
+                &mut has_val[group],
+                signed_sum_from_parts(lo, hi),
+                true,
+            )
         };
         let invalid = || ExecError::invalid_sql("Inconsistent signed SUM partial validity");
         let err = "Invalid signed SUM partial state";
@@ -156,10 +180,7 @@ impl<'a> PartialRows<'a> {
         has_val: &mut [u8],
     ) -> exn::Result<usize, ExecError> {
         for (g, v) in self.values::<concrete::UInt64Type>()? {
-            sums[g] = sums[g]
-                .checked_add(i128::from(v.0))
-                .ok_or_else(|| ExecError::overflow("Unsigned SUM overflow"))?;
-            has_val[g] = 1;
+            add_sum(&mut sums[g], &mut has_val[g], i128::from(v.0), false)?;
         }
         Ok(1)
     }
@@ -477,6 +498,127 @@ impl ColumnarAccs {
             Self::header_bytes(self.cols.capacity()).saturating_add(pair_bytes),
             |acc, (c, spec)| acc.saturating_add(c.approx_memory_bytes(spec)),
         )
+    }
+
+    /// Some partial layouts narrow a sum. Validate them before touching the
+    /// destination, in the same column order as spill serialization.
+    pub(crate) fn check_partial_range(
+        &self,
+        first: usize,
+        len: usize,
+    ) -> exn::Result<(), ExecError> {
+        for (col, spec) in self.cols.iter().zip(self.specs.iter()) {
+            let range = first..first + len;
+            match col {
+                TypedAccCol::SumI64 { sums, has_val } if spec.output_type == DataType::UInt64 => {
+                    for (&sum, &valid) in sums[range.clone()].iter().zip(&has_val[range]) {
+                        if valid != 0 {
+                            finish_unsigned_sum(sum)?;
+                        }
+                    }
+                }
+                TypedAccCol::Numeric(NumericAcc::DecimalSum { sums, flags }) => {
+                    check_decimal_sum(&sums[range.clone()], &flags[range], &spec.output_type)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A resident group range has the same checked arithmetic and column
+    /// order as a partial batch. It borrows the existing wide sums and counts.
+    pub fn merge_resident(
+        &mut self,
+        gids: &[u32],
+        selected: &[usize],
+        source: &Self,
+        first: usize,
+    ) -> exn::Result<(), ExecError> {
+        use NumericAcc::DecimalLimbs;
+        use NumericAcc::IntAvg;
+        use TypedAccCol::Avg;
+        use TypedAccCol::Count;
+        use TypedAccCol::Numeric;
+        use TypedAccCol::SumI64;
+        for ((dst, src), spec) in self
+            .cols
+            .iter_mut()
+            .zip(&source.cols)
+            .zip(self.specs.iter())
+        {
+            let pairs = group_rows(gids, selected).map(|(g, r)| (g, first + r));
+            match (dst, src) {
+                (Count(dst), Count(src)) => {
+                    for (g, r) in pairs {
+                        add_count(&mut dst[g], non_negative_count(src[r] as i64)?)?;
+                    }
+                }
+                (
+                    SumI64 { sums, has_val },
+                    SumI64 {
+                        sums: vals,
+                        has_val: valid,
+                    },
+                ) => {
+                    let signed = spec.has_signed_sum_state();
+                    for (g, r) in pairs {
+                        if valid[r] != 0 {
+                            add_sum(&mut sums[g], &mut has_val[g], vals[r], signed)?;
+                        }
+                    }
+                }
+                (
+                    Avg { sums, counts },
+                    Avg {
+                        sums: vals,
+                        counts: ns,
+                    },
+                ) => merge_avg(
+                    pairs,
+                    sums,
+                    counts,
+                    |r| Some((vals[r], ns[r] as i64)),
+                    |a, b| Some(a + b),
+                )?,
+                (
+                    Numeric(IntAvg { sums, counts }),
+                    Numeric(IntAvg {
+                        sums: vals,
+                        counts: ns,
+                    }),
+                ) => merge_avg(
+                    pairs,
+                    sums,
+                    counts,
+                    |r| Some((vals[r], ns[r] as i64)),
+                    i128::checked_add,
+                )?,
+                (
+                    Numeric(DecimalLimbs { totals, counts, .. }),
+                    Numeric(DecimalLimbs {
+                        totals: vals,
+                        counts: ns,
+                        ..
+                    }),
+                ) => {
+                    for (g, r) in pairs {
+                        merge_decimal_total(
+                            &mut totals[g],
+                            &mut counts[g],
+                            vals[r],
+                            non_negative_count(ns[r] as i64)?,
+                        )?;
+                    }
+                }
+                (dst, src) => {
+                    for (g, r) in pairs {
+                        dst.merge_entry_from(g, src, r);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn emit_columns(

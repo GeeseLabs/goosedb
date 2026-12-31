@@ -1440,44 +1440,64 @@ fn untracked_lane_driver_survives_explicit_flush() {
 
 #[test]
 fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
+    use ScalarValue::*;
     use goose_exec::test_utils::fault::FailAfterNBytes;
     use goose_test_kit::fixtures::batches_to_rows;
     use goose_test_kit::fixtures::row_batch;
 
-    let schema = Schema::from_fields([Field::nullable("k", DataType::Utf8)]).with_global_ids();
-    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
-    let keys = (0..640)
-        .map(|i| ScalarValue::Utf8(format!("{i:03}")))
-        .collect::<Vec<_>>();
-    let packed = row_batch(&schema, std::slice::from_ref(&keys));
-    let other = ScalarValue::Utf8("long key".into());
-    let null = ScalarValue::Null(DataType::Utf8);
-    let ordinary = row_batch(
+    let schema = Schema::from_fields([
+        Field::nullable("k", DataType::Utf8),
+        Field::new("v", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let agg = single_aggregate(
         &schema,
-        &[vec![other.clone(), null.clone(), keys[0].clone()]],
+        vec![col_ref(schema.field(0))],
+        &[count_star(), sum(col_ref(schema.field(1)))],
     );
-
+    // The second group chunk starts at NULL. Its sums differ from the first chunk.
+    let mut rows = (0..640)
+        .map(|i| (Utf8(format!("{i:03}")), i - 320))
+        .collect::<Vec<_>>();
+    rows[512].0 = Null(DataType::Utf8);
+    // The long key forces an ordinary driver that revisits both chunks.
+    let extra = [
+        (Utf8("long key".into()), 7),
+        (Null(DataType::Utf8), -11),
+        (Utf8("000".into()), 13),
+    ];
+    let batch = |rows: &[(ScalarValue, i64)]| {
+        let (keys, values) = rows.iter().map(|(k, v)| (k.clone(), Int64(*v))).unzip();
+        row_batch(&schema, &[keys, values])
+    };
+    let packed = batch(&rows);
     let source = packed_ingest_bytes(&agg, &schema, &packed);
 
     let catalog = Default::default();
     let run = |drivers: usize, limit| {
         let budget = FailAfterNBytes::new(limit);
         let mut inputs = vec![packed.clone(); drivers];
-        inputs.insert(1, ordinary.clone());
+        if drivers > 1 {
+            // Source group IDs must not double as destination IDs.
+            inputs[1] = packed.take(&(0..packed.num_rows as u32).rev().collect::<Vec<_>>());
+        }
+        inputs.insert(1, batch(&extra));
         let config = goose_exec::ExecutionConfig::default().with_num_drivers(inputs.len());
         let ctx =
             goose_exec::ExecutionContext::local(&config, &catalog).with_memory_pool(budget.pool());
         let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&budget.pool())));
         let output = op.fused_merge(inputs, &ctx).unwrap();
-        let mut expected = std::collections::BTreeMap::from_iter(
-            keys.iter().cloned().map(|key| (key, drivers as i64)),
-        );
-        *expected.get_mut(&keys[0]).unwrap() += 1;
-        expected.insert(other.clone(), 1);
-        expected.insert(null.clone(), 1);
+        let mut expected = std::collections::BTreeMap::new();
+        for (input, copies) in [(&rows[..], drivers as i64), (&extra[..], 1)] {
+            for (key, value) in input {
+                let (count, total) = expected.entry(key.clone()).or_insert((0, 0));
+                *count += copies;
+                *total += copies * value;
+            }
+        }
         for row in batches_to_rows(&output) {
-            let count = expected.remove(&row[0]).expect("unique input key");
-            assert_eq!(row[1], ScalarValue::Int64(count));
+            let (count, total) = expected.remove(&row[0]).expect("unique input key");
+            assert_eq!(row[1..], [Int64(count), Int64(total)]);
         }
         assert!(expected.is_empty());
         drop((output, op, ctx));
@@ -1485,10 +1505,88 @@ fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
         budget.peak_bytes()
     };
 
+    // Without spill, both tables and one decoded input batch should suffice.
+    // Reserving a partial batch and its routed copy would exceed this budget.
+    let mut target = agg.new_driver_state();
+    agg.ingest_batch(&mut target, &packed).unwrap();
+    let limit =
+        source + target.approx_memory_bytes() + packed.num_rows * schema.nominal_row_bytes();
+    drop(target);
+    let one = run(1, limit);
+
     // Each extra driver owns its packed input. Identical keys require no
     // additional groups in the ordinary table during the mixed merge.
-    let one = run(1, 1 << 20);
     run(16, one + 15 * source);
+}
+
+#[test]
+fn mixed_groups_check_unsigned_partials_and_keep_wide_decimal_totals() {
+    use ScalarValue::*;
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([
+        Field::nullable("k", DataType::Utf8),
+        Field::nullable("u", DataType::UInt64),
+        Field::nullable("d", DataType::Decimal(38, 0)),
+    ])
+    .with_global_ids();
+    let d = col_ref(schema.field(2));
+    let agg = single_aggregate(
+        &schema,
+        vec![col_ref(schema.field(0))],
+        &[sum(col_ref(schema.field(1))), sum(d.clone()), avg(d)],
+    );
+    let null = || Null(DataType::UInt64);
+    let batch = |a, b, value| {
+        let d = Decimal128(value, 38, 0);
+        row_batch(
+            &schema,
+            &[
+                vec![Utf8("x".into()), Utf8("x".into()), Null(DataType::Utf8)],
+                vec![a, b, null()],
+                vec![d.clone(), d, Null(DataType::Decimal(38, 0))],
+            ],
+        )
+    };
+    let mut ordinary = batch(null(), null(), 0);
+    Arc::make_mut(&mut ordinary.schema).fields.swap(0, 1);
+    ordinary.columns.swap(0, 1);
+    let m = 1i128 << 126;
+    let budget = FailAfterNBytes::new(1 << 20);
+
+    // A packed unsigned partial must fit at migration, before final output.
+    let mut sink = agg.fused_sink(&schema, budget.pool()).unwrap();
+    sink.ingest(batch(UInt64(u64::MAX), UInt64(1), m), None)
+        .unwrap();
+    let err = sink.ingest(ordinary.clone(), None).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.message, "Unsigned SUM overflow");
+    budget.assert_clean();
+
+    // Only the first packed total (+2^127) exceeds i128. The second is
+    // -2^127 + 6, and the ordinary driver contributes two zeros to AVG.
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(3);
+    let catalog = Default::default();
+    let ctx =
+        goose_exec::ExecutionContext::local(&config, &catalog).with_memory_pool(budget.pool());
+    let inputs = vec![
+        batch(UInt64(u64::MAX - 1), UInt64(1), m),
+        ordinary,
+        batch(null(), null(), 3 - m),
+    ];
+    let mut rows = batches_to_rows(&agg.fused_merge(inputs, &ctx).unwrap());
+    rows.sort_by_key(|row| row[0].is_null());
+    let live = vec![
+        Utf8("x".into()),
+        UInt64(u64::MAX),
+        Decimal128(6, 38, 0),
+        Float64(1.0),
+    ];
+    let empty = live.iter().map(|v| Null(v.data_type())).collect();
+    assert_eq!(rows, [live, empty]);
+    budget.assert_clean();
 }
 
 #[test]

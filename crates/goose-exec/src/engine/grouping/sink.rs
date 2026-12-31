@@ -23,10 +23,12 @@ use parking_lot::MutexGuard;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
+use crate::operators::hash_agg::exec::IngestSource;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::primitives::pipeline::FusedAggPlan;
 use crate::primitives::pipeline::PrimitiveDriverInner;
@@ -157,16 +159,18 @@ impl AggregateDriver {
         self.charge_after_ingest()
     }
 
-    /// Only a denied admission leaves the partial batch available for direct spill.
-    pub(crate) fn try_ingest_partial(
+    /// Only a denied admission leaves these groups available for direct spill.
+    pub(crate) fn try_merge_groups(
         &mut self,
-        batch: &RowVector,
+        keys: &RowVector,
+        accs: &ColumnarAccs,
+        first: usize,
     ) -> exn::Result<Ingest, ExecError> {
         let state = self.state.ordinary()?;
-        let outcome = self.exec.try_ingest_batch(
+        let outcome = self.exec.try_ingest_source(
             state,
-            batch,
-            true,
+            keys,
+            IngestSource::Groups { accs, first },
             false,
             false,
             Some(&mut self.reservation),

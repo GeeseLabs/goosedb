@@ -33,6 +33,7 @@ use crate::operators::hash_agg::slot::HashAggMode;
 use crate::operators::hash_agg::slot::TypedAccCol;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::finish_signed_sum;
+use crate::operators::hash_agg::slot::finish_unsigned_sum;
 
 fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     src: &[S],
@@ -224,9 +225,7 @@ fn emit_integer_sum(
     }
     let flat = match output_type {
         DataType::UInt64 => FlatVector::UInt64 {
-            values: try_map_valid_buffer(sums, flags, |sum| {
-                u64::try_from(sum).map_err(|_| ExecError::overflow("Unsigned SUM overflow"))
-            })?,
+            values: try_map_valid_buffer(sums, flags, finish_unsigned_sum)?,
             nulls,
         },
         DataType::Int32 => FlatVector::Int32 {

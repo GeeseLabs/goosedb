@@ -35,6 +35,7 @@ use crate::operators::hash_agg::adaptive::scatter_partition_rows;
 use crate::operators::hash_agg::exec::AdmitFlags;
 use crate::operators::hash_agg::exec::DEFAULT_RADIX_FAST_ROWS;
 use crate::operators::hash_agg::exec::INITIAL_PARTITIONED_FANOUT;
+use crate::operators::hash_agg::exec::IngestSource;
 use crate::operators::hash_agg::exec::IngestValues;
 use crate::operators::hash_agg::exec::MID_PARTITIONED_FANOUT;
 use crate::operators::hash_agg::exec::PARTITIONED_EXPAND_TO_FULL_GROUPS;
@@ -387,6 +388,9 @@ impl HashAggExec {
             unreachable!()
         };
         let arg_vecs: Vec<Option<Vector>> = match values_in {
+            IngestValues::Groups { .. } => {
+                unreachable!("a writable merge target cannot be a sealed radix stage")
+            }
             IngestValues::Final(partials) => partials.into_owned().into_iter().map(Some).collect(),
             IngestValues::Raw { args, .. } => args
                 .into_iter()
@@ -711,8 +715,33 @@ impl HashAggExec {
         final_stage: bool,
         record_input_metrics: bool,
         allow_promote: bool,
+        retained: Option<&mut MemoryReservation>,
+    ) -> exn::Result<Ingest, ExecError> {
+        let source = if final_stage {
+            IngestSource::Partial
+        } else {
+            IngestSource::Rows
+        };
+        self.try_ingest_source(
+            state,
+            batch,
+            source,
+            record_input_metrics,
+            allow_promote,
+            retained,
+        )
+    }
+
+    pub(crate) fn try_ingest_source(
+        &self,
+        state: &mut DriverAggState,
+        batch: &RowVector,
+        source: IngestSource<'_>,
+        record_input_metrics: bool,
+        allow_promote: bool,
         mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<Ingest, ExecError> {
+        let final_stage = source.final_stage();
         let t0 = Instant::now();
         let active_n = batch.active_rows();
         if record_input_metrics {
@@ -860,7 +889,7 @@ impl HashAggExec {
             batch,
             &key_vecs,
             AdmitFlags {
-                final_stage,
+                source,
                 perfect_prepacked,
                 precomputed_active_indices,
             },
@@ -964,12 +993,13 @@ impl HashAggExec {
         state: &mut DriverAggState,
         batch: &RowVector,
         key_vecs: &[Vector],
-        flags: AdmitFlags,
+        flags: AdmitFlags<'_>,
         mut retained: Option<&mut MemoryReservation>,
         credit: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
+        let final_stage = flags.source.final_stage();
         let AdmitFlags {
-            final_stage,
+            source,
             perfect_prepacked,
             precomputed_active_indices,
         } = flags;
@@ -1006,7 +1036,7 @@ impl HashAggExec {
                     &batch.slice(offset, len),
                     &keys,
                     AdmitFlags {
-                        final_stage,
+                        source: source.offset(offset),
                         perfect_prepacked: false,
                         precomputed_active_indices: None,
                     },
@@ -1150,7 +1180,9 @@ impl HashAggExec {
 
         let num_keys = key_vecs.len();
         let raw_radix = matches!(state, DriverAggState::Radix(_));
-        let values_in = if final_stage {
+        let values_in = if let IngestSource::Groups { accs, first } = source {
+            IngestValues::Groups { accs, first }
+        } else if final_stage {
             IngestValues::partials(&batch.columns[num_keys..])?
         } else {
             IngestValues::Raw {
@@ -1212,8 +1244,8 @@ impl HashAggExec {
                     active_indices.len()
                 };
                 match &values_in {
-                    IngestValues::Final(partials) => {
-                        accs.merge_partials(&vec![0; active_count], &active_indices, partials)?;
+                    IngestValues::Final(_) | IngestValues::Groups { .. } => {
+                        values_in.update_accs(accs, &vec![0; active_count], &active_indices)?;
                     }
                     IngestValues::Raw { args, rank_args } => {
                         filtered::update_with(

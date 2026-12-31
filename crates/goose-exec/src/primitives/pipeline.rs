@@ -29,6 +29,7 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::Vector;
 pub(crate) use replay::PackedPartition;
 pub(crate) use replay::PackedReplay;
 
@@ -341,6 +342,11 @@ pub enum PrimitiveMode {
     Grouped128(OpenAddrTable128),
 }
 
+enum ChunkLayout<'a> {
+    Keys(Arc<Schema>),
+    Spill(&'a HashAggExec),
+}
+
 /// Admit the unpacked keys and state vectors before materializing a chunk.
 /// Only inline keys and fixed-width partial states reach the packed path.
 /// Retained slices and codec buffers have separate staging and I/O charges.
@@ -358,16 +364,21 @@ impl PartialChunks {
         groups: usize,
     ) -> exn::Result<Self, ExecError> {
         let scratch = MemoryReservation::new(source.pool().cloned(), "FusedAggPartial");
-        Self::admit(exec, scratch, groups, 0)
+        Self::admit(ChunkLayout::Spill(exec), scratch, groups, 0)
     }
 
     fn admit(
-        exec: &HashAggExec,
+        layout: ChunkLayout<'_>,
         mut scratch: MemoryReservation,
         groups: usize,
         prepaid: usize,
     ) -> exn::Result<Self, ExecError> {
-        let schema = exec.partial_state_schema();
+        // Resident state stays in its columns. If a denial can trigger a
+        // spill, reserve space for both the partial and its routed slice.
+        let (schema, copies) = match layout {
+            ChunkLayout::Keys(keys) => (keys, 1),
+            ChunkLayout::Spill(exec) => (exec.partial_state_schema(), 2),
+        };
         let mut rows = groups.min(PARTIAL_CHUNK_GROUPS);
         let header = size_of::<RowVector>().saturating_add(
             schema
@@ -386,7 +397,7 @@ impl PartialChunks {
                 .saturating_add(valid)
                 .saturating_add(rows.saturating_mul(schema.nominal_row_bytes()));
             let bytes = batch
-                .saturating_mul(2)
+                .saturating_mul(copies)
                 .saturating_add(rows.saturating_mul(routing));
             match scratch.try_resize(bytes.saturating_sub(prepaid)) {
                 Ok(()) => break,
@@ -470,15 +481,6 @@ impl PrimitiveMode {
         }
     }
 
-    pub(super) fn drain_chunks(
-        &mut self,
-        exec: &HashAggExec,
-        source: &mut MemoryReservation,
-    ) -> exn::Result<PartialChunks, ExecError> {
-        self.release_index(source);
-        PartialChunks::new(exec, source, self.num_groups())
-    }
-
     /// A denied growth only needs free group slots. An arbiter request
     /// still evicts the entire table to release its reservation.
     #[cold]
@@ -523,32 +525,60 @@ impl PrimitiveMode {
         check: CheckCancelled<'_>,
         mut on_chunk: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        self.for_each_group_chunk(plan, chunks, check, &mut |chunk| {
+            on_chunk(chunk.emit(&chunks.schema, HashAggMode::Partial)?)
+        })
+    }
+
+    fn for_each_group_chunk(
+        &self,
+        plan: &FusedAggPlan,
+        chunks: &PartialChunks,
+        check: CheckCancelled<'_>,
+        visit: &mut dyn FnMut(GroupChunk<'_>) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
         match self {
             Self::Global { accs, has_rows } => {
                 if !*has_rows {
                     return Ok(());
                 }
                 check()?;
-                let cols = accs.emit_columns(0, 1, HashAggMode::Partial)?;
-                let batch = RowVector::new_with_rows(chunks.schema.clone(), cols, 1)
-                    .map_err(ExecError::from_vector)?;
-                on_chunk(batch)
+                visit(GroupChunk {
+                    keys: Vec::new(),
+                    accs,
+                    first: 0,
+                    len: 1,
+                })
             }
-            Self::Grouped64(table) => emit_grouped_chunks(
-                table,
-                plan,
-                GroupedOutput::Partial(chunks),
-                check,
-                &mut on_chunk,
-            ),
-            Self::Grouped128(table) => emit_grouped_chunks(
-                table,
-                plan,
-                GroupedOutput::Partial(chunks),
-                check,
-                &mut on_chunk,
-            ),
+            Self::Grouped64(table) => {
+                visit_groups(table, plan, chunks.first, chunks.rows, check, visit)
+            }
+            Self::Grouped128(table) => {
+                visit_groups(table, plan, chunks.first, chunks.rows, check, visit)
+            }
         }
+    }
+}
+
+/// The group order belongs to the source. Only a spill or a final result
+/// needs to materialize the accumulator columns.
+struct GroupChunk<'a> {
+    keys: Vec<Vector>,
+    accs: &'a ColumnarAccs,
+    first: usize,
+    len: usize,
+}
+
+impl GroupChunk<'_> {
+    fn emit(
+        mut self,
+        schema: &Arc<Schema>,
+        mode: HashAggMode,
+    ) -> exn::Result<RowVector, ExecError> {
+        self.keys
+            .extend(self.accs.emit_columns(self.first, self.len, mode)?);
+        RowVector::new_with_rows(Arc::clone(schema), self.keys, self.len)
+            .map_err(ExecError::from_vector)
     }
 }
 
@@ -564,7 +594,7 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
     check: CheckCancelled<'_>,
     on_chunk: &mut dyn FnMut(RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
-    let (schema, mode, chunk_size, mut start) = match output {
+    let (schema, mode, chunk_size, start) = match output {
         GroupedOutput::Partial(chunks) => (
             &chunks.schema,
             HashAggMode::Partial,
@@ -575,6 +605,19 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
             (&exec.output_schema, exec.mode.clone(), size.max(1), 0)
         }
     };
+    visit_groups(table, plan, start, chunk_size, check, &mut |chunk| {
+        on_chunk(chunk.emit(schema, mode.clone())?)
+    })
+}
+
+fn visit_groups<K: PackedKey>(
+    table: &OpenAddrTable<K>,
+    plan: &FusedAggPlan,
+    mut start: usize,
+    chunk_size: usize,
+    check: CheckCancelled<'_>,
+    visit: &mut dyn FnMut(GroupChunk<'_>) -> exn::Result<(), ExecError>,
+) -> exn::Result<(), ExecError> {
     let ng = table.num_groups();
     if ng == 0 {
         return Ok(());
@@ -585,11 +628,13 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
         check()?;
         let len = (ng - start).min(chunk_size);
         let nulls = null_group_bitmap(table.keys.null_group, start, len);
-        let mut cols = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
-        cols.extend(table.accs.emit_columns(start, len, mode.clone())?);
-        let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
-            .map_err(ExecError::from_vector)?;
-        on_chunk(batch)?;
+        let keys = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
+        visit(GroupChunk {
+            keys,
+            accs: &table.accs,
+            first: start,
+            len,
+        })?;
         start += len;
     }
     Ok(())
@@ -743,7 +788,12 @@ impl DriverStateKind {
             }
         };
         let result = (|| {
-            let chunks = PartialChunks::admit(&spill.exec, scratch, mode.num_groups(), prepaid)?;
+            let chunks = PartialChunks::admit(
+                ChunkLayout::Spill(&spill.exec),
+                scratch,
+                mode.num_groups(),
+                prepaid,
+            )?;
             let mut hashes = Vec::new();
             let local = work.is_none();
             mode.for_each_partial_chunk(plan, &chunks, check, |chunk| {
@@ -1131,9 +1181,8 @@ impl AggregateDriver {
         let mut source = prev.reservation;
         let mut mode = inner.into_mode();
         let plan = Arc::clone(self.lanes.as_ref().expect("packed driver"));
-        let result = mode
-            .drain_chunks(&prev.exec, &mut source)
-            .and_then(|chunks| self.migrate_packed(&plan, &mode, &chunks, check));
+        mode.release_index(&mut source);
+        let result = self.migrate_packed(&plan, &mode, &source, check);
         // The source stays charged while the target ingests or spills its chunks.
         drop((mode, source));
         result.inspect_err(|error| self.fail(error))
@@ -1145,15 +1194,29 @@ impl AggregateDriver {
         &mut self,
         plan: &FusedAggPlan,
         mode: &PrimitiveMode,
-        chunks: &PartialChunks,
+        source: &MemoryReservation,
         check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
         let mut direct = None;
         let mut hashes = Vec::new();
-        mode.for_each_partial_chunk(plan, chunks, check, |chunk| {
-            if direct.is_none()
-                && let Ingest::Denied(error) = self.try_ingest_partial(&chunk)?
-            {
+        let keys = Arc::new(Schema::new(self.exec.partial_key_fields().collect()));
+        let layout = if self.spill.is_some() {
+            ChunkLayout::Spill(&self.exec)
+        } else {
+            ChunkLayout::Keys(Arc::clone(&keys))
+        };
+        let scratch = MemoryReservation::new(source.pool().cloned(), "FusedAggPartial");
+        let chunks = PartialChunks::admit(layout, scratch, mode.num_groups(), 0)?;
+        mode.for_each_group_chunk(plan, &chunks, check, &mut |mut chunk| {
+            if direct.is_none() {
+                chunk.accs.check_partial_range(chunk.first, chunk.len)?;
+                let batch = RowVector::new_with_rows(Arc::clone(&keys), chunk.keys, chunk.len)
+                    .map_err(ExecError::from_vector)?;
+                let Ingest::Denied(error) =
+                    self.try_merge_groups(&batch, chunk.accs, chunk.first)?
+                else {
+                    return Ok(());
+                };
                 let Some(spill) = self
                     .spill
                     .clone()
@@ -1161,14 +1224,18 @@ impl AggregateDriver {
                 else {
                     return Err(error);
                 };
+                // The rejected range has not been applied. Reuse its keys
+                // and materialize only this range and the remaining suffix.
+                chunk.keys = batch.columns;
                 self.flush_memory(check)?;
                 check()?;
                 direct = Some(spill);
             }
-            if let Some(spill) = &direct {
-                spill.spill_partial_batch(chunk, &mut hashes, None)?;
-            }
-            Ok(())
+            let batch = chunk.emit(&chunks.schema, HashAggMode::Partial)?;
+            direct
+                .as_ref()
+                .expect("denied group admission")
+                .spill_partial_batch(batch, &mut hashes, None)
         })?;
         check()?;
         if let Some(spill) = direct {

@@ -493,9 +493,10 @@ pub(crate) fn finalize_aggregate(
                         pairs.push((state, source));
                         continue;
                     }
-                    let chunks = mode.drain_chunks(exec, &mut source)?;
+                    mode.release_index(&mut source);
                     // A previous migration can start spilling during this loop.
                     if let Some(spill) = spilled() {
+                        let chunks = PartialChunks::new(exec, &source, mode.num_groups())?;
                         let mut hashes = Vec::new();
                         mode.for_each_partial_chunk(plan, &chunks, &check, |chunk| {
                             spill.spill_partial_batch(chunk, &mut hashes, None)
@@ -513,8 +514,8 @@ pub(crate) fn finalize_aggregate(
                             source.pool().cloned(),
                         )
                     });
-                    driver.migrate_packed(plan, &mode, &chunks, &check)?;
-                    drop((chunks, mode, source));
+                    driver.migrate_packed(plan, &mode, &source, &check)?;
+                    drop((mode, source));
                     if combine {
                         grouped = Some(driver);
                     } else {

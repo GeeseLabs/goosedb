@@ -117,6 +117,10 @@ pub(crate) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(lo as u64)
 }
 
+pub(crate) fn finish_unsigned_sum(sum: i128) -> Result<u64, ExecError> {
+    u64::try_from(sum).map_err(|_| ExecError::overflow("Unsigned SUM overflow"))
+}
+
 pub(crate) fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
     i64::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
 }

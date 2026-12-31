@@ -272,7 +272,39 @@ pub(crate) fn should_use_radix_scatter_with_threshold(
     partitioned_extra >= radix_extra
 }
 
+/// A resident donor has already evaluated its arguments. Only its unpacked
+/// keys participate in admission. The source groups remain live until commit.
+#[derive(Clone, Copy)]
+pub(crate) enum IngestSource<'a> {
+    Rows,
+    Partial,
+    Groups {
+        accs: &'a ColumnarAccs,
+        first: usize,
+    },
+}
+
+impl IngestSource<'_> {
+    fn final_stage(self) -> bool {
+        !matches!(self, Self::Rows)
+    }
+
+    fn offset(self, offset: usize) -> Self {
+        match self {
+            Self::Groups { accs, first } => Self::Groups {
+                accs,
+                first: first + offset,
+            },
+            other => other,
+        }
+    }
+}
+
 pub(crate) enum IngestValues<'a> {
+    Groups {
+        accs: &'a ColumnarAccs,
+        first: usize,
+    },
     Final(Cow<'a, [Vector]>),
     Raw {
         args: Vec<filtered::Argument>,
@@ -302,6 +334,7 @@ impl<'a> IngestValues<'a> {
         rows: &[usize],
     ) -> exn::Result<(), ExecError> {
         match self {
+            Self::Groups { accs: src, first } => accs.merge_resident(gids, rows, src, *first),
             Self::Final(partials) => accs.merge_partials(gids, rows, partials),
             Self::Raw { args, rank_args } => {
                 filtered::update_with(accs, gids.len(), Some(gids), rows, args, *rank_args);
@@ -382,8 +415,8 @@ impl Ingest {
     }
 }
 
-pub(crate) struct AdmitFlags {
-    pub(crate) final_stage: bool,
+pub(crate) struct AdmitFlags<'a> {
+    pub(crate) source: IngestSource<'a>,
     pub(crate) perfect_prepacked: bool,
     pub(crate) precomputed_active_indices: Option<Vec<usize>>,
 }
@@ -1083,12 +1116,17 @@ impl HashAggExec {
             .all(|s| s.capabilities().spillable_partial_state)
     }
 
+    pub(crate) fn partial_key_fields(&self) -> impl Iterator<Item = Field> {
+        self.key_types
+            .iter()
+            .enumerate()
+            .map(|(i, dt)| Field::new(format!("__g{i}"), dt.clone(), true))
+    }
+
     /// Schema of intermediate partial-state batches spilled to disk and re-ingested in Phase 2.
     pub fn partial_state_schema(&self) -> Arc<Schema> {
         let mut fields = Vec::with_capacity(self.key_types.len() + self.agg_specs.len() * 3);
-        for (i, dt) in self.key_types.iter().enumerate() {
-            fields.push(Field::new(format!("__g{i}"), dt.clone(), true));
-        }
+        fields.extend(self.partial_key_fields());
         for (ai, spec) in self.agg_specs.iter().enumerate() {
             fields.extend(spec.partial_fields(ai));
         }

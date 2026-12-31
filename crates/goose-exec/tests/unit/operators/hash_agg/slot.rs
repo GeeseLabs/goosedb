@@ -324,11 +324,26 @@ mod slot_tests {
             .unwrap()
         };
         let merge = |expr: &Expr, columns: &[Vector]| {
-            let spec = AggSpec::from_expr(expr, &schema).unwrap();
-            let mut accs = ColumnarAccs::new(Arc::new(vec![spec]));
-            accs.push_group();
-            accs.merge_partials(&[0, 0, 0], &[0, 1, 0], columns)
-                .unwrap_err()
+            let specs = Arc::new(vec![AggSpec::from_expr(expr, &schema).unwrap()]);
+            let empty = || {
+                let mut accs = ColumnarAccs::new(specs.clone());
+                accs.push_group();
+                accs
+            };
+            let gids = [0, 0, 0];
+            let rows = [0, 1, 0];
+            let error = empty().merge_partials(&gids, &rows, columns).unwrap_err();
+            if error.code == goose_ir::ErrorCode::Overflow {
+                // Each source row fits on its own. Combining them must fail
+                // at the same aggregate even without a serialization boundary.
+                let mut src = empty();
+                src.push_group();
+                src.merge_partials(&[0, 1], &[], columns).unwrap();
+                let resident = empty().merge_resident(&gids, &rows, &src, 0).unwrap_err();
+                assert_eq!(resident.code, error.code);
+                assert_eq!(resident.message, error.message);
+            }
+            error
         };
         let err = merge(&count, &[pair(0, -1)]);
         assert!(err.message.contains("Negative partial aggregate count"));

@@ -303,6 +303,43 @@ fn visit_decimal_coefficients(
     Ok(1)
 }
 
+pub(super) fn check_decimal_sum(
+    sums: &[i128],
+    flags: &[u8],
+    data_type: &DataType,
+) -> exn::Result<(u8, i8), ExecError> {
+    let DataType::Decimal(p, s) = *data_type else {
+        return Err(exn::Exn::new(ExecError::type_mismatch(
+            "Decimal SUM type mismatch",
+        )));
+    };
+    if flags.iter().any(|v| v & SUM_OVERFLOW != 0) {
+        return Err(exn::Exn::new(ExecError::overflow("Decimal SUM overflow")));
+    }
+    let limit = 10u128.pow(p.into());
+    for &v in sums {
+        if v.unsigned_abs() >= limit {
+            return Err(exn::Exn::new(ExecError::overflow(format!(
+                "DECIMAL({p},{s}) overflow"
+            ))));
+        }
+    }
+    Ok((p, s))
+}
+
+pub(super) fn merge_decimal_total(
+    total: &mut WideDecimal,
+    count: &mut u64,
+    value: WideDecimal,
+    n: u64,
+) -> Result<(), ExecError> {
+    *count = count
+        .checked_add(n)
+        .ok_or_else(|| ExecError::overflow("Decimal partial count exceeds 64 bits"))?;
+    total.merge(value);
+    Ok(())
+}
+
 /// SUM puts the count first and AVG puts it last. Validate counts only for
 /// selected rows with both limbs present, including constant columns.
 fn merge_decimal_limbs(
@@ -312,12 +349,8 @@ fn merge_decimal_limbs(
     totals: &mut [WideDecimal],
     counts: &mut [u64],
 ) -> exn::Result<usize, ExecError> {
-    let mut merge = |group: usize, value, count| -> Result<(), ExecError> {
-        counts[group] = counts[group]
-            .checked_add(count)
-            .ok_or_else(|| ExecError::overflow("Decimal partial count exceeds 64 bits"))?;
-        totals[group].merge(value);
-        Ok(())
+    let mut merge = |group: usize, value, count| {
+        merge_decimal_total(&mut totals[group], &mut counts[group], value, count)
     };
     let (l, h, c) = if sum { (1, 2, 0) } else { (0, 1, 2) };
     let invalid = || ExecError::invalid_sql("Invalid decimal partial state");
@@ -1144,22 +1177,11 @@ impl NumericAcc {
         };
         Ok(match self {
             Self::DecimalSum { sums, flags } => {
-                let DataType::Decimal(p, s) = spec.output_type else {
-                    return Err(exn::Exn::new(ExecError::type_mismatch(
-                        "Decimal SUM type mismatch",
-                    )));
-                };
-                if flags[range.clone()].iter().any(|v| v & SUM_OVERFLOW != 0) {
-                    return Err(exn::Exn::new(ExecError::overflow("Decimal SUM overflow")));
-                }
-                let limit = 10u128.pow(p.into());
-                for &v in &sums[range.clone()] {
-                    if v.unsigned_abs() >= limit {
-                        return Err(exn::Exn::new(ExecError::overflow(format!(
-                            "DECIMAL({p},{s}) overflow"
-                        ))));
-                    }
-                }
+                let (p, s) = check_decimal_sum(
+                    &sums[range.clone()],
+                    &flags[range.clone()],
+                    &spec.output_type,
+                )?;
                 vec![dec(
                     AlignedBuffer::from_slice(&sums[range.clone()]),
                     p,
