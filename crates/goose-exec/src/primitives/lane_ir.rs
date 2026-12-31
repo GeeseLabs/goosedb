@@ -24,6 +24,7 @@ pub(crate) mod eval;
 pub(crate) mod host_call;
 pub(crate) mod load;
 pub(crate) mod lower;
+pub(crate) mod materializer;
 pub(crate) mod operators;
 pub(crate) mod vec_materializer;
 

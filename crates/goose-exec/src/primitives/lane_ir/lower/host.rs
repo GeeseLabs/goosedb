@@ -442,6 +442,12 @@ impl LaneLowerer {
         if !self.allow_host_calls {
             return None;
         }
+        if let [inner_id] = block.outputs[..]
+            && block.nodes[inner_id].infallible
+        {
+            let val = self.lower_single(block)?;
+            return self.coerce_val_or_host(&val, out_dt);
+        }
         let mut child = LaneLowerer::from_schema(Arc::clone(&self.base_schema)).with_host_calls();
         let mut captured = Vec::new();
         if self.projected {

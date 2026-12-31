@@ -46,12 +46,11 @@ use crate::primitives::lane_ir::TileHostEnv;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::TileVecFile;
 use crate::primitives::lane_ir::eval_tile_masked_with_host;
+use crate::primitives::lane_ir::materializer::LaneMaterializer;
 use crate::primitives::lane_ir::operators::KeptIndicesBuf;
-use crate::primitives::lane_ir::operators::LaneMaterializer;
 use crate::primitives::lane_ir::operators::LaneProjection;
 use crate::primitives::lane_ir::operators::TileEvalRelease;
 use crate::primitives::lane_ir::operators::TileRegView;
-use crate::primitives::lane_ir::operators::lane_output_est_bytes;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::pipeline::pipeline_source_schema;
@@ -246,14 +245,13 @@ impl FusedFilterProjectOp {
         };
 
         let max_kept = in_rows;
-        let est_bytes = if self.need_kept_indices {
+        let kept_bytes = if self.need_kept_indices {
             max_kept.saturating_mul(size_of::<u32>())
         } else {
             0
-        }
-        .saturating_add(lane_output_est_bytes(lane_outputs, max_kept));
+        };
         let mut scratch = EvalScratchGuard::default();
-        if let Err(err) = scratch.try_reserve_total(est_bytes) {
+        if let Err(err) = scratch.try_reserve_total(kept_bytes) {
             return Err(ExecError::from_vector(err));
         }
 
@@ -347,17 +345,38 @@ impl FusedFilterProjectOp {
                 };
                 let lanes = (!full).then_some(&lane_buf[..cnt]);
                 if !lane_outputs.is_empty() {
+                    let remaining = rows - base - tile_len;
+                    let max_possible = max_kept.min(kept_rows + cnt + remaining);
                     let bufs = match mats.as_mut() {
                         Some(b) => b,
                         None => {
-                            // Allocate once, on the first surviving tile. Growing geometrically
-                            // could exceed the reservation while both buffers are live.
-                            let remaining = rows - base - tile_len;
+                            let init_cap = if cnt == tile_len {
+                                max_possible
+                            } else {
+                                cnt.next_power_of_two().min(max_possible)
+                            };
                             let built = match self
                                 .projection
-                                .try_materializers(max_kept.min(cnt + remaining))
+                                .try_materializers_metered(init_cap, &mut scratch)
                             {
                                 Ok(b) => b,
+                                Err(err)
+                                    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                                        && init_cap > cnt =>
+                                {
+                                    match self
+                                        .projection
+                                        .try_materializers_metered(cnt, &mut scratch)
+                                    {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            if let Some(v) = vecs.as_mut() {
+                                                v.clear_tile();
+                                            }
+                                            return Err(Some(e));
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     if let Some(v) = vecs.as_mut() {
                                         v.clear_tile();
@@ -374,6 +393,19 @@ impl FusedFilterProjectOp {
                         vecs: vecs.as_ref(),
                     };
                     for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
+                        let needs_valid = (regs.valid[spec.reg.0 as usize] & mask) != mask;
+                        if let Err(err) = mat.ensure_append_metered(
+                            &spec.data_type,
+                            kept_rows + cnt,
+                            max_possible,
+                            needs_valid,
+                            &mut scratch,
+                        ) {
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(Some(err));
+                        }
                         if let Err(err) =
                             mat.append_tile(kept_rows, mask, lanes, tile_view, spec.reg)
                         {

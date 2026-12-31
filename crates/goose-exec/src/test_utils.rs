@@ -912,9 +912,12 @@ pub mod primitives {
                 batch.selection.as_ref(),
             )
             .expect("HostBatchView covers span columns");
-            let mut mat = crate::primitives::lane_ir::operators::LaneMaterializer::try_with_capacity_for_test(&out_dt, n)?;
+            let mut mat =
+                crate::primitives::lane_ir::materializer::LaneMaterializer::try_with_capacity(
+                    &out_dt, n,
+                )?;
             if view.sel_slice().is_some() {
-                mat.pad_sparse_init_for_test(n);
+                mat.pad_sparse_init(n);
             }
             let mut regs = TileRegisterFile::for_program(&program);
             let mut vecs = TileVecFile::for_program(&program);
@@ -957,7 +960,7 @@ pub mod primitives {
                         regs: &regs,
                         vecs: Some(&vecs),
                     };
-                    mat.write_sparse_tile_for_test(
+                    mat.write_sparse_tile(
                         sel_indices,
                         base,
                         tile_len,
@@ -1011,7 +1014,7 @@ pub mod primitives {
                     base += tile_len;
                 }
             }
-            mat.into_vector_for_test(n)
+            mat.into_vector(n)
         }
 
         /// Lowers `predicate` through `LaneFilterEval::try_compile` and evaluates it directly via
