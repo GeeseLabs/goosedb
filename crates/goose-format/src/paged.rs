@@ -26,6 +26,7 @@ mod encode_bytes;
 mod fastlanes;
 mod index;
 mod int_like;
+mod offsets;
 mod pfor;
 mod pruning;
 mod snappy;
@@ -59,6 +60,10 @@ pub use self::index::PageIndex;
 pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
+pub use self::offsets::DecodedPageOffsets;
+pub use self::offsets::OffsetsBlock;
+pub use self::offsets::OffsetsPageKind;
+pub use self::offsets::predicates_supported_by_offsets;
 pub use self::pruning::page_pruned_by_predicates;
 use crate::IoError;
 use crate::schema::PhysicalType;
@@ -80,7 +85,9 @@ pub(crate) const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;
 const PAGE_INDEX_FIXED_ENTRY_BYTES: u16 = 26;
 const PAGE_INDEX_INCOMPAT_SUB_BLOCKS: u16 = 1 << 0;
-const SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS: u16 = PAGE_INDEX_INCOMPAT_SUB_BLOCKS;
+const PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS: u16 = 1 << 1;
+const SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS: u16 =
+    PAGE_INDEX_INCOMPAT_SUB_BLOCKS | PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
 const STAT_KIND_MINMAX: u8 = 1;
 const STAT_KIND_SUB_BLOCKS: u8 = 2;
 const SUB_BLOCK_ENTRY_BYTES: usize = 21;
@@ -100,6 +107,7 @@ pub struct PagedColumnMeta {
     pub dict: Option<BlockSpan>,
     pub fsst: Option<BlockSpan>,
     pub zstd_dict: Option<BlockSpan>,
+    pub offsets: Option<BlockSpan>,
     pub page_count: u32,
     pub physical_type: PhysicalType,
 }
@@ -147,6 +155,9 @@ impl PagedColumnMeta {
         if let Some(span) = &self.zstd_dict {
             check_span(span, "zstd dict")?;
         }
+        if let Some(span) = &self.offsets {
+            check_span(span, "offsets")?;
+        }
         Ok(())
     }
 
@@ -161,6 +172,9 @@ impl PagedColumnMeta {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
         if let Some(s) = &self.zstd_dict {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
+        if let Some(s) = &self.offsets {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
         total
@@ -258,15 +272,66 @@ pub(crate) mod test_utils {
     pub use crate::paged::encode::PagedColumnWriteResult;
     pub use crate::paged::encode::WriteColOpts;
     pub use crate::paged::encode::sample_page_ranges;
-    pub use crate::paged::encode::write_paged_column;
-    pub use crate::paged::encode::write_u64_column;
     pub use crate::paged::encode_bytes::dict_pays_off;
     pub use crate::paged::encode_bytes::dict_prefix_too_distinct;
     pub use crate::paged::encode_bytes::encode_dict_sidecar;
     pub use crate::paged::encode_bytes::encode_plain_page;
     pub use crate::paged::encode_bytes::encode_utf8_plain_body;
     pub use crate::paged::encode_bytes::spread_sample_too_distinct;
-    pub use crate::paged::encode_bytes::write_bytes_column;
+
+    /// Test wrapper that writes the column's deferred `PGI1` page index immediately after the
+    /// column chunk.
+    pub fn write_u64_column(
+        out: &mut (impl std::io::Seek + std::io::Write),
+        vals: &[u64],
+        nulls: Option<&goose_vector::Bitmap>,
+        opts: WriteColOpts,
+    ) -> exn::Result<PagedColumnWriteResult, crate::IoError> {
+        let mut res = crate::paged::encode::write_u64_column(out, vals, nulls, opts)?;
+        res.meta.page_index = crate::paged::encode::write_block_span(out, &res.page_index_bytes)?;
+        Ok(res)
+    }
+
+    /// Test wrapper that writes the column's deferred `PGI1` page index immediately after the
+    /// column chunk so standalone paged-column tests can read it directly from `out`.
+    pub fn write_paged_column(
+        out: &mut (impl std::io::Seek + std::io::Write),
+        field: &goose_ir::Field,
+        vector: &goose_vector::Vector,
+        encoding_choice: crate::encoding::EncodingChoice,
+        codec_choice: crate::encoding::CodecChoice,
+        profile: crate::EncoderProfile,
+        page_rows: usize,
+    ) -> exn::Result<PagedColumnWriteResult, crate::IoError> {
+        let mut res = crate::paged::encode::write_paged_column(
+            out,
+            field,
+            vector,
+            encoding_choice,
+            codec_choice,
+            profile,
+            page_rows,
+        )?;
+        res.meta.page_index = crate::paged::encode::write_block_span(out, &res.page_index_bytes)?;
+        Ok(res)
+    }
+
+    /// Test wrapper that writes the column's deferred `PGI1` page index immediately after the
+    /// column chunk.
+    pub fn write_bytes_column<'a>(
+        out: &mut (impl std::io::Seek + std::io::Write),
+        num_rows: usize,
+        get_row: impl Fn(usize) -> &'a [u8],
+        is_utf8: bool,
+        nulls: Option<&goose_vector::Bitmap>,
+        opts: WriteColOpts,
+    ) -> exn::Result<PagedColumnWriteResult, crate::IoError> {
+        let mut res = crate::paged::encode_bytes::write_bytes_column(
+            out, num_rows, get_row, is_utf8, nulls, opts,
+        )?;
+        res.meta.page_index = crate::paged::encode::write_block_span(out, &res.page_index_bytes)?;
+        Ok(res)
+    }
     pub use crate::paged::fastlanes::FL_BLOCK;
     pub use crate::paged::fastlanes::FlCmp;
     pub use crate::paged::fastlanes::FlPredicate;

@@ -155,6 +155,7 @@ impl Page {
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
+            page_offsets: None,
         };
         match selected {
             Some(rows) => decode_page_selected(raw, &self.entry, decode_ctx, rows, &mut scratch),
@@ -272,6 +273,7 @@ fn shredded_without_residual_rejects_invalid_headers() {
         emit_narrow_i64: false,
         dict: None,
         fsst: None,
+        page_offsets: None,
     };
     for len in [0, 1, 4, page.bytes.len() - 1] {
         assert!(decode_page(&page.bytes[..len], &page.entry, ctx, &mut scratch).is_err());

@@ -17,6 +17,7 @@ use exn::Result;
 use crate::IoError;
 use crate::paged::PAGE_INDEX_FIXED_ENTRY_BYTES;
 use crate::paged::PAGE_INDEX_HEADER_BYTES;
+use crate::paged::PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
 use crate::paged::PAGE_INDEX_INCOMPAT_SUB_BLOCKS;
 use crate::paged::PAGE_INDEX_MAGIC;
 use crate::paged::PAGE_INDEX_VERSION;
@@ -241,6 +242,7 @@ impl PageEntry {
 #[derive(Clone, Debug)]
 pub struct PageIndex {
     pub pages: Vec<PageEntry>,
+    pub split_offsets: bool,
 }
 
 impl PageIndex {
@@ -251,11 +253,14 @@ impl PageIndex {
             .pages
             .iter()
             .any(|p| matches!(p.layout, PageLayout::SubBlocks(_)));
-        let incompat_flags = if has_sub_blocks {
+        let mut incompat_flags = if has_sub_blocks {
             PAGE_INDEX_INCOMPAT_SUB_BLOCKS
         } else {
             0u16
         };
+        if self.split_offsets {
+            incompat_flags |= PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
+        }
         let mut out = Vec::with_capacity(PAGE_INDEX_HEADER_BYTES + self.pages.len() * 48);
         out.extend_from_slice(PAGE_INDEX_MAGIC);
         out.extend_from_slice(&PAGE_INDEX_VERSION.to_le_bytes());
@@ -347,6 +352,7 @@ impl PageIndex {
                 "Unsupported Goose page index incompatible flags 0x{incompat_flags:04x}"
             )));
         }
+        let split_offsets = (incompat_flags & PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS) != 0;
         // Bytes 10..12 are compat_flags, safely ignored by older readers.
         let count = u32::from_le_bytes(src[12..16].try_into().unwrap());
         if count != expected_pages {
@@ -522,6 +528,11 @@ impl PageIndex {
                     "Unexpected sub-blocks metadata on non-SubBlocks page"
                 ));
             }
+            if split_offsets && encoding == PageEncoding::DictBitPack {
+                exn::bail!(IoError::data_corruption(
+                    "DictBitPack page cannot carry split-offsets flag"
+                ));
+            }
             let layout = if encoding == PageEncoding::SubBlocks {
                 PageLayout::SubBlocks(sub_blocks.into_boxed_slice())
             } else {
@@ -543,7 +554,10 @@ impl PageIndex {
                 "Trailing bytes in Goose page index"
             ));
         }
-        Ok(Self { pages })
+        Ok(Self {
+            pages,
+            split_offsets,
+        })
     }
 }
 

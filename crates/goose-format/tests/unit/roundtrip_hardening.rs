@@ -87,6 +87,7 @@ fn check_pages(
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
+            page_offsets: None,
         };
         let full = decode_page(raw, &page, ctx, &mut scratch).unwrap();
         assert_eq!(full.len(), rows);

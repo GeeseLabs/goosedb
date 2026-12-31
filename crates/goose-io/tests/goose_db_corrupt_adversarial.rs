@@ -834,34 +834,32 @@ fn footer_slots(bytes: &[u8]) -> Vec<Slot> {
     for i in sample(b.paged_page_index.len()) {
         span_slots(&b.paged_page_index[i], format!("{prefix}.page_index[{i}]"));
     }
-    for (key, spans) in [
-        ("dict", &b.dict_spans),
-        ("fsst", &b.fsst_spans),
-        ("zstd", &b.zstd_dict_spans),
-    ] {
-        for i in sample(spans.len()) {
-            span_slots(&spans[i].span, format!("{prefix}.{key}[{i}]"));
+    for i in sample(b.streams.len()) {
+        let entry = &b.streams[i];
+        if (entry.flags.to_native() & goose_format::stripe::STREAM_FLAG_ADVISORY) == 0 {
+            let kind = entry.kind.to_native();
+            span_slots(&entry.span, format!("{prefix}.stream[{i}:k{kind}]"));
         }
     }
-    for (key, spans) in [
-        ("bloom", &b.bloom_spans),
-        ("page_dict_mask", &b.page_dict_mask_spans),
-    ] {
-        for i in sample(spans.len()) {
-            let span = &spans[i].span;
-            let name = format!("{prefix}.{key}[{i}]");
-            scalar!(span.offset, format!("{name}.offset"), AdvisorySpan);
+    drop(span_slots);
+    for i in sample(b.streams.len()) {
+        let entry = &b.streams[i];
+        if (entry.flags.to_native() & goose_format::stripe::STREAM_FLAG_ADVISORY) != 0 {
+            let kind = entry.kind.to_native();
+            let label = format!("{prefix}.stream[{i}:k{kind}]");
+            let span = &entry.span;
+            scalar!(span.offset, format!("{label}.offset"), AdvisorySpan);
             scalar!(
                 span.compressed_len,
-                format!("{name}.compressed_len"),
+                format!("{label}.compressed_len"),
                 AdvisorySpan
             );
             scalar!(
                 span.uncompressed_len,
-                format!("{name}.uncompressed_len"),
+                format!("{label}.uncompressed_len"),
                 AdvisorySpan
             );
-            scalar!(span.crc32, format!("{name}.crc32"), AdvisorySpan);
+            scalar!(span.crc32, format!("{label}.crc32"), AdvisorySpan);
         }
     }
     slots
@@ -4600,20 +4598,13 @@ mod differential_fuzzer {
                 offset(&view, &sp.crc32),
             ));
         }
-        for (label, list) in [
-            ("dict", &b.dict_spans),
-            ("fsst", &b.fsst_spans),
-            ("zstd_dict", &b.zstd_dict_spans),
-            ("bloom", &b.bloom_spans),
-            ("page_dict_mask", &b.page_dict_mask_spans),
-        ] {
-            for (i, entry) in list.iter().enumerate() {
-                candidates.push((
-                    format!("{label}[{i}]"),
-                    archived_span(&entry.span),
-                    offset(&view, &entry.span.crc32),
-                ));
-            }
+        for (i, entry) in b.streams.iter().enumerate() {
+            let kind = entry.kind.to_native();
+            candidates.push((
+                format!("stream_k{kind}[{i}]"),
+                archived_span(&entry.span),
+                offset(&view, &entry.span.crc32),
+            ));
         }
         if candidates.is_empty() {
             return None;
@@ -4710,9 +4701,12 @@ mod differential_fuzzer {
         }
 
         let zstd_dict_bytes = b
-            .zstd_dict_spans
+            .streams
             .iter()
-            .find(|e| e.chunk_idx.to_native() as usize == chunk_idx)
+            .find(|e| {
+                e.chunk_idx.to_native() as usize == chunk_idx
+                    && e.kind.to_native() == goose_format::stripe::StreamKind::ZstdDict.as_u16()
+            })
             .and_then(|e| {
                 let sp = archived_span(&e.span);
                 let s = usize::try_from(sp.offset).ok()?;
@@ -5075,11 +5069,18 @@ mod differential_fuzzer {
         let archive = footer_bytes(bytes);
         let view = view_from_footer(&archive);
         let b = &view.archived_footer().stripes;
-        *stats.sidecars.entry("dict").or_default() += b.dict_spans.len();
-        *stats.sidecars.entry("fsst").or_default() += b.fsst_spans.len();
-        *stats.sidecars.entry("zstd_dict").or_default() += b.zstd_dict_spans.len();
-        *stats.sidecars.entry("bloom").or_default() += b.bloom_spans.len();
-        *stats.sidecars.entry("page_dict_mask").or_default() += b.page_dict_mask_spans.len();
+        for entry in b.streams.iter() {
+            let label = match goose_format::stripe::StreamKind::from_u16(entry.kind.to_native()) {
+                Some(goose_format::stripe::StreamKind::Dictionary) => "dict",
+                Some(goose_format::stripe::StreamKind::FsstTable) => "fsst",
+                Some(goose_format::stripe::StreamKind::ZstdDict) => "zstd_dict",
+                Some(goose_format::stripe::StreamKind::BloomFilter) => "bloom",
+                Some(goose_format::stripe::StreamKind::PageDictMask) => "page_dict_mask",
+                Some(goose_format::stripe::StreamKind::VarlenOffsets) => "varlen_offsets",
+                None => "unknown_advisory",
+            };
+            *stats.sidecars.entry(label).or_default() += 1;
+        }
         for i in 0..b.paged_page_index.len() {
             let pi_span = archived_span(&b.paged_page_index[i]);
             let data_len = b.paged_data_len[i].to_native();

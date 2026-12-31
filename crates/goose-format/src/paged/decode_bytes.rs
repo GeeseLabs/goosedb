@@ -1059,6 +1059,58 @@ impl SharedDict {
     pub fn utf8_values(&self) -> Option<&Arc<FlatVector>> {
         self.utf8_values.as_ref()
     }
+
+    /// Evaluates `ByteLen` (`char_length = false`) or `CharLen` (`char_length = true`) once over
+    /// all `Utf8`/`Binary` entries of this stripe dictionary, returning a shared `Int32`
+    /// `FlatVector` ready for `Vector::Dictionary` emission without touching row payloads.
+    pub fn compute_length_values(
+        &self,
+        char_length: bool,
+    ) -> Result<Option<Arc<FlatVector>>, IoError> {
+        let to_i32 = |n: usize| -> Result<i32, IoError> {
+            i32::try_from(n).map_err(|_| IoError::overflow("String length exceeds INT").into())
+        };
+        match &self.vector {
+            Vector::Flat(FlatVector::Utf8 {
+                views,
+                buffers,
+                is_ascii,
+                ..
+            }) => {
+                let mut out = MutableBuffer::<i32>::with_capacity(views.len());
+                if !char_length || *is_ascii {
+                    for v in views.as_slice() {
+                        out.push(to_i32(v.len as usize)?);
+                    }
+                } else {
+                    for v in views.as_slice() {
+                        let s = v.as_str(buffers);
+                        let count = if s.is_ascii() {
+                            s.len()
+                        } else {
+                            s.chars().count()
+                        };
+                        out.push(to_i32(count)?);
+                    }
+                }
+                Ok(Some(Arc::new(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: None,
+                })))
+            }
+            Vector::Flat(FlatVector::Binary { views, .. }) => {
+                let mut out = MutableBuffer::<i32>::with_capacity(views.len());
+                for v in views.as_slice() {
+                    out.push(to_i32(v.0.len as usize)?);
+                }
+                Ok(Some(Arc::new(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: None,
+                })))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Decodes an uncompressed Goose page directly into a `goose_vector::Vector`. `narrow` emits a

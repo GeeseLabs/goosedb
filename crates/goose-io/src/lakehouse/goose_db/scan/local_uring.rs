@@ -24,6 +24,7 @@ use goose_vector::RowVector;
 use goose_vector::TableSource;
 
 use crate::IoError;
+use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseTableSource;
 use crate::goose_db::scan::cursor::open_goose_morsel_cursor;
@@ -151,7 +152,7 @@ fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<Colum
         for stage in &gm.stages {
             push_unique(stage.local_col);
         }
-        for lc in active_local {
+        for &lc in &active_local {
             push_unique(lc);
         }
     } else {
@@ -169,6 +170,15 @@ fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<Colum
     for lc in target_local_cols {
         let orig_col = *gm.needed_cols.get(lc)?;
         let p = sv.column(orig_col).and_then(|c| c.paged_meta()).ok()?;
+        let offsets_only = !active_local.contains(&lc)
+            && p.offsets.is_some()
+            && gm.stages.iter().any(|st| st.local_col == lc)
+            && gm.stages.iter().filter(|st| st.local_col == lc).all(|st| {
+                predicates_supported_by_offsets(&st.preds, &gm.schema.field(lc).data_type)
+            });
+        if offsets_only {
+            continue;
+        }
         if let Some(contiguous_len) = check_coalesce_whole_col(&p) {
             reqs.push(ColumnRangeReq {
                 col_idx: orig_col,

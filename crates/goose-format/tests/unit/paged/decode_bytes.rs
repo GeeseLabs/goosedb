@@ -177,6 +177,7 @@ mod tests {
             emit_narrow_i64: false,
             dict: Some(&shared),
             fsst: None,
+            page_offsets: None,
         };
         let vec_a = decode_page(&raw_a, &entry, ctx, &mut scratch).unwrap();
         let vec_b = decode_page(&raw_b, &entry, ctx, &mut scratch).unwrap();

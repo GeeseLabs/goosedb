@@ -624,6 +624,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             ),
             min_max: PageMinMax::None,
         }],
+        split_offsets: false,
     };
     let err = PageIndex::decode(&aliased.encode().unwrap(), 1, 32).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
@@ -668,6 +669,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             ),
             min_max: PageMinMax::None,
         }],
+        split_offsets: false,
     };
     let err = PageIndex::decode(&oom_bomb.encode().unwrap(), 1, 96).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
@@ -694,6 +696,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             ),
             min_max: PageMinMax::None,
         }],
+        split_offsets: false,
     }
     .encode()
     .unwrap();

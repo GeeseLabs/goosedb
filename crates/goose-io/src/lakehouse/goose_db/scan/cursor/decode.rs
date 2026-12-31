@@ -74,12 +74,24 @@ impl GooseMorselCursor {
             && (self.morsel.pushed_agg.is_some() && field.data_type.is_narrow_decimal()
                 || self.morsel.narrow_decimal_cols.get(col_idx) == Some(&true));
         let entry = &meta.shared.index.pages[p_idx];
+        let page_offsets = match meta.shared.offsets.as_deref() {
+            Some(offsets_block) => Some(offsets_block.decode_page(
+                p_idx,
+                entry.num_rows as usize,
+                entry.null_count,
+                &mut meta.decomp,
+                decomp_ctx,
+                &mut scratch.tmp_u64,
+            )?),
+            None => None,
+        };
         let decode_ctx = ColumnDecodeContext {
             field: &field,
             physical_type: meta.shared.physical_type,
             emit_narrow_i64,
             dict: meta.shared.dict.as_ref(),
             fsst: meta.shared.fsst.as_deref(),
+            page_offsets: page_offsets.as_ref(),
         };
         let vec = match &col.payload_raw.as_ref().expect("loaded payload slots")[slot] {
             PayloadSlotData::Decompressed(raw) => {
@@ -101,6 +113,7 @@ impl GooseMorselCursor {
                         bytes,
                         entry,
                         &field,
+                        page_offsets.as_ref(),
                         &mut meta.decomp,
                         decomp_ctx,
                         scratch,
@@ -127,12 +140,16 @@ impl GooseMorselCursor {
                         entry.codec(),
                         decomp_ctx,
                     )?;
-                    decode_plain_bytes_owned(
-                        owned,
-                        entry.num_rows as usize,
-                        &field.data_type,
-                        scratch,
-                    )?
+                    if let Some(po) = page_offsets.as_ref() {
+                        po.decode_plain_payload_owned(owned)?
+                    } else {
+                        decode_plain_bytes_owned(
+                            owned,
+                            entry.num_rows as usize,
+                            &field.data_type,
+                            scratch,
+                        )?
+                    }
                 } else {
                     let raw = meta.decomp.decompress(
                         bytes,
@@ -149,12 +166,14 @@ impl GooseMorselCursor {
                 let mut sb_iter = sb_bytes.iter().peekable();
                 let sub_blocks = entry.sub_blocks();
                 let mut parts = Vec::with_capacity(sub_blocks.len());
+                let mut row_start = 0usize;
                 for (sb_idx, sb) in sub_blocks.iter().enumerate() {
                     if let Some((_, bytes)) = sb_iter.next_if(|&&(idx, _)| idx == sb_idx) {
                         let part = decode_sub_block_raw(
                             bytes,
                             sb,
                             &field,
+                            page_offsets.as_ref().map(|po| (po, row_start)),
                             &mut meta.decomp,
                             decomp_ctx,
                             scratch,
@@ -174,6 +193,7 @@ impl GooseMorselCursor {
                             sb.num_rows as usize,
                         )));
                     }
+                    row_start = row_start.saturating_add(sb.num_rows as usize);
                 }
                 let combined = if parts.len() == 1 {
                     parts.pop().expect("single sub-block")
