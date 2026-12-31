@@ -35,6 +35,7 @@ use crate::operators::hash_agg::table::I64KeyStore;
 use crate::operators::hash_agg::table::RowKeyStore;
 use crate::operators::hash_agg::table::Utf8KeyStore;
 use crate::pool::MorselThreadPool;
+use crate::primitives::radix_scatter::group_partition;
 
 /// Target per-driver L2 working-set budget (~192 KiB for hash slots, keys, and accumulators,
 /// leaving headroom inside a 256 KiB+ L2 cache for input batches and scratch buffers).
@@ -51,7 +52,6 @@ pub(crate) fn scatter_partition_rows(
     const_null: bool,
     num_partitions: usize,
 ) {
-    let p_mask = num_partitions - 1;
     for pr in part_rows.iter_mut() {
         pr.clear();
     }
@@ -63,33 +63,21 @@ pub(crate) fn scatter_partition_rows(
         }
         return;
     }
-    if let Some(bm) = nulls {
-        if active_indices.is_empty() {
-            for (r, &h) in hash_buf.iter().enumerate() {
-                let p = if bm.is_set(r) {
-                    ((h >> 48) as usize) & p_mask
-                } else {
-                    0
-                };
-                part_rows[p].push(r);
-            }
+    let mut place = |row: usize, hash| {
+        let hash = if nulls.is_some_and(|bm| !bm.is_set(row)) {
+            0
         } else {
-            for &r in active_indices {
-                let p = if bm.is_set(r) {
-                    ((hash_buf[r] >> 48) as usize) & p_mask
-                } else {
-                    0
-                };
-                part_rows[p].push(r);
-            }
-        }
-    } else if active_indices.is_empty() {
-        for (r, &h) in hash_buf.iter().enumerate() {
-            part_rows[((h >> 48) as usize) & p_mask].push(r);
+            hash
+        };
+        part_rows[group_partition(hash, num_partitions)].push(row);
+    };
+    if active_indices.is_empty() {
+        for (row, &hash) in hash_buf.iter().enumerate() {
+            place(row, hash);
         }
     } else {
-        for &r in active_indices {
-            part_rows[((hash_buf[r] >> 48) as usize) & p_mask].push(r);
+        for &row in active_indices {
+            place(row, hash_buf[row]);
         }
     }
 }

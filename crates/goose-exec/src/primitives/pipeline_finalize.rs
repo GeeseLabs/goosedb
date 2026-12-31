@@ -47,6 +47,7 @@ use crate::primitives::pipeline::PartialChunks;
 use crate::primitives::pipeline::PrimitiveMode;
 use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
+use crate::primitives::radix_scatter::group_partition;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::probe_groups;
 use crate::spill_arbiter::CheckCancelled;
@@ -367,7 +368,6 @@ fn merge_grouped_partitions<K: PackedKey>(
         .max(num_drivers)
         .min(LEVEL1_FANOUT)
         .next_power_of_two();
-    let pmask = num_parts - 1;
     // Size buckets exactly, even under skew. The reservation covers one gid per group.
     let mut bucket_res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesBuckets");
     bucket_res.try_resize(total_groups.saturating_mul(size_of::<u32>()))?;
@@ -379,7 +379,7 @@ fn merge_grouped_partitions<K: PackedKey>(
                 if src_t.null_group == Some(gid as u32) {
                     0
                 } else {
-                    ((src_t.hashes[gid] >> 48) as usize) & pmask
+                    group_partition(src_t.hashes[gid], num_parts)
                 }
             };
             let mut counts = [0usize; LEVEL1_FANOUT];
