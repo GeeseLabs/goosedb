@@ -16,6 +16,7 @@
 //! return either complete batches or a pipeline source for the parent.
 //!
 //! - [`execute`] chooses a grouping strategy for one request.
+//! - [`inputs`] binds raw rows for replayable aggregates.
 //! - [`standard`] runs the hash grouping path, including spill and parallel group sizing.
 //! - [`unique_bypass`] skips final hashing when the input group key is proven unique.
 //! - [`deferred_keys`] defers functionally dependent join keys until after grouping.
@@ -24,6 +25,7 @@
 pub(crate) mod deferred_keys;
 pub(crate) mod dictionary;
 pub(crate) mod execute;
+pub(crate) mod inputs;
 pub(crate) mod lineage;
 pub(crate) mod partial;
 pub(crate) mod sink;

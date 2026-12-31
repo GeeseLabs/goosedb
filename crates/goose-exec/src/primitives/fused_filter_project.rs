@@ -459,6 +459,7 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
         | StreamStep::CandidateJoin(_) => Some(cur.clone()),
         StreamStep::NotIn(op) => Some(op.output_schema().clone()),
         StreamStep::Project { op, .. } => Some(op.output_schema.as_ref().clone()),
+        StreamStep::AggregateInputs(op) => Some(op.output_schema.as_ref().clone()),
         StreamStep::FusedFilterProject(op) => Some(op.output_schema().as_ref().clone()),
         StreamStep::ElidedJoinProject { output_schema, .. }
         | StreamStep::HashJoinProbe { output_schema, .. } => Some(output_schema.as_ref().clone()),
