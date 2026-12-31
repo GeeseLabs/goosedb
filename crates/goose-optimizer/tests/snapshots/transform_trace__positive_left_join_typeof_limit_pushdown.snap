@@ -63,6 +63,7 @@ Limit: skip=0, fetch=Some(5)
 [post-layout iter 3] ProjectionPruning (unchanged)
 [post-layout iter 3] RedundantElimination (unchanged)
 [post-layout iter 3] EagerDistinctPushdown (unchanged)
+[post-layout iter 3] SubColumnProjection (unchanged)
 [post-layout iter 3] Canonicalize (unchanged) [verify: ok]
 
 == Final Logical Plan == [verify: ok]

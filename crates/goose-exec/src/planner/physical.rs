@@ -42,6 +42,27 @@ use crate::planner::BuildSide;
 
 /// Extend an explicit scan projection with any columns referenced by pushed filters.
 pub(crate) fn extend_projection_with_filters(spec: &TableScanSpec) -> Option<Vec<usize>> {
+    if spec.has_scan_fields() || !spec.filter_scan_fields.is_empty() {
+        let mut projection: Vec<usize> = spec
+            .scan_fields
+            .iter()
+            .chain(&spec.filter_scan_fields)
+            .map(|sf| sf.col)
+            .collect();
+        if !spec.has_scan_fields()
+            && let Some(proj) = &spec.projection
+        {
+            projection.extend(proj.iter().copied());
+        }
+        let mut names = HashSet::new();
+        for predicate in &spec.filters {
+            predicate.referenced_columns(&mut names);
+        }
+        projection.extend(names.iter().filter_map(|name| spec.schema.index_of(name)));
+        projection.sort_unstable();
+        projection.dedup();
+        return Some(projection);
+    }
     let mut projection = spec.projection.clone()?;
     let mut names = HashSet::new();
     for predicate in &spec.filters {

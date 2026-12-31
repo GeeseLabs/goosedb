@@ -304,7 +304,16 @@ impl GooseMorselCursor {
             .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
 
         let active_pages = std::mem::take(&mut self.active_pages);
-        for (slot, (p_idx, sel, mut decoded_cols)) in active_pages.into_iter().enumerate() {
+        for (
+            slot,
+            crate::goose_db::scan::cursor::ActiveV2Page {
+                page_idx: p_idx,
+                sel,
+                mut decoded_cols,
+                ..
+            },
+        ) in active_pages.into_iter().enumerate()
+        {
             let (_, p_rows) = self.page_row_starts[p_idx];
             let active_cnt = sel.as_ref().map_or(p_rows, SelectivityVector::active_count);
             if active_cnt == 0 {

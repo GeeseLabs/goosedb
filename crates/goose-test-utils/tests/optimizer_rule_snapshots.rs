@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use goose_exec::PhysicalPlanner;
 use goose_io::MemoryTableSource;
+use goose_ir::ColumnProjection;
 use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -2383,7 +2384,126 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("CommonSubplans", "common_subplans"),
     ("JoinReorder", "join_reorder"),
     ("EagerDistinctPushdown", "eager_distinct_pushdown"),
+    ("SubColumnProjection", "sub_column_projection"),
 ];
+
+struct SubColumnMemoryTable {
+    inner: MemoryTableSource,
+}
+
+impl TableSource for SubColumnMemoryTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    fn supports_sub_column_projection(&self, col: usize, projection: ColumnProjection) -> bool {
+        let Some(field) = self.inner.schema().fields.get(col) else {
+            return false;
+        };
+        projection.output_type(&field.data_type).is_some()
+    }
+
+    fn plan_morsels(
+        &self,
+        req: goose_vector::ScanPlanRequest<'_>,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.inner.plan_morsels(req)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        morsel_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        self.inner.read_morsel(morsel, morsel_size)
+    }
+
+    fn estimated_row_count(&self) -> Option<Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+}
+
+#[test]
+fn rule_sub_column_projection() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("phrase", DataType::Utf8, true),
+    ]);
+    let batch = make_batch(
+        &schema,
+        vec![
+            vec![
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(2),
+                ScalarValue::Int32(3),
+                ScalarValue::Int32(4),
+                ScalarValue::Int32(5),
+            ],
+            vec![
+                ScalarValue::Utf8("https://example.com".into()),
+                ScalarValue::Utf8(String::new()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("你好".into()),
+                ScalarValue::Utf8("café".into()),
+            ],
+            vec![
+                ScalarValue::Utf8("goosedb".into()),
+                ScalarValue::Utf8(String::new()),
+                ScalarValue::Utf8("rust".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("sql".into()),
+            ],
+        ],
+    );
+    ctx.register_table(
+        "pages",
+        Arc::new(SubColumnMemoryTable {
+            inner: MemoryTableSource::new("pages", schema, vec![batch]),
+        }),
+    );
+
+    run_rule_suite(
+        &ctx,
+        "SubColumnProjection",
+        "sub_column_projection",
+        &[
+            RuleCase {
+                name: "positive_avg_length_and_non_empty_shares_char_len",
+                sql: "SELECT AVG(LENGTH(url)), COUNT(*) FROM pages WHERE url <> ''",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_empty_test_lowers_to_byte_len",
+                sql: "SELECT id, COUNT(*) FROM pages WHERE phrase <> '' GROUP BY id ORDER BY id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_null_check_lowers_to_is_valid",
+                sql: "SELECT COUNT(*) FILTER (WHERE url IS NULL), COUNT(*) FILTER (WHERE url IS NOT NULL) FROM pages",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_full_and_length_keeps_full_column",
+                sql: "SELECT LOWER(url), AVG(LENGTH(url)) FROM pages GROUP BY 1 ORDER BY 1 NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
 
 #[test]
 fn all_registered_rules_have_snapshot_coverage() {

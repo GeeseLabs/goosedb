@@ -62,6 +62,8 @@ pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
 /// Scan-level query inputs for planning `.goose` stripes.
 pub(crate) struct GooseScanPlanInput<'a> {
     pub(crate) projection: Option<&'a [usize]>,
+    pub(crate) scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub(crate) filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
     pub(crate) filters: &'a [Expr],
     pub(crate) runtime_filters: &'a [RuntimeFilter],
     pub(crate) drivers: usize,
@@ -94,6 +96,30 @@ pub(crate) fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) ->
 }
 
 impl GooseTableSource {
+    /// Builds the combined filter schema (`base_schema ++ derived_scan_fields`) and a slot map
+    /// translating each schema slot back to `(orig_base_col, ColumnProjection)`.
+    pub(crate) fn build_sub_column_filter_schema(
+        &self,
+        scan_fields: &[goose_ir::ScanField],
+        filter_scan_fields: &[goose_ir::ScanField],
+    ) -> (Schema, Vec<(usize, goose_ir::ColumnProjection)>) {
+        let mut fields = self.schema.fields.to_vec();
+        let mut slot_map: Vec<(usize, goose_ir::ColumnProjection)> = (0..self.schema.len())
+            .map(|i| (i, goose_ir::ColumnProjection::Full))
+            .collect();
+        for sf in scan_fields.iter().chain(filter_scan_fields) {
+            if sf.projection != goose_ir::ColumnProjection::Full
+                && self.supports_sub_column_projection(sf.col, sf.projection)
+                && let Some(base) = self.schema.fields.get(sf.col)
+                && let Ok(derived) = sf.projection.field_for(base, &self.name, sf.id)
+            {
+                fields.push(derived);
+                slot_map.push((sf.col, sf.projection));
+            }
+        }
+        (Schema::new(fields), slot_map)
+    }
+
     /// Completes a split planned by [`Self::plan_morsels_with_shared_state`] with its
     /// prefetch ticket and the Iceberg position deletes of its file.
     pub(crate) fn finish_planned_morsel(
@@ -303,6 +329,8 @@ impl GooseTableSource {
         let (planned, stats) = self.plan_stripes(
             GooseScanPlanInput {
                 projection: req.projection,
+                scan_fields: req.scan_fields,
+                filter_scan_fields: req.filter_scan_fields,
                 filters: req.filters,
                 runtime_filters: req.runtime_filters,
                 drivers: req.drivers.unwrap_or(1),
@@ -351,6 +379,8 @@ impl GooseTableSource {
     ) -> Result<(Vec<PlannedGooseMorsel>, ScanPlanStats), IoError> {
         let GooseScanPlanInput {
             projection,
+            scan_fields,
+            filter_scan_fields,
             filters,
             runtime_filters,
             drivers,
@@ -361,6 +391,22 @@ impl GooseTableSource {
             prefetch_plans,
             skip_stripe,
         } = ctx;
+        let active_scan_fields = scan_fields.filter(|sfs| !sfs.is_empty());
+        let active_filter_scan_fields = filter_scan_fields.filter(|sfs| !sfs.is_empty());
+        let (filter_schema, filter_slot_map) =
+            if active_scan_fields.is_some() || active_filter_scan_fields.is_some() {
+                self.build_sub_column_filter_schema(
+                    active_scan_fields.unwrap_or(&[]),
+                    active_filter_scan_fields.unwrap_or(&[]),
+                )
+            } else {
+                (
+                    self.schema.clone(),
+                    (0..self.schema.len())
+                        .map(|i| (i, goose_ir::ColumnProjection::Full))
+                        .collect(),
+                )
+            };
         let mut combined = filters.to_vec();
         combined.extend(
             runtime_filters
@@ -369,35 +415,74 @@ impl GooseTableSource {
         );
         let eligible: Vec<_> = filters
             .iter()
-            .filter(|expr| self.supports_exact_filter(expr))
+            .filter(|expr| {
+                crate::parquet_reader::parquet_supports_exact_filter(&filter_schema, expr)
+            })
             .cloned()
             .collect();
-        let mut predicates = crate::parquet_reader::collect_table_early_predicates(
-            &self.schema,
+        let raw_predicates = crate::parquet_reader::collect_table_early_predicates(
+            &filter_schema,
             runtime_filters,
             &eligible,
         );
-        let projection = projection
-            .map(<[usize]>::to_vec)
-            .unwrap_or_else(|| (0..self.schema.len()).collect());
-        let fields = projection
-            .iter()
-            .map(|&i| {
-                self.schema
-                    .fields
-                    .get(i)
-                    .cloned()
-                    .ok_or_else(|| IoError::invalid_sql("Invalid Goose scan projection"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let output_schema = Arc::new(Schema::new(fields));
+        let mut predicates: Vec<(usize, goose_ir::ColumnProjection, Vec<EarlyPredicate>)> =
+            raw_predicates
+                .into_iter()
+                .filter_map(|(slot, preds)| {
+                    let &(orig_col, proj) = filter_slot_map.get(slot)?;
+                    Some((orig_col, proj, preds))
+                })
+                .collect();
+        let (projection, output_projections, output_schema) = match active_scan_fields {
+            Some(sfs) => {
+                let mut proj_cols = Vec::with_capacity(sfs.len());
+                let mut out_fields = Vec::with_capacity(sfs.len());
+                let mut has_derived = false;
+                for sf in sfs {
+                    if sf.col >= self.schema.len()
+                        || !self.supports_sub_column_projection(sf.col, sf.projection)
+                    {
+                        exn::bail!(IoError::invalid_sql("Invalid Goose sub-column projection"));
+                    }
+                    let base = self.schema.field(sf.col);
+                    let out_field = sf
+                        .projection
+                        .field_for(base, &self.name, sf.id)
+                        .map_err(IoError::from)?;
+                    proj_cols.push(sf.col);
+                    out_fields.push(out_field);
+                    has_derived |= sf.projection != goose_ir::ColumnProjection::Full;
+                }
+                let out_projs = if has_derived {
+                    sfs.iter().map(|sf| sf.projection).collect()
+                } else {
+                    Vec::new()
+                };
+                (proj_cols, out_projs, Arc::new(Schema::new(out_fields)))
+            }
+            None => {
+                let projection = projection
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_else(|| (0..self.schema.len()).collect());
+                let fields =
+                    projection
+                        .iter()
+                        .map(|&i| {
+                            self.schema.fields.get(i).cloned().ok_or_else(|| {
+                                IoError::invalid_sql("Invalid Goose scan projection")
+                            })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                (projection, Vec::new(), Arc::new(Schema::new(fields)))
+            }
+        };
         let mut needed = projection.clone();
-        needed.extend(predicates.iter().map(|(idx, _)| *idx));
+        needed.extend(predicates.iter().map(|(orig_col, _, _)| *orig_col));
         needed.sort_unstable();
         needed.dedup();
         let local = |i: &usize| needed.binary_search(i).expect("planned column");
         let projection = projection.iter().map(local).collect::<Vec<_>>();
-        for (i, _) in &mut predicates {
+        for (i, _, _) in &mut predicates {
             *i = local(i);
         }
         let schema = Arc::new(Schema::new(
@@ -446,7 +531,10 @@ impl GooseTableSource {
         let mut stripe_hi = num_stripes;
         let mut bounds_for_pages: Option<&SortedStripeBounds> = None;
         if num_stripes >= 8 && !predicates.is_empty() {
-            for (local_col, preds) in &predicates {
+            for (local_col, proj, preds) in &predicates {
+                if *proj != goose_ir::ColumnProjection::Full {
+                    continue;
+                }
                 let orig_col = needed[*local_col];
                 let col_type = &self.schema.field(orig_col).data_type;
                 let Some((lo_b, hi_b)) = extract_ordered_i128_bounds(preds, col_type) else {
@@ -511,8 +599,9 @@ impl GooseTableSource {
         // `IN` predicates, in batches, and only then.
         let bloom_cols: Vec<_> = predicates
             .iter()
-            .filter(|(local_col, preds)| {
-                bloom_can_prune(&schema.field(*local_col).data_type, preds)
+            .filter(|(local_col, proj, preds)| {
+                *proj == goose_ir::ColumnProjection::Full
+                    && bloom_can_prune(&schema.field(*local_col).data_type, preds)
             })
             .collect();
         let mut kept = Vec::with_capacity(stripe_hi.saturating_sub(stripe_lo));
@@ -522,7 +611,7 @@ impl GooseTableSource {
             let sv = self.files[file_idx].file.stripe(local_idx)?;
             let zone_pruned = self.prune(sv, &combined)?;
             if !zone_pruned {
-                for &(local_col, preds) in &bloom_cols {
+                for &(local_col, _, preds) in &bloom_cols {
                     if let Some(span) = sv.column(needed[*local_col]).into_io()?.bloom_span() {
                         bloom_probes.push((
                             kept.len(),
@@ -539,16 +628,49 @@ impl GooseTableSource {
         let bloom_pruned = self.probe_bloom_filters(&bloom_probes, kept.len(), &schema)?;
 
         let mut projected_local_set = vec![false; needed.len()];
-        for &p in &projection {
+        let mut full_projected_local_set = vec![false; needed.len()];
+        for (slot, &p) in projection.iter().enumerate() {
             projected_local_set[p] = true;
+            let out_proj = output_projections
+                .get(slot)
+                .copied()
+                .unwrap_or(goose_ir::ColumnProjection::Full);
+            if out_proj == goose_ir::ColumnProjection::Full {
+                full_projected_local_set[p] = true;
+            }
         }
+        let is_valid_only_local: Vec<bool> = (0..needed.len())
+            .map(|lc| {
+                let has_any_ref =
+                    projected_local_set[lc] || predicates.iter().any(|(c, _, _)| *c == lc);
+                if !has_any_ref {
+                    return false;
+                }
+                let out_all_valid = projection.iter().enumerate().all(|(slot, &p)| {
+                    p != lc
+                        || output_projections.get(slot).copied()
+                            == Some(goose_ir::ColumnProjection::IsValid)
+                });
+                let pred_all_valid = predicates
+                    .iter()
+                    .filter(|(c, _, _)| *c == lc)
+                    .all(|(_, proj, _)| *proj == goose_ir::ColumnProjection::IsValid);
+                out_all_valid && pred_all_valid
+            })
+            .collect();
         let offsets_only_local: Vec<bool> = (0..needed.len())
             .map(|lc| {
-                !projected_local_set[lc]
-                    && predicates.iter().any(|(c, _)| *c == lc)
-                    && predicates.iter().filter(|(c, _)| *c == lc).all(|(_, ps)| {
-                        predicates_supported_by_offsets(ps, &schema.field(lc).data_type)
-                    })
+                let has_any_ref =
+                    projected_local_set[lc] || predicates.iter().any(|(c, _, _)| *c == lc);
+                has_any_ref
+                    && !full_projected_local_set[lc]
+                    && predicates
+                        .iter()
+                        .filter(|(c, _, _)| *c == lc)
+                        .all(|(_, proj, ps)| {
+                            *proj != goose_ir::ColumnProjection::Full
+                                || predicates_supported_by_offsets(ps, &schema.field(lc).data_type)
+                        })
             })
             .collect();
         let mut surviving = Vec::with_capacity(kept.len());
@@ -579,7 +701,18 @@ impl GooseTableSource {
             let mut all_paged_splittable = !needed.is_empty();
             for (local_i, &col_i) in needed.iter().enumerate() {
                 let col_v = sv.column(col_i).into_io()?;
-                let col_bytes = if offsets_only_local[local_i]
+                let col_bytes = if is_valid_only_local[local_i] {
+                    let nulls = col_v.null_count();
+                    if nulls == 0 || nulls == sv.num_rows() {
+                        0
+                    } else if let Some(off_span) = col_v.offsets_span() {
+                        u64::from(off_span.compressed_len).saturating_add(col_v.page_index_bytes())
+                    } else if let Ok(p) = col_v.paged_meta() {
+                        p.data_len.saturating_add(col_v.page_index_bytes())
+                    } else {
+                        col_v.storage_bytes()
+                    }
+                } else if offsets_only_local[local_i]
                     && let Some(off_span) = col_v.offsets_span()
                 {
                     u64::from(off_span.compressed_len).saturating_add(col_v.page_index_bytes())
@@ -625,16 +758,17 @@ impl GooseTableSource {
             drivers.saturating_mul(2)
         };
         let is_single_stripe_eq_lookup = surviving.len() == 1
-            && predicates.iter().any(|(_, ps)| {
-                ps.iter().any(|p| {
-                    matches!(
-                        p,
-                        EarlyPredicate::Cmp {
-                            op: goose_ir::BinaryOp::Eq,
-                            ..
-                        }
-                    )
-                })
+            && predicates.iter().any(|(_, proj, ps)| {
+                *proj == goose_ir::ColumnProjection::Full
+                    && ps.iter().any(|p| {
+                        matches!(
+                            p,
+                            EarlyPredicate::Cmp {
+                                op: goose_ir::BinaryOp::Eq,
+                                ..
+                            }
+                        )
+                    })
             });
         let split_stride: Option<usize> = if target_morsels > surviving.len()
             && !surviving.is_empty()
@@ -685,11 +819,12 @@ impl GooseTableSource {
             let source_ctx = &source_ctxs[s.file_idx];
             let sv = opened.file.stripe(s.local_idx)?;
             let mut stripe_stages = Vec::with_capacity(predicates.len());
-            for (local_col, preds) in &predicates {
+            for (local_col, proj, preds) in &predicates {
                 let orig_col = needed[*local_col];
                 let col_type = &self.schema.field(orig_col).data_type;
                 let is_projected = projected_local_set[*local_col];
-                if !is_projected
+                if *proj == goose_ir::ColumnProjection::Full
+                    && !is_projected
                     && let Ok(col) = sv.column(orig_col)
                     && let Ok(st) = col.stats(col_type)
                     && crate::goose_db::scan::tautology::stripe_always_true_by_predicates(
@@ -701,14 +836,52 @@ impl GooseTableSource {
                 {
                     continue;
                 }
-                let is_unprojected_advisory = !is_projected
+                let is_unprojected_advisory = *proj == goose_ir::ColumnProjection::Full
+                    && !is_projected
                     && preds
                         .iter()
                         .all(|p| matches!(p, EarlyPredicate::Runtime(rf) if rf.is_advisory()));
-                let est_selectivity = estimate_col_selectivity(sv, orig_col, col_type, preds);
+                let est_selectivity = if *proj == goose_ir::ColumnProjection::Full {
+                    estimate_col_selectivity(sv, orig_col, col_type, preds)
+                } else if *proj == goose_ir::ColumnProjection::IsValid {
+                    sv.column(orig_col)
+                        .ok()
+                        .and_then(|c| c.stats(col_type).ok())
+                        .and_then(|st| st.null_count)
+                        .map_or(0.5, |nulls| {
+                            let rows = (s.num_rows as u64).max(1);
+                            let non_null_ratio = rows.saturating_sub(nulls) as f64 / rows as f64;
+                            if preds.iter().any(|p| {
+                                matches!(
+                                    p,
+                                    EarlyPredicate::Cmp {
+                                        op: goose_ir::BinaryOp::Eq,
+                                        lit: goose_ir::ScalarValue::Boolean(false)
+                                    }
+                                )
+                            }) {
+                                1.0 - non_null_ratio
+                            } else {
+                                non_null_ratio
+                            }
+                        })
+                } else if preds.iter().any(|p| {
+                    matches!(
+                        p,
+                        EarlyPredicate::Cmp {
+                            op: goose_ir::BinaryOp::Eq,
+                            ..
+                        }
+                    )
+                }) {
+                    0.1
+                } else {
+                    0.5
+                };
                 stripe_stages.push(GooseFilterStage {
                     local_col: *local_col,
                     orig_col,
+                    projection: *proj,
                     est_selectivity,
                     is_unprojected_advisory,
                     preds: preds.clone(),
@@ -769,6 +942,7 @@ impl GooseTableSource {
                         return;
                     }
                     if let Ok(p) = sv.column(orig_col).and_then(|c| c.paged_meta())
+                        && !is_valid_only_local[local_i]
                         && !(offsets_only_local[local_i] && p.offsets.is_some())
                         && let Some(contiguous_len) = check_coalesce_whole_col(&p)
                             .filter(|&len| len <= max_col_prefetch_bytes)
@@ -868,6 +1042,7 @@ impl GooseTableSource {
                         stages: stripe_stages.clone(),
                         filter_feedback: filter_feedback.clone(),
                         projection: projection.clone(),
+                        output_projections: output_projections.clone(),
                         output_schema: output_schema.clone(),
                         narrow_decimal_cols: narrow_init.clone(),
                         pushed_agg: None,
@@ -895,6 +1070,7 @@ impl GooseTableSource {
                 stages: stripe_stages,
                 filter_feedback: filter_feedback.clone(),
                 projection: projection.clone(),
+                output_projections: output_projections.clone(),
                 output_schema: output_schema.clone(),
                 narrow_decimal_cols: narrow_init,
                 pushed_agg: None,

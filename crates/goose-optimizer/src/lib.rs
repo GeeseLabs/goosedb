@@ -108,6 +108,7 @@ pub enum BuiltinRuleId {
     EagerDistinctPushdown,
     JoinReorder,
     ReorderWindows,
+    SubColumnProjection,
 }
 
 impl BuiltinRuleId {
@@ -152,7 +153,8 @@ impl BuiltinRuleId {
             | Self::PostLayoutPruning
             | Self::RedundantElimination
             | Self::PreReorderCommonSubplans
-            | Self::CommonSubplans => true,
+            | Self::CommonSubplans
+            | Self::SubColumnProjection => true,
         }
     }
 }
@@ -324,6 +326,8 @@ const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
 const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
 
+const POST_LAYOUT_SUB_COLUMN_RULES: &[&dyn OptimizerRule] = &[&rules::SubColumnProjection];
+
 impl Optimizer {
     pub fn new() -> Self {
         Self::for_worker_pool(1, 0)
@@ -409,6 +413,9 @@ impl Optimizer {
                 push(rule.name());
             }
             for rule in POST_LAYOUT_EAGER_DISTINCT {
+                push(rule.name());
+            }
+            for rule in POST_LAYOUT_SUB_COLUMN_RULES {
                 push(rule.name());
             }
         }
@@ -1230,6 +1237,17 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 if !needs_another_round || round_start_id == Some(current_id) {
                     break;
                 }
+            }
+            let (next, _, _, halted) = self.apply_rules(
+                plan,
+                &mut current_id,
+                POST_LAYOUT_SUB_COLUMN_RULES,
+                OptimizerStage::PostLayout,
+                next_iter,
+            )?;
+            plan = next;
+            if halted {
+                return Ok((plan, true));
             }
             if self.optimizer.has_active_canonicalize() {
                 let (next, _, _, halted) = self.apply_rules(

@@ -71,6 +71,8 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
             table_name: "wide".into(),
             schema,
             projection: None,
+            scan_fields: Vec::new(),
+            filter_scan_fields: Vec::new(),
             filters: vec![],
             key_sets: Vec::new(),
             limit: None,

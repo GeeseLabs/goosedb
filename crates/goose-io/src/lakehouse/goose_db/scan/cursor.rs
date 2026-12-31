@@ -22,6 +22,7 @@
 pub mod aggregate;
 mod decode;
 mod meta;
+mod sub_column;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,8 +33,11 @@ use bytes::Bytes;
 use exn::Result;
 use fastant::Instant;
 use goose_function::predicate::eval_early_predicates;
+use goose_ir::ColumnProjection;
 use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
+use goose_vector::ConstantVector;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
 use goose_vector::MorselBatchCursor;
@@ -47,7 +51,6 @@ use crate::IoError;
 use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::schema::goose_field_from_ir;
 use crate::goose_db::paged::ColumnDecodeContext;
-use crate::goose_db::paged::DecodedPageOffsetsExt as _;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageDecompressor;
@@ -62,6 +65,7 @@ use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseMorselLease;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+use crate::goose_db::scan::cursor::sub_column::eval_non_full_filter_page;
 use crate::goose_db::scan::prefetch::MetaSlotSpec;
 use crate::goose_db::scan::tautology::page_always_true_in_index;
 use crate::goose_db::stripe::ColumnChunkMeta;
@@ -176,15 +180,20 @@ pub(crate) fn take_retained_slots(
     let mut retained = retained.into_iter();
     active_pages
         .iter()
-        .map(|(p_idx, _, _)| {
+        .map(|page| {
             retained
-                .find(|(kept, _)| kept == p_idx)
+                .find(|(kept, _)| *kept == page.page_idx)
                 .map(|(_, data)| data)
         })
         .collect()
 }
 
-pub(crate) type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Vector>>);
+pub(crate) struct ActiveV2Page {
+    pub(crate) page_idx: usize,
+    pub(crate) sel: Option<SelectivityVector>,
+    pub(crate) decoded_cols: Vec<Option<Vector>>,
+    pub(crate) decoded_sub_outputs: Vec<Option<Vector>>,
+}
 pub(crate) type PlannedMetaFetch = (Vec<(u64, usize)>, Vec<MetaSlotSpec>);
 
 pub(crate) enum PrefetchedColData {
@@ -349,9 +358,16 @@ pub(crate) fn open_goose_morsel_cursor(
         }
     };
 
+    let sub_output_evaluated = if gm.has_sub_columns() {
+        vec![false; gm.projection.len()]
+    } else {
+        Vec::new()
+    };
+
     Ok(Some(Box::new(GooseMorselCursor {
         morsel: gm.clone(),
         cols,
+        sub_output_evaluated,
         stages,
         page_row_starts: Vec::new(),
         p_start: 0,
@@ -398,6 +414,7 @@ fn reorder_goose_stages(
 pub(crate) struct GooseMorselCursor {
     morsel: GooseMorsel,
     cols: Vec<ColScanState>,
+    sub_output_evaluated: Vec<bool>,
     stages: Vec<GooseFilterStage>,
     page_row_starts: Vec<(usize, usize)>,
     p_start: usize,
@@ -436,26 +453,6 @@ impl GooseMorselCursor {
         self.remote_prefetched
             .as_ref()
             .and_then(|m| m.get(&orig_col))
-    }
-
-    fn charge_col_offsets(&mut self, local_col: usize) -> Result<(), IoError> {
-        let bytes_u64 = self.cols[local_col]
-            .chunk
-            .paged
-            .offsets
-            .map_or(0, |s| u64::from(s.uncompressed_len));
-        let need = usize::try_from(bytes_u64)
-            .ok()
-            .ok_or_else(|| IoError::overflow("Goose offsets block exceeds addressable size"))?;
-        if need > self.max_window_bytes.saturating_sub(self.charged_window) {
-            exn::bail!(IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
-                "Goose stripe exceeds scan memory window"
-            ));
-        }
-        ScanByteBudget::current().charge(need)?;
-        self.charged_window += need;
-        Ok(())
     }
 
     fn charge_col(&mut self, local_col: usize) -> Result<(), IoError> {
@@ -683,6 +680,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                         continue;
                     }
 
+                    let stage_proj = self.stages[stage_pos].projection;
                     let offsets_fast_path = {
                         let col_dt = &self.morsel.schema.field(col_idx).data_type;
                         let stage_preds = &self.stages[stage_pos].preds;
@@ -690,103 +688,34 @@ impl MorselBatchCursor for GooseMorselCursor {
                             .meta
                             .as_ref()
                             .is_some_and(|m| m.shared.offsets.is_some())
-                            && predicates_supported_by_offsets(stage_preds, col_dt)
+                            && (stage_proj != ColumnProjection::Full
+                                || predicates_supported_by_offsets(stage_preds, col_dt))
                     };
+                    let index_only_is_valid = stage_proj == ColumnProjection::IsValid
+                        && self.cols[col_idx].meta.as_ref().is_some_and(|m| {
+                            self.active_pages.iter().all(|p| {
+                                let e = &m.shared.index.pages[p.page_idx];
+                                e.null_count == 0 || e.null_count == e.num_rows
+                            })
+                        });
 
                     if pending.is_none() {
                         stage_started = Some(Instant::now());
                     }
 
-                    if pending.is_none() && offsets_fast_path {
-                        self.charge_col_offsets(col_idx)?;
-                        let field = self.morsel.schema.field(col_idx).clone();
-                        let preds = self.stages[stage_pos].preds.clone();
-                        let active = std::mem::take(&mut self.active_pages);
-                        let mut next_active = Vec::with_capacity(active.len());
-                        let mut rows_in = 0u64;
-                        let mut rows_out = 0u64;
-                        let mut pooled = self
-                            .morsel
-                            .source_ctx
-                            .scratch_pool
-                            .lock()
-                            .pop()
-                            .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
-                        {
-                            let meta = self.cols[col_idx]
-                                .meta
-                                .as_mut()
-                                .expect("filter column meta");
-                            let offsets_block =
-                                meta.shared.offsets.as_deref().expect("offsets block");
-                            for (p_idx, cur_sel, decoded_cols) in active {
-                                let entry = &meta.shared.index.pages[p_idx];
-                                let p_in = cur_sel
-                                    .as_ref()
-                                    .map_or(entry.num_rows as usize, |s| s.active_count());
-                                rows_in += p_in as u64;
-                                if page_always_true_in_index(
-                                    &meta.shared.index,
-                                    p_idx,
-                                    &field.data_type,
-                                    &preds,
-                                ) {
-                                    rows_out += p_in as u64;
-                                    next_active.push((p_idx, cur_sel, decoded_cols));
-                                    continue;
-                                }
-                                let page_offsets = match offsets_block
-                                    .decode_page(
-                                        p_idx,
-                                        entry.num_rows as usize,
-                                        entry.null_count,
-                                        &mut meta.decomp,
-                                        &mut pooled.1,
-                                        &mut pooled.0.tmp_u64,
-                                    )
-                                    .into_io()
-                                {
-                                    Ok(po) => po,
-                                    Err(err) => {
-                                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                                        return Err(err);
-                                    }
-                                };
-                                let sel = page_offsets
-                                    .eval_predicates(&preds, &field.data_type, cur_sel.as_ref())
-                                    .expect("offsets-supported predicates");
-                                let p_out = sel.active_count();
-                                rows_out += p_out as u64;
-                                if p_out > 0 {
-                                    next_active.push((p_idx, Some(sel), decoded_cols));
-                                }
-                            }
-                        }
-                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                        if let (Some(fb), Some(t0)) =
-                            (self.morsel.filter_feedback.as_deref(), stage_started)
-                        {
-                            fb.record(
-                                orig_col,
-                                rows_in,
-                                rows_out,
-                                t0.elapsed().as_nanos() as u64,
-                                is_advisory,
-                            );
-                        }
-                        self.active_pages = next_active;
-                        self.phase = GooseCursorPhase::FilterStage {
-                            stage_pos: stage_pos + 1,
-                            read_page_indices: Vec::new(),
-                            dict_mask: None,
-                            stage_started: None,
-                            pending: None,
-                        };
+                    if pending.is_none() && (offsets_fast_path || index_only_is_valid) {
+                        self.run_offsets_or_index_filter_stage(
+                            stage_pos,
+                            offsets_fast_path,
+                            stage_started,
+                        )?;
                         continue;
                     }
 
                     let ranges = if pending.is_none() {
-                        self.cols[col_idx].evaluated = true;
+                        if stage_proj == ColumnProjection::Full {
+                            self.cols[col_idx].evaluated = true;
+                        }
                         dict_mask = self.pred_dict_masks[stage_pos].take();
                         if dict_mask.as_deref().is_some_and(|m| !m.iter().any(|&b| b)) {
                             let meta = self.cols[col_idx]
@@ -795,8 +724,8 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 .ok_or_else(|| IoError::internal("Missing filter column meta"))?;
                             let pages = &meta.shared.index.pages;
                             let before = self.active_pages.len();
-                            self.active_pages.retain(|(p_idx, _, _)| {
-                                let entry = &pages[*p_idx];
+                            self.active_pages.retain(|page| {
+                                let entry = &pages[page.page_idx];
                                 entry.encoding() != PageEncoding::DictBitPack
                                     && entry.null_count < entry.num_rows
                             });
@@ -820,9 +749,16 @@ impl MorselBatchCursor for GooseMorselCursor {
                         read_page_indices = self
                             .active_pages
                             .iter()
-                            .map(|(p, _, _)| *p)
+                            .map(|p| p.page_idx)
                             .filter(|&p_idx| {
-                                !(pure_filter_col
+                                if stage_proj == ColumnProjection::IsValid {
+                                    let e = &meta.shared.index.pages[p_idx];
+                                    if e.null_count == 0 || e.null_count == e.num_rows {
+                                        return false;
+                                    }
+                                }
+                                !(stage_proj == ColumnProjection::Full
+                                    && pure_filter_col
                                     && page_always_true_in_index(
                                         &meta.shared.index,
                                         p_idx,
@@ -891,18 +827,55 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
 
                             let field = self.morsel.schema.field(col_idx).clone();
-                            let need_out = self.cols[col_idx].output_needed
-                                && self.morsel.pushed_agg.is_none()
-                                && !self
-                                    .morsel
-                                    .narrow_decimal_cols
-                                    .get(col_idx)
-                                    .copied()
-                                    .unwrap_or(false);
-                            // The payload phase decodes a narrow-decimal or pushed-aggregate
-                            // input on the final surviving rows only, from the pages kept here.
-                            let retain = self.cols[col_idx].output_needed && !need_out;
-                            if !need_out {
+                            let matching_slots =
+                                self.matching_sub_output_slots(col_idx, stage_proj);
+                            let full_output_needed =
+                                self.morsel
+                                    .projection
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(slot, &lc)| {
+                                        lc == col_idx
+                                            && self.morsel.output_projection(slot)
+                                                == ColumnProjection::Full
+                                    });
+                            let need_out = if stage_proj == ColumnProjection::Full {
+                                full_output_needed
+                                    && self.morsel.pushed_agg.is_none()
+                                    && !self
+                                        .morsel
+                                        .narrow_decimal_cols
+                                        .get(col_idx)
+                                        .copied()
+                                        .unwrap_or(false)
+                            } else {
+                                !matching_slots.is_empty()
+                            };
+                            // The payload phase decodes a narrow-decimal, pushed-aggregate, or
+                            // sibling sub-column output on the final surviving rows only, from
+                            // the pages kept here.
+                            let has_other_unevaluated = self.cols[col_idx].output_needed
+                                && if stage_proj == ColumnProjection::Full {
+                                    !need_out
+                                        || self.morsel.projection.iter().enumerate().any(
+                                            |(slot, &lc)| {
+                                                lc == col_idx
+                                                    && self.morsel.output_projection(slot)
+                                                        != ColumnProjection::Full
+                                            },
+                                        )
+                                } else {
+                                    self.morsel
+                                        .projection
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(slot, &lc)| {
+                                            lc == col_idx
+                                                && self.morsel.output_projection(slot) != stage_proj
+                                        })
+                                };
+                            let retain = has_other_unevaluated;
+                            if stage_proj == ColumnProjection::Full && !need_out {
                                 self.cols[col_idx].evaluated = false;
                             }
                             let mut retained = Vec::new();
@@ -920,7 +893,9 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 let mut read_iter =
                                     read_page_indices.iter().copied().zip(page_bytes);
                                 let mut next_read = read_iter.next();
-                                for (p_idx, cur_sel, mut decoded_cols) in active {
+                                for mut page in active {
+                                    let p_idx = page.page_idx;
+                                    let cur_sel = page.sel.take();
                                     let entry = &meta.shared.index.pages[p_idx];
                                     let p_in = cur_sel
                                         .as_ref()
@@ -929,10 +904,46 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     let Some((_, bytes)) =
                                         next_read.take_if(|(rp, _)| *rp == p_idx)
                                     else {
+                                        if stage_proj == ColumnProjection::IsValid
+                                            && (entry.null_count == 0
+                                                || entry.null_count == entry.num_rows)
+                                        {
+                                            let valid_vec = Vector::Constant(ConstantVector::new(
+                                                ScalarValue::Boolean(entry.null_count == 0),
+                                                entry.num_rows as usize,
+                                            ));
+                                            let sel = match eval_early_predicates(
+                                                &preds,
+                                                &valid_vec,
+                                                cur_sel.as_ref(),
+                                            ) {
+                                                Ok(sel) => sel,
+                                                Err(err) => {
+                                                    self.morsel
+                                                        .source_ctx
+                                                        .scratch_pool
+                                                        .lock()
+                                                        .push(pooled);
+                                                    return Err(err);
+                                                }
+                                            };
+                                            let p_out = sel.active_count();
+                                            rows_out += p_out as u64;
+                                            if p_out > 0 {
+                                                for &out_slot in &matching_slots {
+                                                    page.decoded_sub_outputs[out_slot] =
+                                                        Some(valid_vec.clone());
+                                                }
+                                                page.sel = Some(sel);
+                                                next_active.push(page);
+                                            }
+                                            continue;
+                                        }
                                         // Certified Always-True page on an unprojected filter
                                         // column: zero I/O, zero CRC/decompress, zero decode.
                                         rows_out += p_in as u64;
-                                        next_active.push((p_idx, cur_sel, decoded_cols));
+                                        page.sel = cur_sel;
+                                        next_active.push(page);
                                         continue;
                                     };
                                     next_read = read_iter.next();
@@ -969,95 +980,132 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     } else {
                                         None
                                     };
-                                    let (sel, opt_vec) = if entry.encoding()
-                                        == PageEncoding::SubBlocks
-                                    {
-                                        let vec = decode_sub_blocks(
+                                    let (sel, opt_vec) = if stage_proj == ColumnProjection::Full {
+                                        if entry.encoding() == PageEncoding::SubBlocks {
+                                            let vec = decode_sub_blocks(
+                                                &bytes,
+                                                entry,
+                                                &field,
+                                                page_offsets.as_ref(),
+                                                &mut meta.decomp,
+                                                &mut pooled.1,
+                                                &mut pooled.0,
+                                            )?;
+                                            let sel = eval_early_predicates(
+                                                &preds,
+                                                &vec,
+                                                cur_sel.as_ref(),
+                                            )?;
+                                            if retain && sel.active_count() > 0 {
+                                                retained.push((
+                                                    p_idx,
+                                                    PayloadSlotData::FullPage(bytes.clone()),
+                                                ));
+                                            }
+                                            let keep = need_out && sel.active_count() > 0;
+                                            (sel, keep.then_some(vec))
+                                        } else {
+                                            let raw = meta
+                                                .decomp
+                                                .decompress(
+                                                    &bytes,
+                                                    entry.uncompressed_len as usize,
+                                                    entry.codec(),
+                                                    &mut pooled.1,
+                                                )
+                                                .into_io()?;
+                                            let eff_dict = meta
+                                                .shared
+                                                .dict
+                                                .as_ref()
+                                                .filter(|dv| dv.data_type() == field.data_type);
+                                            let decode_ctx = ColumnDecodeContext {
+                                                field: &field,
+                                                physical_type: meta.shared.physical_type,
+                                                emit_narrow_i64: false,
+                                                dict: eff_dict,
+                                                fsst: meta.shared.fsst.as_deref(),
+                                                page_offsets: page_offsets.as_ref(),
+                                            };
+                                            let (sel, opt_vec) = eval_page_predicates(
+                                                raw,
+                                                entry,
+                                                decode_ctx,
+                                                PagePredicates {
+                                                    preds: &preds,
+                                                    dict_match_mask: dict_mask.as_deref(),
+                                                    initial_active: cur_sel.as_ref(),
+                                                    need_output_vector: need_out,
+                                                },
+                                                &mut pooled.0,
+                                            )?;
+                                            if retain && sel.active_count() > 0 {
+                                                let kept = if entry.codec() == PageCodec::None {
+                                                    bytes.clone()
+                                                } else {
+                                                    Bytes::copy_from_slice(raw)
+                                                };
+                                                retained.push((
+                                                    p_idx,
+                                                    PayloadSlotData::Decompressed(kept),
+                                                ));
+                                            }
+                                            (sel, opt_vec)
+                                        }
+                                    } else {
+                                        eval_non_full_filter_page(
+                                            &meta.shared,
+                                            &mut meta.decomp,
                                             &bytes,
+                                            p_idx,
                                             entry,
                                             &field,
+                                            stage_proj,
+                                            &preds,
+                                            dict_mask.as_deref(),
+                                            cur_sel.as_ref(),
                                             page_offsets.as_ref(),
-                                            &mut meta.decomp,
-                                            &mut pooled.1,
-                                            &mut pooled.0,
-                                        )?;
-                                        let sel =
-                                            eval_early_predicates(&preds, &vec, cur_sel.as_ref())?;
-                                        if retain && sel.active_count() > 0 {
-                                            retained.push((
-                                                p_idx,
-                                                PayloadSlotData::FullPage(bytes.clone()),
-                                            ));
-                                        }
-                                        let keep = need_out && sel.active_count() > 0;
-                                        (sel, keep.then_some(vec))
-                                    } else {
-                                        let raw = meta
-                                            .decomp
-                                            .decompress(
-                                                &bytes,
-                                                entry.uncompressed_len as usize,
-                                                entry.codec(),
-                                                &mut pooled.1,
-                                            )
-                                            .into_io()?;
-                                        let eff_dict = meta
-                                            .shared
-                                            .dict
-                                            .as_ref()
-                                            .filter(|dv| dv.data_type() == field.data_type);
-                                        let decode_ctx = ColumnDecodeContext {
-                                            field: &field,
-                                            physical_type: meta.shared.physical_type,
-                                            emit_narrow_i64: false,
-                                            dict: eff_dict,
-                                            fsst: meta.shared.fsst.as_deref(),
-                                            page_offsets: page_offsets.as_ref(),
-                                        };
-                                        let (sel, opt_vec) = eval_page_predicates(
-                                            raw,
-                                            entry,
-                                            decode_ctx,
-                                            PagePredicates {
-                                                preds: &preds,
-                                                dict_match_mask: dict_mask.as_deref(),
-                                                initial_active: cur_sel.as_ref(),
-                                                need_output_vector: need_out,
-                                            },
-                                            &mut pooled.0,
-                                        )?;
-                                        if retain && sel.active_count() > 0 {
-                                            let kept = if entry.codec() == PageCodec::None {
-                                                bytes.clone()
-                                            } else {
-                                                Bytes::copy_from_slice(raw)
-                                            };
-                                            retained
-                                                .push((p_idx, PayloadSlotData::Decompressed(kept)));
-                                        }
-                                        (sel, opt_vec)
+                                            need_out,
+                                            retain,
+                                            &mut retained,
+                                            &mut pooled,
+                                        )?
                                     };
                                     let p_out = sel.active_count();
                                     rows_out += p_out as u64;
                                     if p_out > 0 {
                                         if let Some(v) = opt_vec {
-                                            if let Err(err) =
-                                                decode::reject_unexpected_nulls(&v, field.nullable)
-                                            {
-                                                self.morsel
-                                                    .source_ctx
-                                                    .scratch_pool
-                                                    .lock()
-                                                    .push(pooled);
-                                                return Err(err);
+                                            if stage_proj == ColumnProjection::Full {
+                                                if let Err(err) = decode::reject_unexpected_nulls(
+                                                    &v,
+                                                    field.nullable,
+                                                ) {
+                                                    self.morsel
+                                                        .source_ctx
+                                                        .scratch_pool
+                                                        .lock()
+                                                        .push(pooled);
+                                                    return Err(err);
+                                                }
+                                                page.decoded_cols[col_idx] = Some(v);
+                                            } else {
+                                                for &out_slot in &matching_slots {
+                                                    page.decoded_sub_outputs[out_slot] =
+                                                        Some(v.clone());
+                                                }
                                             }
-                                            decoded_cols[col_idx] = Some(v);
                                         }
-                                        next_active.push((p_idx, Some(sel), decoded_cols));
+                                        page.sel = Some(sel);
+                                        next_active.push(page);
                                     }
                                 }
                             }
                             self.morsel.source_ctx.scratch_pool.lock().push(pooled);
+                            if stage_proj != ColumnProjection::Full && need_out {
+                                for &out_slot in &matching_slots {
+                                    self.sub_output_evaluated[out_slot] = true;
+                                }
+                            }
                             self.cols[col_idx].retained_pages = retain.then_some(retained);
                             if let (Some(fb), Some(t0)) =
                                 (self.morsel.filter_feedback.as_deref(), stage_started)
@@ -1097,8 +1145,8 @@ impl MorselBatchCursor for GooseMorselCursor {
                             self.finish_empty_scan();
                             continue;
                         }
-                        for (i, col) in self.cols.iter().enumerate() {
-                            if col.output_needed && !col.evaluated {
+                        for i in 0..self.cols.len() {
+                            if self.col_has_unevaluated_output(i) {
                                 payload_cols.push(i);
                             }
                         }
@@ -1130,7 +1178,27 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 )?;
                             }
                             for &col_idx in &payload_cols {
-                                self.charge_col(col_idx)?;
+                                let has_offsets = self.cols[col_idx]
+                                    .meta
+                                    .as_ref()
+                                    .is_some_and(|m| m.shared.offsets.is_some());
+                                if self.morsel.is_col_offsets_only(col_idx, has_offsets) {
+                                    self.charge_col_offsets(col_idx)?;
+                                } else {
+                                    let needs_any_page =
+                                        self.cols[col_idx].meta.as_ref().is_none_or(|meta| {
+                                            self.active_pages.iter().any(|p| {
+                                                self.col_needs_payload_for_page(
+                                                    col_idx,
+                                                    &meta.shared.index.pages[p.page_idx],
+                                                    has_offsets,
+                                                )
+                                            })
+                                        });
+                                    if needs_any_page {
+                                        self.charge_col(col_idx)?;
+                                    }
+                                }
                             }
                             self.phase = GooseCursorPhase::LoadPayloadData {
                                 payload_cols,

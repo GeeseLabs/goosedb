@@ -1,0 +1,27 @@
+---
+source: crates/goose-optimizer/tests/sub_column_projection.rs
+expression: result.render_trace(&snap_opts)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[AVG(LENGTH(URL)) AS avg_len]]
+└─ Filter: (URL != '')
+   └─ TableScan: hits projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[AVG(LENGTH(URL)) AS avg_len]]
+└─ Filter: (URL != '')
+   └─ TableScan: hits projection=[*], filters=[(URL != '')]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[AVG(LENGTH(URL)) AS avg_len]]
+└─ Filter: (URL != '')
+   └─ TableScan: hits projection=[URL], filters=[(URL != '')]
+[post-layout iter 3] SubColumnProjection (APPLIED) [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[AVG(URL:CharLen) AS avg_len]]
+└─ Filter: (URL:CharLen > 0)
+   └─ TableScan: hits projection=[URL:CharLen], filters=[(URL:CharLen > 0)]
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[AVG(URL:CharLen) AS avg_len]]
+└─ Filter: (URL:CharLen > 0)
+   └─ TableScan: hits projection=[URL:CharLen], filters=[(URL:CharLen > 0)]

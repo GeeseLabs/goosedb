@@ -174,10 +174,12 @@ pub fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
 pub fn plan_may_error(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan { spec } => {
-            let schema = &spec.schema;
+            let Ok(schema) = spec.filter_schema() else {
+                return true;
+            };
             spec.filters
                 .iter()
-                .any(|expr| !goose_function::expr_is_infallible(expr, Some(schema)))
+                .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
         }
         PhysicalPlan::Values { .. }
         | PhysicalPlan::EmptyRelation { .. }

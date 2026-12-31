@@ -87,7 +87,10 @@ impl ProbeScope {
         };
         match plan {
             PhysicalPlan::Scan { spec } => {
-                spec.limit.is_none() && spec.filters.iter().all(|e| total(e, &spec.schema))
+                spec.limit.is_none()
+                    && spec
+                        .filter_schema()
+                        .is_ok_and(|fs| spec.filters.iter().all(|e| total(e, &fs)))
             }
             PhysicalPlan::Filter { input, predicate } => {
                 total(predicate, &input.schema()) && self.safe(input)
@@ -164,19 +167,27 @@ impl LineageUse {
     }
 
     pub fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
+        let filter_schema = spec.filter_schema().ok()?;
         if spec.limit.is_some()
             || self.prunes()
                 && !spec
                     .filters
                     .iter()
-                    .all(|e| goose_function::expr_is_infallible(e, Some(&spec.schema)))
+                    .all(|e| goose_function::expr_is_infallible(e, Some(&filter_schema)))
         {
             return None;
         }
-        let raw = spec
-            .projection
-            .as_ref()
-            .map_or(Some(slot), |p| p.get(slot).copied())?;
+        let raw = if spec.has_scan_fields() {
+            let sf = spec.scan_fields.get(slot)?;
+            if sf.projection != goose_ir::ColumnProjection::Full {
+                return None;
+            }
+            sf.col
+        } else {
+            spec.projection
+                .as_ref()
+                .map_or(Some(slot), |p| p.get(slot).copied())?
+        };
         self.field(&spec.schema, raw).map(|_| raw)
     }
 

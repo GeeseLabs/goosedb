@@ -494,13 +494,27 @@ impl fmt::Display for TreePrefix {
 
 impl ExplainNode {
     pub fn scan(operator: &str, spec: &crate::TableScanSpec, labels: &CteLabels) -> Self {
-        let projection = match &spec.projection {
-            Some(idxs) => idxs
+        let projection = if !spec.scan_fields.is_empty() {
+            spec.scan_fields
                 .iter()
-                .filter_map(|&i| spec.schema.fields.get(i).map(|f| f.name.as_str()))
+                .filter_map(|sf| {
+                    let name = spec.schema.fields.get(sf.col)?.name.as_str();
+                    Some(match sf.projection {
+                        crate::ColumnProjection::Full => name.to_owned(),
+                        sub => format!("{name}:{}", sub.display_suffix()),
+                    })
+                })
                 .collect::<Vec<_>>()
-                .join(", "),
-            None => "*".to_owned(),
+                .join(", ")
+        } else {
+            match &spec.projection {
+                Some(idxs) => idxs
+                    .iter()
+                    .filter_map(|&i| spec.schema.fields.get(i).map(|f| f.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => "*".to_owned(),
+            }
         };
         Self::new(operator)
             .attr("table", &spec.table_name)

@@ -599,7 +599,8 @@ impl PlanMemo {
                 }
             }
             LogicalPlan::TableScan(spec) => {
-                if spec.projection.is_none()
+                if spec.scan_fields.is_empty()
+                    && spec.projection.is_none()
                     && let Some(base) = base_schema
                 {
                     Arc::clone(base)

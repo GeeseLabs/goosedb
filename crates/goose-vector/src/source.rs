@@ -25,6 +25,7 @@ mod error;
 mod scan;
 mod sink;
 mod spill;
+mod sub_column;
 
 pub use error::ColumnEndpoints;
 pub use error::IoError;
@@ -78,6 +79,8 @@ pub use spill::SpillFileWriter;
 pub use spill::SpillRuntime;
 pub use spill::WireChunkSpan;
 pub use spill::WorkerStorageProvider;
+pub use sub_column::SubColumnFallbackTableSource;
+pub use sub_column::eval_sub_column;
 
 /// Resident storage metadata. Keys and locations are unredacted and must be
 /// checked against the session policy before use.

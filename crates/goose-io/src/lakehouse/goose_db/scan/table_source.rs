@@ -188,6 +188,7 @@ impl TableSource for GooseTableSource {
             || gm.page_range.is_some()
             || gm.delete_positions.is_some()
             || gm.pushed_agg.is_some()
+            || gm.output_projection(output) != goose_ir::ColumnProjection::Full
         {
             return None;
         }
@@ -320,8 +321,41 @@ impl TableSource for GooseTableSource {
         self.plan_owned_stripes(req, None)
     }
 
+    fn supports_sub_column_projection(
+        &self,
+        col: usize,
+        projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        match projection {
+            goose_ir::ColumnProjection::Full | goose_ir::ColumnProjection::IsValid => {
+                col < self.schema.len()
+            }
+            goose_ir::ColumnProjection::ByteLen | goose_ir::ColumnProjection::CharLen => {
+                self.schema.fields.get(col).is_some_and(|f| {
+                    matches!(
+                        f.data_type,
+                        goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
+                    )
+                })
+            }
+        }
+    }
+
+    fn supports_native_sub_column_scan(&self) -> bool {
+        true
+    }
+
     fn supports_exact_filter(&self, expr: &Expr) -> bool {
         crate::parquet_reader::parquet_supports_exact_filter(&self.schema, expr)
+    }
+
+    fn supports_exact_sub_column_filter(
+        &self,
+        expr: &Expr,
+        scan_fields: &[goose_ir::ScanField],
+    ) -> bool {
+        let (filter_schema, _) = self.build_sub_column_filter_schema(scan_fields, &[]);
+        crate::parquet_reader::parquet_supports_exact_filter(&filter_schema, expr)
     }
     fn supports_exact_runtime_filter(&self, filter: &RuntimeFilter) -> bool {
         crate::parquet_reader::parquet_supports_exact_runtime_filter(&self.schema, filter)

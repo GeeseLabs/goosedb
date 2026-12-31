@@ -655,9 +655,24 @@ impl<'a> PlanSizer<'a> {
             let add_column = |bytes: u64, index| {
                 Some(bytes.saturating_add(source.estimated_decoded_column_bytes(index)?))
             };
-            match s.projection.as_deref() {
-                Some(indices) => indices.iter().copied().try_fold(0, add_column),
-                None => (0..s.schema.len()).try_fold(0, add_column),
+            if s.has_scan_fields() {
+                let row_count = base.max(1.0) as u64;
+                s.scan_fields.iter().try_fold(0u64, |bytes, sf| {
+                    let col_bytes = match sf.projection {
+                        goose_ir::ColumnProjection::Full => {
+                            source.estimated_decoded_column_bytes(sf.col)?
+                        }
+                        goose_ir::ColumnProjection::ByteLen
+                        | goose_ir::ColumnProjection::CharLen => row_count.saturating_mul(4),
+                        goose_ir::ColumnProjection::IsValid => row_count,
+                    };
+                    Some(bytes.saturating_add(col_bytes))
+                })
+            } else {
+                match s.projection.as_deref() {
+                    Some(indices) => indices.iter().copied().try_fold(0, add_column),
+                    None => (0..s.schema.len()).try_fold(0, add_column),
+                }
             }
         }) {
             return estimate(rows, base, total as f64 * rows / base.max(1.0));

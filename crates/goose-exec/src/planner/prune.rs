@@ -90,6 +90,17 @@ pub fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema)
     if !same_width && !spec.filters.is_empty() {
         return false;
     }
+    if spec.has_scan_fields() {
+        let mut reordered = Vec::with_capacity(slots.len());
+        for slot in slots {
+            reordered.push(spec.scan_fields[slot].clone());
+        }
+        spec.scan_fields = reordered;
+        if spec.scan_fields.is_empty() {
+            spec.projection = Some(Vec::new());
+        }
+        return true;
+    }
     if let Some(projection) = &spec.projection {
         for slot in &mut slots {
             *slot = projection[*slot];
@@ -339,7 +350,52 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                 .get(&spec.table_name)
                 .is_some_and(|ts| ts.supports_unprojected_filters())
             {
-                if let Some(indices) = &mut spec.projection {
+                if spec.has_scan_fields() {
+                    let can_split_filter_sub_cols = state
+                        .catalog
+                        .get(&spec.table_name)
+                        .is_some_and(|ts| ts.supports_native_sub_column_scan());
+                    let mut filter_ids = HashSet::new();
+                    if let Ok(fs) = spec.filter_schema() {
+                        for filter in &spec.filters {
+                            filter.referenced_ids_in(&fs, &mut filter_ids);
+                        }
+                    }
+                    let mut kept_output = Vec::with_capacity(spec.scan_fields.len());
+                    for sf in std::mem::take(&mut spec.scan_fields) {
+                        let id = if sf.projection == goose_ir::ColumnProjection::Full
+                            && !sf.id.is_bound()
+                        {
+                            spec.schema
+                                .fields
+                                .get(sf.col)
+                                .map_or(sf.id, Field::column_id)
+                        } else {
+                            sf.id
+                        };
+                        if required.contains(&id) {
+                            kept_output.push(sf);
+                        } else if filter_ids.contains(&id)
+                            && sf.projection != goose_ir::ColumnProjection::Full
+                        {
+                            if can_split_filter_sub_cols {
+                                if !spec
+                                    .filter_scan_fields
+                                    .iter()
+                                    .any(|existing| existing.id == sf.id)
+                                {
+                                    spec.filter_scan_fields.push(sf);
+                                }
+                            } else {
+                                kept_output.push(sf);
+                            }
+                        }
+                    }
+                    spec.scan_fields = kept_output;
+                    if spec.scan_fields.is_empty() {
+                        spec.projection = Some(Vec::new());
+                    }
+                } else if let Some(indices) = &mut spec.projection {
                     indices.retain(|&i| {
                         spec.schema
                             .fields

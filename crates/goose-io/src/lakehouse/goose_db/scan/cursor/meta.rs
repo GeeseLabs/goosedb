@@ -20,6 +20,10 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_function::predicate::eval_early_predicates;
+use goose_ir::ColumnProjection;
+use goose_ir::ScalarValue;
+use goose_vector::ConstantVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -38,11 +42,11 @@ use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
-use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::coalesce::CoalescePolicy;
 use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+use crate::goose_db::scan::cursor::ActiveV2Page;
 use crate::goose_db::scan::cursor::DecodedColMetaBytes;
 use crate::goose_db::scan::cursor::FetchStep;
 use crate::goose_db::scan::cursor::GooseMorselCursor;
@@ -261,19 +265,17 @@ impl GooseMorselCursor {
             let p = self.cols[i].chunk.paged.clone();
             let is_layout_only =
                 !self.cols[i].output_needed && !self.stages.iter().any(|st| st.local_col == i);
-            let field_dt = &self.morsel.schema.field(i).data_type;
-            let is_offsets_only = !self.cols[i].output_needed
-                && p.offsets.is_some()
-                && self.stages.iter().any(|st| st.local_col == i)
-                && self
-                    .stages
-                    .iter()
-                    .filter(|st| st.local_col == i)
-                    .all(|st| predicates_supported_by_offsets(&st.preds, field_dt));
+            let is_offsets_only = self.morsel.is_col_offsets_only(i, p.offsets.is_some());
+            let is_valid_only = self.morsel.is_col_is_valid_only(i);
+            let chunk_nulls = self.cols[i].chunk.null_count;
+            let is_index_only_valid =
+                is_valid_only && (chunk_nulls == 0 || chunk_nulls == self.morsel.num_rows as u64);
+            let skip_sidecars = is_layout_only || is_index_only_valid;
             let cached_idx = self.morsel.file.cached_page_index_bytes(&p.page_index)?;
             let wanted_mask = wanted_page_dict_mask(&self.cols[i].chunk, i, &self.stages);
-            if !is_layout_only
+            if !skip_sidecars
                 && !is_offsets_only
+                && !is_valid_only
                 && let Some(pre_slice) = self.get_prefetched_slice(i).cloned()
             {
                 if let Some(idx) = cached_idx {
@@ -309,7 +311,7 @@ impl GooseMorselCursor {
                 });
                 continue;
             }
-            if is_layout_only
+            if skip_sidecars
                 && wanted_mask.is_none()
                 && let Some(idx) = cached_idx
             {
@@ -330,8 +332,9 @@ impl GooseMorselCursor {
             let start_ranges = meta_ranges.len();
             let can_whole = allow_whole_coalesce
                 && self.morsel.pushed_agg.is_none()
-                && !is_layout_only
+                && !skip_sidecars
                 && !is_offsets_only
+                && !is_valid_only
                 && (self.morsel.page_range.is_none() || has_shared)
                 && p.data_len <= (4 << 20);
             if let Some(contiguous_len) = check_coalesce_whole_col(&p).filter(|_| can_whole) {
@@ -341,7 +344,7 @@ impl GooseMorselCursor {
                     kind: MetaSlotKind::WholeCol,
                 });
             } else {
-                if !is_layout_only && !is_offsets_only {
+                if !skip_sidecars && !is_offsets_only {
                     if let Some(d) = p.dict {
                         meta_ranges.push((d.offset, d.compressed_len as usize));
                         meta_slots.push(MetaSlotSpec {
@@ -364,7 +367,7 @@ impl GooseMorselCursor {
                         });
                     }
                 }
-                if !is_layout_only && let Some(o) = p.offsets {
+                if !skip_sidecars && let Some(o) = p.offsets {
                     meta_ranges.push((o.offset, o.compressed_len as usize));
                     meta_slots.push(MetaSlotSpec {
                         col: i,
@@ -574,17 +577,11 @@ impl GooseMorselCursor {
             if let Some(idx) = idx {
                 let is_layout_only =
                     !self.cols[i].output_needed && !self.stages.iter().any(|st| st.local_col == i);
-                let field_dt = &self.morsel.schema.field(i).data_type;
-                let is_offsets_only = !self.cols[i].output_needed
-                    && p.offsets.is_some()
-                    && self.stages.iter().any(|st| st.local_col == i)
-                    && self
-                        .stages
-                        .iter()
-                        .filter(|st| st.local_col == i)
-                        .all(|st| predicates_supported_by_offsets(&st.preds, field_dt));
+                let is_offsets_only = self.morsel.is_col_offsets_only(i, p.offsets.is_some());
+                let is_valid_only = self.morsel.is_col_is_valid_only(i);
                 if !is_layout_only
                     && !is_offsets_only
+                    && !is_valid_only
                     && raw_data[i].is_none()
                     && raw_dict[i].is_none()
                     && raw_fsst[i].is_none()
@@ -655,8 +652,8 @@ impl GooseMorselCursor {
         self.pred_dict_pages = Vec::with_capacity(self.stages.len());
         for stage in &self.stages {
             let meta = self.cols[stage.local_col].meta.as_ref();
-            let dict_mask = match meta.and_then(|m| m.shared.dict.as_ref()) {
-                Some(dv) => {
+            let dict_mask = match (stage.projection, meta.and_then(|m| m.shared.dict.as_ref())) {
+                (ColumnProjection::Full, Some(dv)) => {
                     // A dictionary decoded under another type cannot answer this field's
                     // predicates.
                     if dv.data_type() != self.morsel.schema.field(stage.local_col).data_type {
@@ -665,7 +662,17 @@ impl GooseMorselCursor {
                         precompute_dict_pred_mask(dv.vector(), &stage.preds)?
                     }
                 }
-                None => None,
+                (ColumnProjection::ByteLen | ColumnProjection::CharLen, Some(dv)) => {
+                    let char_len = stage.projection == ColumnProjection::CharLen;
+                    match dv.length_values(char_len)? {
+                        Some(len_flat) => {
+                            let len_vec = Vector::Flat((*len_flat).clone());
+                            precompute_dict_pred_mask(&len_vec, &stage.preds)?
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
             };
             let pages = match (
                 meta,
@@ -682,6 +689,11 @@ impl GooseMorselCursor {
         }
 
         let col_count = self.cols.len();
+        let sub_out_count = if self.morsel.has_sub_columns() {
+            self.morsel.projection.len()
+        } else {
+            0
+        };
         let mut surviving = Vec::with_capacity(assigned_pages);
         for p_idx in p_start..p_end {
             if let Some(del_set) = &self.morsel.delete_positions {
@@ -700,20 +712,50 @@ impl GooseMorselCursor {
                         && self.pred_dict_pages[entry_idx]
                             .as_ref()
                             .is_some_and(|pages| !pages[p_idx]);
-                    if no_selected_code
-                        || page_pruned_by_predicates(
-                            page,
-                            &self.morsel.schema.field(stage.local_col).data_type,
-                            &stage.preds,
-                        )
-                    {
+                    let stage_pruned = match stage.projection {
+                        ColumnProjection::Full => {
+                            no_selected_code
+                                || page_pruned_by_predicates(
+                                    page,
+                                    &self.morsel.schema.field(stage.local_col).data_type,
+                                    &stage.preds,
+                                )
+                        }
+                        ColumnProjection::ByteLen | ColumnProjection::CharLen => {
+                            no_selected_code
+                                || (predicates_reject_nulls(&stage.preds)
+                                    && page.null_count == page.num_rows)
+                        }
+                        ColumnProjection::IsValid => {
+                            if page.null_count == 0 || page.null_count == page.num_rows {
+                                let probe = Vector::Constant(ConstantVector::new(
+                                    ScalarValue::Boolean(page.null_count == 0),
+                                    1,
+                                ));
+                                eval_early_predicates(&stage.preds, &probe, None)?.active_count()
+                                    == 0
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if stage_pruned {
                         pruned = true;
                         break;
                     }
                 }
             }
             if !pruned {
-                surviving.push((p_idx, None, vec![None; col_count]));
+                surviving.push(ActiveV2Page {
+                    page_idx: p_idx,
+                    sel: None,
+                    decoded_cols: vec![None; col_count],
+                    decoded_sub_outputs: if sub_out_count > 0 {
+                        vec![None; sub_out_count]
+                    } else {
+                        Vec::new()
+                    },
+                });
             }
         }
         let zm_pruned = (assigned_pages - surviving.len()) as u64;
@@ -733,19 +775,19 @@ impl GooseMorselCursor {
             return;
         };
         let mut next = Vec::with_capacity(self.active_pages.len());
-        for (p_idx, cur_sel, cols) in std::mem::take(&mut self.active_pages) {
-            let (row_off, p_rows) = self.page_row_starts[p_idx];
+        for mut page in std::mem::take(&mut self.active_pages) {
+            let (row_off, p_rows) = self.page_row_starts[page.page_idx];
             let f_start = self.morsel.stripe_row_offset + row_off as u64;
             let Some(del_sel) =
                 crate::table_source::build_delete_selectivity(p_rows, f_start, &del_set)
             else {
-                next.push((p_idx, cur_sel, cols));
+                next.push(page);
                 continue;
             };
             if del_sel.active_count() == 0 {
                 continue;
             }
-            let combined = match cur_sel {
+            let combined = match page.sel.take() {
                 None => del_sel,
                 Some(existing) => {
                     let mut bits = MutableBitmap::with_capacity(p_rows);
@@ -756,7 +798,8 @@ impl GooseMorselCursor {
                 }
             };
             if combined.active_count() > 0 {
-                next.push((p_idx, Some(combined), cols));
+                page.sel = Some(combined);
+                next.push(page);
             }
         }
         self.active_pages = next;

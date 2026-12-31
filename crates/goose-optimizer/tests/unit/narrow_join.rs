@@ -414,6 +414,8 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
             table_name: name.into(),
             schema: Schema::new(fields),
             projection: None,
+            scan_fields: Vec::new(),
+            filter_scan_fields: Vec::new(),
             filters: Vec::new(),
             limit: None,
             key_sets: Vec::new(),
@@ -466,6 +468,8 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
         table_name: "dim".into(),
         schema: Schema::new(vec![f_rk.clone(), f_rval.clone()]),
         projection: None,
+        scan_fields: Vec::new(),
+        filter_scan_fields: Vec::new(),
         filters: vec![Expr::BinaryExpr {
             left: Box::new(col_ref(&f_rval)),
             op: BinaryOp::Eq,

@@ -237,7 +237,8 @@ impl LogicalPlan {
             LogicalPlan::WithCtes { body, .. } => body.schema_ref(),
             LogicalPlan::CteRef { schema, .. } => Cow::Borrowed(schema),
             LogicalPlan::TableScan(spec) => {
-                if spec.projection.is_none()
+                if spec.scan_fields.is_empty()
+                    && spec.projection.is_none()
                     && spec.schema.fields.iter().all(|f| f.qualifier.is_some())
                 {
                     Cow::Borrowed(&spec.schema)

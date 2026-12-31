@@ -442,12 +442,34 @@ impl<'a> PhysicalPlanner<'a> {
                 predicate: predicate.clone(),
             };
         };
-        let full_schema = &spec.schema;
-        let output_schema = spec
-            .projection
-            .as_ref()
-            .and_then(|indices| full_schema.project(indices).ok());
+        let Ok(full_schema) = spec.filter_schema() else {
+            return PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan { spec }),
+                predicate: predicate.clone(),
+            };
+        };
+        let output_schema = if spec.has_scan_fields() {
+            spec.try_projected_schema().ok()
+        } else {
+            spec.projection
+                .as_ref()
+                .and_then(|indices| full_schema.project(indices).ok())
+        };
         let scan_slots_match = |expr: &Expr| -> bool {
+            if spec.has_scan_fields() {
+                let Some(projected) = output_schema.as_ref() else {
+                    return false;
+                };
+                return !expr.any_expr(&mut |node| {
+                    matches!(node, Expr::Column { .. })
+                        && goose_ir::properties::column_slot(node, projected).is_none_or(|proj_i| {
+                            let proj_id = projected.field(proj_i).column_id();
+                            goose_ir::properties::column_slot(node, &full_schema).is_none_or(
+                                |full_i| full_schema.field(full_i).column_id() != proj_id,
+                            )
+                        })
+                });
+            }
             let (Some(projected), Some(indices)) =
                 (output_schema.as_ref(), spec.projection.as_deref())
             else {
@@ -458,7 +480,7 @@ impl<'a> PhysicalPlanner<'a> {
                     && goose_ir::properties::column_slot(node, projected)
                         .and_then(|i| indices.get(i))
                         .is_none_or(|&scan_i| {
-                            goose_ir::properties::column_slot(node, full_schema) != Some(scan_i)
+                            goose_ir::properties::column_slot(node, &full_schema) != Some(scan_i)
                         })
             })
         };
@@ -486,7 +508,29 @@ impl<'a> PhysicalPlanner<'a> {
         let exact_pushed: Vec<Expr> = spec
             .filters
             .iter()
-            .filter(|pushed| ts.supports_exact_filter(pushed))
+            .filter(|pushed| {
+                let refs_derived = spec.has_sub_columns()
+                    && pushed.any_expr(&mut |node| match node {
+                        Expr::Column {
+                            id,
+                            qualifier,
+                            name,
+                            ..
+                        } => spec
+                            .schema
+                            .resolve_column(*id, qualifier.as_deref(), name)
+                            .is_none(),
+                        _ => false,
+                    });
+                if refs_derived && !ts.supports_native_sub_column_scan() {
+                    return false;
+                }
+                if spec.has_scan_fields() {
+                    ts.supports_exact_sub_column_filter(pushed, &spec.scan_fields)
+                } else {
+                    ts.supports_exact_filter(pushed)
+                }
+            })
             .filter_map(normalize_in_scan)
             .collect();
         if exact_pushed.is_empty() {

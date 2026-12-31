@@ -442,6 +442,8 @@ pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
 #[derive(Clone, Copy, Debug)]
 pub struct ScanPlanRequest<'a> {
     pub projection: Option<&'a [usize]>,
+    pub scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
     pub filters: &'a [Expr],
     pub runtime_filters: &'a [RuntimeFilter],
     pub morsel_size: usize,
@@ -457,12 +459,30 @@ impl<'a> ScanPlanRequest<'a> {
     ) -> Self {
         Self {
             projection,
+            scan_fields: None,
+            filter_scan_fields: None,
             filters,
             runtime_filters: &[],
             morsel_size,
             drivers: None,
             prefetch_limit: None,
         }
+    }
+
+    pub const fn with_scan_fields(
+        mut self,
+        scan_fields: Option<&'a [goose_ir::ScanField]>,
+    ) -> Self {
+        self.scan_fields = scan_fields;
+        self
+    }
+
+    pub const fn with_filter_scan_fields(
+        mut self,
+        filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
+    ) -> Self {
+        self.filter_scan_fields = filter_scan_fields;
+        self
     }
 
     pub const fn with_runtime_filters(mut self, runtime_filters: &'a [RuntimeFilter]) -> Self {
@@ -751,11 +771,39 @@ pub trait TableSource: Send + Sync {
         false
     }
 
+    /// Returns `true` when this source can physically project `projection` of base column `col`
+    /// without decoding full column payloads.
+    fn supports_sub_column_projection(
+        &self,
+        _col: usize,
+        _projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        false
+    }
+
+    /// Returns `true` when this source directly handles non-empty [`ScanPlanRequest::scan_fields`]
+    /// natively in `plan_morsels` / `read_morsel` / `open_morsel_cursor`. Sources returning
+    /// `false` automatically fall back via [`crate::source::SubColumnFallbackTableSource`].
+    fn supports_native_sub_column_scan(&self) -> bool {
+        false
+    }
+
     /// Returns true if this `TableSource` guarantees exact evaluation of `expr` inside
     /// `read_morsel` (both native and fallback paths), even when filter-only columns are
     /// omitted from `projection`.
     fn supports_exact_filter(&self, _expr: &Expr) -> bool {
         false
+    }
+
+    /// Returns true if this `TableSource` guarantees exact evaluation of `expr` against
+    /// `scan_fields` (which may include derived sub-column slots such as `ByteLen`, `CharLen`,
+    /// or `IsValid`) inside native sub-column scans.
+    fn supports_exact_sub_column_filter(
+        &self,
+        expr: &Expr,
+        _scan_fields: &[goose_ir::ScanField],
+    ) -> bool {
+        self.supports_exact_filter(expr)
     }
 
     /// Returns true if this `TableSource` guarantees exact evaluation of an exact
