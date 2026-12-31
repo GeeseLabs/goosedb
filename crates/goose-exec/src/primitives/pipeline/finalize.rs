@@ -39,6 +39,7 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::adaptive::take_largest;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::pool::MorselThreadPool;
 use crate::primitives::key_pack::PackedKey;
@@ -550,18 +551,12 @@ fn finalize_grouped_tables<K: PackedKey>(
         }
     }
 
-    if tables.is_empty() {
+    // Keep the largest table and its existing charge through the merge.
+    let Some((mut dst_t, mut dst_a, mut dst_res)) =
+        take_largest(&mut tables, |(table, _, _)| table.num_groups())
+    else {
         return Ok(GroupedMergeResult::Batches(Vec::new()));
-    }
-
-    // Reuse the largest driver's table AND its existing `MemoryReservation`
-    // so `dst_t + dst_a` is never double-charged during sequential merge.
-    let max_idx = tables
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, (t, _, _))| t.num_groups())
-        .map_or(0, |(i, _)| i);
-    let (mut dst_t, mut dst_a, mut dst_res) = tables.swap_remove(max_idx);
+    };
     let mut remaining = tables.into_iter();
     while let Some((src_t, src_a, src_res)) = remaining.next() {
         let ng = src_t.num_groups();

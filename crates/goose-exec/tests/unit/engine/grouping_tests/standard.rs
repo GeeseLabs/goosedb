@@ -31,6 +31,7 @@ use goose_vector::Vector;
 
 use super::build_sparse_int64_join;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::standard::certified_multi_int_group_bounds;
 use crate::engine::grouping::standard::certified_single_int_group_domain;
 use crate::engine::grouping::standard::configure_parallel_groups_with_domain;
 use crate::engine::steps::PipelineSource;
@@ -93,10 +94,10 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     );
     let k_col = goose_ir::col_ref(schema.field(0));
     let v_col = goose_ir::col_ref(schema.field(1));
-    let make_source = |bounds: Option<(i128, i128)>, batches: Vec<RowVector>| {
+    let make_source = |schema: &Arc<Schema>, hi| {
         let src: Arc<dyn TableSource> = Arc::new(BoundedIntSource {
-            inner: goose_vector::MemoryTableSource::new("t", schema.as_ref().clone(), batches),
-            bounds,
+            inner: goose_vector::MemoryTableSource::new("t", schema.as_ref().clone(), vec![]),
+            bounds: Some((1, hi)),
         });
         PipelineSource::Table {
             scan_table: "t".into(),
@@ -104,13 +105,38 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
             rf_meta: Default::default(),
             source: src,
             morsels: goose_vector::ScanMorsels::Fixed(vec![]),
-            output_schema: Arc::clone(&schema),
+            output_schema: Arc::clone(schema),
             infallible_filters: true,
             metrics: OperatorMetrics::new_arc(),
             name: "ScanExec (t)".into(),
             topn: None,
         }
     };
+
+    // Multi-key perfect hashing can use temporal bounds. The single-key
+    // radix gate relies on integer cardinality and keeps its narrower domain.
+    for (ty, multi, single) in [
+        (DataType::Int8, true, true),
+        (DataType::UInt64, true, true),
+        (DataType::Date32, true, false),
+        (DataType::TimestampMicros, true, false),
+        (DataType::Float64, false, false),
+        (DataType::Boolean, false, false),
+    ] {
+        let input = Arc::new(Schema::new(vec![Field::nullable("k", ty.clone())]).with_global_ids());
+        let source = make_source(&input, 4);
+        let keys = [goose_ir::col_ref(input.field(0))];
+        assert_eq!(
+            certified_multi_int_group_bounds(&source, &[], &input, &keys),
+            [multi.then_some((1, 4))],
+            "{ty:?}"
+        );
+        assert_eq!(
+            certified_single_int_group_domain(&source, &[], &input, &keys),
+            single.then_some(5),
+            "{ty:?}"
+        );
+    }
 
     let agg_exprs = vec![Expr::Aggregate {
         func: goose_ir::AggFunc::Sum,
@@ -167,7 +193,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     };
 
     // 1. Bare integer key with small certified domain (1..=204_000) skips raw Radix.
-    let small_src = make_source(Some((1, 204_000)), vec![]);
+    let small_src = make_source(&schema, 204_000);
     assert_eq!(
         certified_single_int_group_domain(&small_src, &[], &schema, std::slice::from_ref(&k_col)),
         Some(204_001)
@@ -219,7 +245,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     ));
 
     // 3. Widened bounds (e.g. after write/append in a new table snapshot) fall back to Radix.
-    let wide_src = make_source(Some((1, 500_000)), vec![]);
+    let wide_src = make_source(&schema, 500_000);
     assert_eq!(
         certified_single_int_group_domain(&wide_src, &[], &schema, std::slice::from_ref(&k_col)),
         Some(500_001)
