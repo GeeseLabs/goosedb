@@ -220,7 +220,7 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
 }
 
 #[test]
-fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
+fn dense_and_sparse_splits_agree_on_bucket_ids_and_preserve_packed_keys() {
     let types = vec![
         DataType::UInt8,
         DataType::UInt16,
@@ -228,7 +228,7 @@ fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
         DataType::Int32,
         DataType::Int32,
     ];
-    let mut t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
+    let t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
     let cols = [
         Vector::from_scalars(&DataType::UInt8, &[0, 1, 2, 3].map(ScalarValue::UInt8)).unwrap(),
         Vector::from_scalars(
@@ -247,20 +247,45 @@ fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
     let resolved: Vec<_> = cols.iter().map(ResolvedKeyVec::from_vector).collect();
     let readers: Vec<_> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
     let packed = packed::Packed::batch(std::slice::from_ref(&t), &readers, 4, None).unwrap();
-    // Force all 4 keys into 2 distinct buckets out of 256.
-    let hashes = [5u64 << 48, 5u64 << 48, 200u64 << 48, 200u64 << 48];
-    let mut gids = Vec::new();
-    t.probe_batch(Some(&packed), &readers, &hashes, &[], &mut gids);
-    assert_eq!(gids, vec![0, 1, 2, 3]);
-
-    let nonempty = t.split_into_partitions_nonempty(256);
-    assert_eq!(nonempty.len(), 2);
-    assert_eq!(nonempty[0].0, 5);
-    assert_eq!(nonempty[0].1.num_groups, 2);
-    assert_eq!(nonempty[0].1.keys.packed.as_ref().unwrap().len(), 2);
-    assert_eq!(nonempty[1].0, 200);
-    assert_eq!(nonempty[1].1.num_groups, 2);
-    assert_eq!(nonempty[1].1.keys.packed.as_ref().unwrap().len(), 2);
+    // Ignore bits below 48 and above the chosen fanout. Dense and sparse
+    // splits must agree, including a collision at the smallest fanout.
+    let hashes = [
+        0xf005_ffff_ffff_ffff,
+        5u64 << 48,
+        200u64 << 48,
+        0xb0c8_0000_0000_0001,
+    ];
+    for (fanout, expected) in [
+        (1, vec![(0, 4)]),
+        (8, vec![(0, 2), (5, 2)]),
+        (64, vec![(5, 2), (8, 2)]),
+        (256, vec![(5, 2), (200, 2)]),
+    ] {
+        for sparse in [false, true] {
+            let mut table = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
+            let mut gids = Vec::new();
+            table.probe_batch(Some(&packed), &readers, &hashes, &[], &mut gids);
+            assert_eq!(gids, [0, 1, 2, 3]);
+            let parts = if sparse {
+                table.split_into_partitions_nonempty(fanout)
+            } else {
+                let all = table.split_into_partitions(fanout);
+                assert_eq!(all.len(), fanout);
+                all.into_iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.num_groups > 0)
+                    .collect()
+            };
+            let actual: Vec<_> = parts
+                .iter()
+                .map(|(id, part)| {
+                    assert_eq!(part.keys.packed.as_ref().unwrap().len(), part.num_groups);
+                    (*id, part.num_groups)
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 }
 
 #[test]

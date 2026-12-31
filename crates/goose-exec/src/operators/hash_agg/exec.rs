@@ -50,6 +50,7 @@ use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+use crate::primitives::radix_scatter::group_partition;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -1238,7 +1239,6 @@ pub(crate) fn exact_new_varlen_key_bytes(
         batch: &RowVector,
     ) -> usize {
         let tables = crate::operators::hash_agg::index_budget::tables(adaptive);
-        let mask = tables.len().saturating_sub(1);
         let static_layout = tables.first().and_then(|t| t.keys.static_packed_layout());
         let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
         let mut seen_hashes = TableSet::default();
@@ -1263,11 +1263,7 @@ pub(crate) fn exact_new_varlen_key_bytes(
             if !seen_hashes.insert(hash) {
                 return;
             }
-            let part = if mask == 0 {
-                0
-            } else {
-                ((hash >> 48) as usize) & mask
-            };
+            let part = group_partition(hash, tables.len());
             let table = &tables[part];
             if !table.contains_key(hash, |gid| table.keys.equals_input(gid, key_vecs, row)) {
                 total = total.saturating_add(row_bytes);
