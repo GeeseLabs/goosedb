@@ -37,78 +37,21 @@ use crate::operators::hash_agg::table::store_str_bytes_paged;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_variant;
 use crate::operators::hash_agg::table::stored_view_bytes;
-use crate::operators::row_layout::PagedRowGeometry;
-pub(crate) use crate::operators::row_layout::RowColKind as RowKeyKind;
-use crate::operators::row_layout::read_fixed_word;
-use crate::operators::row_layout::read_string_view_at as read_view;
-use crate::operators::row_layout::write_fixed_word;
-use crate::operators::row_layout::write_string_view_at as write_view;
 use crate::primitives::tuple_arena::ColumnGatherer;
 use crate::primitives::tuple_arena::GatherColSpec;
 use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES as VAR_PAGE_BYTES;
 use crate::primitives::tuple_arena::PagedRowBlocks;
+pub(crate) use crate::primitives::tuple_arena::RowColKind as RowKeyKind;
+use crate::primitives::tuple_arena::RowSlotLayout;
 use crate::primitives::tuple_arena::VariantBacking;
-use crate::primitives::tuple_arena::bitmap_bytes;
 use crate::primitives::tuple_arena::eq_arena_views;
 use crate::primitives::tuple_arena::read_bit as is_null_bit;
+use crate::primitives::tuple_arena::read_fixed_word;
+use crate::primitives::tuple_arena::read_string_view_at as read_view;
 use crate::primitives::tuple_arena::set_bit as set_null_bit;
 use crate::primitives::tuple_arena::write_bit;
-
-#[derive(Clone, Debug)]
-pub(crate) struct RowTupleLayout {
-    pub(crate) kinds: Vec<RowKeyKind>,
-    pub(crate) col_offsets: Vec<usize>,
-    /// Columns ordered fixed-first, matching the physical slot layout.
-    pub(crate) fixed_cols: Vec<usize>,
-    pub(crate) var_cols: Vec<usize>,
-    /// Byte offset where variable-length `StringView` slots begin.
-    /// `row[..var_start]` holds the null bitmap and all fixed fields contiguously.
-    pub(crate) var_start: usize,
-}
-
-impl RowTupleLayout {
-    pub(crate) fn new(key_types: &[DataType]) -> (Self, PagedRowGeometry) {
-        let num_cols = key_types.len();
-        let null_bytes = bitmap_bytes(num_cols);
-        let kinds: Vec<RowKeyKind> = key_types.iter().map(RowKeyKind::from_data_type).collect();
-        let mut fixed_cols = Vec::with_capacity(num_cols);
-        let mut var_cols = Vec::new();
-        for (i, &k) in kinds.iter().enumerate() {
-            if k.is_var() {
-                var_cols.push(i);
-            } else {
-                fixed_cols.push(i);
-            }
-        }
-        let mut col_offsets = vec![0usize; num_cols];
-        let mut offset = null_bytes;
-        for &i in &fixed_cols {
-            col_offsets[i] = offset;
-            offset += kinds[i].slot_width(16);
-        }
-        let var_start = offset;
-        for &i in &var_cols {
-            col_offsets[i] = offset;
-            offset += kinds[i].slot_width(16);
-        }
-        let geom = PagedRowGeometry::compute(offset, true);
-        (
-            Self {
-                kinds,
-                col_offsets,
-                fixed_cols,
-                var_cols,
-                var_start,
-            },
-            geom,
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_var_cols(&self) -> bool {
-        !self.var_cols.is_empty()
-    }
-}
+use crate::primitives::tuple_arena::write_fixed_word;
+use crate::primitives::tuple_arena::write_string_view_at as write_view;
 
 /// Pre-resolved per-column accessors hoisted once per input batch so per-row comparisons
 /// avoid repeated layout indirection, heap allocations, and null-bitmap checks on non-null columns.
@@ -232,50 +175,41 @@ fn fixed_col_eq_reader(
     if kind == RowKeyKind::Null {
         return true;
     }
+    macro_rules! cmp_non_null {
+        ($nulls:expr, $eq:expr) => {{
+            let input_null = $nulls.is_some_and(|b| !b.is_set(row));
+            if stored_null || input_null {
+                stored_null == input_null
+            } else {
+                $eq
+            }
+        }};
+    }
     match reader {
-        KeyColReader::I32 { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
+        KeyColReader::I32 { values, nulls } => cmp_non_null!(
+            nulls,
             u32::from_le_bytes(slot[off..off + 4].try_into().unwrap()) == values[row] as u32
-        }
-        KeyColReader::I64 { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
+        ),
+        KeyColReader::I64 { values, nulls } => cmp_non_null!(
+            nulls,
             u64::from_le_bytes(slot[off..off + 8].try_into().unwrap()) == values[row] as u64
-        }
-        KeyColReader::F32 { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
+        ),
+        KeyColReader::F32 { values, nulls } => cmp_non_null!(
+            nulls,
             u32::from_le_bytes(slot[off..off + 4].try_into().unwrap())
                 == canonical_f32_bits(values[row])
-        }
-        KeyColReader::F64 { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
+        ),
+        KeyColReader::F64 { values, nulls } => cmp_non_null!(
+            nulls,
             u64::from_le_bytes(slot[off..off + 8].try_into().unwrap())
                 == canonical_f64_bits(values[row])
-        }
-        KeyColReader::Decimal { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
+        ),
+        KeyColReader::Decimal { values, nulls } => cmp_non_null!(
+            nulls,
             u128::from_le_bytes(slot[off..off + 16].try_into().unwrap()) == values[row] as u128
-        }
+        ),
         KeyColReader::Boolean { values, nulls } => {
-            let input_null = nulls.is_some_and(|b| !b.is_set(row));
-            if stored_null || input_null {
-                return stored_null == input_null;
-            }
-            slot[off] == u8::from(values.is_set(row))
+            cmp_non_null!(nulls, slot[off] == u8::from(values.is_set(row)))
         }
         _ => match reader.word(row) {
             None => stored_null,
@@ -351,7 +285,7 @@ struct AdoptedBase {
 
 /// Paged row-major store for multi-column and variable-length grouping keys.
 pub struct RowTupleStore {
-    pub(crate) layout: RowTupleLayout,
+    pub(crate) layout: RowSlotLayout,
     pub(crate) rows: PagedRowBlocks,
     pub(crate) col_has_null: Vec<bool>,
     pub var_arena: StringArena,
@@ -360,7 +294,7 @@ pub struct RowTupleStore {
 
 impl RowTupleStore {
     pub(crate) fn new(key_types: &[DataType]) -> Self {
-        let (layout, geom) = RowTupleLayout::new(key_types);
+        let (layout, geom) = RowSlotLayout::fixed_first(key_types);
         let rows = PagedRowBlocks::new(geom);
         let n = key_types.len();
         Self {
@@ -388,28 +322,8 @@ impl RowTupleStore {
     }
 
     pub(crate) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
-        let layout_bytes = self
-            .layout
-            .kinds
-            .capacity()
-            .saturating_mul(size_of::<RowKeyKind>())
-            + self
-                .layout
-                .col_offsets
-                .capacity()
-                .saturating_mul(size_of::<usize>())
-            + self
-                .layout
-                .fixed_cols
-                .capacity()
-                .saturating_mul(size_of::<usize>())
-            + self
-                .layout
-                .var_cols
-                .capacity()
-                .saturating_mul(size_of::<usize>());
         size_of::<Self>()
-            .saturating_add(layout_bytes)
+            .saturating_add(self.layout.metadata_allocated_bytes())
             .saturating_add(self.rows.allocated_bytes())
             .saturating_add(self.var_arena.allocated_bytes(slabs))
             .saturating_add(self.col_has_null.capacity())
@@ -626,31 +540,36 @@ impl RowTupleStore {
     }
 
     #[inline(always)]
-    pub(crate) fn eq_readers(&self, gid: usize, readers: &[KeyColReader<'_>], row: usize) -> bool {
+    fn eq_slot_with<T>(
+        &self,
+        gid: usize,
+        mut resolve: impl FnMut(usize) -> (T, usize),
+        as_reader: impl Fn(&T) -> &KeyColReader<'_>,
+    ) -> bool {
         let slot = self.row_bytes(gid);
         for &col in &self.layout.fixed_cols {
-            let stored_null = is_null_bit(slot, col);
+            let (reader, pos) = resolve(col);
             if !fixed_col_eq_reader(
                 slot,
                 self.layout.col_offsets[col],
                 self.layout.kinds[col],
-                stored_null,
-                &readers[col],
-                row,
+                is_null_bit(slot, col),
+                as_reader(&reader),
+                pos,
             ) {
                 return false;
             }
         }
         for &col in &self.layout.var_cols {
-            let stored_null = is_null_bit(slot, col);
+            let (reader, pos) = resolve(col);
             if !var_col_eq_reader(
                 slot,
                 self.layout.col_offsets[col],
                 self.layout.kinds[col],
-                stored_null,
+                is_null_bit(slot, col),
                 &self.var_arena,
-                &readers[col],
-                row,
+                as_reader(&reader),
+                pos,
             ) {
                 return false;
             }
@@ -658,38 +577,13 @@ impl RowTupleStore {
         true
     }
 
+    #[inline(always)]
+    pub(crate) fn eq_readers(&self, gid: usize, readers: &[KeyColReader<'_>], row: usize) -> bool {
+        self.eq_slot_with(gid, |col| (&readers[col], row), |r| r)
+    }
+
     pub(crate) fn equals_input(&self, gid: usize, columns: &[Vector], row: usize) -> bool {
-        let slot = self.row_bytes(gid);
-        for &col in &self.layout.fixed_cols {
-            let (reader, pos) = KeyColReader::cell(&columns[col], row);
-            let stored_null = is_null_bit(slot, col);
-            if !fixed_col_eq_reader(
-                slot,
-                self.layout.col_offsets[col],
-                self.layout.kinds[col],
-                stored_null,
-                &reader,
-                pos,
-            ) {
-                return false;
-            }
-        }
-        for &col in &self.layout.var_cols {
-            let (reader, pos) = KeyColReader::cell(&columns[col], row);
-            let stored_null = is_null_bit(slot, col);
-            if !var_col_eq_reader(
-                slot,
-                self.layout.col_offsets[col],
-                self.layout.kinds[col],
-                stored_null,
-                &self.var_arena,
-                &reader,
-                pos,
-            ) {
-                return false;
-            }
-        }
-        true
+        self.eq_slot_with(gid, |col| KeyColReader::cell(&columns[col], row), |r| r)
     }
 
     #[inline]

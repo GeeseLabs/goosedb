@@ -27,14 +27,16 @@ use goose_vector::Vector;
 use crate::error::ExecError;
 use crate::operators::hash_join::tuple_store::TupleLayout;
 use crate::operators::hash_join::tuple_store::shareable_var_buffers;
-pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
-use crate::operators::row_layout::read_string_view_at;
-use crate::operators::row_layout::write_string_view_at;
+pub(crate) use crate::primitives::tuple_arena::RowColKind as ColKind;
 use crate::primitives::tuple_arena::TupleArena;
 use crate::primitives::tuple_arena::bit_location;
+use crate::primitives::tuple_arena::fixed_scalar_raw_word;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::read_string_view_at;
 use crate::primitives::tuple_arena::rebase_variant_ref;
 use crate::primitives::tuple_arena::set_bit as set_valid_bit;
+use crate::primitives::tuple_arena::write_fixed_word;
+use crate::primitives::tuple_arena::write_string_view_at;
 use crate::primitives::tuple_arena::write_variant_ref;
 
 /// Target companion heap page size for freshly materialized variable-length payloads (~256 KiB).
@@ -84,7 +86,7 @@ pub(crate) fn register_shared_var_buffers(
 ) -> exn::Result<SharedVarRegistration, ExecError> {
     let num_batches = batches.len();
     let num_slots = kept_orig.len();
-    if !layout.has_var_cols || num_batches == 0 {
+    if !layout.has_string_cols || num_batches == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
     let mut backing: Vec<StringBuffer> = Vec::new();
@@ -205,40 +207,9 @@ pub(crate) fn pack_column_into_page(
             }
             let base = dst_row_start * row_width;
             let tag_mask = if tag_local_var { LOCAL_VAR_BUF_FLAG } else { 0 };
-            macro_rules! pack_const_bytes {
-                ($bytes:expr) => {{
-                    let bytes = $bytes;
-                    let w = bytes.len();
-                    for k in 0..count {
-                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
-                        slot[col_offset..col_offset + w].copy_from_slice(&bytes);
-                    }
-                }};
-            }
             match (kind, val) {
                 (ColKind::Null, _) => {
                     *has_null = true;
-                }
-                (ColKind::Boolean, ScalarValue::Boolean(v)) => {
-                    pack_const_bytes!([u8::from(*v)]);
-                }
-                (ColKind::Int8, ScalarValue::Int8(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Int16, ScalarValue::Int16(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Int32, ScalarValue::Int32(v))
-                | (ColKind::Date32, ScalarValue::Date32(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Int64, ScalarValue::Int64(v))
-                | (ColKind::TimestampMicros, ScalarValue::TimestampMicros(v)) => {
-                    pack_const_bytes!(v.to_le_bytes());
-                }
-                (ColKind::UInt8, ScalarValue::UInt8(v)) => pack_const_bytes!([*v]),
-                (ColKind::UInt16, ScalarValue::UInt16(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::UInt32, ScalarValue::UInt32(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::UInt64, ScalarValue::UInt64(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Float32, ScalarValue::Float32(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Float64, ScalarValue::Float64(v)) => pack_const_bytes!(v.to_le_bytes()),
-                (ColKind::Decimal128 { .. }, ScalarValue::Decimal128(v, ..)) => {
-                    pack_const_bytes!(v.to_le_bytes());
                 }
                 (ColKind::Utf8, ScalarValue::Utf8(s)) => {
                     let view =
@@ -267,9 +238,16 @@ pub(crate) fn pack_column_into_page(
                     }
                 }
                 _ => {
-                    return Err(exn::Exn::new(ExecError::type_mismatch(
-                        "Constant scalar type mismatch during hash join tuple pack",
-                    )));
+                    let Some(word) = fixed_scalar_raw_word(kind, val) else {
+                        return Err(exn::Exn::new(ExecError::type_mismatch(
+                            "Constant scalar type mismatch during hash join tuple pack",
+                        )));
+                    };
+                    for k in 0..count {
+                        let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
+                        set_valid_bit(slot, col_idx);
+                        write_fixed_word(slot, col_offset, kind, word);
+                    }
                 }
             }
             Ok(())
