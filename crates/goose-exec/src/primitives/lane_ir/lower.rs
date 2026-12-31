@@ -247,7 +247,7 @@ impl LaneLowerer {
                     .collect(),
             );
         }
-        self.lower_conjuncts(&mut LaneRegion::new(block), id)
+        self.lower_root(|this| this.lower_conjuncts(&mut LaneRegion::new(block), id))
     }
 
     // WHERE drops false and NULL before evaluating the next conjunct. A
@@ -293,7 +293,7 @@ impl LaneLowerer {
                 next_utf8.push(Some(slot));
                 continue;
             }
-            next_env.push(Some(self.lower_node(&mut region, id)?));
+            next_env.push(Some(self.lower_output(&mut region, id)?));
             next_utf8.push(None);
         }
         self.projected = true;
@@ -375,7 +375,7 @@ impl LaneLowerer {
         let regs = self.reg_types.len();
         let depth = self.mask_depth;
         let recheck_from = self.recheck_from;
-        if let Some(value) = self.lower_node(region, id)
+        if let Some(value) = self.lower_output(region, id)
             && value.data_type == *output
         {
             return Some(value.reg);
@@ -417,7 +417,7 @@ impl LaneLowerer {
         if let Some(predicate) = filter {
             self.lower_bound_filter(predicate, schema)?;
         }
-        self.lower_single(output.block_for_schema(schema)?)
+        self.lower_root(|this| this.lower_single(output.block_for_schema(schema)?))
     }
 
     fn lower_single(&mut self, block: &DagBlock) -> Option<LoweredVal> {
@@ -461,6 +461,23 @@ impl LaneLowerer {
         })
     }
 
+    /// Rechecking a speculative WHEN must include its entire output, including
+    /// earlier sibling operands. Never widen the prefix past an earlier barrier.
+    fn lower_root<T>(&mut self, lower: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let start = self.reg_types.len();
+        let value = lower(self)?;
+        self.recheck_from = self.recheck_from.map(|first| first.min(start));
+        Some(value)
+    }
+
+    pub(in crate::primitives) fn lower_output(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        id: usize,
+    ) -> Option<LoweredVal> {
+        self.lower_root(|this| this.lower_node(region, id))
+    }
+
     /// A FILTER can suppress errors in its argument. Reuse a dominating value,
     /// but never publish an expression evaluated on a subset to a sibling.
     pub(in crate::primitives) fn lower_filtered_argument(
@@ -470,26 +487,28 @@ impl LaneLowerer {
         predicate: usize,
         filter: &Expr,
     ) -> Option<Reg> {
-        let cond = self.lower_filter_mask(region, predicate, Some(filter))?;
-        let (reg, ty) = if let Some(id) = arg {
-            let node = region.block.nodes.get(id)?;
-            if node.output_type != DataType::Int64 {
-                return None;
-            }
-            let value = if node.infallible || region.values[id].is_some() {
-                self.lower_node(region, id)?
+        self.lower_root(|this| {
+            let cond = this.lower_filter_mask(region, predicate, Some(filter))?;
+            let (reg, ty) = if let Some(id) = arg {
+                let node = region.block.nodes.get(id)?;
+                if node.output_type != DataType::Int64 {
+                    return None;
+                }
+                let value = if node.infallible || region.values[id].is_some() {
+                    this.lower_node(region, id)?
+                } else {
+                    this.push_mask(cond, MaskPushMode::TrueOnly)?;
+                    let value = this.lower_node(&mut LaneRegion::new(region.block), id)?;
+                    this.pop_mask();
+                    value
+                };
+                (value.reg, value.lane_ty)
             } else {
-                self.push_mask(cond, MaskPushMode::TrueOnly)?;
-                let value = self.lower_node(&mut LaneRegion::new(region.block), id)?;
-                self.pop_mask();
-                value
+                // COUNT(*) FILTER needs a valid value only on true rows.
+                (cond, LaneType::Bool)
             };
-            (value.reg, value.lane_ty)
-        } else {
-            // COUNT(*) FILTER needs a valid value only on true rows.
-            (cond, LaneType::Bool)
-        };
-        self.emit_select(cond, reg, None, ty)
+            this.emit_select(cond, reg, None, ty)
+        })
     }
 
     fn lower_filter_mask(
@@ -572,11 +591,7 @@ impl LaneLowerer {
     /// Lower only nodes reachable from demanded outputs. A register is reusable
     /// by node ID in this block, including when two names reference the same slot.
     #[stacksafe::stacksafe]
-    pub(in crate::primitives) fn lower_node(
-        &mut self,
-        region: &mut LaneRegion<'_>,
-        id: usize,
-    ) -> Option<LoweredVal> {
+    fn lower_node(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<LoweredVal> {
         if let Some(value) = region.values.get(id)? {
             return Some(value.clone());
         }
@@ -707,7 +722,11 @@ impl LaneLowerer {
             }
             (Op::Cast(try_cast), &[input]) => {
                 let v = self.lower_node(region, input)?;
-                self.lower_cast(&v, dt, *try_cast)?
+                let from_precision = match v.data_type {
+                    DataType::Decimal(p, _) => Some(p),
+                    _ => None,
+                };
+                self.lower_cast(&v, dt, *try_cast, from_precision)?
             }
             (
                 Op::Case {
@@ -734,7 +753,7 @@ impl LaneLowerer {
                     // arguments can also run WHEN through predicate_mask even
                     // when general expression evaluation uses a scalar condition.
                     if !cond_expr.nodes[id].infallible {
-                        self.recheck_from = Some(0);
+                        self.defer_output();
                     }
                     let cond = if simple.is_some() {
                         self.lower_filter_truth(&mut LaneRegion::new(cond_expr), id, None)?
@@ -897,6 +916,7 @@ impl LaneLowerer {
         v: &LoweredVal,
         target_dt: &DataType,
         try_cast: bool,
+        from_precision: Option<u8>,
     ) -> Option<LoweredVal> {
         if &v.data_type == target_dt {
             return Some(v.clone());
@@ -904,7 +924,7 @@ impl LaneLowerer {
         let target_lane = Self::lane_type_of(target_dt)?;
         match (&v.data_type, target_dt) {
             // Decimal -> Decimal rescale
-            (DataType::Decimal(p1, s1), DataType::Decimal(p2, s2)) => {
+            (DataType::Decimal(_, s1), DataType::Decimal(p2, s2)) => {
                 if (i16::from(*s2) - i16::from(*s1)).unsigned_abs() > 38 {
                     return None;
                 }
@@ -922,7 +942,7 @@ impl LaneLowerer {
                 self.emit(LaneInst::Scale128 {
                     dst,
                     src: v.reg,
-                    from_precision: Some(*p1),
+                    from_precision,
                     from_scale: *s1,
                     to_scale: *s2,
                     max_precision: *p2,
@@ -979,6 +999,7 @@ impl LaneLowerer {
                     dst,
                     src: v.reg,
                     to: target_lane,
+                    from_precision,
                     decimal_scale: *s1,
                     try_cast,
                 });
@@ -1032,7 +1053,8 @@ impl LaneLowerer {
         if &v.data_type == target_dt {
             return Some(v.clone());
         }
-        self.lower_cast(v, target_dt, false)
+        // A temporary decimal alignment has no SQL CAST of its own.
+        self.lower_cast(v, target_dt, false, None)
     }
 
     fn lower_binary(
@@ -1337,6 +1359,7 @@ impl LaneLowerer {
                     dst,
                     src: k.reg,
                     to: LaneType::I64,
+                    from_precision: None,
                     decimal_scale: 0,
                     try_cast: false,
                 });
@@ -1438,6 +1461,7 @@ impl LaneLowerer {
                     dst: narrowed,
                     src: val.reg,
                     to: LaneType::I64,
+                    from_precision: None,
                     decimal_scale: 0,
                     try_cast: false,
                 });

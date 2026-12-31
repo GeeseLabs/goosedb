@@ -209,7 +209,7 @@ impl FusedAggPlan {
                     };
                     lowerer.lower_str_column(*slot, field.inline_str_max_bytes)?
                 } else {
-                    lowerer.lower_node(&mut region, id)?
+                    lowerer.lower_output(&mut region, id)?
                 };
                 if !field.has_null_bit {
                     non_null_keys.push(val.reg);
@@ -247,7 +247,7 @@ impl FusedAggPlan {
                 agg_arg_regs.push(None);
                 continue;
             };
-            let mut val = lowerer.lower_node(&mut region, arg)?;
+            let mut val = lowerer.lower_output(&mut region, arg)?;
             if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
                 val = lowerer.coerce_val(&val, &DataType::Float64)?;
             }

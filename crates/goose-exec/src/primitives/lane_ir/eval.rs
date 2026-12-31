@@ -421,6 +421,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 to,
                 decimal_scale,
                 try_cast,
+                ..
             } => eval_narrow128_to_64(&mut ctx, dst, src, to, decimal_scale, try_cast),
             LaneInst::PackKey64 { .. } => eval_pack_key64(&mut ctx, &program.reg_types, inst),
             LaneInst::PackKey128 {

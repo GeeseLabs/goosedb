@@ -259,7 +259,7 @@ pub enum LaneInst {
     Scale128 {
         dst: Reg,
         src: Reg,
-        /// Absent for the precision check following an integer widening.
+        /// Only a decimal CAST expression carries its original precision.
         from_precision: Option<u8>,
         from_scale: i8,
         to_scale: i8,
@@ -332,6 +332,8 @@ pub enum LaneInst {
         dst: Reg,
         src: Reg,
         to: LaneType,
+        /// Key packing narrows a coefficient without a SQL cast.
+        from_precision: Option<u8>,
         decimal_scale: i8,
         try_cast: bool,
     },
@@ -559,6 +561,23 @@ impl TileOutcome {
             };
             Some(Vector::new_constant(value, 1))
         };
+        let decimal = |reg, precision, scale| {
+            let (i, lo) = read(reg)?;
+            let coeff = Wide128 {
+                lo,
+                hi: regs.hi.get(i)?[lane],
+            }
+            .to_i128();
+            Some(Vector::new_constant(
+                ScalarValue::Decimal128(coeff, precision, scale),
+                1,
+            ))
+        };
+        let integer_target = |to| match to {
+            LaneType::I64 => Some(DataType::Int64),
+            LaneType::U64 => Some(DataType::UInt64),
+            _ => None,
+        };
         let registry = FuncRegistry::get();
         let diagnostic = |result: exn::Result<Vector, FunctionError>| {
             let err = result.err()?;
@@ -591,13 +610,16 @@ impl TileOutcome {
                     to,
                     try_cast: false,
                     ..
+                } if dst == failed => return cast(operand(src)?, integer_target(to)?),
+                LaneInst::Narrow128To64 {
+                    dst,
+                    src,
+                    to,
+                    from_precision: Some(precision),
+                    decimal_scale: 0,
+                    try_cast: false,
                 } if dst == failed => {
-                    let target = match to {
-                        LaneType::I64 => DataType::Int64,
-                        LaneType::U64 => DataType::UInt64,
-                        _ => return None,
-                    };
-                    return cast(operand(src)?, target);
+                    return cast(decimal(src, precision, 0)?, integer_target(to)?);
                 }
                 LaneInst::Scale128 {
                     dst,
@@ -607,15 +629,8 @@ impl TileOutcome {
                     to_scale,
                     max_precision,
                 } if dst == failed => {
-                    let (i, lo) = read(src)?;
-                    let coeff = Wide128 {
-                        lo,
-                        hi: regs.hi.get(i)?[lane],
-                    }
-                    .to_i128();
-                    let value = ScalarValue::Decimal128(coeff, precision, from_scale);
                     return cast(
-                        Vector::new_constant(value, 1),
+                        decimal(src, precision, from_scale)?,
                         DataType::Decimal(max_precision, to_scale),
                     );
                 }
