@@ -11,7 +11,7 @@ GooseDB eliminates duplicate commits and idle compute waste by composing SHA-256
 
 ## Architecture Topology
 
-Orchestrator tasks stream local extracts through verified upload handles (or `goose copy`), submit single-DML [Jobs](../../reference/glossary.md) carrying deterministic idempotency keys and CAS version checks, and let the Flock exit cleanly after `--idle-exit`.
+Orchestrator tasks stream local extracts through verified upload handles (via `--input` or SDK upload helpers), submit single-DML [Jobs](../../reference/glossary.md) carrying deterministic idempotency keys and CAS version checks, and let the Flock exit cleanly after `--idle-exit`.
 
 <ArchDiagram id="recipe-idempotent-pipelines" />
 
@@ -23,27 +23,28 @@ Orchestrator tasks stream local extracts through verified upload handles (or `go
 | **Half-applied multi-write script** | Single-DML script guard (`400 invalid_sql`) | Each HTTP request allows multiple read-only queries or at most one mutating DDL/DML statement. |
 | **Runaway full-bucket scan or idle cluster burn** | `[limits]` (`max_scan`, `timeout`) + `--idle-exit` & `--state-uri` | Aborts over-budget queries with `quota_exceeded`, fences stale coordinators via `lease.json`, and scales idle pods to `$0`. |
 
-## 1. Stage Extracts With Two-Phase SHA-256 Uploads or `goose copy`
+## 1. Stage Extracts With Two-Phase SHA-256 Uploads (`--input` & SDKs)
 
-Pipeline runners do not need direct S3 write credentials to load batch extracts into a remote Flock. Stage immutable payloads over HTTP using `goose copy`, the Go and TypeScript SDK upload helpers, or raw `POST /api/v1/uploads`.
+Pipeline runners do not need direct S3 write credentials to load batch extracts into a remote Flock. Stage immutable payloads over HTTP using CLI `--input`, the Go and TypeScript SDK upload helpers, or raw `POST /api/v1/uploads`.
 
-### CLI: `goose copy` and `--input` Staging
+### CLI: `--input` Automatic Staging
 
-For zero-SQL format conversion, row filtering, or appending into a remote catalog table, invoke `goose copy` or bind a local file via `--input` (which stages `/api/v1/uploads` automatically when `-C` is active):
+Bind a local CSV, Parquet, JSONL, or `.goose` extract via `--input` (which stages `/api/v1/uploads` with SHA-256 verification automatically when `-C` is active) and run a single idempotent `INSERT INTO`:
 
 ```sh
-# Convert and filter a local CSV extract directly into a remote Iceberg table
-goose copy ./settlements_2026_12_28.csv lake.billing.settlements \
-  -C prod \
-  --where "amount_cents > 0" \
-  --append
+# Filter a staged local CSV extract directly into a remote Iceberg table
+goose -C prod \
+  --input batch=./settlements_2026_12_28.csv \
+  --write-origin managed:gooseflow \
+  --idempotency-key settlements-csv-2026-12-28 \
+  -c "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch WHERE amount_cents > 0"
 
-# Or stage a local Parquet batch as relation `batch` with an explicit idempotency key
+# Or stage a local Parquet batch with an explicit idempotency key
 goose -C prod \
   --input batch=./settlements_2026_12_28.parquet \
   --write-origin managed:gooseflow \
   --idempotency-key settlements-2026-12-28 \
-  "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch"
+  -c "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch"
 ```
 
 ### Go & TypeScript SDKs: `RunWithUpload` and `withUpload`

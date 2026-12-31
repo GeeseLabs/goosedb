@@ -188,11 +188,11 @@ pygoose.sql("""
     key: 'cli',
     label: 'CLI',
     file: 'terminal.sh',
-    code: `goose "SELECT o_orderstatus, COUNT(*) AS orders
-       FROM read_parquet('./orders/*.parquet')
-       GROUP BY 1 ORDER BY 1"
+    code: `goose -c "SELECT o_orderstatus, COUNT(*) AS orders
+          FROM read_parquet('./orders/*.parquet')
+          GROUP BY 1 ORDER BY 1"
 
-goose inspect ./orders.parquet`,
+goose -c "SUMMARIZE './orders.parquet'"`,
     guideLink: isZh.value ? '/zh/guide/cli-and-repl' : '/guide/cli-and-repl',
     guideLabel: isZh.value ? 'CLI 指南 →' : 'CLI Guide →',
   },

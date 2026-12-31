@@ -92,7 +92,7 @@ WHERE order_date >= DATE '2026-01-01';
 export GOOSE_CONNECT=https://etl-flock.internal
 export GOOSE_TOKEN="$(cat /run/secrets/etl-token)"
 
-goose sql --detach --tag nightly_silver -f pipelines/build_silver.sql
+goose --detach --tag nightly_silver -f pipelines/build_silver.sql
 goose job wait @nightly_silver
 ```
 

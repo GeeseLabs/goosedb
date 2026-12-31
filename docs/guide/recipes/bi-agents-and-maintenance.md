@@ -7,7 +7,7 @@ description: Connect BI dashboards over PGWire, Python notebooks via zero-copy A
 
 Production lakehouses serve three distinct interactive consumers at once: BI dashboards polling SQL over PostgreSQL drivers, data scientists iterating in Python notebooks, and AI agents exploring schemas and running ad-hoc diagnostics. At the same time, continuous CDC and micro-batch streams accumulate small Parquet files and Puffin deletion vectors that degrade read latency unless compacted online.
 
-GooseDB serves all three client surfaces from one stateless runtime—combining `--pg-port` PGWire, zero-copy `pygoose` Arrow `PyCapsule` streams, and bounded `goose mcp` / `--agent` sessions—while keeping tables fast 24/7 through `goose.*` snapshot health watermarks and least-privilege `query:maintain` `OPTIMIZE TABLE` jobs ([Glossary](../../reference/glossary.md)).
+GooseDB serves all three client surfaces from one stateless runtime—combining `--pg-port` PGWire, zero-copy `pygoose` Arrow `PyCapsule` streams, and bounded `goose mcp` / `--format jsonl` sessions—while keeping tables fast 24/7 through `goose.*` snapshot health watermarks and least-privilege `query:maintain` `OPTIMIZE TABLE` jobs ([Glossary](../../reference/glossary.md)).
 
 ## Architecture Topology
 
@@ -19,7 +19,7 @@ BI tools, notebooks, and AI agents share the same binder, RBAC policies, and Wei
 | --- | --- | --- |
 | **BI tools & SQL IDEs** | `goose serve --pg-port 5432` + `pg_catalog.*` & `information_schema.*` | Metabase, Apache Superset, DBeaver, and `psql` introspect catalogs via `pg_catalog.*` (`pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`) and ANSI `information_schema.*` views without raw view-SQL leakage. |
 | **Python notebooks** | `pygoose.connect()` + Arrow `PyCapsule` (`__arrow_c_stream__`) | Zero-copy Arrow handoff to Polars and PyArrow in Marimo and Jupyter, locally or over HTTP Arrow IPC. |
-| **Bounded AI agents** | `goose mcp --max-scan-bytes 64MiB` + `goose --agent` | Read-only 8-tool MCP server and typed CLI output discovering schemas via `system.*` under strict byte caps. |
+| **Bounded AI agents** | `goose mcp --max-scan-bytes 64MiB` + `goose --format jsonl` | Read-only 8-tool MCP server and structured CLI output discovering schemas via `system.*` under strict byte caps. |
 | **Physical health telemetry** | `iceberg_snapshots('...')` (`goose.*` + `total-*`) | Fast-path `goose.*` compaction watermarks on every commit, with standard Iceberg `total-*` stats fallback. |
 | **24/7 online compaction** | `query:maintain` + `OPTIMIZE TABLE ... WITH (DATA, MANIFESTS)` | Folds Puffin DVs and small files without `query:write` privileges, maintenance windows, or Postberg GC races. |
 
@@ -85,7 +85,7 @@ with pygoose.connect(
 
 When exploring local files alongside local DataFrames in an embedded notebook session (`pygoose.connect(read_only=True, memory_limit_bytes=2 * 1024**3)`), `db.register("weights", polars_df)` imports Polars or PyArrow tables over the Arrow C Stream interface with zero serialization, and pressing `Ctrl-C` cancels in-flight local or remote jobs cleanly.
 
-## 3. Confine AI Agents With `goose mcp`, `--agent` & `system.*`
+## 3. Confine AI Agents With `goose mcp`, `--format jsonl` & `system.*`
 
 AI coding and data agents need full schema visibility with strict upper bounds on scan cost, row volume, and write permissions.
 
@@ -116,21 +116,21 @@ Register `goose mcp` (Model Context Protocol `2025-03-26`, read-only by default)
 
 The server exposes eight bounded tools: `workspace_status`, `list_catalogs`, `list_tables`, `describe_table`, `summarize_table`, `sample_table`, `explain_query`, and `query`.
 
-### Shell & HTTP Tool-Calling Agents (`goose --agent` & `system.*`)
+### Shell & HTTP Tool-Calling Agents (`goose --format jsonl` & `system.*`)
 
-Agents invoking the CLI or HTTP `/api/v1/query` directly should discover metadata exclusively through `system.*` views (passing `"ephemeral": true` over HTTP so discovery queries stay out of `GET /api/v1/jobs` history) and run bounded analytical queries with `--agent`:
+Agents invoking the CLI or HTTP `/api/v1/query` directly should discover metadata exclusively through `system.*` views (passing `"ephemeral": true` over HTTP so discovery queries stay out of `GET /api/v1/jobs` history) and run bounded analytical queries with pure TSV or `--format jsonl`:
 
 ```sh
-# Compact typed Markdown (| col:TYPE |, 50-row cap) + stderr cost summary + structured JSON errors
-goose -C prod --agent "
+# Emit structured JSON envelopes or Markdown tables via `-c`
+goose -C prod --format markdown -c "
 SELECT catalog_name, schema_name, table_name, table_type, format
 FROM system.tables
 WHERE catalog_name = 'curated'
 ORDER BY schema_name, table_name
 "
 
-# Stream machine-readable JSONL rows while keeping --agent stderr diagnostics
-goose -C prod --agent --format jsonl "
+# Stream machine-readable JSONL rows (stdout stays clean data, stderr holds diagnostics)
+goose -C prod --format jsonl -c "
 SELECT column_name, data_type, is_nullable
 FROM system.columns
 WHERE catalog_name = 'curated'

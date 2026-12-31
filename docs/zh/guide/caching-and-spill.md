@@ -5,20 +5,20 @@ description: 在 CLI、Python pygoose 与无状态集群节点中配置查询内
 
 # 缓存、内存预算与外部落盘
 
-`goose sql` 与嵌入式数据库默认不写本地磁盘；只有显式传入 `--scratch-dir` 或 `--cache-dir` 时，才会启用算子外部落盘与本地对象缓存。`goose serve` 与 `goose worker` 还会在检测到[云实例本地存储](#缓存目录的选择顺序)时把对象缓存放在上面。通过统一的内存池（`MemoryPool`）配额、容器包络核算与双层缓存隔离，单机嵌入与多租户集群均可在严格受控的内存上限内完成大规模连接、聚合与排序。
+根命令 `goose` 与嵌入式数据库默认不写本地磁盘；只有显式传入 `--scratch-dir` 或 `--cache-dir` 时，才会启用算子外部落盘与本地对象缓存。`goose serve` 与 `goose worker` 还会在检测到[云实例本地存储](#缓存目录的选择顺序)时把对象缓存放在上面。通过统一的内存池（`MemoryPool`）配额、容器包络核算与双层缓存隔离，单机嵌入与多租户集群均可在严格受控的内存上限内完成大规模连接、聚合与排序。
 
 ## 实操配置示例
 
 在了解底层机制前，你可以直接在 CLI、`pygoose` 或集群节点上按需启用内存上限、落盘空间与对象缓存。
 
-### 1. CLI（`goose sql`）
+### 1. CLI（根命令 `goose`）
 
 通过 `--memory-limit` 设定单查询内存上限，通过 `--scratch-dir` 同时启用 `<DIR>/spill` 算子落盘与 `<DIR>/cache` 对象缓存（在 Linux `tmpfs`/`ramfs` 内存盘上会自动跳过默认对象缓存，除非显式指定 `--cache-dir`）：
 
 ```sh
 # 限制单条查询最多使用 1 GiB 内存，超出时落盘至 /var/tmp/goose/spill，
 # 并使用 /var/tmp/goose/cache/sql 缓存远端元数据与列块
-goose sql \
+goose \
   --memory-limit 1GiB \
   --scratch-dir /var/tmp/goose \
   --cache-memory 256MiB \
@@ -72,7 +72,7 @@ goose worker \
 
 | 参数（环境变量） | 默认值（按可用内存 `M` 推导） |
 | --- | --- |
-| `--memory-limit`（`GOOSE_MEMORY_LIMIT`） | 算子内存池默认为 **`M` 的 80%**（`goose sql` 为单查询 `80%`；`serve` 与 `worker` 共享 `80%`，默认 4 并发槽位下每槽 `20%`） |
+| `--memory-limit`（`GOOSE_MEMORY_LIMIT`） | 算子内存池默认为 **`M` 的 80%**（根命令 `goose` 为单查询 `80%`；`serve` 与 `worker` 共享 `80%`，默认 4 并发槽位下每槽 `20%`） |
 | `--cache-memory`（`GOOSE_CACHE_MEMORY`） | `M / 16`，限定在 `256MiB`–`2GiB`（`M` ≤ `1GiB` 时为 `M / 4`；无法探测时为 `256MiB`；其中 `L1` 元数据内存占 `cache_memory / 8`） |
 | `--cache-disk`（`GOOSE_CACHE_DISK`） | `M / 8`，最多 `8GiB`（无法探测时为 `1GiB`） |
 

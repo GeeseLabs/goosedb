@@ -82,7 +82,7 @@ in `crates/goose-function/tests/benchmark_registry.rs`.
 
 ## What is measured
 
-Each case runs in a fresh `goose sql` process: `--warmup` unmeasured runs,
+Each case runs in a fresh `goose` process: `--warmup` unmeasured runs,
 then `--runs` measured runs. The runner refuses to start when the 1-minute
 load average already exceeds a quarter of the CPUs, because numbers taken on
 a busy host are not comparable; `--allow-busy` overrides this for smoke runs.

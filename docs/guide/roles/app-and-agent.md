@@ -15,21 +15,21 @@ Applications and AI agents need predictable latency, machine-readable diagnostic
 | **C / C++ / Zig / Go (cgo) / FFI** | 16-symbol C11 ABI (`goose.h`) | Stable `struct_size` structs, zero-copy Arrow C Stream, structured JSON errors via `goose_session_last_error_json`. |
 | **Python service or agent tool** | `pygoose` (`sql` + lazy `Relation`) | Zero mandatory dependencies (`ctypes` + `PyCapsule`), immutable `Relation` builder, works identically locally or against a remote coordinator. |
 | **Claude Desktop / Cursor / MCP host** | `goose mcp` (`2025-03-26`) | Built-in stdio MCP server with 8 bounded catalog, statistics, plan, and SQL tools plus tool safety annotations. |
-| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
+| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --format jsonl` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
 
-## 2. Agent-Ready CLI Automation (`--agent` & `goose workspace`)
+## 2. Agent-Ready CLI Automation (`--format json` & `goose workspace`)
 
-When driving GooseDB from scripts or AI coding/data agents, always use machine-readable JSON outputs and explicit workspace validation so parsing never breaks on terminal formatting:
+When driving GooseDB from scripts or AI coding/data agents, always use machine-readable JSON outputs (or default headerless piped TSV) and explicit workspace validation so parsing never breaks on terminal formatting:
 
 ```sh
 # Validate a generated Goosefile under RemoteUntrusted posture before submitting
 goose workspace check ./Goosefile.toml --posture remote --format json
 
 # Run a bounded query and emit a structured JSON envelope (rows + columns + wall_ms)
-goose sql --format json "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMIT 20"
+goose --format json -c "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMIT 20"
 
 # Inspect schema metadata programmatically before writing SQL
-goose inspect ./dataset/ --format json --sample 5
+goose --format json -c "SUMMARIZE './dataset/*.parquet'"
 
 # Expose GooseDB directly to MCP-compatible AI agents over stdio (local or remote coordinator)
 goose mcp -w ./Goosefile.toml --max-scan-bytes 64MiB

@@ -53,11 +53,11 @@ goose worker --join http://127.0.0.1:8080 \
 
 ```sh
 # CLI 单次远程查询与后台作业
-goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token "CALL sample_query('tpch', 6)"
-goose sql --connect http://127.0.0.1:8080 --token "$GOOSE_TOKEN" --detach "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token -c "CALL sample_query('tpch', 6)"
+goose --connect http://127.0.0.1:8080 --token "$GOOSE_TOKEN" --detach -c "SELECT COUNT(*) FROM sample.tpch.lineitem"
 
 # REPL 内动态切换至远程集群
-goose sql
+goose
 # 在交互提示符下输入：.connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token
 ```
 
@@ -131,7 +131,7 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 ```sh
 export GOOSE_CONNECT=http://127.0.0.1:8080
-job_id=$(goose sql --detach "SELECT 42")
+job_id=$(goose --detach -c "SELECT 42")
 goose job wait "$job_id"
 curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```

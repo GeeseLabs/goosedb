@@ -72,7 +72,7 @@ GooseDB 执行引擎内置了按需开启的 `goose-flow-v0` 数据流采样器�
 
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
-  goose sql -c "CALL sample_query('tpch', 9)"
+  goose -c "CALL sample_query('tpch', 9)"
 ```
 
 生成的 `trace.jsonl` 采用逐行 JSON（`goose-flow-v0`）记录两类时间序列帧：

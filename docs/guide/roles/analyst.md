@@ -9,31 +9,29 @@ As an analyst, your day revolves around answering questions quickly from Parquet
 
 ## 1. Morning Check: Inspect Unknown Files Before Scanning
 
-Never guess column names or date ranges on a new folder of files. Use `goose inspect` or `SUMMARIZE` to inspect schemas and value distributions first:
+Never guess column names or date ranges on a new folder of files. Use `DESCRIBE` and `SUMMARIZE` (or open `goose ui ./exports/orders.parquet`) to inspect schemas and value distributions first:
 
 ```sh
-# Preview a local file directly (opens the TUI Data Explorer on a TTY)
-goose ./exports/orders.parquet
+# Inspect schema, distinct counts, percentiles, and null rates directly from the shell
+goose -c "DESCRIBE './exports/orders.parquet'"
+goose -c "SUMMARIZE './exports/orders/*.parquet'"
 
-# Inspect schema, distinct counts, top values, percentiles, and data-quality flags
-goose inspect ./exports/orders/
-
-# Quick 12-column summary or keyed dataset diff directly from the shell
-goose "SUMMARIZE './exports/orders/*.parquet'"
-goose diff ./exports/orders_yesterday.parquet ./exports/orders_today.parquet --key order_id
+# Compare two snapshots with standard Unix diff over deterministic pure TSV output
+diff <(goose -c "SELECT * FROM './exports/orders_yesterday.parquet' ORDER BY order_id") \
+     <(goose -c "SELECT * FROM './exports/orders_today.parquet' ORDER BY order_id")
 ```
 
-When exploring interactively, launch the inline TUI REPL (`goose`):
+When exploring interactively, launch the inline TUI REPL (`goose`), where single-line `SHOW`, `DESCRIBE`, `SUMMARIZE`, and `USE` submit on `Enter` without a semicolon:
 
 ```sql
-.catalogs
-.use analytics
-.tables
-.describe analytics.sales.orders
-.summarize analytics.sales.orders
+SHOW CATALOGS
+USE analytics
+SHOW TABLES
+DESCRIBE analytics.sales.orders
+SUMMARIZE analytics.sales.orders
 ```
 
-Inside the REPL, press **`Ctrl+B`** for the inline Catalog & Schema Explorer, **`Ctrl+O`** (`F2`) to focus the interactive `ResultGrid` Data Explorer (`f` column filter, `=` exact match, `s` sort, `g` group-by top-50 counts, `n` null filter, `S` summarize, `u` undo, `e` load compiled SQL into the prompt, `Enter` to inspect nested JSON/`Variant` cells), and **`Ctrl+S`** (`x`) to export to CSV, TSV, JSONL, JSON, or Markdown. Configure `GOOSE_AI_CMD` to ask `? <question>` using schema-only metadata without auto-executing generated SQL.
+Inside the REPL, press **`Tab`** to complete catalog tables, local file paths, and local file columns, **`Ctrl+X Ctrl+E`** to edit multi-CTE SQL in `$EDITOR`, and **`Ctrl+O`** (`F2`) to open the read-only 2D Result, Plan, and Profile viewer (`Enter` inspects nested JSON/`Variant` cells, `q` or `Esc` returns immediately). For full catalog tree browsing, launch `goose ui ./exports/orders/`.
 
 ## 2. Work Visually in the Web Console (`SQL ⌘1`)
 
@@ -94,17 +92,16 @@ Export directly to Markdown for PRs/docs, CSV for spreadsheets, or Parquet for d
 
 ```sh
 # Paste-ready Markdown table straight from a SQL file
-goose sql -f daily_kpis.sql --format markdown
+goose -f daily_kpis.sql --format markdown
 
-# Materialize a filtered slice as compressed Parquet
-goose "COPY (
+# Materialize a filtered slice as compressed Parquet or export by extension via `-o`
+goose -c "COPY (
   SELECT order_date, region, SUM(amount) AS revenue
   FROM analytics.sales.orders
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
 ) TO './daily_kpis.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
-# Or copy/convert format and filter in one zero-SQL command
-goose copy ./daily_kpis.parquet ./daily_kpis.csv --where "revenue > 1000" --overwrite
+goose -c "SELECT * FROM './daily_kpis.parquet' WHERE revenue > 1000" -o ./daily_kpis.csv
 ```
 
 If your team uses `psql`, DBeaver, DataGrip, or BI tools that speak PostgreSQL wire protocol, connect straight to a coordinator started with `--pg-port 5432`:

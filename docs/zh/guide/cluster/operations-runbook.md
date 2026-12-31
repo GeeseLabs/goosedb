@@ -123,7 +123,7 @@ read_epoch() {
 }
 read_epoch
 url=http://127.0.0.1:8080
-job_id=$(goose sql --no-config --connect "$url" --detach -c 'SELECT 155 AS total')
+job_id=$(goose --no-config --connect "$url" --detach -c 'SELECT 155 AS total')
 goose job --no-config --connect "$url" wait "$job_id"
 ```
 

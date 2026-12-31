@@ -14,7 +14,7 @@ Engine runtime parameters (`threads`, `memory_limit`, `scratch_dir`, `stage_exec
 | Posture | When Applied | Security Rules |
 | --- | --- | --- |
 | **`TrustedHost`** | Explicit `-w Goosefile.toml`, `[server].workspace` on `goose serve`, or offline `goose workspace check` | Honors `read_only = false` catalogs/tables, `include` files, local paths, and `{ env = ... }` / `{ file = ... }` / `aws_chain` credential sources. |
-| **`UntrustedProject`** | Implicit auto-discovery of `./Goosefile.toml` or `./Goosefile` in `goose sql` (disable with `--no-workspace`) | Automatically downgrades all writable catalogs and tables (`read_only = false`) to read-only with a warning until `-w Goosefile.toml` is passed explicitly. |
+| **`UntrustedProject`** | Implicit auto-discovery of `./Goosefile.toml` or `./Goosefile` in local `goose` (disable with `--no-workspace`) | Automatically downgrades all writable catalogs and tables (`read_only = false`) to read-only with a warning until `-w Goosefile.toml` is passed explicitly. |
 | **`RemoteUntrusted`** | Per-request `workspace` overlay on HTTP `/api/v1/query` or `/api/v1/jobs`, remote `s3://` `--workspace`, or `read_only` embedded sessions | Rejects `include`, host `{ env }` / `{ file }` / `aws_chain` credentials, local filesystem paths, `internal = true` operator secrets, and private/loopback/metadata SSRF endpoints. |
 
 ## Complete `Goosefile.toml` Example

@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 docker compose exec -T \
   -e GOOSE_TOKEN="${GOOSE_CLIENT_TOKEN:-goose-lakehouse-client-token}" \
-  goose goose sql --no-config --no-workspace --connect http://127.0.0.1:8080 \
+  goose goose --no-config --no-workspace --connect http://127.0.0.1:8080 \
   -c 'SELECT * FROM curated.default.regional_revenue_view ORDER BY region, tier'
 profile_args=()
 if [[ -n "${GOOSE_PROFILE:-}" ]]; then

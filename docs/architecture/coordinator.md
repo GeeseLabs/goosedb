@@ -22,7 +22,7 @@ User guides: [Coordinator & Workers](../guide/cluster/coordinator-and-workers.md
 | `completions` | Generates shell completion scripts (`bash`, `zsh`, `fish`, `powershell`). |
 | `mcp` | Serves GooseDB catalog and query tools over Model Context Protocol stdio. |
 | `ui` | Launches the local Web Console on `127.0.0.1` (with hot reload support and remote worker routes disabled). |
-| `flock` | Starts, inspects, and manages local managed compute pools (`goose flock up`, etc.). |
+| `flock` | Operates a remote distributed Flock (`status`, `workers`, `drain`, `undrain`, `reload`). |
 | `serve` | Starts an HTTP coordinator service. |
 | `worker` | Starts a stateless worker and registers with a coordinator, or manages registered workers (`list`, `drain`, `undrain`). |
 | `job` | Manages remote coordinator jobs (`ls`, `show`, `wait`, `result`, `cancel`). |

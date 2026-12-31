@@ -15,7 +15,7 @@ source: /reference/workspace-dsl
 | 信任姿态 | 触发条件 | 安全边界 |
 | --- | --- | --- |
 | **`TrustedHost`** | 显式传入 `-w Goosefile.toml`、`goose serve` 的 `[server].workspace` 或离线 `goose workspace check` | 允许 `read_only = false` 可写目录/表、`include` 引用、本地路径以及 `{ env = ... }` / `{ file = ... }` / `aws_chain` 宿主凭据源。 |
-| **`UntrustedProject`** | 本地 `goose sql` 自动发现当前目录下的 `./Goosefile.toml` 或 `./Goosefile`（`--no-workspace` 可禁用） | 自动将所有 `read_only = false` 的目录与表降级为只读并输出告警，防止审阅前发生意外写入；确认后显式传入 `-w Goosefile.toml` 即可开启写入。 |
+| **`UntrustedProject`** | 本地 `goose` 自动发现当前目录下的 `./Goosefile.toml` 或 `./Goosefile`（`--no-workspace` 可禁用） | 自动将所有 `read_only = false` 的目录与表降级为只读并输出告警，防止审阅前发生意外写入；确认后显式传入 `-w Goosefile.toml` 即可开启写入。 |
 | **`RemoteUntrusted`** | HTTP `/api/v1/query` 或 `/api/v1/jobs` 请求体中的 `workspace`、远端 `s3://` `--workspace` 或 `read_only` 嵌入会话 | 拒绝 `include`、宿主环境变量/文件/`aws_chain` 凭据、本地文件路径、`internal = true` 运营密钥及内网/回环/云元数据 SSRF 地址。 |
 
 ## 完整示例
