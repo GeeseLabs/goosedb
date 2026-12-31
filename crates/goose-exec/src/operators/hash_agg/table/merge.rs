@@ -42,7 +42,7 @@ impl Growth {
 /// Visit fixed-width buffers twice in the same order. Clear the estimate
 /// only after admission to switch the visitor from measuring to allocating.
 pub struct MergeBuffers {
-    groups: usize,
+    pub(super) groups: usize,
     measure: Option<Growth>,
     // Payloads follow the fixed buffers and directories during commit.
     payload: Growth,
@@ -78,11 +78,19 @@ impl MergeBuffers {
         new: usize,
         allocate: impl FnOnce(),
     ) {
-        if let Some(growth) = &mut self.measure {
-            growth.replace(old * size_of::<T>(), new.saturating_mul(size_of::<T>()));
-        } else {
+        if self.replace_bytes(old * size_of::<T>(), new.saturating_mul(size_of::<T>())) {
             allocate();
         }
+    }
+
+    /// Page and column builders own their growth policies. Only the second
+    /// visit can replace a buffer, once the whole merge has been admitted.
+    pub(super) fn replace_bytes(&mut self, old: usize, new: usize) -> bool {
+        if let Some(growth) = &mut self.measure {
+            growth.replace(old, new);
+            return false;
+        }
+        true
     }
 }
 
@@ -90,12 +98,14 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     fn visit_merge_buffers(
         &mut self,
         buffers: &mut MergeBuffers,
+        source: &K,
+        ctx: &K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) {
         if K::CACHE_HASH {
             buffers.reserve(&mut self.hashes);
         }
-        self.keys.reserve_merge_keys(buffers);
+        self.keys.reserve_merge_keys(buffers, source, ctx);
         for col in &mut self.accs.cols {
             col.update_fixed_groups(FixedGroups::Merge(buffers));
         }
@@ -109,6 +119,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         &mut self,
         groups: usize,
         slots: usize,
+        source: &K,
+        ctx: &K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) -> Growth {
         let mut growth = Growth::default();
@@ -120,7 +132,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             measure: Some(growth),
             payload: Growth::default(),
         };
-        self.visit_merge_buffers(&mut buffers, distinct);
+        self.visit_merge_buffers(&mut buffers, source, ctx, distinct);
         let mut growth = buffers.measure.unwrap();
         growth.peak = growth
             .peak
@@ -142,7 +154,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let upper = self.num_groups + other.num_groups;
         if other.num_groups > hits.len()
             && !self.needs_slots(other.num_groups)
-            && self.merge_growth(upper, self.slots.len(), None).peak == 0
+            && self
+                .merge_growth(upper, self.slots.len(), &other.keys, ctx, None)
+                .peak
+                == 0
         {
             return Ok(0);
         }
@@ -174,7 +189,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let groups = self.num_groups + misses + add_null;
         // A pair can be new even when every grouping key already exists.
         let distinct = has_distinct.then_some((&other.accs, &*hits));
-        let growth = self.merge_growth(groups, slots, distinct);
+        let growth = self.merge_growth(groups, slots, &other.keys, ctx, distinct);
         if growth.peak != 0 {
             charge.try_grow(growth.peak)?;
             if slots > self.slots.len() {
@@ -186,6 +201,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     measure: None,
                     payload: Growth::default(),
                 },
+                &other.keys,
+                ctx,
                 distinct,
             );
         }

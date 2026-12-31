@@ -38,6 +38,39 @@ fn gather_all_valid_rows_after_null_extends_validity_across_words() {
 }
 
 #[test]
+fn fixed_capacity_visits_match_live_buffers_across_a_late_null() {
+    for ty in [
+        DataType::Boolean,
+        DataType::UInt64,
+        DataType::Decimal(38, 0),
+    ] {
+        let mut column = FixedColumnBuilder::with_capacity(&ty, 63).unwrap();
+        for _ in 0..63 {
+            column.push(Some(1));
+        }
+        for (start, end) in [(63, 65), (65, 129)] {
+            let before = column.allocated_bytes();
+            let mut expected = before;
+            column.reserve_to(end, start == 63, |old, new| {
+                expected += new - old;
+                false
+            });
+            assert_eq!(column.allocated_bytes(), before);
+            assert_eq!(column.has_null(), start > 63);
+            column.reserve_to(end, start == 63, |_, _| true);
+            assert_eq!(column.allocated_bytes(), expected);
+            for row in start..end {
+                column.push((row != 64).then_some(1));
+            }
+            assert_eq!(column.allocated_bytes(), expected);
+        }
+        for row in 0..129 {
+            assert_eq!(column.word(row), (row != 64).then_some(1));
+        }
+    }
+}
+
+#[test]
 fn partial_batch_rollback_preserves_views_and_null_bits() {
     for data_type in [
         DataType::Int32,

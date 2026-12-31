@@ -851,7 +851,22 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
     #[cold]
     #[inline(never)]
     fn reserve_slow(&mut self, needed: usize) {
-        let new_cap = self.growth_capacity().max(needed);
+        self.reserve_to(self.growth_capacity().max(needed), &mut |_, _| true);
+    }
+
+    pub(crate) fn reserve_to(
+        &mut self,
+        new_cap: usize,
+        replace: &mut impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        if new_cap <= self.raw.cap
+            || !replace(
+                self.raw.cap * size_of::<T>(),
+                new_cap.saturating_mul(size_of::<T>()),
+            )
+        {
+            return false;
+        }
         let new_raw = RawAligned::alloc(new_cap);
         if self.len > 0 && std::mem::size_of::<T>() > 0 {
             // SAFETY: `self.len <= self.raw.cap` and `self.len <= new_cap`, and the old and new
@@ -865,6 +880,7 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
             }
         }
         self.raw = new_raw;
+        true
     }
 
     #[inline]

@@ -271,6 +271,85 @@ fn packed_short_strings_keep_groups_when_a_shared_slab_outlives_layout_widening(
 }
 
 #[test]
+fn composite_key_merge_admits_new_storage_before_inserting_any_group() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
+
+    let make = |keys: std::ops::Range<i32>, packed: bool, late_null: bool| {
+        let mut values: Vec<_> = keys.map(ScalarValue::Int32).collect();
+        let a = Vector::from_scalars(&DataType::Int32, &values).unwrap();
+        if late_null {
+            *values.last_mut().unwrap() = ScalarValue::Null(DataType::Int32);
+        }
+        let b = Vector::from_scalars(&DataType::Int32, &values).unwrap();
+        let mut table = GenericAggTable::new(vec![DataType::Int32; 2], Arc::default(), 64);
+        let keys = [&a, &b].map(ResolvedKeyVec::from_vector);
+        let readers = keys.each_ref().map(ResolvedKeyVec::as_reader);
+        let n = values.len();
+        let batch = packed.then(|| {
+            packed::Packed::batch(std::slice::from_ref(&table), &readers, n, None).unwrap()
+        });
+        table.probe_batch(batch.as_ref(), &readers, &vec![7; n], &[], &mut vec![]);
+        table
+    };
+
+    // Exercise a row page, packed words, native columns and late validity
+    // on either side of a bitmap word boundary. The first donor key is a hit.
+    for (n, packed, donor_packed, late_null) in [
+        (16, false, false, false),
+        (8, true, true, false),
+        (16, true, true, false),
+        (7, true, true, true),
+        (64, true, true, true),
+        (7, true, false, true),
+        (16, false, true, true),
+    ] {
+        let mut base = make(0..n, packed, false);
+        let mut donor = make(n - 1..n + 1, donor_packed, late_null);
+        let donor_before = donor.approx_memory_bytes();
+        let before = base.approx_memory_bytes();
+        let budget = FailAfterNBytes::new(before + 4096);
+        let mut charge = budget.reservation("base");
+        charge.try_grow(before).unwrap();
+        let mut blocker = budget.reservation("competitor");
+        let rows = n as usize + 1;
+        // Leave room only for the hash array, or none for the late NULL.
+        let slack = if late_null {
+            0
+        } else {
+            rows * size_of::<u64>()
+        };
+        blocker.try_grow(4096 - slack).unwrap();
+        assert_eq!(
+            base.merge_from(&mut donor, &mut charge).unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(
+            (base.num_groups, base.approx_memory_bytes(), charge.bytes()),
+            (rows - 1, before, before)
+        );
+        assert_eq!(donor.approx_memory_bytes(), donor_before);
+        drop(blocker);
+        base.merge_from(&mut donor, &mut charge).unwrap();
+        assert_eq!(base.num_groups, rows);
+        assert_eq!(charge.bytes(), base.approx_memory_bytes());
+        assert_eq!(donor.approx_memory_bytes(), donor_before);
+        let columns = if packed {
+            let backing = base.keys.prepare_emit();
+            base.keys.emit_keys(0, rows, &backing).unwrap()
+        } else {
+            let backing = base.keys.emit_slice_direct(rows).unwrap();
+            base.keys.emit_keys_direct(0, rows, &backing).unwrap()
+        };
+        assert_eq!(columns[0].get_scalar(rows - 1), ScalarValue::Int32(n));
+        assert_eq!(columns[1].get_scalar(rows - 2), ScalarValue::Int32(n - 1));
+        assert_eq!(columns[1].get_scalar(rows - 1).is_null(), late_null);
+        drop(charge);
+        budget.assert_clean();
+    }
+}
+
+#[test]
 fn packed_merge_preserves_collision_checks_at_both_word_widths() {
     for ty in [DataType::Int32, DataType::Int64] {
         let types = vec![DataType::Int32, ty.clone()];

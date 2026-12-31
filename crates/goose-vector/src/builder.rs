@@ -101,6 +101,36 @@ macro_rules! columns {
                 }
             }
 
+            /// Visit the exact buffer replacements needed for `rows` total values.
+            /// Return false from `replace` to measure old and new capacity bytes
+            /// without mutation, then true to apply the admitted replacements.
+            pub fn reserve_to(
+                &mut self,
+                rows: usize,
+                incoming_nulls: bool,
+                mut replace: impl FnMut(usize, usize) -> bool,
+            ) {
+                if rows <= self.0.len {
+                    return;
+                }
+                match &mut self.0.storage {
+                    Storage::Null => return,
+                    Storage::Boolean(v) => v.reserve_to(rows, &mut replace),
+                    $( Storage::$kind(v) => v.reserve_to(rows, &mut replace), )+
+                    Storage::Decimal(v, ..) => v.reserve_to(rows, &mut replace),
+                    _ => unreachable!("fixed-width column"),
+                };
+                if let Some(valid) = &mut self.0.valid {
+                    valid.reserve_to(rows, &mut replace);
+                } else if incoming_nulls {
+                    let mut valid = MutableBitmap::new();
+                    if valid.reserve_to(rows, &mut replace) {
+                        valid.append_range(None, self.0.len);
+                        self.0.valid = Some(valid);
+                    }
+                }
+            }
+
             #[inline]
             pub fn word(&self, row: usize) -> Option<u128> {
                 if self.0.valid.as_ref().is_some_and(|valid| !valid.is_set(row)) {

@@ -438,6 +438,14 @@ impl MutableBitmap {
         }
     }
 
+    pub(crate) fn reserve_to(
+        &mut self,
+        bits: usize,
+        replace: &mut impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        self.words.reserve_to(bits.div_ceil(64), replace)
+    }
+
     #[inline]
     pub fn push(&mut self, val: bool) {
         let bit_pos = self.len & 63;

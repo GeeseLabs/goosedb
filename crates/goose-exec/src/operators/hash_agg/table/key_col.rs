@@ -301,6 +301,35 @@ impl StoredKeyCol {
         }
     }
 
+    pub(crate) fn has_null(&self) -> bool {
+        match self {
+            Self::Fixed { values, .. } => values.has_null(),
+            Self::Bytes { has_null, .. } => *has_null,
+        }
+    }
+
+    pub(super) fn reserve_merge(&mut self, buffers: &mut MergeBuffers, incoming_nulls: bool) {
+        // If this is the first NULL in this column its group must be new.
+        match self {
+            Self::Fixed { values, .. } => {
+                values.reserve_to(buffers.groups, incoming_nulls, |old, new| {
+                    buffers.replace_bytes(old, new)
+                })
+            }
+            Self::Bytes {
+                views,
+                nulls,
+                has_null,
+                ..
+            } => {
+                buffers.reserve(views);
+                if *has_null || incoming_nulls {
+                    buffers.reserve(nulls);
+                }
+            }
+        }
+    }
+
     pub(crate) fn reserve(&mut self, extra: usize) {
         match self {
             Self::Fixed { values, .. } => values.reserve(extra),
@@ -583,8 +612,13 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn new_store(cfg: &Self::Config) -> Self;
     fn config(&self) -> Self::Config;
     fn reserve(&mut self, extra: usize);
-    /// Per-group descriptors that can grow without changing the key layout.
-    fn reserve_merge_keys(&mut self, _buffers: &mut MergeBuffers) {}
+    /// Visit every key buffer that can grow when inserting from this donor.
+    fn reserve_merge_keys(
+        &mut self,
+        buffers: &mut MergeBuffers,
+        source: &Self,
+        ctx: &Self::MergeCtx,
+    );
     fn null_group(&self) -> Option<u32> {
         None
     }

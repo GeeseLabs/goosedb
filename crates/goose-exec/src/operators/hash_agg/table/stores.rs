@@ -164,7 +164,7 @@ impl GroupKeyStore for I64KeyStore {
         self.keys.reserve(extra);
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers) {
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &Self, _: &Self::MergeCtx) {
         buffers.reserve(&mut self.keys);
     }
 
@@ -413,7 +413,7 @@ impl GroupKeyStore for Utf8KeyStore {
         self.views.reserve(extra);
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers) {
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &Self, _: &Self::MergeCtx) {
         buffers.reserve(&mut self.views);
     }
 
@@ -700,6 +700,8 @@ impl RowKeyStore {
 }
 
 pub enum RowMergeCtx {
+    /// Keep both fixed-width layouts and transcode only missing keys.
+    MixedFixed,
     Rows {
         backfill: Option<(usize, usize)>,
         base: Option<u32>,
@@ -794,7 +796,36 @@ impl GroupKeyStore for RowKeyStore {
         }
     }
 
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, source: &Self, ctx: &RowMergeCtx) {
+        match ctx {
+            RowMergeCtx::MixedFixed if self.row_store.is_empty() => {
+                for (dst, &nulls) in self.key_cols.iter_mut().zip(&source.row_store.col_has_null) {
+                    dst.reserve_merge(buffers, nulls);
+                }
+            }
+            RowMergeCtx::MixedFixed | RowMergeCtx::Rows { .. } => self
+                .row_store
+                .rows
+                .reserve_to(buffers.groups, |old, new| buffers.replace_bytes(old, new)),
+            RowMergeCtx::Columns { packed, .. } => {
+                for (dst, src) in self.key_cols.iter_mut().zip(&source.key_cols) {
+                    dst.reserve_merge(buffers, src.has_null());
+                }
+                if *packed {
+                    self.packed.as_mut().unwrap().reserve_merge(buffers);
+                }
+            }
+        }
+    }
+
     fn prepare_merge(&self, other: &Self, self_groups: usize, other_groups: usize) -> RowMergeCtx {
+        if self_groups != 0
+            && other_groups != 0
+            && self.row_store.is_empty() != other.row_store.is_empty()
+            && !self.row_store.layout.has_var_cols()
+        {
+            return RowMergeCtx::MixedFixed;
+        }
         if !self.row_store.is_empty() || !other.row_store.is_empty() {
             return RowMergeCtx::Rows {
                 backfill: Some((self_groups, other_groups)),
@@ -851,7 +882,7 @@ impl GroupKeyStore for RowKeyStore {
     #[inline]
     fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, ctx: &RowMergeCtx) -> bool {
         match ctx {
-            RowMergeCtx::Rows { .. } => {
+            RowMergeCtx::MixedFixed | RowMergeCtx::Rows { .. } => {
                 if self.row_store.is_empty() {
                     other.row_store.eq_columns(o_gid, &self.key_cols, gid)
                 } else if other.row_store.is_empty() {
@@ -876,6 +907,18 @@ impl GroupKeyStore for RowKeyStore {
     #[inline]
     fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, ctx: &mut RowMergeCtx) {
         match ctx {
+            RowMergeCtx::MixedFixed => {
+                if self.row_store.is_empty() {
+                    // Like a packed layout change, the cache now covers only
+                    // a prefix. A subsequent probe can refill it from columns.
+                    let row = other.row_store.row_bytes(o_gid);
+                    for (i, key) in self.key_cols.iter_mut().enumerate() {
+                        key.push_word(other.row_store.layout.fixed_word(row, i));
+                    }
+                } else {
+                    self.row_store.push_column_row(&other.key_cols, o_gid, &[]);
+                }
+            }
             RowMergeCtx::Rows { backfill, base } => {
                 if let Some((dest, source)) = backfill.take() {
                     self.ensure_rows(dest);
@@ -889,13 +932,16 @@ impl GroupKeyStore for RowKeyStore {
                 );
             }
             RowMergeCtx::Columns { packed, bases } => {
-                if bases.is_empty() {
+                if bases.is_empty() && self.row_store.layout.has_var_cols() {
                     bases.resize(self.key_cols.len(), None);
                 }
-                for ((dst, src), base) in
-                    self.key_cols.iter_mut().zip(&mut other.key_cols).zip(bases)
+                for (i, (dst, src)) in self
+                    .key_cols
+                    .iter_mut()
+                    .zip(&mut other.key_cols)
+                    .enumerate()
                 {
-                    dst.push_from_stored(src, o_gid, base);
+                    dst.push_from_stored(src, o_gid, bases.get_mut(i).unwrap_or(&mut None));
                 }
                 if *packed {
                     self.packed

@@ -529,84 +529,68 @@ impl PagedRowBlocks {
     /// Pre-allocates page capacity for `extra` additional rows (operator-owned reservation path).
     pub fn reserve(&mut self, extra: usize) {
         debug_assert!(self.charge.is_none());
-        if extra == 0 {
+        self.reserve_to(self.len.saturating_add(extra), |_, _| true);
+    }
+
+    fn directory_capacity(&self, needed: usize) -> usize {
+        let old = self.pages.capacity();
+        if needed > old {
+            needed.max(old * 2).max(4)
+        } else {
+            old
+        }
+    }
+
+    /// Visit directory and page replacements in allocation order. Returning
+    /// false measures the same capacities without modifying the row store.
+    pub(crate) fn reserve_to(
+        &mut self,
+        target_rows: usize,
+        mut replace: impl FnMut(usize, usize) -> bool,
+    ) {
+        if target_rows <= self.len {
             return;
         }
-        let target_rows = self.len.saturating_add(extra);
         let rpp = self.rows_per_page();
         let rw = self.row_width();
-        let needed_pages = target_rows.div_ceil(rpp);
-        if self.pages.len() < needed_pages {
-            self.pages.reserve(needed_pages - self.pages.len());
+        let needed = target_rows.div_ceil(rpp);
+        let old = self.pages.capacity();
+        let next = self.directory_capacity(needed);
+        if next > old
+            && replace(
+                old * size_of::<Vec<u8>>(),
+                next.saturating_mul(size_of::<Vec<u8>>()),
+            )
+        {
+            self.pages.reserve_exact(next - self.pages.len());
         }
-        if !self.pages.is_empty() {
-            let page_idx = self.pages.len() - 1;
-            let last = &mut self.pages[page_idx];
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            let want_bytes = page_rows * rw;
-            if last.capacity() < want_bytes {
-                last.reserve_exact(want_bytes - last.len());
+        // Only the last existing page can be partial.
+        for idx in self.pages.len().saturating_sub(1)..needed {
+            let bytes = (target_rows - idx * rpp).min(rpp) * rw;
+            let capacity = self.pages.get(idx).map_or(0, Vec::capacity);
+            if bytes > capacity && replace(capacity, bytes) {
+                if let Some(page) = self.pages.get_mut(idx) {
+                    page.reserve_exact(bytes - page.len());
+                } else {
+                    self.pages.push(Vec::with_capacity(bytes));
+                }
             }
-        }
-        while self.pages.len() < needed_pages {
-            let page_idx = self.pages.len();
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            self.pages.push(Vec::with_capacity(page_rows * rw));
         }
     }
 
     /// Atomically admits and reserves capacity for `extra` additional rows against `self.charge`.
     #[cfg(feature = "test-utils")]
     pub fn try_reserve(&mut self, extra: usize) -> exn::Result<(), ExecError> {
-        if extra == 0 {
-            return Ok(());
+        let target = self.len.saturating_add(extra);
+        let mut growth = 0usize;
+        self.reserve_to(target, |old, new| {
+            growth = growth.saturating_add(new - old);
+            false
+        });
+        if let Some(charge) = &mut self.charge {
+            charge.try_grow(growth)?;
         }
-        let target_rows = self.len.saturating_add(extra);
-        let rpp = self.rows_per_page();
-        let rw = self.row_width();
-        let needed_pages = target_rows.div_ceil(rpp);
-        let cur_dir_cap = self.pages.capacity();
-        let next_dir_cap = if needed_pages > cur_dir_cap {
-            needed_pages.max(cur_dir_cap * 2)
-        } else {
-            cur_dir_cap
-        };
-        let mut growth_bytes = (next_dir_cap - cur_dir_cap).saturating_mul(size_of::<Vec<u8>>());
-        if !self.pages.is_empty() {
-            let page_idx = self.pages.len() - 1;
-            let last = &self.pages[page_idx];
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            let want_bytes = page_rows * rw;
-            if last.capacity() < want_bytes {
-                growth_bytes = growth_bytes.saturating_add(want_bytes - last.capacity());
-            }
-        }
-        for page_idx in self.pages.len()..needed_pages {
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            growth_bytes = growth_bytes.saturating_add(page_rows * rw);
-        }
-        if let Some(charge) = &mut self.charge
-            && growth_bytes > 0
-        {
-            charge.try_grow(growth_bytes)?;
-        }
-        if next_dir_cap > cur_dir_cap {
-            self.pages.reserve_exact(next_dir_cap - self.pages.len());
-        }
-        if !self.pages.is_empty() {
-            let page_idx = self.pages.len() - 1;
-            let last = &mut self.pages[page_idx];
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            let want_bytes = page_rows * rw;
-            if last.capacity() < want_bytes {
-                last.reserve_exact(want_bytes - last.len());
-            }
-        }
-        while self.pages.len() < needed_pages {
-            let page_idx = self.pages.len();
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            self.pages.push(Vec::with_capacity(page_rows * rw));
-        }
+        self.reserve_to(target, |_, _| true);
         Ok(())
     }
 
@@ -643,11 +627,7 @@ impl PagedRowBlocks {
             let cap_rows = if page_idx <= 1 { rpp.min(16) } else { rpp };
             let page_cap = cap_rows * rw;
             let cur_dir_cap = self.pages.capacity();
-            let next_dir_cap = if self.pages.len() == cur_dir_cap {
-                (cur_dir_cap * 2).max(4)
-            } else {
-                cur_dir_cap
-            };
+            let next_dir_cap = self.directory_capacity(self.pages.len() + 1);
             let growth =
                 page_cap.saturating_add((next_dir_cap - cur_dir_cap) * size_of::<Vec<u8>>());
             if let Some(charge) = &mut self.charge {

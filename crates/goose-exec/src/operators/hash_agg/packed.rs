@@ -23,6 +23,7 @@ use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::MergeBuffers;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
 use crate::primitives::key_pack::INLINE_STR3_BITS;
@@ -376,10 +377,7 @@ impl Layout {
                 KeyColReader::Utf8 { nulls, .. } => nulls.is_some_and(|b| !b.all_set()),
                 KeyColReader::Variant { .. } => return None,
             };
-            nullable |= tables.iter().any(|t| match &t.keys.key_cols[i] {
-                StoredKeyCol::Fixed { values, .. } => values.has_null(),
-                StoredKeyCol::Bytes { has_null, .. } => *has_null,
-            });
+            nullable |= tables.iter().any(|t| t.keys.key_cols[i].has_null());
             let (offset, null_bit) = packer.push(width, nullable)?;
             fields.push(FieldBits {
                 offset,
@@ -552,6 +550,9 @@ impl Packed {
     }
     pub(crate) fn reserve(&mut self, extra: usize) {
         for_each_words!(&mut self.words, |w| w.reserve(extra));
+    }
+    pub(super) fn reserve_merge(&mut self, buffers: &mut MergeBuffers) {
+        for_each_words!(&mut self.words, |words| buffers.reserve(words));
     }
     pub(crate) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
         for_each_words_pair!(&self.words, &other.words, |a, b| a[i] == b[j])

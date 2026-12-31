@@ -108,6 +108,12 @@ impl RowTupleLayout {
     pub(crate) fn has_var_cols(&self) -> bool {
         !self.var_cols.is_empty()
     }
+
+    #[inline]
+    pub(super) fn fixed_word(&self, row: &[u8], col: usize) -> Option<u128> {
+        (!is_null_bit(row, col))
+            .then(|| read_fixed_word(row, self.col_offsets[col], self.kinds[col]))
+    }
 }
 
 /// Pre-resolved per-column accessors hoisted once per input batch so per-row comparisons
@@ -810,18 +816,15 @@ impl RowTupleStore {
     /// in place so neither table has to backfill rows just to probe.
     pub(super) fn eq_columns(&self, gid: usize, cols: &[StoredKeyCol], other: usize) -> bool {
         let row = self.row_bytes(gid);
-        cols.iter().enumerate().all(|(i, col)| {
-            let valid = !is_null_bit(row, i);
-            let off = self.layout.col_offsets[i];
-            match col {
-                StoredKeyCol::Fixed { values, .. } => {
-                    values.word(other)
-                        == valid.then(|| read_fixed_word(row, off, self.layout.kinds[i]))
-                }
-                StoredKeyCol::Bytes { .. } => {
-                    col.eq_view(other, valid.then(|| read_view(row, off)), &self.var_arena)
-                }
+        cols.iter().enumerate().all(|(i, col)| match col {
+            StoredKeyCol::Fixed { values, .. } => {
+                values.word(other) == self.layout.fixed_word(row, i)
             }
+            StoredKeyCol::Bytes { .. } => col.eq_view(
+                other,
+                (!is_null_bit(row, i)).then(|| read_view(row, self.layout.col_offsets[i])),
+                &self.var_arena,
+            ),
         })
     }
 
@@ -909,31 +912,40 @@ impl RowTupleStore {
         let start = self.rows.len();
         self.reserve(count - start);
         for gid in start..count {
-            let slot = self.rows.alloc_row();
-            for (col_idx, col) in key_cols.iter().enumerate() {
-                let kind = self.layout.kinds[col_idx];
-                let off = self.layout.col_offsets[col_idx];
-                match col {
-                    StoredKeyCol::Fixed { values, .. } => match values.word(gid) {
-                        Some(w) => write_fixed_word(slot, off, kind, w),
-                        None => {
-                            set_null_bit(slot, col_idx);
-                            self.col_has_null[col_idx] = true;
-                        }
-                    },
-                    StoredKeyCol::Bytes {
-                        views,
-                        nulls,
-                        has_null,
-                        ..
-                    } => {
-                        let is_null = *has_null && nulls[gid] != 0;
-                        write_bit(slot, col_idx, is_null);
-                        if is_null {
-                            self.col_has_null[col_idx] = true;
-                        } else {
-                            write_view(slot, off, rebase(views[gid], col_bases[col_idx]));
-                        }
+            self.push_column_row(key_cols, gid, &col_bases);
+        }
+    }
+
+    pub(super) fn push_column_row(
+        &mut self,
+        key_cols: &[StoredKeyCol],
+        gid: usize,
+        col_bases: &[u32],
+    ) {
+        let slot = self.rows.alloc_row();
+        for (col_idx, col) in key_cols.iter().enumerate() {
+            let kind = self.layout.kinds[col_idx];
+            let off = self.layout.col_offsets[col_idx];
+            match col {
+                StoredKeyCol::Fixed { values, .. } => match values.word(gid) {
+                    Some(w) => write_fixed_word(slot, off, kind, w),
+                    None => {
+                        set_null_bit(slot, col_idx);
+                        self.col_has_null[col_idx] = true;
+                    }
+                },
+                StoredKeyCol::Bytes {
+                    views,
+                    nulls,
+                    has_null,
+                    ..
+                } => {
+                    let is_null = *has_null && nulls[gid] != 0;
+                    write_bit(slot, col_idx, is_null);
+                    if is_null {
+                        self.col_has_null[col_idx] = true;
+                    } else {
+                        write_view(slot, off, rebase(views[gid], col_bases[col_idx]));
                     }
                 }
             }
