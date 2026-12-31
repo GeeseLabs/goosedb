@@ -56,7 +56,8 @@ use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
 use crate::rules::predicate_pushdown::safety::legacy_key_sets;
 use crate::rules::predicate_pushdown::safety::partition_filter;
 use crate::rules::predicate_pushdown::safety::predicate_bytes;
-use crate::rules::predicate_pushdown::safety::project_siblings_infallible;
+use crate::rules::predicate_pushdown::safety::project_exprs_non_volatile;
+use crate::rules::predicate_pushdown::safety::project_siblings_crossable;
 use crate::rules::predicate_pushdown::safety::rejected_constants;
 use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
 use crate::rules::predicate_pushdown::safety::schema_legacy_key_collisions;
@@ -519,6 +520,18 @@ pub(crate) fn push_filter_through(
             exprs,
             schema,
         } => {
+            // A projection containing any volatile expression acts as a
+            // pushdown barrier: discarding rows before it changes how many
+            // times volatile calls run and shifts values seen by surviving rows.
+            if !project_exprs_non_volatile(exprs) {
+                return Ok((
+                    Transformed::no(LogicalPlan::Filter {
+                        input: Box::new(input),
+                        predicate,
+                    }),
+                    None,
+                ));
+            }
             let source = proj_input.schema_ref();
             let mut mapping = build_pushdown_map(schema, exprs, &source);
             // A slot can be unambiguous by qualifier even when its output key
@@ -534,16 +547,16 @@ pub(crate) fn push_filter_through(
                 #[cfg(feature = "test-utils")]
                 TEST_PROJECT_PROPERTY_WALKS.with(|c| c.set(c.get() + 1));
                 let props = LogicalProperties::in_scope_mut(proj_input, scope);
-                let siblings = project_siblings_infallible(exprs, &source, &props);
+                let siblings = project_siblings_crossable(exprs, &source, Some(&props));
                 let inverse =
                     siblings && (props.infallible || analysis.is_safe_plan(proj_input, scope));
                 (props, siblings, inverse)
             };
             if needs_proof {
                 // Fast path: check enclosing safety, memoized child safety, and local
-                // expression infallibility before walking the subtree for LogicalProperties.
+                // expression crossability before walking the subtree for LogicalProperties.
                 let new_key_safe = child_safe_fast
-                    && (exprs.iter().all(|e| expr_is_infallible(e, Some(&source)))
+                    && (project_siblings_crossable(exprs, &source, None)
                         || proof.get_or_insert_with(&mut prove_siblings).2);
                 if !new_key_safe {
                     exact_keys_only = true;

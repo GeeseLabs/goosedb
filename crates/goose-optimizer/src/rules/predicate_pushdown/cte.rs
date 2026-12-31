@@ -71,8 +71,10 @@ use crate::rules::predicate_pushdown::push::reserve_set_copies;
 use crate::rules::predicate_pushdown::push_in_scope;
 use crate::rules::predicate_pushdown::safety::MAX_PROJECTED_PREDICATE_BYTES;
 use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
+use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
 use crate::rules::predicate_pushdown::safety::predicate_bytes;
+use crate::rules::predicate_pushdown::safety::project_siblings_crossable;
 use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
 #[cfg(feature = "test-utils")]
 use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
@@ -333,13 +335,12 @@ fn collect(
             schema,
         } => {
             let source = input.schema_ref();
-            let restrictions = if restrictions.is_empty()
-                || !exprs.iter().all(|e| expr_is_infallible(e, Some(&source)))
-            {
-                vec![]
-            } else {
-                project_restrictions(&restrictions, schema, exprs)
-            };
+            let restrictions =
+                if restrictions.is_empty() || !project_siblings_crossable(exprs, &source, None) {
+                    vec![]
+                } else {
+                    project_restrictions(&restrictions, schema, exprs)
+                };
             collect(input, first_id, restrictions, memo, uses);
         }
         _ => {
@@ -359,6 +360,9 @@ fn filter_restrictions(input: &LogicalPlan, predicate: &Expr, above: Vec<Expr>) 
     // The totality check resolves operand types too. For a single-slot restriction, give
     // it just the field that the input index resolved.
     let total = |e: &Expr| {
+        if !expr_is_non_volatile(e) {
+            return false;
+        }
         if let Some(index) = &index
             && let Some(i) = single_slot(e, |c| index.unique_slot(c))
         {
