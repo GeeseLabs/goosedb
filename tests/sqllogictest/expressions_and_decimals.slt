@@ -204,6 +204,118 @@ SELECT REVERSE('Aé中'), LPAD('é', 4, '₽x'), RPAD('中', 4, 'ab'), REPLACE('
 ----
 中éA ₽x₽é 中aba ca!ca!
 
+query TTTT nosort
+SELECT TRANSLATE('abcd1''23aa4', 'a4''', 'B5_'),
+       TRANSLATE('abcd1234', 'a4', ''),
+       TRANSLATE('abcd1234', 'a4', 'A'),
+       TRANSLATE('xy', 'xy', 'yx')
+----
+Bbcd1_23BB5 bcd123 Abcd123 yx
+
+query TTTTT nosort
+SELECT TRANSLATE('aaa', 'aa', 'XY'),
+       TRANSLATE('ab', 'aab', 'XYZ'),
+       TRANSLATE('abc', 'aa', ''),
+       TRANSLATE('abc', 'a', 'XYZ'),
+       TRANSLATE('héllo', 'hl', 'HL')
+----
+XXX XZ bc Xbc HéLLo
+
+query TTTT nosort
+SELECT TRANSLATE('héllo世界', 'é世', 'e地'),
+       TRANSLATE('αβγδ', 'βδ', 'B'),
+       TRANSLATE('🦀a🦆b🦀', '🦀🦆', '🦢'),
+       '[' || TRANSLATE('', 'ab', 'xy') || ']'
+----
+hello地界 αBγ 🦢ab🦢 []
+
+query TTTT nosort
+SELECT TRANSLATE('keep', '', 'xy'),
+       TRANSLATE(NULL, 'a', 'b'),
+       TRANSLATE('abc', NULL, 'b'),
+       TRANSLATE('abc', 'a', NULL)
+----
+keep NULL NULL NULL
+
+query IT nosort
+SELECT id, TRANSLATE(s, f, t)
+FROM (VALUES
+  (1, 'abcd1''23aa4', 'a4''', 'B5_'),
+  (2, 'héllo世界', 'hl', 'HL'),
+  (3, 'héllo世界', 'é世', 'e地'),
+  (4, 'αβγδ', 'βδ', 'B'),
+  (5, 'aaa', 'aa', 'XY'),
+  (6, NULL, 'a', 'b'),
+  (7, 'abc', NULL, 'b'),
+  (8, 'abc', 'a', NULL),
+  (9, 'unchanged', '', 'xyz')
+) AS tbl(id, s, f, t)
+ORDER BY id
+----
+1 Bbcd1_23BB5
+2 HéLLo世界
+3 hello地界
+4 αBγ
+5 XXX
+6 NULL
+7 NULL
+8 NULL
+9 unchanged
+
+query IT nosort
+SELECT id, TRANSLATE(s, 'a4''', 'B5_')
+FROM (VALUES (1, 'abcd1''23aa4'), (2, 'héllo4'), (3, NULL), (4, 'plain'), (5, 'xyz')) AS tbl(id, s)
+ORDER BY id
+----
+1 Bbcd1_23BB5
+2 héllo5
+3 NULL
+4 plBin
+5 xyz
+
+statement error InvalidSql
+SELECT TRANSLATE('abc', 'a')
+
+# Regression tests for SELECT version() and system.functions registration.
+
+query IITII nosort
+SELECT version() IS NOT NULL,
+       LENGTH(version()) > 0,
+       TYPEOF(version()),
+       CONTAINS(version(), 'GooseDB'),
+       CONTAINS(version(), 'goose')
+----
+true true Utf8 true true
+
+query IIIII nosort
+SELECT v IS NOT NULL,
+       LENGTH(v) > 0,
+       v = version(),
+       v = VERSION(),
+       v = pg_catalog.version()
+FROM (SELECT version() AS v) t
+----
+true true true true true
+
+query I nosort
+SELECT COUNT(*)
+FROM (VALUES (1), (2), (3)) t(x)
+WHERE version() IS NOT NULL AND LENGTH(version()) > 0
+----
+3
+
+statement error InvalidSql
+SELECT version(1)
+
+query TTT nosort
+SELECT function_name, function_kind, signatures
+FROM system.functions
+WHERE function_name IN ('translate', 'version')
+ORDER BY function_name
+----
+translate scalar translate(arg1, arg2, arg3)
+version scalar version()
+
 query IIII nosort
 SELECT STRPOS('é中ab','a'), POSITION('中' IN 'é中ab'), INSTR('é中ab','absent'), STRPOS('a','')
 ----

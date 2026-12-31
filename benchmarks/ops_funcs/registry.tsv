@@ -17,6 +17,7 @@ function	scalar	Trim	String	SELECT sum(length(trim(' ' || CAST(d AS VARCHAR) || 
 function	scalar	Ltrim	String	SELECT sum(length(ltrim(' ' || CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	Rtrim	String	SELECT sum(length(rtrim(CAST(d AS VARCHAR) || ' '))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	Replace	String	SELECT sum(length(replace(CAST(d AS VARCHAR), '2', 'aa'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	110000
+function	scalar	Translate	String	SELECT sum(length(translate(CAST(d AS VARCHAR), '23', 'a'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	90000
 function	scalar	StartsWith	String	SELECT sum(CASE WHEN starts_with(CAST(d AS VARCHAR), '2') THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	10000
 function	scalar	EndsWith	String	SELECT sum(CASE WHEN ends_with(CAST(d AS VARCHAR), '3') THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	10000
 function	scalar	Contains	String	SELECT sum(CASE WHEN contains(CAST(d AS VARCHAR), '4') THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	10000

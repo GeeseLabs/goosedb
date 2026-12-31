@@ -277,6 +277,7 @@ pub(crate) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Ltrim
         | ScalarFunc::Rtrim
         | ScalarFunc::Replace
+        | ScalarFunc::Translate
         | ScalarFunc::SplitPart
         | ScalarFunc::Lpad
         | ScalarFunc::Rpad

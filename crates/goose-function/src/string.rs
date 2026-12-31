@@ -547,6 +547,7 @@ pub(crate) fn eval_generic_string_func(
             | ScalarFunc::Reverse
             | ScalarFunc::SplitPart
             | ScalarFunc::Replace
+            | ScalarFunc::Translate
     ) {
         return eval_transform(func, args, active, len);
     }

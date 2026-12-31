@@ -98,6 +98,11 @@ pub(crate) fn catalog() -> String {
             11,
         ),
         (
+            "Translate",
+            r#"length(translate(CAST(d AS VARCHAR), '23', 'a'))"#,
+            9,
+        ),
+        (
             "StartsWith",
             r#"CASE WHEN starts_with(CAST(d AS VARCHAR), '2') THEN 1 ELSE 0 END"#,
             1,

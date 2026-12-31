@@ -314,6 +314,7 @@ impl ScalarFunc {
             | Self::Ltrim
             | Self::Rtrim
             | Self::Replace
+            | Self::Translate
             | Self::SplitPart
             | Self::StartsWith
             | Self::EndsWith
@@ -435,6 +436,7 @@ impl ScalarFunc {
             | Self::Trim
             | Self::Ltrim
             | Self::Rtrim
+            | Self::Translate
             | Self::SplitPart
             | Self::StartsWith
             | Self::EndsWith
@@ -690,4 +692,5 @@ scalar_functions! {
     Ascii => "ASCII",
     Chr => "CHR",
     QuantifiedArray => "QUANTIFIED_ARRAY",
+    Translate => "TRANSLATE",
 }

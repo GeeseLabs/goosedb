@@ -941,7 +941,7 @@ fn build_scalar_signatures_for(func: SF, rng: &mut Rng) -> Vec<(Vec<DT>, Vec<Val
         SF::Trim | SF::Ltrim | SF::Rtrim => {
             vec![gen_sig(&[DT::Utf8]), gen_sig(&[DT::Utf8, DT::Utf8])]
         }
-        SF::Replace => vec![gen_sig(&[DT::Utf8, DT::Utf8, DT::Utf8])],
+        SF::Replace | SF::Translate => vec![gen_sig(&[DT::Utf8, DT::Utf8, DT::Utf8])],
         SF::SplitPart => {
             vec![dom_sig(
                 &[DT::Utf8, DT::Utf8, DT::Int64],

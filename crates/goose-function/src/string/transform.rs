@@ -15,6 +15,7 @@
 //! Zero-copy `StringView` slicing and scratch-buffered UTF-8 character transformations.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_ir::DataType;
@@ -284,6 +285,227 @@ fn replace_into<'a>(
     Ok(out)
 }
 
+const ASCII_DELETE: u8 = 0xFF;
+const SMALL_UTF8_LIMIT: usize = 16;
+
+enum TranslatePlan {
+    /// Empty `from` or every distinct source character maps to itself.
+    Identity,
+    /// Pure-ASCII `from` and `to`: each entry is either the mapped ASCII byte (`0..=127`)
+    /// or `ASCII_DELETE` (`0xFF`). In valid UTF-8, multi-byte characters only contain bytes
+    /// `>= 0x80` and pass through unchanged without decoding.
+    Ascii([u8; 128]),
+    /// Compact stack-allocated linear lookup for non-ASCII maps with at most 16 distinct keys.
+    SmallUtf8 {
+        entries: [(char, Option<char>); SMALL_UTF8_LIMIT],
+        len: u8,
+    },
+    /// Hash lookup for larger non-ASCII translation maps.
+    LargeUtf8(HashMap<char, Option<char>>),
+}
+
+impl TranslatePlan {
+    fn build(from: &str, to: &str) -> Self {
+        if from.is_empty() {
+            return Self::Identity;
+        }
+        if from.is_ascii() && to.is_ascii() {
+            let mut table: [u8; 128] = std::array::from_fn(|i| i as u8);
+            let mut seen_mask: u128 = 0;
+            let mut changed = false;
+            let to_bytes = to.as_bytes();
+            for (i, &fb) in from.as_bytes().iter().enumerate() {
+                let bit = 1u128 << fb;
+                if (seen_mask & bit) == 0 {
+                    seen_mask |= bit;
+                    let mapped = to_bytes.get(i).copied().unwrap_or(ASCII_DELETE);
+                    table[usize::from(fb)] = mapped;
+                    if mapped != fb {
+                        changed = true;
+                    }
+                }
+            }
+            return if changed {
+                Self::Ascii(table)
+            } else {
+                Self::Identity
+            };
+        }
+        let mut entries = [('\0', None); SMALL_UTF8_LIMIT];
+        let mut len = 0usize;
+        let mut overflow: Option<HashMap<char, Option<char>>> = None;
+        let mut changed = false;
+        let mut to_iter = to.chars();
+        for fc in from.chars() {
+            let rep = to_iter.next();
+            if let Some(map) = &mut overflow {
+                map.entry(fc).or_insert_with(|| {
+                    if rep != Some(fc) {
+                        changed = true;
+                    }
+                    rep
+                });
+            } else if !entries[..len].iter().any(|&(k, _)| k == fc) {
+                if rep != Some(fc) {
+                    changed = true;
+                }
+                if len < SMALL_UTF8_LIMIT {
+                    entries[len] = (fc, rep);
+                    len += 1;
+                } else {
+                    let mut map = HashMap::with_capacity(SMALL_UTF8_LIMIT * 2);
+                    for &(k, v) in &entries {
+                        map.insert(k, v);
+                    }
+                    map.insert(fc, rep);
+                    overflow = Some(map);
+                }
+            }
+        }
+        if !changed {
+            Self::Identity
+        } else if let Some(map) = overflow {
+            Self::LargeUtf8(map)
+        } else {
+            Self::SmallUtf8 {
+                entries,
+                len: len as u8,
+            }
+        }
+    }
+
+    fn apply<'a>(
+        &self,
+        s: &'a str,
+        out: &'a mut String,
+        guard: &mut EvalScratchGuard,
+    ) -> exn::Result<&'a str, FunctionError> {
+        if s.is_empty() {
+            return Ok(s);
+        }
+        match self {
+            Self::Identity => Ok(s),
+            Self::Ascii(table) => apply_ascii_translate(s, table, out, guard),
+            Self::SmallUtf8 { entries, len } => {
+                let slice = &entries[..usize::from(*len)];
+                apply_utf8_translate(s, out, guard, |ch| {
+                    slice.iter().find(|&&(k, _)| k == ch).map(|&(_, v)| v)
+                })
+            }
+            Self::LargeUtf8(map) => apply_utf8_translate(s, out, guard, |ch| map.get(&ch).copied()),
+        }
+    }
+}
+
+fn apply_ascii_translate<'a>(
+    s: &'a str,
+    table: &[u8; 128],
+    out: &'a mut String,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<&'a str, FunctionError> {
+    let bytes = s.as_bytes();
+    let Some(first_diff) = bytes
+        .iter()
+        .position(|&b| b < 128 && table[usize::from(b)] != b)
+    else {
+        return Ok(s);
+    };
+    reserve_guarded(out, bytes.len(), guard)?;
+    out.push_str(&s[..first_diff]);
+    let mut copy_start = first_diff;
+    let mut i = first_diff;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 128 {
+            let mapped = table[usize::from(b)];
+            if mapped != b {
+                if copy_start < i {
+                    out.push_str(&s[copy_start..i]);
+                }
+                if mapped < 128 {
+                    out.push(char::from(mapped));
+                }
+                copy_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if copy_start < bytes.len() {
+        out.push_str(&s[copy_start..]);
+    }
+    Ok(out)
+}
+
+fn push_guarded_str(
+    out: &mut String,
+    slice: &str,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    let needed = out.len().saturating_add(slice.len());
+    if needed > out.capacity() {
+        reserve_guarded(out, needed, guard)?;
+    }
+    out.push_str(slice);
+    Ok(())
+}
+
+fn push_guarded_char(
+    out: &mut String,
+    ch: char,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    let needed = out.len().saturating_add(ch.len_utf8());
+    if needed > out.capacity() {
+        reserve_guarded(out, needed, guard)?;
+    }
+    out.push(ch);
+    Ok(())
+}
+
+fn apply_utf8_translate<'a>(
+    s: &'a str,
+    out: &'a mut String,
+    guard: &mut EvalScratchGuard,
+    lookup: impl Fn(char) -> Option<Option<char>>,
+) -> exn::Result<&'a str, FunctionError> {
+    let mut iter = s.char_indices();
+    let mut first_hit = None;
+    for (at, ch) in &mut iter {
+        if let Some(rep) = lookup(ch)
+            && rep != Some(ch)
+        {
+            first_hit = Some((at, ch, rep));
+            break;
+        }
+    }
+    let Some((first_at, first_ch, first_rep)) = first_hit else {
+        return Ok(s);
+    };
+    reserve_guarded(out, s.len(), guard)?;
+    out.push_str(&s[..first_at]);
+    if let Some(rep) = first_rep {
+        push_guarded_char(out, rep, guard)?;
+    }
+    let mut copy_start = first_at + first_ch.len_utf8();
+    for (at, ch) in iter {
+        if let Some(rep) = lookup(ch)
+            && rep != Some(ch)
+        {
+            if copy_start < at {
+                push_guarded_str(out, &s[copy_start..at], guard)?;
+            }
+            if let Some(rep) = rep {
+                push_guarded_char(out, rep, guard)?;
+            }
+            copy_start = at + ch.len_utf8();
+        }
+    }
+    if copy_start < s.len() {
+        push_guarded_str(out, &s[copy_start..], guard)?;
+    }
+    Ok(out)
+}
+
 // Grow in powers of two so large repeats need logarithmically many copies.
 fn append_repeated(
     out: &mut String,
@@ -495,6 +717,24 @@ pub(crate) fn eval_transform(
                 from.get(row)
                     .zip(to.get(row))
                     .map(|(f, t)| replace_into(s, f, t, scratch, guard))
+                    .transpose()
+            })
+        }
+        ScalarFunc::Translate => {
+            let from = text(args[1])?;
+            let to = text(args[2])?;
+            if let (
+                VectorView::Const { value: Some(f), .. },
+                VectorView::Const { value: Some(t), .. },
+            ) = (from, to)
+            {
+                let plan = TranslatePlan::build(f, t);
+                return batch.map(|_, s, scratch, guard| plan.apply(s, scratch, guard).map(Some));
+            }
+            batch.map(|row, s, scratch, guard| {
+                from.get(row)
+                    .zip(to.get(row))
+                    .map(|(f, t)| TranslatePlan::build(f, t).apply(s, scratch, guard))
                     .transpose()
             })
         }

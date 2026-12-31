@@ -194,6 +194,7 @@ const fn scalar_dict_policy(func: ScalarFunc) -> DictPolicy {
         | ScalarFunc::Ltrim
         | ScalarFunc::Rtrim
         | ScalarFunc::Replace
+        | ScalarFunc::Translate
         | ScalarFunc::SplitPart
         | ScalarFunc::Strpos
         | ScalarFunc::Lpad
@@ -699,6 +700,11 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 string Replace,
+                ScalarArguments::Coerce(&[ArgumentType::Text]),
+                (3, Some(3))
+            ),
+            scalar_entry!(
+                string Translate,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (3, Some(3))
             ),
