@@ -12,33 +12,532 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure SoA fixed-width POD accumulators and side-effect-free relational reduction
-//! primitives: [`global_reduce`], [`scatter_agg`], and [`segmented_reduce_64`].
-//!
-//! All inner reduction kernels operate strictly on pre-allocated bounded buffers with
-//! zero `MemoryPool` calls and zero intermediate `Vector` materialization.
+//! Tile reductions into the same fixed-width columns used by ordinary aggregation.
+//! All kernels operate directly on registers and preallocated group state.
 
-use crate::operators::ordering::sql_cmp_f64;
+use goose_ir::DataType;
+
+use crate::operators::hash_agg::numeric::NumericAcc;
+use crate::operators::hash_agg::numeric::wide_decimal::SMALL_DECIMAL_GROUPS as SMALL_GROUP_LIMIT;
+use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
+use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
+use crate::operators::hash_agg::slot::typed::TypedAccCol;
+use crate::operators::hash_agg::slot::typed::encode_u64_extremum;
+use crate::operators::hash_agg::slot::typed::update_float_extremum;
+use crate::operators::hash_agg::slot::typed::update_integer_extremum;
+use crate::operators::hash_agg::slot::update::sum_wide_slice;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::hash::hash_mix64;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::open_addr::ProbeInput;
-pub use crate::primitives::scatter_agg_acc::PrimitiveAccCol;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccSpec;
 pub use crate::primitives::scatter_agg_acc::PrimitiveAccTable;
 pub use crate::primitives::scatter_agg_acc::required_arg_lane_type;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
 
-/// Number of small-group slots eligible for 4-lane privatized scatter accumulation.
-const SMALL_GROUP_LIMIT: usize = 16;
+/// Independent sums break the dependency chain when consecutive lanes target one group.
+const PARTIALS: usize = 4;
 
-/// Side-effect-free ungrouped global reduction of one 64-lane tile into `accs` group 0.
+#[derive(Clone, Copy)]
+enum Groups<'a> {
+    Global(u64),
+    Scatter {
+        lanes: &'a [u8],
+        gids: &'a [u32],
+        mask: u64,
+    },
+    Runs {
+        lanes: &'a [u8],
+        runs: &'a [SegmentedRun64],
+        gids: &'a [u32],
+    },
+}
+
+impl Groups<'_> {
+    #[inline]
+    fn dense_group(self, valid: u64) -> Option<usize> {
+        match self {
+            Self::Global(mask) if mask & valid == u64::MAX => Some(0),
+            Self::Runs {
+                lanes,
+                runs: [run],
+                gids: [g],
+            } if valid == u64::MAX
+                && run.start == 0
+                && run.end as usize == TILE_LANES
+                && ordered_tile(lanes) =>
+            {
+                Some(*g as usize)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn count(self, counts: &mut [u64], valid: u64, tile: &mut TileReductions) {
+        match self {
+            Self::Global(mask) => counts[0] += u64::from((mask & valid).count_ones()),
+            Self::Scatter { lanes, gids, mask } => {
+                if mask & valid != mask {
+                    for (&lane, &g) in lanes.iter().zip(gids) {
+                        counts[g as usize] += (valid >> lane) & 1;
+                    }
+                } else if counts.len() <= SMALL_GROUP_LIMIT {
+                    // Each bucket holds at most one tile of rows. Any
+                    // fully valid argument sees the same group counts.
+                    let totals = tile.counts.get_or_insert_with(|| {
+                        let mut partials = [[0u8; SMALL_GROUP_LIMIT]; PARTIALS];
+                        for (pos, &g) in gids.iter().enumerate() {
+                            partials[pos % PARTIALS][g as usize] += 1;
+                        }
+                        std::array::from_fn(|g| partials.iter().map(|p| p[g]).sum())
+                    });
+                    for (count, &n) in counts.iter_mut().zip(totals.iter()) {
+                        *count += u64::from(n);
+                    }
+                } else {
+                    for &g in gids {
+                        counts[g as usize] += 1;
+                    }
+                }
+            }
+            Self::Runs { lanes, runs, gids } => {
+                let ordered = valid != u64::MAX && ordered_tile(lanes);
+                for (run, &g) in runs.iter().zip(gids) {
+                    let len = run.end - run.start;
+                    counts[g as usize] += if valid == u64::MAX {
+                        u64::from(len)
+                    } else if ordered {
+                        let active = (valid >> run.start) & tile_mask_for_len(len as usize);
+                        u64::from(active.count_ones())
+                    } else {
+                        lanes[run.start as usize..run.end as usize]
+                            .iter()
+                            .map(|&lane| (valid >> lane) & 1)
+                            .sum::<u64>()
+                    };
+                }
+            }
+        }
+    }
+
+    /// The input signedness is fixed for the whole column.
+    #[inline(always)]
+    fn sum_words(
+        self,
+        valid: u64,
+        sums: &mut [i128],
+        present: &mut [u8],
+        words: &[u64; TILE_LANES],
+        widen: impl Fn(u64) -> i128,
+    ) {
+        if let Some(group) = self.dense_group(valid) {
+            sums[group] = sums[group].saturating_add(sum_wide_slice(words, widen));
+            present[group] = 1;
+        } else if let Self::Runs { lanes, runs, gids } = self {
+            // Even 64 unsigned words fit in i128. Merge once per run,
+            // independent of how many input lanes were NULL.
+            for (run, &g) in runs.iter().zip(gids) {
+                let mut total = 0i128;
+                let mut live = false;
+                for &lane in &lanes[run.start as usize..run.end as usize] {
+                    if (valid >> lane) & 1 != 0 {
+                        total += widen(words[lane as usize]);
+                        live = true;
+                    }
+                }
+                if live {
+                    sums[g as usize] = sums[g as usize].saturating_add(total);
+                    present[g as usize] = 1;
+                }
+            }
+        } else {
+            self.update(valid, sums, present, |sums, present, g, lane| {
+                sums[g] = sums[g].saturating_add(widen(words[lane]));
+                present[g] = 1;
+            });
+        }
+    }
+
+    /// Dispatch once per column. Global and clustered inputs keep the current
+    /// value and its validity, flags or count in registers for the entire run.
+    #[inline(always)]
+    fn update<T: Copy, U: Copy>(
+        self,
+        valid: u64,
+        values: &mut [T],
+        aux: &mut [U],
+        mut step: impl FnMut(&mut [T], &mut [U], usize, usize),
+    ) {
+        match self {
+            Self::Global(mask) => {
+                let mut active = valid & mask;
+                let mut value = [values[0]];
+                let mut state = [aux[0]];
+                if active == u64::MAX {
+                    for lane in 0..TILE_LANES {
+                        step(&mut value, &mut state, 0, lane);
+                    }
+                } else {
+                    while active != 0 {
+                        let lane = active.trailing_zeros() as usize;
+                        step(&mut value, &mut state, 0, lane);
+                        active &= active - 1;
+                    }
+                }
+                values[0] = value[0];
+                aux[0] = state[0];
+            }
+            Self::Scatter { lanes, gids, mask } => {
+                if mask & valid == mask {
+                    for (&lane, &g) in lanes.iter().zip(gids) {
+                        step(values, aux, g as usize, lane as usize);
+                    }
+                } else {
+                    for (&lane, &g) in lanes.iter().zip(gids) {
+                        if (valid >> lane) & 1 != 0 {
+                            step(values, aux, g as usize, lane as usize);
+                        }
+                    }
+                }
+            }
+            Self::Runs { lanes, runs, gids } => {
+                for (run, &g) in runs.iter().zip(gids) {
+                    let group = g as usize;
+                    let mut value = [values[group]];
+                    let mut state = [aux[group]];
+                    for &lane in &lanes[run.start as usize..run.end as usize] {
+                        if (valid >> lane) & 1 != 0 {
+                            step(&mut value, &mut state, 0, lane as usize);
+                        }
+                    }
+                    values[group] = value[0];
+                    aux[group] = state[0];
+                }
+            }
+        }
+    }
+}
+
+/// An exact subtotal of a register. A single destination needs no group scratch.
+enum DecimalDelta<const N: usize> {
+    Narrow([i64; N]),
+    Wide([Wide192; N]),
+}
+
+impl<const N: usize> DecimalDelta<N> {
+    #[inline]
+    fn cached(
+        slot: &mut Option<(usize, Self)>,
+        reg: usize,
+        reduce: impl FnOnce() -> Self,
+    ) -> &Self {
+        if slot.as_ref().is_some_and(|(prior, _)| *prior != reg) {
+            *slot = None;
+        }
+        &slot.get_or_insert_with(|| (reg, reduce())).1
+    }
+
+    /// A narrow SUM must observe overflow of any prefix. The narrow tile
+    /// bound covers every prefix in each group, including later cancellation.
+    #[inline]
+    fn try_commit(&self, state: &mut NumericAcc, first: usize, seen: &[u8]) -> bool {
+        match (self, state) {
+            (Self::Narrow(delta), NumericAcc::DecimalSum { sums, flags }) => {
+                let end = first + seen.len();
+                let sums = &mut sums[first..end];
+                const LIMIT: u128 = (i128::MAX - i64::MAX as i128) as u128;
+                if sums.iter().any(|sum| sum.unsigned_abs() > LIMIT) {
+                    return false;
+                }
+                for (g, &n) in seen.iter().enumerate() {
+                    if n != 0 {
+                        add_sum(&mut sums[g], &mut flags[first + g], i128::from(delta[g]));
+                    }
+                }
+            }
+            (delta, NumericAcc::DecimalLimbs { totals, counts, .. }) => {
+                for (g, &n) in seen.iter().enumerate() {
+                    if n != 0 {
+                        match delta {
+                            Self::Narrow(sums) => totals[first + g].add_i64(sums[g]),
+                            Self::Wide(sums) => totals[first + g].merge(sums[g]),
+                        }
+                        counts[first + g] += u64::from(n);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Scatter counts depend only on the active groups. Decimal subtotals
+/// additionally depend on which fully valid register supplied the values.
+#[derive(Default)]
+struct TileReductions {
+    single: Option<(usize, DecimalDelta<1>)>,
+    scatter: Option<(usize, DecimalDelta<SMALL_GROUP_LIMIT>)>,
+    counts: Option<[u8; SMALL_GROUP_LIMIT]>,
+}
+
+#[inline]
+fn ordered_tile(lanes: &[u8]) -> bool {
+    lanes == std::array::from_fn::<_, TILE_LANES, _>(|i| i as u8)
+}
+
+impl TileReductions {
+    /// Count while scattering. A full ordered tile can read the register
+    /// sequentially, but callers may also pass a permutation of all 64 lanes.
+    #[inline(always)]
+    fn scatter_add(
+        lanes: &[u8],
+        gids: &[u32],
+        counts: &mut Option<[u8; SMALL_GROUP_LIMIT]>,
+        mut add: impl FnMut(usize, usize, usize),
+    ) {
+        let collect = counts.is_none();
+        let counts = counts.get_or_insert_default();
+        let mut step = |pos, lane, g: u32| {
+            if collect {
+                counts[g as usize] += 1;
+            }
+            add(g as usize, lane, pos);
+        };
+        if ordered_tile(lanes) {
+            for (pos, &g) in (0..TILE_LANES).zip(gids) {
+                step(pos, pos, g);
+            }
+        } else {
+            for (pos, (&lane, &g)) in lanes.iter().zip(gids).enumerate() {
+                step(pos, lane as usize, g);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn try_reduce(
+        &mut self,
+        state: &mut NumericAcc,
+        groups: Groups<'_>,
+        num_groups: usize,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) -> bool {
+        let valid = regs.valid[reg];
+        let lo = &regs.lo[reg];
+        let hi = &regs.hi[reg];
+        // Bound the sum of absolute coefficients in any group by i64::MAX.
+        // LIMIT is a low-bit mask. Fold all excess bits for a vectorizable test.
+        const LIMIT: u64 = i64::MAX as u64 / TILE_LANES as u64;
+        const { assert!(TILE_LANES.is_power_of_two()) }
+        let excess = |lane: usize| {
+            let word = lo[lane] as i64;
+            ((hi[lane] ^ (word >> 63)) as u64) | (word.unsigned_abs() & !LIMIT)
+        };
+        // A genuinely wide column often needs only its first coefficient
+        // to reject the narrow loop. Keep the full proof vectorizable.
+        let dense_small =
+            || excess(0) == 0 && (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0;
+        if let Some(g) = groups.dense_group(valid) {
+            let delta = DecimalDelta::cached(&mut self.single, reg, || {
+                if dense_small() {
+                    return DecimalDelta::Narrow([lo.iter().map(|&v| v as i64).sum()]);
+                }
+                // Each limb sum fits in i128. Reduce them independently and
+                // propagate the carry from the unsigned low words only once.
+                let upper = Wide128::from_i128(sum_wide_slice(hi, i128::from));
+                let mut total = Wide192 {
+                    lo: 0,
+                    mid: upper.lo,
+                    hi: upper.hi,
+                };
+                total.add(sum_wide_slice(lo, i128::from));
+                DecimalDelta::Wide([total])
+            });
+            return delta.try_commit(state, g, &[TILE_LANES as u8]);
+        }
+
+        let Groups::Scatter { lanes, gids, mask } = groups else {
+            return false;
+        };
+        if num_groups > SMALL_GROUP_LIMIT || mask & valid != mask {
+            return false;
+        }
+        let delta = DecimalDelta::cached(&mut self.scatter, reg, || {
+            let fits = if lanes.len() == TILE_LANES {
+                dense_small()
+            } else {
+                lanes.iter().all(|&lane| excess(lane as usize) == 0)
+            };
+            if fits {
+                let mut partials = [[0i64; SMALL_GROUP_LIMIT]; PARTIALS];
+                Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, pos| {
+                    partials[pos % PARTIALS][g] += lo[lane] as i64;
+                });
+                DecimalDelta::Narrow(std::array::from_fn(|g| partials.iter().map(|p| p[g]).sum()))
+            } else {
+                let mut sums = [Wide192::ZERO; SMALL_GROUP_LIMIT];
+                Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, _| {
+                    sums[g].add_wide128(Wide128 {
+                        lo: lo[lane],
+                        hi: hi[lane],
+                    });
+                });
+                DecimalDelta::Wide(sums)
+            }
+        });
+        delta.try_commit(
+            state,
+            0,
+            &self.counts.as_ref().expect("counted scatter")[..num_groups],
+        )
+    }
+}
+
+// Specialize the shared column loop once per group destination.
+#[inline(always)]
+fn reduce(
+    accs: &mut PrimitiveAccTable,
+    arg_regs: &[Option<Reg>],
+    regs: &TileRegisterFile,
+    groups: Groups<'_>,
+) {
+    let mut tile = TileReductions::default();
+    let columns = &mut accs.columns;
+    debug_assert_eq!(columns.cols.len(), arg_regs.len());
+    for (index, (col, &arg)) in columns.cols.iter_mut().zip(arg_regs).enumerate() {
+        if let TypedAccCol::Count(counts) = col {
+            // A filtered COUNT(*) has a predicate register. Only unrestricted
+            // COUNT(*) has no register, even when the whole file is empty.
+            groups.count(
+                counts,
+                arg.map_or(u64::MAX, |r| regs.valid[r.0 as usize]),
+                &mut tile,
+            );
+            continue;
+        }
+        let r = arg.expect("aggregate requires an argument register").0 as usize;
+        let valid = regs.valid[r];
+        if valid == 0 {
+            continue;
+        }
+        let lo = &regs.lo[r];
+        let decimal = |lane: usize| Wide128 {
+            lo: lo[lane],
+            hi: regs.hi[r][lane],
+        };
+        match col {
+            TypedAccCol::SumI64 { sums, has_val } => {
+                if matches!(columns.specs[index].output_type, DataType::UInt64) {
+                    groups.sum_words(valid, sums, has_val, lo, i128::from);
+                } else {
+                    groups.sum_words(valid, sums, has_val, lo, |v| i128::from(v as i64));
+                }
+            }
+            TypedAccCol::SumF64 { sums, has_val } => {
+                groups.update(valid, sums, has_val, |sums, has_val, g, lane| {
+                    sums[g] += f64::from_bits(lo[lane]);
+                    has_val[g] = 1;
+                });
+            }
+            TypedAccCol::Avg { sums, counts } => {
+                groups.update(valid, sums, counts, |sums, counts, g, lane| {
+                    sums[g] += f64::from_bits(lo[lane]);
+                    counts[g] += 1;
+                });
+            }
+            TypedAccCol::Numeric(NumericAcc::IntAvg { sums, counts }) => {
+                // UInt8..UInt32 lanes also fit in i64. UInt64 AVG is lowered to F64.
+                if let Some(group) = groups.dense_group(valid) {
+                    sums[group] =
+                        sums[group].wrapping_add(sum_wide_slice(lo, |v| i128::from(v as i64)));
+                    counts[group] += TILE_LANES as u64;
+                } else {
+                    groups.update(valid, sums, counts, |sums, counts, g, lane| {
+                        sums[g] = sums[g].wrapping_add(i128::from(lo[lane] as i64));
+                        counts[g] += 1;
+                    });
+                }
+            }
+            TypedAccCol::Numeric(
+                state @ (NumericAcc::DecimalSum { .. } | NumericAcc::DecimalLimbs { .. }),
+            ) => {
+                // Scattered subtotals need a second array. Pay for it only
+                // when another output consumes the same register.
+                let reduce = !matches!(groups, Groups::Scatter { .. })
+                    || arg_regs.get(index + 1) == Some(&arg)
+                    || matches!(&tile.scatter, Some((reg, _)) if *reg == r);
+                if reduce && tile.try_reduce(state, groups, accs.num_groups, regs, r) {
+                    continue;
+                }
+                match state {
+                    NumericAcc::DecimalSum { sums, flags } => {
+                        groups.update(valid, sums, flags, |sums, flags, g, lane| {
+                            add_sum(&mut sums[g], &mut flags[g], decimal(lane).to_i128());
+                        });
+                    }
+                    NumericAcc::DecimalLimbs { totals, counts, .. } => {
+                        groups.update(valid, totals, counts, |totals, counts, g, lane| {
+                            totals[g].add_wide128(decimal(lane));
+                            counts[g] += 1;
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            TypedAccCol::Numeric(NumericAcc::DecimalExtremum {
+                values,
+                valid: present,
+                min,
+            }) => {
+                groups.update(valid, values, present, |values, present, g, lane| {
+                    add_extreme(
+                        &mut values[g],
+                        &mut present[g],
+                        *min,
+                        decimal(lane).to_i128(),
+                    );
+                });
+            }
+            TypedAccCol::ExtremumI64 {
+                vals,
+                has_val,
+                is_min,
+            } => {
+                let unsigned = columns.specs[index].output_type == DataType::UInt64;
+                groups.update(valid, vals, has_val, |vals, has_val, g, lane| {
+                    let value = if unsigned {
+                        encode_u64_extremum(lo[lane])
+                    } else {
+                        lo[lane] as i64
+                    };
+                    update_integer_extremum(vals, has_val, g, value, *is_min);
+                });
+            }
+            TypedAccCol::ExtremumF64 {
+                vals,
+                has_val,
+                is_min,
+            } => {
+                groups.update(valid, vals, has_val, |vals, has_val, g, lane| {
+                    update_float_extremum(vals, has_val, g, f64::from_bits(lo[lane]), *is_min);
+                });
+            }
+            _ => unreachable!("aggregate not admitted by PrimitiveAccSpec"),
+        }
+    }
+}
+
+/// Reduce the active lanes of a tile into the single global group.
 #[inline]
 pub fn global_reduce(
     accs: &mut PrimitiveAccTable,
@@ -47,352 +546,14 @@ pub fn global_reduce(
     active_mask: u64,
     tile_len: usize,
 ) {
-    if active_mask == 0 {
-        return;
-    }
-    debug_assert!(accs.num_groups >= 1);
-    let active_count = active_mask.count_ones() as u64;
-    let dense_all = tile_len == TILE_LANES && active_mask == u64::MAX;
-
-    for (col, arg) in accs.cols.iter_mut().zip(arg_regs.iter()) {
-        match col {
-            PrimitiveAccCol::Count { counts, star: true } => {
-                counts[0] += active_count;
-            }
-            PrimitiveAccCol::Count {
-                counts,
-                star: false,
-            } => {
-                let r = arg.expect("COUNT(expr) requires argument register").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                counts[0] += vmask.count_ones() as u64;
-            }
-            PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut s0 = 0i128;
-                let mut s1 = 0i128;
-                let mut s2 = 0i128;
-                let mut s3 = 0i128;
-                if dense_all && vmask == u64::MAX {
-                    for chunk in src.as_chunks::<4>().0 {
-                        s0 = s0.wrapping_add(i128::from(chunk[0] as i64));
-                        s1 = s1.wrapping_add(i128::from(chunk[1] as i64));
-                        s2 = s2.wrapping_add(i128::from(chunk[2] as i64));
-                        s3 = s3.wrapping_add(i128::from(chunk[3] as i64));
-                    }
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        s0 = s0.wrapping_add(i128::from(src[lane] as i64));
-                        m &= m - 1;
-                    }
-                }
-                let total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-                sums[0] = sums[0].wrapping_add(Wide128::from_i128(total));
-                has_val[0] = 1;
-            }
-            PrimitiveAccCol::SumU64 { sums, has_val } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut total = 0i128;
-                if dense_all && vmask == u64::MAX {
-                    for &v in src {
-                        total = total.wrapping_add(i128::from(v));
-                    }
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        total = total.wrapping_add(i128::from(src[lane]));
-                        m &= m - 1;
-                    }
-                }
-                sums[0] = sums[0].wrapping_add(Wide128::from_i128(total));
-                has_val[0] = 1;
-            }
-            PrimitiveAccCol::SumDecimal { sums, has_val, .. } => {
-                let r = arg.expect("SUM(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                let mut acc = sums[0];
-                if dense_all && vmask == u64::MAX {
-                    let mut narrow_check = 0i64;
-                    let mut mag_or = 0u64;
-                    for i in 0..TILE_LANES {
-                        narrow_check |= hi[i] ^ ((lo[i] as i64) >> 63);
-                        mag_or |= (lo[i] as i64).unsigned_abs();
-                    }
-                    if narrow_check == 0 && mag_or < (1u64 << 55) {
-                        let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
-                        for chunk in lo.as_chunks::<4>().0 {
-                            s0 += chunk[0] as i64;
-                            s1 += chunk[1] as i64;
-                            s2 += chunk[2] as i64;
-                            s3 += chunk[3] as i64;
-                        }
-                        acc.add_i64(s0 + s1 + s2 + s3);
-                    } else {
-                        for i in 0..TILE_LANES {
-                            acc.add_wide128(Wide128 {
-                                lo: lo[i],
-                                hi: hi[i],
-                            });
-                        }
-                    }
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        acc.add_wide128(Wide128 {
-                            lo: lo[lane],
-                            hi: hi[lane],
-                        });
-                        m &= m - 1;
-                    }
-                }
-                sums[0] = acc;
-                has_val[0] = 1;
-            }
-            PrimitiveAccCol::SumF64 { sums, has_val } => {
-                let r = arg.expect("SUM(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut s = sums[0];
-                if dense_all && vmask == u64::MAX {
-                    for &bits in src {
-                        s += f64::from_bits(bits);
-                    }
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        s += f64::from_bits(src[lane]);
-                        m &= m - 1;
-                    }
-                }
-                sums[0] = s;
-                has_val[0] = 1;
-            }
-            PrimitiveAccCol::AvgI64 { sums, counts } => {
-                let r = arg.expect("AVG requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut total = 0i128;
-                if dense_all && vmask == u64::MAX {
-                    for &v in src {
-                        total = total.wrapping_add(i128::from(v as i64));
-                    }
-                    counts[0] += TILE_LANES as u64;
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        total = total.wrapping_add(i128::from(src[lane] as i64));
-                        m &= m - 1;
-                    }
-                    counts[0] += vmask.count_ones() as u64;
-                }
-                sums[0] = sums[0].wrapping_add(Wide128::from_i128(total));
-            }
-            PrimitiveAccCol::AvgDecimal { sums, counts, .. } => {
-                let r = arg.expect("AVG(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                let mut acc = sums[0];
-                if dense_all && vmask == u64::MAX {
-                    for i in 0..TILE_LANES {
-                        acc.add_wide128(Wide128 {
-                            lo: lo[i],
-                            hi: hi[i],
-                        });
-                    }
-                    counts[0] += TILE_LANES as u64;
-                } else {
-                    let mut m = vmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        acc.add_wide128(Wide128 {
-                            lo: lo[lane],
-                            hi: hi[lane],
-                        });
-                        m &= m - 1;
-                    }
-                    counts[0] += vmask.count_ones() as u64;
-                }
-                sums[0] = acc;
-            }
-            PrimitiveAccCol::AvgF64 { sums, counts } => {
-                let r = arg.expect("AVG(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut s = sums[0];
-                let mut m = vmask;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    s += f64::from_bits(src[lane]);
-                    m &= m - 1;
-                }
-                sums[0] = s;
-                counts[0] += vmask.count_ones() as u64;
-            }
-            PrimitiveAccCol::ExtremumI64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut m = vmask;
-                let mut cur = vals[0];
-                let mut has = has_val[0] != 0;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    let v = src[lane] as i64;
-                    if !has || if *is_min { v < cur } else { v > cur } {
-                        cur = v;
-                        has = true;
-                    }
-                    m &= m - 1;
-                }
-                vals[0] = cur;
-                has_val[0] = u8::from(has);
-            }
-            PrimitiveAccCol::ExtremumU64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut m = vmask;
-                let mut cur = vals[0];
-                let mut has = has_val[0] != 0;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    let v = src[lane];
-                    if !has || if *is_min { v < cur } else { v > cur } {
-                        cur = v;
-                        has = true;
-                    }
-                    m &= m - 1;
-                }
-                vals[0] = cur;
-                has_val[0] = u8::from(has);
-            }
-            PrimitiveAccCol::ExtremumDecimal {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                let mut m = vmask;
-                let mut cur = vals[0];
-                let mut has = has_val[0] != 0;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    let v = Wide128 {
-                        lo: lo[lane],
-                        hi: hi[lane],
-                    };
-                    let better = if *is_min {
-                        v.cmp_signed(cur).is_lt()
-                    } else {
-                        v.cmp_signed(cur).is_gt()
-                    };
-                    if !has || better {
-                        cur = v;
-                        has = true;
-                    }
-                    m &= m - 1;
-                }
-                vals[0] = cur;
-                has_val[0] = u8::from(has);
-            }
-            PrimitiveAccCol::ExtremumF64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r] & active_mask;
-                if vmask == 0 {
-                    continue;
-                }
-                let src = &regs.lo[r];
-                let mut m = vmask;
-                let mut cur = vals[0];
-                let mut has = has_val[0] != 0;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    let v = f64::from_bits(src[lane]);
-                    let better = if *is_min {
-                        sql_cmp_f64(v, cur).is_lt()
-                    } else {
-                        sql_cmp_f64(v, cur).is_gt()
-                    };
-                    if !has || better {
-                        cur = v;
-                        has = true;
-                    }
-                    m &= m - 1;
-                }
-                vals[0] = cur;
-                has_val[0] = u8::from(has);
-            }
-        }
+    let active = active_mask & tile_mask_for_len(tile_len);
+    if active != 0 {
+        debug_assert!(accs.num_groups >= 1);
+        reduce(accs, arg_regs, regs, Groups::Global(active));
     }
 }
 
-/// Side-effect-free grouped scatter reduction over `lanes[..count]` with matching
-/// `gids[..count]` directly from a 64-lane [`TileRegisterFile`].
-///
-/// Uses 4-lane privatized small-group buffers when `accs.num_groups <= 16` (e.g. TPC-H Q01)
-/// to avoid store-to-load forwarding stalls on repeated group IDs.
+/// Scatter active lane values to their matching group IDs.
 #[inline]
 pub fn scatter_agg(
     accs: &mut PrimitiveAccTable,
@@ -401,384 +562,17 @@ pub fn scatter_agg(
     lanes: &[u8],
     gids: &[u32],
 ) {
-    let count = lanes.len();
-    debug_assert_eq!(count, gids.len());
-    if count == 0 {
+    debug_assert_eq!(lanes.len(), gids.len());
+    debug_assert!(lanes.len() <= TILE_LANES);
+    if lanes.is_empty() {
         return;
     }
-    let small_groups = accs.num_groups <= SMALL_GROUP_LIMIT;
-    let lanes_mask = if count == TILE_LANES {
+    let mask = if lanes.len() == TILE_LANES {
         u64::MAX
     } else {
-        let mut m = 0u64;
-        for &lane in lanes {
-            m |= 1u64 << lane;
-        }
-        m
+        lanes.iter().fold(0u64, |mask, &lane| mask | (1u64 << lane))
     };
-
-    for (col, arg) in accs.cols.iter_mut().zip(arg_regs.iter()) {
-        match col {
-            PrimitiveAccCol::Count { counts, star: true } => {
-                if small_groups {
-                    const P_LANES: usize = 4;
-                    let mut local = [0u64; SMALL_GROUP_LIMIT * P_LANES];
-                    for (pos, &g) in gids.iter().enumerate() {
-                        local[g as usize * P_LANES + (pos & 3)] += 1;
-                    }
-                    for (gi, cnt) in counts.iter_mut().enumerate() {
-                        let base = gi * P_LANES;
-                        *cnt += local[base] + local[base + 1] + local[base + 2] + local[base + 3];
-                    }
-                } else {
-                    for &g in gids {
-                        counts[g as usize] += 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::Count {
-                counts,
-                star: false,
-            } => {
-                let r = arg.expect("COUNT(expr) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    counts[g as usize] += (vmask >> lane) & 1;
-                }
-            }
-            PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                if (vmask & lanes_mask) == lanes_mask {
-                    for (&lane, &g) in lanes.iter().zip(gids) {
-                        let gi = g as usize;
-                        sums[gi] =
-                            sums[gi].wrapping_add(Wide128::from_i64(src[lane as usize] as i64));
-                        has_val[gi] = 1;
-                    }
-                } else {
-                    for (&lane, &g) in lanes.iter().zip(gids) {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let gi = g as usize;
-                            sums[gi] =
-                                sums[gi].wrapping_add(Wide128::from_i64(src[lane as usize] as i64));
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::SumU64 { sums, has_val } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        sums[gi] = sums[gi].wrapping_add(Wide128::from_u64(src[lane as usize]));
-                        has_val[gi] = 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::SumDecimal { sums, has_val, .. } => {
-                let r = arg.expect("SUM(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                if small_groups && (vmask & lanes_mask) == lanes_mask {
-                    // Check if all active lanes fit in signed 55-bit magnitudes so 4-lane
-                    // privatized i64 accumulation cannot overflow inside a
-                    // single 64-lane tile.
-                    let mut narrow_check = 0i64;
-                    let mut mag_or = 0u64;
-                    if count == TILE_LANES {
-                        for i in 0..TILE_LANES {
-                            narrow_check |= hi[i] ^ ((lo[i] as i64) >> 63);
-                            mag_or |= (lo[i] as i64).unsigned_abs();
-                        }
-                    } else {
-                        for &lane in lanes {
-                            let l = lane as usize;
-                            narrow_check |= hi[l] ^ ((lo[l] as i64) >> 63);
-                            mag_or |= (lo[l] as i64).unsigned_abs();
-                        }
-                    }
-                    if narrow_check == 0 && mag_or < (1u64 << 55) {
-                        const P_LANES: usize = 4;
-                        let mut local = [0i64; SMALL_GROUP_LIMIT * P_LANES];
-                        let mut seen = [0u8; SMALL_GROUP_LIMIT];
-                        if count == TILE_LANES {
-                            for (pos, &g) in gids.iter().enumerate() {
-                                let gi = g as usize;
-                                local[gi * P_LANES + (pos & 3)] += lo[pos] as i64;
-                                seen[gi] = 1;
-                            }
-                        } else {
-                            for (pos, (&lane, &g)) in lanes.iter().zip(gids).enumerate() {
-                                let gi = g as usize;
-                                local[gi * P_LANES + (pos & 3)] += lo[lane as usize] as i64;
-                                seen[gi] = 1;
-                            }
-                        }
-                        for gi in 0..sums.len() {
-                            if seen[gi] != 0 {
-                                let base = gi * P_LANES;
-                                let tile_sum = local[base]
-                                    + local[base + 1]
-                                    + local[base + 2]
-                                    + local[base + 3];
-                                sums[gi].add_i64(tile_sum);
-                                has_val[gi] = 1;
-                            }
-                        }
-                    } else {
-                        let mut local = [Wide192::ZERO; SMALL_GROUP_LIMIT];
-                        let mut seen = [0u8; SMALL_GROUP_LIMIT];
-                        for (&lane, &g) in lanes.iter().zip(gids) {
-                            let gi = g as usize;
-                            let l = lane as usize;
-                            local[gi].add_wide128(Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            });
-                            seen[gi] = 1;
-                        }
-                        for gi in 0..sums.len() {
-                            if seen[gi] != 0 {
-                                sums[gi].merge(local[gi]);
-                                has_val[gi] = 1;
-                            }
-                        }
-                    }
-                } else {
-                    for (&lane, &g) in lanes.iter().zip(gids) {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let gi = g as usize;
-                            let l = lane as usize;
-                            sums[gi].add_wide128(Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            });
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::SumF64 { sums, has_val } => {
-                let r = arg.expect("SUM(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        sums[gi] += f64::from_bits(src[lane as usize]);
-                        has_val[gi] = 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::AvgI64 { sums, counts } => {
-                let r = arg.expect("AVG requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        sums[gi] =
-                            sums[gi].wrapping_add(Wide128::from_i64(src[lane as usize] as i64));
-                        counts[gi] += 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::AvgDecimal { sums, counts, .. } => {
-                let r = arg.expect("AVG(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                if small_groups && (vmask & lanes_mask) == lanes_mask {
-                    let mut narrow_check = 0i64;
-                    let mut mag_or = 0u64;
-                    if count == TILE_LANES {
-                        for i in 0..TILE_LANES {
-                            narrow_check |= hi[i] ^ ((lo[i] as i64) >> 63);
-                            mag_or |= (lo[i] as i64).unsigned_abs();
-                        }
-                    } else {
-                        for &lane in lanes {
-                            let l = lane as usize;
-                            narrow_check |= hi[l] ^ ((lo[l] as i64) >> 63);
-                            mag_or |= (lo[l] as i64).unsigned_abs();
-                        }
-                    }
-                    if narrow_check == 0 && mag_or < (1u64 << 55) {
-                        const P_LANES: usize = 4;
-                        let mut local = [0i64; SMALL_GROUP_LIMIT * P_LANES];
-                        let mut cnt = [0u64; SMALL_GROUP_LIMIT];
-                        if count == TILE_LANES {
-                            for (pos, &g) in gids.iter().enumerate() {
-                                let gi = g as usize;
-                                local[gi * P_LANES + (pos & 3)] += lo[pos] as i64;
-                                cnt[gi] += 1;
-                            }
-                        } else {
-                            for (pos, (&lane, &g)) in lanes.iter().zip(gids).enumerate() {
-                                let gi = g as usize;
-                                local[gi * P_LANES + (pos & 3)] += lo[lane as usize] as i64;
-                                cnt[gi] += 1;
-                            }
-                        }
-                        for gi in 0..sums.len() {
-                            if cnt[gi] != 0 {
-                                let base = gi * P_LANES;
-                                let tile_sum = local[base]
-                                    + local[base + 1]
-                                    + local[base + 2]
-                                    + local[base + 3];
-                                sums[gi].add_i64(tile_sum);
-                                counts[gi] += cnt[gi];
-                            }
-                        }
-                    } else {
-                        let mut local = [Wide192::ZERO; SMALL_GROUP_LIMIT];
-                        let mut cnt = [0u64; SMALL_GROUP_LIMIT];
-                        for (&lane, &g) in lanes.iter().zip(gids) {
-                            let gi = g as usize;
-                            let l = lane as usize;
-                            local[gi].add_wide128(Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            });
-                            cnt[gi] += 1;
-                        }
-                        for gi in 0..sums.len() {
-                            if cnt[gi] != 0 {
-                                sums[gi].merge(local[gi]);
-                                counts[gi] += cnt[gi];
-                            }
-                        }
-                    }
-                } else {
-                    for (&lane, &g) in lanes.iter().zip(gids) {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let gi = g as usize;
-                            let l = lane as usize;
-                            sums[gi].add_wide128(Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            });
-                            counts[gi] += 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::AvgF64 { sums, counts } => {
-                let r = arg.expect("AVG(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        sums[gi] += f64::from_bits(src[lane as usize]);
-                        counts[gi] += 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::ExtremumI64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        let v = src[lane as usize] as i64;
-                        if has_val[gi] == 0 || if *is_min { v < vals[gi] } else { v > vals[gi] } {
-                            vals[gi] = v;
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::ExtremumU64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        let v = src[lane as usize];
-                        if has_val[gi] == 0 || if *is_min { v < vals[gi] } else { v > vals[gi] } {
-                            vals[gi] = v;
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::ExtremumDecimal {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        let l = lane as usize;
-                        let v = Wide128 {
-                            lo: lo[l],
-                            hi: hi[l],
-                        };
-                        let better = if *is_min {
-                            v.cmp_signed(vals[gi]).is_lt()
-                        } else {
-                            v.cmp_signed(vals[gi]).is_gt()
-                        };
-                        if has_val[gi] == 0 || better {
-                            vals[gi] = v;
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-            PrimitiveAccCol::ExtremumF64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX(F64) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (&lane, &g) in lanes.iter().zip(gids) {
-                    if ((vmask >> lane) & 1) != 0 {
-                        let gi = g as usize;
-                        let v = f64::from_bits(src[lane as usize]);
-                        let better = if *is_min {
-                            sql_cmp_f64(v, vals[gi]).is_lt()
-                        } else {
-                            sql_cmp_f64(v, vals[gi]).is_gt()
-                        };
-                        if has_val[gi] == 0 || better {
-                            vals[gi] = v;
-                            has_val[gi] = 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    reduce(accs, arg_regs, regs, Groups::Scatter { lanes, gids, mask });
 }
 
 /// Output of [`segmented_reduce_64`] over one contiguous-key run segment.
@@ -856,184 +650,17 @@ pub fn scatter_segmented_runs(
     run_gids: &[u32],
 ) {
     debug_assert_eq!(runs.len(), run_gids.len());
-    for (col, arg) in accs.cols.iter_mut().zip(arg_regs.iter()) {
-        match col {
-            PrimitiveAccCol::Count { counts, star: true } => {
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    counts[g as usize] += u64::from(run.end - run.start);
-                }
-            }
-            PrimitiveAccCol::Count {
-                counts,
-                star: false,
-            } => {
-                let r = arg.expect("COUNT(expr) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let mut c = 0u64;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        c += (vmask >> lane) & 1;
-                    }
-                    counts[g as usize] += c;
-                }
-            }
-            PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let mut local = 0i128;
-                    let mut any = false;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            local = local.wrapping_add(i128::from(src[lane as usize] as i64));
-                            any = true;
-                        }
-                    }
-                    if any {
-                        let gi = g as usize;
-                        sums[gi] = sums[gi].wrapping_add(Wide128::from_i128(local));
-                        has_val[gi] = 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::SumU64 { sums, has_val } => {
-                let r = arg.expect("SUM requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let mut local = 0i128;
-                    let mut any = false;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            local = local.wrapping_add(i128::from(src[lane as usize]));
-                            any = true;
-                        }
-                    }
-                    if any {
-                        let gi = g as usize;
-                        sums[gi] = sums[gi].wrapping_add(Wide128::from_i128(local));
-                        has_val[gi] = 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::SumDecimal { sums, has_val, .. } => {
-                let r = arg.expect("SUM(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let mut local = Wide192::ZERO;
-                    let mut any = false;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let l = lane as usize;
-                            local.add_wide128(Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            });
-                            any = true;
-                        }
-                    }
-                    if any {
-                        let gi = g as usize;
-                        sums[gi].merge(local);
-                        has_val[gi] = 1;
-                    }
-                }
-            }
-            PrimitiveAccCol::ExtremumI64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let gi = g as usize;
-                    let mut cur = vals[gi];
-                    let mut has = has_val[gi] != 0;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let v = src[lane as usize] as i64;
-                            if !has || if *is_min { v < cur } else { v > cur } {
-                                cur = v;
-                                has = true;
-                            }
-                        }
-                    }
-                    vals[gi] = cur;
-                    has_val[gi] = u8::from(has);
-                }
-            }
-            PrimitiveAccCol::ExtremumU64 {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let src = &regs.lo[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let gi = g as usize;
-                    let mut cur = vals[gi];
-                    let mut has = has_val[gi] != 0;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let v = src[lane as usize];
-                            if !has || if *is_min { v < cur } else { v > cur } {
-                                cur = v;
-                                has = true;
-                            }
-                        }
-                    }
-                    vals[gi] = cur;
-                    has_val[gi] = u8::from(has);
-                }
-            }
-            PrimitiveAccCol::ExtremumDecimal {
-                vals,
-                has_val,
-                is_min,
-                ..
-            } => {
-                let r = arg.expect("MIN/MAX(DECIMAL) requires arg").0 as usize;
-                let vmask = regs.valid[r];
-                let lo = &regs.lo[r];
-                let hi = &regs.hi[r];
-                for (run, &g) in runs.iter().zip(run_gids) {
-                    let gi = g as usize;
-                    let mut cur = vals[gi];
-                    let mut has = has_val[gi] != 0;
-                    for &lane in &lanes[run.start as usize..run.end as usize] {
-                        if ((vmask >> lane) & 1) != 0 {
-                            let l = lane as usize;
-                            let v = Wide128 {
-                                lo: lo[l],
-                                hi: hi[l],
-                            };
-                            let better = if *is_min {
-                                v.cmp_signed(cur).is_lt()
-                            } else {
-                                v.cmp_signed(cur).is_gt()
-                            };
-                            if !has || better {
-                                cur = v;
-                                has = true;
-                            }
-                        }
-                    }
-                    vals[gi] = cur;
-                    has_val[gi] = u8::from(has);
-                }
-            }
-            _ => unreachable!(
-                "scatter_segmented_runs only called when all specs support segmented reduce"
-            ),
-        }
+    if !runs.is_empty() {
+        reduce(
+            accs,
+            arg_regs,
+            regs,
+            Groups::Runs {
+                lanes,
+                runs,
+                gids: run_gids,
+            },
+        );
     }
 }
 

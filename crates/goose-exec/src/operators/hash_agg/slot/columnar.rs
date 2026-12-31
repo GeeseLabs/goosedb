@@ -27,7 +27,6 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::Int64Col;
 use crate::operators::hash_agg::numeric::PartialCol;
 use crate::operators::hash_agg::numeric::merge_avg;
-use crate::operators::hash_agg::numeric::merge_int_avg;
 use crate::operators::hash_agg::numeric::non_negative_count;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
@@ -42,22 +41,14 @@ use crate::operators::hash_agg::table::GroupKeyStore;
 
 /// One aggregate's partial columns and the mapping from source rows to destination groups.
 /// Merge operations return the number of state columns consumed, including any carry word.
-pub(crate) struct PartialRows<'a> {
+struct PartialRows<'a> {
     gids: &'a [u32],
     selected: &'a [usize],
     states: &'a [Vector],
 }
 
 impl<'a> PartialRows<'a> {
-    pub(crate) fn new(gids: &'a [u32], selected: &'a [usize], states: &'a [Vector]) -> Self {
-        Self {
-            gids,
-            selected,
-            states,
-        }
-    }
-
-    pub(crate) fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
         let selected = self.selected;
         self.gids.iter().enumerate().map(move |(i, &gid)| {
             (
@@ -75,7 +66,7 @@ impl<'a> PartialRows<'a> {
         )
     }
 
-    pub(crate) fn merge_count(&self, counts: &mut [u64]) -> exn::Result<usize, ExecError> {
+    fn merge_count(&self, counts: &mut [u64]) -> exn::Result<usize, ExecError> {
         let mut add = |group: usize, count: u64| -> Result<(), ExecError> {
             counts[group] = counts[group]
                 .checked_add(count)
@@ -102,14 +93,14 @@ impl<'a> PartialRows<'a> {
         Ok(1)
     }
 
-    pub(crate) fn merge_signed_sum<T: Copy>(
+    fn merge_signed_sum(
         &self,
-        sums: &mut [T],
+        sums: &mut [i128],
         has_val: &mut [u8],
-        checked_add: impl Fn(T, i128) -> Option<T>,
     ) -> exn::Result<usize, ExecError> {
         let mut add = |group: usize, lo, hi| -> Result<(), ExecError> {
-            sums[group] = checked_add(sums[group], signed_sum_from_parts(lo, hi))
+            sums[group] = sums[group]
+                .checked_add(signed_sum_from_parts(lo, hi))
                 .ok_or_else(|| ExecError::overflow("Signed SUM partial state exceeds 128 bits"))?;
             has_val[group] = 1;
             Ok(())
@@ -159,21 +150,21 @@ impl<'a> PartialRows<'a> {
             .filter_map(move |(g, r)| view.get(r).map(|v| (g, v))))
     }
 
-    pub(crate) fn merge_unsigned_sum<T: Copy>(
+    fn merge_unsigned_sum(
         &self,
-        sums: &mut [T],
+        sums: &mut [i128],
         has_val: &mut [u8],
-        checked_add: impl Fn(T, i128) -> Option<T>,
     ) -> exn::Result<usize, ExecError> {
         for (g, v) in self.values::<concrete::UInt64Type>()? {
-            sums[g] = checked_add(sums[g], i128::from(v.0))
+            sums[g] = sums[g]
+                .checked_add(i128::from(v.0))
                 .ok_or_else(|| ExecError::overflow("Unsigned SUM overflow"))?;
             has_val[g] = 1;
         }
         Ok(1)
     }
 
-    pub(crate) fn merge_float_sum(
+    fn merge_float_sum(
         &self,
         sums: &mut [f64],
         has_val: &mut [u8],
@@ -185,16 +176,7 @@ impl<'a> PartialRows<'a> {
         Ok(1)
     }
 
-    pub(crate) fn merge_int_avg<T: Copy>(
-        &self,
-        sums: &mut [T],
-        counts: &mut [u64],
-        add: impl Fn(T, i128) -> Option<T>,
-    ) -> exn::Result<usize, ExecError> {
-        merge_int_avg(self.states, self.pairs(), sums, counts, add)
-    }
-
-    pub(crate) fn merge_float_avg(
+    fn merge_float_avg(
         &self,
         sums: &mut [f64],
         counts: &mut [u64],
@@ -216,33 +198,36 @@ impl<'a> PartialRows<'a> {
         Ok(2)
     }
 
-    pub(crate) fn merge_integer_extremum<T: Copy + Ord>(
+    fn merge_integer_extremum(
         &self,
         ty: &DataType,
-        vals: &mut [T],
+        vals: &mut [i64],
         has_val: &mut [u8],
         is_min: bool,
-        encode: impl Fn(i128) -> T,
     ) -> exn::Result<usize, ExecError> {
-        // Both signed and unsigned wire values widen exactly before the destination encoding.
         goose_vector::macroweave::splice!((Kind, Ty) in [
             (Int8, Int8Type), (Int16, Int16Type), (Int32, Int32Type), (Int64, Int64Type),
-            (UInt8, UInt8Type), (UInt16, UInt16Type), (UInt32, UInt32Type), (UInt64, UInt64Type),
+            (UInt8, UInt8Type), (UInt16, UInt16Type), (UInt32, UInt32Type),
             (Date32, Date32Type), (TimestampMicros, TimestampMicrosType)
         ] {
             match ty {
                 #(DataType::Kind => {
                     for (g, v) in self.values::<concrete::Ty>()? {
-                        update_integer_extremum(vals, has_val, g, encode(i128::from(v.0)), is_min);
+                        update_integer_extremum(vals, has_val, g, v.0, is_min);
                     }
                 })*
+                DataType::UInt64 => {
+                    for (g, v) in self.values::<concrete::UInt64Type>()? {
+                        update_integer_extremum(vals, has_val, g, encode_u64_extremum(v.0), is_min);
+                    }
+                }
                 _ => exn::bail!(ExecError::internal("Invalid integer extremum type")),
             }
         });
         Ok(1)
     }
 
-    pub(crate) fn merge_float_extremum(
+    fn merge_float_extremum(
         &self,
         ty: &DataType,
         vals: &mut [f64],
@@ -271,20 +256,19 @@ pub struct ColumnarAccs {
 
 impl ColumnarAccs {
     pub fn new(specs: Arc<Vec<AggSpec>>) -> Self {
-        Self::with_columns(specs, TypedAccCol::new)
+        let mut accs = Self::unpaired(specs);
+        accs.decimal_pairs = crate::operators::hash_agg::filtered::decimal_pairs(&accs.specs);
+        accs
     }
 
-    pub(crate) fn grouped(specs: Arc<Vec<AggSpec>>) -> Self {
-        Self::with_columns(specs, TypedAccCol::new)
-    }
-
-    fn with_columns(specs: Arc<Vec<AggSpec>>, init: impl Fn(&AggSpec) -> TypedAccCol) -> Self {
-        let cols = specs.iter().map(init).collect();
-        let decimal_pairs = crate::operators::hash_agg::filtered::decimal_pairs(&specs);
+    /// Tile kernels bind their arguments directly and need no decimal pair lookup.
+    pub(crate) fn unpaired(specs: Arc<Vec<AggSpec>>) -> Self {
+        let mut cols = Vec::with_capacity(specs.len());
+        cols.extend(specs.iter().map(TypedAccCol::new));
         Self {
             cols,
             specs,
-            decimal_pairs,
+            decimal_pairs: Vec::new(),
         }
     }
 
@@ -398,7 +382,11 @@ impl ColumnarAccs {
         let mut offset = 0;
         for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
             let states = &columns[offset..];
-            let partials = PartialRows::new(gids, selected, states);
+            let partials = PartialRows {
+                gids,
+                selected,
+                states,
+            };
             let pairs = partials.pairs();
             let flat = |i: usize| -> Result<FlatOrOwned<'_>, ExecError> {
                 match states.get(i) {
@@ -412,10 +400,10 @@ impl ColumnarAccs {
             offset += match col {
                 TypedAccCol::Count(counts) => partials.merge_count(counts)?,
                 TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
-                    partials.merge_signed_sum(sums, has_val, i128::checked_add)?
+                    partials.merge_signed_sum(sums, has_val)?
                 }
                 TypedAccCol::SumI64 { sums, has_val } if spec.output_type == DataType::UInt64 => {
-                    partials.merge_unsigned_sum(sums, has_val, i128::checked_add)?
+                    partials.merge_unsigned_sum(sums, has_val)?
                 }
                 TypedAccCol::SumF64 { sums, has_val } if spec.output_type == DataType::Float64 => {
                     partials.merge_float_sum(sums, has_val)?
@@ -425,22 +413,7 @@ impl ColumnarAccs {
                     vals,
                     has_val,
                     is_min,
-                } => {
-                    let encode = |value: i128| {
-                        if spec.output_type == DataType::UInt64 {
-                            encode_u64_extremum(value as u64)
-                        } else {
-                            value as i64
-                        }
-                    };
-                    partials.merge_integer_extremum(
-                        &spec.output_type,
-                        vals,
-                        has_val,
-                        *is_min,
-                        encode,
-                    )?
-                }
+                } => partials.merge_integer_extremum(&spec.output_type, vals, has_val, *is_min)?,
                 TypedAccCol::ExtremumF64 {
                     vals,
                     has_val,
@@ -485,16 +458,17 @@ impl ColumnarAccs {
         Ok(())
     }
 
+    pub(crate) fn header_bytes(capacity: usize) -> usize {
+        capacity.saturating_mul(size_of::<TypedAccCol>())
+    }
+
     pub fn approx_memory_bytes(&self) -> usize {
         let pair_bytes = self
             .decimal_pairs
             .capacity()
             .saturating_mul(std::mem::size_of::<(usize, usize)>());
         self.cols.iter().zip(self.specs.iter()).fold(
-            self.cols
-                .capacity()
-                .saturating_mul(std::mem::size_of::<TypedAccCol>())
-                .saturating_add(pair_bytes),
+            Self::header_bytes(self.cols.capacity()).saturating_add(pair_bytes),
             |acc, (c, spec)| acc.saturating_add(c.approx_memory_bytes(spec)),
         )
     }

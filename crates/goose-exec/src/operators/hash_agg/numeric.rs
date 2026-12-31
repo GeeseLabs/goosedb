@@ -27,6 +27,7 @@ use goose_vector::Decimal128Type;
 use goose_vector::FlatVector;
 use goose_vector::Int64Type;
 use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 use goose_vector::VectorView;
 
@@ -52,10 +53,12 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::signed_sum_from_parts;
+use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
 use crate::operators::hash_agg::slot::emit::emit_decimal_avg;
 use crate::operators::hash_agg::slot::emit::emit_decimal_partial;
 use crate::operators::hash_agg::slot::emit::emit_int_avg;
+use crate::operators::hash_agg::slot::typed::FixedGroups;
 
 pub enum NumericAcc {
     DecimalSum {
@@ -220,12 +223,12 @@ pub(super) fn non_negative_count(n: i64) -> Result<u64, ExecError> {
 }
 
 /// Validate a selected partial before changing either half of its AVG state.
-pub(super) fn merge_avg<T: Copy, V>(
+pub(super) fn merge_avg<T: Copy>(
     rows: impl Iterator<Item = (usize, usize)>,
     sums: &mut [T],
     counts: &mut [u64],
-    partial: impl Fn(usize) -> Option<(V, i64)>,
-    add: impl Fn(T, V) -> Option<T>,
+    partial: impl Fn(usize) -> Option<(T, i64)>,
+    add: impl Fn(T, T) -> Option<T>,
 ) -> exn::Result<(), ExecError> {
     for (group, row) in rows {
         let Some((sum, count)) = partial(row) else {
@@ -241,12 +244,11 @@ pub(super) fn merge_avg<T: Copy, V>(
     Ok(())
 }
 
-pub(super) fn merge_int_avg<T: Copy>(
+fn merge_int_avg(
     cols: &[Vector],
     rows: impl Iterator<Item = (usize, usize)>,
-    sums: &mut [T],
+    sums: &mut [i128],
     counts: &mut [u64],
-    add: impl Fn(T, i128) -> Option<T>,
 ) -> exn::Result<usize, ExecError> {
     let col = |index: usize| {
         Int64Col::decode(
@@ -261,7 +263,7 @@ pub(super) fn merge_int_avg<T: Copy>(
         sums,
         counts,
         |r| Some((signed_sum_from_parts(lo.get(r)?, hi.get(r)?), count.get(r)?)),
-        add,
+        i128::checked_add,
     )?;
     Ok(3)
 }
@@ -277,7 +279,7 @@ fn decimal_column(cols: &[Vector], index: usize) -> exn::Result<&Vector, ExecErr
 }
 
 /// A single decimal state can carry physical i64 coefficients or full-width decimals.
-pub(crate) fn visit_decimal_coefficients(
+fn visit_decimal_coefficients(
     cols: &[Vector],
     rows: impl Iterator<Item = (usize, usize)>,
     mut visit: impl FnMut(usize, i128),
@@ -303,12 +305,20 @@ pub(crate) fn visit_decimal_coefficients(
 
 /// SUM puts the count first and AVG puts it last. Validate counts only for
 /// selected rows with both limbs present, including constant columns.
-pub(crate) fn visit_decimal_limbs(
+fn merge_decimal_limbs(
     cols: &[Vector],
     rows: impl Iterator<Item = (usize, usize)>,
     sum: bool,
-    mut visit: impl FnMut(usize, WideDecimal, u64) -> Result<(), ExecError>,
+    totals: &mut [WideDecimal],
+    counts: &mut [u64],
 ) -> exn::Result<usize, ExecError> {
+    let mut merge = |group: usize, value, count| -> Result<(), ExecError> {
+        counts[group] = counts[group]
+            .checked_add(count)
+            .ok_or_else(|| ExecError::overflow("Decimal partial count exceeds 64 bits"))?;
+        totals[group].merge(value);
+        Ok(())
+    };
     let (l, h, c) = if sum { (1, 2, 0) } else { (0, 1, 2) };
     let invalid = || ExecError::invalid_sql("Invalid decimal partial state");
     let low = decimal_column(cols, l)?
@@ -337,7 +347,7 @@ pub(crate) fn visit_decimal_limbs(
             let mut add = |group, row: usize, count| {
                 let mut value = WideDecimal::default();
                 value.add(low.values[row]);
-                visit(group, value, count)
+                merge(group, value, count)
             };
             let selected = rows.filter(|&(_, row)| low.nulls.is_none_or(|valid| valid.is_set(row)));
             if let Int64Col::Const(Some(n)) = count {
@@ -362,28 +372,12 @@ pub(crate) fn visit_decimal_limbs(
                     (low.get(row), high.get(row), count.get(row))
                 {
                     let count = non_negative_count(n)?;
-                    visit(group, WideDecimal::from_parts(lo, hi), count)?;
+                    merge(group, WideDecimal::from_parts(lo, hi), count)?;
                 }
             }
         }
     }
     Ok(3)
-}
-
-pub(crate) fn merge_decimal_limbs(
-    cols: &[Vector],
-    rows: impl Iterator<Item = (usize, usize)>,
-    sum: bool,
-    counts: &mut [u64],
-    mut add: impl FnMut(usize, WideDecimal),
-) -> exn::Result<usize, ExecError> {
-    visit_decimal_limbs(cols, rows, sum, |group, value, count| {
-        counts[group] = counts[group]
-            .checked_add(count)
-            .ok_or_else(|| ExecError::overflow("Decimal partial count exceeds 64 bits"))?;
-        add(group, value);
-        Ok(())
-    })
 }
 
 #[inline]
@@ -510,11 +504,12 @@ impl NumericAcc {
     }
 
     pub fn push(&mut self) {
-        for_each_vec_field!(self, |v| v.push(Default::default()));
+        self.update_groups(FixedGroups::Push);
     }
 
-    pub(crate) fn reserve(&mut self, extra: usize) {
-        for_each_vec_field!(self, |v| v.reserve(extra));
+    #[inline]
+    pub(super) fn update_groups(&mut self, groups: FixedGroups) {
+        for_each_vec_field!(self, |v| groups.apply(v, Default::default()));
     }
 
     pub fn merge(&mut self, d: usize, other: &Self, s: usize) {
@@ -1029,12 +1024,8 @@ impl NumericAcc {
                 counts,
                 sum,
                 ..
-            } => merge_decimal_limbs(cols, rows, *sum, counts, |group, value| {
-                totals[group].merge(value)
-            }),
-            Self::IntAvg { sums, counts } => {
-                merge_int_avg(cols, rows, sums, counts, i128::checked_add)
-            }
+            } => merge_decimal_limbs(cols, rows, *sum, totals, counts),
+            Self::IntAvg { sums, counts } => merge_int_avg(cols, rows, sums, counts),
             Self::Stddev { counts, means, m2s } => {
                 let (f0, f1, f2) = (flat(0)?, flat(1)?, flat(2)?);
                 let (
@@ -1137,9 +1128,9 @@ impl NumericAcc {
             }
             (!all).then(|| bits.freeze())
         }
-        let dec = |vals: &[i128], precision, scale, nulls| {
+        let dec = |values, precision, scale, nulls| {
             Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::from_slice(vals),
+                values,
                 precision,
                 scale,
                 nulls,
@@ -1170,10 +1161,10 @@ impl NumericAcc {
                     }
                 }
                 vec![dec(
-                    &sums[range.clone()],
+                    AlignedBuffer::from_slice(&sums[range.clone()]),
                     p,
                     s,
-                    validity(range.map(|i| flags[i] != 0)),
+                    build_validity_from_flags(&flags[range]),
                 )]
             }
             Self::DecimalExtremum { values, valid, .. } => {
@@ -1183,10 +1174,10 @@ impl NumericAcc {
                     )));
                 };
                 vec![dec(
-                    &values[range.clone()],
+                    AlignedBuffer::from_slice(&values[range.clone()]),
                     p,
                     s,
-                    validity(range.map(|i| valid[i] != 0)),
+                    build_validity_from_flags(&valid[range]),
                 )]
             }
             Self::DecimalLimbs {
@@ -1209,20 +1200,19 @@ impl NumericAcc {
                         true,
                     ));
                 }
-                let mut coefficients = Vec::with_capacity(range.len());
+                let mut coefficients = MutableBuffer::with_capacity(range.len());
                 for i in range.clone() {
-                    let coefficient = totals[i].sum()?;
-                    coefficients.push(coefficient);
+                    coefficients.push(if counts[i] == 0 { 0 } else { totals[i].sum()? });
                 }
                 vec![dec(
-                    &coefficients,
+                    coefficients.freeze(),
                     38,
                     *scale,
                     validity(range.map(|i| counts[i] != 0)),
                 )]
             }
             Self::IntAvg { sums, counts } => {
-                emit_int_avg(&sums[range.clone()], &counts[range], mode, |sum| sum)
+                emit_int_avg(&sums[range.clone()], &counts[range], mode)
             }
             Self::Stddev { counts, means, m2s } if mode == HashAggMode::Partial => vec![
                 emit_count_col(&counts[range.clone()], true),

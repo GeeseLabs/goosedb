@@ -70,7 +70,7 @@ fn key_entry_bytes(dt: &DataType) -> usize {
     }
 }
 
-fn agg_entry_bytes(spec: &AggSpec) -> usize {
+pub(crate) fn agg_entry_bytes(spec: &AggSpec) -> usize {
     if spec.distinct {
         return 64;
     }

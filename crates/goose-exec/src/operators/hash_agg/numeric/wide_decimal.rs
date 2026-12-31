@@ -19,7 +19,7 @@ use goose_vector::Bitmap;
 use crate::error::ExecError;
 pub use crate::primitives::span::Wide192 as WideDecimal;
 
-/// Ordinary decimal limbs and packed AVG store a count beside each total.
+/// Wide decimal SUM and AVG store a count beside each total.
 pub(crate) const DECIMAL_LIMBS_BYTES: usize = size_of::<WideDecimal>() + size_of::<u64>();
 
 impl WideDecimal {

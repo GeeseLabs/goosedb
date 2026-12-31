@@ -53,11 +53,6 @@ impl Wide128 {
     }
 
     #[inline(always)]
-    pub const fn from_u64(v: u64) -> Self {
-        Self { lo: v, hi: 0 }
-    }
-
-    #[inline(always)]
     pub const fn from_i128(v: i128) -> Self {
         Self {
             lo: v as u64,
@@ -68,14 +63,6 @@ impl Wide128 {
     #[inline(always)]
     pub const fn to_i128(self) -> i128 {
         ((self.hi as i128) << 64) | (self.lo as i128)
-    }
-
-    /// Wrapping two-word signed addition (`add` + `adc`).
-    #[inline(always)]
-    pub const fn wrapping_add(self, rhs: Self) -> Self {
-        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
-        let hi = self.hi.wrapping_add(rhs.hi).wrapping_add(carry as i64);
-        Self { lo, hi }
     }
 
     /// Checked two-word signed addition.
