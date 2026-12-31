@@ -492,7 +492,7 @@ impl HashJoinTable {
             || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
         {
             let compact_probe = probe_batch.compact();
-            return self.probe_cross(&compact_probe, spec, t0, stop, output.emit);
+            return self.probe_cross(&compact_probe, spec, t0, output.stop, output.emit);
         }
 
         let Some(index) = &self.index else {
@@ -512,7 +512,7 @@ impl HashJoinTable {
                     spec,
                     scratch,
                     t0,
-                    stop,
+                    output.stop,
                     output.emit,
                 );
             }
