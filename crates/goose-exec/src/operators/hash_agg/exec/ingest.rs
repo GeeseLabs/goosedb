@@ -98,7 +98,7 @@ impl HashAggExec {
         active_n: usize,
         active_indices: &[usize],
         num_rows: usize,
-        values_in: &IngestValues,
+        values_in: &IngestValues<'_>,
     ) -> exn::Result<(), ExecError> {
         adaptive.check_group_capacity(active_n)?;
         let flat_holder;
@@ -159,7 +159,7 @@ impl HashAggExec {
         active_n: usize,
         active_indices: &[usize],
         num_rows: usize,
-        values_in: &IngestValues,
+        values_in: &IngestValues<'_>,
     ) -> exn::Result<(), ExecError> {
         adaptive.check_group_capacity(active_n)?;
         let large_slab_headroom =
@@ -253,7 +253,7 @@ impl HashAggExec {
         key_vecs: &[Vector],
         active_indices: &[usize],
         num_rows: usize,
-        values_in: &IngestValues,
+        values_in: &IngestValues<'_>,
         mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
         let active_n = if active_indices.is_empty() {
@@ -380,14 +380,14 @@ impl HashAggExec {
         key_vecs: &[Vector],
         active_indices: &[usize],
         num_rows: usize,
-        values_in: IngestValues,
+        values_in: IngestValues<'_>,
         mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
         let DriverAggState::Radix(stage) = state else {
             unreachable!()
         };
         let arg_vecs: Vec<Option<Vector>> = match values_in {
-            IngestValues::Final(partials) => partials.into_iter().map(Some).collect(),
+            IngestValues::Final(partials) => partials.into_owned().into_iter().map(Some).collect(),
             IngestValues::Raw { args, .. } => args
                 .into_iter()
                 .map(|a| match a {
@@ -724,13 +724,7 @@ impl HashAggExec {
             return Ok(Ingest::Applied);
         }
 
-        let num_keys = self.group_exprs.len();
-        let key_vecs = if final_stage || self.positional_groups {
-            batch.columns[..num_keys].to_vec()
-        } else {
-            self.eval_group_exprs(batch)?
-        };
-        self.check_payloads(&key_vecs, batch, "group key")?;
+        let key_vecs = self.ingest_keys(batch, final_stage)?;
 
         // Dynamic first-batch activation of multi-column dictionary perfect hash (e.g. TPC-H Q01
         // `GROUP BY returnflag, linestatus`) BEFORE `index_budget::admit` so adaptive `SlotCredit`
@@ -1157,15 +1151,7 @@ impl HashAggExec {
         let num_keys = key_vecs.len();
         let raw_radix = matches!(state, DriverAggState::Radix(_));
         let values_in = if final_stage {
-            IngestValues::Final(
-                batch.columns[num_keys..]
-                    .iter()
-                    .map(|v| match v {
-                        Vector::Flat(_) | Vector::Constant(_) => v.clone(),
-                        _ => Vector::Flat(v.to_flat()),
-                    })
-                    .collect(),
-            )
+            IngestValues::partials(&batch.columns[num_keys..])?
         } else {
             IngestValues::Raw {
                 args: filtered::arguments_for_execution(
