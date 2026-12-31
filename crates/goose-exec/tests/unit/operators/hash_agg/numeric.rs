@@ -1269,6 +1269,55 @@ fn packed_ingest_bytes(agg: &Arc<HashAggExec>, input: &Schema, batch: &RowVector
 }
 
 #[test]
+fn direct_transfer_releases_the_tile_before_evaluating_the_next_group_key() {
+    use ScalarValue::Int64;
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+    use goose_vector::eval_memory::EvalMemoryScope;
+
+    let schema =
+        Schema::from_fields(["k", "v"].map(|name| Field::new(name, DataType::Int64, false)))
+            .with_global_ids();
+    let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
+    let key = col_ref(schema.field(0)) + goose_ir::lit(1_i64);
+    let agg = single_aggregate(&schema, vec![key], &[count_star()]);
+    let keys = (0..8).map(Int64).collect::<Vec<_>>();
+    let first = row_batch(&schema, &[keys.clone(), vec![Int64(0); 8]]);
+    let bytes = packed_ingest_bytes(&agg, &schema, &first);
+    for last in [7, i64::MAX] {
+        let budget = FailAfterNBytes::new(bytes);
+        let mut sink = agg.fused_sink(&schema, budget.pool()).unwrap();
+        sink.ingest(first.clone(), None).unwrap();
+        let mut tail = keys.clone();
+        tail[7] = Int64(last);
+        let second = row_batch(&swapped, &[vec![Int64(0); 8], tail]);
+        // No spare bytes for evaluating k + 1 while the packed table and registers coexist.
+        assert_eq!(budget.reserved_bytes(), bytes);
+        let scope = EvalMemoryScope::enter(budget.pool());
+        let result = sink.ingest(second, None);
+        drop(scope);
+        if last == i64::MAX {
+            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Overflow);
+            drop(sink);
+        } else {
+            result.unwrap();
+            let (state, charge) = sink.finish_ordinary().unwrap();
+            let mut rows = batches_to_rows(&agg.finalize_parallel(vec![state], 1, 64).unwrap());
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                (1..=8)
+                    .map(|k| vec![Int64(k), Int64(2)])
+                    .collect::<Vec<_>>()
+            );
+            drop(charge);
+        }
+        budget.assert_clean();
+    }
+}
+
+#[test]
 fn direct_groups_survive_reordered_columns_within_the_packed_budget() {
     use ScalarValue::*;
     use goose_exec::test_utils::fault::FailAfterNBytes;
