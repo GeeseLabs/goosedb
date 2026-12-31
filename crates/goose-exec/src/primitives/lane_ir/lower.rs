@@ -15,6 +15,7 @@
 //! Compile a bound expression DAG into lane registers. Start with
 //! `LaneLowerer` for expressions and `keys` for aggregate key layouts.
 
+mod host;
 mod keys;
 mod literal;
 
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 pub(in crate::primitives) use keys::KeyRegisters;
@@ -33,6 +35,7 @@ use crate::expr_compile::CompiledProgram;
 #[cfg(feature = "test-utils")]
 use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::dag::DagBlock;
+use crate::expr_compile::dag::ExactScalarKey;
 use crate::expr_compile::dag::Op;
 use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::simple_predicate;
@@ -43,6 +46,8 @@ use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::MAX_MASK_STACK;
 use crate::primitives::lane_ir::MaskPushMode;
 use crate::primitives::lane_ir::Reg;
+use crate::primitives::lane_ir::host_call::HostCallOp;
+use crate::primitives::lane_ir::host_call::HostCallSpec;
 use crate::primitives::span::Wide128;
 
 /// Typed SSA value emitted by [`LaneLowerer`], preserving logical `DataType` alongside register ID.
@@ -109,6 +114,17 @@ pub struct LaneLowerer {
     recheck_from: Option<usize>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
+    /// When `true`, non-fixed types and arbitrary `dag::Op`s lower via `CallVectorFn` /
+    /// `LoadVecCol` / `ConstVec` instead of returning `None`.
+    allow_host_calls: bool,
+    reg_vec_slot: Vec<u16>,
+    vec_slot_types: Vec<DataType>,
+    const_vecs: Vec<ScalarValue>,
+    host_calls: Vec<HostCallSpec>,
+    vec_col_cache: HashMap<u16, Reg>,
+    const_vec_cache: HashMap<ExactScalarKey, Reg>,
+    extra_used_cols: Vec<bool>,
+    extra_checked_slots: Vec<usize>,
 }
 
 impl LaneLowerer {
@@ -137,6 +153,15 @@ impl LaneLowerer {
             intermediate_filters: Vec::new(),
             recheck_from: None,
             mask_depth: 0,
+            allow_host_calls: false,
+            reg_vec_slot: Vec::new(),
+            vec_slot_types: Vec::new(),
+            const_vecs: Vec::new(),
+            host_calls: Vec::new(),
+            vec_col_cache: HashMap::new(),
+            const_vec_cache: HashMap::new(),
+            extra_used_cols: Vec::new(),
+            extra_checked_slots: Vec::new(),
         }
     }
 
@@ -151,7 +176,7 @@ impl LaneLowerer {
     }
 
     fn push_mask(&mut self, src: Reg, mode: MaskPushMode) -> Option<()> {
-        if self.mask_depth >= MAX_MASK_STACK {
+        if !self.allow_host_calls && self.mask_depth >= MAX_MASK_STACK {
             return None;
         }
         self.emit(LaneInst::PushMask { src, mode });
@@ -374,21 +399,43 @@ impl LaneLowerer {
         let regs = self.reg_types.len();
         let depth = self.mask_depth;
         let recheck_from = self.recheck_from;
-        if let Some(value) = self.lower_output(region, id)
-            && value.data_type == *output
-        {
-            return Some(value.reg);
+        let vec_slots = self.vec_slot_types.len();
+        let const_vecs = self.const_vecs.len();
+        let host_calls = self.host_calls.len();
+        let extra_checked = self.extra_checked_slots.len();
+        let extra_used_cols = self.extra_used_cols.clone();
+        if let Some(value) = self.lower_output(region, id) {
+            if value.data_type == *output {
+                return Some(value.reg);
+            }
+            if self.allow_host_calls
+                && let Some(coerced) = self.coerce_val_or_host(&value, output)
+            {
+                return Some(coerced.reg);
+            }
         }
 
         self.insts.truncate(insts);
         self.mask_depth = depth;
         self.recheck_from = recheck_from;
+        self.vec_slot_types.truncate(vec_slots);
+        self.const_vecs.truncate(const_vecs);
+        self.host_calls.truncate(host_calls);
+        self.extra_checked_slots.truncate(extra_checked);
+        self.extra_used_cols = extra_used_cols;
         if self.reg_types.len() != regs {
             self.reg_types.truncate(regs);
+            if self.reg_vec_slot.len() > regs {
+                self.reg_vec_slot.truncate(regs);
+            }
             self.col_cache.retain(|_, reg| usize::from(reg.0) < regs);
+            self.vec_col_cache
+                .retain(|_, reg| usize::from(reg.0) < regs);
             self.const64_cache
                 .retain(|_, reg| usize::from(reg.0) < regs);
             self.const128_cache
+                .retain(|_, reg| usize::from(reg.0) < regs);
+            self.const_vec_cache
                 .retain(|_, reg| usize::from(reg.0) < regs);
             for value in &mut region.values {
                 if value.as_ref().is_some_and(|v| usize::from(v.reg.0) >= regs) {
@@ -430,10 +477,18 @@ impl LaneLowerer {
         if let Some(bound) = self.env.get(base_idx)? {
             return (bound.data_type == *dt).then(|| bound.clone());
         }
+        if self.projected {
+            if let Some(slot) = self.env_base_utf8.get(base_idx).copied().flatten() {
+                return self.lower_vec_column(slot, dt);
+            }
+            return None;
+        }
         if self.base_schema.fields.get(base_idx)?.data_type != *dt {
             return None;
         }
-        let lane_ty = Self::lane_type_of(dt)?;
+        let Some(lane_ty) = Self::lane_type_of(dt) else {
+            return self.lower_vec_column(base_idx, dt);
+        };
         let col_idx = u16::try_from(base_idx).ok()?;
         let reg = if let Some(&r) = self.col_cache.get(&(col_idx, lane_ty)) {
             r
@@ -513,7 +568,11 @@ impl LaneLowerer {
         original: Option<&Expr>,
     ) -> Option<Reg> {
         let val = self.lower_filter_truth(region, id, original)?;
-        (val.lane_ty == LaneType::Bool).then_some(val.reg)
+        if self.allow_host_calls {
+            self.ensure_bool_reg(val)
+        } else {
+            (val.lane_ty == LaneType::Bool).then_some(val.reg)
+        }
     }
 
     /// CompiledFilter only needs true rows through AND and OR. Scalar
@@ -549,14 +608,23 @@ impl LaneLowerer {
         };
         let lhs = self.lower_filter_truth(region, left, left_expr)?;
         let rhs = if let Some(block) = guard {
-            self.push_mask(lhs.reg, mode)?;
-            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right, None)?;
+            let l_reg = if self.allow_host_calls {
+                self.ensure_bool_reg(lhs.clone())?
+            } else {
+                (lhs.lane_ty == LaneType::Bool).then_some(lhs.reg)?
+            };
+            self.push_mask(l_reg, mode)?;
+            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right, None);
             self.pop_mask();
-            rhs
+            rhs?
         } else {
             self.lower_node(region, right)?
         };
-        self.lower_binary(lhs, op, rhs, &DataType::Boolean)
+        if self.allow_host_calls {
+            self.lower_binary_or_host(lhs, op, rhs, &DataType::Boolean)
+        } else {
+            self.lower_binary(lhs, op, rhs, &DataType::Boolean)
+        }
     }
 
     fn emit_null(&mut self, ty: LaneType) -> Option<Reg> {
@@ -597,7 +665,9 @@ impl LaneLowerer {
         }
         let lowered = match (node.op.as_ref(), node.inputs.as_slice()) {
             (Op::Column(slot), []) => self.lower_column(*slot, dt)?,
-            (Op::Literal(sv), []) => self.lower_literal(sv, dt)?,
+            (Op::Literal(sv), []) => self
+                .lower_literal(sv, dt)
+                .or_else(|| self.lower_vec_literal(sv, dt))?,
             (Op::IsNull(negated), &[input]) => {
                 let v = self.lower_node(region, input)?;
                 let dst = self.alloc_reg(LaneType::Bool)?;
@@ -615,10 +685,7 @@ impl LaneLowerer {
             (Op::Unary(entry), &[input]) => {
                 let v = self.lower_node(region, input)?;
                 match entry.op {
-                    UnaryOp::Not => {
-                        if v.lane_ty != LaneType::Bool {
-                            return None;
-                        }
+                    UnaryOp::Not if v.lane_ty == LaneType::Bool => {
                         let dst = self.alloc_reg(LaneType::Bool)?;
                         self.emit(LaneInst::BoolNot { dst, src: v.reg });
                         LoweredVal {
@@ -627,39 +694,53 @@ impl LaneLowerer {
                             data_type: DataType::Boolean,
                         }
                     }
-                    UnaryOp::Neg => match (&v.data_type, v.lane_ty) {
-                        (DataType::Int64, LaneType::I64) | (DataType::Float64, LaneType::F64) => {
-                            let dst = self.alloc_reg(v.lane_ty)?;
-                            self.emit(LaneInst::Neg64 {
-                                dst,
-                                src: v.reg,
-                                ty: v.lane_ty,
-                                checked: v.lane_ty == LaneType::I64,
-                            });
-                            LoweredVal {
-                                reg: dst,
-                                lane_ty: v.lane_ty,
-                                data_type: dt.clone(),
-                            }
+                    UnaryOp::Neg
+                        if matches!(
+                            (&v.data_type, v.lane_ty),
+                            (DataType::Int64, LaneType::I64) | (DataType::Float64, LaneType::F64)
+                        ) =>
+                    {
+                        let dst = self.alloc_reg(v.lane_ty)?;
+                        self.emit(LaneInst::Neg64 {
+                            dst,
+                            src: v.reg,
+                            ty: v.lane_ty,
+                            checked: v.lane_ty == LaneType::I64,
+                        });
+                        LoweredVal {
+                            reg: dst,
+                            lane_ty: v.lane_ty,
+                            data_type: dt.clone(),
                         }
-                        (DataType::Decimal(..), LaneType::Wide128) => {
-                            let dst = self.alloc_reg(LaneType::Wide128)?;
-                            self.emit(LaneInst::Neg128 { dst, src: v.reg });
-                            LoweredVal {
-                                reg: dst,
-                                lane_ty: LaneType::Wide128,
-                                data_type: dt.clone(),
-                            }
+                    }
+                    UnaryOp::Neg
+                        if matches!(
+                            (&v.data_type, v.lane_ty),
+                            (DataType::Decimal(..), LaneType::Wide128)
+                        ) =>
+                    {
+                        let dst = self.alloc_reg(LaneType::Wide128)?;
+                        self.emit(LaneInst::Neg128 { dst, src: v.reg });
+                        LoweredVal {
+                            reg: dst,
+                            lane_ty: LaneType::Wide128,
+                            data_type: dt.clone(),
                         }
-                        _ => return None,
-                    },
+                    }
+                    _ if self.allow_host_calls => {
+                        self.emit_host_call(HostCallOp::Unary(entry), vec![v], dt)?
+                    }
                     _ => return None,
                 }
             }
             (Op::Binary(entry), &[left, right]) => {
                 let lv = self.lower_node(region, left)?;
                 let rv = self.lower_node(region, right)?;
-                self.lower_binary(lv, entry.op, rv, dt)?
+                if self.allow_host_calls {
+                    self.lower_binary_or_host(lv, entry.op, rv, dt)?
+                } else {
+                    self.lower_binary(lv, entry.op, rv, dt)?
+                }
             }
             (Op::AdjustedDecimalProduct(adjust), &[factor, column]) => {
                 let factor = self.lower_node(region, factor)?;
@@ -670,13 +751,21 @@ impl LaneLowerer {
                 } else {
                     (col, literal)
                 };
-                let adjusted = self.lower_binary(lhs, adjust.inner.op, rhs, &adjust.inner_type)?;
+                let adjusted = if self.allow_host_calls {
+                    self.lower_binary_or_host(lhs, adjust.inner.op, rhs, &adjust.inner_type)?
+                } else {
+                    self.lower_binary(lhs, adjust.inner.op, rhs, &adjust.inner_type)?
+                };
                 let (lhs, rhs) = if adjust.factor_first {
                     (factor, adjusted)
                 } else {
                     (adjusted, factor)
                 };
-                self.lower_binary(lhs, adjust.mul.op, rhs, dt)?
+                if self.allow_host_calls {
+                    self.lower_binary_or_host(lhs, adjust.mul.op, rhs, dt)?
+                } else {
+                    self.lower_binary(lhs, adjust.mul.op, rhs, dt)?
+                }
             }
             (Op::Guard(entry, rhs), &[left]) => {
                 let mode = match entry.op {
@@ -685,34 +774,69 @@ impl LaneLowerer {
                     _ => return None,
                 };
                 let lv = self.lower_node(region, left)?;
-                self.push_mask(lv.reg, mode)?;
-                let rv = self.lower_single(rhs)?;
+                let l_reg = if self.allow_host_calls {
+                    self.ensure_bool_reg(lv.clone())?
+                } else {
+                    (lv.lane_ty == LaneType::Bool).then_some(lv.reg)?
+                };
+                self.push_mask(l_reg, mode)?;
+                let rv = self.lower_single(rhs);
                 self.pop_mask();
-                self.lower_binary(lv, entry.op, rv, dt)?
+                let rv = rv?;
+                if self.allow_host_calls {
+                    self.lower_binary_or_host(lv, entry.op, rv, dt)?
+                } else {
+                    self.lower_binary(lv, entry.op, rv, dt)?
+                }
             }
             (Op::Between { negated }, &[input, low, high]) => {
                 let v = self.lower_node(region, input)?;
                 let lo = self.lower_node(region, low)?;
                 let hi = self.lower_node(region, high)?;
-                let ge = self.lower_cmp_vals(&v, CmpOp::GtEq, &lo)?;
-                let le = self.lower_cmp_vals(&v, CmpOp::LtEq, &hi)?;
-                let both = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::BoolAnd {
-                    dst: both,
-                    lhs: ge.reg,
-                    rhs: le.reg,
-                });
-                let final_reg = if *negated {
-                    let n = self.alloc_reg(LaneType::Bool)?;
-                    self.emit(LaneInst::BoolNot { dst: n, src: both });
-                    n
+                if self.allow_host_calls
+                    && (v.lane_ty == LaneType::Vector
+                        || lo.lane_ty == LaneType::Vector
+                        || hi.lane_ty == LaneType::Vector)
+                {
+                    self.emit_host_call(
+                        HostCallOp::Between { negated: *negated },
+                        vec![v, lo, hi],
+                        dt,
+                    )?
                 } else {
-                    both
-                };
-                LoweredVal {
-                    reg: final_reg,
-                    lane_ty: LaneType::Bool,
-                    data_type: DataType::Boolean,
+                    let ge = if self.allow_host_calls {
+                        self.lower_binary_or_host(
+                            v.clone(),
+                            BinaryOp::GtEq,
+                            lo,
+                            &DataType::Boolean,
+                        )?
+                    } else {
+                        self.lower_cmp_vals(&v, CmpOp::GtEq, &lo)?
+                    };
+                    let le = if self.allow_host_calls {
+                        self.lower_binary_or_host(v, BinaryOp::LtEq, hi, &DataType::Boolean)?
+                    } else {
+                        self.lower_cmp_vals(&v, CmpOp::LtEq, &hi)?
+                    };
+                    let both = self.alloc_reg(LaneType::Bool)?;
+                    self.emit(LaneInst::BoolAnd {
+                        dst: both,
+                        lhs: ge.reg,
+                        rhs: le.reg,
+                    });
+                    let final_reg = if *negated {
+                        let n = self.alloc_reg(LaneType::Bool)?;
+                        self.emit(LaneInst::BoolNot { dst: n, src: both });
+                        n
+                    } else {
+                        both
+                    };
+                    LoweredVal {
+                        reg: final_reg,
+                        lane_ty: LaneType::Bool,
+                        data_type: DataType::Boolean,
+                    }
                 }
             }
             (Op::Cast(try_cast), &[input]) => {
@@ -721,72 +845,41 @@ impl LaneLowerer {
                     DataType::Decimal(p, _) => Some(p),
                     _ => None,
                 };
-                self.lower_cast(&v, dt, *try_cast, from_precision)?
+                match self.lower_cast(&v, dt, *try_cast, from_precision) {
+                    Some(casted) => casted,
+                    None if self.allow_host_calls => {
+                        if v.data_type == DataType::Null {
+                            self.emit_null_typed(dt)?
+                        } else {
+                            self.emit_host_call(
+                                HostCallOp::Cast {
+                                    try_cast: *try_cast,
+                                },
+                                vec![v],
+                                dt,
+                            )?
+                        }
+                    }
+                    None => return None,
+                }
             }
             (
                 Op::Case {
-                    operand: None,
+                    operand,
                     branches: when_then,
                     otherwise: else_expr,
                     simple,
                 },
                 [],
-            ) if !when_then.is_empty() => {
-                if self.mask_depth + when_then.len() + 1 > MAX_MASK_STACK {
-                    return None;
-                }
-                let out_dt = dt;
-                let target_lane = Self::lane_type_of(out_dt)?;
-                let mut branches: Vec<(Reg, Reg)> = Vec::with_capacity(when_then.len());
-                let mut pushed_not_true = 0usize;
-                for (cond_expr, then_expr) in when_then {
-                    // Only the specialized CASE evaluates WHEN as a CompiledFilter.
-                    let [id] = cond_expr.outputs[..] else {
-                        return None;
-                    };
-                    // Searched CASE can retry as a scalar. Conditional aggregate
-                    // arguments can also run WHEN through predicate_mask even
-                    // when general expression evaluation uses a scalar condition.
-                    if !cond_expr.nodes[id].infallible {
-                        self.defer_output();
-                    }
-                    let cond = if simple.is_some() {
-                        self.lower_filter_truth(&mut LaneRegion::new(cond_expr), id, None)?
-                    } else {
-                        self.lower_single(cond_expr)?
-                    };
-                    if cond.lane_ty != LaneType::Bool {
-                        return None;
-                    }
-                    self.push_mask(cond.reg, MaskPushMode::TrueOnly)?;
-                    let then_v = self.lower_single(then_expr)?;
-                    let then_coerced = self.coerce_val(&then_v, out_dt)?;
-                    self.pop_mask();
-                    branches.push((cond.reg, then_coerced.reg));
-
-                    self.push_mask(cond.reg, MaskPushMode::NotTrue)?;
-                    pushed_not_true += 1;
-                }
-                let mut result = match else_expr {
-                    Some(e) => {
-                        let ev = self.lower_single(e)?;
-                        Some(self.coerce_val(&ev, out_dt)?.reg)
-                    }
-                    None => None,
-                };
-                for _ in 0..pushed_not_true {
-                    self.pop_mask();
-                }
-                for (cond, then_val) in branches.into_iter().rev() {
-                    result = Some(self.emit_select(cond, then_val, result, target_lane)?);
-                }
-                LoweredVal {
-                    reg: result?,
-                    lane_ty: target_lane,
-                    data_type: out_dt.clone(),
-                }
-            }
-            _ => return None,
+            ) if self.allow_host_calls || (operand.is_none() && !when_then.is_empty()) => self
+                .lower_case_general(
+                    operand.as_ref(),
+                    when_then,
+                    else_expr.as_ref(),
+                    simple.is_some(),
+                    dt,
+                )?,
+            _ => self.lower_node_host_fallback(region, id)?,
         };
 
         if lowered.data_type != *dt {
@@ -1160,8 +1253,7 @@ impl LaneLowerer {
         op: CmpOp,
         rv: &LoweredVal,
     ) -> Option<LoweredVal> {
-        let dst = self.alloc_reg(LaneType::Bool)?;
-        match (&lv.data_type, &rv.data_type) {
+        let dst = match (&lv.data_type, &rv.data_type) {
             (DataType::Decimal(p1, s1), DataType::Decimal(p2, s2)) => {
                 let target_scale = (*s1).max(*s2);
                 let req_p1 = i16::from(*p1) + i16::from(target_scale) - i16::from(*s1);
@@ -1171,38 +1263,46 @@ impl LaneLowerer {
                 }
                 let lc = self.coerce_val(lv, &DataType::Decimal(38, target_scale))?;
                 let rc = self.coerce_val(rv, &DataType::Decimal(38, target_scale))?;
+                let dst = self.alloc_reg(LaneType::Bool)?;
                 self.emit(LaneInst::Cmp128 {
                     dst,
                     op,
                     lhs: lc.reg,
                     rhs: rc.reg,
                 });
+                dst
             }
             (DataType::Decimal(_, s), other) if other.is_integer() => {
                 if *s < 0 || *s > 18 {
                     return None;
                 }
                 let rc = self.coerce_val(rv, &DataType::Decimal(38, *s))?;
+                let dst = self.alloc_reg(LaneType::Bool)?;
                 self.emit(LaneInst::Cmp128 {
                     dst,
                     op,
                     lhs: lv.reg,
                     rhs: rc.reg,
                 });
+                dst
             }
             (other, DataType::Decimal(_, s)) if other.is_integer() => {
                 if *s < 0 || *s > 18 {
                     return None;
                 }
                 let lc = self.coerce_val(lv, &DataType::Decimal(38, *s))?;
+                let dst = self.alloc_reg(LaneType::Bool)?;
                 self.emit(LaneInst::Cmp128 {
                     dst,
                     op,
                     lhs: lc.reg,
                     rhs: rv.reg,
                 });
+                dst
             }
-            _ if lv.lane_ty == rv.lane_ty && lv.lane_ty != LaneType::Wide128 => {
+            _ if lv.lane_ty == rv.lane_ty
+                && !matches!(lv.lane_ty, LaneType::Wide128 | LaneType::Vector) =>
+            {
                 // Only compare compatible types (same lane type and both
                 // dates/timestamps/numbers/bool).
                 let compatible = lv.data_type == rv.data_type
@@ -1212,6 +1312,7 @@ impl LaneLowerer {
                 if !compatible {
                     return None;
                 }
+                let dst = self.alloc_reg(LaneType::Bool)?;
                 self.emit(LaneInst::Cmp64 {
                     dst,
                     op,
@@ -1219,9 +1320,10 @@ impl LaneLowerer {
                     rhs: rv.reg,
                     ty: lv.lane_ty,
                 });
+                dst
             }
             _ => return None,
-        }
+        };
         Some(LoweredVal {
             reg: dst,
             lane_ty: LaneType::Bool,
@@ -1243,12 +1345,19 @@ impl LaneLowerer {
         })
     }
 
+    fn loaded_vec_columns(&self) -> impl Iterator<Item = usize> {
+        self.insts.iter().filter_map(|inst| match inst {
+            LaneInst::LoadVecCol { col_idx, .. } => Some(usize::from(*col_idx)),
+            _ => None,
+        })
+    }
+
     /// Inspect the filter prefix before projection loads can add more columns.
     pub(in crate::primitives) fn simple_filter_column(&self) -> Option<usize> {
         if self.insts.len() > 5 {
             return None;
         }
-        let mut cols = self.loaded_columns();
+        let mut cols = self.loaded_columns().chain(self.loaded_vec_columns());
         let first = cols.next()?;
         cols.all(|col| col == first).then_some(first)
     }
@@ -1266,15 +1375,41 @@ impl LaneLowerer {
         for col in self.loaded_columns() {
             used_cols[col] = true;
         }
+        for (i, &used) in self.extra_used_cols.iter().enumerate() {
+            if used && i < used_cols.len() {
+                used_cols[i] = true;
+            }
+        }
+        let mut loaded_vec_cols: Vec<usize> = self.loaded_vec_columns().collect();
+        loaded_vec_cols.sort_unstable();
+        loaded_vec_cols.dedup();
+
         let mut checked_slots: Vec<_> = used_cols
             .iter()
             .enumerate()
             .filter_map(|(i, &used)| used.then_some(i))
             .collect();
+        if !loaded_vec_cols.is_empty() {
+            checked_slots.extend_from_slice(&loaded_vec_cols);
+        }
+        if !self.extra_checked_slots.is_empty() {
+            checked_slots.extend_from_slice(&self.extra_checked_slots);
+        }
         if !projection_inputs.is_empty() {
             checked_slots.extend_from_slice(projection_inputs);
-            checked_slots.sort_unstable();
-            checked_slots.dedup();
+        }
+        checked_slots.sort_unstable();
+        checked_slots.dedup();
+
+        let has_host_ops = !self.vec_slot_types.is_empty()
+            || !self.host_calls.is_empty()
+            || !self.const_vecs.is_empty()
+            || !loaded_vec_cols.is_empty();
+        let mut reg_vec_slot = self.reg_vec_slot;
+        if !self.vec_slot_types.is_empty() {
+            reg_vec_slot.resize(self.reg_types.len(), u16::MAX);
+        } else {
+            reg_vec_slot.clear();
         }
         LaneProgram {
             input_schema: self.base_schema,
@@ -1285,6 +1420,12 @@ impl LaneLowerer {
             reg_types: self.reg_types,
             used_cols,
             intermediate_filters: self.intermediate_filters,
+            reg_vec_slot,
+            vec_slot_types: self.vec_slot_types,
+            const_vecs: self.const_vecs,
+            host_calls: self.host_calls,
+            loaded_vec_cols,
+            has_host_ops,
         }
     }
 }

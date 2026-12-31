@@ -886,6 +886,213 @@ pub mod primitives {
                 crate::pool::active_driver_host(),
             )
         }
+
+        /// Lowers `expr` through `LaneLowerer::with_host_calls()` (asserting 100% lowering with
+        /// zero fallback) and evaluates it directly via `LaneProjectEval` / `LaneProgram`.
+        pub fn eval_lane_expr_host(
+            expr: &goose_ir::Expr,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
+            let compiled =
+                crate::expr_compile::ExprCompiler::compile_one(expr, &batch.schema, None)?;
+            let out_dt = compiled.output_types()[0].clone();
+            let mut lowerer = LaneLowerer::new(&batch.schema).with_host_calls();
+            let lowered = lowerer
+                .lower_checked(&batch.schema, None, &compiled)
+                .expect("LaneLowerer::with_host_calls must cover every bound expression");
+            let program = lowerer.finish();
+
+            let n = batch.num_rows;
+            if n == 0 {
+                return Ok(goose_vector::Vector::new_null(out_dt, 0));
+            }
+            let view = crate::primitives::span::HostBatchView::with_selection(
+                batch,
+                Some(&program.used_cols),
+                batch.selection.as_ref(),
+            )
+            .expect("HostBatchView covers span columns");
+            let mut mat = crate::primitives::lane_ir::operators::LaneMaterializer::try_with_capacity_for_test(&out_dt, n)?;
+            if view.sel_slice().is_some() {
+                mat.pad_sparse_init_for_test(n);
+            }
+            let mut regs = TileRegisterFile::for_program(&program);
+            let mut vecs = TileVecFile::for_program(&program);
+            let offsets = std::array::from_fn::<_, TILE_LANES, _>(|i| i as u8);
+            if let Some(sel_indices) = view.sel_slice() {
+                let active_n = sel_indices.len();
+                let mut base = 0usize;
+                while base < active_n {
+                    let tile_len = (active_n - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    let mut host = TileHostEnv {
+                        batch,
+                        vecs: &mut vecs,
+                    };
+                    // SAFETY: `view` borrows live spans and selection indices for `0..active_n`.
+                    let out = unsafe {
+                        eval_tile_masked_with_host(
+                            &program,
+                            view.cols_slice(),
+                            &mut [],
+                            TileSlice {
+                                sel: Some(sel_indices),
+                                base_idx: base,
+                                tile_len,
+                                active_mask: full_mask,
+                            },
+                            &mut regs,
+                            Some(&mut host),
+                        )
+                    };
+                    if out.error_mask != 0 {
+                        let err = out
+                            .sql_error_with_host(&program, &regs, Some(&mut vecs))
+                            .unwrap_or_else(|| exn::Exn::new(out.error_kind.into_exec_error()));
+                        vecs.clear_tile();
+                        return Err(err);
+                    }
+                    let tile_view = crate::primitives::lane_ir::operators::TileRegView {
+                        program: &program,
+                        regs: &regs,
+                        vecs: Some(&vecs),
+                    };
+                    mat.write_sparse_tile_for_test(
+                        sel_indices,
+                        base,
+                        tile_len,
+                        full_mask,
+                        tile_view,
+                        lowered.reg,
+                    )?;
+                    vecs.clear_tile();
+                    base += tile_len;
+                }
+            } else {
+                let mut base = 0usize;
+                while base < n {
+                    let tile_len = (n - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    let mut host = TileHostEnv {
+                        batch,
+                        vecs: &mut vecs,
+                    };
+                    // SAFETY: `view` borrows live dense spans for `0..n`.
+                    let out = unsafe {
+                        eval_tile_masked_with_host(
+                            &program,
+                            view.cols_slice(),
+                            &mut [],
+                            TileSlice {
+                                sel: None,
+                                base_idx: base,
+                                tile_len,
+                                active_mask: full_mask,
+                            },
+                            &mut regs,
+                            Some(&mut host),
+                        )
+                    };
+                    if out.error_mask != 0 {
+                        let err = out
+                            .sql_error_with_host(&program, &regs, Some(&mut vecs))
+                            .unwrap_or_else(|| exn::Exn::new(out.error_kind.into_exec_error()));
+                        vecs.clear_tile();
+                        return Err(err);
+                    }
+                    let lanes = (tile_len < TILE_LANES).then_some(&offsets[..tile_len]);
+                    let tile_view = crate::primitives::lane_ir::operators::TileRegView {
+                        program: &program,
+                        regs: &regs,
+                        vecs: Some(&vecs),
+                    };
+                    mat.append_tile(base, full_mask, lanes, tile_view, lowered.reg)?;
+                    vecs.clear_tile();
+                    base += tile_len;
+                }
+            }
+            mat.into_vector_for_test(n)
+        }
+
+        /// Lowers `predicate` through `LaneFilterEval::try_compile` and evaluates it directly via
+        /// `LaneProgram` (asserting 100% lowering coverage).
+        pub fn eval_lane_filter_host(
+            predicate: &goose_ir::Expr,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
+            let mut lowerer = LaneLowerer::new(&batch.schema).with_host_calls();
+            lowerer
+                .lower_filter(predicate, &batch.schema)
+                .expect("LaneLowerer::with_host_calls must cover every bound filter");
+            let program = lowerer.finish();
+
+            let n = batch.num_rows;
+            if n == 0
+                || batch
+                    .selection
+                    .as_ref()
+                    .is_some_and(goose_vector::SelectivityVector::is_empty_selection)
+            {
+                return Ok(goose_vector::SelectivityVector::empty(n));
+            }
+            let view = crate::primitives::span::HostBatchView::with_selection(
+                batch,
+                Some(&program.used_cols),
+                batch.selection.as_ref(),
+            )
+            .expect("HostBatchView covers span columns");
+            let mut regs = TileRegisterFile::for_program(&program);
+            let mut vecs = TileVecFile::for_program(&program);
+            let mut kept = Vec::new();
+            let sel = view.sel_slice();
+            let total = view.active_len() as usize;
+            let mut base = 0usize;
+            while base < total {
+                let tile_len = (total - base).min(TILE_LANES);
+                let full_mask = tile_mask_for_len(tile_len);
+                let mut host = TileHostEnv {
+                    batch,
+                    vecs: &mut vecs,
+                };
+                // SAFETY: `view` borrows live spans and selection indices for `0..total`.
+                let out = unsafe {
+                    eval_tile_masked_with_host(
+                        &program,
+                        view.cols_slice(),
+                        &mut [],
+                        TileSlice {
+                            sel,
+                            base_idx: base,
+                            tile_len,
+                            active_mask: full_mask,
+                        },
+                        &mut regs,
+                        Some(&mut host),
+                    )
+                };
+                if out.error_mask != 0 {
+                    let err = out
+                        .sql_error_with_host(&program, &regs, Some(&mut vecs))
+                        .unwrap_or_else(|| exn::Exn::new(out.error_kind.into_exec_error()));
+                    vecs.clear_tile();
+                    return Err(err);
+                }
+                let mut m = out.active_mask;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    let row = match sel {
+                        Some(indices) => indices[base + lane],
+                        None => (base + lane) as u32,
+                    };
+                    kept.push(row);
+                    m &= m - 1;
+                }
+                vecs.clear_tile();
+                base += tile_len;
+            }
+            goose_vector::SelectivityVector::try_from_sorted_u32_indices(n, &kept, |_| Ok(()))
+                .map_err(crate::ExecError::from_vector)
+        }
     }
     pub mod open_addr {
         pub use crate::primitives::open_addr::*;

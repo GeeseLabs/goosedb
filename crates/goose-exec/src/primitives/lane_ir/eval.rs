@@ -59,6 +59,12 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileOutcome;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::host_call::TileHostEnv;
+use crate::primitives::lane_ir::host_call::eval_call_vector_fn;
+use crate::primitives::lane_ir::host_call::eval_const_null_vec;
+use crate::primitives::lane_ir::host_call::eval_const_vec;
+use crate::primitives::lane_ir::host_call::eval_load_vec_col;
+use crate::primitives::lane_ir::host_call::eval_select_vec;
 use crate::primitives::lane_ir::load::load_col_tile;
 use crate::primitives::lane_ir::load::load_str_pack64_tile;
 #[cfg(feature = "test-utils")]
@@ -71,12 +77,12 @@ pub(crate) struct TileStepCtx<'a> {
     pub(crate) regs: &'a mut TileRegisterFile,
     pub(crate) tile_len: usize,
     pub(crate) active_mask: u64,
-    errors: TileErrors,
+    pub(crate) errors: TileErrors,
 }
 
 #[derive(Default)]
-pub(super) struct TileErrors {
-    mask: u64,
+pub(crate) struct TileErrors {
+    pub(crate) mask: u64,
     kind: KernelErrorKind,
     fault_witness: Option<(Reg, u8)>,
 }
@@ -95,7 +101,7 @@ impl TileErrors {
     }
 
     #[inline(always)]
-    pub(super) fn record_mask(
+    pub(crate) fn record_mask(
         &mut self,
         bits: u64,
         kind: KernelErrorKind,
@@ -202,6 +208,25 @@ pub(crate) unsafe fn eval_tile_masked(
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
 ) -> TileOutcome {
+    // SAFETY: Caller satisfies `eval_tile_masked_with_host` preconditions.
+    unsafe { eval_tile_masked_with_host(program, cols, outs, slice, regs, None) }
+}
+
+/// Evaluates `program` over one 64-lane tile with an explicit initial `active_mask` and optional
+/// [`TileHostEnv`] for host vector instructions (`LoadVecCol`, `ConstVec`, `CallVectorFn`).
+///
+/// # Safety
+/// All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs`
+/// must be valid for the row indices in `slice.base_idx..slice.base_idx+slice.tile_len`.
+#[inline]
+pub(crate) unsafe fn eval_tile_masked_with_host(
+    program: &LaneProgram,
+    cols: &[ColumnSpan],
+    outs: &mut [MutColumnSpan],
+    slice: TileSlice<'_>,
+    regs: &mut TileRegisterFile,
+    mut host: Option<&mut TileHostEnv<'_>>,
+) -> TileOutcome {
     debug_assert!(slice.tile_len <= TILE_LANES);
     let sel = slice.sel;
     let base_idx = slice.base_idx;
@@ -210,6 +235,7 @@ pub(crate) unsafe fn eval_tile_masked(
     #[cfg(not(feature = "test-utils"))]
     let _ = outs;
     let mut mask_stack = [0u64; MAX_MASK_STACK];
+    let mut overflow_stack: Vec<u64> = Vec::new();
     let mut mask_sp = 0usize;
 
     if tile_len == 0 || active_mask == 0 {
@@ -293,10 +319,17 @@ pub(crate) unsafe fn eval_tile_masked(
                 ctx.regs.hi[d].fill(value.hi);
                 ctx.regs.valid[d] = tile_mask_for_len(ctx.tile_len);
             }
-            LaneInst::ConstNull { dst, .. } => {
-                let d = dst.0 as usize;
-                ctx.regs.lo[d][0] = 0;
-                ctx.regs.valid[d] = 0;
+            LaneInst::ConstNull { dst, ty } => {
+                if ty == LaneType::Vector {
+                    let env = host
+                        .as_deref_mut()
+                        .expect("LaneProgram with vector registers requires TileHostEnv");
+                    eval_const_null_vec(program, &mut ctx, env, dst);
+                } else {
+                    let d = dst.0 as usize;
+                    ctx.regs.lo[d][0] = 0;
+                    ctx.regs.valid[d] = 0;
+                }
             }
             LaneInst::Add64 {
                 dst,
@@ -400,7 +433,18 @@ pub(crate) unsafe fn eval_tile_masked(
                 then_val,
                 else_val,
                 ty,
-            } => eval_select(&mut ctx, dst, cond, then_val, else_val, ty),
+            } => {
+                if ty == LaneType::Vector {
+                    let env = host
+                        .as_deref_mut()
+                        .expect("LaneProgram with vector Select requires TileHostEnv");
+                    if eval_select_vec(program, &mut ctx, env, dst, cond, then_val, else_val) {
+                        break;
+                    }
+                } else {
+                    eval_select(&mut ctx, dst, cond, then_val, else_val, ty);
+                }
+            }
             LaneInst::IsNull { dst, src, negated } => eval_is_null(&mut ctx, dst, src, negated),
             LaneInst::Cast64 {
                 dst,
@@ -460,8 +504,11 @@ pub(crate) unsafe fn eval_tile_masked(
                 }
             }
             LaneInst::PushMask { src, mode } => {
-                assert!(mask_sp < MAX_MASK_STACK, "LaneProgram mask stack overflow");
-                mask_stack[mask_sp] = ctx.active_mask;
+                if mask_sp < MAX_MASK_STACK {
+                    mask_stack[mask_sp] = ctx.active_mask;
+                } else {
+                    overflow_stack.push(ctx.active_mask);
+                }
                 mask_sp += 1;
                 let s = src.0 as usize;
                 let sv = ctx.regs.valid[s];
@@ -470,12 +517,70 @@ pub(crate) unsafe fn eval_tile_masked(
                     MaskPushMode::TrueOnly => sv & sb,
                     MaskPushMode::NotTrue => !(sv & sb),
                     MaskPushMode::NotFalse => !(sv & !sb),
+                    MaskPushMode::IsNull => !sv,
+                };
+            }
+            LaneInst::SaveMask => {
+                if mask_sp < MAX_MASK_STACK {
+                    mask_stack[mask_sp] = ctx.active_mask;
+                } else {
+                    overflow_stack.push(ctx.active_mask);
+                }
+                mask_sp += 1;
+            }
+            LaneInst::NarrowMask { src, mode } => {
+                let s = src.0 as usize;
+                let sv = ctx.regs.valid[s];
+                let sb = ctx.regs.lo[s][0];
+                ctx.active_mask &= match mode {
+                    MaskPushMode::TrueOnly => sv & sb,
+                    MaskPushMode::NotTrue => !(sv & sb),
+                    MaskPushMode::NotFalse => !(sv & !sb),
+                    MaskPushMode::IsNull => !sv,
                 };
             }
             LaneInst::PopMask => {
                 assert!(mask_sp > 0, "LaneProgram mask stack underflow");
                 mask_sp -= 1;
-                ctx.active_mask = mask_stack[mask_sp];
+                ctx.active_mask = if mask_sp < MAX_MASK_STACK {
+                    mask_stack[mask_sp]
+                } else {
+                    overflow_stack
+                        .pop()
+                        .expect("LaneProgram overflow mask stack underflow")
+                };
+            }
+            LaneInst::LoadVecCol { dst, col_idx } => {
+                let env = host
+                    .as_deref_mut()
+                    .expect("LaneProgram with LoadVecCol requires TileHostEnv");
+                let cur_slice = TileSlice {
+                    sel,
+                    base_idx,
+                    tile_len: ctx.tile_len,
+                    active_mask: ctx.active_mask,
+                };
+                eval_load_vec_col(program, &mut ctx, env, dst, col_idx, cur_slice);
+            }
+            LaneInst::ConstVec { dst, const_idx } => {
+                let env = host
+                    .as_deref_mut()
+                    .expect("LaneProgram with ConstVec requires TileHostEnv");
+                eval_const_vec(program, &mut ctx, env, dst, const_idx);
+            }
+            LaneInst::CallVectorFn { dst, call_idx } => {
+                let env = host
+                    .as_deref_mut()
+                    .expect("LaneProgram with CallVectorFn requires TileHostEnv");
+                let cur_slice = TileSlice {
+                    sel,
+                    base_idx,
+                    tile_len: ctx.tile_len,
+                    active_mask: ctx.active_mask,
+                };
+                if eval_call_vector_fn(program, &mut ctx, env, cols, cur_slice, dst, call_idx) {
+                    break;
+                }
             }
         }
     }

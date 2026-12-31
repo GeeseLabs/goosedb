@@ -42,11 +42,15 @@ use crate::primitives::compact::decode_mask_lanes;
 use crate::primitives::lane_ir::FilterCounts;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileHostEnv;
 use crate::primitives::lane_ir::TileSlice;
-use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::TileVecFile;
+use crate::primitives::lane_ir::eval_tile_masked_with_host;
 use crate::primitives::lane_ir::operators::KeptIndicesBuf;
 use crate::primitives::lane_ir::operators::LaneMaterializer;
 use crate::primitives::lane_ir::operators::LaneProjection;
+use crate::primitives::lane_ir::operators::TileEvalRelease;
+use crate::primitives::lane_ir::operators::TileRegView;
 use crate::primitives::lane_ir::operators::lane_output_est_bytes;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
@@ -86,7 +90,7 @@ impl FusedFilterProjectOp {
             return Err(Box::new((filters, project, project_name)));
         }
 
-        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema));
+        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls();
         for (filter_op, _) in &filters {
             if filter_op
                 .compiled_program(&input_schema)
@@ -263,6 +267,8 @@ impl FusedFilterProjectOp {
         };
         let mut kept_rows = 0usize;
         let num_regs = program.num_regs();
+        let has_host = program.has_host_ops();
+        let mut vecs = has_host.then(|| TileVecFile::for_program(program));
 
         let result = with_lane_regs(num_regs, |regs| {
             let mut lane_buf = [0u8; TILE_LANES];
@@ -276,10 +282,19 @@ impl FusedFilterProjectOp {
                 if init_mask == 0 {
                     continue;
                 }
+                let tile_mark = if has_host {
+                    goose_vector::eval_memory::held_bytes()
+                } else {
+                    0
+                };
+                let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                    batch: &batch,
+                    vecs: v,
+                });
                 // SAFETY: The view borrows the input and its selection for this loop.
                 // The tile stays within either the selected indices or the dense row range.
                 let out = unsafe {
-                    eval_tile_masked(
+                    eval_tile_masked_with_host(
                         program,
                         view.cols_slice(),
                         &mut [],
@@ -290,14 +305,27 @@ impl FusedFilterProjectOp {
                             active_mask: init_mask,
                         },
                         regs,
+                        host_env.as_mut(),
                     )
                 };
+                let _tile_release = TileEvalRelease(if has_host {
+                    goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                } else {
+                    0
+                });
                 if out.error_mask != 0 {
-                    return Err(out.sql_error(program, regs));
+                    let err = out.sql_error_with_host(program, regs, vecs.as_mut());
+                    if let Some(v) = vecs.as_mut() {
+                        v.clear_tile();
+                    }
+                    return Err(err);
                 }
                 counts.record(regs, init_mask);
                 let mask = out.active_mask;
                 if mask == 0 {
+                    if let Some(v) = vecs.as_mut() {
+                        v.clear_tile();
+                    }
                     continue;
                 }
                 if lane_outputs.is_empty() && sel.is_none() {
@@ -306,6 +334,9 @@ impl FusedFilterProjectOp {
                     } else {
                         mask.count_ones() as usize
                     };
+                    if let Some(v) = vecs.as_mut() {
+                        v.clear_tile();
+                    }
                     continue;
                 }
                 let full = mask == u64::MAX;
@@ -316,14 +347,41 @@ impl FusedFilterProjectOp {
                 };
                 let lanes = (!full).then_some(&lane_buf[..cnt]);
                 if !lane_outputs.is_empty() {
-                    let bufs = mats.get_or_insert_with(|| {
-                        // Allocate once, on the first surviving tile. Growing geometrically
-                        // could exceed the reservation while both buffers are live.
-                        let remaining = rows - base - tile_len;
-                        self.projection.materializers(max_kept.min(cnt + remaining))
-                    });
+                    let bufs = match mats.as_mut() {
+                        Some(b) => b,
+                        None => {
+                            // Allocate once, on the first surviving tile. Growing geometrically
+                            // could exceed the reservation while both buffers are live.
+                            let remaining = rows - base - tile_len;
+                            let built = match self
+                                .projection
+                                .try_materializers(max_kept.min(cnt + remaining))
+                            {
+                                Ok(b) => b,
+                                Err(err) => {
+                                    if let Some(v) = vecs.as_mut() {
+                                        v.clear_tile();
+                                    }
+                                    return Err(Some(err));
+                                }
+                            };
+                            mats.insert(built)
+                        }
+                    };
+                    let tile_view = TileRegView {
+                        program,
+                        regs,
+                        vecs: vecs.as_ref(),
+                    };
                     for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
-                        mat.append_tile(kept_rows, mask, lanes, regs, spec.reg.0 as usize);
+                        if let Err(err) =
+                            mat.append_tile(kept_rows, mask, lanes, tile_view, spec.reg)
+                        {
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(Some(err));
+                        }
                     }
                 }
                 if let Some(kb) = kept_buf.as_mut() {
@@ -346,6 +404,9 @@ impl FusedFilterProjectOp {
                             }
                         }
                     }
+                }
+                if let Some(v) = vecs.as_mut() {
+                    v.clear_tile();
                 }
                 kept_rows += cnt;
             }

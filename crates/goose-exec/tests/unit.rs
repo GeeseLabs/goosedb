@@ -18,6 +18,7 @@ mod unit {
     mod expr_eval;
     mod flow;
     mod key_pack;
+    mod lane_ir_host_calls;
     mod memory_pool;
     mod metrics;
     mod morsel;

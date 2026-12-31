@@ -42,14 +42,36 @@ use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileHostEnv;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
-use crate::primitives::lane_ir::eval_tile;
-use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::TileVecFile;
+use crate::primitives::lane_ir::eval_tile_masked_with_host;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::tile_mask_for_len;
+use crate::primitives::lane_ir::vec_materializer::VecMaterializer;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
+
+/// Read-only view of the evaluated tile register files for materialization.
+#[derive(Clone, Copy)]
+pub(crate) struct TileRegView<'a> {
+    pub(crate) program: &'a LaneProgram,
+    pub(crate) regs: &'a TileRegisterFile,
+    pub(crate) vecs: Option<&'a TileVecFile>,
+}
+
+/// Releases transient `eval_memory` bytes allocated by host vector callouts during one 64-lane
+/// tile after outputs have been appended into batch materializers.
+pub(crate) struct TileEvalRelease(pub(crate) usize);
+
+impl Drop for TileEvalRelease {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            goose_vector::eval_memory::release_eval_bytes(self.0);
+        }
+    }
+}
 
 const MAX_REUSED_INDICES_CAP: usize = 65_536;
 
@@ -159,6 +181,10 @@ fn supports_lane_materialization(dt: &DataType) -> bool {
             | DataType::Date32
             | DataType::TimestampMicros
             | DataType::Decimal(1..=38, _)
+            | DataType::Utf8
+            | DataType::Binary
+            | DataType::Variant
+            | DataType::Null
     )
 }
 
@@ -172,6 +198,10 @@ pub(crate) struct LaneOutSpec {
 pub(crate) fn lane_output_est_bytes(specs: &[LaneOutSpec], max_rows: usize) -> usize {
     let bitmap = FlatVector::values_buffer_bytes(&DataType::Boolean, max_rows);
     specs.iter().fold(0usize, |total, spec| {
+        if LaneLowerer::lane_type_of(&spec.data_type).is_none() {
+            // Non-fixed outputs (`VecMaterializer`) self-meter into `eval_memory`.
+            return total;
+        }
         total
             .saturating_add(FlatVector::values_buffer_bytes(&spec.data_type, max_rows))
             .saturating_add(bitmap)
@@ -245,6 +275,7 @@ enum LaneOutBuf {
         precision: u8,
         scale: i8,
     },
+    Vec(VecMaterializer),
 }
 
 /// Unified typed output buffer supporting dense full-batch projection, sparse scatter projection,
@@ -257,6 +288,15 @@ pub(crate) struct LaneMaterializer {
 }
 
 impl LaneMaterializer {
+    /// Pre-size fixed-width output buffers before sparse random-index writes.
+    /// `VecMaterializer` appends strictly-ascending sparse indices on demand.
+    fn pad_sparse_init(&mut self, rows: usize) {
+        if matches!(self.buf, LaneOutBuf::Vec(_)) {
+            return;
+        }
+        self.pad_to(rows);
+    }
+
     /// Initialize holes in an output that preserves the input row positions.
     /// Dense and filtered projections append their results directly instead.
     fn pad_to(&mut self, rows: usize) {
@@ -273,10 +313,11 @@ impl LaneMaterializer {
             LaneOutBuf::Float32(v) => v.resize(rows, 0.0),
             LaneOutBuf::Float64(v) => v.resize(rows, 0.0),
             LaneOutBuf::Decimal128 { values, .. } => values.resize(rows, 0),
+            LaneOutBuf::Vec(v) => v.pad_to(rows),
         }
     }
 
-    fn with_capacity(dt: &DataType, cap: usize) -> Self {
+    fn try_with_capacity(dt: &DataType, cap: usize) -> exn::Result<Self, ExecError> {
         let max_words = cap.div_ceil(TILE_LANES);
         let buf = match *dt {
             DataType::Boolean => LaneOutBuf::Boolean(MutableBuffer::<u64>::zeroed(max_words)),
@@ -299,13 +340,16 @@ impl LaneMaterializer {
                 precision,
                 scale,
             },
+            DataType::Utf8 | DataType::Binary | DataType::Variant | DataType::Null => {
+                LaneOutBuf::Vec(VecMaterializer::try_with_capacity(dt, cap)?)
+            }
             _ => unreachable!("checked by supports_lane_materialization"),
         };
-        Self {
+        Ok(Self {
             buf,
             valid: None,
             max_words,
-        }
+        })
     }
 
     /// Append the indicated lanes (all 64 for `None`). The mask controls validity.
@@ -316,9 +360,14 @@ impl LaneMaterializer {
         out_pos: usize,
         mask: u64,
         lanes: Option<&[u8]>,
-        regs: &TileRegisterFile,
-        reg: usize,
-    ) {
+        tile: TileRegView<'_>,
+        reg: Reg,
+    ) -> exn::Result<(), ExecError> {
+        if let LaneOutBuf::Vec(v) = &mut self.buf {
+            return v.append_tile(out_pos, mask, lanes, tile, reg);
+        }
+        let reg = reg.0 as usize;
+        let regs = tile.regs;
         let src_lo = &regs.lo[reg];
         let src_hi = &regs.hi[reg];
         let vmask = regs.valid[reg] & mask;
@@ -429,7 +478,9 @@ impl LaneMaterializer {
                     .to_i128()
                 }),
             },
+            LaneOutBuf::Vec(_) => unreachable!("handled above"),
         }
+        Ok(())
     }
 
     #[inline]
@@ -439,9 +490,14 @@ impl LaneMaterializer {
         base: usize,
         tile_len: usize,
         full_mask: u64,
-        regs: &TileRegisterFile,
-        reg: usize,
-    ) {
+        tile: TileRegView<'_>,
+        reg: Reg,
+    ) -> exn::Result<(), ExecError> {
+        if let LaneOutBuf::Vec(v) = &mut self.buf {
+            return v.write_sparse_tile(&sel_indices[base..base + tile_len], full_mask, tile, reg);
+        }
+        let reg = reg.0 as usize;
+        let regs = tile.regs;
         let src_lo = &regs.lo[reg];
         let src_hi = &regs.hi[reg];
         let masked_valid = regs.valid[reg] & full_mask;
@@ -545,10 +601,46 @@ impl LaneMaterializer {
                     .to_i128();
                 }
             }
+            LaneOutBuf::Vec(_) => unreachable!("handled above"),
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn try_with_capacity_for_test(
+        dt: &DataType,
+        cap: usize,
+    ) -> exn::Result<Self, ExecError> {
+        Self::try_with_capacity(dt, cap)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn pad_sparse_init_for_test(&mut self, rows: usize) {
+        self.pad_sparse_init(rows);
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn write_sparse_tile_for_test(
+        &mut self,
+        sel_indices: &[u32],
+        base: usize,
+        tile_len: usize,
+        full_mask: u64,
+        tile: TileRegView<'_>,
+        reg: Reg,
+    ) -> exn::Result<(), ExecError> {
+        self.write_sparse_tile(sel_indices, base, tile_len, full_mask, tile, reg)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn into_vector_for_test(self, len: usize) -> exn::Result<Vector, ExecError> {
+        self.into_vector(len)
     }
 
     fn into_vector(self, len: usize) -> exn::Result<Vector, ExecError> {
+        if let LaneOutBuf::Vec(v) = self.buf {
+            return v.into_vector(len);
+        }
         let words_needed = len.div_ceil(64);
         let nulls = if let Some(mut valid) = self.valid {
             valid.resize(words_needed, 0);
@@ -622,6 +714,7 @@ impl LaneMaterializer {
                 scale,
                 nulls,
             },
+            LaneOutBuf::Vec(_) => unreachable!("handled above"),
         };
         Ok(Vector::Flat(flat))
     }
@@ -641,7 +734,7 @@ impl LaneFilterEval {
         predicate: &CompiledProgram,
         input_schema: Arc<Schema>,
     ) -> Option<Self> {
-        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema));
+        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls();
         lowerer.lower_bound_filter(predicate, &input_schema)?;
         let simple_single_col = lowerer.simple_filter_column();
         let program = lowerer.finish();
@@ -689,6 +782,9 @@ impl LaneFilterEval {
             active.filter(|_| dense_active_bm.is_none()),
         )?;
 
+        let has_host = self.program.has_host_ops();
+        let mut vecs = has_host.then(|| TileVecFile::for_program(&self.program));
+
         if let Some(sel_indices) = view.sel_slice() {
             let active_n = sel_indices.len();
             let mut scratch = EvalScratchGuard::default();
@@ -701,21 +797,40 @@ impl LaneFilterEval {
                     let mut base = 0usize;
                     while base < active_n {
                         let tile_len = (active_n - base).min(TILE_LANES);
+                        let tile_mark = if has_host {
+                            goose_vector::eval_memory::held_bytes()
+                        } else {
+                            0
+                        };
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
                         // SAFETY: `view` borrows live column and selection slices for
                         // `0..active_n`.
                         let out = unsafe {
-                            eval_tile(
+                            eval_tile_masked_with_host(
                                 &self.program,
                                 view.cols_slice(),
                                 &mut [],
-                                Some(sel_indices),
-                                base,
-                                tile_len,
+                                TileSlice {
+                                    sel: Some(sel_indices),
+                                    base_idx: base,
+                                    tile_len,
+                                    active_mask: tile_mask_for_len(tile_len),
+                                },
                                 regs,
+                                host_env.as_mut(),
                             )
                         };
+                        let _tile_release = TileEvalRelease(if has_host {
+                            goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                        } else {
+                            0
+                        });
                         if out.error_mask != 0 {
-                            return Err(out.sql_error(&self.program, regs));
+                            let err = out.sql_error_with_host(&self.program, regs, vecs.as_mut());
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(err);
                         }
                         let mask = out.active_mask;
                         if mask == u64::MAX && tile_len == TILE_LANES {
@@ -730,6 +845,9 @@ impl LaneFilterEval {
                                 out_pos += 1;
                                 m &= m - 1;
                             }
+                        }
+                        if let Some(v) = vecs.as_mut() {
+                            v.clear_tile();
                         }
                         base += tile_len;
                     }
@@ -766,9 +884,15 @@ impl LaneFilterEval {
                         None => tile_mask_for_len(tile_len),
                     };
                     if init_mask != 0 {
+                        let tile_mark = if has_host {
+                            goose_vector::eval_memory::held_bytes()
+                        } else {
+                            0
+                        };
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
                         // SAFETY: `view` borrows live dense column slices for `0..n`.
                         let out = unsafe {
-                            eval_tile_masked(
+                            eval_tile_masked_with_host(
                                 &self.program,
                                 view.cols_slice(),
                                 &mut [],
@@ -779,12 +903,25 @@ impl LaneFilterEval {
                                     active_mask: init_mask,
                                 },
                                 regs,
+                                host_env.as_mut(),
                             )
                         };
+                        let _tile_release = TileEvalRelease(if has_host {
+                            goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                        } else {
+                            0
+                        });
                         if out.error_mask != 0 {
-                            return Err(out.sql_error(&self.program, regs));
+                            let err = out.sql_error_with_host(&self.program, regs, vecs.as_mut());
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(err);
                         }
                         words[word_idx] = out.active_mask;
+                        if let Some(v) = vecs.as_mut() {
+                            v.clear_tile();
+                        }
                     }
                     base += tile_len;
                     word_idx += 1;
@@ -883,8 +1020,9 @@ impl LaneProjection {
         filters: Option<LaneLowerer>,
     ) -> Option<Self> {
         let has_filters = filters.is_some();
-        let mut lowerer =
-            filters.unwrap_or_else(|| LaneLowerer::from_schema(Arc::clone(&input_schema)));
+        let mut lowerer = filters.unwrap_or_else(|| {
+            LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls()
+        });
         let block = lowerer.bound_block(bound, &input_schema)?;
         if block.outputs.len() != output_schema.len() {
             return None;
@@ -951,18 +1089,13 @@ impl LaneProjection {
         // Retain the bound kernels and nested guards of unsupported outputs.
         let fallback_program = (!fallback.is_empty()).then(|| schedule(block, &fallback));
         // Only register inputs count for the dictionary shortcut.
-        let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5).then(|| {
-            program
-                .used_cols
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, &used)| used.then_some(idx))
-                .collect()
-        });
+        let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5)
+            .then(|| program.all_loaded_cols());
         Some(Self {
             dictionary_inputs,
             prefer_dense_columns: !has_filters
                 && fallback_program.is_none()
+                && !program.has_host_ops()
                 && (direct_integer_comparison(block)
                     || (output_schema
                         .fields
@@ -976,10 +1109,13 @@ impl LaneProjection {
         })
     }
 
-    pub(in crate::primitives) fn materializers(&self, capacity: usize) -> Vec<LaneMaterializer> {
+    pub(in crate::primitives) fn try_materializers(
+        &self,
+        capacity: usize,
+    ) -> exn::Result<Vec<LaneMaterializer>, ExecError> {
         self.lane_outputs
             .iter()
-            .map(|spec| LaneMaterializer::with_capacity(&spec.data_type, capacity))
+            .map(|spec| LaneMaterializer::try_with_capacity(&spec.data_type, capacity))
             .collect()
     }
 
@@ -1108,12 +1244,18 @@ impl LaneProjectEval {
             return Some(Err(ExecError::from_vector(err)));
         }
 
-        let mut mats = self.0.materializers(num_rows);
+        let mut mats = match self.0.try_materializers(num_rows) {
+            Ok(m) => m,
+            Err(err) => return Some(Err(err)),
+        };
         if view.sel_slice().is_some() {
             for mat in &mut mats {
-                mat.pad_to(num_rows);
+                mat.pad_sparse_init(num_rows);
             }
         }
+
+        let has_host = program.has_host_ops();
+        let mut vecs = has_host.then(|| TileVecFile::for_program(program));
 
         let result = with_lane_regs(num_regs, |regs| {
             if let Some(sel_indices) = view.sel_slice() {
@@ -1122,30 +1264,62 @@ impl LaneProjectEval {
                 while base < active_n {
                     let tile_len = (active_n - base).min(TILE_LANES);
                     let full_mask = tile_mask_for_len(tile_len);
+                    let tile_mark = if has_host {
+                        goose_vector::eval_memory::held_bytes()
+                    } else {
+                        0
+                    };
+                    let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
                     // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
                     let out = unsafe {
-                        eval_tile(
+                        eval_tile_masked_with_host(
                             program,
                             view.cols_slice(),
                             &mut [],
-                            Some(sel_indices),
-                            base,
-                            tile_len,
+                            TileSlice {
+                                sel: Some(sel_indices),
+                                base_idx: base,
+                                tile_len,
+                                active_mask: full_mask,
+                            },
                             regs,
+                            host_env.as_mut(),
                         )
                     };
+                    let _tile_release = TileEvalRelease(if has_host {
+                        goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                    } else {
+                        0
+                    });
                     if out.error_mask != 0 {
-                        return Err(out.sql_error(&self.0.program, regs));
+                        let err = out.sql_error_with_host(&self.0.program, regs, vecs.as_mut());
+                        if let Some(v) = vecs.as_mut() {
+                            v.clear_tile();
+                        }
+                        return Err(err);
                     }
+                    let tile_view = TileRegView {
+                        program,
+                        regs,
+                        vecs: vecs.as_ref(),
+                    };
                     for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
-                        mat.write_sparse_tile(
+                        if let Err(err) = mat.write_sparse_tile(
                             sel_indices,
                             base,
                             tile_len,
                             full_mask,
-                            regs,
-                            spec.reg.0 as usize,
-                        );
+                            tile_view,
+                            spec.reg,
+                        ) {
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(Some(err));
+                        }
+                    }
+                    if let Some(v) = vecs.as_mut() {
+                        v.clear_tile();
                     }
                     base += tile_len;
                 }
@@ -1161,9 +1335,15 @@ impl LaneProjectEval {
                         None => full_mask,
                     };
                     if init_mask != 0 {
+                        let tile_mark = if has_host {
+                            goose_vector::eval_memory::held_bytes()
+                        } else {
+                            0
+                        };
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
                         // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
                         let out = unsafe {
-                            eval_tile_masked(
+                            eval_tile_masked_with_host(
                                 program,
                                 view.cols_slice(),
                                 &mut [],
@@ -1174,14 +1354,39 @@ impl LaneProjectEval {
                                     active_mask: init_mask,
                                 },
                                 regs,
+                                host_env.as_mut(),
                             )
                         };
+                        let _tile_release = TileEvalRelease(if has_host {
+                            goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                        } else {
+                            0
+                        });
                         if out.error_mask != 0 {
-                            return Err(out.sql_error(&self.0.program, regs));
+                            let err = out.sql_error_with_host(&self.0.program, regs, vecs.as_mut());
+                            if let Some(v) = vecs.as_mut() {
+                                v.clear_tile();
+                            }
+                            return Err(err);
                         }
                         let lanes = (tile_len < TILE_LANES).then_some(&offsets[..tile_len]);
+                        let tile_view = TileRegView {
+                            program,
+                            regs,
+                            vecs: vecs.as_ref(),
+                        };
                         for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
-                            mat.append_tile(base, init_mask, lanes, regs, spec.reg.0 as usize);
+                            if let Err(err) =
+                                mat.append_tile(base, init_mask, lanes, tile_view, spec.reg)
+                            {
+                                if let Some(v) = vecs.as_mut() {
+                                    v.clear_tile();
+                                }
+                                return Err(Some(err));
+                            }
+                        }
+                        if let Some(v) = vecs.as_mut() {
+                            v.clear_tile();
                         }
                     } else {
                         for mat in &mut mats {

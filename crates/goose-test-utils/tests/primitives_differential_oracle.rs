@@ -637,6 +637,7 @@ fn eval_primitive_expr(
             scale: 0,
             _pad: [0; 2],
         },
+        LaneType::Vector => unreachable!("pure fixed-width differential oracle"),
     };
     let mut outs = [out_span];
 
@@ -690,6 +691,7 @@ fn eval_primitive_expr(
                 };
                 V::Decimal128(w128_buf.as_slice()[lane].to_i128(), p, s)
             }
+            LaneType::Vector => unreachable!("pure fixed-width differential oracle"),
         };
         out.push(val);
     }

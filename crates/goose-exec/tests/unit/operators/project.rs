@@ -589,8 +589,8 @@ fn mixed_projection_preserves_same_row_error_order() {
     let add = x + lit(1_i64);
     let project =
         |exprs| ProjectOp::new_compiled(exprs, &schema, output.clone(), OperatorMetrics::new_arc());
-    // A fallible string cast sits between the two register definitions.
-    // A fault in the prefix is final. A later fault still needs the cast.
+    // A fallible string cast sits between the two register definitions and lowers directly
+    // via `CallVectorFn`, so the lane program preserves exact same-row error order natively.
     let op = project(vec![div.clone(), cast.clone(), add.clone()]);
     let cols = eval_lane_outputs(&op, &batch("7", 1))
         .expect("mixed lane projection")
@@ -602,7 +602,7 @@ fn mixed_projection_preserves_same_row_error_order() {
     ] {
         let input = batch("bad", d);
         let direct = eval_lane_outputs(&op, &input).map(|out| out.unwrap_err().code);
-        assert_eq!(direct, (d == 0).then_some(first));
+        assert_eq!(direct, Some(first));
         assert_eq!(op.process(input).unwrap_err().code, first);
     }
 
