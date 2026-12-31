@@ -21,8 +21,6 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use exn::Result;
 use goose_function::predicate::eval_early_predicates;
-use goose_io::coalesce::CoalescePolicy;
-use goose_io::coalesce::CoalescedReadPlan;
 use goose_ir::ColumnProjection;
 use goose_ir::ScalarValue;
 use goose_vector::ConstantVector;
@@ -45,14 +43,11 @@ use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::page_pruned_by_length_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
-use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::cursor::ActiveV2Page;
 use crate::goose_db::scan::cursor::DecodedColMetaBytes;
-use crate::goose_db::scan::cursor::FetchStep;
 use crate::goose_db::scan::cursor::GooseMorselCursor;
 use crate::goose_db::scan::cursor::MIN_CACHED_DICT_BYTES;
-use crate::goose_db::scan::cursor::PendingAsyncRanges;
 use crate::goose_db::scan::cursor::PlannedMetaFetch;
 use crate::goose_db::scan::cursor::PrefetchedColData;
 use crate::goose_db::scan::cursor::V2ColMeta;
@@ -64,10 +59,6 @@ use crate::goose_db::scan::prefetch::verified_page_dict_mask;
 use crate::goose_db::scan::prefetch::wanted_page_dict_mask;
 use crate::goose_db::skip_index::pages_with_selected_codes;
 use crate::goose_db::skip_index::predicates_reject_nulls;
-use crate::io_channel::AsyncIoFutureSlot;
-use crate::io_channel::PollAsyncSlot;
-use crate::object_store::CoalesceOptions;
-use crate::uring::ColumnRangeReq;
 
 impl GooseMorselCursor {
     pub(crate) fn register_page_layout(&mut self, index: &PageIndex) -> Result<(), IoError> {
@@ -98,121 +89,6 @@ impl GooseMorselCursor {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn fetch_ranges(
-        &self,
-        spans: &[(u64, usize)],
-        split_morsel: bool,
-        pending_slot: &mut Option<PendingAsyncRanges>,
-    ) -> Result<FetchStep, IoError> {
-        if let Some(pending) = pending_slot.as_ref() {
-            return match pending.slot.poll() {
-                PollAsyncSlot::Pending { signal, observed } => {
-                    Ok(FetchStep::Pending { signal, observed })
-                }
-                PollAsyncSlot::Ready(res) => {
-                    let done = pending_slot.take().expect("pending slot");
-                    let fetched = res?;
-                    let actual_bytes: u64 = fetched.iter().map(|b| b.len() as u64).sum();
-                    self.morsel
-                        .source_ctx
-                        .scan_metrics
-                        .bytes_read
-                        .fetch_add(actual_bytes, Ordering::Relaxed);
-                    Ok(FetchStep::Ready(done.plan.scatter(&fetched)?))
-                }
-            };
-        }
-
-        if spans.is_empty() {
-            return Ok(FetchStep::Ready(Vec::new()));
-        }
-        let policy = match &self.morsel.source_ctx.reader {
-            LocationReader::Remote(_) => CoalescePolicy::remote_object_store(
-                self.morsel.source_ctx.scan_options.coalesce.max_gap_bytes,
-            ),
-            LocationReader::Local(_) => CoalescePolicy::local_nvme(split_morsel),
-        };
-        let plan = CoalescedReadPlan::build(spans, policy)?;
-        let phys_slice = plan.physical_ranges();
-        if phys_slice.is_empty() {
-            return Ok(FetchStep::Ready(vec![Bytes::new(); spans.len()]));
-        }
-
-        match &self.morsel.source_ctx.reader {
-            LocationReader::Local(pread) => {
-                let mut fetched: Vec<Option<Bytes>> = vec![None; phys_slice.len()];
-                if let Some(ring_arc) = &self.local_uring {
-                    let first_off = phys_slice[0].start;
-                    let mut ring = ring_arc.lock();
-                    if ring.should_use_uring(pread, first_off) {
-                        let reqs: Vec<ColumnRangeReq> = phys_slice
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, br)| ColumnRangeReq {
-                                col_idx: idx,
-                                start: br.start,
-                                len: br.len,
-                            })
-                            .collect();
-                        let budget = if self.max_window_bytes == usize::MAX {
-                            0
-                        } else {
-                            self.max_window_bytes
-                        };
-                        let map = ring.read_ranges_blocking(pread, reqs, budget, true)?;
-                        for (idx, slice) in map {
-                            if idx < fetched.len() {
-                                fetched[idx] = Some(slice.data().clone());
-                            }
-                        }
-                    }
-                }
-                let mut out_phys = Vec::with_capacity(phys_slice.len());
-                for (idx, br) in phys_slice.iter().enumerate() {
-                    if let Some(b) = fetched[idx].take() {
-                        out_phys.push(b);
-                    } else {
-                        out_phys.push(pread.read_column_chunk(br.start, br.len)?.data().clone());
-                    }
-                }
-                self.morsel
-                    .source_ctx
-                    .scan_metrics
-                    .bytes_read
-                    .fetch_add(plan.total_physical_bytes(), Ordering::Relaxed);
-                Ok(FetchStep::Ready(plan.scatter(&out_phys)?))
-            }
-            LocationReader::Remote(store) => {
-                let store = Arc::clone(store);
-                let key = self.morsel.location.clone();
-                let phys_ranges = phys_slice.to_vec();
-                let opts = CoalesceOptions {
-                    max_gap_bytes: 0,
-                    ..self.morsel.source_ctx.scan_options.coalesce
-                };
-                let slot = AsyncIoFutureSlot::spawn(async move {
-                    store.get_ranges_coalesced(&key, &phys_ranges, opts).await
-                });
-                match slot.poll() {
-                    PollAsyncSlot::Ready(res) => {
-                        let fetched = res?;
-                        let actual_bytes: u64 = fetched.iter().map(|b| b.len() as u64).sum();
-                        self.morsel
-                            .source_ctx
-                            .scan_metrics
-                            .bytes_read
-                            .fetch_add(actual_bytes, Ordering::Relaxed);
-                        Ok(FetchStep::Ready(plan.scatter(&fetched)?))
-                    }
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        *pending_slot = Some(PendingAsyncRanges { plan, slot });
-                        Ok(FetchStep::Pending { signal, observed })
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn plan_missing_col_metas(

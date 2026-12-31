@@ -356,7 +356,6 @@ impl GooseMorselCursor {
             read_page_indices: Vec::new(),
             dict_mask: None,
             stage_started: None,
-            pending: None,
         };
         Ok(())
     }

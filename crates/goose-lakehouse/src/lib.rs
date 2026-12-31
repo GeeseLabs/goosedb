@@ -92,7 +92,6 @@ pub(crate) use goose_io::decoded_cache;
 pub(crate) use goose_io::error_detail;
 pub(crate) use goose_io::glob_hive;
 pub(crate) use goose_io::http_client;
-pub(crate) use goose_io::io_channel;
 pub(crate) use goose_io::is_missing_bucket_or_container;
 pub(crate) use goose_io::is_remote_uri;
 pub(crate) use goose_io::is_stdin_location;
