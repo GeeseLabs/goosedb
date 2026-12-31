@@ -1107,6 +1107,7 @@ fn client_rejects_removed_size_flags_and_local_flock_subcommands() {
     let home = CliFixture::new();
     let run = |args: &[&str]| {
         command(&home.0)
+            .env("XDG_CONFIG_HOME", home.0.join(".config"))
             .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
@@ -1144,6 +1145,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
     .unwrap();
     let run = |args: &[&str]| {
         command(&home.0)
+            .env("XDG_CONFIG_HOME", home.0.join(".config"))
             .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
