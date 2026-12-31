@@ -71,21 +71,13 @@ pub(crate) mod internal_types {
     pub const STREAM_FLAG_ADVISORY: u16 = 1 << 1;
 
     /// Identifies the role of an auxiliary physical stream attached to a column chunk.
-    #[derive(
-        Clone,
-        Copy,
-        Debug,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        Hash,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize,
-    )]
-    #[rkyv(derive(Debug, PartialEq, Eq, PartialOrd, Ord))]
-    #[repr(u8)]
+    ///
+    /// Serialized on the wire as `u16` in [`StreamSpan::kind`] so 1.0 readers can decode unknown
+    /// future `STREAM_FLAG_ADVISORY` stream kinds (fail-open) while rejecting unknown
+    /// `STREAM_FLAG_REQUIRED` stream kinds (fail-closed) during validation rather than failing
+    /// `rkyv` enum discriminant verification.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u16)]
     pub enum StreamKind {
         Dictionary = 1,
         FsstTable = 2,
@@ -95,6 +87,26 @@ pub(crate) mod internal_types {
         VarlenOffsets = 6,
     }
 
+    impl StreamKind {
+        #[inline]
+        pub const fn as_u16(self) -> u16 {
+            self as u16
+        }
+
+        #[inline]
+        pub const fn from_u16(v: u16) -> Option<Self> {
+            match v {
+                1 => Some(Self::Dictionary),
+                2 => Some(Self::FsstTable),
+                3 => Some(Self::ZstdDict),
+                4 => Some(Self::BloomFilter),
+                5 => Some(Self::PageDictMask),
+                6 => Some(Self::VarlenOffsets),
+                _ => None,
+            }
+        }
+    }
+
     /// Unified directory entry for a column-chunk auxiliary stream (sorted by `(chunk_idx, kind)`).
     #[derive(
         Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -102,7 +114,7 @@ pub(crate) mod internal_types {
     #[rkyv(derive(Debug))]
     pub struct StreamSpan {
         pub chunk_idx: u32,
-        pub kind: StreamKind,
+        pub kind: u16,
         pub flags: u16,
         pub span: BlockSpan,
     }
@@ -165,7 +177,6 @@ pub(crate) mod internal_types {
 
 pub(crate) use internal_types::ArchivedDistinctKind;
 pub(crate) use internal_types::ArchivedScalarPool;
-pub(crate) use internal_types::ArchivedStreamKind;
 pub(crate) use internal_types::ArchivedStreamSpan;
 pub(crate) use internal_types::ArchivedStripeBatch;
 pub(crate) use internal_types::DistinctKind;
@@ -178,20 +189,6 @@ pub(crate) use internal_types::StripeBatch;
 pub(crate) use internal_types::StripeMeta;
 pub(crate) use internal_types::StripeOptions;
 pub(crate) use internal_types::StripeSizing;
-
-impl ArchivedStreamKind {
-    #[inline]
-    pub fn to_native(&self) -> StreamKind {
-        match self {
-            Self::Dictionary => StreamKind::Dictionary,
-            Self::FsstTable => StreamKind::FsstTable,
-            Self::ZstdDict => StreamKind::ZstdDict,
-            Self::BloomFilter => StreamKind::BloomFilter,
-            Self::PageDictMask => StreamKind::PageDictMask,
-            Self::VarlenOffsets => StreamKind::VarlenOffsets,
-        }
-    }
-}
 
 impl ArchivedBlockSpan {
     pub(crate) fn to_native(&self) -> BlockSpan {

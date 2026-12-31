@@ -605,10 +605,10 @@ pub(crate) fn batch_skip_indexes_sorted(batch: &ArchivedStripeBatch) -> bool {
         .stripe_ids
         .len()
         .saturating_mul(batch.num_columns.to_native() as usize);
-    let mut prev: Option<(u32, u8)> = None;
+    let mut prev: Option<(u32, u16)> = None;
     batch.streams.iter().all(|s| {
         let idx = s.chunk_idx.to_native();
-        let kind = s.kind.to_native() as u8;
+        let kind = s.kind.to_native();
         (idx as usize) < chunks && prev.replace((idx, kind)).is_none_or(|p| p < (idx, kind))
     })
 }
@@ -619,18 +619,17 @@ fn find_stream_entry(
     kind: StreamKind,
     sorted: bool,
 ) -> Option<&ArchivedStreamSpan> {
+    let kind_raw = kind.as_u16();
     if sorted {
-        let key = (chunk_idx, kind as u8);
+        let key = (chunk_idx, kind_raw);
         let idx = streams
-            .binary_search_by_key(&key, |s| {
-                (s.chunk_idx.to_native(), s.kind.to_native() as u8)
-            })
+            .binary_search_by_key(&key, |s| (s.chunk_idx.to_native(), s.kind.to_native()))
             .ok()?;
         Some(&streams[idx])
     } else {
         streams
             .iter()
-            .find(|s| s.chunk_idx.to_native() == chunk_idx && s.kind.to_native() == kind)
+            .find(|s| s.chunk_idx.to_native() == chunk_idx && s.kind.to_native() == kind_raw)
     }
 }
 
@@ -983,10 +982,10 @@ pub(crate) fn validate_stripe_batch(
             ));
         }
     }
-    let mut prev_required: Option<(u32, u8)> = None;
+    let mut prev_required: Option<(u32, u16)> = None;
     for s in b.streams.iter() {
         let idx = s.chunk_idx.to_native();
-        let kind = s.kind.to_native();
+        let kind_raw = s.kind.to_native();
         let flags = s.flags.to_native();
         let is_required = (flags & STREAM_FLAG_REQUIRED) != 0;
         let is_advisory = (flags & STREAM_FLAG_ADVISORY) != 0;
@@ -996,6 +995,11 @@ pub(crate) fn validate_stripe_batch(
             ));
         }
         if is_required {
+            if StreamKind::from_u16(kind_raw).is_none() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Unknown required Goose stream kind {kind_raw}"
+                )));
+            }
             if (flags & !(STREAM_FLAG_REQUIRED | STREAM_FLAG_ADVISORY)) != 0 {
                 exn::bail!(IoError::data_corruption(
                     "Unknown flags on required Goose stream"
@@ -1006,7 +1010,7 @@ pub(crate) fn validate_stripe_batch(
                     "Goose required stream index out of range"
                 ));
             }
-            let key = (idx, kind as u8);
+            let key = (idx, kind_raw);
             if prev_required.replace(key).is_some_and(|prev| prev >= key) {
                 exn::bail!(IoError::data_corruption(
                     "Goose required stream indices out of order or duplicate"
@@ -1185,7 +1189,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = p.dict {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::Dictionary,
+                    kind: StreamKind::Dictionary.as_u16(),
                     flags: STREAM_FLAG_REQUIRED,
                     span,
                 });
@@ -1193,7 +1197,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = p.fsst {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::FsstTable,
+                    kind: StreamKind::FsstTable.as_u16(),
                     flags: STREAM_FLAG_REQUIRED,
                     span,
                 });
@@ -1201,7 +1205,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = p.zstd_dict {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::ZstdDict,
+                    kind: StreamKind::ZstdDict.as_u16(),
                     flags: STREAM_FLAG_REQUIRED,
                     span,
                 });
@@ -1209,7 +1213,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = col.bloom {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::BloomFilter,
+                    kind: StreamKind::BloomFilter.as_u16(),
                     flags: STREAM_FLAG_ADVISORY,
                     span,
                 });
@@ -1217,7 +1221,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = col.page_dict_mask {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::PageDictMask,
+                    kind: StreamKind::PageDictMask.as_u16(),
                     flags: STREAM_FLAG_ADVISORY,
                     span,
                 });
@@ -1225,7 +1229,7 @@ pub(crate) fn encode_stripes(
             if let Some(span) = p.offsets {
                 streams.push(StreamSpan {
                     chunk_idx,
-                    kind: StreamKind::VarlenOffsets,
+                    kind: StreamKind::VarlenOffsets.as_u16(),
                     flags: STREAM_FLAG_REQUIRED,
                     span,
                 });

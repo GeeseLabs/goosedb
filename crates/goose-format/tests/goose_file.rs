@@ -912,6 +912,53 @@ fn footer_envelope_contiguous_trailing_pgi1_and_stream_span_flags() {
             GooseFileView::from_footer_bytes(&bad_footer, view.trailer.footer_offset).unwrap_err();
         assert_eq!(err.code, ErrorCode::DataCorruption);
     }
+
+    // 4. Forward-compatibility of unknown `StreamSpan::kind` (`u16 = 99`):
+    //    - `STREAM_FLAG_REQUIRED` fails closed (`DataCorruption`).
+    //    - `STREAM_FLAG_ADVISORY` fails open (file opens and validates cleanly).
+    let mut footer = rkyv::deserialize::<
+        goose_format::test_utils::GooseFileFooter,
+        rkyv::rancor::Error,
+    >(archived)
+    .unwrap();
+    let mut req_footer = rkyv::deserialize::<
+        goose_format::test_utils::GooseFileFooter,
+        rkyv::rancor::Error,
+    >(archived)
+    .unwrap();
+    let dummy_span = goose_format::stripe::BlockSpan {
+        offset: 12,
+        compressed_len: 1,
+        uncompressed_len: 1,
+        crc32: 0,
+    };
+    let last_chunk_idx = (footer.stripes.stripe_ids.len() * footer.schema.fields.len() - 1) as u32;
+    req_footer
+        .stripes
+        .streams
+        .push(goose_format::stripe::StreamSpan {
+            chunk_idx: last_chunk_idx,
+            kind: 99,
+            flags: STREAM_FLAG_REQUIRED,
+            span: dummy_span,
+        });
+    let req_raw = req_footer.encode_raw().unwrap();
+    let err = GooseFileView::from_footer_bytes(&req_raw, view.trailer.footer_offset).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    footer
+        .stripes
+        .streams
+        .push(goose_format::stripe::StreamSpan {
+            chunk_idx: last_chunk_idx,
+            kind: 99,
+            flags: STREAM_FLAG_ADVISORY,
+            span: dummy_span,
+        });
+    let adv_raw = footer.encode_raw().unwrap();
+    let adv_view = GooseFileView::from_footer_bytes(&adv_raw, view.trailer.footer_offset).unwrap();
+    adv_view.validate_all_stripes().unwrap();
+    assert_eq!(adv_view.total_rows, 180);
 }
 
 #[test]

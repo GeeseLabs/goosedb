@@ -72,7 +72,7 @@ The `rkyv` archive wraps `GooseFileFooter` inside a versioned zero-copy `FooterE
 | `streams` | sparse | Unified `StreamSpan { chunk_idx, kind, flags, span }` directory sorted by `(chunk_idx, kind)` |
 | `chunk_metadata` | sparse | Chunk index, key and value tuples |
 
-`BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `StreamSpan` unifies all auxiliary chunk streams with `kind: StreamKind` (`Dictionary = 1`, `FsstTable = 2`, `ZstdDict = 3`, `BloomFilter = 4`, `PageDictMask = 5`, `VarlenOffsets = 6`) and mutually exclusive `flags: u16` (`STREAM_FLAG_REQUIRED = 1 << 0` fail-closed vs `STREAM_FLAG_ADVISORY = 1 << 1` fail-open).
+`BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `StreamSpan` unifies all auxiliary chunk streams with an open wire discriminant `kind: u16` (`Dictionary = 1`, `FsstTable = 2`, `ZstdDict = 3`, `BloomFilter = 4`, `PageDictMask = 5`, `VarlenOffsets = 6`) and mutually exclusive `flags: u16` (`STREAM_FLAG_REQUIRED = 1 << 0` fail-closed vs `STREAM_FLAG_ADVISORY = 1 << 1` fail-open); unknown `REQUIRED` stream kinds fail closed, whereas unknown `ADVISORY` stream kinds are skipped forward-compatibly.
 
 `ScalarPool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 

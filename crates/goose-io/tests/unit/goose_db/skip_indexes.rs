@@ -613,11 +613,11 @@ fn disordered_skip_index_spans_fail_open() {
             .streams
             .iter()
             .filter(|s| {
-                let kind = s.kind.to_native();
+                let kind = goose_format::stripe::StreamKind::from_u16(s.kind.to_native());
                 if bloom {
-                    kind == goose_format::stripe::StreamKind::BloomFilter
+                    kind == Some(goose_format::stripe::StreamKind::BloomFilter)
                 } else {
-                    kind == goose_format::stripe::StreamKind::PageDictMask
+                    kind == Some(goose_format::stripe::StreamKind::PageDictMask)
                 }
             })
             .collect();

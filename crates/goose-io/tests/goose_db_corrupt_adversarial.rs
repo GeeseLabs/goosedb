@@ -838,7 +838,7 @@ fn footer_slots(bytes: &[u8]) -> Vec<Slot> {
         let entry = &b.streams[i];
         if (entry.flags.to_native() & goose_format::stripe::STREAM_FLAG_ADVISORY) == 0 {
             let kind = entry.kind.to_native();
-            span_slots(&entry.span, format!("{prefix}.stream[{i}:{kind:?}]"));
+            span_slots(&entry.span, format!("{prefix}.stream[{i}:k{kind}]"));
         }
     }
     drop(span_slots);
@@ -846,7 +846,7 @@ fn footer_slots(bytes: &[u8]) -> Vec<Slot> {
         let entry = &b.streams[i];
         if (entry.flags.to_native() & goose_format::stripe::STREAM_FLAG_ADVISORY) != 0 {
             let kind = entry.kind.to_native();
-            let label = format!("{prefix}.stream[{i}:{kind:?}]");
+            let label = format!("{prefix}.stream[{i}:k{kind}]");
             let span = &entry.span;
             scalar!(span.offset, format!("{label}.offset"), AdvisorySpan);
             scalar!(
@@ -4601,7 +4601,7 @@ mod differential_fuzzer {
         for (i, entry) in b.streams.iter().enumerate() {
             let kind = entry.kind.to_native();
             candidates.push((
-                format!("{kind:?}[{i}]"),
+                format!("stream_k{kind}[{i}]"),
                 archived_span(&entry.span),
                 offset(&view, &entry.span.crc32),
             ));
@@ -4705,7 +4705,7 @@ mod differential_fuzzer {
             .iter()
             .find(|e| {
                 e.chunk_idx.to_native() as usize == chunk_idx
-                    && e.kind.to_native() == goose_format::stripe::StreamKind::ZstdDict
+                    && e.kind.to_native() == goose_format::stripe::StreamKind::ZstdDict.as_u16()
             })
             .and_then(|e| {
                 let sp = archived_span(&e.span);
@@ -5070,13 +5070,14 @@ mod differential_fuzzer {
         let view = view_from_footer(&archive);
         let b = &view.archived_footer().stripes;
         for entry in b.streams.iter() {
-            let label = match entry.kind.to_native() {
-                goose_format::stripe::StreamKind::Dictionary => "dict",
-                goose_format::stripe::StreamKind::FsstTable => "fsst",
-                goose_format::stripe::StreamKind::ZstdDict => "zstd_dict",
-                goose_format::stripe::StreamKind::BloomFilter => "bloom",
-                goose_format::stripe::StreamKind::PageDictMask => "page_dict_mask",
-                goose_format::stripe::StreamKind::VarlenOffsets => "varlen_offsets",
+            let label = match goose_format::stripe::StreamKind::from_u16(entry.kind.to_native()) {
+                Some(goose_format::stripe::StreamKind::Dictionary) => "dict",
+                Some(goose_format::stripe::StreamKind::FsstTable) => "fsst",
+                Some(goose_format::stripe::StreamKind::ZstdDict) => "zstd_dict",
+                Some(goose_format::stripe::StreamKind::BloomFilter) => "bloom",
+                Some(goose_format::stripe::StreamKind::PageDictMask) => "page_dict_mask",
+                Some(goose_format::stripe::StreamKind::VarlenOffsets) => "varlen_offsets",
+                None => "unknown_advisory",
             };
             *stats.sidecars.entry(label).or_default() += 1;
         }
