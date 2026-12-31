@@ -32,7 +32,6 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::tile_mask_for_len;
-use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::open_addr::ProbeInput;
@@ -328,7 +327,6 @@ impl TileReductions {
         &mut self,
         state: &mut NumericAcc,
         groups: Groups<'_>,
-        num_groups: usize,
         regs: &TileRegisterFile,
         reg: usize,
     ) -> bool {
@@ -368,6 +366,11 @@ impl TileReductions {
 
         let Groups::Scatter { lanes, gids, mask } = groups else {
             return false;
+        };
+        let num_groups = match state {
+            NumericAcc::DecimalSum { sums, .. } => sums.len(),
+            NumericAcc::DecimalLimbs { totals, .. } => totals.len(),
+            _ => unreachable!(),
         };
         if num_groups > SMALL_GROUP_LIMIT || mask & valid != mask {
             return false;
@@ -476,7 +479,7 @@ fn reduce(
                 let reduce = !matches!(groups, Groups::Scatter { .. })
                     || arg_regs.get(index + 1) == Some(&arg)
                     || matches!(&tile.scatter, Some((reg, _)) if *reg == r);
-                if reduce && tile.try_reduce(state, groups, accs.num_groups, regs, r) {
+                if reduce && tile.try_reduce(state, groups, regs, r) {
                     continue;
                 }
                 match state {
@@ -548,7 +551,6 @@ pub fn global_reduce(
 ) {
     let active = active_mask & tile_mask_for_len(tile_len);
     if active != 0 {
-        debug_assert!(accs.num_groups >= 1);
         reduce(accs, arg_regs, regs, Groups::Global(active));
     }
 }
@@ -664,52 +666,6 @@ pub fn scatter_segmented_runs(
     }
 }
 
-/// Probe into existing storage first. Only distinct new groups need space.
-/// On refusal, the host can replay this tile without double-counting a prefix.
-/// The host admits (table bytes, accumulator capacity) before each allocation.
-#[inline]
-pub(super) fn probe_groups<K: Copy + Eq + Default, E>(
-    table: &mut OpenAddrTable<K>,
-    accs: &mut PrimitiveAccTable,
-    input: ProbeInput<'_, K>,
-    gids: &mut [u32],
-    mut admit: impl FnMut(usize, usize) -> Result<(), E>,
-) -> Result<(), E> {
-    let checkpoint = table.num_groups;
-    let mut offset = 0;
-    loop {
-        let out = table.probe_bounded(
-            &input.keys[offset..],
-            &input.hashes[offset..],
-            input.valid_mask.map(|mask| mask >> offset),
-            &mut gids[offset..],
-        );
-        if !out.needs_grow {
-            break;
-        }
-        offset += out.processed;
-        let bytes = table
-            .approx_memory_bytes()
-            .saturating_add(table.next_grow_delta_bytes());
-        if let Err(err) = admit(bytes, accs.group_capacity()) {
-            table.rollback_groups(checkpoint);
-            return Err(err);
-        }
-        table.grow();
-    }
-    let groups = table.num_groups();
-    if groups > accs.num_groups {
-        if groups > accs.group_capacity()
-            && let Err(err) = admit(table.approx_memory_bytes(), accs.capacity_after(groups))
-        {
-            table.rollback_groups(checkpoint);
-            return Err(err);
-        }
-        accs.resize_groups(groups);
-    }
-    Ok(())
-}
-
 /// Borrowed tile inputs passed to [`ingest_tile_grouped_64`] and [`ingest_tile_grouped_128`].
 #[derive(Clone, Copy)]
 pub struct TileGroupInput<'a> {
@@ -726,7 +682,6 @@ pub struct TileGroupInput<'a> {
 #[inline]
 pub fn ingest_tile_grouped_64<E>(
     table: &mut OpenAddrTable64,
-    accs: &mut PrimitiveAccTable,
     input: TileGroupInput<'_>,
     allow_segmented: bool,
     admit: impl FnMut(usize, usize) -> Result<(), E>,
@@ -804,9 +759,7 @@ pub fn ingest_tile_grouped_64<E>(
             }
         }
         let mut run_gids = [0u32; TILE_LANES];
-        probe_groups(
-            table,
-            accs,
+        table.probe_groups(
             ProbeInput {
                 keys: &run_keys[..num_runs],
                 hashes: &run_hashes[..num_runs],
@@ -816,7 +769,7 @@ pub fn ingest_tile_grouped_64<E>(
             admit,
         )?;
         scatter_segmented_runs(
-            accs,
+            &mut table.accs,
             arg_regs,
             regs,
             &lanes[..n],
@@ -830,9 +783,7 @@ pub fn ingest_tile_grouped_64<E>(
     let mut gids = [0u32; TILE_LANES];
     if n == TILE_LANES && active_mask == u64::MAX {
         let vmask = key_valid.and_then(|kv| (kv != u64::MAX).then_some(kv));
-        probe_groups(
-            table,
-            accs,
+        table.probe_groups(
             ProbeInput {
                 keys: &regs.lo[kr],
                 hashes: &regs.lo[hr],
@@ -858,9 +809,7 @@ pub fn ingest_tile_grouped_64<E>(
                 }
             }
         }
-        probe_groups(
-            table,
-            accs,
+        table.probe_groups(
             ProbeInput {
                 keys: &tile_keys[..n],
                 hashes: &tile_hashes[..n],
@@ -870,7 +819,7 @@ pub fn ingest_tile_grouped_64<E>(
             admit,
         )?;
     }
-    scatter_agg(accs, arg_regs, regs, &lanes[..n], &gids[..n]);
+    scatter_agg(&mut table.accs, arg_regs, regs, &lanes[..n], &gids[..n]);
     Ok(())
 }
 
@@ -878,7 +827,6 @@ pub fn ingest_tile_grouped_64<E>(
 #[inline]
 pub fn ingest_tile_grouped_128<E>(
     table: &mut OpenAddrTable128,
-    accs: &mut PrimitiveAccTable,
     input: TileGroupInput<'_>,
     admit: impl FnMut(usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -941,9 +889,7 @@ pub fn ingest_tile_grouped_128<E>(
     }
 
     let mut gids = [0u32; TILE_LANES];
-    probe_groups(
-        table,
-        accs,
+    table.probe_groups(
         ProbeInput {
             keys: &tile_keys[..n],
             hashes: &tile_hashes[..n],
@@ -952,6 +898,6 @@ pub fn ingest_tile_grouped_128<E>(
         &mut gids[..n],
         admit,
     )?;
-    scatter_agg(accs, arg_regs, regs, &lanes[..n], &gids[..n]);
+    scatter_agg(&mut table.accs, arg_regs, regs, &lanes[..n], &gids[..n]);
     Ok(())
 }

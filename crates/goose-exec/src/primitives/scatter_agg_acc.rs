@@ -108,7 +108,6 @@ pub fn required_arg_lane_type(spec: &PrimitiveAccSpec) -> Option<LaneType> {
 /// Tail rollback shortens the live prefix while retaining its reservation.
 pub struct PrimitiveAccTable {
     pub columns: ColumnarAccs,
-    pub num_groups: usize,
     capacity: usize,
 }
 
@@ -126,7 +125,6 @@ impl PrimitiveAccTable {
         }
         Self {
             columns,
-            num_groups: 0,
             // GROUP BY without aggregates never grows accumulator storage.
             capacity: if specs.is_empty() {
                 usize::MAX
@@ -155,12 +153,9 @@ impl PrimitiveAccTable {
 
     #[inline]
     pub fn resize_groups(&mut self, new_groups: usize) {
-        if new_groups != self.num_groups {
-            self.capacity = self.capacity_after(new_groups);
-            for col in &mut self.columns.cols {
-                col.resize_fixed(new_groups, self.capacity);
-            }
-            self.num_groups = new_groups;
+        self.capacity = self.capacity_after(new_groups);
+        for col in &mut self.columns.cols {
+            col.resize_fixed(new_groups, self.capacity);
         }
     }
 
