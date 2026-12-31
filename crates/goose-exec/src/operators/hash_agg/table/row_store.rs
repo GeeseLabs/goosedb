@@ -32,7 +32,6 @@ use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::eq_stored_str_view;
-use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_bytes_paged;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_variant;
@@ -393,6 +392,12 @@ impl RowTupleStore {
         self.rows.row_bytes(gid)
     }
 
+    #[inline]
+    pub(super) fn view(&self, gid: usize, col: usize) -> Option<StringView> {
+        let row = self.row_bytes(gid);
+        (!is_null_bit(row, col)).then(|| read_view(row, self.layout.col_offsets[col]))
+    }
+
     pub(crate) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
         let layout_bytes = self
             .layout
@@ -439,7 +444,10 @@ impl RowTupleStore {
     ) {
         if self.rows.is_empty() {
             for col in key_cols.iter_mut() {
-                if let StoredKeyCol::Bytes { arena, .. } = col
+                // A split can leave stored columns without a packed cache.
+                // Keep their buffer indices valid until the rows are backfilled.
+                if let StoredKeyCol::Bytes { arena, views, .. } = col
+                    && views.is_empty()
                     && (!arena.buffers.is_empty() || !arena.tail.is_empty())
                 {
                     self.var_arena.adopt_from_other_column(arena);
@@ -820,11 +828,7 @@ impl RowTupleStore {
             StoredKeyCol::Fixed { values, .. } => {
                 values.word(other) == self.layout.fixed_word(row, i)
             }
-            StoredKeyCol::Bytes { .. } => col.eq_view(
-                other,
-                (!is_null_bit(row, i)).then(|| read_view(row, self.layout.col_offsets[i])),
-                &self.var_arena,
-            ),
+            StoredKeyCol::Bytes { .. } => col.eq_view(other, self.view(gid, i), &self.var_arena),
         })
     }
 
@@ -894,36 +898,28 @@ impl RowTupleStore {
         }
     }
 
-    /// Backfills `RowTupleStore` from columnar `key_cols` when a table transitions from
-    /// packed fixed-width mode into general row-major mode.
+    /// Materialize existing columns when a subsequent probe needs row-major storage.
     pub(crate) fn backfill_from_key_cols(&mut self, key_cols: &mut [StoredKeyCol], count: usize) {
         self.adopted_bases.fill(None);
         if self.rows.len() >= count {
             return;
         }
-        let mut col_bases = vec![0u32; key_cols.len()];
-        for (i, col) in key_cols.iter_mut().enumerate() {
-            if let StoredKeyCol::Bytes { arena, .. } = col {
-                arena.seal();
-                let base = self.var_arena.adopt(arena);
-                col_bases[i] = base;
-            }
-        }
+        let mut col_bases = vec![None; key_cols.len()];
         let start = self.rows.len();
         self.reserve(count - start);
         for gid in start..count {
-            self.push_column_row(key_cols, gid, &col_bases);
+            self.push_column_row(key_cols, gid, &mut col_bases);
         }
     }
 
     pub(super) fn push_column_row(
         &mut self,
-        key_cols: &[StoredKeyCol],
+        key_cols: &mut [StoredKeyCol],
         gid: usize,
-        col_bases: &[u32],
+        col_bases: &mut [Option<u32>],
     ) {
         let slot = self.rows.alloc_row();
-        for (col_idx, col) in key_cols.iter().enumerate() {
+        for (col_idx, col) in key_cols.iter_mut().enumerate() {
             let kind = self.layout.kinds[col_idx];
             let off = self.layout.col_offsets[col_idx];
             match col {
@@ -936,6 +932,7 @@ impl RowTupleStore {
                 },
                 StoredKeyCol::Bytes {
                     views,
+                    arena,
                     nulls,
                     has_null,
                     ..
@@ -945,7 +942,10 @@ impl RowTupleStore {
                     if is_null {
                         self.col_has_null[col_idx] = true;
                     } else {
-                        write_view(slot, off, rebase(views[gid], col_bases[col_idx]));
+                        let view =
+                            self.var_arena
+                                .adopt_view(arena, views[gid], &mut col_bases[col_idx]);
+                        write_view(slot, off, view);
                     }
                 }
             }

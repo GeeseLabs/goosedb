@@ -40,7 +40,6 @@ pub use self::arena::MAX_UTF8_PAGE_BYTES;
 pub use self::arena::MIN_UTF8_PAGE_BYTES;
 pub use self::arena::StringArena;
 pub(crate) use self::arena::eq_stored_str_view;
-pub(crate) use self::arena::rebase;
 pub use self::arena::store_str_bytes;
 pub use self::arena::store_str_bytes_paged;
 pub use self::arena::store_str_view_with_base;

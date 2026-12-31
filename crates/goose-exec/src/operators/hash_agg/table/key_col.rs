@@ -489,31 +489,39 @@ impl StoredKeyCol {
         o_gid: usize,
         base: &mut Option<u32>,
     ) {
-        match (self, other) {
-            (dest @ Self::Fixed { .. }, Self::Fixed { values, .. }) => {
-                dest.push_word(values.word(o_gid))
+        match other {
+            Self::Fixed { values, .. } => self.push_word(values.word(o_gid)),
+            Self::Bytes {
+                views,
+                nulls,
+                has_null,
+                arena,
+                ..
+            } => {
+                let view = (!*has_null || nulls[o_gid] == 0).then(|| views[o_gid]);
+                self.push_stored_view(view, arena, base);
             }
-            (
-                Self::Bytes {
-                    views: va,
-                    nulls: na,
-                    has_null: ha,
-                    arena: aa,
-                    ..
-                },
-                Self::Bytes {
-                    views: vb,
-                    nulls: nb,
-                    has_null: hb,
-                    arena: ab,
-                    ..
-                },
-            ) => {
-                push_null_flag(na, ha, va.len(), *hb && nb[o_gid] != 0);
-                va.push(aa.adopt_view(ab, vb[o_gid], base));
-            }
-            _ => unreachable!(),
         }
+    }
+
+    pub(super) fn push_stored_view(
+        &mut self,
+        view: Option<StringView>,
+        source: &mut StringArena,
+        base: &mut Option<u32>,
+    ) {
+        let Self::Bytes {
+            views,
+            nulls,
+            has_null,
+            arena,
+            ..
+        } = self
+        else {
+            unreachable!("variable-width group key")
+        };
+        push_null_flag(nulls, has_null, views.len(), view.is_none());
+        views.push(arena.adopt_view(source, view.unwrap_or_default(), base));
     }
 
     pub fn emit_slice(

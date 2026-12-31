@@ -239,8 +239,13 @@ fn donor_keys_stay_in_place_until_an_insert_is_admitted() {
         let mut base = make(&(0..11).collect::<Vec<_>>(), packed_base);
         merge(&mut base, &mut make(&[0, 1, 2], packed_donor), false);
         merge(&mut base, &mut make(&[0, 1, 2, 11], packed_donor), true);
-        let backing = base.keys.emit_slice_direct(12).unwrap();
-        let columns = base.keys.emit_keys_direct(0, 12, &backing).unwrap();
+        let columns = if packed_base {
+            let backing = base.keys.prepare_emit();
+            base.keys.emit_keys(0, 12, &backing).unwrap()
+        } else {
+            let backing = base.keys.emit_slice_direct(12).unwrap();
+            base.keys.emit_keys_direct(0, 12, &backing).unwrap()
+        };
         for i in 0..12 {
             assert_eq!(columns[0].get_scalar(i), name(i as i32));
             assert_eq!(columns[1].get_scalar(i), number(i as i32));
@@ -275,14 +280,19 @@ fn composite_key_merge_admits_new_storage_before_inserting_any_group() {
     use goose_exec::test_utils::fault::FailAfterNBytes;
     use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
 
-    let make = |keys: std::ops::Range<i32>, packed: bool, late_null: bool| {
-        let mut values: Vec<_> = keys.map(ScalarValue::Int32).collect();
+    let make = |keys: std::ops::Range<i32>, packed: bool, late_null: bool, second: &DataType| {
+        let values: Vec<_> = keys.map(ScalarValue::Int32).collect();
         let a = Vector::from_scalars(&DataType::Int32, &values).unwrap();
+        let mut values: Vec<_> = values
+            .iter()
+            .map(|value| value.cast_to(second).unwrap())
+            .collect();
         if late_null {
-            *values.last_mut().unwrap() = ScalarValue::Null(DataType::Int32);
+            *values.last_mut().unwrap() = ScalarValue::Null(second.clone());
         }
-        let b = Vector::from_scalars(&DataType::Int32, &values).unwrap();
-        let mut table = GenericAggTable::new(vec![DataType::Int32; 2], Arc::default(), 64);
+        let b = Vector::from_scalars(second, &values).unwrap();
+        let mut table =
+            GenericAggTable::new(vec![DataType::Int32, second.clone()], Arc::default(), 64);
         let keys = [&a, &b].map(ResolvedKeyVec::from_vector);
         let readers = keys.each_ref().map(ResolvedKeyVec::as_reader);
         let n = values.len();
@@ -295,17 +305,19 @@ fn composite_key_merge_admits_new_storage_before_inserting_any_group() {
 
     // Exercise a row page, packed words, native columns and late validity
     // on either side of a bitmap word boundary. The first donor key is a hit.
-    for (n, packed, donor_packed, late_null) in [
-        (16, false, false, false),
-        (8, true, true, false),
-        (16, true, true, false),
-        (7, true, true, true),
-        (64, true, true, true),
-        (7, true, false, true),
-        (16, false, true, true),
+    for (n, packed, donor_packed, late_null, second) in [
+        (16, false, false, false, DataType::Int32),
+        (8, true, true, false, DataType::Int32),
+        (16, true, true, false, DataType::Int32),
+        (7, true, true, true, DataType::Int32),
+        (64, true, true, true, DataType::Int32),
+        (7, true, false, true, DataType::Int32),
+        (16, false, true, true, DataType::Int32),
+        (7, true, false, true, DataType::Utf8),
+        (16, false, true, true, DataType::Utf8),
     ] {
-        let mut base = make(0..n, packed, false);
-        let mut donor = make(n - 1..n + 1, donor_packed, late_null);
+        let mut base = make(0..n, packed, false, &second);
+        let mut donor = make(n - 1..n + 1, donor_packed, late_null, &second);
         let donor_before = donor.approx_memory_bytes();
         let before = base.approx_memory_bytes();
         let budget = FailAfterNBytes::new(before + 4096);
@@ -332,8 +344,11 @@ fn composite_key_merge_admits_new_storage_before_inserting_any_group() {
         drop(blocker);
         base.merge_from(&mut donor, &mut charge).unwrap();
         assert_eq!(base.num_groups, rows);
+        assert!(charge.bytes() > before);
         assert_eq!(charge.bytes(), base.approx_memory_bytes());
         assert_eq!(donor.approx_memory_bytes(), donor_before);
+        assert_eq!(donor.keys.row_store.is_empty(), donor_packed);
+        assert_eq!(base.keys.row_store.is_empty(), packed);
         let columns = if packed {
             let backing = base.keys.prepare_emit();
             base.keys.emit_keys(0, rows, &backing).unwrap()
@@ -342,11 +357,77 @@ fn composite_key_merge_admits_new_storage_before_inserting_any_group() {
             base.keys.emit_keys_direct(0, rows, &backing).unwrap()
         };
         assert_eq!(columns[0].get_scalar(rows - 1), ScalarValue::Int32(n));
-        assert_eq!(columns[1].get_scalar(rows - 2), ScalarValue::Int32(n - 1));
+        assert_eq!(
+            columns[1].get_scalar(rows - 2),
+            ScalarValue::Int32(n - 1).cast_to(&second).unwrap()
+        );
         assert_eq!(columns[1].get_scalar(rows - 1).is_null(), late_null);
         drop(charge);
         budget.assert_clean();
     }
+}
+
+#[test]
+fn mixed_key_merges_preserve_external_views_across_split_and_probe() {
+    let types = vec![DataType::Utf8, DataType::Binary];
+    let names = [
+        "",
+        "a",
+        "common prefix 0",
+        "common prefix 1",
+        "common prefix 1",
+    ]
+    .map(|s| ScalarValue::Utf8(s.into()));
+    let bytes = [
+        ScalarValue::Binary(vec![0, 255]),
+        ScalarValue::Binary(vec![]),
+        ScalarValue::Null(DataType::Binary),
+        ScalarValue::Binary(vec![255; 13]),
+        ScalarValue::Binary([&[255; 12][..], &[0]].concat()),
+    ];
+    let input = [
+        Vector::from_scalars(&types[0], &names).unwrap(),
+        Vector::from_scalars(&types[1], &bytes).unwrap(),
+    ];
+    let make = || GenericAggTable::new(types.clone(), Arc::default(), 16);
+    let probe = |table: &mut GenericAggTable, indices: &[u32], packed: bool| {
+        let columns = input.each_ref().map(|v| v.take_shared(indices));
+        let keys = columns.each_ref().map(ResolvedKeyVec::from_vector);
+        let readers = keys.each_ref().map(ResolvedKeyVec::as_reader);
+        let n = indices.len();
+        table.keys.prepare_batch_readers(&readers, 0);
+        let batch = packed::Packed::batch(std::slice::from_ref(table), &readers, n, None);
+        assert_eq!(batch.is_some(), packed);
+        let mut groups = Vec::new();
+        table.probe_batch(batch.as_ref(), &readers, &vec![7; n], &[], &mut groups);
+        groups
+    };
+
+    // The first donor contributes an external string only. The second needs
+    // distinct buffer bases for its two columns, with every hash colliding.
+    let mut charge = goose_exec::memory_pool::MemoryReservation::new(None, "test");
+    let mut columns = make();
+    assert_eq!(probe(&mut columns, &[0, 1], true), [0, 1]);
+    for indices in [&[0, 2][..], &[2, 3, 4]] {
+        let mut donor = make();
+        let original = probe(&mut donor, indices, false);
+        columns.merge_from(&mut donor, &mut charge).unwrap();
+        assert!(columns.keys.row_store.is_empty());
+        assert_eq!(probe(&mut donor, indices, false), original);
+    }
+    assert_eq!(columns.num_groups, 5);
+    let mut columns = columns.split_into_partitions(2).remove(0);
+    let mut rows = make();
+    assert_eq!(probe(&mut rows, &[4], false), [0]);
+    let before = columns.approx_memory_bytes();
+    rows.merge_from(&mut columns, &mut charge).unwrap();
+    assert_eq!(columns.approx_memory_bytes(), before);
+    assert!(columns.keys.row_store.is_empty());
+    assert_eq!(probe(&mut rows, &[0, 1, 2, 3, 4], false), [1, 2, 3, 4, 0]);
+
+    // A short batch cannot prove that every previously merged value packs.
+    assert_eq!(probe(&mut columns, &[1, 0], false), [1, 0]);
+    assert_eq!(probe(&mut columns, &[4, 3, 2], false), [4, 3, 2]);
 }
 
 #[test]
