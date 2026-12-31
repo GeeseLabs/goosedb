@@ -48,6 +48,8 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::slot::emit::emit_count_col;
+use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
 
 pub enum NumericAcc {
     DecimalSum {
@@ -1106,21 +1108,6 @@ impl NumericAcc {
                 nulls,
             })
         };
-        let count_col = |vals: &[u64]| {
-            if let Some(&first) = vals.first()
-                && vals[1..].iter().all(|&n| n == first)
-            {
-                return Vector::new_constant(ScalarValue::Int64(first as i64), vals.len());
-            }
-            let mut out = goose_vector::MutableBuffer::with_capacity(vals.len());
-            for &n in vals {
-                out.push(n as i64);
-            }
-            Vector::Flat(FlatVector::Int64 {
-                values: out.freeze(),
-                nulls: None,
-            })
-        };
         Ok(match self {
             Self::DecimalSum { sums, flags } => {
                 let DataType::Decimal(p, s) = spec.output_type else {
@@ -1193,7 +1180,7 @@ impl NumericAcc {
                         nulls: None,
                     })
                 };
-                let count = count_col(&counts[range]);
+                let count = emit_count_col(&counts[range], true);
                 if *sum {
                     vec![count, low, high]
                 } else {
@@ -1239,36 +1226,7 @@ impl NumericAcc {
                 vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
             }
             Self::IntAvg { sums, counts } if mode == HashAggMode::Partial => {
-                let slice = &sums[range.clone()];
-                let mut lows = goose_vector::MutableBuffer::with_capacity(slice.len());
-                let first_hi = slice.first().map(|&s| (s >> 64) as i64);
-                let mut same_hi = first_hi.is_some();
-                for &sum in slice {
-                    lows.push(sum as i64);
-                    if same_hi && Some((sum >> 64) as i64) != first_hi {
-                        same_hi = false;
-                    }
-                }
-                let high = if let Some(hi) = first_hi.filter(|_| same_hi) {
-                    Vector::new_constant(ScalarValue::Int64(hi), slice.len())
-                } else {
-                    let mut highs = goose_vector::MutableBuffer::with_capacity(slice.len());
-                    for &sum in slice {
-                        highs.push((sum >> 64) as i64);
-                    }
-                    Vector::Flat(FlatVector::Int64 {
-                        values: highs.freeze(),
-                        nulls: None,
-                    })
-                };
-                vec![
-                    Vector::Flat(FlatVector::Int64 {
-                        values: lows.freeze(),
-                        nulls: None,
-                    }),
-                    high,
-                    count_col(&counts[range]),
-                ]
+                emit_int_avg_partial(&sums[range.clone()], &counts[range], |sum| sum)
             }
             Self::IntAvg { sums, counts } => {
                 let vals: Vec<_> = range
@@ -1284,7 +1242,7 @@ impl NumericAcc {
                 vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
             }
             Self::Stddev { counts, means, m2s } if mode == HashAggMode::Partial => vec![
-                count_col(&counts[range.clone()]),
+                emit_count_col(&counts[range.clone()], true),
                 doubles(&means[range.clone()], None),
                 doubles(&m2s[range], None),
             ],
@@ -1307,7 +1265,7 @@ impl NumericAcc {
                 means,
                 m2s,
             } if mode == HashAggMode::Partial => vec![
-                count_col(&counts[range.clone()]),
+                emit_count_col(&counts[range.clone()], true),
                 Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&origins[range.clone()]),
                     nulls: None,

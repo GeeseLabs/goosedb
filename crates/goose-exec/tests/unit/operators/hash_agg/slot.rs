@@ -387,6 +387,60 @@ mod slot_tests {
     }
 
     #[test]
+    fn packed_integer_partials_compact_only_uniform_valid_slices() {
+        use ScalarValue::Int64;
+        use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccCol;
+        use goose_exec::test_utils::primitives::span::Wide128;
+
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let specs = [
+            goose_ir::count(goose_ir::col("v")),
+            goose_ir::sum(goose_ir::col("v")),
+            goose_ir::avg(goose_ir::col("v")),
+        ]
+        .map(|expr| AggSpec::from_expr(&expr, &schema).unwrap());
+        let specs = Arc::new(Vec::from(specs));
+        let sums = [7, -8, -6, 0].map(Wide128::from_i64).to_vec();
+        let counts = vec![1, 2, 2, 0];
+        let columns = [
+            PrimitiveAccCol::Count {
+                counts: counts.clone(),
+                star: false,
+            },
+            PrimitiveAccCol::SumI64 {
+                sums: sums.clone(),
+                has_val: vec![1, 1, 1, 0],
+                output_type: DataType::Int64,
+            },
+            PrimitiveAccCol::AvgI64 { sums, counts },
+        ];
+
+        for (start, expected_count, expected_sum) in [(0, 3, -1), (1, 4, -14), (2, 2, -6)] {
+            let mut partials = Vec::new();
+            for (col, spec) in columns.iter().zip(specs.iter()) {
+                partials.extend(
+                    col.emit_slice(start, 2, spec, HashAggMode::Partial)
+                        .unwrap(),
+                );
+            }
+            // Both counts and the two high words can be shared only in the middle pair.
+            for i in [0, 2, 4, 5] {
+                assert_eq!(matches!(&partials[i], Vector::Constant(_)), start == 1);
+            }
+            let mut dst = ColumnarAccs::new(specs.clone());
+            dst.push_group();
+            dst.merge_partials(&[0, 0], &[], &partials).unwrap();
+            let out = dst.emit_columns(0, 1, HashAggMode::Final).unwrap();
+            assert_eq!(out[0].get_scalar(0), Int64(expected_count));
+            assert_eq!(out[1].get_scalar(0), Int64(expected_sum));
+            assert_eq!(
+                out[2].get_scalar(0),
+                ScalarValue::Float64(expected_sum as f64 / expected_count as f64)
+            );
+        }
+    }
+
+    #[test]
     fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
         let spec = AggSpec {
             func: AggFunc::Sum,
