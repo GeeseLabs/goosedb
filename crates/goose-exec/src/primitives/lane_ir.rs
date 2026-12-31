@@ -382,8 +382,8 @@ pub struct LaneProgram {
     input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
-    /// Conditional evaluation or deferred outputs can change same-row fault precedence.
-    recheck_faults: bool,
+    /// Registers defined before this point can report a live SQL fault directly.
+    direct_fault_regs: usize,
 }
 
 impl LaneProgram {
@@ -523,10 +523,10 @@ impl TileOutcome {
         program: &LaneProgram,
         regs: &TileRegisterFile,
     ) -> Option<exn::Exn<ExecError>> {
-        if program.recheck_faults {
+        let (failed, lane) = self.first_arithmetic?;
+        if usize::from(failed.0) >= program.direct_fault_regs {
             return None;
         }
-        let (failed, lane) = self.first_arithmetic?;
         let expected = match self.error_kind {
             KernelErrorKind::DivisionByZero => ErrorCode::DivisionByZero,
             KernelErrorKind::Overflow => ErrorCode::Overflow,

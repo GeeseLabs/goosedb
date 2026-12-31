@@ -917,6 +917,9 @@ impl LaneProjection {
             {
                 ProjectSource::Register(reg)
             } else {
+                if !node.infallible {
+                    lowerer.defer_output();
+                }
                 fallback.push(id);
                 slots.push(ProjectSlot::Fallback);
                 continue;
@@ -944,9 +947,7 @@ impl LaneProjection {
         if !has_filters && lane_outputs.is_empty() {
             return None;
         }
-        let mut program = lowerer.finish_with_inputs(&block.used_slots);
-        // A deferred projection can fail before the witnessed instruction on the same row.
-        program.recheck_faults |= !fallback.is_empty();
+        let program = lowerer.finish_with_inputs(&block.used_slots);
         // Retain the bound kernels and nested guards of unsupported outputs.
         let fallback_program = (!fallback.is_empty()).then(|| schedule(block, &fallback));
         // Only register inputs count for the dictionary shortcut.

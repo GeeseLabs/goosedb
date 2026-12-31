@@ -103,7 +103,7 @@ pub struct LaneLowerer {
     const128_cache: HashMap<Wide128, Reg>,
     last_filter: Option<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
-    recheck_case: bool,
+    recheck_from: Option<usize>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
 }
@@ -132,7 +132,7 @@ impl LaneLowerer {
             const128_cache: HashMap::new(),
             last_filter: None,
             intermediate_filters: Vec::new(),
-            recheck_case: false,
+            recheck_from: None,
             mask_depth: 0,
         }
     }
@@ -357,6 +357,12 @@ impl LaneLowerer {
         })
     }
 
+    /// A deferred output can precede later register definitions on the same
+    /// row. Earlier definitions keep their original evaluation order.
+    pub(super) fn defer_output(&mut self) {
+        self.recheck_from.get_or_insert(self.reg_types.len());
+    }
+
     /// Commit a projection slot only when its result matches the requested output type.
     /// Scalar lowering appends instructions and registers without rebinding columns or filters.
     pub(in crate::primitives) fn try_lower_output(
@@ -368,7 +374,7 @@ impl LaneLowerer {
         let insts = self.insts.len();
         let regs = self.reg_types.len();
         let depth = self.mask_depth;
-        let recheck_case = self.recheck_case;
+        let recheck_from = self.recheck_from;
         if let Some(value) = self.lower_node(region, id)
             && value.data_type == *output
         {
@@ -377,7 +383,7 @@ impl LaneLowerer {
 
         self.insts.truncate(insts);
         self.mask_depth = depth;
-        self.recheck_case = recheck_case;
+        self.recheck_from = recheck_from;
         if self.reg_types.len() != regs {
             self.reg_types.truncate(regs);
             self.col_cache.retain(|_, reg| usize::from(reg.0) < regs);
@@ -723,7 +729,9 @@ impl LaneLowerer {
                     // Searched CASE can retry as a scalar. Conditional aggregate
                     // arguments can also run WHEN through predicate_mask even
                     // when general expression evaluation uses a scalar condition.
-                    self.recheck_case |= !cond_expr.nodes[id].infallible;
+                    if !cond_expr.nodes[id].infallible {
+                        self.recheck_from = Some(0);
+                    }
                     let cond = if simple.is_some() {
                         self.lower_filter_truth(&mut LaneRegion::new(cond_expr), id, None)?
                     } else {
@@ -1522,10 +1530,10 @@ impl LaneLowerer {
             input_bindings: self.input_bindings,
             checked_slots,
             insts: self.insts,
+            direct_fault_regs: self.recheck_from.unwrap_or(self.reg_types.len()),
             reg_types: self.reg_types,
             used_cols,
             intermediate_filters: self.intermediate_filters,
-            recheck_faults: self.recheck_case,
         }
     }
 }
