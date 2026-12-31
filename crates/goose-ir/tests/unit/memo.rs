@@ -458,3 +458,282 @@ fn borrowed_and_shared_property_accessors_preserve_arc_identity() {
     assert_eq!(shared_derived.constants, owned_derived.constants);
     assert_eq!(shared_derived.infallible, owned_derived.infallible);
 }
+
+#[test]
+fn physical_expr_and_memo_distinguish_subquery_window_rows_and_wide_children() {
+    use std::hash::DefaultHasher;
+    use std::hash::Hasher;
+
+    use goose_ir::AggFunc;
+    use goose_ir::AsofJoinType;
+    use goose_ir::AsofMatchOp;
+    use goose_ir::BinaryOp;
+    use goose_ir::FrameBound;
+    use goose_ir::JoinKind;
+    use goose_ir::RangeOffset;
+    use goose_ir::ScalarFunc;
+    use goose_ir::SortExpr;
+    use goose_ir::UnaryOp;
+    use goose_ir::WindowExpr;
+    use goose_ir::WindowFrame;
+    use goose_ir::WindowFunc;
+    use goose_ir::memo::physical_expr_eq;
+    use goose_ir::memo::physical_expr_hash;
+    use goose_ir::types::OrderedF64;
+
+    let hash_expr = |e: &Expr| {
+        let mut h = DefaultHasher::new();
+        physical_expr_hash(e, &mut h);
+        h.finish()
+    };
+
+    // Bound columns with the same ColumnId compare equal via Expr::PartialEq,
+    // yet must remain distinct under physical_expr_eq when qualifier/name/data_type differ.
+    let col_base = goose_ir::col_with_id(ColumnId(7), Some("t1".into()), "a", DataType::Int64);
+    let col_q2 = goose_ir::col_with_id(ColumnId(7), Some("t2".into()), "a", DataType::Int64);
+    let col_name2 = goose_ir::col_with_id(ColumnId(7), Some("t1".into()), "b", DataType::Int64);
+    let col_type2 = goose_ir::col_with_id(ColumnId(7), Some("t1".into()), "a", DataType::Int32);
+    for other in [&col_q2, &col_name2, &col_type2] {
+        assert_eq!(&col_base, other);
+        assert!(!physical_expr_eq(&col_base, other));
+    }
+    assert!(physical_expr_eq(&col_base, &col_base.clone()));
+    assert_eq!(hash_expr(&col_base), hash_expr(&col_base.clone()));
+
+    // Operators differing only in cached data_type stay distinct physically.
+    let bin_i64 = Expr::BinaryExpr {
+        left: Box::new(col_base.clone()),
+        op: BinaryOp::Add,
+        right: Box::new(goose_ir::lit(1_i64)),
+        data_type: DataType::Int64,
+    };
+    let bin_f64 = Expr::BinaryExpr {
+        left: Box::new(col_base.clone()),
+        op: BinaryOp::Add,
+        right: Box::new(goose_ir::lit(1_i64)),
+        data_type: DataType::Float64,
+    };
+    assert_eq!(bin_i64, bin_f64);
+    assert!(!physical_expr_eq(&bin_i64, &bin_f64));
+
+    let unary_i64 = Expr::UnaryExpr {
+        op: UnaryOp::Neg,
+        expr: Box::new(col_base.clone()),
+        data_type: DataType::Int64,
+    };
+    let unary_i32 = Expr::UnaryExpr {
+        op: UnaryOp::Neg,
+        expr: Box::new(col_base.clone()),
+        data_type: DataType::Int32,
+    };
+    assert_eq!(unary_i64, unary_i32);
+    assert!(!physical_expr_eq(&unary_i64, &unary_i32));
+
+    let agg_expr = |data_type| Expr::Aggregate {
+        func: AggFunc::Sum,
+        args: vec![col_base.clone()],
+        order_by: vec![],
+        distinct: false,
+        ignore_nulls: false,
+        limit: None,
+        filter: None,
+        data_type,
+    };
+    let agg_i64 = agg_expr(DataType::Int64);
+    let agg_dec = agg_expr(DataType::Decimal(38, 0));
+    assert_eq!(agg_i64, agg_dec);
+    assert!(!physical_expr_eq(&agg_i64, &agg_dec));
+
+    // Wide child lists (> 4 children) exercise lockstep overflow handling in physical_expr_eq.
+    let wide_a = Expr::ScalarFunction {
+        func: ScalarFunc::Concat,
+        args: vec![
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+        ],
+        data_type: DataType::Utf8,
+    };
+    let wide_b = Expr::ScalarFunction {
+        func: ScalarFunc::Concat,
+        args: vec![
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_base.clone(),
+            col_q2.clone(),
+        ],
+        data_type: DataType::Utf8,
+    };
+    assert_eq!(wide_a, wide_b);
+    assert!(!physical_expr_eq(&wide_a, &wide_b));
+    assert!(physical_expr_eq(&wide_a, &wide_a.clone()));
+    assert_eq!(hash_expr(&wide_a), hash_expr(&wide_a.clone()));
+
+    let mk_case = |else_leaf: Expr| Expr::Case {
+        operand: None,
+        when_then: vec![
+            (goose_ir::lit(true), col_base.clone()),
+            (goose_ir::lit(false), col_base.clone()),
+            (goose_ir::lit(true), col_base.clone()),
+        ],
+        else_expr: Some(Box::new(else_leaf)),
+        data_type: DataType::Int64,
+    };
+    let case_a = mk_case(col_base.clone());
+    let case_b = mk_case(col_name2.clone());
+    assert_eq!(case_a, case_b);
+    assert!(!physical_expr_eq(&case_a, &case_b));
+
+    // Nested subquery plans differing only in Values float sign, field qualifiers,
+    // Aggregate default_groups, or Window RangeOffset float sign / cached type.
+    let f_q1 = Field::new("v", DataType::Float64, false)
+        .with_id(ColumnId(1))
+        .with_qualifier("q1");
+    let f_q2 = Field::new("v", DataType::Float64, false)
+        .with_id(ColumnId(1))
+        .with_qualifier("q2");
+    let vals_pos = LogicalPlan::Values {
+        schema: Schema::new(vec![f_q1.clone()]),
+        rows: vec![vec![ScalarValue::Float64(0.0)]],
+    };
+    let vals_neg = LogicalPlan::Values {
+        schema: Schema::new(vec![f_q1.clone()]),
+        rows: vec![vec![ScalarValue::Float64(-0.0)]],
+    };
+    let vals_q2 = LogicalPlan::Values {
+        schema: Schema::new(vec![f_q2.clone()]),
+        rows: vec![vec![ScalarValue::Float64(0.0)]],
+    };
+    assert_eq!(vals_pos, vals_neg);
+    assert_eq!(vals_pos, vals_q2);
+
+    let sub_pos = Expr::ScalarSubquery(Box::new(vals_pos.clone()));
+    let sub_neg = Expr::ScalarSubquery(Box::new(vals_neg.clone()));
+    let sub_q2 = Expr::ScalarSubquery(Box::new(vals_q2.clone()));
+    assert_eq!(sub_pos, sub_neg);
+    assert_eq!(sub_pos, sub_q2);
+    assert!(!physical_expr_eq(&sub_pos, &sub_neg));
+    assert!(!physical_expr_eq(&sub_pos, &sub_q2));
+    assert!(physical_expr_eq(&sub_neg, &sub_neg.clone()));
+    assert_eq!(hash_expr(&sub_neg), hash_expr(&sub_neg.clone()));
+
+    let exists_pos = Expr::Exists {
+        subquery: Box::new(vals_pos.clone()),
+        negated: false,
+    };
+    let exists_neg = Expr::Exists {
+        subquery: Box::new(vals_neg.clone()),
+        negated: false,
+    };
+    assert!(!physical_expr_eq(&exists_pos, &exists_neg));
+
+    let in_sub_pos = Expr::InSubquery {
+        comparison: BinaryOp::Eq,
+        expr: Box::new(col_base.clone()),
+        subquery: Box::new(vals_pos.clone()),
+        negated: false,
+    };
+    let in_sub_neg = Expr::InSubquery {
+        comparison: BinaryOp::Eq,
+        expr: Box::new(col_base.clone()),
+        subquery: Box::new(vals_neg.clone()),
+        negated: false,
+    };
+    assert!(!physical_expr_eq(&in_sub_pos, &in_sub_neg));
+
+    // PlanMemo interning distinguishes Values(-0.0/+0.0), Aggregate default_groups(-0.0/+0.0),
+    // Window RangeOffset(-0.0/+0.0) & data_type, JoinKind operand types, Sort operand types,
+    // and Unnest field qualifiers.
+    let mut memo = PlanMemo::new();
+    assert_ne!(memo.intern(&vals_pos), memo.intern(&vals_neg));
+    assert_ne!(memo.intern(&vals_pos), memo.intern(&vals_q2));
+
+    let agg_plan = |val: ScalarValue| LogicalPlan::Aggregate {
+        default_groups: vec![vec![val]],
+        input: Box::new(vals_pos.clone()),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![f_q1.clone()]),
+    };
+    let agg_pos = agg_plan(ScalarValue::Float64(0.0));
+    let agg_neg = agg_plan(ScalarValue::Float64(-0.0));
+    assert_eq!(agg_pos, agg_neg);
+    assert_ne!(memo.intern(&agg_pos), memo.intern(&agg_neg));
+    assert!(!physical_expr_eq(
+        &Expr::ScalarSubquery(Box::new(agg_pos)),
+        &Expr::ScalarSubquery(Box::new(agg_neg)),
+    ));
+
+    let mk_window = |offset: f64, dt: DataType| LogicalPlan::Window {
+        input: Box::new(vals_pos.clone()),
+        window_exprs: vec![WindowExpr {
+            func: WindowFunc::Sum,
+            args: vec![goose_ir::col_ref(&f_q1)],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(goose_ir::col_ref(&f_q1), true, false)],
+            frame: Some(WindowFrame::Range {
+                start: FrameBound::Preceding(RangeOffset::Float(OrderedF64(offset))),
+                end: FrameBound::CurrentRow,
+            }),
+            filter: None,
+            ignore_nulls: false,
+            data_type: dt,
+        }],
+        partition_limit: None,
+        schema: Schema::new(vec![f_q1.clone()]),
+    };
+    let win_pos = mk_window(0.0, DataType::Float64);
+    let win_neg = mk_window(-0.0, DataType::Float64);
+    let win_dt = mk_window(0.0, DataType::Float32);
+    assert_eq!(win_pos, win_neg);
+    assert_eq!(win_pos, win_dt);
+    assert_ne!(memo.intern(&win_pos), memo.intern(&win_neg));
+    assert_ne!(memo.intern(&win_pos), memo.intern(&win_dt));
+    assert!(!physical_expr_eq(
+        &Expr::ScalarSubquery(Box::new(win_pos.clone())),
+        &Expr::ScalarSubquery(Box::new(win_neg)),
+    ));
+    assert!(!physical_expr_eq(
+        &Expr::ScalarSubquery(Box::new(win_pos)),
+        &Expr::ScalarSubquery(Box::new(win_dt)),
+    ));
+
+    let mk_asof = |rhs: Expr| LogicalPlan::Join {
+        left: Box::new(vals_pos.clone()),
+        right: Box::new(vals_pos.clone()),
+        kind: JoinKind::asof(AsofJoinType::Left, col_base.clone(), rhs, AsofMatchOp::GtEq),
+        condition: None,
+        schema: Schema::new(vec![f_q1.clone()]),
+    };
+    assert_ne!(
+        memo.intern(&mk_asof(col_base.clone())),
+        memo.intern(&mk_asof(col_q2.clone()))
+    );
+
+    let mk_mark = |rhs: Expr| LogicalPlan::Join {
+        left: Box::new(vals_pos.clone()),
+        right: Box::new(vals_pos.clone()),
+        kind: JoinKind::mark_in(col_base.clone(), rhs),
+        condition: None,
+        schema: Schema::new(vec![f_q1.clone()]),
+    };
+    assert_ne!(
+        memo.intern(&mk_mark(col_base.clone())),
+        memo.intern(&mk_mark(col_type2.clone()))
+    );
+
+    let mk_unnest = |field: Field| LogicalPlan::Unnest {
+        mode: UnnestMode::Unnest,
+        outer_on: None,
+        input: Box::new(vals_pos.clone()),
+        exprs: vec![col_base.clone()],
+        fields: vec![field],
+    };
+    assert_ne!(memo.intern(&mk_unnest(f_q1)), memo.intern(&mk_unnest(f_q2)));
+}

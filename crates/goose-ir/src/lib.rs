@@ -75,6 +75,7 @@ pub mod tree;
 pub mod types {
     pub use goose_types::temporal::*;
     pub use goose_types::types::*;
+    pub use goose_value::BitwiseScalar;
     pub use goose_value::ScalarValue;
     pub use goose_value::VariantBuilderExt;
     pub use goose_value::cast_variant_ref;

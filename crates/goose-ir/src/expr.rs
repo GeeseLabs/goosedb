@@ -237,21 +237,8 @@ pub(crate) use impl_node_clone;
 
 impl_ir_clone!(Expr, data_type);
 
-/// Hash matching [`ScalarValue::structural_eq`]. Keeps `ScalarValue`'s existing hash order
-/// before appending representation-specific fields for consumers that fingerprint expressions.
-pub(crate) fn literal_identity_hash<H: Hasher>(value: &ScalarValue, state: &mut H) {
-    value.hash(state);
-    match value {
-        ScalarValue::Decimal128(_, precision, scale) => (precision, scale).hash(state),
-        ScalarValue::Float32(v) => v.to_bits().hash(state),
-        ScalarValue::Float64(v) => v.to_bits().hash(state),
-        ScalarValue::Variant(v) => v.as_bytes().hash(state),
-        _ => {}
-    }
-}
-
-/// A literal compared and hashed by representation, as [`Expr::Literal`] is, rather
-/// than by SQL value.
+/// A literal compared and hashed by physical representation via [`ScalarValue::bitwise_eq`]
+/// and [`ScalarValue::bitwise_hash`], as [`Expr::Literal`] is, rather than by SQL value.
 #[derive(Clone, Debug)]
 pub struct LiteralIdentity(pub ScalarValue);
 
@@ -269,16 +256,18 @@ impl LiteralIdentity {
 }
 
 impl PartialEq for LiteralIdentity {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0.structural_eq(&other.0)
+        self.0.bitwise_eq(&other.0)
     }
 }
 
 impl Eq for LiteralIdentity {}
 
 impl Hash for LiteralIdentity {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        literal_identity_hash(&self.0, state);
+        self.0.bitwise_hash(state);
     }
 }
 
@@ -303,7 +292,6 @@ macro_rules! for_each_expr_identity_variant {
         }
     };
 }
-pub(crate) use for_each_expr_identity_variant;
 
 macro_rules! impl_expr_identity {
     ($($tuple:ident),*; $($variant:ident { $($field:ident),+ } $(ignoring $cached:ident)?),*) => {
@@ -318,7 +306,7 @@ macro_rules! impl_expr_identity {
                         Self::OuterColumn { id: other_id, qualifier: q, name: n, depth: d, .. }
                             if depth == d && col_identity_eq(*id, qualifier, name, *other_id, q, n)),
                     Self::Literal(left) => matches!(other,
-                        Self::Literal(right) if left.structural_eq(right)),
+                        Self::Literal(right) if left.bitwise_eq(right)),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => {
                         let left = ($($field,)+);
@@ -339,7 +327,7 @@ macro_rules! impl_expr_identity {
                         col_identity_hash(*id, qualifier, name, state);
                         depth.hash(state);
                     }
-                    Self::Literal(value) => literal_identity_hash(value, state),
+                    Self::Literal(value) => value.bitwise_hash(state),
                     $(Self::$tuple(inner) => inner.hash(state),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => { $($field.hash(state);)+ },)*
                 }
