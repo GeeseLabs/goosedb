@@ -528,6 +528,9 @@ impl LaneProjection {
             let (out_nulls, used_codes) = dict.active_codes(active_bm);
             let used_sel =
                 (!used_codes.all_set()).then(|| SelectivityVector::from_bitmap(used_codes));
+            if used_sel.is_none() {
+                used_guard = EvalScratchGuard::default();
+            }
             (out_nulls, used_sel)
         };
         let dict_batch = match synthetic_single_col_batch(

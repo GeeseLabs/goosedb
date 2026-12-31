@@ -397,8 +397,18 @@ pub(crate) fn eval_json_extract_scalar(
     let mut builder = VariantBuilder::new();
     let mut bytes = Vec::new();
     let mut scratch = String::new();
+    struct TempEvalRelease(Option<usize>);
+    impl Drop for TempEvalRelease {
+        fn drop(&mut self) {
+            if let Some(mark) = self.0 {
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+            }
+        }
+    }
     let constant = args.iter().all(|v| v.broadcast_value().is_some());
     let rows = if constant { 1 } else { len };
+    let constant_temp = TempEvalRelease(constant.then(goose_vector::eval_memory::held_bytes));
     let mut out = StringViewBuilder::try_with_capacity(rows).map_err(FunctionError::from_vector)?;
     for row in 0..rows {
         if !constant && active.is_some_and(|s| !s.is_selected(row)) {
@@ -460,13 +470,28 @@ pub(crate) fn eval_json_extract_scalar(
     }
     let result = Vector::Flat(out.finish());
     if constant {
-        if let Some(text) = text_at(&result, 0)? {
-            goose_vector::eval_memory::try_reserve_eval_bytes(text.len())
+        let scalar = result.get_scalar(0);
+        let payload = text_at(&result, 0)?.map_or(0, str::len);
+        drop(result);
+        drop(constant_temp);
+        let mask = active.and_then(SelectivityVector::bitmap);
+        let base = Vector::new_constant(scalar, len);
+        let broadcast = if mask.is_some_and(|m| !m.all_set() && m.any_set()) {
+            base.cast_workspace(&DataType::Utf8, true)
+        } else {
+            0
+        };
+        let mut guard = EvalScratchGuard::default();
+        if goose_vector::eval_memory::is_active() {
+            guard
+                .try_reserve_total(payload.saturating_add(broadcast))
                 .map_err(FunctionError::from_vector)?;
         }
-        return Vector::new_constant(result.get_scalar(0), len)
-            .with_active_rows(active.and_then(SelectivityVector::bitmap))
-            .map_err(FunctionError::from_vector);
+        let masked = base
+            .with_active_rows(mask)
+            .map_err(FunctionError::from_vector)?;
+        guard.transfer_to_scope();
+        return Ok(masked);
     }
     Ok(result)
 }
@@ -699,8 +724,23 @@ pub fn eval_variant_field_path(
             .and_then(normalize_extracted)
     };
     if src.broadcast_value().is_some() {
-        return constant_lookup(lookup(0), text, len)?
-            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+        let mark = goose_vector::eval_memory::held_bytes();
+        let mask = active.and_then(SelectivityVector::bitmap);
+        let base = constant_lookup(lookup(0), text, len)?;
+        if goose_vector::eval_memory::is_active()
+            && mask.is_some_and(|m| !m.all_set() && m.any_set())
+        {
+            let broadcast = base.cast_workspace(&base.data_type(), true);
+            if broadcast > 0
+                && let Err(err) = goose_vector::eval_memory::try_reserve_eval_bytes(broadcast)
+            {
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+                return Err(FunctionError::from_vector(err));
+            }
+        }
+        return base
+            .with_active_rows(mask)
             .map_err(FunctionError::from_vector);
     }
     collect_lookup(len, text, |i| {

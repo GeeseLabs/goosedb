@@ -38,6 +38,7 @@ use goose_vector::vector::Vector;
 
 use crate::error::FunctionError;
 use crate::kernels::decimal_arith::decimal_magnitude_bound;
+use crate::kernels::variant_display_bytes;
 use crate::kernels::variant_scratch_bytes;
 use crate::temporal::MICROS_PER_DAY;
 
@@ -255,14 +256,73 @@ pub fn cast_vector_with_active(
         return Ok(Vector::new_null(target.clone(), len));
     }
     if let Vector::Constant(constant) = vec {
-        let value = match constant.value().cast_to(target) {
-            Ok(value) => value,
-            Err(error) if try_mode && error.code().is_try_recoverable() => {
-                ScalarValue::Null(target.clone())
+        let mut scratch = EvalScratchGuard::default();
+        let active_mem = goose_vector::eval_memory::is_active();
+        let value = if active_mem
+            && let (ScalarValue::Variant(v), DataType::Utf8) = (constant.value(), target)
+        {
+            let vref = v.as_ref();
+            if matches!(vref, VariantRef::JsonNull) {
+                ScalarValue::Null(DataType::Utf8)
+            } else {
+                let bytes = variant_display_bytes(vref);
+                scratch.try_reserve_total(bytes)?;
+                if let VariantRef::String(s) = vref {
+                    ScalarValue::Utf8(s.to_owned())
+                } else {
+                    let mut output = String::with_capacity(bytes);
+                    vref.display_text(&mut output)
+                        .expect("non-null display value");
+                    ScalarValue::Utf8(output)
+                }
             }
-            Err(error) => return Err(VectorError::from(error).into()),
+        } else {
+            if active_mem {
+                let work = match (constant.value(), target) {
+                    (ScalarValue::Utf8(s), DataType::Variant) => {
+                        VariantVectorBuilder::row_workspace(s.len(), 1)
+                    }
+                    (ScalarValue::Binary(b), DataType::Variant) => {
+                        VariantVectorBuilder::row_workspace(b.len(), 1)
+                    }
+                    (ScalarValue::Utf8(s), DataType::Binary) => s.len(),
+                    (ScalarValue::Binary(b), DataType::Utf8) => b.len(),
+                    (ScalarValue::Variant(v), DataType::Binary) => v.as_bytes().len(),
+                    _ => 0,
+                };
+                if work > 0 {
+                    scratch.try_reserve_total(work)?;
+                }
+            }
+            match constant.value().cast_to(target) {
+                Ok(value) => value,
+                Err(error) if try_mode && error.code().is_try_recoverable() => {
+                    ScalarValue::Null(target.clone())
+                }
+                Err(error) => return Err(VectorError::from(error).into()),
+            }
         };
-        return Vector::new_constant(value, len).with_active_rows(active);
+        if value.is_null() {
+            return Ok(Vector::new_null(target.clone(), len));
+        }
+        let base = Vector::new_constant(value, len);
+        if active_mem {
+            let retained = match base.broadcast_value() {
+                Some(ScalarValue::Utf8(s)) => s.len(),
+                Some(ScalarValue::Binary(b)) => b.len(),
+                Some(ScalarValue::Variant(v)) => v.as_bytes().len(),
+                _ => 0,
+            };
+            let broadcast = if active.is_some_and(|m| !m.all_set() && m.any_set()) {
+                base.cast_workspace(target, true)
+            } else {
+                0
+            };
+            scratch.try_resize(retained.saturating_add(broadcast))?;
+        }
+        let masked = base.with_active_rows(active)?;
+        scratch.transfer_to_scope();
+        return Ok(masked);
     }
     let mut retry = EvalScratchGuard::default();
     if let Vector::Dictionary(dict) = vec

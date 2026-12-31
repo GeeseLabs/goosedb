@@ -41,7 +41,6 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
-use goose_vector::bitmap::combine_nulls;
 use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::FunctionError;
@@ -370,7 +369,7 @@ fn write_json(
 
 enum VariantSource<'a> {
     Const(&'a goose_ir::VariantValue),
-    Flat(FlatVector),
+    Vector(&'a Vector),
 }
 
 fn prepare_variant_unary<'a>(
@@ -398,14 +397,13 @@ fn prepare_variant_unary<'a>(
         };
         return Ok(Ok(VariantSource::Const(v)));
     }
-    let flat = arg.to_flat();
-    if !matches!(flat, FlatVector::Variant { .. }) {
+    if arg.data_type() != DataType::Variant {
         exn::bail!(FunctionError::type_mismatch(format!(
             "{fn_name} expects Variant, got {}",
-            flat.data_type()
+            arg.data_type()
         )));
     }
-    Ok(Ok(VariantSource::Flat(flat)))
+    Ok(Ok(VariantSource::Vector(arg)))
 }
 
 /// `VARIANT_TYPEOF(v)` -> UTF-8 runtime type tag name.
@@ -423,27 +421,21 @@ pub(crate) fn eval_variant_typeof(
             ScalarValue::Utf8(v.as_ref().type_name().to_string()),
             len,
         )),
-        VariantSource::Flat(FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        }) => {
-            let arena_s = arena.as_slice();
+        VariantSource::Vector(vec) => {
             let mut out =
                 StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
-            for (i, slice) in slices.as_slice().iter().enumerate() {
-                if active.is_some_and(|s| !s.is_selected(i))
-                    || nulls.as_ref().is_some_and(|n| !n.is_set(i))
-                {
+            for i in 0..len {
+                if active.is_some_and(|s| !s.is_selected(i)) {
                     out.append_null();
-                } else {
-                    out.try_append_str(slice.as_variant(arena_s).type_name())
+                } else if let Some(value) = vec.variant_at(i) {
+                    out.try_append_str(value.type_name())
                         .map_err(FunctionError::from_vector)?;
+                } else {
+                    out.append_null();
                 }
             }
             Ok(Vector::Flat(out.finish()))
         }
-        VariantSource::Flat(_) => unreachable!(),
     }
 }
 
@@ -465,17 +457,11 @@ pub(crate) fn eval_array_length(
             };
             Ok(Vector::new_constant(scalar, len))
         }
-        VariantSource::Flat(FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        }) => {
-            let arena_s = arena.as_slice();
+        VariantSource::Vector(vec) => {
             let mut out_nulls = None;
             let values = AlignedBuffer::from_fn(len, |i| {
                 if active.is_none_or(|s| s.is_selected(i))
-                    && nulls.as_ref().is_none_or(|n| n.is_set(i))
-                    && let VariantRef::Array(a) = slices[i].as_variant(arena_s)
+                    && let Some(VariantRef::Array(a)) = vec.variant_at(i)
                 {
                     return a.len() as i64;
                 }
@@ -489,7 +475,6 @@ pub(crate) fn eval_array_length(
                 nulls: out_nulls.map(MutableBitmap::freeze),
             }))
         }
-        VariantSource::Flat(_) => unreachable!(),
     }
 }
 
@@ -538,21 +523,14 @@ pub(crate) fn eval_object_keys(
             };
             Ok(Vector::new_constant(scalar, len))
         }
-        VariantSource::Flat(FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        }) => {
-            let arena_s = arena.as_slice();
+        VariantSource::Vector(vec) => {
             let mut out =
                 VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
             let mut vb = VariantBuilder::new();
-            for (i, slice) in slices.as_slice().iter().enumerate() {
-                if active.is_some_and(|s| !s.is_selected(i))
-                    || nulls.as_ref().is_some_and(|n| !n.is_set(i))
-                {
+            for i in 0..len {
+                if active.is_some_and(|s| !s.is_selected(i)) {
                     out.append_null();
-                } else if let VariantRef::Object(obj) = slice.as_variant(arena_s) {
+                } else if let Some(VariantRef::Object(obj)) = vec.variant_at(i) {
                     if goose_vector::eval_memory::is_active() {
                         out.try_reserve_row(obj.iter().map(|(k, _)| k.len()).sum(), obj.len())
                             .map_err(FunctionError::from_vector)?;
@@ -568,7 +546,6 @@ pub(crate) fn eval_object_keys(
                 out.try_finish().map_err(FunctionError::from_vector)?,
             ))
         }
-        VariantSource::Flat(_) => unreachable!(),
     }
 }
 
@@ -588,25 +565,25 @@ pub(crate) fn eval_is_null_value(
             ScalarValue::Boolean(v.as_ref().is_json_null()),
             len,
         )),
-        VariantSource::Flat(FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        }) => {
-            let arena_s = arena.as_slice();
-            let nulls = combine_nulls(nulls.as_ref(), active.and_then(SelectivityVector::bitmap));
+        VariantSource::Vector(vec) => {
             let mut vals = MutableBitmap::with_capacity(len);
-            for (i, slice) in slices.as_slice().iter().enumerate() {
-                vals.push(
-                    nulls.as_ref().is_none_or(|valid| valid.is_set(i))
-                        && slice.as_variant(arena_s).is_json_null(),
-                );
+            let mut out_nulls = None;
+            for i in 0..len {
+                if active.is_none_or(|s| s.is_selected(i))
+                    && let Some(value) = vec.variant_at(i)
+                {
+                    vals.push(value.is_json_null());
+                } else {
+                    vals.push(false);
+                    out_nulls
+                        .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                        .unset(i);
+                }
             }
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
-                nulls,
+                nulls: out_nulls.map(MutableBitmap::freeze),
             }))
         }
-        VariantSource::Flat(_) => unreachable!(),
     }
 }
