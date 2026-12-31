@@ -21,15 +21,16 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_ir::VariantRef;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::ConstantVector;
 use goose_vector::FlatVector;
-use goose_vector::GooseFrame;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
+use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
@@ -65,6 +66,8 @@ use crate::paged::decode_bytes::decode_dict_codes_selected;
 use crate::paged::decode_bytes::decode_plain_bytes_owned;
 use crate::paged::decode_bytes::decode_plain_bytes_selected_to_vector;
 use crate::paged::decode_bytes::decode_plain_bytes_to_vector;
+use crate::paged::decode_bytes::decode_plain_variant_selected_to_vector;
+use crate::paged::decode_bytes::decode_plain_variant_to_vector;
 use crate::paged::decode_bytes::materialize_dict_vector;
 use crate::paged::decode_bytes::select_dict_codes;
 use crate::paged::index::PageEntry;
@@ -75,6 +78,8 @@ use crate::paged::pfor::decode_pfor_selected;
 use crate::paged::pfor::decode_pfor_to_vector;
 use crate::paged::pfor::eval_pfor_predicates;
 use crate::paged::pfor::pfor_supports_predicate;
+use crate::schema::PhysicalType;
+use crate::schema::nanos_i128_to_micros;
 use crate::skip_index::predicates_reject_nulls;
 
 pub(crate) fn check_packed_bytes(
@@ -143,9 +148,12 @@ impl IntLikeFill for ForBitPackValues<'_> {
 }
 
 /// The integer family of a column, when its pages store `i64` values.
-fn int_like_kind(field: &Field, narrow_decimal_i64: bool) -> Option<IntLikeKind> {
+fn int_like_kind(field: &Field, physical_type: PhysicalType) -> Option<IntLikeKind> {
     match &field.data_type {
-        DataType::Decimal(p, s) if narrow_decimal_i64 => Some(IntLikeKind::NarrowDecimal(*p, *s)),
+        DataType::Decimal(p, s) if physical_type == PhysicalType::Int64 => {
+            Some(IntLikeKind::NarrowDecimal(*p, *s))
+        }
+        DataType::TimestampMicros if physical_type == PhysicalType::Int128 => None,
         dt => IntLikeKind::from_data_type(dt),
     }
 }
@@ -268,11 +276,20 @@ impl PageDecodeScratch {
 #[derive(Clone, Copy)]
 pub struct ColumnDecodeContext<'a> {
     pub field: &'a Field,
-    pub narrow_decimal_i64: bool,
-    /// Emit a `narrow_decimal_i64` column as `Int64` coefficients instead of `Decimal128`.
+    pub physical_type: PhysicalType,
+    /// Emit a narrow `Int64`-backed `Decimal` column as `Int64` coefficients instead of
+    /// `Decimal128`.
     pub emit_narrow_i64: bool,
     pub dict: Option<&'a SharedDict>,
     pub fsst: Option<&'a FsstTable>,
+}
+
+impl ColumnDecodeContext<'_> {
+    #[inline]
+    fn is_narrow_decimal(&self) -> bool {
+        matches!(self.field.data_type, DataType::Decimal(..))
+            && self.physical_type == PhysicalType::Int64
+    }
 }
 
 /// Per-page predicate evaluation inputs bundled for [`eval_page_predicates`].
@@ -293,7 +310,10 @@ pub fn decode_sub_block_raw(
     decomp_ctx: &mut StripeDecomp,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    if !matches!(field.data_type, DataType::Utf8 | DataType::Binary) {
+    if !matches!(
+        field.data_type,
+        DataType::Utf8 | DataType::Binary | DataType::Variant
+    ) {
         exn::bail!(IoError::data_corruption(
             "SubBlocks page on non-bytes column"
         ));
@@ -378,9 +398,10 @@ fn gather_byte_stream_split<T: Copy + Default + Send + Sync + 'static, const W: 
     Ok(out)
 }
 
-/// Decodes a `ByteStreamSplit` page body. Lane width follows the physical type: 8 bytes for
-/// `Int64`, `UInt64` and `Float64` (including narrow integers, dates, timestamps, `Float32` and
-/// `Decimal(p <= 18)`), and 16 bytes for `Int128` wide decimals.
+/// Decodes a `ByteStreamSplit` page body. Lane width follows the on-disk element width: 4 bytes
+/// for `Float32`, 8 bytes for `Int64`, `UInt64`, and `Float64` (including narrow integers, dates,
+/// narrow timestamps, and `Decimal(p <= 18)`), and 16 bytes for `Int128` wide decimals and wide
+/// timestamps.
 pub fn decode_byte_stream_split(
     body: &[u8],
     num_rows: usize,
@@ -405,10 +426,8 @@ pub fn decode_byte_stream_split(
             nulls,
         },
         DataType::Float32 => FlatVector::Float32 {
-            values: gather_byte_stream_split(body, num_rows, active_rows, |b| {
-                f64::from_le_bytes(b) as f32
-            })?
-            .freeze(),
+            values: gather_byte_stream_split(body, num_rows, active_rows, f32::from_le_bytes)?
+                .freeze(),
             nulls,
         },
         DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
@@ -418,6 +437,21 @@ pub fn decode_byte_stream_split(
             scale: *scale,
             nulls,
         },
+        DataType::TimestampMicros => {
+            let nanos = gather_byte_stream_split(body, num_rows, active_rows, i128::from_le_bytes)?;
+            let mut values = MutableBuffer::<i64>::with_capacity(nanos.len());
+            for (idx, &ns) in nanos.iter().enumerate() {
+                if nulls.as_ref().is_none_or(|b| b.is_set(idx)) {
+                    values.push(nanos_i128_to_micros(ns)?);
+                } else {
+                    values.push(0);
+                }
+            }
+            FlatVector::TimestampMicros {
+                values: values.freeze(),
+                nulls,
+            }
+        }
         _ => exn::bail!(IoError::data_corruption(
             "ByteStreamSplit page on unsupported type"
         )),
@@ -511,11 +545,26 @@ fn decode_constant_page(
                 |values, nulls| FlatVector::UInt64 { values, nulls },
             ))
         }
+        DataType::TimestampMicros => {
+            let Some((chunk, _)) = body.split_first_chunk::<16>() else {
+                exn::bail!(IoError::data_corruption(
+                    "Truncated Constant wide Timestamp page"
+                ));
+            };
+            let v = nanos_i128_to_micros(i128::from_le_bytes(*chunk))?;
+            Ok(const_or_flat_primitive(
+                v,
+                out_rows,
+                nulls,
+                ScalarValue::TimestampMicros,
+                |values, nulls| FlatVector::TimestampMicros { values, nulls },
+            ))
+        }
         DataType::Float32 => {
-            let Some((chunk, _)) = body.split_first_chunk::<8>() else {
+            let Some((chunk, _)) = body.split_first_chunk::<4>() else {
                 exn::bail!(IoError::data_corruption("Truncated Constant Float32 page"));
             };
-            let v = f64::from_bits(u64::from_le_bytes(*chunk)) as f32;
+            let v = f32::from_bits(u32::from_le_bytes(*chunk));
             Ok(const_or_flat_primitive(
                 v,
                 out_rows,
@@ -596,6 +645,27 @@ fn decode_constant_page(
                 )))
             }
         }
+        DataType::Variant => {
+            let bytes = read_const_bytes(body, "Variant")?;
+            let v = VariantRef::from_bytes(bytes)
+                .map_err(|_| IoError::data_corruption("Invalid Variant in Constant page"))?;
+            if let Some(bm) = &nulls {
+                let mut b = VariantVectorBuilder::with_capacity_and_bytes(out_rows, 0);
+                for i in 0..out_rows {
+                    if bm.is_set(i) {
+                        b.try_append_variant(v).map_err(IoError::from_vector)?;
+                    } else {
+                        b.append_null();
+                    }
+                }
+                Ok(Vector::Flat(b.finish()))
+            } else {
+                Ok(Vector::Constant(ConstantVector::new(
+                    ScalarValue::Variant(v.to_owned()),
+                    out_rows,
+                )))
+            }
+        }
         _ => exn::bail!(IoError::data_corruption("Unsupported Constant page type")),
     }
 }
@@ -672,16 +742,47 @@ fn decode_plain_page(
             scale: *s,
             nulls,
         })),
-        DataType::Float32 => Ok(Vector::Flat(FlatVector::Float32 {
-            values: decode_plain_fixed::<f32, 8>(
+        DataType::TimestampMicros => {
+            let nanos = decode_plain_fixed::<i128, 16>(
                 body,
                 num_rows,
                 active_rows,
-                "Truncated Plain Float32 page",
-                |c| f64::from_le_bytes(c) as f32,
-            )?,
-            nulls,
-        })),
+                "Truncated Plain wide Timestamp page",
+                i128::from_le_bytes,
+            )?;
+            let mut values = MutableBuffer::<i64>::with_capacity(nanos.len());
+            for (idx, &ns) in nanos.as_slice().iter().enumerate() {
+                if nulls.as_ref().is_none_or(|b| b.is_set(idx)) {
+                    values.push(nanos_i128_to_micros(ns)?);
+                } else {
+                    values.push(0);
+                }
+            }
+            Ok(Vector::Flat(FlatVector::TimestampMicros {
+                values: values.freeze(),
+                nulls,
+            }))
+        }
+        DataType::Float32 => {
+            let values = if active_rows.is_none() {
+                let needed = num_rows
+                    .checked_mul(4)
+                    .filter(|&n| n <= body.len())
+                    .ok_or_else(|| IoError::data_corruption("Truncated Plain Float32 page"))?;
+                let mut b = MutableBuffer::<f32>::with_capacity(num_rows);
+                b.extend_from_le_bytes(&body[..needed]);
+                b.freeze()
+            } else {
+                decode_plain_fixed::<f32, 4>(
+                    body,
+                    num_rows,
+                    active_rows,
+                    "Truncated Plain Float32 page",
+                    f32::from_le_bytes,
+                )?
+            };
+            Ok(Vector::Flat(FlatVector::Float32 { values, nulls }))
+        }
         DataType::Float64 => {
             let values = if active_rows.is_none() {
                 let needed = num_rows
@@ -750,6 +851,16 @@ fn decode_plain_page(
                 ),
             }
         }
+        DataType::Variant => match active_rows {
+            None => decode_plain_variant_to_vector(body, num_rows, nulls, &mut scratch.tmp_u64),
+            Some(rows) => decode_plain_variant_selected_to_vector(
+                body,
+                num_rows,
+                nulls,
+                rows,
+                &mut scratch.tmp_u64,
+            ),
+        },
         _ => exn::bail!(IoError::data_corruption("Unsupported Plain page type")),
     }
 }
@@ -772,7 +883,7 @@ fn decode_page_inner(
         None => decode_null_header(raw, num_rows)?,
         Some(rows) => decode_null_header_selected(raw, num_rows, rows)?,
     };
-    let int_kind = match int_like_kind(ctx.field, ctx.narrow_decimal_i64) {
+    let int_kind = match int_like_kind(ctx.field, ctx.physical_type) {
         Some(IntLikeKind::NarrowDecimal(..)) if ctx.emit_narrow_i64 => Some(IntLikeKind::Int64),
         kind => kind,
     };
@@ -924,7 +1035,7 @@ fn decode_page_inner(
             int_kind,
             nulls,
         ),
-        PageEncoding::Frame | PageEncoding::SubBlocks | PageEncoding::VariantShredded => {
+        PageEncoding::SubBlocks | PageEncoding::VariantShredded => {
             unreachable!("handled above")
         }
     }
@@ -936,33 +1047,10 @@ pub fn decode_page(
     ctx: ColumnDecodeContext<'_>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    let num_rows = entry.num_rows as usize;
-    let encoding = entry.encoding();
-    if encoding == PageEncoding::SubBlocks {
+    if entry.encoding() == PageEncoding::SubBlocks {
         exn::bail!(IoError::internal(
             "SubBlocks pages decode through decode_sub_blocks with the column decompressor"
         ));
-    }
-    if encoding == PageEncoding::Frame {
-        let mut slab = MutableBuffer::with_capacity(raw.len());
-        slab.extend_from_slice(raw);
-        let mut one = GooseFrame::mount_slab(goose_vector::MutableAlignedSlab::from(slab).freeze())
-            .map_err(IoError::from_vector)?;
-        if one.num_rows != num_rows
-            || one.schema.len() != 1
-            || one.schema.field(0).data_type != ctx.field.data_type
-        {
-            exn::bail!(IoError::data_corruption(
-                "Goose Frame page schema/rows mismatch"
-            ));
-        }
-        let column = one.columns.remove(0);
-        if ctx.narrow_decimal_i64 && ctx.emit_narrow_i64 {
-            return column
-                .try_narrow_decimal_to_i64()
-                .map_err(IoError::from_vector);
-        }
-        return Ok(column);
     }
     decode_page_inner(raw, entry, ctx, None, scratch)
 }
@@ -972,7 +1060,7 @@ pub fn decode_page(
 ///
 /// For random-access encodings (`Constant`, `DictBitPack`, `ForBitPack`, `Plain` fixed-width/bool,
 /// `Fsst`), skips unpacking and materializing filtered-out rows. Sequential encodings
-/// (`DeltaBitPack`, `Rle`, `SubBlocks`, `Frame`, and plain variable-width) decode the page and
+/// (`DeltaBitPack`, `Rle`, `SubBlocks`, and plain variable-width) decode the page and
 /// gather `active_rows`.
 pub fn decode_page_selected(
     raw: &[u8],
@@ -983,10 +1071,7 @@ pub fn decode_page_selected(
 ) -> Result<Vector, IoError> {
     if matches!(
         entry.encoding(),
-        PageEncoding::DeltaBitPack
-            | PageEncoding::Rle
-            | PageEncoding::SubBlocks
-            | PageEncoding::Frame
+        PageEncoding::DeltaBitPack | PageEncoding::Rle | PageEncoding::SubBlocks
     ) {
         let full = decode_page(raw, entry, ctx, scratch)?;
         return Ok(full.take(active_rows));
@@ -1006,7 +1091,7 @@ pub fn eval_page_predicates(
     scratch: &mut PageDecodeScratch,
 ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
     // Filter with the decimal scale intact. Narrow only the projected output.
-    if ctx.narrow_decimal_i64 && ctx.emit_narrow_i64 {
+    if ctx.is_narrow_decimal() && ctx.emit_narrow_i64 {
         let logical = ColumnDecodeContext {
             emit_narrow_i64: false,
             ..ctx
@@ -1136,7 +1221,7 @@ pub fn eval_page_predicates(
     // Fast path 3: PFOR pages answer integer comparisons, `BETWEEN`, `IN` lists and NULL tests
     // on the packed lanes, patching only exception rows.
     if encoding == PageEncoding::PforFastLanes1024
-        && let Some(kind) = int_like_kind(ctx.field, ctx.narrow_decimal_i64)
+        && let Some(kind) = int_like_kind(ctx.field, ctx.physical_type)
             .filter(|&kind| preds.iter().any(|p| pfor_supports_predicate(kind, p)))
     {
         let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;

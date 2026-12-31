@@ -76,7 +76,7 @@ impl GooseMorselCursor {
         let entry = &meta.shared.index.pages[p_idx];
         let decode_ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: meta.shared.narrow_decimal_i64,
+            physical_type: meta.shared.physical_type,
             emit_narrow_i64,
             dict: meta.shared.dict.as_ref(),
             fsst: meta.shared.fsst.as_deref(),

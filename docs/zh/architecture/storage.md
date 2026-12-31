@@ -29,7 +29,7 @@ GooseDB 把全部文件、对象存储、Catalog、缓存、凭据与 I/O 准入
 
 - **Parquet（`goose-parquet` + `goose-io`）**：共享 `PageIndexCache`、复用 Worker 本地快照、小对象原地解 Footer、页窗口合并连续范围读、UTF-8 保留为 `StringView`、嵌套列过滤后延迟物化。
 - **Iceberg（读 v1–v3，写 v2–v3 默认 v3）**：逻辑嵌套字段投影、删除向量、压缩与时间旅行；规划前从内存加载 Puffin Theta 去重草图与 `<= 256 KiB` 清单区间供 `JoinReorder` 使用。
-- **原生 `.goose`（`FILE_VERSION = 1`，魔数 `GOOSEDB1`）**：64 KiB 单次尾部读打开、64 MiB 条带 + Zone Map + `PGI1` 页索引 + XXH3-64 布隆过滤器、13 种列编码、`ScanByteBudget` 与 `SinkTargetLock`（完整二进制规范见 [第 10 章 (EN)](/architecture/goose-format-spec)）。
+- **原生 `.goose`（`FILE_VERSION = 1`，魔数 `GOOSEDB1`）**：64 KiB 单次尾部读打开、64 MiB 条带 + Zone Map + `PGI1` 页索引 + XXH3-64 布隆过滤器、12 种列编码、`ScanByteBudget` 与 `SinkTargetLock`（完整二进制规范见 [第 10 章 (EN)](/architecture/goose-format-spec)）。
 - **文本与扩展 SPI**：CSV/TSV/JSONL（`.gz`/`.zst`）并行解码直出 `Variant`；嵌入方可注册自定义 `FormatDriver`（自动打通 `read_<driver>`、`USING <driver>` 与 `COPY`）。
 
 ## 两级对象缓存与受控预取

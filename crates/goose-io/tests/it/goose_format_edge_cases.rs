@@ -413,12 +413,15 @@ mod round_trips {
     #[test]
     fn extremes_survive_every_codec_and_table_encoding() {
         for codec in ["none", "lz4", "zstd", "snappy", "zstd(19)"] {
-            for encoding in ["auto", "plain", "frame", "dictionary"] {
+            for encoding in ["auto", "plain", "dictionary"] {
                 let (schema, _) = extremes();
                 let column_options: BTreeMap<String, GooseColumnWriteOptions> = schema
                     .fields
                     .iter()
-                    .filter(|f| encoding != "dictionary" || f.data_type != DataType::Null)
+                    .filter(|f| {
+                        encoding != "dictionary"
+                            || !matches!(f.data_type, DataType::Null | DataType::Variant)
+                    })
                     .map(|f| {
                         (
                             f.name.clone(),
@@ -1052,7 +1055,7 @@ mod pruning {
                     "blocks",
                     GooseWriteOptions {
                         stripe_rows: Some(4),
-                        column_options: with_columns(&[("x", Some("frame"), None)]),
+                        column_options: with_columns(&[("x", Some("plain"), None)]),
                         ..GooseWriteOptions::default()
                     },
                 ),
@@ -1121,7 +1124,7 @@ mod corruption {
                 stripe_rows: Some(20),
                 page_rows: Some(8),
                 column_options: with_columns(&[
-                    ("u", Some("frame"), Some("lz4")),
+                    ("u", Some("plain"), Some("lz4")),
                     ("d", None, Some("zstd")),
                 ]),
                 ..GooseWriteOptions::default()

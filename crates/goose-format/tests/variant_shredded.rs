@@ -151,7 +151,7 @@ impl Page {
         let field = field();
         let decode_ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: false,
+            physical_type: goose_format::schema::PhysicalType::Binary,
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
@@ -167,16 +167,16 @@ impl Page {
 #[test]
 fn typed_lanes_merge_with_sparse_residuals() {
     let input = objects(true);
-    let frame = write(&input, EncodingChoice::Frame, CodecChoice::Auto);
+    let plain = write(&input, EncodingChoice::Plain, CodecChoice::Auto);
     let page = write(&input, EncodingChoice::Auto, CodecChoice::Auto);
-    assert_eq!(frame.entry.encoding(), PageEncoding::Frame);
+    assert_eq!(plain.entry.encoding(), PageEncoding::Plain);
     assert_eq!(page.entry.encoding(), PageEncoding::VariantShredded);
-    assert!(page.bytes.len() < frame.bytes.len());
+    assert!(page.bytes.len() < plain.bytes.len());
     assert_eq!(page.entry.null_count, 1);
     let rows = [0, 1, 2, 3, 4, 5, 6, 103, 1024, 4095];
     let selected = page.read(Some(&rows));
     let full = page.read(None);
-    let old = frame.read(None);
+    let old = plain.read(None);
     assert_eq!(full.len(), ROWS);
     for row in 0..ROWS {
         assert_eq!(full.get_scalar(row), input.get_scalar(row));
@@ -219,7 +219,7 @@ fn typed_lanes_merge_with_sparse_residuals() {
 }
 
 #[test]
-fn frame_wins_for_non_objects_and_misleading_samples() {
+fn plain_wins_for_non_objects_and_misleading_samples() {
     for majority_scalar in [true, false] {
         let mut out = VariantVectorBuilder::with_capacity(ROWS);
         let mut b = VariantBuilder::new();
@@ -247,7 +247,7 @@ fn frame_wins_for_non_objects_and_misleading_samples() {
             EncodingChoice::Auto,
             CodecChoice::Explicit(ColumnCodec::Uncompressed),
         );
-        assert_eq!(page.entry.encoding(), PageEncoding::Frame);
+        assert_eq!(page.entry.encoding(), PageEncoding::Plain);
         let selected = page.read(Some(&[1, 4095]));
         assert_eq!(selected.get_scalar(0), input.get_scalar(1));
         assert_eq!(selected.get_scalar(1), input.get_scalar(4095));
@@ -268,7 +268,7 @@ fn shredded_without_residual_rejects_invalid_headers() {
     let field = field();
     let ctx = ColumnDecodeContext {
         field: &field,
-        narrow_decimal_i64: false,
+        physical_type: goose_format::schema::PhysicalType::Binary,
         emit_narrow_i64: false,
         dict: None,
         fsst: None,
@@ -287,9 +287,9 @@ fn variant_shredded_release() {
     let clock = goose_ir::GlobalContext::current();
     let seconds = |start| (clock.monotonic_ns() - start) as f64 * 1e-9;
     let input = objects(true);
-    let frame = write(&input, EncodingChoice::Frame, CodecChoice::Auto);
+    let plain = write(&input, EncodingChoice::Plain, CodecChoice::Auto);
     let selected: Vec<_> = (0..ROWS as u32).step_by(64).collect();
-    for encoding in [EncodingChoice::Frame, EncodingChoice::Auto] {
+    for encoding in [EncodingChoice::Plain, EncodingChoice::Auto] {
         let start = clock.monotonic_ns();
         for _ in 0..RUNS {
             black_box(write(&input, encoding, CodecChoice::Auto));
@@ -304,10 +304,10 @@ fn variant_shredded_release() {
             (rows.map_or(ROWS, <[u32]>::len) * RUNS) as f64 / seconds(start)
         };
         eprintln!(
-            "{:?} stored={} frame/stored={:.2} write={write_rate:.0} full={:.0} selected={:.0} rows/s",
+            "{:?} stored={} plain/stored={:.2} write={write_rate:.0} full={:.0} selected={:.0} rows/s",
             page.entry.encoding(),
             page.bytes.len(),
-            frame.bytes.len() as f64 / page.bytes.len() as f64,
+            plain.bytes.len() as f64 / page.bytes.len() as f64,
             rate(None),
             rate(Some(&selected))
         );

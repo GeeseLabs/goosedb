@@ -17,23 +17,19 @@
 //! String lanes prefix the validity header with a u32 dictionary size and
 //! that many sidecar bytes (zero for plain strings). Other lanes start with
 //! the validity header. An optional suffix holds
-//! a u16 count, sorted u16 page row numbers and one dense residual GooseFrame.
+//! a u16 count, sorted u16 page row numbers and one dense residual plain Variant page.
 //! An absent residual means an empty object. A missing scalar lane contributes
-//! no key, so an explicit JSON null or a different type can reside in the frame.
+//! no key, so an explicit JSON null or a different type can reside in the residual.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::Field;
-use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
 use goose_vector::FlatVector;
-use goose_vector::GooseFrame;
 use goose_vector::MutableBitmap;
-use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
@@ -54,6 +50,7 @@ use crate::paged::encode_bytes::encode_dict_codes_body;
 use crate::paged::encode_bytes::encode_dict_sidecar;
 use crate::paged::encode_bytes::encode_utf8_plain_body;
 use crate::paged::int_like::encode_i64_for_body;
+use crate::schema::PhysicalType;
 
 const MAX_COLUMNS: usize = 8;
 const MAX_ROWS: usize = 4096;
@@ -209,7 +206,7 @@ fn encode_column(
     Ok(())
 }
 
-pub(crate) fn encode(vector: &Vector, field: &Field) -> Result<Option<Vec<u8>>, IoError> {
+pub(crate) fn encode(vector: &Vector) -> Result<Option<Vec<u8>>, IoError> {
     let n = vector.len();
     if !(16..=MAX_ROWS).contains(&n) {
         return Ok(None);
@@ -278,10 +275,30 @@ pub(crate) fn encode(vector: &Vector, field: &Field) -> Result<Option<Vec<u8>>, 
         for row in rows {
             out.extend_from_slice(&row.to_le_bytes());
         }
-        let schema = Arc::new(Schema::new(vec![field.clone()]));
-        let batch = RowVector::new(schema, vec![Vector::Flat(residual.finish())])
-            .map_err(IoError::from_vector)?;
-        GooseFrame::try_encode_batch_into(&batch, &mut out).map_err(IoError::from_vector)?;
+        let residual_flat = residual.finish();
+        let FlatVector::Variant {
+            slices,
+            arena,
+            nulls,
+        } = &residual_flat
+        else {
+            unreachable!("VariantVectorBuilder produces FlatVector::Variant");
+        };
+        let rlen = slices.len();
+        let rnulls = encode_null_header(rlen, nulls.as_ref(), 0, &mut out);
+        if (rnulls as usize) < rlen {
+            encode_utf8_plain_body(
+                rlen,
+                |i| {
+                    nulls.as_ref().is_none_or(|b| b.is_set(i)).then(|| {
+                        let s = slices[i];
+                        let start = s.offset as usize;
+                        &arena[start..start + s.len as usize]
+                    })
+                },
+                &mut out,
+            );
+        }
     }
     Ok(Some(out))
 }
@@ -394,7 +411,7 @@ pub(crate) fn decode(
         let scalar = Field::new(key, ty, true);
         let ctx = ColumnDecodeContext {
             field: &scalar,
-            narrow_decimal_i64: false,
+            physical_type: crate::schema::physical_type_for_ir(&scalar.data_type),
             emit_narrow_i64: false,
             dict: dictionary.as_ref(),
             fsst: None,
@@ -430,22 +447,22 @@ pub(crate) fn decode(
             offsets[row] = Some(offset);
             previous = Some(row);
         }
-        let frame = PageEntry {
+        let residual_page = PageEntry {
             layout: PageLayout::Single {
-                encoding: PageEncoding::Frame,
+                encoding: PageEncoding::Plain,
                 codec: PageCodec::None,
             },
             num_rows: u32::from(count),
             ..entry.clone()
         };
-        let frame_ctx = ColumnDecodeContext {
+        let residual_ctx = ColumnDecodeContext {
             field,
-            narrow_decimal_i64: false,
+            physical_type: PhysicalType::Binary,
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };
-        Some(decode_page(raw, &frame, frame_ctx, scratch)?)
+        Some(decode_page(raw, &residual_page, residual_ctx, scratch)?)
     };
 
     let len = active.map_or(n, <[u32]>::len);

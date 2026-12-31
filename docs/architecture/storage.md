@@ -93,7 +93,7 @@ After binding, each referenced snapshot prepares column statistics once in memor
 
 `.goose` is GooseDB's immutable single-table columnar format (`FILE_VERSION = 1`, magic `GOOSEDB1` at both ends): a 12-byte `FileHeader`, sequential ~64 MiB immutable stripes with column zone maps, optional XXH3-64 Bloom filters, and `PGI1` page indexes, followed by an `rkyv` `GooseFileFooter` (LZ4-compressed past 64 KiB) and a 56-byte `FileTrailer` (fetched in a single 64 KiB tail range request on object storage).
 
-Supported column encodings span `Constant`, `Plain`, `ForBitPack`, `PforFastLanes1024`, `DeltaBitPack`, `Rle`, `DictBitPack`, `AlpFloat`, `ByteStreamSplit`, `Fsst`, `SubBlocks`, and `Frame`. Scans honor **`ScanByteBudget`** and restore from scan checkpoints on retry; writers guard target files with **`SinkTargetLock`** and publish atomic single-table files. Full normative binary layout: [Ch. 10: `.goose` Wire Specification](./goose-format-spec.md) and [Native `.goose` Format Reference](../reference/formats/goose-format.md).
+Supported column encodings span `Constant`, `Plain`, `ForBitPack`, `PforFastLanes1024`, `DeltaBitPack`, `Rle`, `DictBitPack`, `AlpFloat`, `ByteStreamSplit`, `Fsst`, `SubBlocks`, and `VariantShredded`. Scans honor **`ScanByteBudget`** and restore from scan checkpoints on retry; writers guard target files with **`SinkTargetLock`** and publish atomic single-table files. Full normative binary layout: [Ch. 10: `.goose` Wire Specification](./goose-format-spec.md) and [Native `.goose` Format Reference](../reference/formats/goose-format.md).
 
 ### Text Formats, Arrow IPC & Custom `FormatDriver` SPI
 

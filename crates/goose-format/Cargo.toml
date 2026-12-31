@@ -37,6 +37,7 @@ exn = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
+hashcrew = { workspace = true }
 lz4_flex = { workspace = true }
 rkyv = { workspace = true }
 zstd = { workspace = true }

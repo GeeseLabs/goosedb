@@ -337,7 +337,7 @@ impl GooseMorselCursor {
                         let v = if self.morsel.schema.field(col).data_type
                             == DataType::TimestampMicros
                         {
-                            i128::from(goose_format::schema::nanos_to_micros(v as i64))
+                            i128::from(goose_format::schema::nanos_i128_to_micros(v)?)
                         } else {
                             v
                         };

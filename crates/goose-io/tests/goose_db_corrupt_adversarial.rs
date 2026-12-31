@@ -1778,7 +1778,6 @@ mod differential_fuzzer {
             &[
                 "auto",
                 "plain",
-                "frame",
                 "dictionary",
                 "for",
                 "delta",
@@ -1786,21 +1785,16 @@ mod differential_fuzzer {
                 "byte_stream_split",
             ]
         } else if *ty == DataType::UInt64 {
-            &[
-                "auto",
-                "plain",
-                "frame",
-                "dictionary",
-                "for",
-                "byte_stream_split",
-            ]
+            &["auto", "plain", "dictionary", "for", "byte_stream_split"]
         } else if matches!(
             ty,
             DataType::Float32 | DataType::Float64 | DataType::Decimal(..)
         ) {
-            &["auto", "plain", "frame", "dictionary", "byte_stream_split"]
+            &["auto", "plain", "dictionary", "byte_stream_split"]
+        } else if matches!(ty, DataType::Variant | DataType::Null) {
+            &["auto", "plain"]
         } else {
-            &["auto", "plain", "frame", "dictionary"]
+            &["auto", "plain", "dictionary"]
         }
     }
 
@@ -4750,7 +4744,6 @@ mod differential_fuzzer {
                         PageEncoding::Rle,
                         PageEncoding::DictBitPack,
                         PageEncoding::Fsst,
-                        PageEncoding::Frame,
                         PageEncoding::ByteStreamSplit,
                         PageEncoding::PforFastLanes1024,
                         PageEncoding::AlpFloat,
@@ -5105,7 +5098,6 @@ mod differential_fuzzer {
                         PageEncoding::Rle => "Rle",
                         PageEncoding::DictBitPack => "DictBitPack",
                         PageEncoding::Fsst => "Fsst",
-                        PageEncoding::Frame => "Frame",
                         PageEncoding::SubBlocks => "SubBlocks",
                         PageEncoding::ByteStreamSplit => "ByteStreamSplit",
                         PageEncoding::PforFastLanes1024 => "PforFastLanes1024",
@@ -5291,7 +5283,7 @@ mod differential_fuzzer {
 
 #[test]
 fn narrow_decimal_outputs_match_across_page_encodings() {
-    for encoding in ["frame", "dictionary", "plain"] {
+    for encoding in ["byte_stream_split", "dictionary", "plain"] {
         check_narrow_decimal_outputs(encoding);
     }
 }

@@ -28,6 +28,8 @@ mod pruning;
 mod zone_maps;
 
 mod tests {
+    use std::io::Cursor;
+
     use goose_format::EncoderProfile;
     use goose_format::paged::ColumnDecodeContext;
     use goose_format::paged::PAGE_ROWS;
@@ -48,6 +50,7 @@ mod tests {
     use goose_format::paged::decode_page_selected;
     use goose_format::paged::decode_sub_blocks;
     use goose_format::paged::eval_page_predicates;
+    use goose_format::paged::page_pruned_by_predicates;
     use goose_format::paged::precompute_dict_pred_mask;
     use goose_format::schema::PhysicalType;
     use goose_format::test_utils::CodecChoice;
@@ -88,13 +91,12 @@ mod tests {
             meta.data_len,
         )
         .unwrap();
-        let narrow = meta.is_narrow_decimal(&field.data_type);
         let mut decomp = PageDecompressor::new(None).unwrap();
         let mut ctx = StripeDecomp::new();
         let mut scratch = PageDecodeScratch::new();
         let decode_ctx = ColumnDecodeContext {
             field,
-            narrow_decimal_i64: narrow,
+            physical_type: meta.physical_type,
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
@@ -418,7 +420,7 @@ mod tests {
             SharedDict::from_vector(Vector::from_scalars(&field.data_type, &values).unwrap());
         let ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: true,
+            physical_type: goose_format::schema::PhysicalType::Int64,
             emit_narrow_i64: true,
             dict: Some(&dict),
             fsst: None,
@@ -493,7 +495,7 @@ mod tests {
                     ));
                     let decode_ctx = ColumnDecodeContext {
                         field: &field,
-                        narrow_decimal_i64: false,
+                        physical_type: goose_format::schema::PhysicalType::Int64,
                         emit_narrow_i64: false,
                         dict: Some(&dict),
                         fsst: None,
@@ -583,7 +585,7 @@ mod tests {
         );
         let decode_ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: false,
+            physical_type: goose_format::schema::PhysicalType::Int64,
             emit_narrow_i64: false,
             dict: Some(&dict),
             fsst: None,
@@ -995,7 +997,7 @@ mod tests {
         );
         let decode_ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: false,
+            physical_type: goose_format::schema::PhysicalType::Int64,
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
@@ -1149,5 +1151,222 @@ mod tests {
                 assert!(written.meta.data_len < 8_192 * 4, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn float32_pages_keep_native_4_byte_width() {
+        let field = Field::new("f", DataType::Float32, true);
+        let n = 512usize;
+        let non_const: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i == 7 {
+                    ScalarValue::Null(DataType::Float32)
+                } else {
+                    ScalarValue::Float32(f32::from_bits(
+                        0x3f80_0000u32.wrapping_add(i as u32 * 131),
+                    ))
+                }
+            })
+            .collect();
+        let vec_non_const = Vector::from_scalars(&DataType::Float32, &non_const).unwrap();
+        let null_hdr_bytes = 1 + n.div_ceil(8);
+        let expected_4b = null_hdr_bytes + n * 4;
+        for (choice, expected_enc) in [
+            (EncodingChoice::Plain, PageEncoding::Plain),
+            (
+                EncodingChoice::ByteStreamSplit,
+                PageEncoding::ByteStreamSplit,
+            ),
+        ] {
+            let mut out = Cursor::new(Vec::new());
+            let written = write_paged_column(
+                &mut out,
+                &field,
+                &vec_non_const,
+                choice,
+                CodecChoice::Explicit(ColumnCodec::Uncompressed),
+                EncoderProfile::default(),
+                PAGE_ROWS,
+            )
+            .unwrap();
+            let pages = column_pages(out.get_ref(), &written.meta);
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].0.encoding(), expected_enc);
+            assert_eq!(
+                pages[0].0.uncompressed_len as usize, expected_4b,
+                "{choice:?} must store 4 bytes/row for Float32"
+            );
+            let (_, full, selected) =
+                decode_column(out.get_ref(), &written.meta, &field, &[0, 7, 15, 511]);
+            assert_eq!(full, non_const);
+            assert_eq!(
+                selected,
+                vec![
+                    non_const[0].clone(),
+                    non_const[7].clone(),
+                    non_const[15].clone(),
+                    non_const[511].clone(),
+                ]
+            );
+        }
+
+        // Constant Float32 page stores 1-byte null header + 4-byte f32 payload.
+        let const_vec = Vector::new_constant(ScalarValue::Float32(-0.0f32), 64);
+        let mut out = Cursor::new(Vec::new());
+        let written = write_paged_column(
+            &mut out,
+            &field,
+            &const_vec,
+            EncodingChoice::Plain,
+            CodecChoice::Explicit(ColumnCodec::Uncompressed),
+            EncoderProfile::default(),
+            PAGE_ROWS,
+        )
+        .unwrap();
+        let pages = column_pages(out.get_ref(), &written.meta);
+        assert_eq!(pages[0].0.encoding(), PageEncoding::Constant);
+        assert_eq!(pages[0].0.uncompressed_len, 1 + 4);
+        let (_, full, _) = decode_column(out.get_ref(), &written.meta, &field, &[0, 63]);
+        assert!(matches!(full[0], ScalarValue::Float32(v) if v.to_bits() == (-0.0f32).to_bits()));
+    }
+
+    #[test]
+    fn wide_timestamps_route_to_int128_with_zone_maps_and_roundtrip() {
+        let field = Field::new("ts", DataType::TimestampMicros, true);
+        let limit = i64::MAX / 1_000;
+        let wide_lo = -limit - 10_000_000;
+        let wide_hi = limit + 10_000_000;
+        let rows: Vec<ScalarValue> = (0..128)
+            .map(|i| match i {
+                0 => ScalarValue::TimestampMicros(wide_lo),
+                1 => ScalarValue::Null(DataType::TimestampMicros),
+                64 => ScalarValue::TimestampMicros(0),
+                127 => ScalarValue::TimestampMicros(wide_hi),
+                _ => ScalarValue::TimestampMicros(wide_lo + (i as i64) * 1_000),
+            })
+            .collect();
+        let vector = Vector::from_scalars(&DataType::TimestampMicros, &rows).unwrap();
+        for (choice, expected_enc) in [
+            (EncodingChoice::Auto, PageEncoding::Plain),
+            (
+                EncodingChoice::ByteStreamSplit,
+                PageEncoding::ByteStreamSplit,
+            ),
+        ] {
+            let mut out = Cursor::new(Vec::new());
+            let written = write_paged_column(
+                &mut out,
+                &field,
+                &vector,
+                choice,
+                CodecChoice::Explicit(ColumnCodec::Uncompressed),
+                EncoderProfile::default(),
+                PAGE_ROWS,
+            )
+            .unwrap();
+            assert_eq!(
+                written.meta.physical_type,
+                goose_format::schema::PhysicalType::Int128
+            );
+            assert_eq!(written.min, Some(ScalarValue::TimestampMicros(wide_lo)));
+            assert_eq!(written.max, Some(ScalarValue::TimestampMicros(wide_hi)));
+            let pages = column_pages(out.get_ref(), &written.meta);
+            assert_eq!(pages[0].0.encoding(), expected_enc);
+            assert_eq!(
+                pages[0].0.min_max,
+                PageMinMax::I128(i128::from(wide_lo) * 1_000, i128::from(wide_hi) * 1_000)
+            );
+            assert!(page_pruned_by_predicates(
+                &pages[0].0,
+                &DataType::TimestampMicros,
+                &[EarlyPredicate::Cmp {
+                    op: BinaryOp::Gt,
+                    lit: ScalarValue::TimestampMicros(wide_hi),
+                }]
+            ));
+            assert!(!page_pruned_by_predicates(
+                &pages[0].0,
+                &DataType::TimestampMicros,
+                &[EarlyPredicate::Cmp {
+                    op: BinaryOp::Eq,
+                    lit: ScalarValue::TimestampMicros(wide_hi),
+                }]
+            ));
+            let (_, full, selected) =
+                decode_column(out.get_ref(), &written.meta, &field, &[0, 1, 64, 127]);
+            assert_eq!(full, rows);
+            assert_eq!(
+                selected,
+                vec![
+                    rows[0].clone(),
+                    rows[1].clone(),
+                    rows[64].clone(),
+                    rows[127].clone(),
+                ]
+            );
+        }
+
+        // Constant wide timestamp page also uses Int128 and roundtrips cleanly.
+        let const_ts = Vector::new_constant(ScalarValue::TimestampMicros(wide_hi), 32);
+        let mut out = Cursor::new(Vec::new());
+        let written = write_paged_column(
+            &mut out,
+            &field,
+            &const_ts,
+            EncodingChoice::Auto,
+            CodecChoice::default(),
+            EncoderProfile::default(),
+            PAGE_ROWS,
+        )
+        .unwrap();
+        assert_eq!(
+            written.meta.physical_type,
+            goose_format::schema::PhysicalType::Int128
+        );
+        let (encodings, full, _) = decode_column(out.get_ref(), &written.meta, &field, &[0, 31]);
+        assert_eq!(encodings, vec![PageEncoding::Constant]);
+        assert_eq!(full, vec![ScalarValue::TimestampMicros(wide_hi); 32]);
+    }
+
+    #[test]
+    fn frame_encoding_option_is_rejected_and_null_uses_constant() {
+        assert!(EncodingChoice::parse(Some("frame")).is_err());
+
+        let field = Field::new("n", DataType::Null, true);
+        let vector = Vector::new_null(DataType::Null, 100);
+        let mut out = Cursor::new(Vec::new());
+        let written = write_paged_column(
+            &mut out,
+            &field,
+            &vector,
+            EncodingChoice::Auto,
+            CodecChoice::default(),
+            EncoderProfile::default(),
+            PAGE_ROWS,
+        )
+        .unwrap();
+        assert_eq!(
+            written.meta.physical_type,
+            goose_format::schema::PhysicalType::Null
+        );
+        let (encodings, full, selected) =
+            decode_column(out.get_ref(), &written.meta, &field, &[0, 50, 99]);
+        assert_eq!(encodings, vec![PageEncoding::Constant]);
+        assert_eq!(full, vec![ScalarValue::Null(DataType::Null); 100]);
+        assert_eq!(selected, vec![ScalarValue::Null(DataType::Null); 3]);
+    }
+
+    #[test]
+    fn table_hll_add_bytes_uses_xxh3_and_estimates_accurately() {
+        let mut hll = goose_format::schema::TableHll::new();
+        for i in 0..20_000u64 {
+            let s = format!("key-{i:08x}-suffix");
+            hll.add_bytes(s.as_bytes());
+        }
+        let est = goose_format::schema::TableHll::estimate_slice(&hll.regs).unwrap();
+        assert!(
+            (16_000..=24_000).contains(&est),
+            "expected XXH3 TableHll estimate near 20,000, got {est}"
+        );
     }
 }

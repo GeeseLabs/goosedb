@@ -173,7 +173,7 @@ mod tests {
         let mut scratch = PageDecodeScratch::new();
         let ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: false,
+            physical_type: goose_format::schema::PhysicalType::Binary,
             emit_narrow_i64: false,
             dict: Some(&shared),
             fsst: None,

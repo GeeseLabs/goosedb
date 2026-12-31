@@ -83,7 +83,7 @@ fn check_pages(
         let mut scratch = PageDecodeScratch::new();
         let ctx = ColumnDecodeContext {
             field: &field,
-            narrow_decimal_i64: false,
+            physical_type: meta.physical_type,
             emit_narrow_i64: false,
             dict: None,
             fsst: None,

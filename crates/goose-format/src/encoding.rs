@@ -83,7 +83,6 @@ pub enum EncodingChoice {
     #[default]
     Auto,
     Plain,
-    Frame,
     Dictionary,
     ForBitPack,
     DeltaBitPack,
@@ -97,7 +96,6 @@ impl EncodingChoice {
         Ok(match name.as_str() {
             "auto" => Self::Auto,
             "plain" => Self::Plain,
-            "frame" => Self::Frame,
             "dictionary" => Self::Dictionary,
             "for" => Self::ForBitPack,
             "delta" => Self::DeltaBitPack,
@@ -127,8 +125,8 @@ impl EncodingChoice {
                 | DataType::TimestampMicros
         ) || ty.is_narrow_decimal();
         match self {
-            Self::Auto | Self::Plain | Self::Frame => true,
-            Self::Dictionary => *ty != DataType::Null,
+            Self::Auto | Self::Plain => true,
+            Self::Dictionary => !matches!(*ty, DataType::Null | DataType::Variant),
             Self::DeltaBitPack | Self::Rle => int64_backed,
             Self::ForBitPack => int64_backed || *ty == DataType::UInt64,
             Self::ByteStreamSplit => {

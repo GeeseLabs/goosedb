@@ -58,8 +58,23 @@ pub(crate) fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
 }
 
 #[inline]
+pub(crate) const fn micros_to_nanos_i128(micros: i64) -> i128 {
+    (micros as i128) * (NANOS_PER_MICRO as i128)
+}
+
+#[inline]
 pub fn nanos_to_micros(nanos: i64) -> i64 {
     nanos.div_euclid(NANOS_PER_MICRO)
+}
+
+#[inline]
+pub fn nanos_i128_to_micros(nanos: i128) -> Result<i64, IoError> {
+    i64::try_from(nanos.div_euclid(i128::from(NANOS_PER_MICRO))).map_err(|_| {
+        IoError::data_corruption(format!(
+            "Timestamp {nanos} ns exceeds i64 microsecond range"
+        ))
+        .into()
+    })
 }
 
 /// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
@@ -88,11 +103,13 @@ pub(crate) fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
     }
 }
 
-/// Whether a column chunk of IR type `dt` may store physical type `pt`. A decimal chunk of any
-/// precision stores `Int64` when all of its values fit, and `Int128` otherwise.
+/// Whether a column chunk of IR type `dt` may store physical type `pt`. Decimal and timestamp
+/// chunks store `Int64` when all values fit and widen to `Int128` otherwise.
 pub(crate) fn physical_type_compatible_with_ir(pt: PhysicalType, dt: &DataType) -> bool {
     match dt {
-        DataType::Decimal(..) => pt == PhysicalType::Int128 || pt == PhysicalType::Int64,
+        DataType::Decimal(..) | DataType::TimestampMicros => {
+            pt == PhysicalType::Int128 || pt == PhysicalType::Int64
+        }
         _ => pt == physical_type_for_ir(dt),
     }
 }
@@ -377,9 +394,12 @@ impl GooseField {
                 DataType::Date32
             }
             GooseLogicalType::Timestamp { timezone } => {
-                if self.physical_type != PhysicalType::Int64 {
+                if !matches!(
+                    self.physical_type,
+                    PhysicalType::Int64 | PhysicalType::Int128
+                ) {
                     exn::bail!(IoError::data_corruption(
-                        "Goose Timestamp logical type requires Int64 physical storage"
+                        "Goose Timestamp logical type requires Int64 or Int128 physical storage"
                     ));
                 }
                 if let Some(tz) = timezone {
@@ -455,6 +475,7 @@ const SCALAR_UTF8_TRUNC_LOWER: u8 = 17;
 const SCALAR_BINARY_TRUNC_LOWER: u8 = 18;
 const SCALAR_UTF8_TRUNC_UPPER: u8 = 19;
 const SCALAR_BINARY_TRUNC_UPPER: u8 = 20;
+const SCALAR_TIMESTAMP_NANOS_I128: u8 = 21;
 
 pub(crate) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(max_bytes)]
@@ -568,9 +589,14 @@ pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
             out.extend_from_slice(&v.to_le_bytes());
         }
         ScalarValue::TimestampMicros(v) => {
-            let nanos = micros_to_nanos(*v)?;
-            out.push(SCALAR_TIMESTAMP_NANOS);
-            out.extend_from_slice(&nanos.to_le_bytes());
+            if let Ok(nanos) = micros_to_nanos(*v) {
+                out.push(SCALAR_TIMESTAMP_NANOS);
+                out.extend_from_slice(&nanos.to_le_bytes());
+            } else {
+                let nanos = micros_to_nanos_i128(*v);
+                out.push(SCALAR_TIMESTAMP_NANOS_I128);
+                out.extend_from_slice(&nanos.to_le_bytes());
+            }
         }
         ScalarValue::Decimal128(v, p, s) => {
             out.reserve(19);
@@ -706,6 +732,11 @@ pub(crate) fn decode_scalar_bound(
             let nanos = i64::from_le_bytes(b.try_into().unwrap());
             Some(ScalarValue::TimestampMicros(nanos_to_micros(nanos)))
         }
+        SCALAR_TIMESTAMP_NANOS_I128 => {
+            let b = expect_len(16)?;
+            let nanos = i128::from_le_bytes(b.try_into().unwrap());
+            Some(ScalarValue::TimestampMicros(nanos_i128_to_micros(nanos)?))
+        }
         SCALAR_DECIMAL128 => {
             let b = expect_len(18)?;
             let v = i128::from_le_bytes(b[0..16].try_into().unwrap());
@@ -772,12 +803,7 @@ impl TableHll {
 
     #[inline]
     pub fn add_bytes(&mut self, bytes: &[u8]) {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.add_u64(h);
+        self.add_u64(hashcrew::xxhash::xxh3_64(bytes));
     }
 
     pub fn merge_slice(&mut self, other: &[u8]) {

@@ -52,7 +52,7 @@ Every package below is checked against an **exact** normal direct dependency all
 | `goose-sql` | `exn`, `goose-function`, `goose-ir`, `goose-parser`, `stacksafe` | Front end: SQL binder and type-checker |
 | `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, pure local morsel engine, memory pools, stage trait seams |
 | `goose-distributed` | `exn`, `fastant`, `goose-exec`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `rkyv`, `stacksafe` | Distributed runtime: `StageDag`, AQE, three-tier shuffle reservoir, framed TCP/tunnel transport, wire chunk codecs |
-| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Codec: native `.goose` metadata, encodings, and pruning indexes |
+| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `hashcrew`, `lz4_flex`, `rkyv`, `zstd` | Codec: native `.goose` metadata, encodings, and pruning indexes |
 | `goose-parquet` | `arrow-array`, `arrow-schema`, `bytes`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `parquet`, `snap`, `zstd` | Codec: synchronous Parquet decoding and pruning |
 | `goose-sample` | `exn`, `goose-ir`, `goose-vector`, `serde`, `serde_json` | Data: bundled sample datasets and sample URI helpers |
 | `goose-io` | Exact 50-crate storage/auth/workspace allowlist (`schemars` optional behind `workspace-schema`) | Storage edge: OpenDAL, Iceberg, Parquet/CSV/JSON/Avro/`.goose`, cache, spill, `Goosefile` |

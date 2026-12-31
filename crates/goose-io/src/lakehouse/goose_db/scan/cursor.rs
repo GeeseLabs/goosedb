@@ -850,7 +850,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             .filter(|dv| dv.data_type() == field.data_type);
                                         let decode_ctx = ColumnDecodeContext {
                                             field: &field,
-                                            narrow_decimal_i64: meta.shared.narrow_decimal_i64,
+                                            physical_type: meta.shared.physical_type,
                                             emit_narrow_i64: false,
                                             dict: eff_dict,
                                             fsst: meta.shared.fsst.as_deref(),
