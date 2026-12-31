@@ -42,6 +42,8 @@ use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
 use crate::binder::grouping::Grouping;
 use crate::binder::join::is_lateral;
+use crate::binder::scan::PreparedSeries;
+use crate::binder::scan::series_table_function;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::assign_project_ids;
 use crate::binder::scope::build_output_scope;
@@ -532,6 +534,24 @@ impl SqlBinder<'_> {
                     self.bind_table_flatten(acc_plan, acc_scope, &next_twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
                 continue;
+            }
+            if let Some(series) = series_table_function(&next_twj.relation) {
+                let prepared = self
+                    .prepare_series(&series, &acc_scope)
+                    .map_err(|err| SqlError::at_span(err, series.span))?;
+                if let PreparedSeries::Unnest { expr, uses_left } = prepared
+                    && (series.lateral || uses_left || next_twj.joins.is_empty())
+                {
+                    crate::binder::join::reject_right_or_full_join(
+                        &next_twj.joins,
+                        "Comma-joined LATERAL table function",
+                    )?;
+                    (acc_plan, acc_scope) = self
+                        .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
+                    (acc_plan, acc_scope) =
+                        self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
+                    continue;
+                }
             }
             let (r_plan, r_scope) = if is_lateral(&next_twj.relation) {
                 self.outer_scopes.push(acc_scope.clone());

@@ -109,9 +109,26 @@ fn flatten(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
         .parse(i)
 }
 #[inline(never)]
+fn lateral_table_function(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let args = enclosed_list("(", ")", expression::function_argument, true);
+    let ord = rule! {"WITH" ~ ^"ORDINALITY"};
+    rule! {#name ~ #args ~ #ord? ~ #table_version? ~ #opt_alias}
+        .map(|(name, args, ord, version, alias)| TableFactor::Table {
+            lateral: true,
+            name,
+            args: Some(args),
+            with_ordinality: ord.is_some(),
+            version,
+            alias,
+            sample: None,
+        })
+        .parse(i)
+}
+#[inline(never)]
 fn lateral_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     let group = group_relation;
-    rule! {"LATERAL" ~ ^(#group | #unnest | #flatten)}
+    let table_fn = lateral_table_function;
+    rule! {"LATERAL" ~ ^(#group | #unnest | #flatten | #table_fn)}
         .map(|(_, mut r)| {
             match &mut r {
                 TableFactor::Derived { lateral, .. } | TableFactor::Flatten { lateral, .. } => {
@@ -154,13 +171,23 @@ fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     )
     .map(|t| Ident::with_quote('\'', t.value()).into());
     let args = enclosed_list("(", ")", expression::function_argument, true);
-    rule! {(#path | #name) ~ #args? ~ #table_version? ~ #opt_alias}
-        .map(|(name, args, version, alias)| TableFactor::Table {
-            name,
-            args,
-            version,
-            alias,
-            sample: None,
+    let ord = rule! {"WITH" ~ ^"ORDINALITY"};
+    let call_tail = rule! {#args ~ #ord?};
+    rule! {(#path | #name) ~ #call_tail? ~ #table_version? ~ #opt_alias}
+        .map(|(name, call_tail, version, alias)| {
+            let (args, with_ordinality) = match call_tail {
+                Some((args, ord)) => (Some(args), ord.is_some()),
+                None => (None, false),
+            };
+            TableFactor::Table {
+                lateral: false,
+                name,
+                args,
+                with_ordinality,
+                version,
+                alias,
+                sample: None,
+            }
         })
         .parse(i)
 }

@@ -343,8 +343,10 @@ impl TableVersion {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableFactor {
     Table {
+        lateral: bool,
         name: ObjectName,
         args: Option<Vec<FunctionArg>>,
+        with_ordinality: bool,
         version: Option<TableVersion>,
         alias: Option<TableAlias>,
         sample: Option<Box<TableSample>>,

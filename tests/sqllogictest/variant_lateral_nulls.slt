@@ -33,3 +33,248 @@ ORDER BY id
 4 NULL NULL NULL
 5 NULL NULL NULL
 6 {"y":3} NULL NULL
+
+# LATERAL generate_series and range table functions (comma, CROSS, INNER, LEFT, chained joins).
+statement ok
+CREATE TABLE widths AS
+SELECT y, x, w FROM (VALUES (1, 1, 1), (2, 2, 2), (3, -2, -2), (4, NULL, NULL)) t(y, x, w)
+
+statement ok
+CREATE TABLE grid_input AS
+SELECT y, x FROM (VALUES (1, 1), (2, 0), (2, 3), (3, 0)) t(y, x)
+
+# Comma-joined LATERAL generate_series with e(e) aliasing and chained third relation.
+query III nosort
+SELECT w.y, i.x, e
+FROM widths w, LATERAL generate_series(0, w.x + 1) e(e), grid_input i
+WHERE w.y = i.y AND i.x != e
+ORDER BY w.y, i.x, e
+----
+1 1 0
+1 1 2
+2 0 1
+2 0 2
+2 0 3
+2 3 0
+2 3 1
+2 3 2
+
+# Bare column reference when table alias matches column name (`w` in `widths w`),
+# including chained 3-table join.
+query II nosort
+SELECT w.y, e
+FROM widths w, LATERAL generate_series(0, w + 1) e(e)
+ORDER BY w.y, e
+----
+1 0
+1 1
+1 2
+2 0
+2 1
+2 2
+2 3
+
+query III nosort
+SELECT w.y, i.x, e
+FROM widths w, LATERAL generate_series(0, w + 1) e(e), grid_input i
+WHERE w.y = i.y AND i.x != e
+ORDER BY w.y, i.x, e
+----
+1 1 0
+1 1 2
+2 0 1
+2 0 2
+2 0 3
+2 3 0
+2 3 1
+2 3 2
+
+# Implicitly correlated generate_series and range without explicit LATERAL keyword.
+query II nosort
+SELECT w.y, e.e
+FROM widths w, generate_series(0, w.x) e(e)
+ORDER BY w.y, e.e
+----
+1 0
+1 1
+2 0
+2 1
+2 2
+
+query II nosort
+SELECT w.y, r.v
+FROM widths w JOIN range(0, w.x + 1) AS r(v) ON v > 0
+ORDER BY w.y, r.v
+----
+1 1
+2 1
+2 2
+
+# Output type is Int64 (BIGINT), supporting arithmetic, grouping, and aggregation directly.
+query TI
+SELECT TYPEOF(e), SUM(e)
+FROM widths w CROSS JOIN LATERAL generate_series(1, w.x + 1) AS g(e)
+GROUP BY TYPEOF(e)
+----
+Int64 9
+
+query II nosort
+SELECT e, COUNT(*)
+FROM widths w, LATERAL generate_series(0, w.x + 1) e(e)
+GROUP BY e
+ORDER BY e
+----
+0 2
+1 2
+2 2
+3 1
+
+# Narrow integer bounds (TINYINT, SMALLINT, INT) and negative bounds coerce cleanly to Int64.
+query II nosort
+SELECT t.id, g.v
+FROM (VALUES (1, CAST(-2 AS SMALLINT), CAST(1 AS TINYINT)), (2, CAST(2 AS INT), CAST(-1 AS INT))) t(id, lo, hi)
+LEFT JOIN LATERAL generate_series(t.lo, t.hi) AS g(v) ON TRUE
+ORDER BY t.id, g.v
+----
+1 -2
+1 -1
+1 0
+1 1
+2 NULL
+
+# Empty left relation yields zero rows for both CROSS and LEFT JOIN LATERAL.
+query I
+SELECT COUNT(*)
+FROM (SELECT y, x FROM widths WHERE FALSE) empty_w
+LEFT JOIN LATERAL generate_series(0, empty_w.x) AS g(v) ON TRUE
+----
+0
+
+# Implicitly correlated LEFT JOIN without LATERAL keyword and EXISTS with correlated generate_series.
+query II nosort
+SELECT w.y, r.v
+FROM widths w
+LEFT JOIN range(0, w.x) AS r(v) ON r.v > 0
+ORDER BY w.y, r.v
+----
+1 NULL
+2 1
+3 NULL
+4 NULL
+
+query I nosort
+SELECT w.y
+FROM widths w
+WHERE EXISTS (SELECT 1 FROM generate_series(0, w.x) g(v) WHERE g.v = 2)
+ORDER BY w.y
+----
+2
+
+# Constant temporal LATERAL generate_series continues to work.
+query IT nosort
+SELECT t.id, CAST(g.ts AS VARCHAR)
+FROM (VALUES (1)) t(id)
+CROSS JOIN LATERAL generate_series(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '1 day') AS g(ts)
+ORDER BY g.ts
+----
+1 2024-01-01 00:00:00
+1 2024-01-02 00:00:00
+
+# LEFT JOIN LATERAL preserves empty-series, NULL-bound, and ON-filtered rows with NULL.
+query II nosort
+SELECT w.y, g.v
+FROM widths w
+LEFT JOIN LATERAL generate_series(0, w.x) AS g(v) ON TRUE
+ORDER BY w.y, g.v
+----
+1 0
+1 1
+2 0
+2 1
+2 2
+3 NULL
+4 NULL
+
+query III nosort
+SELECT cfg.id, g.v, g.ord
+FROM (VALUES (1, 0, 6, 2, 5), (2, 5, 1, -2, 4), (3, 3, 1, 1, 10), (4, 1, NULL, 1, 10), (5, 0, 4, 2, 0)) cfg(id, lo, hi, st, lim)
+LEFT JOIN LATERAL range(cfg.lo, cfg.hi, cfg.st) WITH ORDINALITY AS g(v, ord) ON g.v < cfg.lim
+ORDER BY cfg.id, g.ord
+----
+1 0 1
+1 2 2
+1 4 3
+2 3 2
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+
+# Non-correlated explicit LATERAL, 1-arg stop form, default column names, and NULL bounds.
+query II nosort
+SELECT w.y, generate_series
+FROM (VALUES (1), (2)) w(y)
+CROSS JOIN LATERAL generate_series(1, 2)
+ORDER BY w.y, generate_series
+----
+1 1
+1 2
+2 1
+2 2
+
+query II nosort
+SELECT w.y, range
+FROM (VALUES (2), (0), (NULL)) w(y)
+LEFT JOIN LATERAL range(w.y) ON TRUE
+ORDER BY w.y, range
+----
+0 NULL
+2 0
+2 1
+NULL NULL
+
+query II nosort
+SELECT w.y, g.v
+FROM (VALUES (1), (2)) w(y)
+LEFT JOIN LATERAL generate_series(1, NULL) AS g(v) ON TRUE
+ORDER BY w.y
+----
+1 NULL
+2 NULL
+
+# Chained LATERAL table functions referencing an earlier LATERAL output and correlated subquery.
+query II nosort
+SELECT a.x, b.y
+FROM (VALUES (3)) t(n),
+     LATERAL generate_series(1, t.n) a(x),
+     LATERAL generate_series(1, a.x) b(y)
+ORDER BY a.x, b.y
+----
+1 1
+2 1
+2 2
+3 1
+3 2
+3 3
+
+query II nosort
+SELECT w.y, (SELECT SUM(v) FROM generate_series(0, w.x) g(v)) AS total
+FROM widths w
+ORDER BY w.y
+----
+1 1
+2 3
+3 NULL
+4 NULL
+
+# Negative runtime/binder guards for LATERAL table functions.
+statement error InvalidSql LATERAL requires a CROSS, INNER, or LEFT join
+SELECT * FROM widths w RIGHT JOIN LATERAL generate_series(0, w.x) g(v) ON TRUE
+
+statement error InvalidSql LATERAL requires a CROSS, INNER, or LEFT join
+SELECT * FROM widths w FULL JOIN LATERAL range(0, w.x) g(v) ON TRUE
+
+statement error InvalidSql LATERAL is not supported for table function
+SELECT * FROM widths w, LATERAL read_parquet('missing.parquet') p
+
+statement error InvalidSql step must be nonzero
+SELECT * FROM (VALUES (1, 0)) t(n, st), LATERAL generate_series(0, t.n, t.st) g(v)
