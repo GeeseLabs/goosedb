@@ -26,7 +26,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use crate::engine::grouping::sink::AggregateSink;
+use crate::engine::grouping::sink::AggregateDriver;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::step_profile_node;
@@ -485,14 +485,13 @@ impl PrimitiveDriverInner {
 
 pub(crate) enum DriverStateKind {
     Primitive(PrimitiveDriverInner),
-    Fallback(Box<AggregateSink>),
+    Fallback(Box<AggregateDriver>),
 }
 
 pub struct FusedAggDriver {
     plan: Arc<FusedAggPlan>,
     pub(crate) state: DriverStateKind,
     pub(crate) reservation: MemoryReservation,
-    pub(crate) poison: Option<ExecError>,
     spill: Option<Arc<AggSpillCoordinator>>,
     pool: Option<Arc<MemoryPool>>,
 }
@@ -533,15 +532,14 @@ impl FusedAggDriver {
             plan,
             state: DriverStateKind::Primitive(inner),
             reservation,
-            poison: None,
             spill,
             pool,
         })
     }
 
     pub(crate) fn check_poison(&self) -> exn::Result<(), ExecError> {
-        if let Some(err) = &self.poison {
-            return Err(exn::Exn::new(err.clone()));
+        if let DriverStateKind::Fallback(driver) = &self.state {
+            return driver.check_poison();
         }
         Ok(())
     }
@@ -803,16 +801,15 @@ impl FusedAggDriver {
             self.plan.agg_exec.prepare_ingest_values(&batch, false)?;
         }
         self.transition_to_fallback(check, None)?;
-        let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
+        let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
-        agg_sink.ingest(&batch, flow_bytes)?;
+        ordinary.ingest(&batch, flow_bytes)?;
         Ok(self.plan.tail_steps.len() + 1)
     }
 
-    /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded
-    /// chunks (or streams directly into `AggSpillCoordinator` if `work` is provided or memory
-    /// admission fails under tight pools).
+    /// Keep the fused driver's spill registration across the transition.
+    /// Forced spills and refused partial batches go straight to the coordinator.
     pub(crate) fn transition_to_fallback(
         &mut self,
         check: CheckCancelled<'_>,
@@ -824,7 +821,7 @@ impl FusedAggDriver {
         }
         let prev = std::mem::replace(
             &mut self.state,
-            DriverStateKind::Fallback(Box::new(AggregateSink::new_unregistered(
+            DriverStateKind::Fallback(Box::new(AggregateDriver::new(
                 Arc::clone(&self.plan.agg_exec),
                 self.spill.clone(),
                 self.pool.clone(),
@@ -836,7 +833,7 @@ impl FusedAggDriver {
         let mode = inner.into_mode();
         debug_assert_eq!(self.reservation.bytes(), mode.approx_memory_bytes());
         self.reservation.flush_slack();
-        let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
+        let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
         let spill = self.spill.as_ref();
@@ -848,11 +845,11 @@ impl FusedAggDriver {
                     let sp = spill.expect("direct_spill requires spill coordinator");
                     return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
                 }
-                match agg_sink.ingest_partial(&chunk) {
+                match ordinary.ingest_partial(&chunk) {
                     Ok(()) => Ok(()),
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
                         let sp = spill.unwrap();
-                        agg_sink.flush_memory()?;
+                        ordinary.flush_memory()?;
                         direct_spill = true;
                         sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
                     }
@@ -860,11 +857,7 @@ impl FusedAggDriver {
                 }
             })?;
             if direct_spill && let Some(sp) = spill {
-                if spill_work.is_some() {
-                    sp.flush_staged_with(spill_work)?;
-                } else {
-                    sp.flush_staged()?;
-                }
+                sp.flush_staged_with(spill_work)?;
             }
             Ok(())
         })();
@@ -872,7 +865,7 @@ impl FusedAggDriver {
         drop(mode);
         self.reservation.clear();
         if let Err(err) = migrate_res {
-            self.poison = Some((*err).clone());
+            ordinary.fail(&err);
             return Err(err);
         }
         Ok(())
@@ -882,12 +875,9 @@ impl FusedAggDriver {
 impl SpillConsumer for Mutex<FusedAggDriver> {
     fn reclaimable_bytes(&self) -> usize {
         let driver = self.lock();
-        if driver.poison.is_some() {
-            return 0;
-        }
         match &driver.state {
             DriverStateKind::Primitive(inner) => inner.reclaimable_bytes(&driver.reservation),
-            DriverStateKind::Fallback(agg_sink) => agg_sink.reclaimable_bytes(),
+            DriverStateKind::Fallback(ordinary) => ordinary.reclaimable_bytes(),
         }
     }
 
@@ -904,13 +894,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
                 driver.transition_to_fallback(work.cancellation(), Some(work))?;
                 Ok(freed)
             }
-            DriverStateKind::Fallback(agg_sink) => match agg_sink.spill_with_work(work) {
-                Ok(freed) => Ok(freed),
-                Err(err) => {
-                    driver.poison = Some((*err).clone());
-                    Err(err)
-                }
-            },
+            DriverStateKind::Fallback(ordinary) => ordinary.spill(work),
         }
     }
 }
