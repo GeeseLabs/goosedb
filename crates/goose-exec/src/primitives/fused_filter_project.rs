@@ -294,7 +294,7 @@ impl FusedFilterProjectOp {
                     )
                 };
                 if out.error_mask != 0 {
-                    return Err(self.projection.sql_error(&out, regs));
+                    return Err(out.sql_error(program, regs));
                 }
                 counts.record(regs, init_mask);
                 let mask = out.active_mask;
