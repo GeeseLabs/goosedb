@@ -19,7 +19,7 @@ use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileSlice;
-use crate::primitives::lane_ir::eval::record_err;
+use crate::primitives::lane_ir::eval::TileErrors;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::ColumnKind;
 use crate::primitives::span::ColumnSpan;
@@ -361,14 +361,13 @@ pub(crate) unsafe fn load_col_tile(
 }
 
 #[inline]
-pub(crate) unsafe fn load_str_pack64_tile(
+pub(super) unsafe fn load_str_pack64_tile(
     span: &ColumnSpan,
     max_bytes: u8,
     slice: TileSlice<'_>,
     dst_lo: &mut [u64; TILE_LANES],
     dst_valid: &mut u64,
-    err_mask: &mut u64,
-    err_kind: &mut KernelErrorKind,
+    errors: &mut TileErrors,
 ) {
     let TileSlice {
         sel,
@@ -405,33 +404,6 @@ pub(crate) unsafe fn load_str_pack64_tile(
     };
     *dst_valid = vmask;
 
-    let encode_view = |view: &StringView,
-                       lane: usize,
-                       vmask: u64,
-                       err_mask: &mut u64,
-                       err_kind: &mut KernelErrorKind|
-     -> u64 {
-        if ((vmask >> lane) & 1) == 0 {
-            return 0;
-        }
-        let slen = view.len as usize;
-        if slen > max_bytes as usize {
-            record_err(
-                err_mask,
-                err_kind,
-                lane,
-                vmask,
-                KernelErrorKind::InlineStringTooLong,
-            );
-            return 0;
-        }
-        // Inline bytes reside at bytes `[4..4+slen]` of `#[repr(C)] StringView`.
-        let p = (view as *const StringView as *const u8).wrapping_add(4);
-        // SAFETY: `slen <= max_bytes <= 7 <= StringView::INLINE_MAX`.
-        let bytes = unsafe { std::slice::from_raw_parts(p, slen) };
-        KeyPackLayout::encode_inline_str(bytes, max_bytes).unwrap_or(0)
-    };
-
     if span.is_constant() {
         if vmask == 0 {
             dst_lo[..tile_len].fill(0);
@@ -441,10 +413,7 @@ pub(crate) unsafe fn load_str_pack64_tile(
         let view = unsafe { &*sv.views_ptr };
         let slen = view.len as usize;
         if slen > max_bytes as usize {
-            *err_mask |= vmask;
-            if *err_kind == KernelErrorKind::None {
-                *err_kind = KernelErrorKind::InlineStringTooLong;
-            }
+            errors.record_mask(vmask, KernelErrorKind::InlineStringTooLong, None);
             dst_lo[..tile_len].fill(0);
             return;
         }
@@ -455,6 +424,22 @@ pub(crate) unsafe fn load_str_pack64_tile(
         dst_lo[..tile_len].fill(packed);
         return;
     }
+
+    let mut encode_view = |view: &StringView, lane: usize| -> u64 {
+        if ((vmask >> lane) & 1) == 0 {
+            return 0;
+        }
+        let slen = view.len as usize;
+        if slen > max_bytes as usize {
+            errors.record_mask(1_u64 << lane, KernelErrorKind::InlineStringTooLong, None);
+            return 0;
+        }
+        // Inline bytes reside at bytes `[4..4+slen]` of `#[repr(C)] StringView`.
+        let p = (view as *const StringView as *const u8).wrapping_add(4);
+        // SAFETY: `slen <= max_bytes <= 7 <= StringView::INLINE_MAX`.
+        let bytes = unsafe { std::slice::from_raw_parts(p, slen) };
+        KeyPackLayout::encode_inline_str(bytes, max_bytes).unwrap_or(0)
+    };
 
     if span.is_dictionary() {
         let idx_ptr = span.data as *const u32;
@@ -501,7 +486,7 @@ pub(crate) unsafe fn load_str_pack64_tile(
                 // SAFETY: `row < span.len` and `code < span.aux_len`.
                 let code = unsafe { *idx_ptr.add(row) } as usize;
                 let view = unsafe { &*dict_views.add(code) };
-                dst_lo[i] = encode_view(view, i, vmask, err_mask, err_kind);
+                dst_lo[i] = encode_view(view, i);
             }
         } else {
             // SAFETY: `base_idx + tile_len <= span.len`.
@@ -509,7 +494,7 @@ pub(crate) unsafe fn load_str_pack64_tile(
             for (i, &code) in codes.iter().enumerate() {
                 // SAFETY: `HostBatchView` verified `code < span.aux_len`.
                 let view = unsafe { &*dict_views.add(code as usize) };
-                dst_lo[i] = encode_view(view, i, vmask, err_mask, err_kind);
+                dst_lo[i] = encode_view(view, i);
             }
         }
         return;
@@ -520,13 +505,13 @@ pub(crate) unsafe fn load_str_pack64_tile(
             let row = indices[base_idx + i] as usize;
             // SAFETY: Caller guarantees `row < span.len`.
             let view = unsafe { &*sv.views_ptr.add(row) };
-            dst_lo[i] = encode_view(view, i, vmask, err_mask, err_kind);
+            dst_lo[i] = encode_view(view, i);
         }
     } else {
         // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
         let views = unsafe { std::slice::from_raw_parts(sv.views_ptr.add(base_idx), tile_len) };
         for (i, view) in views.iter().enumerate() {
-            dst_lo[i] = encode_view(view, i, vmask, err_mask, err_kind);
+            dst_lo[i] = encode_view(view, i);
         }
     }
 }
