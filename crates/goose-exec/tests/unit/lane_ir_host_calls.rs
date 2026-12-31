@@ -994,4 +994,138 @@ fn nullable_vector_zero_copy_and_select_narrowed_nulls() {
     for expr in &exprs {
         assert_vec_parity(expr, &dense_batch);
     }
+
+    // Regression for nested PushMask/Select exact_nulls inductive invariant:
+    // `s` is CSE-loaded at top level as Dense(exact_nulls=true), then selected inside a narrowed
+    // `b1` mask where `b2` is all-true on `b1` (inner else_valid == 0) and outer else is all-NULL.
+    let nested_schema = Arc::new(Schema::new(vec![
+        Field::new("b1", DataType::Boolean, false),
+        Field::new("b2", DataType::Boolean, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("s2", DataType::Utf8, true),
+        Field::new("null_col", DataType::Utf8, true),
+    ]));
+    let nested_batch = RowVector::new(
+        nested_schema.clone(),
+        vec![
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Boolean(false),
+                    ScalarValue::Boolean(false),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Boolean(false),
+                    ScalarValue::Boolean(false),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Utf8("b".into()),
+                    ScalarValue::Utf8("c".into()),
+                    ScalarValue::Utf8("d".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("x".into()),
+                    ScalarValue::Utf8("y".into()),
+                    ScalarValue::Utf8("z".into()),
+                    ScalarValue::Utf8("w".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Null(DataType::Utf8),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let nested_out_schema = Arc::new(Schema::new(vec![
+        Field::new("orig", DataType::Utf8, true),
+        Field::new("up_then", DataType::Utf8, true),
+        Field::new("up_else", DataType::Utf8, true),
+    ]));
+    let nested_then = scalar_fn(
+        ScalarFunc::Upper,
+        vec![Expr::Case {
+            operand: None,
+            when_then: vec![(
+                col("b1"),
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(col("b2"), col("s"))],
+                    else_expr: Some(Box::new(col("s2"))),
+                    data_type: DataType::Utf8,
+                },
+            )],
+            else_expr: Some(Box::new(col("null_col"))),
+            data_type: DataType::Utf8,
+        }],
+    );
+    let nested_else = scalar_fn(
+        ScalarFunc::Upper,
+        vec![Expr::Case {
+            operand: None,
+            when_then: vec![(
+                col("b1"),
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(unary(UnaryOp::Not, col("b2")), col("s2"))],
+                    else_expr: Some(Box::new(col("s"))),
+                    data_type: DataType::Utf8,
+                },
+            )],
+            else_expr: Some(Box::new(col("null_col"))),
+            data_type: DataType::Utf8,
+        }],
+    );
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    // Put `UPPER(s)` first so `s` is CSE-loaded at top level (`active = 0b1111`, `Dense`).
+    let op = ProjectOp::new_compiled(
+        vec![
+            scalar_fn(ScalarFunc::Upper, vec![col("s")]),
+            nested_then,
+            nested_else,
+        ],
+        &nested_schema,
+        nested_out_schema,
+        OperatorMetrics::new_arc(),
+    );
+    let cols = eval_lane_outputs(&op, &nested_batch)
+        .expect("nested CASE must run on LaneProgram")
+        .unwrap();
+    let expected_nested = [
+        ScalarValue::Utf8("A".into()),
+        ScalarValue::Utf8("B".into()),
+        ScalarValue::Null(DataType::Utf8),
+        ScalarValue::Null(DataType::Utf8),
+    ];
+    for (row, exp) in expected_nested.iter().enumerate() {
+        assert_eq!(cols[1].get_scalar(row), *exp, "nested_then row {row}");
+        assert_eq!(cols[2].get_scalar(row), *exp, "nested_else row {row}");
+    }
 }

@@ -412,7 +412,7 @@ pub(crate) fn eval_select_vec(
         return false;
     }
     if else_valid == 0 {
-        let keep_exact = (ctx.regs.valid[t] & active & !take_then) == 0;
+        let keep_exact = dst_valid == ctx.regs.valid[t];
         host.vecs.slots[dst_slot] = host.vecs.slots[then_slot]
             .clone()
             .with_exact_nulls(keep_exact);
@@ -422,7 +422,7 @@ pub(crate) fn eval_select_vec(
         && let Some(es) = else_slot_opt
     {
         let e = else_val.expect("else_slot_opt implies else_val").0 as usize;
-        let keep_exact = (ctx.regs.valid[e] & take_then) == 0;
+        let keep_exact = dst_valid == ctx.regs.valid[e];
         host.vecs.slots[dst_slot] = host.vecs.slots[es].clone().with_exact_nulls(keep_exact);
         return false;
     }

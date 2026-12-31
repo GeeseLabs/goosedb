@@ -104,7 +104,10 @@ fn eval_try_recursive(
         if lane_ty == LaneType::Vector {
             let outer_slot = p.parent_program.vec_slot(outer_reg);
             let sub_slot = p.sub_program.vec_slot(Reg(i as u16));
-            sub_vecs.slots[sub_slot] = p.outer_vecs.slots[outer_slot].clone();
+            let keep_exact = sub_regs.valid[i] == p.outer_regs.valid[o];
+            sub_vecs.slots[sub_slot] = p.outer_vecs.slots[outer_slot]
+                .clone()
+                .with_exact_nulls(keep_exact);
         } else {
             sub_regs.lo[i] = p.outer_regs.lo[o];
             if lane_ty == LaneType::Wide128 {
