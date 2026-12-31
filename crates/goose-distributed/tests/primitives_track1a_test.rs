@@ -445,7 +445,8 @@ fn fused_group_growth_replays_only_unconsumed_rows() {
         open: |_| Ok(Box::new(std::io::sink())),
     }));
     let _guard = host.enter();
-    // Exercise in-memory completion, spill, and denied growth before a tile is applied.
+    // At 64 KiB the final stream exceeds a producer's share but fits after
+    // the table retires. At 48 KiB growth is denied before a tile commits.
     for (kib, selective) in [(96, false), (64, false), (48, false), (48, true)] {
         let values: Vec<_> = (0..1024)
             .map(|i| {
@@ -479,7 +480,11 @@ fn fused_group_growth_replays_only_unconsumed_rows() {
         assert_eq!(rows, expected);
         drop((out, ctx));
         budget.assert_clean();
-        assert_eq!(profile.spilled_bytes > 0, kib <= 64);
+        assert_eq!(
+            profile.spilled_bytes > 0,
+            kib == 48,
+            "{kib} KiB, selective={selective}"
+        );
         let root = profile.root.unwrap();
         let project = &root.children[0].metrics;
         let filter = &root.children[0].children[0].metrics;
