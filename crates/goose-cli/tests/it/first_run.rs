@@ -468,6 +468,24 @@ fn unix_pipe_tsv_output_flag_stdin_sniff_and_env_purity() {
     );
     assert_eq!(goose_readback, "99\tremote\n");
 
+    // Failed binary rename (target is a directory) cleans up its sibling staging file.
+    let occupied_dir = root.join("exports/occupied.parquet");
+    std::fs::create_dir_all(&occupied_dir).unwrap();
+    let failed_bin = goose(root)
+        .args(["-c", "SELECT 1 AS a", "-o", occupied_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!failed_bin.status.success());
+    let leftovers: Vec<String> = std::fs::read_dir(root.join("exports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".goose-out-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging files: {leftovers:?}"
+    );
+
     // 4. Bare positionals fail deterministically with crisp `-c` guidance.
     let bare_sql = goose(root).arg("SELECT 1").output().unwrap();
     assert!(!bare_sql.status.success());

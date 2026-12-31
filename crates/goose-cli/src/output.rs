@@ -639,14 +639,28 @@ pub(crate) fn format_from_output_path(path: &Path) -> Option<OutputFormat> {
     }
 }
 
-/// Writes `output` to a binary columnar file (`.goose` or `.parquet`) at `dest`.
+struct StagingFile(Option<std::path::PathBuf>);
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes `output` directly to a binary columnar file (`.goose` or `.parquet`) via a sibling
+/// temporary file and atomic rename so failed writes never leave partial files behind.
 pub(crate) fn write_binary_output(
-    ctx: &goose_ir::GlobalContext,
     output: &QueryOutput,
     dest: &Path,
     fmt: &str,
 ) -> exn::Result<(), CliError> {
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
         std::fs::create_dir_all(parent).map_err(|e| {
             CliError::invalid_arg(format!(
                 "Cannot create parent directory '{}': {e}",
@@ -654,31 +668,32 @@ pub(crate) fn write_binary_output(
             ))
         })?;
     }
-    let tmp_dir = tempfile::Builder::new()
-        .prefix("goose-out-")
-        .tempdir()
-        .map_err(crate::repl::output_error)?;
-    crate::drilldown::save(ctx, tmp_dir.path(), output).map_err(crate::repl::output_error)?;
-    let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
+    let staged_path = parent.join(format!(".goose-out-{}.{fmt}", goose_io::new_run_id()));
+    let mut staged = StagingFile(Some(staged_path.clone()));
     if fmt == "goose" {
-        std::fs::copy(&staged, dest).map_err(CliError::from_output)?;
-    } else {
-        let db = goose_dataframe::Database::open(
-            ":memory:",
-            goose_dataframe::DatabaseOptions::default(),
+        goose_io::write_goose_file(
+            &staged_path,
+            &output.schema,
+            &output.batches,
+            goose_io::GooseWriteOptions::default(),
+            &[],
+            goose_io::SinkWriteMode::Overwrite,
         )
-        .map_err(CliError::from_dataframe)?;
-        let src = staged.to_string_lossy().replace('\'', "''");
-        let dst = dest.to_string_lossy().replace('\'', "''");
-        let sql = format!(
-            "COPY (SELECT * FROM read_goose('{src}')) TO '{dst}' WITH (FORMAT PARQUET, OVERWRITE true)"
-        );
-        let mut stream = db.query(&sql, &[]).map_err(CliError::from_dataframe)?;
-        while stream
-            .next_batch()
-            .map_err(CliError::from_dataframe)?
-            .is_some()
-        {}
+        .map_err(CliError::from_io)?;
+    } else if fmt == "parquet" {
+        goose_io::write_adaptive_parquet_file(
+            &staged_path,
+            &output.schema,
+            &output.batches,
+            goose_io::AdaptiveEncoderConfig::default(),
+        )
+        .map_err(CliError::from_io)?;
+    } else {
+        exn::bail!(CliError::invalid_arg(format!(
+            "Unsupported binary output format '{fmt}'"
+        )));
     }
+    std::fs::rename(&staged_path, dest).map_err(CliError::from_output)?;
+    staged.0 = None;
     Ok(())
 }

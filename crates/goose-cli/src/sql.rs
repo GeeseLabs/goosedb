@@ -500,12 +500,7 @@ pub(crate) async fn run(
                             last_output = Some(output);
                         }
                         if let Some(output) = last_output {
-                            crate::output::write_binary_output(
-                                &remote.ctx,
-                                &output,
-                                &path,
-                                format,
-                            )?;
+                            crate::output::write_binary_output(&output, &path, format)?;
                         }
                     }
                     OutputDestination::Stdout | OutputDestination::TextFile { .. } => {
@@ -803,7 +798,7 @@ async fn run_remote_sql(
                 let output = last_output.ok_or_else(|| {
                     CliError::invalid_arg("-o/--output requires a SQL query that produces a result")
                 })?;
-                return crate::output::write_binary_output(&remote.ctx, &output, &path, format);
+                return crate::output::write_binary_output(&output, &path, format);
             }
         }
     }
@@ -1061,7 +1056,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 let output = last_binary_output.ok_or_else(|| {
                     CliError::invalid_arg("-o/--output requires a SQL query that produces a result")
                 })?;
-                crate::output::write_binary_output(&global, &output, &path, format)?;
+                crate::output::write_binary_output(&output, &path, format)?;
             }
             Ok(())
         } else if let Some(prefix) = cfg.piped_sql_prefix {

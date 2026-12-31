@@ -449,7 +449,7 @@ async fn save_job_result(
         let waited = remote.wait(reference, client.editor.color).await?;
         let (output, ..) = remote.decode_job_output(reference, page, waited).await?;
         let rows = output.total_rows;
-        crate::output::write_binary_output(&remote.ctx, &output, dest, fmt)?;
+        crate::output::write_binary_output(&output, dest, fmt)?;
         return crate::output::stderr_line(format_args!("Wrote {rows} rows to {}", dest.display()));
     }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
