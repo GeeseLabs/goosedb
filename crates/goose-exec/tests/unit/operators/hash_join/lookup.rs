@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use goose_exec::test_utils::operators::hash_join::lookup::*;
-use goose_exec::test_utils::operators::hash_join::lookup_pack::NarrowDomain;
+use goose_exec::test_utils::primitives::key_pack::NarrowDomain;
 use goose_ir::DataType;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;

@@ -25,7 +25,7 @@ use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::resolve_bucket_range;
 use crate::operators::hash_join::lookup::salted_tag;
-use crate::operators::hash_join::lookup_pack::hash_wide;
+use crate::primitives::key_pack::hash_wide;
 
 pub struct Probe<'a> {
     pub(crate) index: &'a Lookup,

@@ -47,17 +47,17 @@ use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::salted_bucket_count;
 use crate::operators::hash_join::lookup::salted_tag;
-use crate::operators::hash_join::lookup_pack::DomainField;
-use crate::operators::hash_join::lookup_pack::NarrowDomain;
-use crate::operators::hash_join::lookup_pack::build_domain_fields;
-use crate::operators::hash_join::lookup_pack::compute_domain_bounds;
-use crate::operators::hash_join::lookup_pack::hash_wide;
-use crate::operators::hash_join::lookup_pack::hashed;
-use crate::operators::hash_join::lookup_pack::pack_domain_build;
-use crate::operators::hash_join::lookup_pack::pack_single_u64;
-use crate::operators::hash_join::lookup_pack::width;
-use crate::operators::hash_join::lookup_pack::with_int_slice;
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::DomainField;
+use crate::primitives::key_pack::NarrowDomain;
+use crate::primitives::key_pack::build_domain_fields;
+use crate::primitives::key_pack::compute_domain_bounds;
+use crate::primitives::key_pack::domain_key_width as width;
+use crate::primitives::key_pack::hash_flat_key_columns as hashed;
+use crate::primitives::key_pack::hash_wide;
+use crate::primitives::key_pack::pack_domain_build;
+use crate::primitives::key_pack::pack_single_u64;
+use crate::primitives::key_pack::with_i64_int_slice as with_int_slice;
 
 pub fn fill_chunks<T: Copy + Default + Send>(
     rows: usize,

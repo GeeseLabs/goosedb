@@ -16,7 +16,6 @@ pub(crate) mod assemble;
 pub mod build;
 pub mod filter;
 pub mod lookup;
-pub(crate) mod lookup_pack;
 pub mod probe;
 mod range_join;
 pub mod spill;
@@ -179,7 +178,7 @@ pub(crate) enum DirectIntKey<'a> {
 
 impl<'a> DirectIntKey<'a> {
     pub fn from_flat(flat: &'a FlatVector, build_dt: &DataType) -> Option<Self> {
-        if !lookup_pack::i64_domain_compatible(&flat.data_type(), build_dt) {
+        if !crate::primitives::key_pack::i64_domain_compatible(&flat.data_type(), build_dt) {
             return None;
         }
         match flat {
