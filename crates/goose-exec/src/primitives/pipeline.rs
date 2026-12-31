@@ -48,12 +48,16 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
+use crate::operators::hash_agg::adaptive::AdaptiveState;
 use crate::operators::hash_agg::exec::agg_entry_bytes;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
+use crate::operators::hash_agg::table::I64AggTable;
 use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKey;
+use crate::primitives::key_pack::PackedKeyKind;
 use crate::primitives::key_pack::PackedKeyWidth;
+use crate::primitives::key_pack::integral_group_key;
 use crate::primitives::key_pack::null_group_bitmap;
 use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneLowerer;
@@ -124,6 +128,16 @@ impl FusedAggPlan {
         self.agg_specs
             .iter()
             .any(|spec| spec.output_type.is_float() && !spec.has_int_avg_state())
+    }
+
+    /// A direct word can also be a float or decimal, which use the ordinary row store.
+    pub(super) fn direct_integral_key(&self) -> Option<&DataType> {
+        let layout = self.key_layout()?;
+        let [field] = layout.fields.as_slice() else {
+            return None;
+        };
+        (layout.kind == PackedKeyKind::Direct64 && integral_group_key(&field.data_type))
+            .then_some(&field.data_type)
     }
 
     /// Heap bytes for the typed column headers and their fixed-width group arrays.
@@ -403,6 +417,26 @@ impl PrimitiveMode {
             accs: accs.columns,
             has_rows,
         }
+    }
+
+    /// Keep group IDs, accumulator columns and key storage together. The
+    /// ordinary integral table recomputes hashes from its stored keys.
+    pub(super) fn into_integral(
+        self,
+        key_type: &DataType,
+        charge: &mut MemoryReservation,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<DriverAggState, ExecError> {
+        let Self::Grouped64(table) = self else {
+            unreachable!("direct integral keys require 64-bit groups")
+        };
+        debug_assert_eq!(charge.bytes(), table.approx_memory_bytes());
+        let table = I64AggTable::from_direct(table, key_type, check)?;
+        let state = DriverAggState::I64(AdaptiveState::from_local(table));
+        debug_assert!(state.approx_memory_bytes() <= charge.bytes());
+        state.charge_to(charge)?;
+        charge.flush_slack();
+        Ok(state)
     }
 
     fn num_groups(&self) -> usize {
@@ -1076,6 +1110,19 @@ impl AggregateDriver {
                 // Check the remaining arguments before a key migration can mask
                 // their SQL errors with a scratch reservation failure.
                 self.exec.prepare_ingest_values(batch, false)?;
+                if self.spill.as_ref().is_none_or(|spill| !spill.has_spilled())
+                    && let Some(key_type) = self
+                        .lanes
+                        .as_deref()
+                        .and_then(FusedAggPlan::direct_integral_key)
+                {
+                    let mode = self.state.take_primitive().into_mode();
+                    let state = mode
+                        .into_integral(key_type, &mut self.reservation, check)
+                        .inspect_err(|error| self.fail(error))?;
+                    self.state = DriverStateKind::Ordinary(state);
+                    return Ok(());
+                }
             }
             DriverStateKind::Primitive(_) | DriverStateKind::Evicted => {}
         }

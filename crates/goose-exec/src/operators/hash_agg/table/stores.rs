@@ -17,6 +17,7 @@
 
 // ---- I64KeyStore -----------------------------------------------------------
 
+use crate::error::ExecError;
 #[cfg(feature = "test-utils")]
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::Arc;
@@ -24,7 +25,6 @@ use crate::operators::hash_agg::Bitmap;
 use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::DataType;
 use crate::operators::hash_agg::FlatVector;
-use crate::operators::hash_agg::MutableBuffer;
 use crate::operators::hash_agg::RowVector;
 use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Schema;
@@ -47,13 +47,20 @@ use crate::operators::hash_agg::table::next_group_id;
 use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_view_bytes;
+use crate::primitives::key_pack::integral_group_key;
 use crate::primitives::key_pack::null_group_bitmap;
+use crate::primitives::key_pack::unpack_word_keys;
+use crate::primitives::open_addr::MERGE_CHECK_GROUPS;
+use crate::primitives::open_addr::OpenAddrTable64;
 #[cfg(feature = "test-utils")]
 use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
 use crate::primitives::tuple_arena::eq_arena_views;
+use crate::spill_arbiter::CheckCancelled;
+
 pub struct I64KeyStore {
     key_type: DataType,
-    pub(crate) keys: Vec<i64>,
+    // Direct64 and ordinary probes retain the same full-width key bits.
+    keys: Vec<u64>,
     index_origin: i64,
     pub(crate) index: Vec<u32>,
     next_index_check: usize,
@@ -72,6 +79,7 @@ impl I64KeyStore {
             crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES / size_of::<u32>();
         for (g, &k) in self.keys.iter().enumerate() {
             if Some(g as u32) != self.null_group {
+                let k = k as i64;
                 let (lo, hi) = bounds.map_or((k, k), |(lo, hi): (i64, i64)| (lo.min(k), hi.max(k)));
                 // Keys are append-only. Once their span exceeds the absolute
                 // budget, no subsequent row can make this table dense enough.
@@ -94,7 +102,7 @@ impl I64KeyStore {
         self.index_origin = lo;
         for (g, &k) in self.keys.iter().enumerate() {
             if Some(g as u32) != self.null_group {
-                self.index[k.wrapping_sub(lo) as usize] = g as u32;
+                self.index[(k as i64).wrapping_sub(lo) as usize] = g as u32;
             }
         }
     }
@@ -108,7 +116,7 @@ impl I64KeyStore {
         if let Some(g) = self.index.get_mut(slot) {
             *g = self.keys.len() as u32;
         }
-        self.keys.push(key);
+        self.keys.push(key as u64);
     }
 }
 
@@ -123,7 +131,7 @@ impl GroupKeyStore for I64KeyStore {
             DataType::Int32 | DataType::Date32 => i64::from(bits as i32),
             _ => bits as i64,
         };
-        self.keys[group] == key
+        self.keys[group] == key as u64
     }
     type Config = DataType;
     type EmitBacking = ();
@@ -131,7 +139,7 @@ impl GroupKeyStore for I64KeyStore {
 
     const CACHE_HASH: bool = false;
     fn hash_at(&self, _: &[u64], group: usize) -> u64 {
-        goose_ir::hash::hash_u64(self.keys[group] as u64)
+        goose_ir::hash::hash_u64(self.keys[group])
     }
     fn new_store(cfg: &DataType) -> Self {
         Self {
@@ -145,7 +153,7 @@ impl GroupKeyStore for I64KeyStore {
     }
 
     fn allocated_key_bytes(&self, _slabs: &mut SharedSlabs) -> usize {
-        self.keys.capacity() * size_of::<i64>() + self.index.capacity() * size_of::<u32>()
+        self.keys.capacity() * size_of::<u64>() + self.index.capacity() * size_of::<u32>()
     }
 
     fn config(&self) -> DataType {
@@ -189,7 +197,7 @@ impl GroupKeyStore for I64KeyStore {
 
     #[inline]
     fn push_from_stored(&mut self, other: &Self, o_gid: usize, _ctx: &()) {
-        self.push_key(other.keys[o_gid]);
+        self.push_key(other.keys[o_gid] as i64);
     }
 
     fn finish_merge(&mut self, _before: usize, _after: usize, _other: &Self, _ctx: ()) {}
@@ -204,35 +212,8 @@ impl GroupKeyStore for I64KeyStore {
     ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         let keys = &self.keys[start..start + len];
         let nulls = null_group_bitmap(self.null_group, start, len);
-        let flat = goose_vector::macroweave::splice!((Kind, T) in [(Int8, i8), (Int16, i16), (Int32, i32), (UInt8, u8), (UInt16, u16), (UInt32, u32), (UInt64, u64), (Date32, i32)] {
-            match self.key_type {
-                #(DataType::Kind => {
-                    let mut values = MutableBuffer::with_capacity(len);
-                    for &key in keys {
-                        values.push(key as T);
-                    }
-                    FlatVector::Kind {
-                        values: values.freeze(),
-                        nulls,
-                    }
-                })*
-                DataType::Int64 => FlatVector::Int64 {
-                    values: AlignedBuffer::from_slice(keys),
-                    nulls,
-                },
-                DataType::TimestampMicros => FlatVector::TimestampMicros {
-                    values: AlignedBuffer::from_slice(keys),
-                    nulls,
-                },
-                _ => unreachable!("expected integral group key"),
-            }
-        });
-        Ok(vec![Vector::Flat(flat)])
+        Ok(vec![unpack_word_keys(&self.key_type, keys, nulls)])
     }
-}
-
-pub(crate) fn integral_group_key(dt: &DataType) -> bool {
-    dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
 }
 
 pub type I64AggTable = AggHashTable<I64KeyStore>;
@@ -269,6 +250,38 @@ pub fn integer_group_ids<K: Copy + Eq>(
 }
 
 impl I64AggTable {
+    /// Direct integral keys already have the ordinary group's ID and NULL
+    /// encoding. Only the probe hash changes, so reuse the admitted slots.
+    pub(crate) fn from_direct(
+        source: OpenAddrTable64,
+        key_type: &DataType,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<Self, ExecError> {
+        debug_assert!(integral_group_key(key_type));
+        check()?;
+        let mut keys = source.keys;
+        keys.values.truncate(source.num_groups);
+        drop(source.hashes);
+        let mut table = Self {
+            slots: source.slots,
+            hashes: Vec::new(),
+            num_groups: source.num_groups,
+            rehash_count: source.rehash_count,
+            keys: I64KeyStore {
+                keys: keys.values,
+                null_group: keys.null_group,
+                ..I64KeyStore::new_store(key_type)
+            },
+            accs: source.accs.columns,
+        };
+        table.reset_index(table.slots.len());
+        for start in (0..table.num_groups).step_by(MERGE_CHECK_GROUPS) {
+            table.rehash_groups(start..(start + MERGE_CHECK_GROUPS).min(table.num_groups));
+            check()?;
+        }
+        Ok(table)
+    }
+
     pub(crate) fn probe_integer_batch(
         &mut self,
         flat: &FlatVector,
@@ -340,7 +353,7 @@ impl I64AggTable {
     pub fn find_or_insert(&mut self, key: i64, hash: u64) -> u32 {
         self.find_or_insert_by(
             hash,
-            |e, tbl| tbl.keys.keys[e] == key,
+            |e, tbl| tbl.keys.keys[e] == key as u64,
             |keys| keys.push_key(key),
         )
     }

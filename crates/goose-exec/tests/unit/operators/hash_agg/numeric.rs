@@ -1256,6 +1256,116 @@ fn fused_groups_distinguish_late_nulls_from_zero_across_key_widths() {
     }
 }
 
+fn packed_ingest_bytes(agg: &Arc<HashAggExec>, input: &Schema, batch: &RowVector) -> usize {
+    let probe = goose_exec::test_utils::fault::FailAfterNBytes::new(8 << 20);
+    let mut sink = agg.fused_sink(input, probe.pool()).unwrap();
+    sink.ingest(batch.clone(), None).unwrap();
+    let bytes = probe.reserved_bytes();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        AggregateOutcome::Primitive(..)
+    ));
+    probe.assert_clean();
+    bytes
+}
+
+#[test]
+fn direct_groups_survive_reordered_columns_within_the_packed_budget() {
+    use ScalarValue::*;
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    for (groups, edge) in [
+        (8usize, Int8(i8::MIN)),
+        (8, Int16(-1)),
+        (512, Int32(i32::MIN)),
+        (8, Int64(i64::MIN)),
+        (8, UInt8(u8::MAX)),
+        (8, UInt16(u16::MAX)),
+        (8, UInt32(u32::MAX)),
+        (8, UInt64(u64::MAX)),
+        (512, UInt64(u64::MAX)),
+        (8, Date32(-1)),
+        (8, TimestampMicros(-1)),
+    ] {
+        let dt = edge.data_type();
+        let schema = Schema::from_fields([
+            Field::new("k", dt.clone(), false),
+            Field::new("v", DataType::Decimal(18, 0), false),
+        ])
+        .with_global_ids();
+        let v = col_ref(schema.field(1));
+        let agg = single_aggregate(
+            &schema,
+            vec![col_ref(schema.field(0))],
+            &[count_star(), sum(v.clone()), avg(v)],
+        );
+        // The lane plan must retain its groups when the source adds NULLs.
+        let k = schema.field(0).clone().with_nullable(true);
+        let v = schema.field(1).clone();
+        let nullable = Schema::from_fields([k.clone(), v.clone()]);
+        let swapped = Schema::from_fields([v, k]);
+        let key = |i: usize| match i {
+            1 => Null(dt.clone()),
+            2 => edge.clone(),
+            3 if dt == DataType::UInt64 => UInt64(1 << 63),
+            4 if dt == DataType::UInt64 => UInt64(i64::MAX as u64),
+            _ => Int64(i as i64).cast_to(&dt).unwrap(),
+        };
+        // One new key fits the existing capacity. Revisit all prior keys in reverse order.
+        let copies = 512 / groups;
+        let prefix = (0..groups - 1).cycle().take(512 - copies);
+        let tail = (0..groups).rev().cycle().take(512);
+        let dec = |i: usize| ScalarValue::Decimal128(i as i128, 18, 0);
+        let first = row_batch(
+            &nullable,
+            &[
+                prefix.clone().map(key).collect(),
+                prefix.map(|i| dec(i + 1)).collect(),
+            ],
+        );
+        let second = row_batch(
+            &swapped,
+            &[
+                tail.clone().map(|i| dec(i + 3)).collect(),
+                tail.map(key).collect(),
+            ],
+        );
+        let check = |out: Vec<RowVector>| {
+            let mut keys = std::collections::BTreeMap::from_iter((0..groups).map(|i| (key(i), i)));
+            for row in batches_to_rows(&out) {
+                let i = keys.remove(&row[0]).expect("unique group key");
+                let (n, mean) = if i == groups - 1 {
+                    (copies, i + 3)
+                } else {
+                    (2 * copies, i + 2)
+                };
+                assert_eq!(row[1], ScalarValue::Int64(n as i64));
+                assert_eq!(row[2], ScalarValue::Decimal128((n * mean) as i128, 38, 0));
+                assert_eq!(row[3], ScalarValue::Float64(mean as f64));
+            }
+            assert!(keys.is_empty());
+        };
+
+        // The larger prefix leaves no room for a second live set of aggregate columns.
+        let budget = FailAfterNBytes::new(packed_ingest_bytes(&agg, &schema, &first));
+        let mut sink = agg.fused_sink(&schema, budget.pool()).unwrap();
+        sink.ingest(first.clone(), None).unwrap();
+        sink.ingest(second.clone(), None).unwrap();
+        let (state, charge) = sink.finish_ordinary().unwrap();
+        assert_eq!(budget.reserved_bytes(), state.approx_memory_bytes());
+        check(agg.finalize_parallel(vec![state], 1, 1024).unwrap());
+        drop(charge);
+        budget.assert_clean();
+
+        check(agg.fused_merge(vec![first, second], &ctx).unwrap());
+    }
+}
+
 #[test]
 fn mixed_group_drivers_keep_cancelling_float_subtotals_in_order() {
     use goose_test_kit::fixtures::batches_to_rows;
@@ -1348,15 +1458,7 @@ fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
         &[vec![other.clone(), null.clone(), keys[0].clone()]],
     );
 
-    let probe = FailAfterNBytes::new(1 << 20);
-    let mut sink = agg.fused_sink(&schema, probe.pool()).unwrap();
-    sink.ingest(packed.clone(), None).unwrap();
-    let source = probe.reserved_bytes();
-    assert!(matches!(
-        sink.finish().unwrap(),
-        AggregateOutcome::Primitive(..)
-    ));
-    probe.assert_clean();
+    let source = packed_ingest_bytes(&agg, &schema, &packed);
 
     let catalog = Default::default();
     let run = |drivers: usize, limit| {
@@ -1422,12 +1524,7 @@ fn evicted_and_resident_groups_merge_with_a_late_null_key() {
     let keys: Vec<_> = (0..GROUPS).map(ScalarValue::Int64).collect();
     let first = batch(keys.clone(), 1);
     // The first driver fills this budget. Admitting the next one evicts it.
-    let probe = MemoryPool::new(8 << 20);
-    let mut sink = agg.fused_sink(&schema, probe.clone()).unwrap();
-    sink.ingest(first.clone(), None).unwrap();
-    let pool = MemoryPool::new(probe.reserved_bytes());
-    drop(sink);
-    assert_eq!(probe.reserved_bytes(), 0);
+    let pool = MemoryPool::new(packed_ingest_bytes(&agg, &schema, &first));
 
     // Driver two fills the same table. Its next tile needs one new group,
     // then revisits zero 63 times. The following tile adds a late NULL.

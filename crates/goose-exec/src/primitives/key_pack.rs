@@ -24,6 +24,7 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
+use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -659,6 +660,11 @@ pub(crate) fn write_ordered(vec: &FlatVector, row: usize, dst: &mut [u8]) {
     )
 }
 
+/// Integer and temporal group keys use the same extended word in a lane and in `I64KeyStore`.
+pub(crate) fn integral_group_key(dt: &DataType) -> bool {
+    dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
+}
+
 /// Target packed word width for a group-key tuple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedKeyWidth {
@@ -671,9 +677,8 @@ pub enum PackedKeyWidth {
 /// Representation chosen for a packed group-key tuple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedKeyKind {
-    /// Single full 64-bit value (`Int64`, `UInt64`, `Float64`, `TimestampMicros`, narrow
-    /// `Decimal(1..=18)`) stored directly in `u64`, with SQL NULL tracked via
-    /// `OpenAddrTable64::null_group` when nullable.
+    /// A single integer, date, timestamp, `Float64` or narrow decimal in one word.
+    /// The table tracks SQL NULL separately, even for a non-null input schema.
     Direct64,
     /// Single full 128-bit value (`Decimal128`) stored directly in `Wide128`, with SQL NULL
     /// tracked via `OpenAddrTable128::null_group` when nullable.
@@ -780,10 +785,11 @@ impl KeyPackLayout {
         if key_types.is_empty() || key_types.len() > 8 {
             return None;
         }
-        // Fast path: single full-width 64-bit or 128-bit key packs directly without shifting;
-        // nullable single keys route SQL NULL to the table's dedicated `null_group` slot.
+        // Keep a lone integer's sign- or zero-extended register intact. Only
+        // composite keys need to mask it to its native width for adjacent fields.
+        let single_integral = matches!(key_types, [dt] if integral_group_key(dt));
         let lane_bits = |dt: &DataType| match dt {
-            dt if dt.is_narrow_decimal() => Some(64),
+            dt if single_integral || dt.is_narrow_decimal() => Some(64),
             DataType::Decimal(19..=38, _) => Some(128),
             DataType::Decimal(..) => None,
             _ => fixed_bits(dt),
@@ -872,11 +878,7 @@ impl KeyPackLayout {
     pub fn unpack_u64_keys(&self, keys: &[u64], nulls: Option<Bitmap>) -> Vec<Vector> {
         debug_assert_eq!(self.width(), PackedKeyWidth::U64);
         if self.kind == PackedKeyKind::Direct64 {
-            return vec![unpack_direct_single_64(
-                &self.fields[0].data_type,
-                keys,
-                nulls,
-            )];
+            return vec![unpack_word_keys(&self.fields[0].data_type, keys, nulls)];
         }
         debug_assert!(nulls.is_none());
         self.unpack_fields(keys, |key, _| key)
@@ -920,48 +922,9 @@ impl KeyPackLayout {
     }
 }
 
-fn collect_flat<T: Copy + Default + Send + Sync + 'static>(
-    len: usize,
-    mut f: impl FnMut(usize) -> T,
-) -> goose_vector::AlignedBuffer<T> {
-    let mut buf = MutableBuffer::<T>::with_capacity(len);
-    for i in 0..len {
-        buf.push(f(i));
-    }
-    buf.freeze()
-}
-
-fn unpack_direct_single_64(dt: &DataType, keys: &[u64], nulls: Option<Bitmap>) -> Vector {
-    let len = keys.len();
-    match dt {
-        DataType::Int64 => Vector::Flat(FlatVector::Int64 {
-            values: collect_flat(len, |i| keys[i] as i64),
-            nulls,
-        }),
-        DataType::UInt64 => {
-            let mut buf = MutableBuffer::<u64>::with_capacity(len);
-            buf.extend_from_slice(keys);
-            Vector::Flat(FlatVector::UInt64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Float64 => Vector::Flat(FlatVector::Float64 {
-            values: collect_flat(len, |i| f64::from_bits(keys[i])),
-            nulls,
-        }),
-        DataType::TimestampMicros => Vector::Flat(FlatVector::TimestampMicros {
-            values: collect_flat(len, |i| keys[i] as i64),
-            nulls,
-        }),
-        DataType::Decimal(p, s) if *p <= 18 => Vector::Flat(FlatVector::Decimal128 {
-            values: collect_flat(len, |i| i128::from(keys[i] as i64)),
-            precision: *p,
-            scale: *s,
-            nulls,
-        }),
-        _ => unreachable!("Direct64 only supports 64-bit key types"),
-    }
+/// Direct64 and ordinary integer tables store one word per group and a separate NULL ID.
+pub(crate) fn unpack_word_keys(dt: &DataType, keys: &[u64], nulls: Option<Bitmap>) -> Vector {
+    unpack_payloads(dt, keys.len(), nulls, |i| keys[i])
 }
 
 fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u64) -> Vector {
@@ -1007,20 +970,29 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
         any_null.then(|| bm.freeze())
     };
 
+    unpack_payloads(&field.data_type, len, nulls, |i| extract(i) & payload_mask)
+}
+
+fn unpack_payloads(
+    dt: &DataType,
+    len: usize,
+    nulls: Option<Bitmap>,
+    payload: impl Fn(usize) -> u64,
+) -> Vector {
     macro_rules! unpack_prim {
         ($variant:ident, $conv:expr) => {
             Vector::Flat(FlatVector::$variant {
-                values: collect_flat(len, |i| $conv(extract(i) & payload_mask)),
+                values: AlignedBuffer::from_fn(len, |i| $conv(payload(i))),
                 nulls,
             })
         };
     }
 
-    match field.data_type {
+    match *dt {
         DataType::Boolean => {
             let mut bm = MutableBitmap::with_capacity(len);
             for i in 0..len {
-                bm.push((extract(i) & 1) != 0);
+                bm.push((payload(i) & 1) != 0);
             }
             Vector::Flat(FlatVector::Boolean {
                 values: bm.freeze(),
@@ -1040,7 +1012,7 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
         DataType::Date32 => unpack_prim!(Date32, |v| v as i32),
         DataType::TimestampMicros => unpack_prim!(TimestampMicros, |v| v as i64),
         DataType::Decimal(p, s) if p <= 18 => Vector::Flat(FlatVector::Decimal128 {
-            values: collect_flat(len, |i| i128::from((extract(i) & payload_mask) as i64)),
+            values: AlignedBuffer::from_fn(len, |i| i128::from(payload(i) as i64)),
             precision: p,
             scale: s,
             nulls,

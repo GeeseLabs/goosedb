@@ -486,6 +486,13 @@ pub(crate) fn finalize_aggregate(
                     if !mode.has_groups() {
                         continue;
                     }
+                    if spilled().is_none()
+                        && let Some(key_type) = plan.direct_integral_key()
+                    {
+                        let state = mode.into_integral(key_type, &mut source, &check)?;
+                        pairs.push((state, source));
+                        continue;
+                    }
                     let chunks = mode.drain_chunks(exec, &mut source)?;
                     // A previous migration can start spilling during this loop.
                     if let Some(spill) = spilled() {
