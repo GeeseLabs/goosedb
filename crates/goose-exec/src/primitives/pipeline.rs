@@ -86,10 +86,6 @@ pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> boo
 /// so a tight `MemoryPool` never needs to materialize an entire hash table in one `RowVector`.
 const PARTIAL_CHUNK_GROUPS: usize = 512;
 
-/// Per-driver L2 cardinality watermark for handing high-cardinality multi-driver grouping
-/// over to `HashAggExec`'s lock-free radix partitioner.
-const RADIX_HANDOFF_MIN_GROUPS: usize = 32_768;
-
 /// Compiled single-pipeline fused plan (`Filter* -> Project* -> Aggregate`).
 pub struct FusedAggPlan {
     pub agg_exec: Arc<HashAggExec>,
@@ -102,7 +98,6 @@ pub struct FusedAggPlan {
     pub agg_specs: Vec<PrimitiveAccSpec>,
     pub agg_arg_regs: Vec<Option<Reg>>,
     pub allow_segmented: bool,
-    pub radix_fallback_enabled: bool,
     pub est_acc_bytes_per_group: usize,
     pub(crate) host: Arc<goose_ir::GlobalContext>,
     tail_steps: Vec<StreamStep>,
@@ -120,7 +115,6 @@ impl FusedAggPlan {
         tail_input_schema: &Schema,
         steps: &mut Vec<StreamStep>,
         tail_start: usize,
-        num_drivers: usize,
         host: Arc<goose_ir::GlobalContext>,
     ) -> Option<Arc<Self>> {
         // Keep `FusedAggPlan` restricted to `HashAggMode::Single`: `HashAggExec(Partial)`
@@ -271,9 +265,6 @@ impl FusedAggPlan {
             .map(PrimitiveAccSpec::bytes_per_group)
             .sum();
 
-        let radix_fallback_enabled =
-            key_layout.is_some() && num_drivers > 1 && agg_exec.radix_enabled();
-
         Some(Arc::new(Self {
             agg_exec: Arc::clone(agg_exec),
             program,
@@ -284,7 +275,6 @@ impl FusedAggPlan {
             agg_specs: prim_specs,
             agg_arg_regs,
             allow_segmented,
-            radix_fallback_enabled,
             est_acc_bytes_per_group,
             host,
             tail_steps: if tail_start == 0 {
@@ -349,14 +339,6 @@ impl PrimitiveMode {
             Self::Global { has_rows, .. } => *has_rows,
             Self::Grouped64 { table, .. } => table.num_groups() > 0,
             Self::Grouped128 { table, .. } => table.num_groups() > 0,
-        }
-    }
-
-    fn num_groups(&self) -> usize {
-        match self {
-            Self::Global { has_rows, .. } => usize::from(*has_rows),
-            Self::Grouped64 { table, .. } => table.num_groups(),
-            Self::Grouped128 { table, .. } => table.num_groups(),
         }
     }
 
@@ -513,7 +495,6 @@ pub struct FusedAggDriver {
     pub(crate) poison: Option<ExecError>,
     spill: Option<Arc<AggSpillCoordinator>>,
     pool: Option<Arc<MemoryPool>>,
-    rows_seen: u64,
 }
 
 impl FusedAggDriver {
@@ -555,7 +536,6 @@ impl FusedAggDriver {
             poison: None,
             spill,
             pool,
-            rows_seen: 0,
         })
     }
 
@@ -701,8 +681,6 @@ impl FusedAggDriver {
             .metrics
             .add_wall_ns(global.monotonic_ns().saturating_sub(t0_ns));
 
-        self.rows_seen = self.rows_seen.saturating_add(surviving_rows);
-
         let mut filter_outputs = counts.into_outputs(surviving_rows);
         // A suffix can stop at any filter. Its ordinary operators already
         // accounted for each batch up to that edge. Count a prefix batch
@@ -768,19 +746,6 @@ impl FusedAggDriver {
         }
         if base < total {
             return Ok(());
-        }
-
-        // Hand off high-cardinality multi-driver grouping to `HashAggExec`'s lock-free radix
-        // partitioner once per-driver groups cross the L2 watermark with >= 75% uniqueness.
-        if self.plan.radix_fallback_enabled
-            && let DriverStateKind::Primitive(inner) = &self.state
-        {
-            let ng = inner.mode.num_groups();
-            if ng >= RADIX_HANDOFF_MIN_GROUPS
-                && (ng as u64).saturating_mul(4) >= self.rows_seen.saturating_mul(3)
-            {
-                return self.transition_to_fallback(check, None);
-            }
         }
 
         if let DriverStateKind::Primitive(inner) = &self.state {
