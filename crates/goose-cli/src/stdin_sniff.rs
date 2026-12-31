@@ -54,37 +54,6 @@ const GOOSE_MAGIC: &[u8; 8] = b"GOOSEDB1";
 const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
 const ZSTD_MAGIC: &[u8; 4] = &[0x28, 0xb5, 0x2f, 0xfd];
 
-const SQL_STATEMENT_STARTERS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WITH",
-    "VALUES",
-    "CREATE",
-    "DROP",
-    "ALTER",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "MERGE",
-    "COPY",
-    "CALL",
-    "DESCRIBE",
-    "DESC",
-    "SHOW",
-    "EXPLAIN",
-    "SUMMARIZE",
-    "PIVOT",
-    "UNPIVOT",
-    "USE",
-    "SET",
-    "RESET",
-    "OPTIMIZE",
-    "MOUNT",
-    "UNMOUNT",
-    "ATTACH",
-    "DETACH",
-];
-
 /// Data format detected or explicitly selected for piped stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdinDataFormat {
@@ -96,16 +65,6 @@ pub enum StdinDataFormat {
 }
 
 impl StdinDataFormat {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Csv => "csv",
-            Self::Tsv => "tsv",
-            Self::Jsonl => "jsonl",
-            Self::Parquet => "parquet",
-            Self::Goose => "goose",
-        }
-    }
-
     pub fn extension(self) -> &'static str {
         match self {
             Self::Csv => ".csv",
@@ -138,26 +97,10 @@ impl StdinDataFormat {
     }
 }
 
-/// Top-level classification for bare `cmd | goose` stdin streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StdinKind {
-    Sql,
-    Data(StdinDataFormat),
-}
-
-/// Staged stdin data file held alive for the duration of a local query or command.
+/// Staged stdin data file held alive for the duration of a local query.
 pub struct StagedStdin {
-    pub format: StdinDataFormat,
     pub source_sql: RelationSource,
     _file: tempfile::NamedTempFile,
-}
-
-/// Result of inspecting bare `cmd | goose` stdin.
-pub enum BareStdinOutcome {
-    /// Stdin holds SQL statements, dot-commands, or workspace declarations.
-    Sql { prefix: Vec<u8> },
-    /// Stdin holds structured data staged into a bounded private temporary file.
-    Data(StagedStdin),
 }
 
 /// Effective stdin capture cap respecting any configured execution memory limit.
@@ -322,39 +265,7 @@ pub fn is_compressed_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(GZIP_MAGIC) || bytes.starts_with(ZSTD_MAGIC)
 }
 
-/// Classifies a stdin byte prefix under Case B (bare `cmd | goose`), strictly preserving SQL
-/// scripts, comments, dot-commands, workspace declarations, and SQL typos.
-pub fn classify_prefix(
-    prefix: &[u8],
-    truncated: bool,
-    explicit: Option<InputFormatArg>,
-) -> exn::Result<StdinKind, CliError> {
-    if let Some(arg) = explicit
-        && arg != InputFormatArg::Auto
-    {
-        return Ok(match StdinDataFormat::from_input_format(arg) {
-            Some(fmt) => StdinKind::Data(fmt),
-            None => StdinKind::Sql,
-        });
-    }
-    if prefix.is_empty() {
-        return Ok(StdinKind::Sql);
-    }
-    if prefix.starts_with(PARQUET_MAGIC) {
-        return Ok(StdinKind::Data(StdinDataFormat::Parquet));
-    }
-    if prefix.starts_with(GOOSE_MAGIC) {
-        return Ok(StdinKind::Data(StdinDataFormat::Goose));
-    }
-    if is_compressed_magic(prefix) {
-        let (decompressed, decomp_truncated) = decompress_text_prefix(prefix)?;
-        return classify_utf8_bytes(&decompressed, decomp_truncated);
-    }
-    classify_utf8_bytes(prefix, truncated)
-}
-
-/// Classifies stdin bytes under Case A (`cmd | goose "FROM _"`), where stdin is known to be data
-/// rather than SQL.
+/// Classifies stdin bytes for `cmd | goose -c "FROM _"` where stdin supplies structured data.
 pub fn classify_data_bytes(
     bytes: &[u8],
     truncated: bool,
@@ -415,33 +326,6 @@ fn classify_text_as_data(bytes: &[u8], truncated: bool) -> exn::Result<StdinData
     Ok(StdinDataFormat::Csv)
 }
 
-fn classify_utf8_bytes(bytes: &[u8], truncated: bool) -> exn::Result<StdinKind, CliError> {
-    let text = decode_utf8_prefix(bytes, truncated)?;
-    let trimmed = strip_bom_and_ws(text);
-    if trimmed.is_empty() {
-        return Ok(StdinKind::Sql);
-    }
-    if is_json_data(trimmed, truncated) {
-        return Ok(StdinKind::Data(StdinDataFormat::Jsonl));
-    }
-    if trimmed.starts_with("--")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('.')
-        || trimmed.starts_with('\\')
-        || trimmed.starts_with('(')
-        || crate::workspace::is_declaration(trimmed)
-    {
-        return Ok(StdinKind::Sql);
-    }
-    if starts_with_sql_statement(trimmed) {
-        return Ok(StdinKind::Sql);
-    }
-    if let Some(fmt) = detect_delimited_format(trimmed, truncated) {
-        return Ok(StdinKind::Data(fmt));
-    }
-    Ok(StdinKind::Sql)
-}
-
 fn strip_bom_and_ws(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text).trim_start()
 }
@@ -472,28 +356,6 @@ fn is_json_data(trimmed: &str, truncated: bool) -> bool {
         }
     }
     false
-}
-
-fn starts_with_sql_statement(trimmed: &str) -> bool {
-    let word_len = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
-    if word_len == 0 {
-        return false;
-    }
-    let word = &trimmed[..word_len];
-    if !SQL_STATEMENT_STARTERS
-        .iter()
-        .any(|starter| word.eq_ignore_ascii_case(starter))
-    {
-        return false;
-    }
-    // A SQL keyword is never immediately followed by `,` (e.g. a CSV header `from,to,amount`).
-    match trimmed.as_bytes().get(word_len) {
-        None => true,
-        Some(b) => b.is_ascii_whitespace() || matches!(b, b'(' | b';' | b'-' | b'/'),
-    }
 }
 
 fn detect_delimited_format(trimmed: &str, truncated: bool) -> Option<StdinDataFormat> {
@@ -731,7 +593,6 @@ fn write_staged_file(
         .ok_or_else(|| CliError::invalid_arg("Temporary stdin path is not valid UTF-8"))?;
     let source_sql = RelationSource::file(path, Some(format.reader_fn()));
     Ok(StagedStdin {
-        format,
         source_sql,
         _file: file,
     })
@@ -776,67 +637,7 @@ pub enum StdinStageOutcome {
     Empty { byte_len: usize },
 }
 
-/// Sniffs and stages piped stdin for bare `cmd | goose` (Case B).
-pub fn sniff_bare_stdin(
-    explicit: Option<InputFormatArg>,
-    memory_limit: Option<usize>,
-) -> exn::Result<BareStdinOutcome, CliError> {
-    if explicit == Some(InputFormatArg::Sql) {
-        return Ok(BareStdinOutcome::Sql { prefix: Vec::new() });
-    }
-    if explicit
-        .and_then(StdinDataFormat::from_input_format)
-        .is_some()
-    {
-        return match stage_stdin_data_with_status(explicit, memory_limit)? {
-            StdinStageOutcome::Staged(staged) => Ok(BareStdinOutcome::Data(staged)),
-            StdinStageOutcome::Empty { byte_len } => {
-                exn::bail!(CliError::invalid_arg(empty_stdin_message("_", byte_len)))
-            }
-        };
-    }
-    let limit = effective_stdin_limit(memory_limit);
-    let mut stdin = io::stdin().lock();
-    let sniff_cap = STDIN_SNIFF_PREFIX_BYTES.min(limit.saturating_add(1));
-    let (prefix, has_more) =
-        read_prefix_exact(&mut stdin, sniff_cap).map_err(crate::repl::output_error)?;
-    if is_compressed_magic(&prefix) {
-        let full = if has_more {
-            read_all_bounded(prefix, &mut stdin, limit)?
-        } else {
-            prefix
-        };
-        let (decompressed, truncated) = decompress_text_prefix(&full)?;
-        return match classify_utf8_bytes(&decompressed, truncated)? {
-            StdinKind::Sql => exn::bail!(CliError::invalid_arg(
-                "Compressed stdin is only supported for data formats (CSV/TSV/JSONL); decompress SQL scripts before piping"
-            )),
-            StdinKind::Data(fmt) => {
-                let staged = write_staged_file(&full, None, fmt, limit)?;
-                Ok(BareStdinOutcome::Data(staged))
-            }
-        };
-    }
-    let inspect_len = if has_more {
-        prefix.len().saturating_sub(1)
-    } else {
-        prefix.len()
-    };
-    match classify_prefix(&prefix[..inspect_len], has_more, explicit)? {
-        StdinKind::Sql => Ok(BareStdinOutcome::Sql { prefix }),
-        StdinKind::Data(fmt) => {
-            let staged = write_staged_file(
-                &prefix,
-                has_more.then_some(&mut stdin as &mut dyn Read),
-                fmt,
-                limit,
-            )?;
-            Ok(BareStdinOutcome::Data(staged))
-        }
-    }
-}
-
-/// Stages piped stdin as data for Case A (`cmd | goose "FROM _"`), distinguishing non-empty data
+/// Stages piped stdin as data for `cmd | goose -c "FROM _"`, distinguishing non-empty data
 /// from an empty/whitespace-only stream so callers can preserve real warehouse tables named `"_"`
 /// or `"stdin"` while emitting a clear diagnostic if lookup fails with `Table '_' not found`.
 pub fn stage_stdin_data_with_status(

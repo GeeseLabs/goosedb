@@ -163,7 +163,6 @@ impl ResultGrid {
         opts.max_rows = 0;
         opts.terminal = false;
         opts.color = false;
-        opts.agent_table = false;
         let mut sink = std::io::sink();
         crate::output::render_sql_output(output, &opts, false, false, &mut writer, &mut sink)
             .map_err(crate::repl::output_error)?;

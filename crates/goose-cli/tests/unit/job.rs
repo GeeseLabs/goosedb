@@ -97,7 +97,7 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
         );
     }
 
-    let shorthand = parse_cli_from([
+    let root_sql = parse_cli_from([
         "goose",
         "-C",
         "prod",
@@ -107,25 +107,25 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
         "managed:gooseflow",
         "--idempotency-key",
         "daily-2026-12-27",
+        "-c",
         "OPTIMIZE TABLE lake.core.daily_kpi",
     ])
     .unwrap();
-    let Command::Sql(sql) = shorthand.command else {
-        panic!("expected sql command");
-    };
+    assert!(root_sql.command.is_none());
+    let sql = root_sql.sql;
     assert_eq!(
         sql.write_origin,
         Some(WriteOriginArg::Managed("gooseflow".to_owned()))
     );
     assert_eq!(sql.idempotency_key.as_deref(), Some("daily-2026-12-27"));
     assert_eq!(
-        sql.sql.as_deref(),
+        sql.command.as_deref(),
         Some("OPTIMIZE TABLE lake.core.daily_kpi")
     );
 
-    let job_ls = parse_cli_from(["goose", "-C", "prod", "job", "list", "--format", "table"])
+    let job_ls = parse_cli_from(["goose", "job", "list", "-C", "prod", "--format", "table"])
         .expect("job list --format table");
-    let Command::Job(job_args) = job_ls.command else {
+    let Some(Command::Job(job_args)) = job_ls.command else {
         panic!("expected job command");
     };
     assert_eq!(job_args.remote.connect.as_deref(), Some("prod"));
@@ -137,10 +137,10 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
     ));
 
     let job_show = parse_cli_from([
-        "goose", "-C", "prod", "-v", "job", "show", "job_01", "--format", "table",
+        "goose", "job", "show", "-C", "prod", "-v", "job_01", "--format", "table",
     ])
     .expect("job show --format table");
-    let Command::Job(show_args) = job_show.command else {
+    let Some(Command::Job(show_args)) = job_show.command else {
         panic!("expected job command");
     };
     assert!(show_args.verbose);
@@ -152,12 +152,10 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
         } if reference == "job_01"
     ));
 
-    let agent_show = parse_cli_from(["goose", "--agent", "job", "status", "@last"])
-        .expect("goose --agent job status @last");
-    let Command::Job(agent_job) = agent_show.command else {
-        panic!("expected job command");
-    };
-    assert!(agent_job.agent);
+    assert!(
+        parse_cli_from(["goose", "job", "status", "@last", "--agent"]).is_err(),
+        "--agent was removed"
+    );
 }
 
 #[test]

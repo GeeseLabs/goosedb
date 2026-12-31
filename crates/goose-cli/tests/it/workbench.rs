@@ -52,28 +52,24 @@ fn report(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
-fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
+fn markdown_preview_honors_max_rows_and_rejects_removed_flags() {
     let home = CliFixture::new();
     let root = &home.0;
     let sql = "SELECT i AS n FROM generate_series(1, 105) s(i) ORDER BY i";
-    let output = run(root, &["sql", "--agent", "-c", sql]);
+    let output = run(
+        root,
+        &["--format", "markdown", "--max-rows", "50", "-c", sql],
+    );
     let text = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "| n:BIGINT |");
-    assert_eq!(lines[1], "| --- |");
-    assert_eq!(lines[51], "| 50 |");
-    assert!(
-        lines[52].starts_with("[truncated: shown=50 total=105 more_rows=55;"),
-        "{text}"
-    );
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("[goose] elapsed=")
-    );
+    assert_eq!(lines[0], "| n    |", "{text}");
+    assert_eq!(lines[26], "|   25 |", "{text}");
+    assert_eq!(lines[27], "| ·    |", "{text}");
+    assert_eq!(lines.last().copied(), Some("|  105 |"), "{text}");
+    assert_eq!(lines.len(), 53, "{text}");
     assert!(
         !goose(root)
-            .args(["sql", "--format", "agent", "-c", "SELECT 77"])
+            .args(["--agent", "-c", "SELECT 77"])
             .output()
             .unwrap()
             .status
@@ -81,7 +77,15 @@ fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     );
     assert!(
         !goose(root)
-            .args(["sql", "--evidence-out", "proof", "-c", "SELECT 77"])
+            .args(["--format", "agent", "-c", "SELECT 77"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !goose(root)
+            .args(["--evidence-out", "proof", "-c", "SELECT 77"])
             .output()
             .unwrap()
             .status
@@ -89,13 +93,7 @@ fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     );
     let empty = report(
         root,
-        &[
-            "--agent",
-            "--format",
-            "json",
-            "-c",
-            "SELECT 1 AS n WHERE false",
-        ],
+        &["--format", "json", "-c", "SELECT 1 AS n WHERE false"],
     );
     assert_eq!(empty["rows"], json!([]));
     assert_eq!(empty["total_rows"], 0);
@@ -109,7 +107,6 @@ fn scratch_results_are_reusable_by_id_and_file() {
     let first = report(
         root,
         &[
-            "sql",
             "--format",
             "json",
             "--scratch-dir",
@@ -129,7 +126,6 @@ fn scratch_results_are_reusable_by_id_and_file() {
     let second = report(
         root,
         &[
-            "sql",
             "--format",
             "json",
             "--scratch-dir",
@@ -185,7 +181,6 @@ fn named_values_are_literal_and_reusable_across_script_statements() {
         let run = run(
             root,
             &[
-                "sql",
                 "--format",
                 "json",
                 "--param",
@@ -241,7 +236,7 @@ fn draft_paths_are_checked_and_filtered_results_are_printed_without_saving() {
         ("drafts", "t=no_such_id", "SELECT * FROM t"),
     ] {
         let out = goose(root)
-            .args(["sql", "--scratch-dir", dir, "--input", input, "-c", sql])
+            .args(["--scratch-dir", dir, "--input", input, "-c", sql])
             .output()
             .unwrap();
         assert!(!out.status.success(), "{dir} {input} {sql}");
@@ -252,7 +247,6 @@ fn draft_paths_are_checked_and_filtered_results_are_printed_without_saving() {
         let out = run(
             root,
             &[
-                "sql",
                 "--format",
                 "json",
                 "--scratch-dir",
@@ -295,7 +289,6 @@ fn symlinks_escaping_the_working_directory_are_rejected() {
     fs::write(root.join("input.csv"), "id\n1\n2\n").unwrap();
     let scratch = goose(root)
         .args([
-            "sql",
             "--scratch-dir",
             "evil/tmp/goose-evil-drafts",
             "-c",
@@ -310,13 +303,7 @@ fn symlinks_escaping_the_working_directory_are_rejected() {
         String::from_utf8_lossy(&scratch.stderr)
     );
     let input = goose(root)
-        .args([
-            "sql",
-            "--input",
-            "t=evil/etc/hostname",
-            "-c",
-            "SELECT * FROM t",
-        ])
+        .args(["--input", "t=evil/etc/hostname", "-c", "SELECT * FROM t"])
         .output()
         .unwrap();
     assert!(!input.status.success());
@@ -335,7 +322,6 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
     let first = report(
         root,
         &[
-            "sql",
             "--connect",
             &endpoint,
             "--format",
@@ -348,7 +334,6 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
     let out = run(
         root,
         &[
-            "sql",
             "--connect",
             &endpoint,
             "--input",
@@ -372,19 +357,17 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
 }
 
 #[test]
-fn remote_agent_evidence_omits_connection_configuration() {
+fn remote_json_response_omits_connection_configuration() {
     let home = CliFixture::new();
     let root = &home.0;
     let (_server, endpoint) = start_server(goose(root), &["--token", "fixture-only"]);
     let result = report(
         root,
         &[
-            "sql",
             "--connect",
             &endpoint,
             "--token",
             "fixture-only",
-            "--agent",
             "--format",
             "json",
             "-c",
@@ -398,24 +381,18 @@ fn remote_agent_evidence_omits_connection_configuration() {
 }
 
 #[test]
-fn agent_bounds_long_values_in_sql_and_keeps_jsonl_full() {
+fn piped_tsv_and_jsonl_preserve_full_untruncated_values() {
     let home = CliFixture::new();
     let root = &home.0;
 
-    // SQL --agent truncates long values while --format jsonl preserves full untruncated rows.
-    let sql_out = run(
-        root,
-        &["sql", "--agent", "-c", "SELECT repeat('a', 2048) AS blob"],
-    );
-    let blob_preview = String::from_utf8(sql_out.stdout).unwrap();
-    assert!(
-        blob_preview.contains("...[truncated, 2048 chars]"),
-        "{blob_preview}"
-    );
+    let piped_out = run(root, &["-c", "SELECT repeat('a', 2048) AS blob"]);
+    let piped_text = String::from_utf8(piped_out.stdout).unwrap();
+    assert_eq!(piped_text, format!("{}\n", "a".repeat(2048)));
+    assert!(piped_out.stderr.is_empty());
+
     let full_out = run(
         root,
         &[
-            "sql",
             "--format",
             "jsonl",
             "-c",
@@ -466,7 +443,6 @@ sf = 0.01
     let out = run(
         root,
         &[
-            "sql",
             "--connect",
             &endpoint,
             "--token",
@@ -506,7 +482,6 @@ fn remote_sql_rejects_local_resources_before_connecting() {
     ] {
         let out = goose(&home.0)
             .args([
-                "sql",
                 "--connect",
                 "http://127.0.0.1:1",
                 flag,

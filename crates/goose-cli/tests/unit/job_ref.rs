@@ -267,17 +267,20 @@ fn job_commands_accept_references_and_tags() {
             "goose", "job", "result", "@daily", "--limit", "10", "--offset", "5",
         ],
         &["goose", "job", "result", "job_1", "-o", "out.goose"],
-        &["goose", "sql", "--detach", "--tag", "daily", "SELECT 1"],
+        &["goose", "--detach", "--tag", "daily", "-c", "SELECT 1"],
     ] {
         let cli = parse_cli_from(args.iter().copied()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
-        assert!(matches!(cli.command, Command::Job(_) | Command::Sql(_)));
+        assert!(matches!(cli.command, None | Some(Command::Job(_))));
     }
     for args in [
         &["goose", "job", "wait", "SG:job_1"][..],
         &["goose", "job", "preview", "@daily"],
         &["goose", "job", "fetch", "job_1"],
         &["goose", "job", "sql", "@daily", "SELECT 1"],
-        &["goose", "sql", "--tag", "daily", "SELECT 1"],
+        &["goose", "--tag", "daily", "-c", "SELECT 1"],
+        &[
+            "goose", "sql", "--detach", "--tag", "daily", "-c", "SELECT 1",
+        ],
     ] {
         assert!(parse_cli_from(args.iter().copied()).is_err(), "{args:?}");
     }

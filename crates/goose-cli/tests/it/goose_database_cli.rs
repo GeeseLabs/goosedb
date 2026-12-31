@@ -54,19 +54,27 @@ fn directory_warehouse_goose_tables_repl_commands_and_scripts_share_storage() {
     std::fs::create_dir(&warehouse).unwrap();
     let path = warehouse.to_str().unwrap();
     let transcript = pipe(
-        &[path, "--format", "jsonl"],
+        &["-d", path, "--format", "jsonl"],
         "CREATE TABLE t(id BIGINT ENCODING 'for') USING GOOSE WITH (compression = 'lz4', row_group_rows = 2);\nINSERT INTO t VALUES (7);\n.quit\n",
     );
     assert!(transcript.contains("Created table"));
     let script = fixture.0.join("append.sql");
     std::fs::write(&script, "INSERT INTO t VALUES (40 + 2);").unwrap();
-    run(&[path, "-f", script.to_str().unwrap()]);
-    let result = run(&[path, "SELECT SUM(id) AS total FROM t", "--format", "jsonl"]);
+    run(&["-d", path, "-f", script.to_str().unwrap()]);
+    let result = run(&[
+        "-d",
+        path,
+        "-c",
+        "SELECT SUM(id) AS total FROM t",
+        "--format",
+        "jsonl",
+    ]);
     assert_eq!(
         serde_json::from_str::<Value>(&result).unwrap(),
         json!({"total":49})
     );
     run(&[
+        "-d",
         path,
         "-c",
         "CREATE TABLE discarded USING GOOSE AS SELECT id FROM t; DROP TABLE discarded PURGE",
@@ -89,13 +97,7 @@ fn directory_warehouse_goose_tables_repl_commands_and_scripts_share_storage() {
     let result = stdout(
         goose()
             .env("GOOSE_CATALOG", path)
-            .args([
-                "sql",
-                "-c",
-                "SELECT COUNT(*) AS n FROM t",
-                "--format",
-                "jsonl",
-            ])
+            .args(["-c", "SELECT COUNT(*) AS n FROM t", "--format", "jsonl"])
             .output()
             .unwrap(),
     );
@@ -112,6 +114,7 @@ fn directory_warehouse_and_startup_sql_are_available_to_local_queries() {
     std::fs::create_dir(&warehouse).unwrap();
     std::fs::write(warehouse.join("events.csv"), "id\n42\n").unwrap();
     let out = run(&[
+        "-d",
         warehouse.to_str().unwrap(),
         "-c",
         "SELECT id FROM events",
@@ -133,7 +136,6 @@ fn directory_warehouse_and_startup_sql_are_available_to_local_queries() {
     )
     .unwrap();
     let out = run(&[
-        "sql",
         "--workspace",
         setup.to_str().unwrap(),
         "-c",
@@ -163,7 +165,6 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
     let query = |sql: &str| {
         goose()
             .args([
-                "sql",
                 "--workspace",
                 workspace.to_str().unwrap(),
                 "-c",
@@ -267,7 +268,7 @@ fn wildcard_with_filename_matches_cli_output_across_sources() {
                     .all(|row| row["filename"].as_str() == expected_file.to_str()),
                 "{rows:?}"
             );
-            let table = run(&["-c", &sql]);
+            let table = run(&["--format", "table", "-c", &sql]);
             assert!(
                 table.contains("filename") && table.contains(expected_file.to_str().unwrap()),
                 "{table}"
@@ -277,30 +278,37 @@ fn wildcard_with_filename_matches_cli_output_across_sources() {
 }
 
 #[test]
-fn explicit_sql_accepts_the_positional_warehouse_after_options() {
+fn root_sql_uses_explicit_catalog_and_rejects_removed_sql_subcommand() {
     let fixture = CliFixture::new();
     let warehouse = fixture.0.join("warehouse");
     std::fs::create_dir(&warehouse).unwrap();
     std::fs::write(warehouse.join("items.csv"), "id\n42\n").unwrap();
     let path = warehouse.to_str().unwrap();
     let statement = "SELECT id FROM items";
-    let expected = run(&[path, statement, "--format", "jsonl"]);
-    assert_eq!(expected, run(&["--format", "jsonl", path, statement]));
+    let expected = run(&["-d", path, "-c", statement, "--format", "jsonl"]);
     assert_eq!(
         expected,
-        run(&["sql", "--format", "jsonl", path, statement])
+        run(&["--format", "jsonl", "--catalog", path, "-c", statement])
     );
-    assert_eq!(
-        expected,
-        run(&["sql", "--format=jsonl", "--", path, statement])
+    let removed = goose()
+        .args(["sql", "--format", "jsonl", "-d", path, "-c", statement])
+        .output()
+        .unwrap();
+    assert!(!removed.status.success());
+    assert!(
+        String::from_utf8_lossy(&removed.stderr).contains("'goose sql' was removed"),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
     );
 }
 
 #[test]
-fn sample_warehouse_and_dbgen_support_positional_query_calls() {
+fn sample_warehouse_and_dbgen_support_catalog_query_calls() {
     let sample_uri = "sample://tpch?sf=0.01";
     let mounted = run(&[
+        "-d",
         sample_uri,
+        "-c",
         "CALL sample_query('tpch', 6)",
         "--format",
         "jsonl",
@@ -313,6 +321,7 @@ fn sample_warehouse_and_dbgen_support_positional_query_calls() {
     std::fs::create_dir(&dir).unwrap();
     let database = dir.to_str().unwrap();
     let loaded = run(&[
+        "-d",
         database,
         "-c",
         "CALL load_sample('tpch', sf = 0.01, format = 'goose')",
@@ -321,14 +330,16 @@ fn sample_warehouse_and_dbgen_support_positional_query_calls() {
     ]);
     assert_eq!(loaded.lines().count(), 8, "{loaded}");
     let reopened = run(&[
+        "-d",
         database,
+        "-c",
         "CALL sample_query('tpch', 6)",
         "--format",
         "jsonl",
     ]);
     assert_eq!(serde_json::from_str::<Value>(&reopened).unwrap(), mounted);
 
-    let builtin = run(&["CALL sample_query('tpch', 6)", "--format", "jsonl"]);
+    let builtin = run(&["-c", "CALL sample_query('tpch', 6)", "--format", "jsonl"]);
     assert_eq!(serde_json::from_str::<Value>(&builtin).unwrap(), mounted);
 }
 
@@ -343,7 +354,7 @@ fn modern_sample_metadata_lists_four_executable_queries_per_dataset() {
         for query_nr in 1..=4 {
             write!(sql, "CALL sample_query('{dataset}', {query_nr});").unwrap();
         }
-        let output = run(&[&warehouse, &sql, "--format", "json"]);
+        let output = run(&["-d", &warehouse, "-c", &sql, "--format", "json"]);
         let reports = serde_json::Deserializer::from_str(&output)
             .into_iter::<Value>()
             .collect::<Result<Vec<_>, _>>()
@@ -420,20 +431,25 @@ fn regular_file_shorthand_explains_how_to_query_it() {
         serde_json::from_str::<Value>(&direct).unwrap(),
         json!({"id": 99})
     );
-    // Bare positional regular `.csv` or `.goose` file previews rows directly in non-TTY stdout.
-    let csv_preview = run(&[file.to_str().unwrap(), "--format", "jsonl"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&csv_preview).unwrap(),
-        json!({"id": 1})
-    );
-    let goose_preview = run(&[goose_file.to_str().unwrap(), "--format", "jsonl"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&goose_preview).unwrap(),
-        json!({"id": 99})
-    );
+    // Bare positional regular `.csv` or `.goose` file fails deterministically with a `-c` hint.
+    for target in [&file, &goose_file] {
+        let output = goose().arg(target).output().unwrap();
+        assert!(!output.status.success(), "{}", target.display());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains("goose -c \"SELECT * FROM"),
+            "{}: {error}",
+            target.display()
+        );
+    }
     // Explicit `--catalog` pointing at a regular `.csv` or `.goose` file keeps its exact error.
     for target in [&file, &goose_file] {
-        let output = goose().args(["--catalog"]).arg(target).output().unwrap();
+        let output = goose()
+            .args(["--catalog"])
+            .arg(target)
+            .args(["-c", "SELECT 1"])
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "{}", target.display());
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("is a data file, not a directory"), "{error}");
@@ -496,55 +512,66 @@ catalog="db""#,
     };
     for (database, count) in ["store", "config/store"].into_iter().zip([1, 1000]) {
         rows(&[
+            "-d",
             database,
+            "-c",
             &format!(
                 "CREATE TABLE sequence_ids USING GOOSE AS SELECT i FROM range({count}) AS r(i)"
             ),
         ]);
     }
     rows(&[
+        "-c",
         "COPY (SELECT * FROM sample.telemetry.events WHERE event_id < 0) TO './events/part.parquet'",
     ]);
     let sample = "CALL sample_query('telemetry', 1)";
-    assert_eq!(rows(&[sample]).len(), 24);
-    assert!(error(&["SELECT * FROM events"]).contains("Table 'events' not found"));
+    assert_eq!(rows(&["-c", sample]).len(), 24);
+    assert!(error(&["-c", "SELECT * FROM events"]).contains("Table 'events' not found"));
 
-    rows(&["COPY (SELECT i AS local_id FROM range(4) AS r(i)) TO './events/part.parquet'"]);
-    assert_eq!(rows(&[sample]).len(), 24);
     rows(&[
+        "-c",
+        "COPY (SELECT i AS local_id FROM range(4) AS r(i)) TO './events/part.parquet'",
+    ]);
+    assert_eq!(rows(&["-c", sample]).len(), 24);
+    rows(&[
+        "-d",
         "new_warehouse",
+        "-c",
         "CREATE TABLE events USING GOOSE AS SELECT 88 AS id",
     ]);
     assert!(
-        rows(&["new_warehouse", "SHOW TABLES"])
+        rows(&["-d", "new_warehouse", "-c", "SHOW TABLES"])
             .iter()
             .any(|row| row["table_name"] == "events")
     );
     assert_eq!(
-        rows(&["new_warehouse", "SELECT id FROM events"]),
+        rows(&["-d", "new_warehouse", "-c", "SELECT id FROM events"]),
         [json!({"id":88})]
     );
     for path in ["events", "./events/*.parquet"] {
         assert_eq!(
             rows(&[
+                "-d",
                 "new_warehouse",
+                "-c",
                 &format!("SELECT COUNT(*) AS n FROM '{path}'")
             ]),
             [json!({"n":4})]
         );
     }
     assert_eq!(
-        rows(&["new_warehouse", "DESCRIBE 'events'"])[0]["column_name"],
+        rows(&["-d", "new_warehouse", "-c", "DESCRIBE 'events'"])[0]["column_name"],
         "local_id"
     );
     assert_eq!(
-        rows(&["SELECT id FROM './logs/app.jsonl'"]),
+        rows(&["-c", "SELECT id FROM './logs/app.jsonl'"]),
         [json!({"id":7})]
     );
     assert_eq!(
         rows(&[
             "-w",
             "config/Goosefile",
+            "-c",
             "SELECT COUNT(*) AS n FROM sequence_ids"
         ]),
         [json!({"n":1000})]
@@ -556,36 +583,45 @@ catalog="db""#,
         )
         .unwrap();
         if name == "parquet" {
-            assert!(error(&["SELECT * FROM parquet"]).contains("Table 'parquet' not found"));
+            assert!(error(&["-c", "SELECT * FROM parquet"]).contains("Table 'parquet' not found"));
         }
         rows(&[
+            "-d",
             "new_warehouse",
+            "-c",
             &format!(r#"CREATE TABLE "{name}" USING GOOSE AS SELECT 88 AS id"#),
         ]);
         assert_eq!(
-            rows(&["new_warehouse", &format!(r#"SELECT id FROM "{name}""#)]),
+            rows(&[
+                "-d",
+                "new_warehouse",
+                "-c",
+                &format!(r#"SELECT id FROM "{name}""#)
+            ]),
             [json!({"id":88})]
         );
         assert_eq!(
             rows(&[
+                "-d",
                 "new_warehouse",
+                "-c",
                 &format!("SELECT COUNT(*) AS n FROM '{name}'")
             ]),
             [json!({"n":4})]
         );
         assert_eq!(
-            rows(&["new_warehouse", &format!("DESCRIBE '{name}'")])[0]["column_name"],
+            rows(&["-d", "new_warehouse", "-c", &format!("DESCRIBE '{name}'")])[0]["column_name"],
             "local_id"
         );
     }
     for sql in ["SELECT * FROM '   '", "DESCRIBE '   '"] {
-        let message = error(&[sql]);
+        let message = error(&["-c", sql]);
         assert!(
             message.contains("empty") || message.contains("blank"),
             "{sql}: {message}"
         );
     }
-    let message = error(&["SELECT * FROM read_parqet('./events/*.parquet')"]);
+    let message = error(&["-c", "SELECT * FROM read_parqet('./events/*.parquet')"]);
     assert!(
         message.contains("Did you mean 'read_parquet'?"),
         "{message}"
@@ -595,6 +631,6 @@ catalog="db""#,
         "[catalogs.db]\ntype='invalid'\nuri='store'",
     )
     .unwrap();
-    let message = error(&["-w", "config/invalid.toml", "SHOW TABLES"]);
+    let message = error(&["-w", "config/invalid.toml", "-c", "SHOW TABLES"]);
     assert!(message.contains("Goosefile"), "{message}");
 }

@@ -69,7 +69,7 @@ class CrossClientStreaming(unittest.TestCase):
                         ipc = pa.ipc.open_stream(response).read_all()
 
                     output = subprocess.check_output(
-                        [binary, "sql", "--no-workspace", "--format", "jsonl", "-c", sql],
+                        [binary, "--no-workspace", "--format", "jsonl", "-c", sql],
                         env=env, timeout=30, encoding="utf-8")
                     cli = []
                     for line in output.splitlines():

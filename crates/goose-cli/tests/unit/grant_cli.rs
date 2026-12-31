@@ -19,7 +19,7 @@ use goose_io::policy::GrantMode;
 
 #[test]
 fn cli_parses_serve_and_worker_grants_without_adding_top_level_verbs() {
-    let Command::Serve(serve_args) = parse_cli_from([
+    let Some(Command::Serve(serve_args)) = parse_cli_from([
         "goose",
         "serve",
         "--grant",
@@ -39,7 +39,7 @@ fn cli_parses_serve_and_worker_grants_without_adding_top_level_verbs() {
         vec!["r:s3://raw/*", "m:s3://lake/*", "rw:s3://out/*"]
     );
 
-    let Command::Worker(worker_args) = parse_cli_from([
+    let Some(Command::Worker(worker_args)) = parse_cli_from([
         "goose",
         "worker",
         "--join",
@@ -93,7 +93,7 @@ fn resolve_grants_enforces_precedence_and_rejects_malformed_specs() {
     // while honoring explicit --grant prefixes.
     let scratch = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&scratch).unwrap();
-    let Command::Worker(worker_args) = parse_cli_from([
+    let Some(Command::Worker(worker_args)) = parse_cli_from([
         "goose",
         "worker",
         "--scratch-dir",

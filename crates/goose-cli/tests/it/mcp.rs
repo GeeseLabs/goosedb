@@ -44,7 +44,6 @@ fn fixture() -> CliFixture {
     assert!(
         goose(&home)
             .args([
-                "sql",
                 "-c",
                 "COPY (SELECT i AS id FROM range(500) AS r(i)) TO './data/ids.parquet'"
             ])

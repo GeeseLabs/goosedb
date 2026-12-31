@@ -614,7 +614,7 @@ child, fd = pty.fork()
 if child == 0:
     try:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 150, 0, 0))
-        os.execv(binary, [binary, "sql", "--no-workspace"])
+        os.execv(binary, [binary, "--no-workspace"])
     finally:
         os._exit(127)
 

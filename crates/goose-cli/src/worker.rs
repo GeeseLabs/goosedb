@@ -93,10 +93,11 @@ struct WorkerRunContext {
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: WorkerArgs,
+    files: &crate::cli::ConfigFiles,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
     crate::platform::ignore_hangup();
-    let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
+    let server_file = cli_config::layers::Settings::load_in(ctx, files, true)?.file;
     let resolved = resolve_worker_config(ctx, &args, &server_file)?;
 
     if let Some(scratch) = &resolved.scratch_dir {

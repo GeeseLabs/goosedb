@@ -148,6 +148,7 @@ impl CatalogExplorer {
         self.rebuild();
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn set_local_files_from_scan(
         &mut self,
         cwd: &Path,

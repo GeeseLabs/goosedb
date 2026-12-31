@@ -112,6 +112,7 @@ fn coordinator_shutdown_delivers_the_result_of_a_running_query() {
             "--format",
             "csv",
             "--no-header",
+            "-c",
             SLOW_SQL,
         ])
         .stdout(Stdio::piped())

@@ -421,10 +421,11 @@ struct ServeReloadConfig {
 fn load_serve_reload_config(
     ctx: &goose_ir::GlobalContext,
     args: &ServeArgs,
+    files: &ConfigFiles,
     dev_secret: Option<&str>,
     console: ConsoleLog,
 ) -> exn::Result<ServeReloadConfig, CliError> {
-    let file = config::layers::Settings::load_in(ctx, &args.files, true)?.file;
+    let file = config::layers::Settings::load_in(ctx, files, true)?.file;
     let resolved = resolve_serve_config_with_console(ctx, args, &file, console)?;
     let bearer = config::resolve_bearer_credential_with_console(
         ctx,
@@ -451,10 +452,12 @@ fn load_serve_reload_config(
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal reloader wiring")]
 pub(crate) fn attach_reloader(
     ctx: &Arc<goose_ir::GlobalContext>,
     control: ControlPlane,
     args: Arc<ServeArgs>,
+    files: ConfigFiles,
     warehouse: Option<String>,
     dev_secret: Option<String>,
     startup_snapshot: StartupServeSnapshot,
@@ -467,7 +470,8 @@ pub(crate) fn attach_reloader(
 
     control.with_server_reloader(Arc::new(move |snapshot| {
         let load = || -> exn::Result<_, CliError> {
-            let reloaded = load_serve_reload_config(&ctx, &args, dev_secret.as_deref(), console)?;
+            let reloaded =
+                load_serve_reload_config(&ctx, &args, &files, dev_secret.as_deref(), console)?;
             let binding = if snapshot.is_none() {
                 let path = workspace::location_in(
                     &ctx,

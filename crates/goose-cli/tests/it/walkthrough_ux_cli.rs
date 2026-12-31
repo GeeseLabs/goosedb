@@ -60,14 +60,20 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
     assert!(top.status.success());
     let top_help = String::from_utf8(top.stdout).unwrap();
     assert!(
-        top_help.contains("run `goose sql` directly")
+        top_help.contains("SELECT r_name FROM sample.tpch.region ORDER BY r_name")
             && top_help
                 .contains("SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1")
             && top_help.contains("SELECT * FROM _ WHERE latency_ms > 20")
+            && top_help.contains("--write-origin")
+            && top_help.contains("Writer identity for table mutations and maintenance")
+            && top_help.contains("--idempotency-key")
+            && top_help.contains("--output")
+            && top_help.contains("--header")
             && top_help.contains(
                 "Operate a remote distributed Flock (status, workers, drain, undrain, reload)"
             )
             && !top_help.contains("(start, inspect, stop)")
+            && !top_help.contains("--agent")
             && top_help.contains("Web Console")
             && !top_help.contains("Web workbench")
             && !top_help.contains("AGGREGATE "),
@@ -82,19 +88,6 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
             "Operate a remote distributed Flock (status, workers, drain, undrain, reload)"
         ) && !flock_help.contains("(start, inspect, stop)"),
         "flock --help:\n{flock_help}"
-    );
-
-    let sql = goose(&home.0).args(["sql", "--help"]).output().unwrap();
-    assert!(sql.status.success());
-    let sql_help = String::from_utf8(sql.stdout).unwrap();
-    assert!(
-        sql_help.contains("SELECT r_name FROM sample.tpch.region ORDER BY r_name")
-            && sql_help.contains("--write-origin")
-            && sql_help.contains("Writer identity for table mutations and maintenance")
-            && !sql_help.contains("remote Iceberg mutations")
-            && sql_help.contains("--idempotency-key")
-            && !sql_help.contains("AGGREGATE "),
-        "sql --help:\n{sql_help}"
     );
 
     for subcmd in ["serve", "worker"] {
@@ -152,28 +145,13 @@ fn physical_io_bytes_distinguished_from_decoded_bytes_without_breaking_json() {
         "expected physical io_bytes ({io_raw}) <= file_bytes ({file_bytes}) << decoded_bytes ({decoded}):\n{perf_err}"
     );
 
-    // 2. Agent stderr cost footer keeps `scanned_bytes` and adds `io_bytes` when storage is read.
-    let agent = goose(&home.0)
-        .args(["--agent", "-c", &query])
-        .output()
-        .unwrap();
-    assert!(agent.status.success());
-    let agent_err = String::from_utf8(agent.stderr).unwrap();
-    assert!(
-        parse_byte_metric(&agent_err, "scanned_bytes").is_some()
-            && parse_byte_metric(&agent_err, "io_bytes").is_some()
-            && parse_byte_metric(&agent_err, "scanned_bytes")
-                != parse_byte_metric(&agent_err, "io_bytes"),
-        "expected distinct scanned_bytes and io_bytes in agent footer:\n{agent_err}"
-    );
-
-    // Remote `-C` execution also surfaces distinct `decoded_bytes` and physical `io_bytes`.
+    // 2. Remote `-C` execution also surfaces distinct `decoded_bytes` and physical `io_bytes`.
     let (_srv, remote_url) = start_server(
         goose(&home.0),
         &["--insecure-no-auth", "--allow-local-paths"],
     );
     let remote_perf = goose(&home.0)
-        .args(["-C", &remote_url, "--agent", "--perf", "-c", &query])
+        .args(["-C", &remote_url, "--perf", "-c", &query])
         .output()
         .unwrap();
     assert!(
@@ -182,15 +160,6 @@ fn physical_io_bytes_distinguished_from_decoded_bytes_without_breaking_json() {
         String::from_utf8_lossy(&remote_perf.stderr)
     );
     let remote_err = String::from_utf8(remote_perf.stderr).unwrap();
-    let remote_footer = remote_err
-        .lines()
-        .find(|line| line.starts_with("[goose]"))
-        .expect("remote agent footer");
-    assert!(
-        parse_byte_metric(remote_footer, "scanned_bytes").is_some()
-            && parse_byte_metric(remote_footer, "io_bytes").is_some(),
-        "remote agent footer:\n{remote_footer}"
-    );
     let remote_profile = remote_err
         .lines()
         .find(|line| line.starts_with("White-Box Profile"))
@@ -208,20 +177,16 @@ fn physical_io_bytes_distinguished_from_decoded_bytes_without_breaking_json() {
         "remote ({r_io}, {r_decoded}) must match local ({io_raw}, {decoded}):\n{remote_err}"
     );
 
-    // 3. In-memory queries omit `io_bytes` noise, and `--format json` stdout schema stays clean.
+    // 3. In-memory `--format json` stdout schema stays clean with empty stderr.
     let mem = goose(&home.0)
-        .args(["--agent", "--format", "json", "-c", "SELECT 1 AS n"])
+        .args(["--format", "json", "-c", "SELECT 1 AS n"])
         .output()
         .unwrap();
     assert!(mem.status.success());
     let mem_json: Value = serde_json::from_slice(&mem.stdout).unwrap();
     assert_eq!(mem_json["total_rows"], 1);
     assert_eq!(mem_json["rows"][0][0], 1);
-    let mem_err = String::from_utf8(mem.stderr).unwrap();
-    assert!(
-        mem_err.contains("scanned_bytes=0 B") && !mem_err.contains("io_bytes="),
-        "unexpected io_bytes on pure in-memory query:\n{mem_err}"
-    );
+    assert!(mem.stderr.is_empty());
 }
 
 #[test]
@@ -500,6 +465,7 @@ token = "maint-secret"
             "--detach",
             "--format",
             "json",
+            "-c",
             "SELECT 42 AS kpi",
         ])
         .output()
@@ -525,6 +491,7 @@ token = "maint-secret"
             "--detach",
             "--format",
             "json",
+            "-c",
             "SELECT 42 AS kpi",
         ])
         .output()
@@ -535,13 +502,13 @@ token = "maint-secret"
 
     let show = goose(&home.0)
         .args([
+            "job",
+            "show",
+            job_id,
             "-C",
             &endpoint,
             "--token",
             "maint-secret",
-            "job",
-            "show",
-            job_id,
         ])
         .output()
         .unwrap();
@@ -557,7 +524,7 @@ token = "maint-secret"
     fs::write(&client_cfg, "[client]\nformat = \"table\"\n").unwrap();
 
     let piped_default = goose(&home.0)
-        .args(["-C", &endpoint, "--token", "maint-secret", "job", "list"])
+        .args(["job", "list", "-C", &endpoint, "--token", "maint-secret"])
         .output()
         .unwrap();
     assert!(piped_default.status.success());
@@ -567,12 +534,12 @@ token = "maint-secret"
     for table_out in [
         goose(&home.0)
             .args([
+                "job",
+                "list",
                 "-C",
                 &endpoint,
                 "--token",
                 "maint-secret",
-                "job",
-                "list",
                 "--format",
                 "table",
             ])
@@ -584,12 +551,12 @@ token = "maint-secret"
             .args([
                 "--config",
                 client_cfg.to_str().unwrap(),
+                "job",
+                "list",
                 "-C",
                 &endpoint,
                 "--token",
                 "maint-secret",
-                "job",
-                "list",
             ])
             .output()
             .unwrap(),
@@ -609,12 +576,12 @@ token = "maint-secret"
         .args([
             "--config",
             client_cfg.to_str().unwrap(),
+            "job",
+            "list",
             "-C",
             &endpoint,
             "--token",
             "maint-secret",
-            "job",
-            "list",
             "--format",
             "json",
         ])
@@ -624,17 +591,17 @@ token = "maint-secret"
     assert!(serde_json::from_slice::<Value>(&override_json.stdout).is_ok());
 
     // `goose job show` shares the exact same format precedence (`--format > GOOSE_FORMAT >
-    // --agent > [client].format > TTY / piped default`) and supports `-v` explain output.
+    // [client].format > TTY / piped default`) and supports `-v` explain output.
     for show_table in [
         goose(&home.0)
             .args([
+                "job",
+                "show",
+                job_id,
                 "-C",
                 &endpoint,
                 "--token",
                 "maint-secret",
-                "job",
-                "show",
-                job_id,
                 "--format",
                 "table",
             ])
@@ -643,13 +610,13 @@ token = "maint-secret"
         goose(&home.0)
             .env("GOOSE_FORMAT", "table")
             .args([
+                "job",
+                "show",
+                job_id,
                 "-C",
                 &endpoint,
                 "--token",
                 "maint-secret",
-                "job",
-                "show",
-                job_id,
             ])
             .output()
             .unwrap(),
@@ -659,13 +626,13 @@ token = "maint-secret"
             .args([
                 "--config",
                 client_cfg.to_str().unwrap(),
+                "job",
+                "show",
+                job_id,
                 "-C",
                 &endpoint,
                 "--token",
                 "maint-secret",
-                "job",
-                "show",
-                job_id,
             ])
             .output()
             .unwrap(),
@@ -695,69 +662,50 @@ token = "maint-secret"
         }
     }
 
-    for show_json in [
-        goose(&home.0)
-            .env_remove("GOOSE_NO_CONFIG")
-            .args([
-                "--config",
-                client_cfg.to_str().unwrap(),
-                "-C",
-                &endpoint,
-                "--token",
-                "maint-secret",
-                "job",
-                "show",
-                job_id,
-                "--format",
-                "json",
-            ])
-            .output()
-            .unwrap(),
-        goose(&home.0)
-            .env_remove("GOOSE_NO_CONFIG")
-            .args([
-                "--config",
-                client_cfg.to_str().unwrap(),
-                "-C",
-                &endpoint,
-                "--token",
-                "maint-secret",
-                "--agent",
-                "job",
-                "show",
-                job_id,
-            ])
-            .output()
-            .unwrap(),
-    ] {
-        assert!(show_json.status.success());
-        let parsed: Value = serde_json::from_slice(&show_json.stdout).unwrap();
-        assert_eq!(parsed["job_id"], job_id);
-        assert_eq!(parsed["write_origin"]["managed"], "gooseflow");
-    }
-
-    let _ = goose(&home.0)
+    let show_json = goose(&home.0)
+        .env_remove("GOOSE_NO_CONFIG")
         .args([
+            "--config",
+            client_cfg.to_str().unwrap(),
+            "job",
+            "show",
+            job_id,
             "-C",
             &endpoint,
             "--token",
             "maint-secret",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_json.status.success());
+    let parsed: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(parsed["job_id"], job_id);
+    assert_eq!(parsed["write_origin"]["managed"], "gooseflow");
+
+    let _ = goose(&home.0)
+        .args([
             "job",
             "wait",
             job_id,
+            "-C",
+            &endpoint,
+            "--token",
+            "maint-secret",
         ])
         .output()
         .unwrap();
     let show_verbose = goose(&home.0)
         .args([
+            "job",
+            "show",
+            job_id,
+            "-v",
             "-C",
             &endpoint,
             "--token",
             "maint-secret",
-            "-v",
-            "job",
-            "show",
-            job_id,
             "--format",
             "table",
         ])
@@ -769,8 +717,7 @@ token = "maint-secret"
 
     // W-4 error rendering matrix: human `error [<code>]: ... \n  hint: ...` by default even on
     // non-TTY pipes/scripts and under ambient coding-agent env vars without a `goose.toml`,
-    // emitting JSON ONLY when `--agent` (`GOOSE_AGENT_MODE`), `--format json`, or
-    // `--log-format json` is active.
+    // emitting JSON ONLY when `--format json` or `--log-format json` is active.
     for human_err in [
         goose(&home.0)
             .args(["-c", "SELECT * FROM missing_tbl"])
@@ -779,6 +726,7 @@ token = "maint-secret"
         goose(&home.0)
             .env("AI_AGENT", "1")
             .env("CLAUDECODE", "1")
+            .env("GOOSE_AGENT_MODE", "1")
             .args(["-c", "SELECT * FROM missing_tbl"])
             .output()
             .unwrap(),
@@ -802,11 +750,7 @@ token = "maint-secret"
         );
     }
 
-    for json_flag in [
-        &["--agent"][..],
-        &["--format", "json"][..],
-        &["--log-format", "json"][..],
-    ] {
+    for json_flag in [&["--format", "json"][..], &["--log-format", "json"][..]] {
         let json_err = goose(&home.0)
             .env_remove("GOOSE_NO_CONFIG")
             .args(["--config", client_cfg.to_str().unwrap()])
@@ -825,15 +769,6 @@ token = "maint-secret"
         .unwrap_or_else(|e| panic!("flags={json_flag:?}: {e}\nstderr={stderr}"));
         assert_eq!(envelope["error"]["code"], "table_not_found");
     }
-    let env_agent_err = goose(&home.0)
-        .env("GOOSE_AGENT_MODE", "1")
-        .args(["-c", "SELECT * FROM missing_tbl"])
-        .output()
-        .unwrap();
-    assert!(!env_agent_err.status.success());
-    let env_envelope: Value =
-        serde_json::from_slice(&env_agent_err.stderr).expect("GOOSE_AGENT_MODE=1 JSON envelope");
-    assert_eq!(env_envelope["error"]["code"], "table_not_found");
 
     // Deduplicated `max_scan_bytes` hint + `type = "cas"` catalog_type preservation in CLI.
     let cas_dir = home.0.join("cas_wh");
@@ -858,6 +793,7 @@ token = "maint-secret"
             cas_ws.to_str().unwrap(),
             "--format",
             "json",
+            "-c",
             "SHOW CATALOGS",
         ])
         .output()
@@ -882,7 +818,7 @@ token = "maint-secret"
 
     let scan_sql = format!("SELECT SUM(v) FROM read_csv('{}')", big_csv.display());
     let scan_human = goose(&home.0)
-        .args(["-w", cas_ws.to_str().unwrap(), &scan_sql])
+        .args(["-w", cas_ws.to_str().unwrap(), "-c", &scan_sql])
         .output()
         .unwrap();
     assert!(!scan_human.status.success());
@@ -898,6 +834,7 @@ token = "maint-secret"
             cas_ws.to_str().unwrap(),
             "--format",
             "json",
+            "-c",
             &scan_sql,
         ])
         .output()

@@ -37,15 +37,15 @@ use crate::repl::ReplSettings;
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: JobArgs,
+    files: &crate::cli::ConfigFiles,
 ) -> exn::Result<(), CliError> {
     let JobArgs {
-        mut remote,
+        remote,
         coordinator_id,
         verbose,
-        agent,
-        no_agent,
         operation,
     } = args;
+    let mut remote = remote.to_connection_args();
     let (reference, format, expanded, ascii) = match &operation {
         JobCommand::Ls { .. } => (None, None, false, false),
         JobCommand::Show { reference, .. }
@@ -69,16 +69,15 @@ pub(crate) async fn run(
     };
     let coordinator = coordinator_id.or_else(|| job.as_ref()?.affinity().map(str::to_owned));
     let id = job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
+    let stdout_is_tty = io::stdout().is_terminal();
     let opts = SqlOptions {
         remote,
         format,
         expanded,
         ascii,
-        agent,
-        no_agent,
         ..Default::default()
     };
-    let client = ClientSettings::resolve(ctx, &opts, false, false)?;
+    let client = ClientSettings::resolve(ctx, &opts, files, stdout_is_tty, false)?;
     let target = client.target(ctx)?.ok_or_else(|| {
         CliError::invalid_arg(
             "Job commands require a coordinator. Select --connect (-C) or configure [client].connect.",
@@ -92,6 +91,8 @@ pub(crate) async fn run(
     let render_settings = |fmt: OutputFormat, is_tty: bool| {
         let mut settings = ReplSettings::new(&remote.ctx, fmt, false, false, false);
         settings.render.terminal = is_tty;
+        settings.render.explicit_format = client.explicit_format;
+        settings.render.headers = client.headers;
         settings.render.ascii = client.ascii;
         settings.render.expanded = client.expanded;
         settings.render.null_value = client.null_value.clone();
@@ -101,14 +102,7 @@ pub(crate) async fn run(
     let mut record = match operation {
         JobCommand::Ls { format } => {
             let mut record = remote.call(Method::GET, "/api/v1/jobs", None).await?;
-            let json = job_wants_json(
-                ctx,
-                format,
-                agent,
-                no_agent,
-                &opts.remote.files,
-                io::stdout().is_terminal(),
-            )?;
+            let json = job_wants_json(ctx, format, files, stdout_is_tty)?;
             if !json {
                 return crate::output::stdout_line(format_args!(
                     "{}",
@@ -129,14 +123,7 @@ pub(crate) async fn run(
                     coordinator.as_deref(),
                 )
                 .await?;
-            let json = job_wants_json(
-                ctx,
-                format,
-                agent,
-                no_agent,
-                &opts.remote.files,
-                io::stdout().is_terminal(),
-            )?;
+            let json = job_wants_json(ctx, format, files, stdout_is_tty)?;
             if !json {
                 return crate::output::stdout_line(format_args!(
                     "{}",
@@ -176,7 +163,7 @@ pub(crate) async fn run(
             output: None,
             ..
         } => {
-            let settings = render_settings(client.format, io::stdout().is_terminal());
+            let settings = render_settings(client.format, stdout_is_tty);
             let mut out = io::BufWriter::new(io::stdout());
             let elapsed = if let Some((off, lim)) = page_bounds(offset, limit) {
                 remote
@@ -198,13 +185,10 @@ pub(crate) async fn run(
 }
 
 /// Chooses JSON or a human table for `goose job ls` and `goose job show`: `--format`, then
-/// `GOOSE_FORMAT`, then explicit `--agent` / `GOOSE_AGENT_MODE`, then `[client].format`, then a
-/// table on a terminal and JSON when piped or under auto-detected coding-agent environments.
+/// `GOOSE_FORMAT`, then `[client].format`, then a table on a terminal and JSON when piped.
 fn job_wants_json(
     ctx: &goose_ir::GlobalContext,
     explicit: Option<TableJsonFormat>,
-    agent: bool,
-    no_agent: bool,
     files: &crate::cli::ConfigFiles,
     stdout_is_tty: bool,
 ) -> exn::Result<bool, CliError> {
@@ -215,11 +199,6 @@ fn job_wants_json(
         let format = OutputFormat::parse(&raw)?;
         return Ok(matches!(format, OutputFormat::Json | OutputFormat::Jsonl));
     }
-    let (agent_enabled, source) =
-        crate::cli::resolve_agent_mode(ctx, agent, no_agent, stdout_is_tty)?;
-    if crate::cli::agent_mode_is_explicit(agent_enabled, &source) {
-        return Ok(true);
-    }
     if let Some(format) = crate::config::layers::Settings::load_in(ctx, files, false)?
         .file
         .client
@@ -227,7 +206,7 @@ fn job_wants_json(
     {
         return Ok(matches!(format, OutputFormat::Json | OutputFormat::Jsonl));
     }
-    Ok(!stdout_is_tty || agent_enabled)
+    Ok(!stdout_is_tty)
 }
 
 const JOB_TABLE_SQL_WIDTH: usize = 60;
@@ -455,22 +434,6 @@ fn page_bounds(offset: Option<usize>, limit: Option<usize>) -> Option<(usize, us
     Some((offset.unwrap_or(0), limit.unwrap_or(10)))
 }
 
-fn format_from_output_path(path: &Path) -> Option<OutputFormat> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("csv") => Some(OutputFormat::Csv),
-        Some("tsv") => Some(OutputFormat::Tsv),
-        Some("json") => Some(OutputFormat::Json),
-        Some("jsonl" | "ndjson") => Some(OutputFormat::Jsonl),
-        Some("md" | "markdown") => Some(OutputFormat::Markdown),
-        _ => None,
-    }
-}
-
 async fn save_job_result(
     remote: &Remote,
     reference: &JobRef,
@@ -479,6 +442,16 @@ async fn save_job_result(
     explicit_format: Option<OutputFormat>,
     client: &ClientSettings,
 ) -> exn::Result<(), CliError> {
+    let out_fmt = crate::dataset::output_format_name(&dest.to_string_lossy());
+    if explicit_format.is_none()
+        && let Some(fmt @ ("goose" | "parquet")) = out_fmt
+    {
+        let waited = remote.wait(reference, client.editor.color).await?;
+        let (output, ..) = remote.decode_job_output(reference, page, waited).await?;
+        let rows = output.total_rows;
+        crate::output::write_binary_output(&output, dest, fmt)?;
+        return crate::output::stderr_line(format_args!("Wrote {rows} rows to {}", dest.display()));
+    }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             CliError::invalid_arg(format!(
@@ -487,43 +460,9 @@ async fn save_job_result(
             ))
         })?;
     }
-    let out_fmt = crate::dataset::output_format_name(&dest.to_string_lossy());
-    if explicit_format.is_none() && matches!(out_fmt, Some("goose" | "parquet")) {
-        let waited = remote.wait(reference, client.editor.color).await?;
-        let (output, ..) = remote.decode_job_output(reference, page, waited).await?;
-        let rows = output.total_rows;
-        let tmp_dir = tempfile::Builder::new()
-            .prefix("goose-job-save-")
-            .tempdir()
-            .map_err(crate::repl::output_error)?;
-        crate::drilldown::save(&remote.ctx, tmp_dir.path(), &output)
-            .map_err(crate::repl::output_error)?;
-        let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
-        if out_fmt == Some("goose") {
-            std::fs::copy(&staged, dest).map_err(CliError::from_output)?;
-        } else {
-            let db = goose_dataframe::Database::open(
-                ":memory:",
-                goose_dataframe::DatabaseOptions::default(),
-            )
-            .map_err(CliError::from_dataframe)?;
-            let src = staged.to_string_lossy().replace('\'', "''");
-            let dst = dest.to_string_lossy().replace('\'', "''");
-            let sql = format!(
-                "COPY (SELECT * FROM read_goose('{src}')) TO '{dst}' WITH (FORMAT PARQUET, OVERWRITE true)"
-            );
-            let mut stream = db.query(&sql, &[]).map_err(CliError::from_dataframe)?;
-            while stream
-                .next_batch()
-                .map_err(CliError::from_dataframe)?
-                .is_some()
-            {}
-        }
-        return crate::output::stderr_line(format_args!("Wrote {rows} rows to {}", dest.display()));
-    }
 
     let fmt = explicit_format
-        .or_else(|| format_from_output_path(dest))
+        .or_else(|| crate::output::format_from_output_path(dest))
         .unwrap_or(client.format);
     let mut settings = ReplSettings::new(&remote.ctx, fmt, false, false, false);
     settings.render.terminal = false;
@@ -642,14 +581,10 @@ pub(crate) async fn local_result_file(
         )));
     };
     let remote_args = ConnectionArgs {
-        files: crate::cli::ConfigFiles {
-            config: files.config.clone(),
-            no_config: files.no_config,
-        },
         connect: Some(compute),
         ..Default::default()
     };
-    let target = crate::config::client::resolve_coordinator_target_in(ctx, &remote_args)?
+    let target = crate::config::client::resolve_coordinator_target_in(ctx, &remote_args, files)?
         .ok_or_else(|| CliError::invalid_arg("The job connection has no coordinator endpoint"))?;
     let remote = Remote::from_target(ctx, &target)?;
     let coordinator = job.affinity().map(str::to_owned);

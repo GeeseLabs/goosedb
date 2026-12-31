@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use api::cli::Command;
 use api::cli::ConfigFiles;
+use api::cli::OutputFormat;
 use api::cli::parse_cli_from;
 use api::config::client::ClientSettings;
 use api::config::layers::*;
@@ -104,11 +104,10 @@ fn relative_history_file_resolves_against_the_starting_directory() {
         }
         let host = host.build();
         let _scope = host.enter();
-        let cli = parse_cli_from(["goose", "sql"]).unwrap();
-        let Command::Sql(sql) = cli.command else {
-            panic!("expected SQL")
-        };
-        let settings = ClientSettings::resolve(&host, &sql.options, true, false).unwrap();
+        let cli = parse_cli_from(["goose"]).unwrap();
+        assert!(cli.command.is_none());
+        let settings =
+            ClientSettings::resolve(&host, &cli.sql.options, &cli.files, true, false).unwrap();
         assert_eq!(
             settings.editor.history_file.as_deref(),
             Some(std::path::Path::new(expected)),
@@ -165,12 +164,10 @@ fn configuration_reports_each_winning_layer() {
         }
         let host = host.build();
         let _scope = host.enter();
-        let cli = parse_cli_from(["goose", "sql"].into_iter().chain(args)).unwrap();
-        let Command::Sql(sql) = cli.command else {
-            panic!("expected SQL")
-        };
+        let cli = parse_cli_from(["goose"].into_iter().chain(args)).unwrap();
+        assert!(cli.command.is_none());
         let mut output = Vec::new();
-        ClientSettings::resolve(&host, &sql.options, false, true)
+        ClientSettings::resolve(&host, &cli.sql.options, &cli.files, false, true)
             .unwrap()
             .show(&mut output)
             .unwrap();
@@ -180,6 +177,68 @@ fn configuration_reports_each_winning_layer() {
                 .contains(&format!("threads = \"{expected}"))
         );
     }
+
+    // Unix pipe defaults: TTY -> table with headers; non-TTY without format -> headerless TSV;
+    // `--header` enables headers on piped TSV; explicit `--format csv/tsv` enables headers unless
+    // `--no-header` is set; ambient AI_AGENT env vars never alter output format.
+    let host = GlobalContext::isolated()
+        .home_dir("/home/test".into())
+        .host_file("/home/test/.config/goose/goose.toml", Vec::new())
+        .env("AI_AGENT", "1")
+        .env("CLAUDECODE", "1")
+        .build();
+    let _scope = host.enter();
+
+    let bare = parse_cli_from(["goose", "-c", "SELECT 1"]).unwrap();
+    let tty = ClientSettings::resolve(&host, &bare.sql.options, &bare.files, true, false).unwrap();
+    assert_eq!(tty.format, OutputFormat::Table);
+    assert!(tty.headers);
+    assert!(!tty.explicit_format);
+
+    let piped =
+        ClientSettings::resolve(&host, &bare.sql.options, &bare.files, false, false).unwrap();
+    assert_eq!(piped.format, OutputFormat::Tsv);
+    assert!(!piped.headers);
+    assert!(!piped.explicit_format);
+
+    let piped_hdr = parse_cli_from(["goose", "--header", "-c", "SELECT 1"]).unwrap();
+    let piped_hdr_settings = ClientSettings::resolve(
+        &host,
+        &piped_hdr.sql.options,
+        &piped_hdr.files,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(piped_hdr_settings.format, OutputFormat::Tsv);
+    assert!(piped_hdr_settings.headers);
+
+    let explicit_tsv = parse_cli_from(["goose", "--format", "tsv", "-c", "SELECT 1"]).unwrap();
+    let explicit_tsv_settings = ClientSettings::resolve(
+        &host,
+        &explicit_tsv.sql.options,
+        &explicit_tsv.files,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(explicit_tsv_settings.format, OutputFormat::Tsv);
+    assert!(explicit_tsv_settings.headers);
+    assert!(explicit_tsv_settings.explicit_format);
+
+    let explicit_tsv_no_hdr =
+        parse_cli_from(["goose", "--format", "tsv", "--no-header", "-c", "SELECT 1"]).unwrap();
+    let explicit_tsv_no_hdr_settings = ClientSettings::resolve(
+        &host,
+        &explicit_tsv_no_hdr.sql.options,
+        &explicit_tsv_no_hdr.files,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(explicit_tsv_no_hdr_settings.format, OutputFormat::Tsv);
+    assert!(!explicit_tsv_no_hdr_settings.headers);
+    assert!(explicit_tsv_no_hdr_settings.explicit_format);
 }
 
 #[test]

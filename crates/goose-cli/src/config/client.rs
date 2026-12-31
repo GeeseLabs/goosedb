@@ -55,10 +55,11 @@ pub struct ClientSettings {
     pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
+    /// Whether `format` came from an explicit user choice (`--format`, `GOOSE_FORMAT`, or
+    /// `[client].format`) rather than the implicit non-TTY pipe TSV default.
+    pub explicit_format: bool,
     pub ascii: bool,
-    pub no_header: bool,
-    pub agent_mode: bool,
-    pub agent_table: bool,
+    pub headers: bool,
     /// Report errors as single-line JSON envelopes rather than human text.
     pub json_errors: bool,
     pub max_rows: Option<usize>,
@@ -261,10 +262,12 @@ fn resolve_connection_state(
 pub(crate) fn resolve_coordinator_target_in(
     ctx: &goose_ir::GlobalContext,
     remote: &crate::cli::ConnectionArgs,
+    files: &crate::cli::ConfigFiles,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     resolve_coordinator_target_with_console(
         ctx,
         remote,
+        files,
         crate::execution_log::ConsoleLog::default(),
     )
 }
@@ -274,9 +277,10 @@ pub(crate) fn resolve_coordinator_target_in(
 pub(crate) fn resolve_coordinator_target_with_console(
     ctx: &goose_ir::GlobalContext,
     remote: &crate::cli::ConnectionArgs,
+    files: &crate::cli::ConfigFiles,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    let settings = Settings::load_in(ctx, &remote.files, false)?;
+    let settings = Settings::load_in(ctx, files, false)?;
     resolve_connection_state(ctx, &settings, remote, false)?.into_target_with_console(ctx, console)
 }
 
@@ -300,10 +304,11 @@ impl ClientSettings {
     pub fn resolve(
         ctx: &goose_ir::GlobalContext,
         opts: &SqlOptions,
-        interactive: bool,
+        files: &crate::cli::ConfigFiles,
+        stdout_is_tty: bool,
         describe: bool,
     ) -> exn::Result<Self, CliError> {
-        let settings = Settings::load_in(ctx, &opts.remote.files, false)?;
+        let settings = Settings::load_in(ctx, files, false)?;
         let file = &settings.file;
         let configured =
             |section, key| settings.source(section, key).map_or("default", Layer::name);
@@ -318,6 +323,7 @@ impl ClientSettings {
         };
         let env_catalog = non_empty_env_in(ctx, "GOOSE_CATALOG");
         let catalog = opts
+            .context
             .catalog
             .clone()
             .or(env_catalog.clone())
@@ -331,30 +337,36 @@ impl ClientSettings {
             ctx,
             &settings,
             &opts.remote,
-            opts.catalog.is_some() || env_catalog.is_some(),
+            opts.context.catalog.is_some() || env_catalog.is_some(),
         )?;
 
-        let (agent_mode, agent_mode_source) =
-            crate::cli::resolve_agent_mode(ctx, opts.agent, opts.no_agent, interactive)?;
-        let explicit_agent = crate::cli::agent_mode_is_explicit(agent_mode, &agent_mode_source);
+        let expanded = if opts.expanded {
+            crate::config::ExpandedMode::On
+        } else {
+            file.client.expanded.unwrap_or_default()
+        };
         let env_format = non_empty_env_in(ctx, "GOOSE_FORMAT");
         let env_format = env_format.as_deref().map(OutputFormat::parse).transpose()?;
         let configured_format = opts.format.or(env_format).or(file.client.format);
-        // Precedence: --agent / --format, GOOSE_FORMAT, [client].format, then agent mode inferred
-        // from the environment.
-        let (format, agent_table) = if let Some(format) = opts.format {
-            (format, false)
-        } else if let Some(f) = env_format {
-            (f, false)
-        } else if agent_mode && !opts.expanded && (explicit_agent || file.client.format.is_none()) {
-            (OutputFormat::Markdown, true)
+        // Unix pipe rule: TTY defaults to table + footer; non-TTY stdout without an explicit
+        // format (CLI, GOOSE_FORMAT, or [client].format) defaults to headerless, borderless TSV.
+        let implicit_pipe_tsv = configured_format.is_none()
+            && !stdout_is_tty
+            && expanded != crate::config::ExpandedMode::On;
+        let format = configured_format.unwrap_or(if implicit_pipe_tsv {
+            OutputFormat::Tsv
         } else {
-            (file.client.format.unwrap_or(OutputFormat::Table), false)
+            OutputFormat::Table
+        });
+        let explicit_format = configured_format.is_some();
+        let headers = if implicit_pipe_tsv {
+            opts.header
+        } else {
+            !opts.no_header
         };
         let log_json = non_empty_env_in(ctx, "GOOSE_LOG_FORMAT")
             .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"));
-        let json_errors =
-            crate::cli::decide_json_errors(explicit_agent, configured_format, log_json);
+        let json_errors = crate::cli::decide_json_errors(configured_format, log_json);
         let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
         let max_rows = opts.max_rows.or(file.client.max_rows);
         let null_value = file.client.null_value.clone();
@@ -381,11 +393,6 @@ impl ClientSettings {
                 .history_size
                 .unwrap_or(crate::repl::DEFAULT_HISTORY_SIZE),
             color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(ctx),
-        };
-        let expanded = if opts.expanded {
-            crate::config::ExpandedMode::On
-        } else {
-            file.client.expanded.unwrap_or_default()
         };
         let show_types = file.client.show_types.unwrap_or(true);
         let max_col_width = file.client.max_col_width.filter(|&n| n > 0);
@@ -414,23 +421,17 @@ impl ClientSettings {
             platform::resolve_size(ctx, None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
                 .map(ByteSize::as_u64);
         let stage_execution_mode = file.execution.stage_execution_mode;
-        let workspace_fallback = Fallback::new(opts.no_workspace, endpoint.is_none());
+        let workspace_fallback = Fallback::new(opts.context.no_workspace, endpoint.is_none());
         let workspace = crate::workspace::location_in(
             ctx,
-            opts.workspace.clone(),
+            opts.context.workspace.clone(),
             file.client.workspace.clone(),
             workspace_fallback,
         )?;
         let name = named.as_ref().map_or("none", |v| v.value.as_str());
         let name_source = named.as_ref().map_or("default", |v| v.source.as_str());
         #[cfg(not(feature = "test-utils"))]
-        let _ = (
-            describe,
-            &connect_target,
-            &source,
-            &configured,
-            &agent_mode_source,
-        );
+        let _ = (describe, &connect_target, &source, &configured);
         #[cfg(feature = "test-utils")]
         let mut rows = Vec::new();
         #[cfg(feature = "test-utils")]
@@ -470,41 +471,35 @@ impl ClientSettings {
                 catalog
                     .as_deref()
                     .map_or_else(|| ":memory:".into(), goose_io::redact_uri),
-                source(opts.catalog.is_some(), "GOOSE_CATALOG", "client", "catalog"),
+                source(
+                    opts.context.catalog.is_some(),
+                    "GOOSE_CATALOG",
+                    "client",
+                    "catalog",
+                ),
             );
             add(
                 "workspace",
                 workspace
                     .as_deref()
                     .map_or_else(|| "none".into(), goose_io::redact_uri),
-                if opts.no_workspace && opts.workspace.is_none() {
+                if opts.context.no_workspace && opts.context.workspace.is_none() {
                     "command line"
                 } else {
                     source(
-                        opts.workspace.is_some(),
+                        opts.context.workspace.is_some(),
                         "GOOSE_WORKSPACE",
                         "client",
                         "workspace",
                     )
                 },
             );
-            add("agent_mode", agent_mode.to_string(), &agent_mode_source);
-            let (format_name, format_origin) = if agent_table {
-                ("agent-markdown".to_owned(), "agent mode")
-            } else {
-                (
-                    format.name(),
-                    source(opts.format.is_some(), "GOOSE_FORMAT", "client", "format"),
-                )
-            };
-            add("format", format_name, format_origin);
-            let effective_max_rows = max_rows.unwrap_or(if agent_table {
-                crate::output::DEFAULT_AGENT_MAX_ROWS
-            } else if interactive {
-                40
-            } else {
-                0
-            });
+            add(
+                "format",
+                format.name(),
+                source(opts.format.is_some(), "GOOSE_FORMAT", "client", "format"),
+            );
+            let effective_max_rows = max_rows.unwrap_or(if stdout_is_tty { 40 } else { 0 });
             add(
                 "max_rows",
                 if effective_max_rows == 0 {
@@ -516,8 +511,6 @@ impl ClientSettings {
                     "command line"
                 } else if file.client.max_rows.is_some() {
                     configured("client", "max_rows")
-                } else if agent_table {
-                    "agent mode"
                 } else {
                     "default"
                 },
@@ -648,8 +641,8 @@ impl ClientSettings {
         };
         // An auto-discovered project cannot redirect SQL to a remote catalog or
         // activate host credentials. Opt in with an explicit workspace (-w).
-        let workspace_explicit = opts.workspace.is_some()
-            || (!opts.no_workspace
+        let workspace_explicit = opts.context.workspace.is_some()
+            || (!opts.context.no_workspace
                 && (non_empty_env_in(ctx, "GOOSE_WORKSPACE").is_some()
                     || file.client.workspace.is_some()));
         Ok(Self {
@@ -657,10 +650,9 @@ impl ClientSettings {
             catalog,
             workspace,
             format,
+            explicit_format,
             ascii,
-            no_header: opts.no_header,
-            agent_mode,
-            agent_table,
+            headers,
             json_errors,
             max_rows,
             null_value,

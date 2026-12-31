@@ -97,11 +97,11 @@ fn bare_metal_meminfo_fallback_resolves_80pct_and_clamps_with_cgroup() {
     let empty_file = ServerConfigFile::default();
     let worker_cli =
         Cli::try_parse_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
-    let Command::Worker(worker_args) = worker_cli.command else {
+    let Some(Command::Worker(worker_args)) = worker_cli.command else {
         panic!("expected worker");
     };
     let ui_cli = api::cli::parse_cli_from(["goose", "ui", "--no-config"]).unwrap();
-    let Command::Ui(ui_args) = ui_cli.command else {
+    let Some(Command::Ui(ui_args)) = ui_cli.command else {
         panic!("expected ui");
     };
     let bare_worker_host = goose_ir::GlobalContext::isolated()
@@ -165,7 +165,6 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
         vec![
             "mcp",
             "completions",
-            "sql",
             "ui",
             "serve",
             "worker",
@@ -180,7 +179,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
 fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
     for (subcommand, short_hidden, advanced) in [
         (
-            "sql",
+            None,
             vec!["--cache-dir", "--cache-disk", "--cache-memory"],
             vec![
                 "--cache-dir",
@@ -192,7 +191,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
             ],
         ),
         (
-            "serve",
+            Some("serve"),
             vec![
                 "--scale-out-threshold",
                 "--shuffle-mode",
@@ -218,7 +217,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
             ],
         ),
         (
-            "worker",
+            Some("worker"),
             vec!["--transport", "--drain-timeout", "--idle-exit"],
             vec![
                 "--transport",
@@ -230,27 +229,40 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
             ],
         ),
     ] {
-        let short_help = api::cli::parse_cli_from(["goose", subcommand, "-h"])
+        let mut short_argv = vec!["goose"];
+        if let Some(sub) = subcommand {
+            short_argv.push(sub);
+        }
+        short_argv.push("-h");
+        let short_help = api::cli::parse_cli_from(short_argv)
             .unwrap_err()
             .to_string();
         for flag in &short_hidden {
             assert!(
                 !short_help.contains(flag),
-                "{subcommand} -h should hide {flag}:\n{short_help}"
+                "{subcommand:?} -h should hide {flag}:\n{short_help}"
             );
         }
-        let help = api::cli::parse_cli_from(["goose", subcommand, "--help"])
-            .unwrap_err()
-            .to_string();
+        let mut long_argv = vec!["goose"];
+        if let Some(sub) = subcommand {
+            long_argv.push(sub);
+        }
+        long_argv.push("--help");
+        let help = api::cli::parse_cli_from(long_argv).unwrap_err().to_string();
         assert!(help.contains("Network & Auth") && help.contains("Execution & Output"));
         for flag in advanced.iter().filter(|s| s.starts_with("--")) {
             assert_eq!(
                 help.contains(flag),
                 *flag != "--auto-compact",
-                "{subcommand} {flag}"
+                "{subcommand:?} {flag}"
             );
         }
-        api::cli::parse_cli_from(["goose", subcommand].into_iter().chain(advanced)).unwrap();
+        let mut parse_argv = vec!["goose"];
+        if let Some(sub) = subcommand {
+            parse_argv.push(sub);
+        }
+        parse_argv.extend(advanced);
+        api::cli::parse_cli_from(parse_argv).unwrap();
     }
     // `goose ui -h` stays lean while still accepting hidden tuning flags in `--help`.
     let ui_short = api::cli::parse_cli_from(["goose", "ui", "-h"])
@@ -643,11 +655,9 @@ fn byte_size_parses_si_iec_raw_and_rejects_invalid() {
 
 #[test]
 fn allows_sql_comments_starting_with_double_hyphen_in_command_flag() {
-    let sql_cli = Cli::try_parse_from(["goose", "sql", "-c", "-- hi\nSELECT 1"]).unwrap();
-    assert!(matches!(
-        sql_cli.command,
-        Command::Sql(s) if s.command.as_deref() == Some("-- hi\nSELECT 1")
-    ));
+    let sql_cli = Cli::try_parse_from(["goose", "-c", "-- hi\nSELECT 1"]).unwrap();
+    assert!(sql_cli.command.is_none());
+    assert_eq!(sql_cli.sql.command.as_deref(), Some("-- hi\nSELECT 1"));
 }
 
 #[test]
@@ -718,7 +728,7 @@ cache_memory = 134217728
         "128MiB",
     ])
     .unwrap();
-    let Command::Serve(serve_args) = serve_cli.command else {
+    let Some(Command::Serve(serve_args)) = serve_cli.command else {
         panic!("expected serve");
     };
     let resolved_serve = api::serve::resolve_serve_config(&host, &serve_args, &file).unwrap();
@@ -743,7 +753,7 @@ cache_memory = 134217728
 
     let worker_cli =
         Cli::try_parse_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
-    let Command::Worker(worker_args) = worker_cli.command else {
+    let Some(Command::Worker(worker_args)) = worker_cli.command else {
         panic!("expected worker");
     };
     let resolved_worker = api::worker::resolve_worker_config(&host, &worker_args, &file).unwrap();
@@ -787,7 +797,7 @@ cache_memory = 134217728
     // `goose ui` aligns with Settings::load + GOOSE_* env precedence and `goose worker` accepts
     // --no-config.
     let ui_cli = api::cli::parse_cli_from(["goose", "ui", "--no-config"]).unwrap();
-    let Command::Ui(ui_args) = ui_cli.command else {
+    let Some(Command::Ui(ui_args)) = ui_cli.command else {
         panic!("expected ui");
     };
     let host_ui = goose_ir::GlobalContext::isolated()
@@ -807,10 +817,10 @@ cache_memory = 134217728
 
     let worker_no_cfg =
         api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit", "5m"]).unwrap();
-    let Command::Worker(worker_no_cfg_args) = worker_no_cfg.command else {
+    assert!(worker_no_cfg.files.no_config);
+    let Some(Command::Worker(worker_no_cfg_args)) = worker_no_cfg.command else {
         panic!("expected worker");
     };
-    assert!(worker_no_cfg_args.files.no_config);
     assert_eq!(worker_no_cfg_args.idle_exit.map(|d| d.as_secs()), Some(300));
 
     // Human-readable durations in TOML and GOOSE_* env vars resolve via DurationSpec.
@@ -866,7 +876,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
         "1048576",
     ])
     .unwrap();
-    let Command::Serve(serve_alias_args) = serve_alias.command else {
+    let Some(Command::Serve(serve_alias_args)) = serve_alias.command else {
         panic!("expected serve");
     };
     assert_eq!(serve_alias_args.idle_exit.map(|d| d.as_secs()), Some(120));
@@ -878,7 +888,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
 
     let worker_alias =
         api::cli::parse_cli_from(["goose", "worker", "--idle-exit-secs", "45"]).unwrap();
-    let Command::Worker(worker_alias_args) = worker_alias.command else {
+    let Some(Command::Worker(worker_alias_args)) = worker_alias.command else {
         panic!("expected worker");
     };
     assert_eq!(worker_alias_args.idle_exit.map(|d| d.as_secs()), Some(45));
@@ -933,7 +943,7 @@ fn result_cache_budget_follows_flag_environment_file_and_memory_limit() {
         }
         let host = host.build();
         let argv = [&["goose", "serve", "--no-config"], flag].concat();
-        let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else {
+        let Some(Command::Serve(args)) = Cli::try_parse_from(argv).unwrap().command else {
             panic!("expected serve");
         };
         let file = toml::from_str::<ServerConfigFile>(toml).unwrap();
@@ -980,14 +990,14 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
 
     // Baseline without higher-priority credentials still fails cleanly on the missing token file.
     let host_empty = goose_ir::GlobalContext::isolated().build();
-    let Command::Serve(serve_bare) = Cli::try_parse_from(["goose", "serve"]).unwrap().command
+    let Some(Command::Serve(serve_bare)) = Cli::try_parse_from(["goose", "serve"]).unwrap().command
     else {
         panic!("expected serve");
     };
     assert!(api::serve::resolve_serve_config(&host_empty, &serve_bare, &file).is_err());
 
     // Explicit --token beats stale config token_file for the server.
-    let Command::Serve(serve_cli) =
+    let Some(Command::Serve(serve_cli)) =
         Cli::try_parse_from(["goose", "serve", "--token", "cli-secret"])
             .unwrap()
             .command
@@ -1014,7 +1024,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
 
 #[test]
 fn retired_server_worker_and_cache_options_are_rejected() {
-    assert!(api::cli::parse_cli_from(["goose", "--cache-l1", "1", "SELECT 1"]).is_err());
+    assert!(api::cli::parse_cli_from(["goose", "--cache-l1", "1", "-c", "SELECT 1"]).is_err());
     for (scope, section, key) in [
         ("serve", "server", "pg"),
         ("serve", "server", "reverse_worker_bind"),
@@ -1033,17 +1043,23 @@ fn retired_server_worker_and_cache_options_are_rejected() {
         ("worker", "execution", "shuffle_inbox_limit"),
     ] {
         let flag = format!("--{}", key.replace('_', "-"));
-        let commands: &[&str] = if key.starts_with("cache_") || key == "result_cache" {
-            &["serve", "worker", "sql"]
+        let commands: &[&[&str]] = if key.starts_with("cache_") || key == "result_cache" {
+            &[&["serve"], &["worker"], &[]]
+        } else if scope == "serve" {
+            &[&["serve"]]
         } else {
-            std::slice::from_ref(&scope)
+            &[&["worker"]]
         };
         for cmd in commands {
-            let error = Cli::try_parse_from(["goose", cmd, &flag, "1"]).unwrap_err();
+            let mut argv = vec!["goose"];
+            argv.extend_from_slice(cmd);
+            argv.push(&flag);
+            argv.push("1");
+            let error = Cli::try_parse_from(argv).unwrap_err();
             assert_eq!(
                 error.kind(),
                 clap::error::ErrorKind::UnknownArgument,
-                "{cmd} {flag}"
+                "{cmd:?} {flag}"
             );
         }
         let config = format!("[{section}]\n{key} = 1");
@@ -1057,33 +1073,24 @@ fn retired_server_worker_and_cache_options_are_rejected() {
 
 #[test]
 fn token_flags_accept_leading_hyphen_values() {
-    let Command::Sql(sql_bare) = api::cli::parse_cli_from([
+    let sql_bare = api::cli::parse_cli_from([
         "goose",
         "--connect",
         "http://127.0.0.1:8080",
         "--token",
         "-I_secret",
+        "-c",
         "SELECT 1",
     ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected sql");
-    };
-    assert_eq!(sql_bare.options.remote.token.as_deref(), Some("-I_secret"));
-    assert_eq!(sql_bare.sql.as_deref(), Some("SELECT 1"));
+    .unwrap();
+    assert!(sql_bare.command.is_none());
+    assert_eq!(
+        sql_bare.sql.options.remote.token.as_deref(),
+        Some("-I_secret")
+    );
+    assert_eq!(sql_bare.sql.command.as_deref(), Some("SELECT 1"));
 
-    let Command::Sql(sql_cmd) =
-        api::cli::parse_cli_from(["goose", "sql", "--token", "-I_secret", "SELECT 1"])
-            .unwrap()
-            .command
-    else {
-        panic!("expected sql");
-    };
-    assert_eq!(sql_cmd.options.remote.token.as_deref(), Some("-I_secret"));
-    assert_eq!(sql_cmd.sql.as_deref(), Some("SELECT 1"));
-
-    let Command::Serve(serve_cmd) =
+    let Some(Command::Serve(serve_cmd)) =
         api::cli::parse_cli_from(["goose", "serve", "--token", "-I_secret"])
             .unwrap()
             .command
@@ -1154,9 +1161,10 @@ fn nr_open_ceiling_reads_through_the_host_boundary() {
 
 #[test]
 fn serve_read_only_resolves_from_flag_env_and_server_config() {
-    let Command::Serve(args_flag) = api::cli::parse_cli_from(["goose", "serve", "--read-only"])
-        .unwrap()
-        .command
+    let Some(Command::Serve(args_flag)) =
+        api::cli::parse_cli_from(["goose", "serve", "--read-only"])
+            .unwrap()
+            .command
     else {
         panic!("expected serve");
     };
@@ -1177,7 +1185,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     use goose_control::JobStoreTier::ObjectStore;
     use goose_control::JobStoreTier::Scratch;
     let resolve = |ctx: &goose_ir::GlobalContext, flags: &[&str], config: &str| {
-        let Command::Serve(args) =
+        let Some(Command::Serve(args)) =
             Cli::try_parse_from(["goose", "serve"].into_iter().chain(flags.iter().copied()))
                 .unwrap()
                 .command

@@ -84,6 +84,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         &[
             "-w",
             "cas.toml",
+            "-c",
             &format!(
                 "CREATE SCHEMA lake.s; \
                  REGISTER TABLE lake.s.t_csv USING csv LOCATION '{csv_loc}'; \
@@ -98,6 +99,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             "cas.toml",
             "--format",
             "csv",
+            "-c",
             "SELECT id, name, CAST(dt AS VARCHAR) AS dt FROM lake.s.t_csv ORDER BY id;",
         ],
     );
@@ -111,6 +113,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         &[
             "-w",
             "cas.toml",
+            "-c",
             &format!(
                 "REGISTER TABLE lake.s.t_jsonl USING jsonl LOCATION '{jsonl_loc}'; \
                  INSERT INTO lake.s.t_jsonl VALUES (2, 'bob', DATE '2026-01-02');"
@@ -124,6 +127,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             "cas.toml",
             "--format",
             "csv",
+            "-c",
             "SELECT id, name, CAST(dt AS VARCHAR) AS dt FROM lake.s.t_jsonl ORDER BY id;",
         ],
     );
@@ -140,6 +144,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         &[
             "-w",
             "cas.toml",
+            "-c",
             "CREATE TABLE lake.s.p (id INT, region VARCHAR) USING parquet PARTITION BY (region) WITH ('team' = 'storage'); \
              INSERT INTO lake.s.p VALUES (1, 'us');",
         ],
@@ -151,6 +156,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             "cas.toml",
             "--format",
             "csv",
+            "-c",
             "SELECT key, value FROM system.table_properties \
              WHERE catalog_name = 'lake' AND schema_name = 's' AND table_name = 'p' \
              ORDER BY key;",
@@ -163,7 +169,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         "ALTER TABLE lake.s.p SET PROPERTIES ('goose.partition_columns' = '[\"region\"]');",
         "ALTER TABLE lake.s.p UNSET PROPERTIES IF EXISTS ('goose.partition_columns');",
     ] {
-        let out = output(root, &["-w", "cas.toml", bad_sql]);
+        let out = output(root, &["-w", "cas.toml", "-c", bad_sql]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && stderr.contains("reserved catalog property"),
@@ -185,14 +191,20 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
     fs::create_dir_all(foreign_delta.parent().unwrap()).unwrap();
     fs::write(&foreign_delta, "{}").unwrap();
 
-    let refused = output(root, &["-w", "cas.toml", "DROP TABLE lake.s.p PURGE;"]);
+    let refused = output(
+        root,
+        &["-w", "cas.toml", "-c", "DROP TABLE lake.s.p PURGE;"],
+    );
     assert!(
         !refused.status.success() && foreign_delta.exists(),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
     fs::remove_dir_all(p_dir.join("_delta_log")).unwrap();
-    run(root, &["-w", "cas.toml", "DROP TABLE lake.s.p PURGE;"]);
+    run(
+        root,
+        &["-w", "cas.toml", "-c", "DROP TABLE lake.s.p PURGE;"],
+    );
     assert!(!p_dir.exists());
 
     // 3. Standalone partitioned CSV/JSONL `CREATE TABLE ... LOCATION '<dir>' AS ...; DROP TABLE ...
@@ -206,6 +218,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             root,
             &[
                 "--no-workspace",
+                "-c",
                 &format!(
                     "CREATE TABLE t_{fmt} USING {fmt} PARTITION BY (v) LOCATION '{dir_str}' \
                      AS SELECT 1 AS id, 'a' AS v; \
@@ -224,6 +237,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         &[
             "--catalog",
             &dir_cat_str,
+            "-c",
             "CREATE TABLE empty_part (id INT, region VARCHAR) USING parquet PARTITION BY (region);",
         ],
     );
@@ -232,6 +246,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         &[
             "--catalog",
             &dir_cat_str,
+            "-c",
             "INSERT INTO empty_part VALUES (10, 'apac');",
         ],
     );
@@ -242,6 +257,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             &dir_cat_str,
             "--format",
             "csv",
+            "-c",
             "SELECT id, region FROM empty_part;",
         ],
     );
@@ -260,6 +276,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
         root,
         &[
             "--no-workspace",
+            "-c",
             &format!(
                 "COPY (SELECT 11 AS id) TO '{a_parq}'; \
                  COPY (SELECT 22 AS id) TO '{b_pq}';"
@@ -271,7 +288,14 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
 
     let shown = run(
         root,
-        &["--catalog", &dir_cat_str, "--format", "csv", "SHOW TABLES;"],
+        &[
+            "--catalog",
+            &dir_cat_str,
+            "--format",
+            "csv",
+            "-c",
+            "SHOW TABLES;",
+        ],
     );
     assert!(shown.contains("alpha,"), "{shown}");
     assert!(shown.contains("beta,"), "{shown}");
@@ -284,6 +308,7 @@ fn issue_1226_cas_hive_text_purge_partition_encapsulation_and_directory_parq_tab
             &dir_cat_str,
             "--format",
             "csv",
+            "-c",
             "SELECT id FROM alpha UNION ALL SELECT id FROM beta ORDER BY id;",
         ],
     );

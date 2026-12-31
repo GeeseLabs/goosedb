@@ -15,15 +15,19 @@
 //! Command-line parser definitions and shared argument groups.
 
 pub(crate) mod cluster_args;
-pub(crate) mod shorthand;
 pub(crate) mod sql_args;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Args;
+use clap::CommandFactory as _;
 use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
+use clap::error::ContextKind;
+use clap::error::ContextValue;
+use clap::error::ErrorKind;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -34,21 +38,13 @@ pub use self::cluster_args::JobCommand;
 pub use self::cluster_args::ServeArgs;
 pub use self::cluster_args::WorkerArgs;
 pub use self::cluster_args::WorkerTransportArg;
-pub(crate) use self::shorthand::bind_file_explore_views;
-pub(crate) use self::shorthand::file_source_sql;
-pub use self::shorthand::parse_cli_from;
-pub(crate) use self::shorthand::preview_row_limit;
-pub(crate) use self::shorthand::render_dir_inventory;
-pub use self::sql_args::ExploreTarget;
 pub use self::sql_args::InputFormatArg;
 pub use self::sql_args::SqlArgs;
 pub use self::sql_args::SqlOptions;
 pub use self::sql_args::UiArgs;
 pub use self::sql_args::WriteOriginArg;
-pub(crate) use self::sql_args::agent_mode_is_explicit;
 pub(crate) use self::sql_args::decide_json_errors;
 pub(crate) use self::sql_args::json_error_mode;
-pub(crate) use self::sql_args::resolve_agent_mode;
 use crate::config::ByteSize;
 use crate::error::CliError;
 
@@ -114,20 +110,8 @@ impl LogFormatArg {
     version = goose_control::BUILD_VERSION,
     about = "GooseDB by GeeseLabs — analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
-    override_usage = "goose [OPTIONS] <COMMAND>\n       goose [OPTIONS] \"<SQL>\"    # same as `goose sql \"<SQL>\"`\n       goose [OPTIONS] <FILE>     # same as `goose sql <FILE>`",
-    after_help = r#"`goose "<SQL>"` and `goose <FILE>` run `goose sql` directly; see `goose sql --help` for
-query options such as --format, --perf and -C/--connect.
-
-Examples:
-  goose                                                       # interactive TUI REPL
-  goose data.parquet                                          # preview file (TUI explorer on TTY)
-  cat events.jsonl | goose "SELECT * FROM _ WHERE latency_ms > 20"  # piped stdin as `_`
-  goose "SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1"
-  goose --perf --perf-out profile.html "CALL sample_query('tpch', 6)"
-  goose mcp -w Goosefile.toml                                 # MCP 2025-03-26 stdio server
-  goose ui                                                    # local Web Console on 127.0.0.1
-  goose serve --http 127.0.0.1:8080                           # HTTP coordinator & Web Console
-  goose flock status -C http://127.0.0.1:8080                 # inspect remote distributed Flock"#
+    override_usage = "goose [OPTIONS] [-c <SQL> | -f <FILE.sql>]\n       goose <COMMAND> [OPTIONS]",
+    after_help = SQL_AFTER_HELP
 )]
 pub struct Cli {
     /// Minimum log level on stderr: error, warn, info, debug, or trace (env: GOOSE_LOG_LEVEL)
@@ -136,8 +120,106 @@ pub struct Cli {
     /// Log output format on stderr: text or json (env: GOOSE_LOG_FORMAT)
     #[arg(long, global = true, value_enum, help_heading = "Diagnostics")]
     pub log_format: Option<LogFormatArg>,
+    #[command(flatten)]
+    pub files: ConfigFiles,
+    #[command(flatten)]
+    pub sql: Box<SqlArgs>,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+/// Parses `goose` CLI arguments directly without argv rewriting, adding deterministic `-c`
+/// guidance when a bare positional argument (such as a SQL string or data file) is passed.
+pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(mut cli) => {
+            if let Some(ref cmd) = cli.command {
+                // `GlobalConnectionArgs` on `flock` and `job` uses `global = true` so `-C` and
+                // `--token` work before or after their sub-subcommands; clap also mirrors global
+                // args upward into matching root IDs. Clear those mirrored fields before checking
+                // whether any root-only SQL flags were mistakenly supplied alongside a subcommand.
+                match cmd {
+                    Command::Flock(args)
+                        if cli.sql.options.remote == args.remote.to_connection_args() =>
+                    {
+                        cli.sql.options.remote = ConnectionArgs::default();
+                    }
+                    Command::Job(args) => {
+                        if cli.sql.options.remote == args.remote.to_connection_args() {
+                            cli.sql.options.remote = ConnectionArgs::default();
+                        }
+                        if cli.sql.coordinator_id == args.coordinator_id {
+                            cli.sql.coordinator_id = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if *cli.sql != SqlArgs::default() {
+                    return Err(Cli::command().error(
+                        ErrorKind::ArgumentConflict,
+                        "SQL execution options cannot be combined with a subcommand; pass subcommand flags after the subcommand",
+                    ));
+                }
+            }
+            Ok(cli)
+        }
+        Err(err) => Err(rewrite_positional_error(err)),
+    }
+}
+
+fn rewrite_positional_error(err: clap::Error) -> clap::Error {
+    match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let Some(ContextValue::String(token)) = err.get(ContextKind::InvalidSubcommand) else {
+                return err;
+            };
+            if token == "sql" {
+                return positional_hint_error(token);
+            }
+            if err.get(ContextKind::SuggestedSubcommand).is_some() {
+                return err;
+            }
+            positional_hint_error(token)
+        }
+        ErrorKind::UnknownArgument => {
+            let Some(ContextValue::String(token)) = err.get(ContextKind::InvalidArg) else {
+                return err;
+            };
+            if token.starts_with('-') {
+                return err;
+            }
+            positional_hint_error(token)
+        }
+        _ => err,
+    }
+}
+
+fn positional_hint_error(token: &str) -> clap::Error {
+    let mut cmd = Cli::command();
+    if token == "sql" {
+        return cmd.error(
+            ErrorKind::InvalidSubcommand,
+            "'goose sql' was removed; pass SQL options directly on the root command (for example: goose -c \"SELECT 1\")",
+        );
+    }
+    let example =
+        if crate::dataset::format_name(token).is_some() || std::path::Path::new(token).is_file() {
+            let escaped = token.replace('\'', "''");
+            format!("goose -c \"SELECT * FROM '{escaped}'\"")
+        } else if std::path::Path::new(token).is_dir() {
+            format!("goose -d \"{token}\" -c \"SHOW TABLES\"")
+        } else {
+            let escaped = token.replace('"', "\\\"");
+            format!("goose -c \"{escaped}\"")
+        };
+    cmd.error(
+        ErrorKind::InvalidSubcommand,
+        format!("unexpected positional argument '{token}'; run SQL with: {example}"),
+    )
 }
 
 #[derive(Debug, Subcommand)]
@@ -146,9 +228,6 @@ pub enum Command {
     Mcp(crate::mcp::Options),
     /// Generate shell completion scripts for bash, zsh, fish, or powershell
     Completions(crate::completions::CompletionsArgs),
-    /// Run SQL or open a local or remote SQL REPL
-    #[command(after_help = SQL_AFTER_HELP)]
-    Sql(Box<SqlArgs>),
     /// Open a zero-install local Web Console on 127.0.0.1
     #[command(after_help = CONFIG_ORDER)]
     Ui(Box<UiArgs>),
@@ -167,14 +246,14 @@ pub enum Command {
     Workspace(crate::workspace_tools::Tools),
 }
 
-/// Shared output format selector for management subcommands (`flock`, `worker`).
+/// Shared output format selector for management subcommands (`flock`, `job`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TableJsonFormat {
     Table,
     Json,
 }
 
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Default, Clone, Args)]
 pub struct ConfigFiles {
     /// Read this TOML file after user goose.toml.
     #[arg(
@@ -189,17 +268,122 @@ pub struct ConfigFiles {
     pub no_config: bool,
 }
 
+/// Shared local workspace and catalog context flags.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
+pub struct ContextArgs {
+    /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
+    #[arg(
+        help_heading = "Workspace & Data",
+        short = 'w',
+        long,
+        value_name = "FILE"
+    )]
+    pub workspace: Option<String>,
+    /// Disable automatic Goosefile discovery.
+    #[arg(help_heading = "Workspace & Data", long)]
+    pub no_workspace: bool,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
+    #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Use a local warehouse directory, `:memory:`, or remote catalog URI (env: GOOSE_CATALOG)
+    #[arg(
+        help_heading = "Workspace & Data",
+        short = 'd',
+        long,
+        conflicts_with = "connect",
+        value_name = "NAME_OR_PATH"
+    )]
+    pub catalog: Option<String>,
+}
+
+/// Shared remote coordinator connection context (stateless `-C` / `GOOSE_CONNECT` /
+/// `[connection.<name>]`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
+pub struct ConnectionArgs {
+    /// Remote coordinator target: http(s)://URL or [connection.<name>] (env: GOOSE_CONNECT)
+    #[arg(short = 'C', long, value_name = "TARGET", help_heading = "Connection")]
+    pub connect: Option<String>,
+    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        value_name = "TOKEN",
+        conflicts_with = "token_file",
+        allow_hyphen_values = true
+    )]
+    pub token: Option<String>,
+    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        value_name = "PATH",
+        conflicts_with = "token"
+    )]
+    pub token_file: Option<PathBuf>,
+}
+
+/// Subcommand-scoped global remote coordinator connection context (propagates to sub-subcommands).
+#[derive(Debug, Default, Clone, Args)]
+pub struct GlobalConnectionArgs {
+    /// Remote coordinator target: http(s)://URL or [connection.<name>] (env: GOOSE_CONNECT)
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "TARGET",
+        help_heading = "Connection"
+    )]
+    pub connect: Option<String>,
+    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        global = true,
+        value_name = "TOKEN",
+        conflicts_with = "token_file",
+        allow_hyphen_values = true
+    )]
+    pub token: Option<String>,
+    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        global = true,
+        value_name = "PATH",
+        conflicts_with = "token"
+    )]
+    pub token_file: Option<PathBuf>,
+}
+
+impl GlobalConnectionArgs {
+    pub(crate) fn to_connection_args(&self) -> ConnectionArgs {
+        ConnectionArgs {
+            connect: self.connect.clone(),
+            token: self.token.clone(),
+            token_file: self.token_file.clone(),
+        }
+    }
+}
+
 pub(crate) const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, ~/.config/goose/goose.toml, --config FILE, GOOSE_* variables and CLI flags. --no-config or GOOSE_NO_CONFIG=1 skips user goose.toml.";
 
 pub(crate) const SQL_AFTER_HELP: &str = "Examples:
-  goose sql                                                   # interactive TUI REPL
-  goose sql data.parquet                                      # preview or explore a data file
-  goose sql \"SELECT r_name FROM sample.tpch.region ORDER BY r_name\"   # run one query and exit
-  goose sql \"SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1\"
-  cat events.jsonl | goose sql \"SELECT * FROM _ WHERE status >= 500\"  # query piped stdin
-  goose sql -f report.sql --param region=EUROPE --format markdown
-  goose sql --perf --perf-out report.html \"CALL sample_query('tpch', 6)\"
-  goose -C prod --token-file maint.tok --write-origin managed:gooseflow \"OPTIMIZE TABLE lake.core.daily_kpi\"
+  goose                                                       # interactive TUI REPL (or read SQL from stdin when piped)
+  goose -c \"SELECT r_name FROM sample.tpch.region ORDER BY r_name\"
+  goose -c \"SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1\"
+  cat events.jsonl | goose -c \"SELECT * FROM _ WHERE latency_ms > 20\"
+  goose -c \"SELECT * FROM 'sales.csv'\" -o sales.parquet
+  goose -f report.sql --param region=EUROPE --format markdown
+  goose --perf --perf-out profile.html -c \"CALL sample_query('tpch', 6)\"
+  goose -C prod --token-file maint.tok --write-origin managed:gooseflow -c \"OPTIMIZE TABLE lake.core.daily_kpi\"
+  goose mcp -w Goosefile.toml                                 # MCP 2025-03-26 stdio server
+  goose ui                                                    # local Web Console on 127.0.0.1
+  goose serve --http 127.0.0.1:8080                           # HTTP coordinator & Web Console
+  goose flock status -C http://127.0.0.1:8080                 # inspect remote distributed Flock
+
+Piped output:
+  On a TTY, stdout defaults to a formatted table with footer. When stdout is piped or redirected
+  without --format, stdout defaults to headerless, borderless TSV (pass --header to add headers).
 
 Configuration (later settings override earlier ones): defaults, ~/.config/goose/goose.toml, --config FILE, GOOSE_* variables and CLI flags. --no-config or GOOSE_NO_CONFIG=1 skips user goose.toml.";
 
@@ -284,7 +468,7 @@ impl From<ShuffleCompressionArg> for goose_exec::ShuffleWireCompression {
     }
 }
 
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Default, PartialEq, Eq, Args)]
 pub struct ExecutionArgs {
     /// Number of morsel execution driver threads (env: GOOSE_THREADS)
     #[arg(help_heading = "Execution & Output", long, value_name = "N")]
@@ -299,7 +483,7 @@ pub struct ExecutionArgs {
     pub scratch_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Default, PartialEq, Eq, Args)]
 pub struct ObjectCacheArgs {
     /// Local object-cache directory, or `auto` for `goose-cache` on mounted cloud instance
     /// storage (NVMe). Defaults to `<scratch-dir>/cache`. Without a scratch directory, `serve`
@@ -329,38 +513,4 @@ pub struct ObjectCacheArgs {
         hide_short_help = true
     )]
     pub cache_memory: Option<ByteSize>,
-}
-
-#[derive(Args, Default)]
-pub struct ConnectionArgs {
-    #[command(flatten)]
-    pub files: ConfigFiles,
-    /// Remote coordinator target: http(s)://URL or [connection.<name>] (env: GOOSE_CONNECT)
-    #[arg(
-        short = 'C',
-        long,
-        global = true,
-        value_name = "TARGET",
-        help_heading = "Connection"
-    )]
-    pub connect: Option<String>,
-    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        global = true,
-        value_name = "TOKEN",
-        conflicts_with = "token_file",
-        allow_hyphen_values = true
-    )]
-    pub token: Option<String>,
-    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        global = true,
-        value_name = "PATH",
-        conflicts_with = "token"
-    )]
-    pub token_file: Option<PathBuf>,
 }

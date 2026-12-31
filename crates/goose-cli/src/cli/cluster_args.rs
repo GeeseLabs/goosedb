@@ -22,9 +22,8 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::cli::ConfigFiles;
-use crate::cli::ConnectionArgs;
 use crate::cli::ExecutionArgs;
+use crate::cli::GlobalConnectionArgs;
 use crate::cli::ObjectCacheArgs;
 use crate::cli::OutputFormat;
 use crate::cli::ShuffleCompressionArg;
@@ -37,7 +36,7 @@ use crate::config::DurationSecs;
 #[derive(Args)]
 pub struct FlockArgs {
     #[command(flatten)]
-    pub remote: ConnectionArgs,
+    pub remote: GlobalConnectionArgs,
     #[command(subcommand)]
     pub command: FlockCommand,
 }
@@ -100,24 +99,13 @@ pub enum FlockCommand {
 #[derive(Args)]
 pub struct JobArgs {
     #[command(flatten)]
-    pub remote: ConnectionArgs,
+    pub remote: GlobalConnectionArgs,
     /// Send the original coordinator ID. A replacement can serve durable job status and results.
     #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
     /// Include full query plans and execution profiles in job output
     #[arg(short = 'v', long, global = true, help_heading = "Output")]
     pub verbose: bool,
-    /// Enable agent mode: emit raw JSON output and structured JSON errors (env: GOOSE_AGENT_MODE)
-    #[arg(
-        long,
-        global = true,
-        conflicts_with = "no_agent",
-        help_heading = "Output"
-    )]
-    pub agent: bool,
-    /// Disable agent mode even when coding-agent environment variables are set
-    #[arg(long, global = true, conflicts_with = "agent", help_heading = "Output")]
-    pub no_agent: bool,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -267,8 +255,6 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub cors_allow_origin: Vec<String>,
-    #[command(flatten)]
-    pub files: ConfigFiles,
     /// Automatically compact fragmented Iceberg tables while the server has zero active queries
     #[arg(hide = true, long)]
     pub auto_compact: bool,
@@ -505,8 +491,6 @@ pub struct WorkerArgs {
     /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,
-    #[command(flatten)]
-    pub files: ConfigFiles,
     /// Optional single local scratch directory (derives `<DIR>/cache` and `<DIR>/spill` when
     /// unset; env: GOOSE_SCRATCH_DIR; omitting it leaves the root filesystem
     /// untouched for `readOnlyRootFilesystem: true`)

@@ -67,7 +67,7 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
         "object-store",
     ])
     .unwrap();
-    let Command::Serve(args) = cli.command else {
+    let Some(Command::Serve(args)) = cli.command else {
         panic!("expected Serve command");
     };
     let host = goose_ir::GlobalContext::isolated().build();
@@ -92,7 +92,7 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
         "auto",
     ])
     .unwrap();
-    let Command::Serve(auto_args) = auto_cli.command else {
+    let Some(Command::Serve(auto_args)) = auto_cli.command else {
         panic!("expected Serve command");
     };
     let auto_resolved =
@@ -112,7 +112,7 @@ fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
         "s3://prod-lake/shuffle-scratch",
     ])
     .unwrap();
-    let Command::Serve(ok_args) = ok_cli.command else {
+    let Some(Command::Serve(ok_args)) = ok_cli.command else {
         panic!("expected Serve command");
     };
     assert!(resolve_serve_config(&host, &ok_args, &ServerConfigFile::default()).is_ok());

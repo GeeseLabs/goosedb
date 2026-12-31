@@ -210,9 +210,52 @@ fn mount_local_target(
     }
     if let Some(file) = &mount.focused_file {
         let source = RelationSource::file(&file.to_string_lossy(), None);
-        crate::cli::bind_file_explore_views(spec, file, &source);
+        bind_file_explore_views(spec, file, &source);
     }
     Ok(())
+}
+
+fn sanitized_file_stem(path: &Path) -> Option<String> {
+    let mut name = path.file_name()?.to_string_lossy().into_owned();
+    for suffix in [".gz", ".zst"] {
+        if let Some(stripped) = name.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            name = stripped.to_owned();
+            break;
+        }
+    }
+    let stem = Path::new(&name).file_stem()?.to_string_lossy();
+    let mut cleaned = String::new();
+    let mut last_sep = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if !last_sep {
+            cleaned.push('_');
+            last_sep = true;
+        }
+    }
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    (normalized != "_").then_some(normalized)
+}
+
+fn bind_file_explore_views(spec: &mut WorkspaceSpec, path: &Path, source_sql: &RelationSource) {
+    let stem = sanitized_file_stem(path);
+    for name in ["_"].into_iter().chain(stem.as_deref()) {
+        if !crate::stdin_sniff::workspace_has_relation(spec, name) {
+            source_sql.all().temp_view(name).bind(spec);
+        }
+    }
 }
 
 async fn bind_loopback_http(
@@ -294,9 +337,10 @@ pub(crate) fn try_open_browser(ctx: &goose_ir::GlobalContext, url: &str) -> Opti
 pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: UiArgs,
+    files: &crate::cli::ConfigFiles,
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    let file = config::layers::Settings::load_in(ctx, &args.files, false)?.file;
+    let file = config::layers::Settings::load_in(ctx, files, false)?.file;
     let resolved = resolve_ui_config(ctx, &args, &file)?;
     let mount = resolve_ui_mount(args.path.clone(), args.catalog.clone())?;
     let workspace_arg = args
@@ -365,11 +409,12 @@ pub(crate) async fn run(
         .map_err(CliError::from_control)?;
 
     let watch_enabled = args.watch;
-    let watch_extra_paths = serve::reload::watch_extra_paths(ctx, &args.files);
+    let watch_extra_paths = serve::reload::watch_extra_paths(ctx, files);
 
     let startup_cfg = resolved.clone();
     let ui_args_shared = Arc::new(args);
     let reload_args = ui_args_shared.clone();
+    let reload_files = files.clone();
     let reload_profile = profile_arg.clone();
     let reload_mount = ResolvedMount {
         root: mount.root.clone(),
@@ -385,8 +430,7 @@ pub(crate) async fn run(
             warehouse: mount.warehouse_location.clone(),
         },
         move |remote| {
-            let file =
-                config::layers::Settings::load_in(&reload_ctx, &reload_args.files, false)?.file;
+            let file = config::layers::Settings::load_in(&reload_ctx, &reload_files, false)?.file;
             let next_cfg = resolve_ui_config(&reload_ctx, &reload_args, &file)?;
             let ws_arg = reload_args
                 .workspace

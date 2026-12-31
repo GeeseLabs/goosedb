@@ -18,8 +18,6 @@ use goose_io::dataset_layout;
 /// Every extension that [`format_name`] recognizes, for shell completion.
 pub use goose_io::dataset_layout::DATA_FILE_EXTENSIONS;
 
-use crate::internal_sql::RelationSource;
-
 /// Names the data format implied by the extension of `location`, ignoring the query/fragment
 /// of a remote URI and a `.gz` or `.zst` suffix on text formats.
 fn extension_format_name(location: &str) -> Option<&'static str> {
@@ -84,9 +82,4 @@ pub(crate) fn reader(location: &str) -> Option<&'static str> {
         "tsv" => "read_tsv",
         _ => "read_jsonl",
     })
-}
-
-/// Reads a remote URI. The engine itself recognizes a dataset directory from its listing.
-pub(crate) fn uri_sql(uri: &str) -> RelationSource {
-    RelationSource::file(uri, reader(uri))
 }

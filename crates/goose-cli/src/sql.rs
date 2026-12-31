@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Top-level `goose sql` execution routing across local, remote, detached, and interactive modes.
+//! Top-level SQL execution routing across local, remote, detached, and interactive modes.
 
 mod connection;
 mod copy_upload;
@@ -23,6 +23,7 @@ use std::io;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::io::Write;
+use std::path::PathBuf;
 
 use goose_control::split_sql_statement_ranges;
 use goose_dataframe::Database;
@@ -46,21 +47,65 @@ pub use self::local::LocalSql;
 #[cfg(feature = "test-utils")]
 pub use self::workbench::is_explain_analyze;
 use self::workbench::run_interactive_repl;
-use self::workbench::run_interactive_repl_with_startup;
-use crate::cli::ExploreTarget;
+use crate::cli::ConfigFiles;
 use crate::cli::InputFormatArg;
+use crate::cli::OutputFormat;
 use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
 use crate::error::CliError;
+use crate::output::QueryOutput;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
 use crate::stdin_sniff;
 use crate::workspace;
 
+enum OutputDestination {
+    Stdout,
+    TextFile { path: PathBuf },
+    BinaryFile { path: PathBuf, format: &'static str },
+}
+
+/// Opens the destination file lazily on first write so failing queries never create or truncate it.
+struct LazyFileWriter {
+    path: PathBuf,
+    writer: Option<io::BufWriter<std::fs::File>>,
+}
+
+impl LazyFileWriter {
+    fn new(path: PathBuf) -> Self {
+        Self { path, writer: None }
+    }
+
+    fn ensure_open(&mut self) -> io::Result<&mut io::BufWriter<std::fs::File>> {
+        if self.writer.is_none() {
+            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::File::create(&self.path)?;
+            self.writer = Some(io::BufWriter::with_capacity(64 * 1024, file));
+        }
+        Ok(self.writer.as_mut().expect("writer initialized"))
+    }
+}
+
+impl Write for LazyFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ensure_open()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: SqlArgs,
+    files: &ConfigFiles,
 ) -> exn::Result<(), CliError> {
     if let Some(ref perf_out) = args.perf_out {
         crate::profile::export::validate_profile_export_path(perf_out)
@@ -81,7 +126,6 @@ pub(crate) async fn run(
     if stdin_inputs > 1
         || (stdin_inputs == 1
             && args.command.is_none()
-            && args.sql.is_none()
             && args
                 .file
                 .as_deref()
@@ -103,15 +147,23 @@ pub(crate) async fn run(
         .unwrap_or_else(|| if sql_from_stdin { "stdin" } else { "SQL" }.into());
     let mut script = match args.file {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
-        None => args.command.or(args.sql),
+        None => args.command,
     };
+    let stdin_is_tty = io::stdin().is_terminal();
+    let stdout_is_tty = io::stdout().is_terminal();
     if (!args.params.is_empty()
         || args.options.common.scratch_dir.is_some()
-        || !args.inputs.is_empty())
+        || !args.inputs.is_empty()
+        || args.output.is_some())
         && script.is_none()
-        && !io::stdin().is_terminal()
+        && !stdin_is_tty
     {
         script = Some(repl::read_script_input(std::path::Path::new("-"), true)?);
+    }
+    if args.output.is_some() && script.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        exn::bail!(CliError::invalid_arg(
+            "-o/--output requires SQL input (-c, -f, or piped stdin)"
+        ));
     }
     if !args.params.is_empty() {
         let sql = script
@@ -120,10 +172,9 @@ pub(crate) async fn run(
             .ok_or_else(|| CliError::invalid_arg("--param requires SQL input"))?;
         script = Some(crate::drilldown::bind(sql, &args.params)?);
     }
-    let stdin_is_tty = io::stdin().is_terminal();
-    let stdout_is_tty = io::stdout().is_terminal();
     let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
-    let settings = config::client::ClientSettings::resolve(ctx, &args.options, interactive, false)?;
+    let settings =
+        config::client::ClientSettings::resolve(ctx, &args.options, files, stdout_is_tty, false)?;
     let target = settings.target(ctx)?;
     if job_options.idempotency_key.is_some() {
         if target.is_none() && !args.detach {
@@ -172,11 +223,9 @@ pub(crate) async fn run(
     if args.detach {
         let sql = match script {
             Some(sql) => sql,
-            None if !io::stdin().is_terminal() => {
-                repl::read_script_input(std::path::Path::new("-"), true)?
-            }
+            None if !stdin_is_tty => repl::read_script_input(std::path::Path::new("-"), true)?,
             None => exn::bail!(CliError::invalid_arg(
-                "--detach requires SQL, a file or piped input"
+                "--detach requires SQL (-c, -f, or piped stdin)"
             )),
         };
         let statements = split_sql_statement_ranges(&sql);
@@ -189,7 +238,7 @@ pub(crate) async fn run(
             let spec = workspace::load_with_profile(
                 ctx,
                 settings.workspace.as_deref(),
-                args.options.profile.as_deref(),
+                args.options.context.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
@@ -206,7 +255,7 @@ pub(crate) async fn run(
             let spec = workspace::load_with_profile(
                 ctx,
                 settings.workspace.as_deref(),
-                args.options.profile.as_deref(),
+                args.options.context.profile.as_deref(),
                 posture.clone(),
             )
             .await?;
@@ -276,7 +325,7 @@ pub(crate) async fn run(
                 "warning: cannot record the job in local history: {e}"
             ))?;
         }
-        if args.options.format == Some(crate::cli::OutputFormat::Json) {
+        if args.options.format == Some(OutputFormat::Json) {
             let mut payload = serde_json::json!({
                 "job_id": reference.id,
                 "coordinator_id": reference.coordinator,
@@ -289,19 +338,17 @@ pub(crate) async fn run(
         }
         return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
+
     let mut mode =
         repl::ReplSettings::new(ctx, settings.format, args.explain, args.perf, interactive);
     mode.render.ascii = settings.ascii;
-    mode.render.headers = !settings.no_header;
-    mode.render.agent_mode = settings.agent_mode;
-    mode.render.agent_table = settings.agent_table;
+    mode.render.headers = settings.headers;
+    mode.render.explicit_format = settings.explicit_format;
     mode.render.json_errors = settings.json_errors;
     mode.render.null_value = settings.null_value.clone();
     mode.render.profile_export = args.perf_out.clone();
     if let Some(max_rows) = settings.max_rows {
         mode.render.max_rows = max_rows;
-    } else if settings.agent_table || settings.agent_mode {
-        mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
     if let Some(dir) = &args.options.common.scratch_dir {
         mode.render.drafts = Some(
@@ -317,37 +364,54 @@ pub(crate) async fn run(
     mode.render.show_types = settings.show_types;
     mode.render.max_col_width = settings.max_col_width;
     mode.render.float_digits = settings.float_digits;
-    let mut dir_piped_sql_prefix: Option<Vec<u8>> = None;
-    if let Some(ExploreTarget::Dir(ref dir)) = args.explore_target
-        && script.is_none()
-        && target.is_none()
-    {
-        let explicit_format = args.options.format;
-        let stdin_empty = if stdin_is_tty {
-            true
-        } else if stdout_is_tty && explicit_format.is_none() {
-            // Keep interactive TTY preview responsive when a parent process leaves an idle
-            // `stdin=PIPE` open without writing.
-            !stdin_has_queued_input(ctx)
-        } else {
-            // Non-TTY stdout or explicit `--format` expects deterministic piped SQL or EOF:
-            // block for the first byte instead of timing out slow upstream pipelines.
-            match read_first_stdin_byte()? {
-                Some(byte) => {
-                    dir_piped_sql_prefix = Some(vec![byte]);
-                    false
+
+    let output_dest = match args.output {
+        None => OutputDestination::Stdout,
+        Some(dest) => {
+            let bin_fmt = crate::dataset::output_format_name(&dest.to_string_lossy());
+            if args.options.format.is_none()
+                && let Some(fmt @ ("goose" | "parquet")) = bin_fmt
+            {
+                OutputDestination::BinaryFile {
+                    path: dest,
+                    format: fmt,
                 }
-                None => true,
+            } else {
+                let fmt = args
+                    .options
+                    .format
+                    .or_else(|| crate::output::format_from_output_path(&dest))
+                    .unwrap_or(settings.format);
+                mode.render.format = fmt;
+                mode.render.terminal = false;
+                mode.render.explicit_format = true;
+                mode.render.headers = !args.options.no_header;
+                OutputDestination::TextFile { path: dest }
             }
-        };
-        if stdin_empty && (!stdout_is_tty || !stdin_is_tty) {
-            let scan = crate::local_scan::scan_local_data_files(dir);
-            if !scan.files.is_empty() || stdin_is_tty {
-                return crate::cli::render_dir_inventory(&scan, &mode);
+        }
+    };
+
+    let mut piped_sql_prefix: Option<Vec<u8>> = None;
+    if script.is_none() && !stdin_is_tty {
+        match read_first_stdin_byte()? {
+            Some(byte) => piped_sql_prefix = Some(vec![byte]),
+            None => {
+                let bare_invocation = target.is_none()
+                    && args.options.context.catalog.is_none()
+                    && args.options.context.workspace.is_none()
+                    && args.options.remote.connect.is_none()
+                    && args.options.format.is_none()
+                    && args.input_format.is_none()
+                    && args.inputs.is_empty();
+                if bare_invocation {
+                    use clap::CommandFactory as _;
+                    let usage = crate::cli::Cli::command().render_usage();
+                    crate::output::stderr_line(format_args!(
+                        "{usage}\nRun 'goose --help' for commands, or run 'goose' in an interactive terminal for the SQL REPL."
+                    ))?;
+                }
+                return Ok(());
             }
-            exn::bail!(CliError::invalid_arg(
-                "A catalog directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
-            ));
         }
     }
 
@@ -377,7 +441,7 @@ pub(crate) async fn run(
             let spec = workspace::load_with_profile(
                 ctx,
                 settings.workspace.as_deref(),
-                args.options.profile.as_deref(),
+                args.options.context.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
@@ -401,33 +465,85 @@ pub(crate) async fn run(
                 // pre-creation rejection). Unknown transport/timeout errors leave the staged
                 // upload intact until TTL expiry so in-flight or retried jobs can read it.
                 safe_to_release = false;
-                let mut out = io::BufWriter::new(io::stdout());
-                for (stmt_index, range) in statements.into_iter().enumerate() {
-                    let stmt_sql = &sql[range.clone()];
-                    let idempotency_key =
-                        upload_commit_idempotency_key(stmt_sql, &parsed_inputs, stmt_index);
-                    let mut confirmed_terminal = false;
-                    let elapsed = match remote
-                        .query_timed_with_inputs_tracked(
-                            stmt_sql,
-                            &parsed_inputs,
-                            coordinator_id.as_deref(),
-                            idempotency_key.as_deref(),
-                            &mode,
-                            &mut out,
-                            Some(&mut interrupt),
-                            &mut confirmed_terminal,
-                        )
-                        .await
-                    {
-                        Ok(elapsed) => elapsed,
-                        Err(e) => {
-                            safe_to_release = confirmed_terminal;
-                            return Err(CliError::at_source(e, sql, range.clone(), &source_name));
+                match output_dest {
+                    OutputDestination::BinaryFile { path, format } => {
+                        let mut last_output: Option<QueryOutput> = None;
+                        for (stmt_index, range) in statements.into_iter().enumerate() {
+                            let stmt_sql = &sql[range.clone()];
+                            let idempotency_key =
+                                upload_commit_idempotency_key(stmt_sql, &parsed_inputs, stmt_index);
+                            let mut confirmed_terminal = false;
+                            let output = match remote
+                                .query_output_with_inputs_tracked(
+                                    stmt_sql,
+                                    &parsed_inputs,
+                                    coordinator_id.as_deref(),
+                                    idempotency_key.as_deref(),
+                                    mode.editor.color,
+                                    Some(&mut interrupt),
+                                    &mut confirmed_terminal,
+                                )
+                                .await
+                            {
+                                Ok(output) => output,
+                                Err(e) => {
+                                    safe_to_release = confirmed_terminal;
+                                    return Err(CliError::at_source(
+                                        e,
+                                        sql,
+                                        range.clone(),
+                                        &source_name,
+                                    ));
+                                }
+                            };
+                            mode.report_time(Some(output.wall_ms))?;
+                            last_output = Some(output);
                         }
-                    };
-                    out.flush().map_err(CliError::from_output)?;
-                    mode.report_time(elapsed)?;
+                        if let Some(output) = last_output {
+                            crate::output::write_binary_output(&output, &path, format)?;
+                        }
+                    }
+                    OutputDestination::Stdout | OutputDestination::TextFile { .. } => {
+                        let mut out: Box<dyn Write> = match output_dest {
+                            OutputDestination::TextFile { path } => {
+                                Box::new(LazyFileWriter::new(path))
+                            }
+                            OutputDestination::Stdout => Box::new(io::BufWriter::new(io::stdout())),
+                            OutputDestination::BinaryFile { .. } => unreachable!(),
+                        };
+                        for (stmt_index, range) in statements.into_iter().enumerate() {
+                            let stmt_sql = &sql[range.clone()];
+                            let idempotency_key =
+                                upload_commit_idempotency_key(stmt_sql, &parsed_inputs, stmt_index);
+                            let mut confirmed_terminal = false;
+                            let elapsed = match remote
+                                .query_timed_with_inputs_tracked(
+                                    stmt_sql,
+                                    &parsed_inputs,
+                                    coordinator_id.as_deref(),
+                                    idempotency_key.as_deref(),
+                                    &mode,
+                                    &mut *out,
+                                    Some(&mut interrupt),
+                                    &mut confirmed_terminal,
+                                )
+                                .await
+                            {
+                                Ok(elapsed) => elapsed,
+                                Err(e) => {
+                                    safe_to_release = confirmed_terminal;
+                                    return Err(CliError::at_source(
+                                        e,
+                                        sql,
+                                        range.clone(),
+                                        &source_name,
+                                    ));
+                                }
+                            };
+                            out.flush().map_err(CliError::from_output)?;
+                            mode.report_time(elapsed)?;
+                        }
+                    }
                 }
                 safe_to_release = true;
                 Ok(())
@@ -439,6 +555,7 @@ pub(crate) async fn run(
             return result;
         }
         if let Some(sql) = script.as_deref()
+            && matches!(output_dest, OutputDestination::Stdout)
             && is_explain_placement_only(sql)
         {
             let placement = serde_json::json!({
@@ -450,7 +567,7 @@ pub(crate) async fn run(
         let spec = workspace::load_with_profile(
             ctx,
             settings.workspace.as_deref(),
-            args.options.profile.as_deref(),
+            args.options.context.profile.as_deref(),
             WorkspacePosture::RemoteUntrusted,
         )
         .await?;
@@ -461,9 +578,11 @@ pub(crate) async fn run(
         return run_remote_sql(
             remote,
             script.as_deref(),
+            piped_sql_prefix,
             &source_name,
             settings.connection_label,
             mode,
+            output_dest,
         )
         .await;
     }
@@ -478,12 +597,11 @@ pub(crate) async fn run(
     let mut spec = workspace::load_with_profile(
         ctx,
         settings.workspace.as_deref(),
-        args.options.profile.as_deref(),
+        args.options.context.profile.as_deref(),
         posture.clone(),
     )
     .await?;
     let job_cache = crate::job_ref::ResultCache::new(ctx, &settings.cache);
-    let files = &args.options.remote.files;
     let mut staged = Vec::new();
     for input in parsed_inputs.local_sources_mut() {
         if input == "-" {
@@ -512,53 +630,9 @@ pub(crate) async fn run(
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
     let mut empty_stdin_bytes: Option<usize> = None;
-    let mut piped_sql_prefix: Option<Vec<u8>> = dir_piped_sql_prefix;
-    let mut stdin_hint: Option<String> = None;
-    let mut warehouse = settings.catalog;
-    let mut tui_startup = crate::tui::TuiStartupMode::Prompt;
+    let warehouse = settings.catalog;
 
-    if let Some(ref path) = args.shorthand_file {
-        warehouse = None;
-        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
-        let source_sql = crate::cli::file_source_sql(&abs);
-        crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
-    }
-
-    if let Some(ExploreTarget::File(ref path)) = args.explore_target
-        && script.is_none()
-    {
-        if !path.exists() {
-            exn::bail!(CliError::invalid_arg(format!(
-                "File not found: '{}'",
-                path.display()
-            )));
-        }
-        warehouse = None;
-        let abs = ctx.absolute_path(path).unwrap_or_else(|_| path.clone());
-        let source_sql = crate::cli::file_source_sql(&abs);
-        crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
-        let run_preview = !stdin_is_tty || !stdout_is_tty;
-        if run_preview {
-            let preview_limit =
-                crate::cli::preview_row_limit(settings.max_rows, settings.agent_mode);
-            script = Some(match preview_limit {
-                Some(n) => format!("FROM {source_sql} LIMIT {n}"),
-                None => format!("FROM {source_sql}"),
-            });
-        } else {
-            let preview_sql = match settings.max_rows {
-                Some(0) => format!("FROM {source_sql}"),
-                Some(n) => format!("FROM {source_sql} LIMIT {n}"),
-                None => format!("FROM {source_sql} LIMIT 100"),
-            };
-            tui_startup = crate::tui::TuiStartupMode::ExploreFile {
-                path: abs,
-                preview_sql,
-            };
-        }
-    } else if matches!(args.explore_target, Some(ExploreTarget::Dir(_))) && script.is_none() {
-        tui_startup = crate::tui::TuiStartupMode::ExploreDir;
-    } else if let Some(ref sql_text) = script {
+    if let Some(ref sql_text) = script {
         if args.input_format == Some(InputFormatArg::Sql) {
             exn::bail!(CliError::invalid_arg(
                 "--input-format sql cannot be combined with a SQL query argument"
@@ -590,50 +664,6 @@ pub(crate) async fn run(
                 }
             }
         }
-    } else if !stdin_is_tty && args.explore_target.is_none() && stdin_inputs == 0 {
-        match stdin_sniff::sniff_bare_stdin(args.input_format, settings.memory_limit)? {
-            stdin_sniff::BareStdinOutcome::Sql { prefix } => {
-                if args.bare_invocation && prefix.is_empty() && args.input_format.is_none() {
-                    use clap::CommandFactory as _;
-                    let usage = crate::cli::Cli::command().render_usage();
-                    crate::output::stderr_line(format_args!(
-                        "{usage}\nRun 'goose --help' for commands, or run 'goose' in an interactive terminal for the SQL REPL."
-                    ))?;
-                    return Ok(());
-                }
-                piped_sql_prefix = Some(prefix);
-            }
-            stdin_sniff::BareStdinOutcome::Data(staged) => {
-                if posture != WorkspacePosture::TrustedHost {
-                    exn::bail!(CliError::new(
-                        goose_ir::ErrorCode::AccessDenied,
-                        "Untrusted workspaces cannot use stdin",
-                    ));
-                }
-                stdin_sniff::bind_stdin_views(&mut spec, &staged.source_sql);
-                let preview_limit =
-                    crate::cli::preview_row_limit(settings.max_rows, settings.agent_mode);
-                let preview_sql = match preview_limit {
-                    Some(n) => format!("FROM {} LIMIT {n}", staged.source_sql),
-                    None => format!("FROM {}", staged.source_sql),
-                };
-                if args.options.format.is_none()
-                    && ctx.non_empty_env("GOOSE_FORMAT").is_none()
-                    && !settings.agent_mode
-                    && stdout_is_tty
-                {
-                    mode.render.format = crate::cli::OutputFormat::Table;
-                }
-                if !mode.render.agent_mode {
-                    stdin_hint = Some(format!(
-                        "hint: sniffed {} from stdin as \"_\"; query with: ... | goose \"FROM _ WHERE ...\"",
-                        staged.format.label()
-                    ));
-                }
-                script = Some(preview_sql);
-                _staged_stdin = Some(staged);
-            }
-        }
     }
 
     run_local_sql(LocalSqlConfig {
@@ -645,7 +675,6 @@ pub(crate) async fn run(
         sql_from_stdin,
         empty_stdin_bytes,
         piped_sql_prefix,
-        stdin_hint,
         source_name,
         scratch: settings.scratch,
         threads: settings.threads,
@@ -655,7 +684,7 @@ pub(crate) async fn run(
         max_scan_bytes: settings.max_scan_bytes,
         write_origin: args.write_origin,
         mode,
-        tui_startup,
+        output_dest,
     })
     .await
 }
@@ -711,24 +740,92 @@ where
     })
 }
 
-pub(crate) async fn run_remote_sql(
+async fn run_remote_sql(
     mut remote: client::Remote,
     script: Option<&str>,
+    piped_sql_prefix: Option<Vec<u8>>,
     source_name: &str,
     connection_label: String,
     mode: repl::ReplSettings,
+    output_dest: OutputDestination,
 ) -> exn::Result<(), CliError> {
     if let Some(script) = script {
-        for range in split_sql_statement_ranges(script) {
-            remote
-                .query(&script[range.clone()], &mode)
-                .await
-                .map_err(|e| CliError::at_source(e, script, range, source_name))?;
+        match output_dest {
+            OutputDestination::Stdout => {
+                for range in split_sql_statement_ranges(script) {
+                    remote
+                        .query(&script[range.clone()], &mode)
+                        .await
+                        .map_err(|e| CliError::at_source(e, script, range, source_name))?;
+                }
+                return Ok(());
+            }
+            OutputDestination::TextFile { path } => {
+                let mut interrupt = repl::Interrupt::new()?;
+                let mut out = LazyFileWriter::new(path);
+                for range in split_sql_statement_ranges(script) {
+                    let elapsed = remote
+                        .query_timed(
+                            &script[range.clone()],
+                            &mode,
+                            &mut out,
+                            Some(&mut interrupt),
+                        )
+                        .await
+                        .map_err(|e| CliError::at_source(e, script, range, source_name))?;
+                    out.flush().map_err(repl::output_error)?;
+                    mode.report_time(elapsed)?;
+                }
+                return Ok(());
+            }
+            OutputDestination::BinaryFile { path, format } => {
+                let mut interrupt = repl::Interrupt::new()?;
+                let mut last_output: Option<QueryOutput> = None;
+                for range in split_sql_statement_ranges(script) {
+                    let output = remote
+                        .query_output_timed(
+                            &script[range.clone()],
+                            mode.editor.color,
+                            Some(&mut interrupt),
+                        )
+                        .await
+                        .map_err(|e| CliError::at_source(e, script, range, source_name))?;
+                    if let Some(output) = output {
+                        mode.report_time(Some(output.wall_ms))?;
+                        last_output = Some(output);
+                    }
+                }
+                let output = last_output.ok_or_else(|| {
+                    CliError::invalid_arg("-o/--output requires a SQL query that produces a result")
+                })?;
+                return crate::output::write_binary_output(&output, &path, format);
+            }
         }
-        return Ok(());
     }
     let ctx = std::sync::Arc::clone(&remote.ctx);
     spawn_blocking_in_context(&ctx, move || {
+        if let Some(prefix) = piped_sql_prefix {
+            let connection = std::cell::RefCell::new(Connection::remote(remote));
+            let mut interrupt = repl::Interrupt::new()?;
+            let reader = io::BufReader::new(io::Cursor::new(prefix).chain(io::stdin().lock()));
+            return repl::run_with_ai_context(
+                reader,
+                io::stdout(),
+                mode,
+                || {
+                    let conn = connection.borrow();
+                    (
+                        crate::tui::ai::active_catalog_from_label(&conn.label()),
+                        conn.catalog(),
+                    )
+                },
+                |text, mode, out| {
+                    connection
+                        .borrow_mut()
+                        .execute(text, mode, out, &mut interrupt)
+                },
+            );
+        }
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
     .await
@@ -744,9 +841,8 @@ struct LocalSqlConfig {
     sql_from_stdin: bool,
     empty_stdin_bytes: Option<usize>,
     piped_sql_prefix: Option<Vec<u8>>,
-    stdin_hint: Option<String>,
     source_name: String,
-    scratch: Option<std::path::PathBuf>,
+    scratch: Option<PathBuf>,
     threads: usize,
     memory_limit: Option<usize>,
     cache: goose_io::CacheSettings,
@@ -754,7 +850,7 @@ struct LocalSqlConfig {
     max_scan_bytes: Option<u64>,
     write_origin: Option<crate::cli::WriteOriginArg>,
     mode: repl::ReplSettings,
-    tui_startup: crate::tui::TuiStartupMode,
+    output_dest: OutputDestination,
 }
 
 async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
@@ -796,11 +892,23 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
         if let Some(script) = cfg.script {
             let stdout = io::stdout();
+            let stdout_is_terminal = stdout.is_terminal();
+            let binary_dest = match &cfg.output_dest {
+                OutputDestination::BinaryFile { path, format } => Some((path.clone(), *format)),
+                _ => None,
+            };
             let mut options = crate::output::RenderOptions {
-                terminal: stdout.is_terminal(),
+                terminal: matches!(cfg.output_dest, OutputDestination::Stdout)
+                    && stdout_is_terminal,
                 ..cfg.mode.render.clone()
             };
-            let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+            let mut out: Box<dyn Write> = match cfg.output_dest {
+                OutputDestination::Stdout => {
+                    Box::new(io::BufWriter::with_capacity(64 * 1024, stdout.lock()))
+                }
+                OutputDestination::TextFile { path } => Box::new(LazyFileWriter::new(path)),
+                OutputDestination::BinaryFile { .. } => Box::new(io::sink()),
+            };
             let mut interrupt = repl::Interrupt::new()?;
             let statements = split_sql_statement_ranges(&script);
             let env_capture = crate::profile::capture_path(&global);
@@ -814,15 +922,35 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             } else {
                 None
             };
+            let mut last_binary_output: Option<QueryOutput> = None;
             for range in statements {
                 let sql = &script[range.clone()];
-                if local.edit_workspace(sql, &mut out)? {
+                if local.edit_workspace(sql, &mut *out)? {
                     continue;
                 }
                 if let Some((mut remote, remote_sql)) = local
                     .remote(sql)
                     .map_err(|e| CliError::at_source(e, &script, range.clone(), &cfg.source_name))?
                 {
+                    if binary_dest.is_some() {
+                        let output = tokio::runtime::Handle::current()
+                            .block_on(remote.query_output_timed(
+                                &remote_sql,
+                                cfg.mode.editor.color,
+                                Some(&mut interrupt),
+                            ))
+                            .map_err(|e| {
+                                let enriched =
+                                    CliError::enrich_empty_stdin(e, cfg.empty_stdin_bytes);
+                                CliError::at_source(enriched, &script, range, &cfg.source_name)
+                            })?;
+                        local.invalidate_catalog();
+                        if let Some(output) = output {
+                            cfg.mode.report_time(Some(output.wall_ms))?;
+                            last_binary_output = Some(output);
+                        }
+                        continue;
+                    }
                     let mut remote_mode = cfg.mode.clone();
                     if let Some(ref dest) = inline_perf_out {
                         remote_mode.render.profile_export = Some(dest.clone());
@@ -831,7 +959,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                         .block_on(remote.query_timed(
                             &remote_sql,
                             &remote_mode,
-                            &mut out,
+                            &mut *out,
                             Some(&mut interrupt),
                         ))
                         .map_err(|e| {
@@ -903,25 +1031,32 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                         crate::profile::export::operator_report(dest, &result, sql, options.no_sql)
                             .map_err(repl::output_error)?;
                     }
-                    if !options.agent_mode {
-                        crate::output::stderr_line(format_args!(
-                            "Exported profile report: {}",
-                            dest.display()
-                        ))?;
-                    }
+                    crate::output::stderr_line(format_args!(
+                        "Exported profile report: {}",
+                        dest.display()
+                    ))?;
                 }
-                options
-                    .render_and_export(
-                        &result,
-                        sql,
-                        cfg.mode.profile,
-                        Some((&mut out, cfg.mode.explain)),
-                    )
-                    .map_err(repl::output_error)?;
-                cfg.mode.report_time(Some(result.wall_ms))?;
+                let wall_ms = result.wall_ms;
+                if binary_dest.is_some() {
+                    last_binary_output = Some(result);
+                } else {
+                    options
+                        .render_and_export(
+                            &result,
+                            sql,
+                            cfg.mode.profile,
+                            Some((&mut *out, cfg.mode.explain)),
+                        )
+                        .map_err(repl::output_error)?;
+                    out.flush().map_err(repl::output_error)?;
+                }
+                cfg.mode.report_time(Some(wall_ms))?;
             }
-            if let Some(hint) = cfg.stdin_hint {
-                crate::output::stderr_line(format_args!("{hint}"))?;
+            if let Some((path, format)) = binary_dest {
+                let output = last_binary_output.ok_or_else(|| {
+                    CliError::invalid_arg("-o/--output requires a SQL query that produces a result")
+                })?;
+                crate::output::write_binary_output(&output, &path, format)?;
             }
             Ok(())
         } else if let Some(prefix) = cfg.piped_sql_prefix {
@@ -947,11 +1082,10 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 },
             )
         } else {
-            run_interactive_repl_with_startup(
+            run_interactive_repl(
                 Connection::local(local, cfg.warehouse.as_deref()),
                 "local",
                 cfg.mode,
-                cfg.tui_startup,
             )
         }
     })
@@ -971,9 +1105,7 @@ pub(crate) fn local_workspace_posture(
     Ok(WorkspacePosture::UntrustedProject { root })
 }
 
-/// Blocks until non-TTY `stdin` yields its first byte or reaches EOF for a positional directory
-/// target (`goose <directory>`) when deterministic piped execution is requested (`!stdout_is_tty`
-/// or explicit `--format`).
+/// Blocks until non-TTY `stdin` yields its first byte or reaches EOF.
 fn read_first_stdin_byte() -> exn::Result<Option<u8>, CliError> {
     let stdin = io::stdin();
     let mut handle = stdin.lock();
@@ -990,119 +1122,5 @@ fn read_first_stdin_byte() -> exn::Result<Option<u8>, CliError> {
                 return Err(CliError::transport(format!("Could not read stdin: {err}")).into());
             }
         }
-    }
-}
-
-/// Checks without consuming bytes whether non-TTY `stdin` supplies piped SQL for a positional
-/// directory target (`goose <directory>`) when `stdout` is a TTY with no explicit `--format`.
-///
-/// Regular files (`< script.sql`), `/dev/null`, and closed empty pipes (`POLLHUP`) resolve in
-/// `0 ms`. Non-regular open pipes wait up to a short `50 ms` budget so concurrent pipeline writers
-/// (`cat script.sql | goose ./warehouse`) do not race startup under CPU load, while open idle
-/// subprocess pipes (`stdin=PIPE`) finish promptly without hanging.
-fn stdin_has_queued_input(ctx: &goose_ir::GlobalContext) -> bool {
-    const PIPE_PROBE_BUDGET_NS: u64 = 50_000_000;
-
-    #[cfg(unix)]
-    {
-        // SAFETY: `st` is zero-initialized before `fstat` writes descriptor metadata for fd 0.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `STDIN_FILENO` is a valid file descriptor index; errors return `-1`.
-        if unsafe { libc::fstat(libc::STDIN_FILENO, &mut st) } == 0
-            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        {
-            return st.st_size > 0;
-        }
-        let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
-        let ready = loop {
-            let remaining_ns = deadline_ns.saturating_sub(ctx.monotonic_ns());
-            let timeout_ms =
-                (remaining_ns.saturating_add(999_999) / 1_000_000).min(50) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to one initialized `pollfd` and `timeout_ms` is bounded to `<=
-            // 50`.
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc >= 0 {
-                break rc;
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted || remaining_ns == 0
-            {
-                break 0;
-            }
-        };
-        if ready <= 0 {
-            return false;
-        }
-        let mut avail: libc::c_int = 0;
-        // SAFETY: `FIONREAD` writes one `c_int` byte count into `avail` without consuming input.
-        unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut avail) == 0 && avail > 0 }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle as _;
-
-        const FILE_TYPE_DISK: u32 = 0x0001;
-        const FILE_TYPE_PIPE: u32 = 0x0003;
-        unsafe extern "system" {
-            fn GetFileType(hFile: *mut core::ffi::c_void) -> u32;
-            fn GetFileSizeEx(hFile: *mut core::ffi::c_void, lpFileSize: *mut i64) -> i32;
-            fn PeekNamedPipe(
-                hNamedPipe: *mut core::ffi::c_void,
-                lpBuffer: *mut core::ffi::c_void,
-                nBufferSize: u32,
-                lpBytesRead: *mut u32,
-                lpTotalBytesAvail: *mut u32,
-                lpBytesLeftThisMessage: *mut u32,
-            ) -> i32;
-            fn Sleep(dwMilliseconds: u32);
-        }
-
-        let handle = io::stdin().as_raw_handle();
-        // SAFETY: `handle` is the process stdin handle queried with read-only Win32 metadata calls.
-        match unsafe { GetFileType(handle) } {
-            FILE_TYPE_DISK => {
-                let mut size: i64 = 0;
-                // SAFETY: `size` points to a valid `i64` out-parameter.
-                unsafe { GetFileSizeEx(handle, &mut size) != 0 && size > 0 }
-            }
-            FILE_TYPE_PIPE => {
-                let deadline_ns = ctx.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
-                loop {
-                    let mut avail: u32 = 0;
-                    // SAFETY: null buffer with size 0 queries `avail` without reading or blocking.
-                    let ok = unsafe {
-                        PeekNamedPipe(
-                            handle,
-                            core::ptr::null_mut(),
-                            0,
-                            core::ptr::null_mut(),
-                            &mut avail,
-                            core::ptr::null_mut(),
-                        )
-                    };
-                    if ok == 0 {
-                        return false;
-                    }
-                    if avail > 0 {
-                        return true;
-                    }
-                    if ctx.monotonic_ns() >= deadline_ns {
-                        return false;
-                    }
-                    // SAFETY: sleeps the calling thread for 1 ms within the 50 ms startup budget.
-                    unsafe { Sleep(1) };
-                }
-            }
-            _ => false,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (ctx, PIPE_PROBE_BUDGET_NS);
-        false
     }
 }

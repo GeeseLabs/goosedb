@@ -31,7 +31,6 @@ use std::process::Command;
 use std::process::Stdio;
 
 use serde_json::Value;
-use serde_json::json;
 
 use crate::common::CliFixture;
 use crate::common::clear_agent_env;
@@ -115,82 +114,44 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         String::from_utf8_lossy(&gen_pq.stderr)
     );
 
-    // 2. Closed empty pipe (EOF) on non-TTY / explicit `--format` `goose ./lake_dir`, `goose sql
-    //    ./lake_dir`, and internal-only CAS dir resolves cleanly, while file preview (`goose
-    //    ./lake_dir/sales.parquet`) never reads or blocks on an open unclosed stdin pipe. Open-pipe
-    //    stdin with TTY stdout on directory targets is covered in the PTY test below.
-    for dir_args in [
-        &["./lake_dir", "--format", "jsonl"][..],
-        &["sql", "./lake_dir", "--format", "jsonl"][..],
-    ] {
-        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
-        drop(stdin_write);
-        let out = goose(root)
-            .args(dir_args)
-            .stdin(Stdio::from(stdin_read))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{dir_args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let rows: Vec<Value> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            [
-                "_catalog_user.csv",
-                "nested/mart/events.csv",
-                "sales.parquet"
-            ],
-            "internal _catalog and _gooseflow directories must be skipped: {rows:?}"
-        );
-    }
-
-    let (file_stdin_read, _keep_file_write_open) = std::io::pipe().unwrap();
-    let file_out = goose(root)
-        .args(["./lake_dir/sales.parquet", "--format", "jsonl"])
-        .stdin(Stdio::from(file_stdin_read))
+    // 2. Bare directory/file positionals are rejected with explicit `-d`/`-c` hints, while TUI
+    //    local file scanning still skips internal `_catalog` and `_gooseflow` directories.
+    let dir_pos = goose(root).arg("./lake_dir").output().unwrap();
+    assert!(!dir_pos.status.success());
+    assert!(
+        String::from_utf8_lossy(&dir_pos.stderr).contains("goose -d \"./lake_dir\" -c"),
+        "{}",
+        String::from_utf8_lossy(&dir_pos.stderr)
+    );
+    let file_pos = goose(root)
+        .arg("./lake_dir/sales.parquet")
         .output()
         .unwrap();
+    assert!(!file_pos.status.success());
     assert!(
-        file_out.status.success(),
+        String::from_utf8_lossy(&file_pos.stderr)
+            .contains("goose -c \"SELECT * FROM './lake_dir/sales.parquet'\""),
         "{}",
-        String::from_utf8_lossy(&file_out.stderr)
+        String::from_utf8_lossy(&file_pos.stderr)
     );
-    let file_rows: Vec<Value> = String::from_utf8(file_out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(file_rows.len(), 5);
-    assert_eq!(file_rows[0], json!({"id": 1, "label": "row_1"}));
+    let (scanned, _) =
+        goose_cli::test_utils::tui::WorkbenchApp::scan_local_data_files_for_test(&lake);
+    let names: Vec<&str> = scanned.iter().map(|(rel, _)| rel.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "_catalog_user.csv",
+            "nested/mart/events.csv",
+            "sales.parquet"
+        ],
+        "internal _catalog and _gooseflow directories must be skipped: {scanned:?}"
+    );
 
-    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and reports the
-    // missing-SQL diagnostic on empty EOF stdin.
     let cas_only = root.join("cas_only");
     fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
     fs::create_dir_all(cas_only.join("_gooseflow")).unwrap();
     fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
     fs::write(cas_only.join("_gooseflow/run.json"), "{}").unwrap();
-    let (cas_stdin_read, cas_stdin_write) = std::io::pipe().unwrap();
-    drop(cas_stdin_write);
-    let cas_out = goose(root)
-        .args(["./cas_only"])
-        .stdin(Stdio::from(cas_stdin_read))
-        .output()
-        .unwrap();
-    assert!(!cas_out.status.success());
-    let cas_err = String::from_utf8(cas_out.stderr).unwrap();
-    assert!(
-        cas_err.starts_with("error [invalid_request]: A catalog directory needs SQL input."),
-        "{cas_err}"
-    );
 
     // TUI startup `ExploreDir` also skips `_catalog` and `_gooseflow`.
     {
@@ -225,6 +186,7 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         .args([
             "--perf-out",
             multi_svg_path.to_str().unwrap(),
+            "-c",
             "CREATE TEMP TABLE svg_t AS SELECT 1 AS id, '<a&b>' AS tag; SELECT id, tag FROM svg_t WHERE tag <> '\"q\"'",
         ])
         .output()
@@ -248,7 +210,12 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
 
     let trivial_svg_path = root.join("trivial.svg");
     let trivial_out = goose(root)
-        .args(["--perf-out", trivial_svg_path.to_str().unwrap(), "SELECT 1"])
+        .args([
+            "--perf-out",
+            trivial_svg_path.to_str().unwrap(),
+            "-c",
+            "SELECT 1",
+        ])
         .output()
         .unwrap();
     assert!(trivial_out.status.success());
@@ -262,7 +229,7 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         repl_svg_path.display(),
         repl_nosql_path.display()
     );
-    let _ = pipe(goose(root), &["sql"], &repl_input);
+    let _ = pipe(goose(root), &[], &repl_input);
     let (_, repl_svg) = assert_valid_nonzero_svg(&repl_svg_path);
     assert!(repl_svg.contains("Operator wall time"), "{repl_svg}");
     assert!(repl_svg.contains("i &lt; 5"), "{repl_svg}");
@@ -286,6 +253,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
             &endpoint1,
             "--perf-out",
             remote_svg_path.to_str().unwrap(),
+            "-c",
             "SELECT COUNT(*) AS n FROM generate_series(1, 20) t(i) WHERE 'a&b<c>\"d''' <> ''",
         ])
         .output()
@@ -312,6 +280,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
             "--detach",
             "--tag",
             "my_etl",
+            "-c",
             "SELECT 314 AS val",
         ])
         .output()
@@ -379,6 +348,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
             "--no-workspace",
             "--format",
             "jsonl",
+            "-c",
             "SELECT val + 1 AS next_val FROM job('@my_etl')",
         ])
         .output()
@@ -396,7 +366,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
     // Explicit `-C <endpoint2>` override on `goose job show @my_etl` targets `endpoint2` (where
     // `job_id` does not exist -> 404), proving `-C` overrides the recorded ad-hoc endpoint.
     let override_out = goose(root)
-        .args(["-C", &endpoint2, "job", "show", "@my_etl"])
+        .args(["job", "show", "@my_etl", "-C", &endpoint2])
         .output()
         .unwrap();
     assert!(
@@ -412,6 +382,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
             "--detach",
             "--tag",
             "to_cancel",
+            "-c",
             "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
         ])
         .output()
@@ -449,7 +420,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
         ),
         ep = endpoint1
     );
-    let repl_out = pipe(goose(root), &["sql", "--format", "jsonl"], &repl_script);
+    let repl_out = pipe(goose(root), &["--format", "jsonl"], &repl_script);
     assert!(
         repl_out.contains("local:memory/default"),
         "bare .connect / \\c must print active local target:\n{repl_out}"
@@ -489,7 +460,7 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
         "GOOSE_AI_CMD",
         format!("touch '{}' && echo 'SELECT 1'", marker.display()),
     );
-    let ai_bare_q = pipe(ai_cmd, &["sql"], "?\n\\q\n");
+    let ai_bare_q = pipe(ai_cmd, &[], "?\n\\q\n");
     assert!(
         ai_bare_q.contains("Usage: ? <question>") && ai_bare_q.contains("GOOSE_AI_CMD"),
         "{ai_bare_q}"
@@ -507,12 +478,12 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
     fs::write(&bad_ws, "[catalogs.bad]\ntype = 'not_a_catalog_type'\n").unwrap();
 
     for non_sql_args in [
-        vec!["--idempotency-key", "", "SELECT 1"],
-        vec!["--perf-out", "bad.txt", "SELECT 1"],
-        vec!["-C", "no_such_named_conn", "SELECT 1"],
-        vec!["--threads", "2", "-C", &endpoint1, "SELECT 1"],
-        vec!["--config", bad_cfg.to_str().unwrap(), "SELECT 1"],
-        vec!["-w", bad_ws.to_str().unwrap(), "SELECT 1"],
+        vec!["--idempotency-key", "", "-c", "SELECT 1"],
+        vec!["--perf-out", "bad.txt", "-c", "SELECT 1"],
+        vec!["-C", "no_such_named_conn", "-c", "SELECT 1"],
+        vec!["--threads", "2", "-C", &endpoint1, "-c", "SELECT 1"],
+        vec!["--config", bad_cfg.to_str().unwrap(), "-c", "SELECT 1"],
+        vec!["-w", bad_ws.to_str().unwrap(), "-c", "SELECT 1"],
     ] {
         let human = goose(root).args(&non_sql_args).output().unwrap();
         assert!(!human.status.success(), "{non_sql_args:?}");
@@ -522,16 +493,16 @@ fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
             "{non_sql_args:?} expected invalid_request, got:\n{stderr}"
         );
 
-        let agent = goose(root)
-            .arg("--agent")
+        let json_mode = goose(root)
+            .args(["--format", "json"])
             .args(&non_sql_args)
             .output()
             .unwrap();
-        assert!(!agent.status.success(), "{non_sql_args:?}");
-        let env_json: Value = serde_json::from_slice(&agent.stderr).unwrap_or_else(|e| {
+        assert!(!json_mode.status.success(), "{non_sql_args:?}");
+        let env_json: Value = serde_json::from_slice(&json_mode.stderr).unwrap_or_else(|e| {
             panic!(
                 "{non_sql_args:?}: {e}\n{}",
-                String::from_utf8_lossy(&agent.stderr)
+                String::from_utf8_lossy(&json_mode.stderr)
             )
         });
         assert_eq!(
@@ -620,61 +591,12 @@ def wait_exit(child, fd, buf, timeout=15):
             return os.waitstatus_to_exitcode(status)
     raise AssertionError("child process did not exit within timeout")
 
-binary, csv_path, dir_path, cas_dir_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+binary, dir_path = sys.argv[1], sys.argv[2]
 
-# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv`, `goose ./dir`, and
-#    `goose ./cas_only`) must never block waiting for stdin bytes/EOF.
-for target, expect_ok, marker in [
-    (csv_path, True, b"goose"),
-    (dir_path, True, b"tiny.csv"),
-    (cas_dir_path, False, b"A catalog directory needs SQL input."),
-]:
-    master_fd, slave_fd = pty.openpty()
-    proc = subprocess.Popen(
-        [binary, target],
-        stdin=subprocess.PIPE,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-    )
-    os.close(slave_fd)
-    out = bytearray()
-    try:
-        deadline = time.monotonic() + 10
-        rc = None
-        while time.monotonic() < deadline:
-            if select.select([master_fd], [], [], 0.03)[0]:
-                try:
-                    chunk = os.read(master_fd, 65536)
-                except OSError:
-                    chunk = b""
-                if chunk:
-                    out.extend(chunk)
-            rc = proc.poll()
-            if rc is not None:
-                while select.select([master_fd], [], [], 0.02)[0]:
-                    try:
-                        chunk = os.read(master_fd, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    out.extend(chunk)
-                break
-        if expect_ok:
-            assert rc == 0, f"{target} exited {rc}: {out!r}"
-        else:
-            assert rc is not None and rc != 0, f"{target} unexpectedly exited {rc}: {out!r}"
-        assert marker in out, f"missing {marker!r} for {target}: {out!r}"
-    finally:
-        proc.stdin.close()
-        os.close(master_fd)
-
-# 1b. Slow upstream pipe writers (> 50 ms probe budget) deterministically block for SQL when
-#     stdout is non-TTY OR when `--format` is explicitly set (even on a TTY stdout), while a
-#     closed empty pipe still renders the directory inventory cleanly.
+# 1. Slow upstream pipe writers (> 50 ms) deterministically block for SQL on root `goose -d <dir>`
+#    for both non-TTY and TTY stdout, and non-TTY stdout defaults to headerless TSV.
 delayed_proc = subprocess.Popen(
-    [binary, dir_path, "--format", "jsonl"],
+    [binary, "-d", dir_path, "--format", "jsonl"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -685,9 +607,8 @@ delayed_out, delayed_err = delayed_proc.communicate(b"SELECT COUNT(*) AS n FROM 
 assert delayed_proc.returncode == 0, f"delayed writer failed ({delayed_proc.returncode}): {delayed_err!r}"
 assert delayed_out.strip() == b'{"n":1}', f"expected piped SQL output, got: {delayed_out!r}"
 
-# Non-TTY stdout without explicit `--format` also blocks past 50 ms for slow upstream SQL.
 delayed_pipe = subprocess.Popen(
-    [binary, dir_path],
+    [binary, "-d", dir_path],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -696,12 +617,11 @@ delayed_pipe = subprocess.Popen(
 time.sleep(0.12)
 pipe_out, pipe_err = delayed_pipe.communicate(b"SELECT 919 AS slow_pipe_val;\n", timeout=10)
 assert delayed_pipe.returncode == 0, f"delayed non-TTY pipe failed ({delayed_pipe.returncode}): {pipe_err!r}"
-assert b"919" in pipe_out, f"expected piped SQL result, got: {pipe_out!r}"
+assert pipe_out == b"919\n", f"expected headerless TSV piped SQL result, got: {pipe_out!r}"
 
-# TTY stdout with explicit `--format jsonl` also blocks past 50 ms for slow upstream SQL.
 master_fd, slave_fd = pty.openpty()
 delayed_tty = subprocess.Popen(
-    [binary, dir_path, "--format", "jsonl"],
+    [binary, "-d", dir_path, "--format", "jsonl"],
     stdin=subprocess.PIPE,
     stdout=slave_fd,
     stderr=slave_fd,
@@ -739,19 +659,6 @@ try:
 finally:
     os.close(master_fd)
 
-# Closed empty pipe with explicit `--format jsonl` reaches EOF (0 bytes) and prints directory
-# inventory rather than erroring or hanging.
-empty_pipe = subprocess.Popen(
-    [binary, dir_path, "--format", "jsonl"],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    close_fds=True,
-)
-empty_out, empty_err = empty_pipe.communicate(b"", timeout=10)
-assert empty_pipe.returncode == 0, f"empty pipe failed ({empty_pipe.returncode}): {empty_err!r}"
-assert b'"name":"tiny.csv"' in empty_out, f"expected directory inventory on empty EOF pipe, got: {empty_out!r}"
-
 # 2. Interactive TUI (`\q`, `.exit`, and `Ctrl-D`) exits 0 even after interactive SQL errors.
 for quit_bytes in [b"\\q\r", b".exit\r", b"\x04"]:
     child, fd = pty.fork()
@@ -759,7 +666,7 @@ for quit_bytes in [b"\\q\r", b".exit\r", b"\x04"]:
         try:
             os.environ["TERM"] = "xterm-256color"
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
-            os.execv(binary, [binary, "sql", "--no-workspace"])
+            os.execv(binary, [binary, "--no-workspace"])
         finally:
             os._exit(127)
     data = bytearray()
@@ -789,7 +696,7 @@ child, fd = pty.fork()
 if child == 0:
     try:
         os.environ["TERM"] = "dumb"
-        os.execv(binary, [binary, "sql", "--no-workspace"])
+        os.execv(binary, [binary, "--no-workspace"])
     finally:
         os._exit(127)
 data = bytearray()
@@ -817,9 +724,7 @@ finally:
         .current_dir(root)
         .arg(&driver)
         .arg(env!("CARGO_BIN_EXE_goose"))
-        .arg(&csv)
         .arg(root)
-        .arg(&cas_only)
         .output()
         .unwrap();
     assert!(
@@ -902,9 +807,10 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
             "args={bad_args:?} stderr:\n{stderr}"
         );
     }
-    let denied_agent = goose(root)
+    let denied_json_out = goose(root)
         .args([
-            "--agent",
+            "--format",
+            "json",
             "-w",
             cas_ws.to_str().unwrap(),
             "-c",
@@ -912,8 +818,8 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
         ])
         .output()
         .unwrap();
-    assert!(!denied_agent.status.success());
-    let denied_json: Value = serde_json::from_slice(&denied_agent.stderr).unwrap();
+    assert!(!denied_json_out.status.success());
+    let denied_json: Value = serde_json::from_slice(&denied_json_out.stderr).unwrap();
     assert_eq!(denied_json["error"]["code"], "access_denied");
     assert!(
         denied_json["error"]["hint"]
@@ -1120,19 +1026,20 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
         j404_err.contains("job") && !j404_err.contains("SHOW TABLES"),
         "{j404_err}"
     );
-    let job_404_agent = goose(root)
+    let job_404_json_out = goose(root)
         .args([
             "job",
-            "--agent",
             "show",
             "job_does_not_exist_999",
+            "--format",
+            "json",
             "-C",
             &cas_url,
         ])
         .output()
         .unwrap();
-    assert!(!job_404_agent.status.success());
-    let j404_json: Value = serde_json::from_slice(&job_404_agent.stderr).unwrap();
+    assert!(!job_404_json_out.status.success());
+    let j404_json: Value = serde_json::from_slice(&job_404_json_out.stderr).unwrap();
     assert!(
         !j404_json["error"]["hint"]
             .as_str()
@@ -1269,13 +1176,13 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
         "{}",
         String::from_utf8_lossy(&bad_log_human.stderr)
     );
-    let bad_log_agent = goose(root)
+    let bad_log_json_out = goose(root)
         .env("GOOSE_LOG_LEVEL", "verbose")
-        .args(["--agent", "--no-workspace", "-c", "SELECT 1"])
+        .args(["--format", "json", "--no-workspace", "-c", "SELECT 1"])
         .output()
         .unwrap();
-    assert!(!bad_log_agent.status.success());
-    let bad_log_json: Value = serde_json::from_slice(&bad_log_agent.stderr).unwrap();
+    assert!(!bad_log_json_out.status.success());
+    let bad_log_json: Value = serde_json::from_slice(&bad_log_json_out.stderr).unwrap();
     assert_eq!(bad_log_json["error"]["code"], "invalid_request");
 
     // 3. `goose workspace check`: auto-discovery prints `-w` trust note, explicit `-w` or `FILE`
@@ -1370,7 +1277,7 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
         "{bad_ws_err}"
     );
 
-    let sql_help = goose(root).args(["sql", "--help"]).output().unwrap();
+    let sql_help = goose(root).args(["--help"]).output().unwrap();
     let sql_help_txt = String::from_utf8(sql_help.stdout).unwrap();
     let catalog_help_line = sql_help_txt
         .lines()
@@ -1394,13 +1301,13 @@ fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnos
         "{}",
         String::from_utf8_lossy(&zero_flag.stderr)
     );
-    let zero_env_agent = goose(root)
+    let zero_env_json_out = goose(root)
         .env("GOOSE_THREADS", "0")
-        .args(["--agent", "--no-workspace", "-c", "SELECT 1"])
+        .args(["--format", "json", "--no-workspace", "-c", "SELECT 1"])
         .output()
         .unwrap();
-    assert!(!zero_env_agent.status.success());
-    let zero_env_json: Value = serde_json::from_slice(&zero_env_agent.stderr).unwrap();
+    assert!(!zero_env_json_out.status.success());
+    let zero_env_json: Value = serde_json::from_slice(&zero_env_json_out.stderr).unwrap();
     assert_eq!(zero_env_json["error"]["code"], "invalid_request");
     assert_eq!(
         zero_env_json["error"]["message"],

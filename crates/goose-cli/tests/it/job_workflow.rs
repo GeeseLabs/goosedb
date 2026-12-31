@@ -69,7 +69,7 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
     std::fs::write(&path, "qty\n1\n2\n3\n").unwrap();
     let sql = format!("SELECT SUM(qty) FROM '{}'", path.display());
     let run = |args: &[&str]| checked_output(command(&home.0).args(args).output().unwrap());
-    let output = run(&["sql", "--no-workspace", "--perf", "--format", "json", &sql]);
+    let output = run(&["--no-workspace", "--perf", "--format", "json", "-c", &sql]);
     let json: Value = serde_json::from_str(&output).unwrap();
     fn scan(node: &Value) -> Option<&Value> {
         node["metrics"]
@@ -90,7 +90,6 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
     assert!(measurement["claim_calls"].as_u64().unwrap() > 0);
     assert_eq!(json["rows"], json!([[6]]));
     let explain = run(&[
-        "sql",
         "--no-workspace",
         "-c",
         &format!("EXPLAIN ANALYZE FORMAT JSON {sql}"),
@@ -112,7 +111,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
                 .unwrap(),
         )
     };
-    let job_id = run(&["sql", "--detach", "SELECT 42 AS n /* ; */; -- done"]);
+    let job_id = run(&["--detach", "-c", "SELECT 42 AS n /* ; */; -- done"]);
     let id = job_id.trim();
     assert!(id.starts_with("job_"));
     let wait: Value = serde_json::from_str(&run(&["job", "--no-config", "wait", id])).unwrap();
@@ -141,8 +140,8 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
         r#"{"n":42}"#
     );
     let pending = run(&[
-        "sql",
         "--detach",
+        "-c",
         "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
     ]);
     let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
@@ -168,7 +167,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     let terminal: Value = serde_json::from_str(&run(&["job", "show", pending.trim()])).unwrap();
     assert_eq!(terminal["state"], "CANCELLED");
     // A local invocation cannot submit or inspect a remote job.
-    for args in [vec!["sql", "--detach", "SELECT 1"], vec!["job", "show", id]] {
+    for args in [vec!["--detach", "-c", "SELECT 1"], vec!["job", "show", id]] {
         let output = command(&home.0)
             .env("GOOSE_NO_CONFIG", "1")
             .args(args)
@@ -191,13 +190,7 @@ fn detach_rejects_empty_and_multi_statement_scripts_before_submission() {
         std::fs::write(&path, script).unwrap();
         for via_stdin in [false, true] {
             let mut cmd = command(&home.0);
-            cmd.args([
-                "sql",
-                "--no-config",
-                "--connect",
-                "http://127.0.0.1:1",
-                "--detach",
-            ]);
+            cmd.args(["--no-config", "--connect", "http://127.0.0.1:1", "--detach"]);
             if via_stdin {
                 cmd.stdin(std::fs::File::open(&path).unwrap());
             } else {
@@ -261,7 +254,6 @@ async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let output = checked_output(
         command(&home.0)
             .args([
-                "sql",
                 "--connect",
                 &endpoint,
                 "-w",
@@ -305,7 +297,6 @@ dataset="tpch""#,
             .args([
                 "--connect",
                 &endpoint,
-                "sql",
                 "--format",
                 "jsonl",
                 "--workspace",
@@ -353,7 +344,7 @@ dataset="tpch""#,
     let local = checked_output(
         command(&home.0)
             .env("GOOSE_WORKSPACE", &startup)
-            .args(["sql", "-c", ".workspace show"])
+            .args(["-c", ".workspace show"])
             .output()
             .unwrap(),
     );
@@ -688,7 +679,7 @@ async fn control_c_cancels_remote_sql_job() {
         "SELECT SUM(a.n * b.n * c.n) FROM numbers a CROSS JOIN numbers b CROSS JOIN numbers c";
     let mut cli = ServerGuard(
         command(&home.0)
-            .args(["sql", "--connect", &endpoint, "-c", sql])
+            .args(["--connect", &endpoint, "-c", sql])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -746,7 +737,7 @@ async fn remote_temp_mutations_fail_and_local_temp_tables_work() {
         "CALL load_sample('telemetry',sf=0,format='memory')",
     ] {
         let output = command(&fixture.0)
-            .args(["sql", "--connect", &endpoint, "-c", sql])
+            .args(["--connect", &endpoint, "-c", sql])
             .output()
             .unwrap();
         assert!(!output.status.success(), "{sql}");
@@ -759,7 +750,6 @@ async fn remote_temp_mutations_fail_and_local_temp_tables_work() {
     let local = checked_output(
         command(&fixture.0)
             .args([
-                "sql",
                 "-c",
                 "CREATE TEMP TABLE t AS SELECT 1 AS n; SELECT n FROM t",
                 "--format",
@@ -793,7 +783,7 @@ read_only=false"#,
         } else {
             remote.args(["--connect", &endpoint]);
         }
-        checked_output(remote.arg("SHOW CATALOGS").output().unwrap());
+        checked_output(remote.args(["-c", "SHOW CATALOGS"]).output().unwrap());
     }
     for via_env in [false, true] {
         let mut remote = command(&home.0);
@@ -803,7 +793,7 @@ read_only=false"#,
         } else {
             remote.args(["-w", "./Goosefile"]);
         }
-        let output = remote.arg("SHOW CATALOGS").output().unwrap();
+        let output = remote.args(["-c", "SHOW CATALOGS"]).output().unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.to_lowercase().contains("local"), "{error}");
@@ -926,7 +916,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
 
     let query = |sql: &str| {
         let out = command(&project.0)
-            .args(["--connect", &endpoint, "--format", "json", sql])
+            .args(["--connect", &endpoint, "--format", "json", "-c", sql])
             .output()
             .unwrap();
         serde_json::from_str::<Value>(&checked_output(out)).unwrap()
@@ -1169,6 +1159,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
     let explain: Value = serde_json::from_str(&checked_output(run(&[
         "--connect",
         "analytics-pool",
+        "-c",
         "EXPLAIN PLACEMENT SELECT 1",
     ])))
     .unwrap();
@@ -1184,6 +1175,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
     let ws_out = checked_output(run(&[
         "-w",
         client_ws.to_str().unwrap(),
+        "-c",
         "EXPLAIN PLACEMENT SELECT * FROM lake.items",
     ]));
     assert!(ws_out.contains(&flock_endpoint), "{ws_out}");
@@ -1196,6 +1188,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
     let placement = checked_output(run(&[
         "-w",
         client_ws.to_str().unwrap(),
+        "-c",
         "EXPLAIN PLACEMENT CREATE TABLE lake.items AS SELECT 1 AS id",
     ]));
     assert!(placement.contains(&flock_endpoint), "{placement}");
@@ -1208,6 +1201,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
         "--detach",
         "--format",
         "json",
+        "-c",
         "SELECT x, x * 2 AS doubled FROM range(0, 20) t(x) ORDER BY x",
     ])))
     .unwrap();
@@ -1287,6 +1281,7 @@ fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
         &coordinator_id,
         "--format",
         "jsonl",
+        "-c",
         "SELECT count(*) AS n, sum(doubled) AS total FROM prior",
     ]));
     let followup: Value = serde_json::from_str(followup_out.trim()).unwrap();
@@ -1576,7 +1571,6 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         )
     };
     let printed = run(&[
-        "sql",
         "--config",
         config,
         "--connect",
@@ -1584,6 +1578,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         "--detach",
         "--tag",
         "answer",
+        "-c",
         "SELECT 42 AS n",
     ]);
     let reference = printed.trim();
@@ -1609,7 +1604,6 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     );
     assert_eq!(
         run(&[
-            "sql",
             "--config",
             config,
             "--connect",
@@ -1618,6 +1612,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
             "prior=@last",
             "--format",
             "jsonl",
+            "-c",
             "SELECT n + 1 AS m FROM prior",
         ])
         .trim(),
@@ -1625,7 +1620,6 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     );
     assert_eq!(
         run(&[
-            "sql",
             "--config",
             config,
             "--connect",
@@ -1634,6 +1628,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
             "prior=@answer",
             "--format",
             "jsonl",
+            "-c",
             "SELECT n * 2 AS d FROM prior",
         ])
         .trim(),
@@ -1681,7 +1676,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     assert_eq!(std::fs::read_to_string(&saved_csv).unwrap(), "n\n42\n");
 
     let local = |args: &[&str]| {
-        let mut full = vec!["sql", "--config", config, "--format", "jsonl"];
+        let mut full = vec!["--config", config, "--format", "jsonl"];
         full.extend_from_slice(args);
         run(&full).trim().to_owned()
     };
@@ -1743,12 +1738,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         r#"{"n":42}"#
     );
     let output = command(&home.0)
-        .args([
-            "sql",
-            "--no-workspace",
-            "-c",
-            "SELECT * FROM job('@missing')",
-        ])
+        .args(["--no-workspace", "-c", "SELECT * FROM job('@missing')"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1917,7 +1907,7 @@ scopes = ["cluster:admin", "query:read"]
         .current_dir(&project_dir)
         .env_remove("GOOSE_NO_CONFIG")
         .env_remove("GOOSE_CONFIG")
-        .args(["sql", "-c", "SELECT 1"])
+        .args(["-c", "SELECT 1"])
         .output()
         .unwrap();
     assert!(
