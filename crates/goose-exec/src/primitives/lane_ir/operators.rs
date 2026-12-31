@@ -46,6 +46,7 @@ use crate::primitives::lane_ir::TileHostEnv;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::TileVecFile;
+use crate::primitives::lane_ir::WIDE_DEC64_BOUND;
 use crate::primitives::lane_ir::dict_project::DictOutputSplit;
 use crate::primitives::lane_ir::eval_tile_masked_with_host;
 use crate::primitives::lane_ir::host_call::TileVecValue;
@@ -87,6 +88,7 @@ thread_local! {
             lo: Vec::new(),
             hi: Vec::new(),
             valid: Vec::new(),
+            dec64_bound: Vec::new(),
         })
     };
     static LANE_INDICES_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -108,6 +110,7 @@ pub(crate) fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegiste
         lo: vec![[0u64; TILE_LANES]; num_regs.max(1)],
         hi: vec![[0i64; TILE_LANES]; num_regs.max(1)],
         valid: vec![0u64; num_regs.max(1)],
+        dec64_bound: vec![WIDE_DEC64_BOUND; num_regs.max(1)],
     };
     (f.take().unwrap())(&mut fallback)
 }

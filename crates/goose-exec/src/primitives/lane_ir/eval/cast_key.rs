@@ -21,9 +21,11 @@ use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneInst;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
+use crate::primitives::lane_ir::WIDE_DEC64_BOUND;
 use crate::primitives::lane_ir::eval::TileStepCtx;
 use crate::primitives::lane_ir::eval::decimal128::pow10_u128;
 use crate::primitives::lane_ir::eval::decimal128::rescale_i128;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::Wide128;
 
 #[inline(always)]
@@ -127,17 +129,43 @@ pub(crate) fn eval_widen64_to_128(
     let (d, s) = (dst.0 as usize, src.0 as usize);
     let vmask = ctx.regs.valid[s] & ctx.active_mask;
     ctx.regs.valid[d] = vmask;
+    let all_valid = vmask == tile_mask_for_len(ctx.tile_len);
     if scale_pow10 == 0 {
         if signed {
+            let mut mag_or = 0u64;
             for i in 0..ctx.tile_len {
-                let v = ctx.regs.lo[s][i] as i64;
+                let v = if all_valid || ((vmask >> i) & 1) != 0 {
+                    ctx.regs.lo[s][i] as i64
+                } else {
+                    0
+                };
                 ctx.regs.lo[d][i] = v as u64;
-                ctx.regs.hi[d][i] = v >> 63;
+                mag_or |= v.unsigned_abs();
+            }
+            if (mag_or as i64) >= 0 {
+                ctx.regs.dec64_bound[d] = mag_or;
+            } else {
+                for i in 0..ctx.tile_len {
+                    ctx.regs.hi[d][i] = (ctx.regs.lo[d][i] as i64) >> 63;
+                }
+                ctx.regs.dec64_bound[d] = WIDE_DEC64_BOUND;
             }
         } else {
+            let mut mag_or = 0u64;
             for i in 0..ctx.tile_len {
-                ctx.regs.lo[d][i] = ctx.regs.lo[s][i];
-                ctx.regs.hi[d][i] = 0;
+                let v = if all_valid || ((vmask >> i) & 1) != 0 {
+                    ctx.regs.lo[s][i]
+                } else {
+                    0
+                };
+                ctx.regs.lo[d][i] = v;
+                mag_or |= v;
+            }
+            if (mag_or as i64) >= 0 {
+                ctx.regs.dec64_bound[d] = mag_or;
+            } else {
+                ctx.regs.hi[d][..ctx.tile_len].fill(0);
+                ctx.regs.dec64_bound[d] = WIDE_DEC64_BOUND;
             }
         }
     } else {
@@ -161,6 +189,7 @@ pub(crate) fn eval_widen64_to_128(
                 }
             }
         }
+        ctx.regs.mark_wide(d);
     }
 }
 
@@ -175,12 +204,15 @@ pub(crate) fn eval_narrow128_to_64(
 ) {
     let (d, s) = (dst.0 as usize, src.0 as usize);
     let mut vmask = ctx.regs.valid[s] & ctx.active_mask;
-    for i in 0..ctx.tile_len {
-        let v = Wide128 {
-            lo: ctx.regs.lo[s][i],
-            hi: ctx.regs.hi[s][i],
+    if ctx.regs.is_dec64(s) && to == LaneType::I64 {
+        for i in 0..ctx.tile_len {
+            ctx.regs.lo[d][i] = ctx.regs.lo[s][i];
         }
-        .to_i128();
+        ctx.regs.valid[d] = vmask;
+        return;
+    }
+    for i in 0..ctx.tile_len {
+        let v = ctx.regs.wide_lane(s, i).to_i128();
         let ok = match to {
             LaneType::I64 => match i64::try_from(v) {
                 Ok(n) => {
@@ -243,6 +275,27 @@ pub(crate) fn eval_pack_key64(ctx: &mut TileStepCtx<'_>, reg_types: &[LaneType],
     } else {
         ctx.active_mask
     };
+    // Fast fused path for 2 non-null integer/inline-string key parts (e.g. two short codes).
+    if count == 2 {
+        let r0 = parts[0].0 as usize;
+        let r1 = parts[1].0 as usize;
+        if is_float[0] == 0
+            && is_float[1] == 0
+            && reg_types[r0] != LaneType::Bool
+            && reg_types[r1] != LaneType::Bool
+            && (ctx.regs.valid[r0] & ctx.active_mask) == ctx.active_mask
+            && (ctx.regs.valid[r1] & ctx.active_mask) == ctx.active_mask
+        {
+            let (s0, m0, n0) = (shifts[0], payload_masks[0], null_bits[0]);
+            let (s1, m1, n1) = (shifts[1], payload_masks[1], null_bits[1]);
+            for i in 0..ctx.tile_len {
+                let p0 = ((ctx.regs.lo[r0][i] & m0) | n0) << s0;
+                let p1 = ((ctx.regs.lo[r1][i] & m1) | n1) << s1;
+                ctx.regs.lo[d][i] = p0 | p1;
+            }
+            return;
+        }
+    }
     ctx.regs.lo[d][..ctx.tile_len].fill(0);
     for p in 0..(count as usize) {
         let src_r = parts[p].0 as usize;
@@ -298,6 +351,7 @@ pub(crate) fn eval_pack_key128(ctx: &mut TileStepCtx<'_>, dst: Reg, lo_reg: Reg,
         ctx.regs.lo[d][i] = ctx.regs.lo[l][i];
         ctx.regs.hi[d][i] = ctx.regs.lo[h][i] as i64;
     }
+    ctx.regs.mark_wide(d);
 }
 
 #[inline(always)]
@@ -312,10 +366,7 @@ pub(crate) fn eval_hash_mix64(
     ctx.regs.valid[d] = ctx.active_mask;
     if src_is_128 {
         for i in 0..ctx.tile_len {
-            let w = Wide128 {
-                lo: ctx.regs.lo[s][i],
-                hi: ctx.regs.hi[s][i],
-            };
+            let w = ctx.regs.wide_lane(s, i);
             ctx.regs.lo[d][i] = hash_mix128(w, seed);
         }
     } else {

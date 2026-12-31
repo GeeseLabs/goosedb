@@ -59,6 +59,7 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileOutcome;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::WIDE_DEC64_BOUND;
 use crate::primitives::lane_ir::host_call::TileHostEnv;
 use crate::primitives::lane_ir::host_call::eval_call_vector_fn;
 use crate::primitives::lane_ir::host_call::eval_const_null_vec;
@@ -212,6 +213,46 @@ pub(crate) unsafe fn eval_tile_masked(
     unsafe { eval_tile_masked_with_host(program, cols, outs, slice, regs, None) }
 }
 
+struct TileEvalInput<'a> {
+    program: &'a LaneProgram,
+    cols: &'a [ColumnSpan],
+    col_bounds: Option<&'a [u64]>,
+    inst_limit: usize,
+}
+
+/// Evaluates `program.insts[..inst_limit]` over one 64-lane tile using optional precomputed
+/// batch-wide `Dec64` column magnitude bounds (`col_bounds`).
+///
+/// # Safety
+/// All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs`
+/// must be valid for the row indices in `slice.base_idx..slice.base_idx+slice.tile_len`.
+#[inline]
+pub(crate) unsafe fn eval_tile_masked_with_bounds(
+    program: &LaneProgram,
+    cols: &[ColumnSpan],
+    col_bounds: Option<&[u64]>,
+    inst_limit: usize,
+    outs: &mut [MutColumnSpan],
+    slice: TileSlice<'_>,
+    regs: &mut TileRegisterFile,
+) -> TileOutcome {
+    // SAFETY: Caller guarantees `cols` and `outs` cover `slice`.
+    unsafe {
+        eval_tile_inner(
+            TileEvalInput {
+                program,
+                cols,
+                col_bounds,
+                inst_limit,
+            },
+            outs,
+            slice,
+            regs,
+            None,
+        )
+    }
+}
+
 /// Evaluates `program` over one 64-lane tile with an explicit initial `active_mask` and optional
 /// [`TileHostEnv`] for host vector instructions (`LoadVecCol`, `ConstVec`, `CallVectorFn`).
 ///
@@ -225,8 +266,39 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
     outs: &mut [MutColumnSpan],
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
+    host: Option<&mut TileHostEnv<'_>>,
+) -> TileOutcome {
+    // SAFETY: Caller guarantees `cols` and `outs` cover `slice`.
+    unsafe {
+        eval_tile_inner(
+            TileEvalInput {
+                program,
+                cols,
+                col_bounds: None,
+                inst_limit: program.insts.len(),
+            },
+            outs,
+            slice,
+            regs,
+            host,
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn eval_tile_inner(
+    input: TileEvalInput<'_>,
+    outs: &mut [MutColumnSpan],
+    slice: TileSlice<'_>,
+    regs: &mut TileRegisterFile,
     mut host: Option<&mut TileHostEnv<'_>>,
 ) -> TileOutcome {
+    let TileEvalInput {
+        program,
+        cols,
+        col_bounds,
+        inst_limit,
+    } = input;
     debug_assert!(slice.tile_len <= TILE_LANES);
     let sel = slice.sel;
     let base_idx = slice.base_idx;
@@ -254,11 +326,16 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
         errors: TileErrors::default(),
     };
 
-    for (pc, inst) in program.insts.iter().enumerate() {
+    let insts = &program.insts[..inst_limit.min(program.insts.len())];
+    for (pc, inst) in insts.iter().enumerate() {
         match *inst {
             LaneInst::LoadCol { dst, col_idx, ty } => {
                 let d = dst.0 as usize;
-                let span = &cols[col_idx as usize];
+                let ci = col_idx as usize;
+                let span = &cols[ci];
+                let batch_bound = col_bounds
+                    .and_then(|b| b.get(ci).copied())
+                    .unwrap_or(WIDE_DEC64_BOUND);
                 // SAFETY: Caller guarantees `span` pointers are valid for the tile rows.
                 unsafe {
                     load_col_tile(
@@ -270,9 +347,9 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
                             tile_len: ctx.tile_len,
                             active_mask: ctx.active_mask,
                         },
-                        &mut ctx.regs.lo[d],
-                        &mut ctx.regs.hi[d],
-                        &mut ctx.regs.valid[d],
+                        batch_bound,
+                        ctx.regs,
+                        d,
                     );
                 }
             }
@@ -315,8 +392,14 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
             }
             LaneInst::Const128 { dst, value } => {
                 let d = dst.0 as usize;
-                ctx.regs.lo[d].fill(value.lo);
-                ctx.regs.hi[d].fill(value.hi);
+                let lo_i = value.lo as i64;
+                ctx.regs.lo[d][..ctx.tile_len].fill(value.lo);
+                if value.hi == (lo_i >> 63) && lo_i != i64::MIN {
+                    ctx.regs.dec64_bound[d] = lo_i.unsigned_abs();
+                } else {
+                    ctx.regs.hi[d][..ctx.tile_len].fill(value.hi);
+                    ctx.regs.dec64_bound[d] = WIDE_DEC64_BOUND;
+                }
                 ctx.regs.valid[d] = tile_mask_for_len(ctx.tile_len);
             }
             LaneInst::ConstNull { dst, ty } => {
@@ -327,7 +410,12 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
                     eval_const_null_vec(program, &mut ctx, env, dst);
                 } else {
                     let d = dst.0 as usize;
-                    ctx.regs.lo[d][0] = 0;
+                    if ty == LaneType::Wide128 {
+                        ctx.regs.lo[d][..ctx.tile_len].fill(0);
+                        ctx.regs.dec64_bound[d] = 0;
+                    } else {
+                        ctx.regs.lo[d][0] = 0;
+                    }
                     ctx.regs.valid[d] = 0;
                 }
             }
@@ -486,15 +574,7 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
                 let vmask = ctx.regs.valid[s] & ctx.active_mask;
                 // SAFETY: Caller guarantees `out` buffers cover `base_idx..base_idx+tile_len`.
                 unsafe {
-                    store_col_tile(
-                        out,
-                        ty,
-                        base_idx,
-                        ctx.tile_len,
-                        &ctx.regs.lo[s],
-                        &ctx.regs.hi[s],
-                        vmask,
-                    );
+                    store_col_tile(out, ty, base_idx, ctx.tile_len, ctx.regs, s, vmask);
                 }
             }
             LaneInst::EmitMask { src } => {

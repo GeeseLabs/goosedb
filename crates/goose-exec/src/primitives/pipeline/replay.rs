@@ -17,11 +17,6 @@
 
 use goose_vector::RowVector;
 
-use super::FusedAggPlan;
-use super::GroupedOutput;
-use super::PrimitiveDriverInner;
-use super::PrimitiveMode;
-use super::emit_grouped_chunks;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::HashAggExec;
@@ -33,6 +28,11 @@ use crate::primitives::lane_ir::lower::KeyRegisters;
 use crate::primitives::lane_ir::lower::KeySource;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::ProbeInput;
+use crate::primitives::pipeline::FusedAggPlan;
+use crate::primitives::pipeline::GroupedOutput;
+use crate::primitives::pipeline::PrimitiveDriverInner;
+use crate::primitives::pipeline::PrimitiveMode;
+use crate::primitives::pipeline::emit_grouped_chunks;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
 use crate::spill_arbiter::CheckCancelled;
@@ -132,10 +132,7 @@ impl PackedPartition<'_> {
                 PrimitiveMode::Grouped128(table) => {
                     let mut keys = [Wide128::ZERO; TILE_LANES];
                     for (i, key) in keys[..len].iter_mut().enumerate() {
-                        *key = Wide128 {
-                            lo: regs.lo[kr][i],
-                            hi: regs.hi[kr][i],
-                        };
+                        *key = regs.wide_lane(kr, i);
                     }
                     table.probe_groups(
                         ProbeInput {

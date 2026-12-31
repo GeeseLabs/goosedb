@@ -37,7 +37,6 @@ use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::eval_tile;
 use goose_exec::test_utils::primitives::span::HostBatchView;
-use goose_exec::test_utils::primitives::span::Wide128;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -223,14 +222,7 @@ fn eval_tile_batch(bencher: Bencher, case: Case) {
                 ScalarValue::Int64(x) => assert_eq!(lo as i64, x),
                 ScalarValue::Float64(x) => assert_eq!(lo, x.to_bits()),
                 ScalarValue::Decimal128(x, _, _) => {
-                    assert_eq!(
-                        Wide128 {
-                            lo,
-                            hi: regs.hi[r][i]
-                        }
-                        .to_i128(),
-                        x
-                    );
+                    assert_eq!(regs.wide_lane(r, i).to_i128(), x);
                 }
                 ScalarValue::Null(_) => {}
                 _ => panic!("unexpected lane value {value:?}"),
@@ -842,6 +834,302 @@ mod chain {
             eprintln!(
                 "lane_ir chain {name} {shape:?} rows={rows} insts={insts} regs={regs} peak_bytes={}",
                 pool.peak_bytes(),
+            );
+        }
+    }
+}
+
+#[divan::bench_group(sample_count = 15, sample_size = 1)]
+mod q01_decimal {
+    use goose_exec::HashAggMode;
+    use goose_exec::MemoryReservation;
+    use goose_exec::test_utils::operators::hash_agg::HashAggExec;
+    use goose_exec::test_utils::primitives::AggregateOutcome;
+    use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
+    use goose_ir::AggFunc;
+    use goose_ir::count_star;
+    use goose_test_kit::ResultPolicy;
+    use goose_test_kit::comparison::compare_rows;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_vector::FlatVector;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Q01Shape {
+        DictDec64,
+        DictDec128,
+        FlatDec64,
+        GlobalDec64,
+    }
+
+    const SHAPES: [Q01Shape; 4] = [
+        Q01Shape::DictDec64,
+        Q01Shape::DictDec128,
+        Q01Shape::FlatDec64,
+        Q01Shape::GlobalDec64,
+    ];
+
+    #[divan::bench(args = SHAPES)]
+    fn tiles(bencher: Bencher, shape: Q01Shape) {
+        run::<true>(bencher, shape);
+    }
+
+    #[divan::bench(args = SHAPES)]
+    fn ordinary(bencher: Bencher, shape: Q01Shape) {
+        run::<false>(bencher, shape);
+    }
+
+    fn build_q01_batch(shape: Q01Shape, rows: usize) -> RowVector {
+        let schema = Arc::new(Schema::from_fields([
+            Field::new("l_returnflag", DataType::Utf8, false),
+            Field::new("l_linestatus", DataType::Utf8, false),
+            Field::new("l_quantity", DataType::Decimal(15, 2), false),
+            Field::new("l_extendedprice", DataType::Decimal(15, 2), false),
+            Field::new("l_discount", DataType::Decimal(15, 2), false),
+            Field::new("l_tax", DataType::Decimal(15, 2), false),
+        ]));
+        let rf_vals = Vector::from_scalars(
+            &DataType::Utf8,
+            &["A", "N", "R"]
+                .into_iter()
+                .map(|s| ScalarValue::Utf8(s.to_owned()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ls_vals = Vector::from_scalars(
+            &DataType::Utf8,
+            &["F", "O"]
+                .into_iter()
+                .map(|s| ScalarValue::Utf8(s.to_owned()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        // Realistic Q01 4-group distribution: (A,F), (N,F), (N,O), (R,F).
+        let rf_idx = AlignedBuffer::from_fn(rows, |i| match i & 3 {
+            0 => 0u32,
+            1 => 2u32,
+            _ => 1u32,
+        });
+        let ls_idx = AlignedBuffer::from_fn(rows, |i| if (i & 3) == 3 { 1u32 } else { 0u32 });
+        let rf_dict = Vector::from_dictionary(rf_idx, rf_vals, None).unwrap();
+        let ls_dict = Vector::from_dictionary(ls_idx, ls_vals, None).unwrap();
+        let (rf, ls) = if matches!(shape, Q01Shape::FlatDec64) {
+            (
+                Vector::Flat(rf_dict.to_flat()),
+                Vector::Flat(ls_dict.to_flat()),
+            )
+        } else {
+            (rf_dict, ls_dict)
+        };
+
+        let make_dec = |f: fn(usize) -> i64| -> Vector {
+            if matches!(shape, Q01Shape::DictDec128) {
+                Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_fn(rows, |i| i128::from(f(i))),
+                    precision: 15,
+                    scale: 2,
+                    nulls: None,
+                })
+            } else {
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_fn(rows, f),
+                    nulls: None,
+                })
+            }
+        };
+        let qty = make_dec(|i| ((i % 50) as i64 + 1) * 100);
+        let ep = make_dec(|i| (((i * 37) % 100_000) as i64 + 900) * 100);
+        let disc = make_dec(|i| (i % 11) as i64);
+        let tax = make_dec(|i| (i % 9) as i64);
+        RowVector::new(schema, vec![rf, ls, qty, ep, disc, tax]).unwrap()
+    }
+
+    fn q01_aggs(schema: &Schema) -> (Vec<Expr>, Arc<Schema>) {
+        let dec15 = DataType::Decimal(15, 2);
+        let one = lit(ScalarValue::Decimal128(100, 15, 2));
+        let one_minus_d_dt =
+            goose_ir::decimal::arithmetic_type(&dec15, BinaryOp::Sub, &dec15).unwrap();
+        let one_minus_d = Expr::BinaryExpr {
+            left: Box::new(one.clone()),
+            op: BinaryOp::Sub,
+            right: Box::new(col_ref(schema.field(4))),
+            data_type: one_minus_d_dt.clone(),
+        };
+        let one_plus_t_dt =
+            goose_ir::decimal::arithmetic_type(&dec15, BinaryOp::Add, &dec15).unwrap();
+        let one_plus_t = Expr::BinaryExpr {
+            left: Box::new(one),
+            op: BinaryOp::Add,
+            right: Box::new(col_ref(schema.field(5))),
+            data_type: one_plus_t_dt.clone(),
+        };
+        let disc_price_dt =
+            goose_ir::decimal::arithmetic_type(&dec15, BinaryOp::Mul, &one_minus_d_dt).unwrap();
+        let disc_price = Expr::BinaryExpr {
+            left: Box::new(col_ref(schema.field(3))),
+            op: BinaryOp::Mul,
+            right: Box::new(one_minus_d),
+            data_type: disc_price_dt.clone(),
+        };
+        let charge_dt =
+            goose_ir::decimal::arithmetic_type(&disc_price_dt, BinaryOp::Mul, &one_plus_t_dt)
+                .unwrap();
+        let charge = Expr::BinaryExpr {
+            left: Box::new(disc_price.clone()),
+            op: BinaryOp::Mul,
+            right: Box::new(one_plus_t),
+            data_type: charge_dt.clone(),
+        };
+        let agg = |func: AggFunc, arg: Expr, out_dt: DataType| Expr::Aggregate {
+            func,
+            args: vec![arg],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: out_dt,
+            ignore_nulls: false,
+            limit: None,
+        };
+        let sum_qty_dt = DataType::Decimal(38, 2);
+        let sum_dp_dt = DataType::Decimal(38, 4);
+        let sum_ch_dt = DataType::Decimal(38, 6);
+        let avg_dt = DataType::Float64;
+        let aggs = vec![
+            agg(AggFunc::Sum, col_ref(schema.field(2)), sum_qty_dt.clone()),
+            agg(AggFunc::Sum, col_ref(schema.field(3)), sum_qty_dt.clone()),
+            agg(AggFunc::Sum, disc_price, sum_dp_dt.clone()),
+            agg(AggFunc::Sum, charge, sum_ch_dt.clone()),
+            agg(AggFunc::Avg, col_ref(schema.field(2)), avg_dt.clone()),
+            agg(AggFunc::Avg, col_ref(schema.field(3)), avg_dt.clone()),
+            agg(AggFunc::Avg, col_ref(schema.field(4)), avg_dt.clone()),
+            count_star(),
+        ];
+        let out_fields = vec![
+            Field::nullable("sum_qty", sum_qty_dt.clone()),
+            Field::nullable("sum_base_price", sum_qty_dt),
+            Field::nullable("sum_disc_price", sum_dp_dt),
+            Field::nullable("sum_charge", sum_ch_dt),
+            Field::nullable("avg_qty", avg_dt.clone()),
+            Field::nullable("avg_price", avg_dt.clone()),
+            Field::nullable("avg_disc", avg_dt),
+            Field::new("count_order", DataType::Int64, false),
+        ];
+        (aggs, Arc::new(Schema::new(out_fields)))
+    }
+
+    fn run<const LANES: bool>(bencher: Bencher, shape: Q01Shape) {
+        let rows_per_batch = if crate::smoke() { TILE_LANES + 1 } else { 4096 };
+        let batches = if crate::smoke() { 2 } else { 64 };
+        let batch = build_q01_batch(shape, rows_per_batch);
+        let schema = &batch.schema;
+        let (aggs, agg_fields) = q01_aggs(schema);
+        let global = matches!(shape, Q01Shape::GlobalDec64);
+        let group_exprs = if global {
+            vec![]
+        } else {
+            vec![col_ref(schema.field(0)), col_ref(schema.field(1))]
+        };
+        let mut out_fields = Vec::new();
+        if !global {
+            out_fields.push(schema.field(0).clone());
+            out_fields.push(schema.field(1).clone());
+        }
+        out_fields.extend(agg_fields.fields().iter().cloned());
+        let output = Arc::new(Schema::new(out_fields));
+
+        let prepare = |pool: &Arc<MemoryPool>| {
+            Arc::new(
+                HashAggExec::new(
+                    group_exprs.clone(),
+                    &aggs,
+                    schema,
+                    HashAggMode::Single,
+                    output.clone(),
+                    1,
+                    OperatorMetrics::new_arc(),
+                )
+                .unwrap()
+                .with_memory_pool(Some(pool)),
+            )
+        };
+        let charge = |pool: &Arc<MemoryPool>| MemoryReservation::new(Some(pool.clone()), "q01");
+
+        // Validate exact row parity between tiles and ordinary before timing.
+        let check = MemoryPool::new(64 << 20);
+        let agg = prepare(&check);
+        let mut sink = agg.fused_sink(schema, check.clone()).expect("lane plan");
+        for _ in 0..batches {
+            sink.ingest(batch.clone(), None).unwrap();
+        }
+        assert!(matches!(
+            sink.finish().unwrap(),
+            AggregateOutcome::Primitive(..)
+        ));
+        let mut ord_state = agg.new_driver_state();
+        let mut ord_budget = charge(&check);
+        for _ in 0..batches {
+            agg.ingest_driver_batch(&mut ord_state, &batch, Some(&mut ord_budget))
+                .unwrap();
+            ord_state.charge_to(&mut ord_budget).unwrap();
+        }
+        let mut expected = batches_to_rows(
+            &agg.finalize_parallel(vec![ord_state], 1, rows_per_batch)
+                .unwrap(),
+        );
+        expected.sort_unstable();
+        let config = goose_exec::ExecutionConfig::default().with_num_drivers(1);
+        let tables = Default::default();
+        let ctx =
+            goose_exec::ExecutionContext::local(&config, &tables).with_memory_pool(check.clone());
+        let mut actual =
+            batches_to_rows(&agg.fused_merge(vec![batch.clone(); batches], &ctx).unwrap());
+        actual.sort_unstable();
+        compare_rows(&expected, &actual, &ResultPolicy::ordered()).unwrap();
+
+        let pool = MemoryPool::new(64 << 20);
+        let agg = prepare(&pool);
+        let total_rows = rows_per_batch * batches;
+        let bencher = bencher.counter(ItemsCount::new(total_rows));
+        if LANES {
+            bencher
+                .with_inputs(|| agg.fused_sink(schema, pool.clone()).expect("lane plan"))
+                .bench_local_refs(|sink| {
+                    let _scope = EvalMemoryScope::enter(pool.clone());
+                    for _ in 0..batches {
+                        sink.ingest(batch.clone(), None).unwrap();
+                    }
+                    black_box(sink);
+                });
+        } else {
+            bencher
+                .with_inputs(|| (agg.new_driver_state(), charge(&pool)))
+                .bench_local_refs(|(state, budget)| {
+                    let _scope = EvalMemoryScope::enter(pool.clone());
+                    for _ in 0..batches {
+                        agg.ingest_driver_batch(state, &batch, Some(budget))
+                            .unwrap();
+                        state.charge_to(budget).unwrap();
+                    }
+                    black_box(state);
+                });
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        if crate::enabled("GOOSE_BENCH_STATS") {
+            let name = if LANES { "tiles" } else { "ordinary" };
+            let (insts, regs) = if LANES {
+                let plan = aggregate_plan(&agg, schema).unwrap();
+                (plan.program.insts.len(), plan.program.num_regs())
+            } else {
+                (0, 0)
+            };
+            let mut hash = DefaultHasher::new();
+            actual.hash(&mut hash);
+            eprintln!(
+                "lane_ir q01_decimal {name} {shape:?} rows={total_rows} groups={} insts={insts} regs={regs} peak_bytes={} hash={:016x}",
+                actual.len(),
+                pool.peak_bytes(),
+                hash.finish(),
             );
         }
     }

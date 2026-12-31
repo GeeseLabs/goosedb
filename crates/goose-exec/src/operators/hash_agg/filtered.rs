@@ -663,21 +663,11 @@ pub struct PreparedArguments {
     pub compiled_ordinary_segments: Vec<SharedOrdinarySegment>,
     compiled_ordinary_slot: Vec<Option<(usize, usize)>>,
     pub compiled_ordinary_fallible: Vec<Option<CompiledProgram>>,
-    fused_decimal: Option<crate::operators::hash_agg::fused_decimal::FusedDecimalPlan>,
 }
 
 impl PreparedArguments {
     pub(crate) fn applies_to(&self, specs: &Arc<Vec<AggSpec>>) -> bool {
         self.source.as_ptr() == Arc::as_ptr(specs)
-    }
-
-    pub fn fused_decimal_plan(
-        &self,
-        specs: &Arc<Vec<AggSpec>>,
-    ) -> Option<&crate::operators::hash_agg::fused_decimal::FusedDecimalPlan> {
-        self.applies_to(specs)
-            .then_some(self.fused_decimal.as_ref())
-            .flatten()
     }
 
     pub fn compile(specs: &Arc<Vec<AggSpec>>, global: bool) -> Option<Self> {
@@ -724,11 +714,6 @@ impl PreparedArguments {
                 (left.is_some() || right.is_some()).then_some(Program::Binary { left, right })
             })
             .collect();
-        let fused_decimal =
-            crate::operators::hash_agg::fused_decimal::FusedDecimalPlan::compile_with_schema(
-                specs,
-                input_schema,
-            );
         let mut compiled_filters = Vec::new();
         let mut compiled_ordinary_fallible = Vec::new();
         let mut compiled_ordinary_segments = Vec::new();
@@ -846,7 +831,6 @@ impl PreparedArguments {
             );
         }
         (programs.iter().any(Option::is_some)
-            || fused_decimal.is_some()
             || compiled_filters.iter().any(Option::is_some)
             || !compiled_ordinary_segments.is_empty()
             || compiled_ordinary_fallible.iter().any(Option::is_some))
@@ -857,7 +841,6 @@ impl PreparedArguments {
             compiled_ordinary_segments,
             compiled_ordinary_slot,
             compiled_ordinary_fallible,
-            fused_decimal,
         })
     }
 }

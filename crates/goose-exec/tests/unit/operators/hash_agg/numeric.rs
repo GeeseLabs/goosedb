@@ -841,6 +841,7 @@ fn register_bytes(agg: &Arc<HashAggExec>, schema: &Schema) -> usize {
     size_of_val(file.lo.as_slice())
         + size_of_val(file.hi.as_slice())
         + size_of_val(file.valid.as_slice())
+        + size_of_val(file.dec64_bound.as_slice())
 }
 
 #[test]
@@ -3122,6 +3123,7 @@ fn decimal_register(values: [i128; TILE_LANES], valid: u64) -> TileRegisterFile 
         lo: vec![values.map(|v| v as u64)],
         hi: vec![values.map(|v| (v >> 64) as i64)],
         valid: vec![valid],
+        dec64_bound: vec![u64::MAX],
     }
 }
 

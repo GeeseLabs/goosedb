@@ -558,9 +558,6 @@ pub mod operators {
         pub mod filtered {
             pub use crate::operators::hash_agg::filtered::*;
         }
-        pub mod fused_decimal {
-            pub use crate::operators::hash_agg::fused_decimal::*;
-        }
         pub mod moments {
             pub use crate::operators::hash_agg::moments::*;
         }

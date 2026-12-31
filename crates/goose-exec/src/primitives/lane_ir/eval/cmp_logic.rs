@@ -22,7 +22,6 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval::TileStepCtx;
 use crate::primitives::lane_ir::eval::reg_bin_refs;
 use crate::primitives::lane_ir::tile_mask_for_len;
-use crate::primitives::span::Wide128;
 
 /// Packs 64 `{0, 1}` bytes into a 64-bit word (lane `i` -> bit `i`) without branches or
 /// variable shifts, allowing LLVM to auto-vectorize fixed-64 comparison loops cleanly.
@@ -203,16 +202,49 @@ pub(crate) fn eval_cmp128(ctx: &mut TileStepCtx<'_>, dst: Reg, op: CmpOp, lhs: R
     let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
     let vmask = ctx.regs.valid[l] & ctx.regs.valid[r] & ctx.active_mask;
     ctx.regs.valid[d] = vmask;
+    if ctx.regs.is_dec64(l) && ctx.regs.is_dec64(r) {
+        let mut flags = [0u8; TILE_LANES];
+        let al = &ctx.regs.lo[l];
+        let ar = &ctx.regs.lo[r];
+        match op {
+            CmpOp::Eq => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from(al[i] == ar[i]);
+                }
+            }
+            CmpOp::NotEq => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from(al[i] != ar[i]);
+                }
+            }
+            CmpOp::Lt => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from((al[i] as i64) < (ar[i] as i64));
+                }
+            }
+            CmpOp::LtEq => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from((al[i] as i64) <= (ar[i] as i64));
+                }
+            }
+            CmpOp::Gt => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from((al[i] as i64) > (ar[i] as i64));
+                }
+            }
+            CmpOp::GtEq => {
+                for i in 0..ctx.tile_len {
+                    flags[i] = u8::from((al[i] as i64) >= (ar[i] as i64));
+                }
+            }
+        }
+        ctx.regs.lo[d][0] = pack_bool64(&flags) & vmask;
+        return;
+    }
     let mut bits = 0u64;
     for i in 0..ctx.tile_len {
-        let a = Wide128 {
-            lo: ctx.regs.lo[l][i],
-            hi: ctx.regs.hi[l][i],
-        };
-        let b = Wide128 {
-            lo: ctx.regs.lo[r][i],
-            hi: ctx.regs.hi[r][i],
-        };
+        let a = ctx.regs.wide_lane(l, i);
+        let b = ctx.regs.wide_lane(r, i);
         let ord = a.cmp_signed(b);
         let pass = match op {
             CmpOp::Eq => ord.is_eq(),
@@ -313,7 +345,11 @@ pub(crate) fn eval_select(
         } else {
             ctx.regs.lo[d] = ctx.regs.lo[t];
             if ty == LaneType::Wide128 {
-                ctx.regs.hi[d] = ctx.regs.hi[t];
+                let bt = ctx.regs.dec64_bound[t];
+                ctx.regs.dec64_bound[d] = bt;
+                if (bt as i64) < 0 {
+                    ctx.regs.hi[d] = ctx.regs.hi[t];
+                }
             }
         }
         return;
@@ -330,10 +366,28 @@ pub(crate) fn eval_select(
             dl[i] = (tl[i] & mask) | (el[i] & !mask);
         }
         if ty == LaneType::Wide128 {
-            let (th, eh, dh) = reg_bin_refs(&mut ctx.regs.hi, d, t, e);
-            for i in 0..TILE_LANES {
-                let mask = 0i64.wrapping_sub(((take_then >> i) & 1) as i64);
-                dh[i] = (th[i] & mask) | (eh[i] & !mask);
+            let bt = ctx.regs.dec64_bound[t];
+            let be = ctx.regs.dec64_bound[e];
+            if (bt as i64) >= 0 && (be as i64) >= 0 {
+                ctx.regs.dec64_bound[d] = bt.max(be);
+            } else {
+                let t_narrow = (bt as i64) >= 0;
+                let e_narrow = (be as i64) >= 0;
+                for i in 0..ctx.tile_len {
+                    let th = if t_narrow {
+                        (ctx.regs.lo[t][i] as i64) >> 63
+                    } else {
+                        ctx.regs.hi[t][i]
+                    };
+                    let eh = if e_narrow {
+                        (ctx.regs.lo[e][i] as i64) >> 63
+                    } else {
+                        ctx.regs.hi[e][i]
+                    };
+                    let mask = 0i64.wrapping_sub(((take_then >> i) & 1) as i64);
+                    ctx.regs.hi[d][i] = (th & mask) | (eh & !mask);
+                }
+                ctx.regs.mark_wide(d);
             }
         }
     }

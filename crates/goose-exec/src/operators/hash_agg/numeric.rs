@@ -733,60 +733,6 @@ impl NumericAcc {
         true
     }
 
-    pub(crate) fn can_commit_small_deltas(
-        &self,
-        num_groups: usize,
-        deltas: &[i128; SMALL_DECIMAL_GROUPS],
-        counts: &[u64; SMALL_DECIMAL_GROUPS],
-        max_swing: u128,
-    ) -> bool {
-        match self {
-            Self::DecimalLimbs { totals, .. } => totals.len() >= num_groups,
-            Self::DecimalSum { sums, flags } => {
-                sums.len() >= num_groups
-                    && (0..num_groups).all(|g| {
-                        counts[g] == 0
-                            || ((flags[g] & SUM_OVERFLOW) == 0
-                                && sums[g].unsigned_abs().saturating_add(max_swing)
-                                    < i128::MAX as u128
-                                && sums[g].checked_add(deltas[g]).is_some())
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn commit_small_deltas(
-        &mut self,
-        num_groups: usize,
-        deltas: &[i128; SMALL_DECIMAL_GROUPS],
-        counts: &[u64; SMALL_DECIMAL_GROUPS],
-    ) {
-        match self {
-            Self::DecimalSum { sums, flags } => {
-                for g in 0..num_groups {
-                    if counts[g] != 0 {
-                        sums[g] += deltas[g];
-                        flags[g] |= SUM_VALID;
-                    }
-                }
-            }
-            Self::DecimalLimbs {
-                totals,
-                counts: dst_counts,
-                ..
-            } => {
-                for g in 0..num_groups {
-                    if counts[g] != 0 {
-                        totals[g].add(deltas[g]);
-                        dst_counts[g] += counts[g];
-                    }
-                }
-            }
-            _ => unreachable!("validated by can_commit_small_deltas"),
-        }
-    }
-
     /// A narrow SUM and a wide AVG of the same selected values can share a single
     /// grouped pass. The change in SUM is exactly the contribution to AVG unless
     /// a prefix wraps. In that case both original accumulators are still untouched.

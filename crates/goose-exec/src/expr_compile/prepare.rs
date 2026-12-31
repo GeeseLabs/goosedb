@@ -814,81 +814,156 @@ pub(crate) fn physical_type_compatible(col: &Vector, expected: &DataType) -> boo
     physical == *expected || expected.allows_narrow_i64_physical(&physical)
 }
 
-fn decimal_flat_entry_within_precision(
+fn decimal_flat_entry_max_abs(
     flat: &FlatVector,
     idx: usize,
     limit128: u128,
     limit64: Option<u64>,
-) -> bool {
+) -> Option<u128> {
     match flat {
         FlatVector::Decimal128 { values, nulls, .. } => {
             let vals = values.as_slice();
-            idx < vals.len()
-                && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
-                    || vals[idx].unsigned_abs() < limit128)
+            if idx >= vals.len() {
+                return None;
+            }
+            if nulls.as_ref().is_some_and(|n| !n.is_set(idx)) {
+                return Some(0);
+            }
+            let mag = vals[idx].unsigned_abs();
+            (mag < limit128).then_some(mag)
         }
         FlatVector::Int64 { values, nulls } if limit64.is_some() => {
-            let Some(limit64) = limit64 else {
-                return false;
-            };
+            let limit64 = limit64?;
             let vals = values.as_slice();
-            idx < vals.len()
-                && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
-                    || vals[idx].unsigned_abs() < limit64)
+            if idx >= vals.len() {
+                return None;
+            }
+            if nulls.as_ref().is_some_and(|n| !n.is_set(idx)) {
+                return Some(0);
+            }
+            let mag = vals[idx].unsigned_abs();
+            (mag < limit64).then_some(u128::from(mag))
         }
-        _ => true,
+        _ => Some(u128::MAX),
     }
 }
 
-fn decimal_flat_within_precision(flat: &FlatVector, limit128: u128, limit64: Option<u64>) -> bool {
+#[inline(always)]
+fn clamp_dec64_bound(max_abs: u128) -> u64 {
+    if max_abs < (1_u128 << 63) {
+        max_abs as u64
+    } else {
+        u64::MAX
+    }
+}
+
+fn decimal_flat_max_abs(flat: &FlatVector, limit128: u128, limit64: Option<u64>) -> Option<u64> {
     match flat {
-        FlatVector::Decimal128 { values, nulls, .. } => {
-            values.as_slice().iter().enumerate().all(|(i, &v)| {
-                nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit128
-            })
-        }
+        FlatVector::Decimal128 { values, nulls, .. } => match nulls {
+            None => {
+                let max_abs = values
+                    .as_slice()
+                    .iter()
+                    .fold(0_u128, |max, &v| max.max(v.unsigned_abs()));
+                (max_abs < limit128).then(|| clamp_dec64_bound(max_abs))
+            }
+            Some(nulls) => {
+                let mut max_abs = 0_u128;
+                for (i, &v) in values.as_slice().iter().enumerate() {
+                    if nulls.is_set(i) {
+                        let mag = v.unsigned_abs();
+                        if mag >= limit128 {
+                            return None;
+                        }
+                        max_abs = max_abs.max(mag);
+                    }
+                }
+                Some(clamp_dec64_bound(max_abs))
+            }
+        },
         FlatVector::Int64 { values, nulls } if limit64.is_some() => {
-            let Some(limit64) = limit64 else {
-                return false;
-            };
-            values.as_slice().iter().enumerate().all(|(i, &v)| {
-                nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit64
-            })
+            let limit64 = limit64?;
+            match nulls {
+                None => {
+                    let max_abs = values
+                        .as_slice()
+                        .iter()
+                        .fold(0_u64, |max, &v| max.max(v.unsigned_abs()));
+                    (max_abs < limit64).then_some(if (max_abs as i64) >= 0 {
+                        max_abs
+                    } else {
+                        u64::MAX
+                    })
+                }
+                Some(nulls) => {
+                    let mut max_abs = 0_u64;
+                    for (i, &v) in values.as_slice().iter().enumerate() {
+                        if nulls.is_set(i) {
+                            let mag = v.unsigned_abs();
+                            if mag >= limit64 {
+                                return None;
+                            }
+                            max_abs = max_abs.max(mag);
+                        }
+                    }
+                    Some(if (max_abs as i64) >= 0 {
+                        max_abs
+                    } else {
+                        u64::MAX
+                    })
+                }
+            }
         }
-        _ => true,
+        _ => Some(u64::MAX),
     }
 }
 
-pub(crate) fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+/// Verifies every valid coefficient in `col` has `|v| < 10^precision` and returns an upper
+/// magnitude bound suitable for `Dec64` tile execution (`< 2^63` when narrow, `u64::MAX` when
+/// wide).
+pub(crate) fn decimal_column_max_abs(col: &Vector, precision: u8) -> Option<u64> {
     let limit128 = 10_u128.pow(u32::from(precision));
     let limit64 = (1..=18)
         .contains(&precision)
         .then(|| 10_u64.pow(u32::from(precision)));
     match col {
-        Vector::Flat(flat) => decimal_flat_within_precision(flat, limit128, limit64),
+        Vector::Flat(flat) => decimal_flat_max_abs(flat, limit128, limit64),
         Vector::Constant(c) => match *c.value() {
-            ScalarValue::Decimal128(v, ..) => v.unsigned_abs() < limit128,
-            ScalarValue::Int64(v) => limit64.is_some_and(|limit| v.unsigned_abs() < limit),
-            ScalarValue::Null(_) => true,
-            _ => false,
+            ScalarValue::Decimal128(v, ..) => {
+                let mag = v.unsigned_abs();
+                (mag < limit128).then(|| clamp_dec64_bound(mag))
+            }
+            ScalarValue::Int64(v) => limit64.and_then(|limit| {
+                let mag = v.unsigned_abs();
+                (mag < limit).then_some(if (mag as i64) >= 0 { mag } else { u64::MAX })
+            }),
+            ScalarValue::Null(_) => Some(0),
+            _ => None,
         },
         Vector::Dictionary(d) => {
             if d.values.len() <= d.indices.len() {
-                return decimal_flat_within_precision(d.values.as_ref(), limit128, limit64);
+                return decimal_flat_max_abs(d.values.as_ref(), limit128, limit64);
             }
-            d.indices.as_slice().iter().enumerate().all(|(row, &code)| {
+            let mut max_abs = 0_u128;
+            for (row, &code) in d.indices.as_slice().iter().enumerate() {
                 if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                    return true;
+                    continue;
                 }
-                decimal_flat_entry_within_precision(
+                let mag = decimal_flat_entry_max_abs(
                     d.values.as_ref(),
                     code as usize,
                     limit128,
                     limit64,
-                )
-            })
+                )?;
+                max_abs = max_abs.max(mag);
+            }
+            Some(clamp_dec64_bound(max_abs))
         }
     }
+}
+
+pub(crate) fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+    decimal_column_max_abs(col, precision).is_some()
 }
 
 /// Checks whether every decimal column feeding decimal computation in `expr`

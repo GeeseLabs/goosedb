@@ -111,7 +111,10 @@ fn eval_try_recursive(
         } else {
             sub_regs.lo[i] = p.outer_regs.lo[o];
             if lane_ty == LaneType::Wide128 {
-                sub_regs.hi[i] = p.outer_regs.hi[o];
+                sub_regs.dec64_bound[i] = p.outer_regs.dec64_bound[o];
+                if !p.outer_regs.is_dec64(o) {
+                    sub_regs.hi[i] = p.outer_regs.hi[o];
+                }
             }
         }
     }
@@ -152,9 +155,12 @@ fn eval_try_recursive(
                     let mut rem = sub_valid;
                     while rem != 0 {
                         let lane = rem.trailing_zeros() as usize;
-                        acc.lo[lane] = sub_regs.lo[r][lane];
                         if acc.lane_ty == LaneType::Wide128 {
-                            acc.hi[lane] = sub_regs.hi[r][lane];
+                            let w = sub_regs.wide_lane(r, lane);
+                            acc.lo[lane] = w.lo;
+                            acc.hi[lane] = w.hi;
+                        } else {
+                            acc.lo[lane] = sub_regs.lo[r][lane];
                         }
                         rem &= rem - 1;
                     }
@@ -231,6 +237,9 @@ pub(crate) fn eval_try_subprogram(
         if result_lane_ty == LaneType::Vector {
             let slot = program.vec_slot(dst);
             host.vecs.slots[slot] = TileVecValue::AllNull;
+        } else if result_lane_ty == LaneType::Wide128 {
+            ctx.regs.lo[d][..ctx.tile_len].fill(0);
+            ctx.regs.dec64_bound[d] = 0;
         } else {
             ctx.regs.lo[d][0] = 0;
         }
@@ -280,6 +289,7 @@ pub(crate) fn eval_try_subprogram(
                 ctx.regs.lo[d] = acc.lo;
                 if acc.lane_ty == LaneType::Wide128 {
                     ctx.regs.hi[d] = acc.hi;
+                    ctx.regs.mark_wide(d);
                 }
             }
         }

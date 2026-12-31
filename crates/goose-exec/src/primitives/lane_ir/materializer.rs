@@ -508,21 +508,30 @@ impl LaneMaterializer {
                 None => vals.extend_exact(src_lo.iter().map(|&v| f64::from_bits(v))),
                 Some(ls) => write_lanes(vals, ls, |i| f64::from_bits(src_lo[i])),
             },
-            LaneOutBuf::Decimal128 { values, .. } => match lanes {
-                None => values.extend_exact(
-                    src_lo
-                        .iter()
-                        .zip(src_hi.iter())
-                        .map(|(&lo, &hi)| Wide128 { lo, hi }.to_i128()),
-                ),
-                Some(ls) => write_lanes(values, ls, |i| {
-                    Wide128 {
-                        lo: src_lo[i],
-                        hi: src_hi[i],
+            LaneOutBuf::Decimal128 { values, .. } => {
+                if regs.is_dec64(reg) {
+                    match lanes {
+                        None => values.extend_exact(src_lo.iter().map(|&lo| i128::from(lo as i64))),
+                        Some(ls) => write_lanes(values, ls, |i| i128::from(src_lo[i] as i64)),
                     }
-                    .to_i128()
-                }),
-            },
+                } else {
+                    match lanes {
+                        None => values.extend_exact(
+                            src_lo
+                                .iter()
+                                .zip(src_hi.iter())
+                                .map(|(&lo, &hi)| Wide128 { lo, hi }.to_i128()),
+                        ),
+                        Some(ls) => write_lanes(values, ls, |i| {
+                            Wide128 {
+                                lo: src_lo[i],
+                                hi: src_hi[i],
+                            }
+                            .to_i128()
+                        }),
+                    }
+                }
+            }
             LaneOutBuf::Vec(_) => unreachable!("handled above"),
         }
         Ok(())
@@ -638,12 +647,18 @@ impl LaneMaterializer {
             }
             LaneOutBuf::Decimal128 { values, .. } => {
                 let dst = values.as_mut_slice();
-                for i in 0..tile_len {
-                    dst[sel_indices[base + i] as usize] = Wide128 {
-                        lo: src_lo[i],
-                        hi: src_hi[i],
+                if regs.is_dec64(reg) {
+                    for i in 0..tile_len {
+                        dst[sel_indices[base + i] as usize] = i128::from(src_lo[i] as i64);
                     }
-                    .to_i128();
+                } else {
+                    for i in 0..tile_len {
+                        dst[sel_indices[base + i] as usize] = Wide128 {
+                            lo: src_lo[i],
+                            hi: src_hi[i],
+                        }
+                        .to_i128();
+                    }
                 }
             }
             LaneOutBuf::Vec(_) => unreachable!("handled above"),

@@ -295,7 +295,7 @@ WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
        AND p_size BETWEEN 1 AND 15 AND l_shipmode IN ('AIR', 'AIR REG')
        AND l_shipinstruct = 'DELIVER IN PERSON')
 ---- fast paths, 1 driver
-agg-fused-decimal,join-direct-lookup,join-direct-probe
+join-direct-lookup,join-direct-probe
 == Q20
 SELECT s_name, s_address
 FROM supplier, nation
