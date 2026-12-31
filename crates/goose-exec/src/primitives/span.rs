@@ -193,6 +193,18 @@ impl Wide192 {
         self.hi = self.hi.wrapping_add(other.hi).wrapping_add(carry_mid);
     }
 
+    #[inline]
+    pub(crate) fn from_wide_decimal(
+        value: crate::operators::hash_agg::numeric::WideDecimal,
+    ) -> Self {
+        let (low, hi) = value.raw_parts();
+        Self {
+            lo: low as u64,
+            mid: (low >> 64) as u64,
+            hi,
+        }
+    }
+
     #[inline(always)]
     pub fn to_wide_decimal(self) -> crate::operators::hash_agg::numeric::WideDecimal {
         let low128 = ((self.mid as u128) << 64) | (self.lo as u128);

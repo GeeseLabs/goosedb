@@ -33,6 +33,10 @@ impl WideDecimal {
         Self { low, high }
     }
 
+    pub(crate) const fn raw_parts(self) -> (u128, i64) {
+        (self.low, self.high)
+    }
+
     #[inline]
     pub fn add(&mut self, value: i128) {
         self.merge(Self {

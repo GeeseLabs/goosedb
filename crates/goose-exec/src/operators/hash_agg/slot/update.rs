@@ -22,8 +22,9 @@ use goose_vector::Vector;
 
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::TypedAccCol;
-use crate::operators::hash_agg::slot::f64_gt_sql;
-use crate::operators::hash_agg::slot::f64_lt_sql;
+use crate::operators::hash_agg::slot::typed::encode_u64_extremum;
+use crate::operators::hash_agg::slot::typed::update_float_extremum;
+use crate::operators::hash_agg::slot::typed::update_integer_extremum;
 
 #[inline(always)]
 fn for_each_global<S: Copy>(
@@ -379,17 +380,12 @@ impl TypedAccCol {
             is_min,
         } = self
         {
-            let mut update = |g: usize, v: i64| {
-                if has_val[g] == 0 || if *is_min { v < vals[g] } else { v > vals[g] } {
-                    vals[g] = v;
-                    has_val[g] = 1;
-                }
-            };
+            let mut update = |g, v| update_integer_extremum(vals, has_val, g, v, *is_min);
             goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, UInt8, UInt16, UInt32, Date32] {
                 match flat {
                     #(FlatVector::Kind { values, nulls } => for_each_grouped(values.as_slice(), nulls.as_ref(), gids, active_rows, |g, v| update(g, i64::from(v))),)*
                     FlatVector::Int64 {values, nulls} | FlatVector::TimestampMicros {values, nulls} => for_each_grouped(values.as_slice(), nulls.as_ref(), gids, active_rows, update),
-                    FlatVector::UInt64 { values, nulls } => for_each_grouped(values.as_slice(), nulls.as_ref(), gids, active_rows, |g, v| update(g, (v as i64) ^ i64::MIN)),
+                    FlatVector::UInt64 { values, nulls } => for_each_grouped(values.as_slice(), nulls.as_ref(), gids, active_rows, |g, v| update(g, encode_u64_extremum(v))),
                     _ => {}
                 }
             });
@@ -444,31 +440,6 @@ impl TypedAccCol {
                     },
                 )
             };
-        }
-
-        macro_rules! grouped_extremum {
-            ($vals:expr, $has_val:expr, $is_min:expr, $values:expr, $nulls:expr, $cast:ty, $lt:expr, $gt:expr) => {{
-                let min = *$is_min;
-                for_each_grouped(
-                    $values.as_slice(),
-                    $nulls.as_ref(),
-                    gids,
-                    active_rows,
-                    |gi, raw| {
-                        let v = raw as $cast;
-                        if $has_val[gi] == 0
-                            || if min {
-                                $lt(v, $vals[gi])
-                            } else {
-                                $gt(v, $vals[gi])
-                            }
-                        {
-                            $vals[gi] = v;
-                            $has_val[gi] = 1;
-                        }
-                    },
-                );
-            }};
         }
 
         goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64] {
@@ -533,11 +504,15 @@ impl TypedAccCol {
                     is_min,
                 },
                 FlatVector::Float64 { values, nulls },
-            ) => {
-                grouped_extremum!(
-                    vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql
-                )
-            }
+            ) => for_each_grouped(
+                values.as_slice(),
+                nulls.as_ref(),
+                gids,
+                active_rows,
+                |g, v| {
+                    update_float_extremum(vals, has_val, g, v, *is_min);
+                },
+            ),
             (
                 Self::ExtremumF64 {
                     vals,
@@ -545,11 +520,15 @@ impl TypedAccCol {
                     is_min,
                 },
                 FlatVector::Float32 { values, nulls },
-            ) => {
-                grouped_extremum!(
-                    vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql
-                )
-            }
+            ) => for_each_grouped(
+                values.as_slice(),
+                nulls.as_ref(),
+                gids,
+                active_rows,
+                |g, v| {
+                    update_float_extremum(vals, has_val, g, f64::from(v), *is_min);
+                },
+            ),
             (col, _) => {
                 if active_rows.is_empty() {
                     for (r, &g) in gids.iter().enumerate() {

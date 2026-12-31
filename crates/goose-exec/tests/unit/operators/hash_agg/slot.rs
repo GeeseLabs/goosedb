@@ -327,7 +327,8 @@ mod slot_tests {
             let spec = AggSpec::from_expr(expr, &schema).unwrap();
             let mut accs = ColumnarAccs::new(Arc::new(vec![spec]));
             accs.push_group();
-            accs.merge_partials(&[0, 0], &[], columns).unwrap_err()
+            accs.merge_partials(&[0, 0, 0], &[0, 1, 0], columns)
+                .unwrap_err()
         };
         let err = merge(&count, &[pair(0, -1)]);
         assert!(err.message.contains("Negative partial aggregate count"));
@@ -337,6 +338,21 @@ mod slot_tests {
         );
         assert_eq!(
             merge(&sum, &[pair(-1, 1), pair(i64::MAX, 0)]).code,
+            goose_ir::ErrorCode::Overflow
+        );
+
+        let int_avg = goose_ir::avg(goose_ir::col("v"));
+        let float_avg = goose_ir::avg(goose_ir::lit(ScalarValue::Float64(1.0)));
+        let constant = || Vector::new_constant(ScalarValue::Float64(1.0), 2);
+        let err = merge(&float_avg, &[constant(), pair(1, -1)]);
+        assert!(err.message.contains("Negative partial aggregate count"));
+        assert_eq!(
+            merge(&int_avg, &[pair(-1, 1), pair(i64::MAX, 0), pair(1, 1)]).code,
+            goose_ir::ErrorCode::Overflow
+        );
+        // Two maximal counts still fit in the unsigned AVG denominator.
+        assert_eq!(
+            merge(&float_avg, &[constant(), pair(i64::MAX, i64::MAX)]).code,
             goose_ir::ErrorCode::Overflow
         );
     }
