@@ -64,6 +64,7 @@ pub enum FusedAggSink {
 /// Finished per-driver outcome passed from pipeline execution to finalization.
 pub enum FusedDriverOutcome {
     Primitive(Box<PrimitiveMode>, MemoryReservation),
+    Evicted,
     Fallback(Box<DriverAggState>, MemoryReservation),
 }
 
@@ -184,7 +185,7 @@ impl FusedAggSink {
                 driver.check_poison()?;
                 if matches!(&driver.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups())
                 {
-                    driver.transition_to_fallback(check, None)?;
+                    driver.evict(check, None)?;
                 }
                 if let DriverStateKind::Fallback(agg_sink) = &mut driver.state {
                     agg_sink.flush_memory()?;
@@ -207,8 +208,9 @@ impl FusedAggSink {
                     .into_inner()
             }
         };
-        driver.check_poison()?;
         match driver.state {
+            DriverStateKind::Evicted => Ok(FusedDriverOutcome::Evicted),
+            DriverStateKind::Failed(err) => Err(err.into()),
             DriverStateKind::Primitive(inner) => Ok(FusedDriverOutcome::Primitive(
                 inner.into_mode(),
                 driver.reservation,
@@ -563,12 +565,24 @@ pub(crate) fn finalize_fused_primitives(
     let any_fallback = outcomes
         .iter()
         .any(|o| matches!(o, FusedDriverOutcome::Fallback(..)));
-    if any_fallback {
+    // An evicted driver may have resumed and finished in packed state.
+    // Finalize its committed prefix even when no table remains in memory.
+    let spilled = spill_coord.filter(|spill| spill.has_spilled());
+    if any_fallback || spilled.is_some() {
+        let mut hashes = Vec::new();
         let mut pairs = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             match outcome {
+                FusedDriverOutcome::Evicted => debug_assert!(spilled.is_some()),
                 FusedDriverOutcome::Fallback(st, res) => pairs.push((*st, res)),
                 FusedDriverOutcome::Primitive(mode, source) => {
+                    if let Some(spill) = spilled {
+                        mode.for_each_partial_chunk(plan, &|| ctx.check_cancelled(), |chunk| {
+                            spill.spill_partial_batch(chunk, &mut hashes, None)
+                        })?;
+                        drop((mode, source));
+                        continue;
+                    }
                     let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
                     let mut st = plan.agg_exec.new_driver_state();
                     mode.for_each_partial_chunk(plan, &|| ctx.check_cancelled(), |chunk| {

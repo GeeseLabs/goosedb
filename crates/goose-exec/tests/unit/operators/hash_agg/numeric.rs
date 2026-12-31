@@ -1263,6 +1263,167 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
     }
 }
 
+#[test]
+fn packed_groups_resume_after_writing_the_committed_prefix() {
+    use goose_exec::MemoryPool;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_vector::SpillRuntime;
+
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let input = |n| {
+        RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_fn(n, |i| i as i64),
+                nulls: None,
+            })],
+        )
+        .unwrap()
+    };
+
+    let pool = MemoryPool::new(8 << 20);
+    let first = input(2048);
+    let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+    sink.ingest(first.clone(), None).unwrap();
+    let limit = pool.reserved_bytes();
+    drop(sink);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // The second driver must evict the first to admit its initial table. Check
+    // both a completely spilled result and overlapping keys across drivers.
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let catalog = Default::default();
+    for overlap in [0, 65] {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let pool = MemoryPool::new(limit);
+        let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(pool.clone())
+            .with_spill_runtime(disk.clone());
+        let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
+        let out = op
+            .fused_merge(vec![first.clone(), input(overlap)], &ctx)
+            .unwrap();
+        assert!(disk.bytes_spilled() > 0);
+        let mut rows = goose_test_kit::fixtures::batches_to_rows(&out);
+        rows.sort_unstable();
+        assert_eq!(rows.len(), first.num_rows);
+        for (i, row) in rows.into_iter().enumerate() {
+            assert_eq!(
+                row,
+                [
+                    ScalarValue::Int64(i as i64),
+                    ScalarValue::Int64(1 + i64::from(i < overlap))
+                ]
+            );
+        }
+        drop((out, op, ctx));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    // A new batch after explicit eviction must still use the packed program.
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let spill = Arc::new(AggSpillCoordinator::new(
+        agg.clone(),
+        disk,
+        128,
+        Some(&pool),
+        1,
+    ));
+    let mut sink = agg
+        .fused_sink_with_spill(&schema, Some(spill.clone()), pool.clone())
+        .unwrap();
+    sink.ingest(first, None).unwrap();
+    sink.flush_memory(&|| Ok(())).unwrap();
+    assert!(spill.has_spilled());
+    sink.ingest(input(65), None).unwrap();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        FusedDriverOutcome::Primitive(..)
+    ));
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn split_spill_tile_preserves_the_second_half_of_the_validity_bitmap() {
+    use goose_exec::MemoryPool;
+    use goose_exec::MemoryReservation;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::nullable("v", DataType::Int64),
+    ])
+    .with_global_ids();
+    let agg = single_aggregate(
+        &schema,
+        vec![col_ref(schema.field(0))],
+        &[count(col_ref(schema.field(1)))],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pool = MemoryPool::new(512 << 10);
+    let spill = Arc::new(AggSpillCoordinator::new(
+        agg.clone(),
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.path())),
+        64,
+        Some(&pool),
+        1,
+    ));
+    let mut sink = agg
+        .fused_sink_with_spill(&schema, Some(spill.clone()), pool.clone())
+        .unwrap();
+
+    // Only the initial table fits. The 64 distinct keys cannot be probed together.
+    let mut held = MemoryReservation::new(Some(pool.clone()), "OtherDriver");
+    held.try_grow(pool.available_bytes()).unwrap();
+    let input = goose_test_kit::fixtures::row_batch(
+        &schema,
+        &[
+            (0..64).map(ScalarValue::Int64).collect(),
+            (0..64)
+                .map(|i| {
+                    if i < 32 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(i)
+                    }
+                })
+                .collect(),
+        ],
+    );
+    sink.ingest(input, None).unwrap();
+    assert!(spill.has_spilled());
+    drop(held);
+    sink.flush_memory(&|| Ok(())).unwrap();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        FusedDriverOutcome::Evicted
+    ));
+    let output = spill
+        .finalize(Vec::new(), None, Some(pool.clone()), None, None)
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(batch) = output.next_batch().unwrap() {
+        rows.extend(goose_test_kit::fixtures::batches_to_rows(&[batch]));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows.len(), 64);
+    for (i, row) in rows.into_iter().enumerate() {
+        assert_eq!(
+            row,
+            [
+                ScalarValue::Int64(i as i64),
+                ScalarValue::Int64(i64::from(i >= 32))
+            ]
+        );
+    }
+    drop((output, spill));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
 /// The merge must admit its full storage while the source table is still live.
 /// A failed partition must leave no output or metrics behind before replay.
 #[test]
