@@ -854,6 +854,42 @@ impl NumericAcc {
         }
     }
 
+    /// Updates a decimal accumulator (`DecimalSum`, `DecimalLimbs`, or `DecimalExtremum`) directly
+    /// from a raw `i128` slice and `(group_id, row_index)` iterator of valid rows.
+    pub(crate) fn update_decimal_slice(
+        &mut self,
+        values: &[i128],
+        rows: impl Iterator<Item = (usize, usize)>,
+    ) {
+        let (input_rows, max_rows) = rows.size_hint();
+        match self {
+            Self::DecimalSum { sums, flags } => {
+                update_decimal_sum(sums, flags, values, rows, |v| v);
+            }
+            Self::DecimalLimbs { totals, counts, .. } => {
+                update_decimal_limbs(
+                    totals,
+                    counts,
+                    values,
+                    (input_rows, max_rows),
+                    rows,
+                    goose_function::kernels::decimal_magnitude_bound,
+                    |v| v,
+                );
+            }
+            Self::DecimalExtremum {
+                values: extrema,
+                valid,
+                min,
+            } => {
+                for (g, r) in rows {
+                    add_extreme(&mut extrema[g], &mut valid[g], *min, values[r]);
+                }
+            }
+            _ => unreachable!("update_decimal_slice only supports decimal accumulators"),
+        }
+    }
+
     fn update_valid(
         &mut self,
         flat: &FlatVector,

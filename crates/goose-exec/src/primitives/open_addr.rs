@@ -639,10 +639,20 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         outcome
     }
 
+    /// Read-only lookup for an already-populated table, returning the group ID if present.
+    #[inline]
+    pub(crate) fn lookup_group(&self, key: &K, hash: u64, is_null: bool) -> Option<u32> {
+        if is_null {
+            self.keys.null_group
+        } else {
+            key_slot(&self.slots, &self.keys.values, hash, key).ok()
+        }
+    }
+
     /// Admit key storage bytes and accumulator capacity separately. Only
     /// distinct new groups need space. Refusal leaves the whole tile replayable.
     #[inline]
-    pub(super) fn probe_groups<E>(
+    pub(crate) fn probe_groups<E>(
         &mut self,
         input: ProbeInput<'_, K>,
         gids: &mut [u32],
