@@ -2896,3 +2896,195 @@ fn outer_disjunctive_semi_handles_pruned_and_reordered_project_below_innermost_l
         "expected LeftSemi pushed below Aggregate on k:\n{tree_c}"
     );
 }
+
+#[test]
+fn volatile_projection_blocks_sibling_predicate_pushdown_and_allows_non_volatile() {
+    let base = scan("t", &["id"]);
+    let volatile_exprs = [
+        ("random", scalar_fn(ScalarFunc::Random, vec![])),
+        ("uuid", scalar_fn(ScalarFunc::Uuid, vec![])),
+    ];
+    for (label, vol_expr) in volatile_exprs {
+        // Direct subquery projection:
+        // SELECT v FROM (SELECT <volatile>() AS v, id FROM t) WHERE id > 0
+        let proj = goose_optimizer::test_utils::project_named(
+            base.clone(),
+            vec![(vol_expr.clone(), "v"), (col("id"), "id")],
+        );
+        let filtered = filter(proj, col("id").gt(lit(0i64)));
+        let outer = goose_optimizer::test_utils::project_named(filtered, vec![(col("v"), "v")]);
+        let plan = goose_ir::test_support::bind_test_plan(outer);
+
+        let (rule_out, rule_changed) = PredicatePushdown.optimize(plan.clone()).unwrap();
+        assert!(
+            !rule_changed,
+            "{label}: PredicatePushdown must not cross volatile Project:\n{}",
+            rule_out.display_tree()
+        );
+
+        let full_out = goose_optimizer::Optimizer::default()
+            .optimize(plan)
+            .unwrap();
+        let tree = full_out.display_tree();
+        let filter_pos = tree.find("Filter:").expect("Filter must remain");
+        let random_pos = tree
+            .find("RANDOM()")
+            .or_else(|| tree.find("UUID()"))
+            .expect("volatile expression must remain");
+        assert!(
+            filter_pos < random_pos,
+            "{label}: Filter must stay above volatile Project under full Optimizer:\n{tree}"
+        );
+        assert!(
+            !tree.contains("filters=["),
+            "{label}: scan must not receive pushed filter across volatile Project:\n{tree}"
+        );
+
+        // Affine inverse sibling across volatile Project must also stay blocked:
+        // SELECT v FROM (SELECT <volatile>() AS v, id + 1 AS y FROM (SELECT id FROM t WHERE id <=
+        // 10)) WHERE y > 5
+        let bounded = filter(base.clone(), col("id").lte(lit(10i64)));
+        let affine_proj = goose_optimizer::test_utils::project_named(
+            bounded,
+            vec![(vol_expr, "v"), (col("id") + lit(1i64), "y")],
+        );
+        let affine_plan =
+            goose_ir::test_support::bind_test_plan(filter(affine_proj, col("y").gt(lit(5i64))));
+        let (affine_out, _) = PredicatePushdown.optimize(affine_plan).unwrap();
+        assert!(
+            matches!(affine_out, LogicalPlan::Filter { .. }),
+            "{label}: affine inverse must not cross volatile Project:\n{}",
+            affine_out.display_tree()
+        );
+        assert!(
+            !affine_out.any_expr(&mut |e| e.to_string().contains("(id > 4)")),
+            "{label}: affine inverse pushed across volatile Project:\n{}",
+            affine_out.display_tree()
+        );
+    }
+
+    // Positive control: non-volatile infallible sibling (XXHASH64) still allows pushdown.
+    let pure_proj = goose_optimizer::test_utils::project_named(
+        base,
+        vec![
+            (scalar_fn(ScalarFunc::Xxhash64, vec![col("id")]), "h"),
+            (col("id"), "id"),
+        ],
+    );
+    let pure_plan =
+        goose_ir::test_support::bind_test_plan(filter(pure_proj, col("id").gt(lit(0i64))));
+    let (pure_out, pure_changed) = PredicatePushdown.optimize(pure_plan).unwrap();
+    assert!(
+        pure_changed && matches!(pure_out, LogicalPlan::Project { .. }),
+        "non-volatile infallible projection sibling must still allow pushdown:\n{}",
+        pure_out.display_tree()
+    );
+}
+
+#[test]
+fn volatile_consumer_projection_blocks_materialized_cte_bound_derivation() {
+    let build_cte_plan = |sibling_expr: Expr| {
+        let cte_def_plan =
+            goose_optimizer::test_utils::project_named(scan("t", &["id"]), vec![(col("id"), "id")]);
+        let cte_schema = cte_def_plan.schema();
+        let cte_ref = LogicalPlan::CteRef {
+            id: 1,
+            schema: cte_schema,
+        };
+        let consumer_proj = goose_optimizer::test_utils::project_named(
+            cte_ref,
+            vec![(col("id"), "id"), (sibling_expr, "r")],
+        );
+        let body = filter(consumer_proj, col("id").gt(lit(5i64)));
+        goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
+            ctes: vec![goose_ir::CteDef {
+                id: 1,
+                plan: cte_def_plan,
+                materialized: true,
+            }],
+            body: Box::new(body),
+        })
+    };
+
+    // Negative case: volatile consumer projection (RANDOM()) must block BOTH direct
+    // pushdown and MATERIALIZED CTE bound derivation.
+    let volatile_plan = build_cte_plan(scalar_fn(ScalarFunc::Random, vec![]));
+    for (stage, out) in [
+        (
+            "PredicatePushdown",
+            PredicatePushdown.optimize(volatile_plan.clone()).unwrap().0,
+        ),
+        (
+            "Optimizer::default",
+            goose_optimizer::Optimizer::default()
+                .optimize(volatile_plan)
+                .unwrap(),
+        ),
+    ] {
+        let LogicalPlan::WithCtes { ctes, body } = &out else {
+            panic!("{stage}: expected WithCtes, got:\n{}", out.display_tree());
+        };
+        let cte_tree = ctes[0].plan.display_tree();
+        assert!(
+            !cte_tree.contains("Filter:") && !cte_tree.contains("filters=["),
+            "{stage}: volatile consumer projection leaked filter into MATERIALIZED CTE:\n{}",
+            out.display_tree()
+        );
+        let body_tree = body.display_tree();
+        let filter_pos = body_tree.find("Filter:").expect("Body Filter must remain");
+        let random_pos = body_tree
+            .find("RANDOM()")
+            .expect("Body RANDOM() must remain");
+        assert!(
+            filter_pos < random_pos,
+            "{stage}: Body Filter must stay above volatile Project:\n{}",
+            out.display_tree()
+        );
+    }
+
+    // Negative case: volatile filter below an outer filter must not leak outer bounds into CTE.
+    let cte_def_plan =
+        goose_optimizer::test_utils::project_named(scan("t", &["id"]), vec![(col("id"), "id")]);
+    let cte_ref = LogicalPlan::CteRef {
+        id: 1,
+        schema: cte_def_plan.schema(),
+    };
+    let volatile_filter_body = filter(
+        filter(
+            cte_ref,
+            scalar_fn(ScalarFunc::Random, vec![]).gt(lit(0.5f64)),
+        ),
+        col("id").gt(lit(5i64)),
+    );
+    let volatile_filter_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: cte_def_plan,
+            materialized: true,
+        }],
+        body: Box::new(volatile_filter_body),
+    });
+    let (vf_out, _) = PredicatePushdown.optimize(volatile_filter_plan).unwrap();
+    let LogicalPlan::WithCtes { ctes, .. } = &vf_out else {
+        panic!("expected WithCtes:\n{}", vf_out.display_tree());
+    };
+    assert!(
+        !ctes[0].plan.display_tree().contains("Filter:")
+            && !ctes[0].plan.display_tree().contains("filters=["),
+        "volatile consumer filter must not leak outer filter into MATERIALIZED CTE:\n{}",
+        vf_out.display_tree()
+    );
+
+    // Positive control: non-volatile infallible sibling (XXHASH64) still derives CTE bounds.
+    let pure_plan = build_cte_plan(scalar_fn(ScalarFunc::Xxhash64, vec![col("id")]));
+    let (pure_out, pure_changed) = PredicatePushdown.optimize(pure_plan).unwrap();
+    assert!(pure_changed);
+    let LogicalPlan::WithCtes { ctes, .. } = &pure_out else {
+        panic!("expected WithCtes:\n{}", pure_out.display_tree());
+    };
+    assert!(
+        ctes[0].plan.display_tree().contains("filters=["),
+        "non-volatile infallible consumer projection should still derive CTE bounds:\n{}",
+        pure_out.display_tree()
+    );
+}

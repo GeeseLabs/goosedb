@@ -26,6 +26,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::Volatility;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
@@ -824,16 +825,48 @@ pub(crate) fn aggr_exprs_safe_for_pushdown(
     })
 }
 
+/// Returns whether `expr` has non-volatile evaluation semantics.
+pub(crate) fn expr_is_non_volatile(expr: &Expr) -> bool {
+    expr.intrinsic_properties().volatility != Volatility::Volatile
+}
+
+/// Returns whether every expression in a `Project` is non-volatile so a filter
+/// above it cannot alter how many times volatile calls execute.
+pub(crate) fn project_exprs_non_volatile(exprs: &[Expr]) -> bool {
+    exprs.iter().all(expr_is_non_volatile)
+}
+
+fn project_exprs_infallible(
+    exprs: &[Expr],
+    schema: &Schema,
+    props: Option<&LogicalProperties>,
+) -> bool {
+    exprs.iter().all(|e| {
+        expr_is_infallible(e, Some(schema))
+            || props.is_some_and(|p| {
+                expr_proven_numeric_bound(e, schema, p, false).is_some()
+                    || offset::date_offset(e, schema, p).is_some()
+            })
+    })
+}
+
 pub(crate) fn project_siblings_infallible(
     exprs: &[Expr],
     schema: &Schema,
     props: &LogicalProperties,
 ) -> bool {
-    exprs.iter().all(|e| {
-        expr_is_infallible(e, Some(schema))
-            || expr_proven_numeric_bound(e, schema, props, false).is_some()
-            || offset::date_offset(e, schema, props).is_some()
-    })
+    project_exprs_infallible(exprs, schema, Some(props))
+}
+
+/// Single SSOT predicate for whether all sibling expressions of a `Project` may
+/// be skipped when a filter crosses the projection: every expression must be
+/// both infallible and non-volatile.
+pub(crate) fn project_siblings_crossable(
+    exprs: &[Expr],
+    schema: &Schema,
+    props: Option<&LogicalProperties>,
+) -> bool {
+    project_exprs_non_volatile(exprs) && project_exprs_infallible(exprs, schema, props)
 }
 
 impl PartitionKeys {
