@@ -27,6 +27,19 @@ use crate::primitives::span::ColumnSpan;
 use crate::primitives::span::MutColumnSpan;
 use crate::primitives::span::Wide128;
 
+// Bound the selection once per gather. Dense loads stay word-aligned.
+#[inline]
+fn indexed_rows(
+    indices: &[u32],
+    base: usize,
+    len: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    indices[base..][..len]
+        .iter()
+        .enumerate()
+        .map(|(lane, &row)| (lane, row as usize))
+}
+
 #[inline]
 pub(crate) unsafe fn load_col_tile(
     span: &ColumnSpan,
@@ -91,8 +104,7 @@ pub(crate) unsafe fn load_col_tile(
         full_mask
     } else if let Some(indices) = sel {
         let mut m = 0u64;
-        for i in 0..tile_len {
-            let row = indices[base_idx + i] as usize;
+        for (i, row) in indexed_rows(indices, base_idx, tile_len) {
             // SAFETY: `row < span.len` and `valid_bits` has `ceil(span.len / 64)` words.
             let w = unsafe { *span.valid_bits.add(row >> 6) };
             m |= ((w >> (row & 63)) & 1) << i;
@@ -110,8 +122,7 @@ pub(crate) unsafe fn load_col_tile(
         let words = span.data as *const u64;
         if let Some(indices) = sel {
             let mut bits = 0u64;
-            for i in 0..tile_len {
-                let row = indices[base_idx + i] as usize;
+            for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                 // SAFETY: `row < span.len`.
                 let w = unsafe { *words.add(row >> 6) };
                 bits |= ((w >> (row & 63)) & 1) << i;
@@ -131,8 +142,7 @@ pub(crate) unsafe fn load_col_tile(
             ($src_ty:ty, |$v:ident| $conv_lo:expr) => {{
                 let val_ptr = span.aux as *const $src_ty;
                 if let Some(indices) = sel {
-                    for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
+                    for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                         // SAFETY: Caller guarantees `row < span.len` and `code < span.aux_len`.
                         let code = unsafe { *idx_ptr.add(row) } as usize;
                         let $v = unsafe { *val_ptr.add(code) };
@@ -171,8 +181,7 @@ pub(crate) unsafe fn load_col_tile(
             (ColumnKind::Decimal64 | ColumnKind::Int64, LaneType::Wide128) => {
                 let val_ptr = span.aux as *const i64;
                 if let Some(indices) = sel {
-                    for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
+                    for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                         // SAFETY: `row < span.len` and `code < span.aux_len`.
                         let code = unsafe { *idx_ptr.add(row) } as usize;
                         let v = unsafe { *val_ptr.add(code) };
@@ -194,8 +203,7 @@ pub(crate) unsafe fn load_col_tile(
             (ColumnKind::Decimal128, LaneType::Wide128) => {
                 let val_ptr = span.aux as *const i128;
                 if let Some(indices) = sel {
-                    for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
+                    for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                         // SAFETY: `row < span.len` and `code < span.aux_len`.
                         let code = unsafe { *idx_ptr.add(row) } as usize;
                         let w = Wide128::from_i128(unsafe { *val_ptr.add(code) });
@@ -217,8 +225,7 @@ pub(crate) unsafe fn load_col_tile(
             (ColumnKind::Decimal128, LaneType::I64) => {
                 let val_ptr = span.aux as *const i128;
                 if let Some(indices) = sel {
-                    for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
+                    for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                         // SAFETY: `row < span.len` and `code < span.aux_len`.
                         let code = unsafe { *idx_ptr.add(row) } as usize;
                         dst_lo[i] = (unsafe { *val_ptr.add(code) } as i64) as u64;
@@ -242,8 +249,7 @@ pub(crate) unsafe fn load_col_tile(
         ($src_ty:ty, |$v:ident| $conv_lo:expr) => {{
             let base_ptr = span.data as *const $src_ty;
             if let Some(indices) = sel {
-                for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
+                for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                     // SAFETY: Caller guarantees `row < span.len`.
                     let $v = unsafe { *base_ptr.add(row) };
                     dst_lo[i] = $conv_lo;
@@ -272,8 +278,7 @@ pub(crate) unsafe fn load_col_tile(
         | (ColumnKind::Float64, LaneType::F64) => {
             let base_ptr = span.data as *const u64;
             if let Some(indices) = sel {
-                for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
+                for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                     // SAFETY: Caller guarantees `row < span.len`.
                     dst_lo[i] = unsafe { *base_ptr.add(row) };
                 }
@@ -304,8 +309,7 @@ pub(crate) unsafe fn load_col_tile(
         (ColumnKind::Decimal64 | ColumnKind::Int64, LaneType::Wide128) => {
             let base_ptr = span.data as *const i64;
             if let Some(indices) = sel {
-                for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
+                for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                     // SAFETY: Caller guarantees `row < span.len`.
                     let v = unsafe { *base_ptr.add(row) };
                     dst_lo[i] = v as u64;
@@ -323,8 +327,7 @@ pub(crate) unsafe fn load_col_tile(
         (ColumnKind::Decimal128, LaneType::Wide128) => {
             let base_ptr = span.data as *const i128;
             if let Some(indices) = sel {
-                for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
+                for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                     // SAFETY: Caller guarantees `row < span.len`.
                     let w = Wide128::from_i128(unsafe { *base_ptr.add(row) });
                     dst_lo[i] = w.lo;
@@ -343,8 +346,7 @@ pub(crate) unsafe fn load_col_tile(
         (ColumnKind::Decimal128, LaneType::I64) => {
             let base_ptr = span.data as *const i128;
             if let Some(indices) = sel {
-                for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
+                for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                     // SAFETY: Caller guarantees `row < span.len`.
                     dst_lo[i] = (unsafe { *base_ptr.add(row) } as i64) as u64;
                 }
@@ -390,8 +392,7 @@ pub(super) unsafe fn load_str_pack64_tile(
         full_mask
     } else if let Some(indices) = sel {
         let mut m = 0u64;
-        for i in 0..tile_len {
-            let row = indices[base_idx + i] as usize;
+        for (i, row) in indexed_rows(indices, base_idx, tile_len) {
             // SAFETY: `row < span.len`.
             let w = unsafe { *span.valid_bits.add(row >> 6) };
             m |= ((w >> (row & 63)) & 1) << i;
@@ -463,8 +464,7 @@ pub(super) unsafe fn load_str_pack64_tile(
             }
             if all_inline_ok {
                 if let Some(indices) = sel {
-                    for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
+                    for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                         // SAFETY: `row < span.len` and `code < span.aux_len`.
                         let code = unsafe { *idx_ptr.add(row) } as usize;
                         dst_lo[i] = packed_dict[code];
@@ -481,8 +481,7 @@ pub(super) unsafe fn load_str_pack64_tile(
             }
         }
         if let Some(indices) = sel {
-            for i in 0..tile_len {
-                let row = indices[base_idx + i] as usize;
+            for (i, row) in indexed_rows(indices, base_idx, tile_len) {
                 // SAFETY: `row < span.len` and `code < span.aux_len`.
                 let code = unsafe { *idx_ptr.add(row) } as usize;
                 let view = unsafe { &*dict_views.add(code) };
@@ -501,8 +500,7 @@ pub(super) unsafe fn load_str_pack64_tile(
     }
 
     if let Some(indices) = sel {
-        for i in 0..tile_len {
-            let row = indices[base_idx + i] as usize;
+        for (i, row) in indexed_rows(indices, base_idx, tile_len) {
             // SAFETY: Caller guarantees `row < span.len`.
             let view = unsafe { &*sv.views_ptr.add(row) };
             dst_lo[i] = encode_view(view, i);
