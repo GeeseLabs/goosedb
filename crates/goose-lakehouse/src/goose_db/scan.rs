@@ -127,6 +127,8 @@ pub(crate) struct GooseOpenedFile {
 pub struct GooseScanMetrics {
     pub total_pages: u64,
     pub pruned_pages: u64,
+    pub stripes_pruned_by_length: u64,
+    pub pages_pruned_by_length: u64,
     pub bytes_read: u64,
 }
 
@@ -134,6 +136,8 @@ pub struct GooseScanMetrics {
 pub(crate) struct GooseScanCounters {
     total_pages: AtomicU64,
     pruned_pages: AtomicU64,
+    stripes_pruned_by_length: AtomicU64,
+    pages_pruned_by_length: AtomicU64,
     bytes_read: AtomicU64,
 }
 
@@ -142,6 +146,8 @@ impl GooseScanCounters {
         GooseScanMetrics {
             total_pages: self.total_pages.load(Ordering::Relaxed),
             pruned_pages: self.pruned_pages.load(Ordering::Relaxed),
+            stripes_pruned_by_length: self.stripes_pruned_by_length.load(Ordering::Relaxed),
+            pages_pruned_by_length: self.pages_pruned_by_length.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
         }
     }
@@ -412,6 +418,8 @@ pub(crate) struct GoosePushedAggPlan {
     /// Specs with `output_slot` / `left_slot` / `right_slot` mapped to `local_col`
     /// (`0..needed_cols.len()`).
     pub(crate) aggs: Vec<goose_vector::ScanAggSpec>,
+    /// Per-agg sub-column projection (`Full`, `ByteLen`, or `CharLen`), parallel to `aggs`.
+    pub(crate) projections: Vec<goose_ir::ColumnProjection>,
     pub(crate) partial_schema: Arc<Schema>,
 }
 
@@ -475,14 +483,35 @@ impl GooseMorsel {
     /// Returns `true` when `local_col` needs full payload pages/sidecars for any projected output
     /// slot or filter stage that cannot be answered from `VarlenOffsets` alone.
     pub(crate) fn col_needs_payload(&self, local_col: usize, has_offsets: bool) -> bool {
-        if self.pushed_agg.is_some() {
-            return self.active_output_local_cols().contains(&local_col);
-        }
-        for (slot, &lc) in self.projection.iter().enumerate() {
-            if lc == local_col {
-                let proj = self.output_projection(slot);
-                if proj == goose_ir::ColumnProjection::Full || !has_offsets {
-                    return true;
+        if let Some(plan) = &self.pushed_agg {
+            for (agg, &proj) in plan.aggs.iter().zip(&plan.projections) {
+                match agg.op {
+                    goose_vector::ScanAggOp::CountStar => {}
+                    goose_vector::ScanAggOp::CountCol { output_slot }
+                    | goose_vector::ScanAggOp::SumCol { output_slot }
+                    | goose_vector::ScanAggOp::MinCol { output_slot }
+                    | goose_vector::ScanAggOp::MaxCol { output_slot }
+                        if output_slot == local_col =>
+                    {
+                        if proj == goose_ir::ColumnProjection::Full || !has_offsets {
+                            return true;
+                        }
+                    }
+                    goose_vector::ScanAggOp::SumAdjustedProduct {
+                        left_slot,
+                        right_slot,
+                        ..
+                    } if left_slot == local_col || right_slot == local_col => return true,
+                    _ => {}
+                }
+            }
+        } else {
+            for (slot, &lc) in self.projection.iter().enumerate() {
+                if lc == local_col {
+                    let proj = self.output_projection(slot);
+                    if proj == goose_ir::ColumnProjection::Full || !has_offsets {
+                        return true;
+                    }
                 }
             }
         }
@@ -554,6 +583,50 @@ impl GooseMorsel {
                     .iter()
                     .all(|a| matches!(a.op, goose_vector::ScanAggOp::CountStar))
             })
+    }
+
+    /// Returns `true` when every pushed aggregate on this unfiltered, delete-free morsel is
+    /// answered directly from cached `PGI1` page metadata with zero offsets/dict/payload I/O.
+    pub(crate) fn is_metadata_only_pushed_agg(&self) -> bool {
+        if !self.stages.is_empty() || self.delete_positions.is_some() {
+            return false;
+        }
+        let Some(plan) = &self.pushed_agg else {
+            return false;
+        };
+        let Ok(sv) = self.file.stripe(self.stripe_idx) else {
+            return false;
+        };
+        for lc in self.active_output_local_cols() {
+            let Some(&orig_col) = self.needed_cols.get(lc) else {
+                return false;
+            };
+            let Ok(cv) = sv.column(orig_col) else {
+                return false;
+            };
+            let Ok(p) = cv.paged_meta() else {
+                return false;
+            };
+            let Ok(Some(idx_bytes)) = self.file.cached_page_index_bytes(&p.page_index) else {
+                return false;
+            };
+            let Ok(idx) =
+                crate::goose_db::paged::PageIndex::decode(&idx_bytes, p.page_count, p.data_len)
+            else {
+                return false;
+            };
+            let (ps, pe) = match self.page_range {
+                Some((s, e)) => (s.min(idx.pages.len()), e.min(idx.pages.len())),
+                None => (0, idx.pages.len()),
+            };
+            if idx.pages[ps..pe]
+                .iter()
+                .any(|page| crate::goose_db::scan::cursor::aggregate::needs_payload(plan, lc, page))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn active_output_local_cols(&self) -> Vec<usize> {
@@ -678,7 +751,7 @@ impl CustomMorsel for GooseMorsel {
         aggs: &[goose_vector::ScanAggSpec],
         partial_schema: Arc<Schema>,
     ) -> Option<Arc<dyn CustomMorsel>> {
-        if aggs.is_empty() || self.has_sub_columns() {
+        if aggs.is_empty() {
             return None;
         }
         let sv = self.file.stripe(self.stripe_idx).ok()?;
@@ -694,64 +767,123 @@ impl CustomMorsel for GooseMorsel {
             }
         };
         let mut mapped = Vec::with_capacity(aggs.len());
+        let mut projections = Vec::with_capacity(aggs.len());
         for spec in aggs {
-            let op = match spec.op {
-                goose_vector::ScanAggOp::CountStar => goose_vector::ScanAggOp::CountStar,
+            let (op, proj) = match spec.op {
+                goose_vector::ScanAggOp::CountStar => (
+                    goose_vector::ScanAggOp::CountStar,
+                    goose_ir::ColumnProjection::Full,
+                ),
                 goose_vector::ScanAggOp::CountCol { output_slot } => {
                     let lc = *self.projection.get(output_slot)?;
-                    goose_vector::ScanAggOp::CountCol { output_slot: lc }
+                    let proj = self.output_projection(output_slot);
+                    if !matches!(
+                        proj,
+                        goose_ir::ColumnProjection::Full
+                            | goose_ir::ColumnProjection::ByteLen
+                            | goose_ir::ColumnProjection::CharLen
+                    ) {
+                        return None;
+                    }
+                    (goose_vector::ScanAggOp::CountCol { output_slot: lc }, proj)
                 }
                 goose_vector::ScanAggOp::SumCol { output_slot } => {
                     let lc = *self.projection.get(output_slot)?;
-                    if !check_col(lc) {
+                    let proj = self.output_projection(output_slot);
+                    if proj != goose_ir::ColumnProjection::Full || !check_col(lc) {
                         return None;
                     }
-                    goose_vector::ScanAggOp::SumCol { output_slot: lc }
+                    (goose_vector::ScanAggOp::SumCol { output_slot: lc }, proj)
                 }
                 goose_vector::ScanAggOp::MinCol { output_slot } => {
                     let lc = *self.projection.get(output_slot)?;
-                    if !check_col(lc) {
-                        return None;
+                    let proj = self.output_projection(output_slot);
+                    match proj {
+                        goose_ir::ColumnProjection::Full => {
+                            if !check_col(lc) {
+                                return None;
+                            }
+                        }
+                        goose_ir::ColumnProjection::ByteLen
+                        | goose_ir::ColumnProjection::CharLen => {
+                            if !matches!(
+                                spec.state_kind,
+                                goose_vector::ScanAggStateKind::MinMaxScalar {
+                                    output_type: goose_ir::DataType::Int32
+                                }
+                            ) {
+                                return None;
+                            }
+                        }
+                        goose_ir::ColumnProjection::IsValid => return None,
                     }
-                    goose_vector::ScanAggOp::MinCol { output_slot: lc }
+                    (goose_vector::ScanAggOp::MinCol { output_slot: lc }, proj)
                 }
                 goose_vector::ScanAggOp::MaxCol { output_slot } => {
                     let lc = *self.projection.get(output_slot)?;
-                    if !check_col(lc) {
-                        return None;
+                    let proj = self.output_projection(output_slot);
+                    match proj {
+                        goose_ir::ColumnProjection::Full => {
+                            if !check_col(lc) {
+                                return None;
+                            }
+                        }
+                        goose_ir::ColumnProjection::ByteLen
+                        | goose_ir::ColumnProjection::CharLen => {
+                            if !matches!(
+                                spec.state_kind,
+                                goose_vector::ScanAggStateKind::MinMaxScalar {
+                                    output_type: goose_ir::DataType::Int32
+                                }
+                            ) {
+                                return None;
+                            }
+                        }
+                        goose_ir::ColumnProjection::IsValid => return None,
                     }
-                    goose_vector::ScanAggOp::MaxCol { output_slot: lc }
+                    (goose_vector::ScanAggOp::MaxCol { output_slot: lc }, proj)
                 }
                 goose_vector::ScanAggOp::SumAdjustedProduct {
                     left_slot,
                     right_slot,
                     right_adj,
                 } => {
+                    if self.output_projection(left_slot) != goose_ir::ColumnProjection::Full
+                        || self.output_projection(right_slot) != goose_ir::ColumnProjection::Full
+                    {
+                        return None;
+                    }
                     let llc = *self.projection.get(left_slot)?;
                     let rlc = *self.projection.get(right_slot)?;
                     if !check_col(llc) || !check_col(rlc) {
                         return None;
                     }
-                    goose_vector::ScanAggOp::SumAdjustedProduct {
-                        left_slot: llc,
-                        right_slot: rlc,
-                        right_adj,
-                    }
+                    (
+                        goose_vector::ScanAggOp::SumAdjustedProduct {
+                            left_slot: llc,
+                            right_slot: rlc,
+                            right_adj,
+                        },
+                        goose_ir::ColumnProjection::Full,
+                    )
                 }
             };
             mapped.push(goose_vector::ScanAggSpec {
                 op,
                 state_kind: spec.state_kind.clone(),
             });
+            projections.push(proj);
         }
         let mut next = self.clone();
         next.output_schema = Arc::clone(&partial_schema);
         next.pushed_agg = Some(Arc::new(GoosePushedAggPlan {
             aggs: mapped,
+            projections,
             partial_schema,
         }));
-        if next.is_instant_count_star() {
-            next.lease.release();
+        if next.is_instant_count_star() || next.is_metadata_only_pushed_agg() {
+            self.lease.release();
+            next.lease = GooseMorselLease::new(None, None);
         }
         Some(Arc::new(next))
     }

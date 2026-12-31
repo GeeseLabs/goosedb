@@ -22,6 +22,7 @@ use crate::fsst::FsstTable;
 use crate::fsst::eval_fsst_eq_words;
 use crate::fsst::eval_fsst_prefix_words;
 use crate::fsst::literal_like_prefix;
+use crate::length_stats::LengthRange;
 use crate::paged::BitSlice;
 use crate::paged::FlCmp;
 use crate::paged::FlPredicate;
@@ -460,6 +461,248 @@ fn runtime_filter_prunes_page(
     }
 }
 
+#[inline]
+fn scalar_as_length_i128(s: FormatScalarRef<'_>) -> Option<i128> {
+    Some(match s {
+        FormatScalarRef::Int8(v) => i128::from(v),
+        FormatScalarRef::Int16(v) => i128::from(v),
+        FormatScalarRef::Int32(v) => i128::from(v),
+        FormatScalarRef::Int64(v) => i128::from(v),
+        FormatScalarRef::UInt8(v) => i128::from(v),
+        FormatScalarRef::UInt16(v) => i128::from(v),
+        FormatScalarRef::UInt32(v) => i128::from(v),
+        FormatScalarRef::UInt64(v) => i128::from(v),
+        _ => return None,
+    })
+}
+
+fn single_pred_prunes_length_range(
+    range: LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    char_length: bool,
+    pred: &FormatPredicate<'_>,
+) -> bool {
+    let all_null = null_count == num_rows;
+    match pred {
+        FormatPredicate::IsNull => null_count == 0,
+        FormatPredicate::IsNotNull => all_null,
+        FormatPredicate::Opaque { rejects_nulls } => *rejects_nulls && all_null,
+        FormatPredicate::Cmp { op, lit } => {
+            if all_null || lit.is_null() {
+                return true;
+            }
+            if !range.exact || !range.has_non_null {
+                return false;
+            }
+            let (lo, hi) = if char_length {
+                (
+                    i128::from(range.min_char_len),
+                    i128::from(range.max_char_len),
+                )
+            } else {
+                (
+                    i128::from(range.min_byte_len),
+                    i128::from(range.max_byte_len),
+                )
+            };
+            scalar_as_length_i128(*lit).is_some_and(|v| cmp_range_pruned(lo, hi, *op, v))
+        }
+        FormatPredicate::Between { low, high } => {
+            if all_null || low.is_null() || high.is_null() {
+                return true;
+            }
+            if !range.exact || !range.has_non_null {
+                return false;
+            }
+            let (lo, hi) = if char_length {
+                (
+                    i128::from(range.min_char_len),
+                    i128::from(range.max_char_len),
+                )
+            } else {
+                (
+                    i128::from(range.min_byte_len),
+                    i128::from(range.max_byte_len),
+                )
+            };
+            scalar_as_length_i128(*low)
+                .zip(scalar_as_length_i128(*high))
+                .is_some_and(|(al, bh)| hi < al || lo > bh)
+        }
+        FormatPredicate::InSet(values) => {
+            all_null
+                || values.is_empty()
+                || values.iter().all(|v| {
+                    single_pred_prunes_length_range(
+                        range,
+                        null_count,
+                        num_rows,
+                        char_length,
+                        &FormatPredicate::Cmp {
+                            op: FormatCmpOp::Eq,
+                            lit: *v,
+                        },
+                    )
+                })
+        }
+        FormatPredicate::Runtime(rf) => {
+            if all_null {
+                return true;
+            }
+            if !range.exact || !range.has_non_null {
+                return matches!(rf, FormatRuntimeFilter::Empty);
+            }
+            let (lo, hi) = if char_length {
+                (
+                    i128::from(range.min_char_len),
+                    i128::from(range.max_char_len),
+                )
+            } else {
+                (
+                    i128::from(range.min_byte_len),
+                    i128::from(range.max_byte_len),
+                )
+            };
+            match rf {
+                FormatRuntimeFilter::Empty => true,
+                FormatRuntimeFilter::Int {
+                    min,
+                    max,
+                    is_timestamp_micros: false,
+                    decimal_scale: None,
+                    sorted_keys,
+                    ..
+                } => {
+                    if hi < i128::from(*min) || lo > i128::from(*max) {
+                        return true;
+                    }
+                    sorted_keys.is_some_and(|keys| {
+                        let lo64 = i64::try_from(lo).unwrap_or(i64::MAX);
+                        let hi64 = i64::try_from(hi).unwrap_or(i64::MAX);
+                        sparse_keys_exclude(keys, lo64, hi64)
+                    })
+                }
+                FormatRuntimeFilter::Range { low, high } => single_pred_prunes_length_range(
+                    range,
+                    null_count,
+                    num_rows,
+                    char_length,
+                    &FormatPredicate::Between {
+                        low: *low,
+                        high: *high,
+                    },
+                ),
+                _ => false,
+            }
+        }
+        FormatPredicate::Like(_) | FormatPredicate::NotLike(_) => all_null,
+    }
+}
+
+/// Returns `true` when `preds` over a `ByteLen` (`char_length == false`) or `CharLen`
+/// (`char_length == true`) sub-column prove that zero rows in a stripe or page with `range`
+/// can match. Conservative (`false`) whenever `range.exact` is `false`.
+pub fn length_range_pruned_by_predicates(
+    range: LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    char_length: bool,
+    preds: &[FormatPredicate<'_>],
+) -> bool {
+    preds
+        .iter()
+        .any(|p| single_pred_prunes_length_range(range, null_count, num_rows, char_length, p))
+}
+
+/// Returns `true` when `preds` over a `ByteLen`/`CharLen` sub-column prove zero rows in `entry`
+/// can match. Falls back cleanly to `null_count` checks when `entry.length_range` is `None`.
+pub fn page_pruned_by_length_predicates(
+    entry: &PageEntry,
+    char_length: bool,
+    preds: &[FormatPredicate<'_>],
+) -> bool {
+    if let Some(range) = entry.length_range {
+        return length_range_pruned_by_predicates(
+            range,
+            u64::from(entry.null_count),
+            u64::from(entry.num_rows),
+            char_length,
+            preds,
+        );
+    }
+    let all_null = entry.null_count == entry.num_rows;
+    preds.iter().any(|p| match p {
+        FormatPredicate::IsNull => entry.null_count == 0,
+        FormatPredicate::IsNotNull => all_null,
+        FormatPredicate::Opaque { rejects_nulls } => *rejects_nulls && all_null,
+        _ => all_null,
+    })
+}
+
+fn single_pred_prunes_empty_string_by_length(
+    range: LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    pred: &FormatPredicate<'_>,
+) -> bool {
+    if !range.exact {
+        return false;
+    }
+    let all_null = null_count == num_rows;
+    match pred {
+        FormatPredicate::Cmp { op, lit } => {
+            if all_null || lit.is_null() {
+                return true;
+            }
+            let is_empty_lit = matches!(
+                lit,
+                FormatScalarRef::Utf8("") | FormatScalarRef::Binary(b"")
+            );
+            if !is_empty_lit || !range.has_non_null {
+                return false;
+            }
+            match op {
+                FormatCmpOp::Eq | FormatCmpOp::LtEq => range.min_byte_len > 0,
+                FormatCmpOp::Lt => true,
+                FormatCmpOp::NotEq | FormatCmpOp::Gt => range.max_byte_len == 0,
+                FormatCmpOp::GtEq => false,
+            }
+        }
+        FormatPredicate::InSet(vals) => {
+            !vals.is_empty()
+                && vals.iter().all(|v| {
+                    single_pred_prunes_empty_string_by_length(
+                        range,
+                        null_count,
+                        num_rows,
+                        &FormatPredicate::Cmp {
+                            op: FormatCmpOp::Eq,
+                            lit: *v,
+                        },
+                    )
+                })
+        }
+        FormatPredicate::Like("") => all_null || (range.has_non_null && range.min_byte_len > 0),
+        FormatPredicate::NotLike("") => all_null || (range.has_non_null && range.max_byte_len == 0),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `preds` on a `Full` `Utf8`/`Binary` column (such as `= ''`, `<> ''`,
+/// `> ''`) can be refuted solely from exact persisted `range` (even when lexicographic
+/// `PageMinMax::Bytes` bounds are truncated past 64 bytes).
+pub fn empty_string_pruned_by_length_range(
+    range: LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    preds: &[FormatPredicate<'_>],
+) -> bool {
+    preds
+        .iter()
+        .any(|p| single_pred_prunes_empty_string_by_length(range, null_count, num_rows, p))
+}
+
 /// Returns `true` when page zone-map bounds prove no row in `entry` can satisfy all `preds`.
 pub fn page_pruned_by_predicates(
     entry: &PageEntry,
@@ -469,6 +712,14 @@ pub fn page_pruned_by_predicates(
     preds
         .iter()
         .any(|p| single_pred_prunes_page(entry, field, p))
+        || entry.length_range.is_some_and(|range| {
+            empty_string_pruned_by_length_range(
+                range,
+                u64::from(entry.null_count),
+                u64::from(entry.num_rows),
+                preds,
+            )
+        })
 }
 
 // =============================================================================

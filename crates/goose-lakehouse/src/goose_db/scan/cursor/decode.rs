@@ -636,7 +636,7 @@ impl GooseMorselCursor {
         clippy::too_many_arguments,
         reason = "Page-level sub-column decoder shares scratch, decompressor, and per-page caches without extra allocation"
     )]
-    fn decode_sub_column_output_for_page(
+    pub(crate) fn decode_sub_column_output_for_page(
         &mut self,
         col_idx: usize,
         proj: ColumnProjection,

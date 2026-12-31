@@ -699,3 +699,133 @@ fn footer_length_stats_extension_old_file_fallback_and_corruption_matrix() {
     );
     let _ = (FILE_TRAILER_BYTES, FileTrailer::decode);
 }
+
+#[test]
+fn length_range_and_empty_string_pruning_soundness_matrix() {
+    use goose_format::pruning::FormatCmpOp;
+    use goose_format::pruning::FormatPredicate;
+    use goose_format::pruning::FormatScalarRef;
+    use goose_format::pruning::empty_string_pruned_by_length_range;
+    use goose_format::pruning::length_range_pruned_by_predicates;
+
+    // Multibyte UTF-8 page: values like "é" (2B/1C) .. "中文" (6B/2C), 1 null out of 10 rows.
+    let lr = LengthRange::from_bounds(2, 6, 1, 2, false);
+    // ByteLen range [2, 6]:
+    assert!(length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        false,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Int32(1),
+        }]
+    ));
+    assert!(!length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        false,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Int32(2),
+        }]
+    ));
+    // CharLen range [1, 2]: byte_len 3..6 must NOT prevent CharLen = 1, and CharLen = 3 prunes!
+    assert!(!length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        true,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Int32(1),
+        }]
+    ));
+    assert!(length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        true,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Int32(3),
+        }]
+    ));
+    // Negative length predicate always prunes!
+    assert!(length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        true,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Lt,
+            lit: FormatScalarRef::Int32(0),
+        }]
+    ));
+    // IS NULL does NOT prune when null_count > 0, DOES prune when null_count == 0.
+    assert!(!length_range_pruned_by_predicates(
+        lr,
+        1,
+        10,
+        true,
+        &[FormatPredicate::IsNull]
+    ));
+    assert!(length_range_pruned_by_predicates(
+        lr,
+        0,
+        10,
+        true,
+        &[FormatPredicate::IsNull]
+    ));
+    // Non-exact range NEVER prunes via length bounds!
+    let inexact = LengthRange { exact: false, ..lr };
+    assert!(!length_range_pruned_by_predicates(
+        inexact,
+        1,
+        10,
+        true,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Int32(99),
+        }]
+    ));
+    // Empty-string pruning on Full column even when PageMinMax::Bytes is truncated:
+    assert!(empty_string_pruned_by_length_range(
+        lr,
+        1,
+        10,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Eq,
+            lit: FormatScalarRef::Utf8(""),
+        }]
+    ));
+    assert!(!empty_string_pruned_by_length_range(
+        lr,
+        1,
+        10,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::NotEq,
+            lit: FormatScalarRef::Utf8(""),
+        }]
+    ));
+    let all_empty = LengthRange::from_bounds(0, 0, 0, 0, true);
+    assert!(empty_string_pruned_by_length_range(
+        all_empty,
+        0,
+        10,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::NotEq,
+            lit: FormatScalarRef::Utf8(""),
+        }]
+    ));
+    assert!(empty_string_pruned_by_length_range(
+        all_empty,
+        0,
+        10,
+        &[FormatPredicate::Cmp {
+            op: FormatCmpOp::Gt,
+            lit: FormatScalarRef::Utf8(""),
+        }]
+    ));
+}

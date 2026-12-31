@@ -637,3 +637,202 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
     }
     assert_eq!(rows, 1_536);
 }
+
+#[test]
+fn remote_length_pruning_and_pushed_length_agg_issue_zero_gets() {
+    use goose_ir::BinaryOp;
+    use goose_ir::ColumnProjection;
+    use goose_ir::Expr;
+    use goose_ir::ScanField;
+    use goose_vector::MorselPoll;
+    use goose_vector::ScanAggOp;
+    use goose_vector::ScanAggSpec;
+    use goose_vector::ScanAggStateKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_len.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let s0_ids: Vec<ScalarValue> = (0..64i64).map(ScalarValue::Int64).collect();
+    let s0_vals: Vec<ScalarValue> = (0..64)
+        .map(|i| ScalarValue::Utf8(if i % 2 == 0 { "é" } else { "abc" }.into()))
+        .collect();
+    let s1_ids: Vec<ScalarValue> = (64..128i64).map(ScalarValue::Int64).collect();
+    let s1_vals: Vec<ScalarValue> = (0..64)
+        .map(|i| ScalarValue::Utf8(format!("{:040}", i)))
+        .collect();
+    let b0 = batch(&schema, &[s0_ids, s0_vals]);
+    let b1 = batch(&schema, &[s1_ids, s1_vals]);
+    write_multi_stripe(
+        &path,
+        &schema,
+        &[b0, b1],
+        GooseWriteOptions {
+            page_rows: Some(64),
+            ..GooseWriteOptions::default()
+        },
+    );
+
+    let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
+    let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let remote_db = GooseFile::open_with_store("s3://test/remote_len.goose", obj_store).unwrap();
+    // Reset GET counters after footer tail open; both length pruning and PGI1 pushed MIN/MAX must
+    // perform zero remote GET requests!
+    store
+        .get_requests
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    store
+        .bytes_transferred
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    // 1. Disjoint CharLen predicate prunes both stripes before prefetch or payload/offsets I/O.
+    let src = remote_db.open_table("t");
+    let sf = ScanField {
+        col: 1,
+        projection: ColumnProjection::CharLen,
+        id: goose_ir::next_column_id(),
+    };
+    let derived_name = sf
+        .projection
+        .field_for(src.schema().field(1), "t", sf.id)
+        .unwrap()
+        .name;
+    let filter = Expr::BinaryExpr {
+        left: Box::new(goose_ir::col(&derived_name)),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int32(20))),
+        data_type: DataType::Boolean,
+    };
+    let scan_fields = [
+        ScanField {
+            col: 0,
+            projection: ColumnProjection::Full,
+            id: goose_ir::next_column_id(),
+        },
+        sf,
+    ];
+    let (morsels, stats) = src
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[filter], READ_BATCH_ROWS)
+                .with_scan_fields(Some(&scan_fields)),
+        )
+        .unwrap();
+    src.arm_morsels(&morsels);
+    assert!(morsels.is_empty());
+    assert_eq!(stats.pruned_files, 2);
+    assert_eq!(src.scan_metrics().stripes_pruned_by_length, 2);
+    assert_eq!(
+        store.get_requests.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        store
+            .bytes_transferred
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // 2. Unfiltered pushed MIN/MAX on ByteLen + CharLen answers from cached PGI1 with zero GETs.
+    let agg_fields = [
+        ScanField {
+            col: 1,
+            projection: ColumnProjection::ByteLen,
+            id: goose_ir::next_column_id(),
+        },
+        ScanField {
+            col: 1,
+            projection: ColumnProjection::CharLen,
+            id: goose_ir::next_column_id(),
+        },
+    ];
+    let aggs = [
+        ScanAggSpec {
+            op: ScanAggOp::MinCol { output_slot: 0 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MaxCol { output_slot: 0 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MinCol { output_slot: 1 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MaxCol { output_slot: 1 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+    ];
+    let partial = Arc::new(Schema::new(vec![
+        Field::new("min_b", DataType::Int32, true),
+        Field::new("max_b", DataType::Int32, true),
+        Field::new("min_c", DataType::Int32, true),
+        Field::new("max_c", DataType::Int32, true),
+    ]));
+    let src_agg = remote_db.open_table("t");
+    let (morsels, _) = src_agg
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS)
+                .with_scan_fields(Some(&agg_fields)),
+        )
+        .unwrap();
+    assert_eq!(morsels.len(), 2);
+    let mut min_b = i32::MAX;
+    let mut max_b = i32::MIN;
+    let mut min_c = i32::MAX;
+    let mut max_c = i32::MIN;
+    for m in &morsels {
+        let pm = m
+            .with_pushed_aggregates(&aggs, Arc::clone(&partial))
+            .unwrap();
+        src_agg.arm_morsels(std::slice::from_ref(&pm));
+        let mut cur = src_agg
+            .open_morsel_cursor(&pm, READ_BATCH_ROWS, usize::MAX)
+            .unwrap()
+            .unwrap();
+        loop {
+            match cur.poll_next_batch().unwrap() {
+                MorselPoll::Batch(b) => {
+                    let row = b.get_row(0);
+                    if let ScalarValue::Int32(v) = row[0] {
+                        min_b = min_b.min(v);
+                    }
+                    if let ScalarValue::Int32(v) = row[1] {
+                        max_b = max_b.max(v);
+                    }
+                    if let ScalarValue::Int32(v) = row[2] {
+                        min_c = min_c.min(v);
+                    }
+                    if let ScalarValue::Int32(v) = row[3] {
+                        max_c = max_c.max(v);
+                    }
+                }
+                MorselPoll::Done => break,
+                MorselPoll::PendingIo { .. } => {
+                    panic!("unexpected PendingIo on zero-GET metadata agg")
+                }
+            }
+        }
+    }
+    assert_eq!((min_b, max_b, min_c, max_c), (2, 40, 1, 40));
+    assert_eq!(
+        store.get_requests.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        store
+            .bytes_transferred
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}

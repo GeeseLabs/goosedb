@@ -19,6 +19,8 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_lakehouse::goose_db::GooseFile;
 use goose_lakehouse::goose_db::GooseWriteOptions;
 use goose_lakehouse::sink::SinkWriteMode;
@@ -34,6 +36,10 @@ use goose_vector::ScanAggSpec;
 use goose_vector::ScanAggStateKind;
 use goose_vector::TableSource;
 use goose_vector::Vector;
+
+use crate::unit::goose_db::batch;
+use crate::unit::goose_db::inspect;
+use crate::unit::goose_db::write_multi_stripe;
 
 #[test]
 fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_rows() {
@@ -588,4 +594,243 @@ fn multi_page_utf8_dict_scan_shares_dict_arc_across_pages_and_decodes_small_larg
     assert_eq!(filtered_rows, (0..n).filter(|i| i % 3 == 2).count());
     assert!(filter_flag_arc.is_some());
     assert!(filter_big_arc.is_some());
+}
+
+#[test]
+fn pushed_min_max_length_sub_column_aggregates_use_pgi1_metadata_and_fall_back_on_filters_or_deletes()
+ {
+    use goose_ir::ColumnProjection;
+    use goose_ir::ScanField;
+    use goose_vector::ScanAggOp;
+    use goose_vector::ScanAggSpec;
+    use goose_vector::ScanAggStateKind;
+    use roaring::RoaringTreemap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pushed_len_agg.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("d", DataType::Utf8, true),
+    ]);
+
+    let rows_s = [
+        ScalarValue::Null(DataType::Utf8),
+        ScalarValue::Utf8("é".into()),           // 2B / 1C
+        ScalarValue::Utf8("中文😀".into()),      // 10B / 3C
+        ScalarValue::Utf8("abcdef".into()),      // 6B / 6C
+        ScalarValue::Utf8("".into()),            // 0B / 0C
+        ScalarValue::Utf8("hello world".into()), // 11B / 11C
+    ];
+    // Repeat to 128 rows across 2 pages (page_rows = 64).
+    let n = 128usize;
+    let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let s_col: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                ScalarValue::Utf8("".into()) // sole 0-len row at row 0 (for delete test!)
+            } else if i == 1 {
+                ScalarValue::Utf8("é".into()) // 2B / 1C
+            } else if i == 65 {
+                ScalarValue::Utf8("中文😀".repeat(5)) // 50B / 15C
+            } else {
+                rows_s[1 + (i % (rows_s.len() - 1))].clone()
+            }
+        })
+        .collect();
+    // Dictionary column `d`: 3 distinct values of lengths 2, 4, 9.
+    let d_col: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(
+                match i % 3 {
+                    0 => "ab",
+                    1 => "éé", // 4B / 2C
+                    _ => "123456789",
+                }
+                .into(),
+            )
+        })
+        .collect();
+    let b = batch(&schema, &[ids, s_col.clone(), d_col]);
+    write_multi_stripe(
+        &path,
+        &schema,
+        &[b],
+        GooseWriteOptions {
+            page_rows: Some(64),
+            ..GooseWriteOptions::default()
+        },
+    );
+
+    let db = inspect(&path);
+    let scan_fields = [
+        ScanField {
+            col: 1,
+            projection: ColumnProjection::ByteLen,
+            id: goose_ir::next_column_id(),
+        },
+        ScanField {
+            col: 1,
+            projection: ColumnProjection::CharLen,
+            id: goose_ir::next_column_id(),
+        },
+        ScanField {
+            col: 2,
+            projection: ColumnProjection::CharLen,
+            id: goose_ir::next_column_id(),
+        },
+    ];
+    let aggs = [
+        ScanAggSpec {
+            op: ScanAggOp::MinCol { output_slot: 0 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MaxCol { output_slot: 0 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MinCol { output_slot: 1 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MaxCol { output_slot: 1 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MinCol { output_slot: 2 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+        ScanAggSpec {
+            op: ScanAggOp::MaxCol { output_slot: 2 },
+            state_kind: ScanAggStateKind::MinMaxScalar {
+                output_type: DataType::Int32,
+            },
+        },
+    ];
+    let partial = Arc::new(Schema::new(vec![
+        Field::new("min_b", DataType::Int32, true),
+        Field::new("max_b", DataType::Int32, true),
+        Field::new("min_c", DataType::Int32, true),
+        Field::new("max_c", DataType::Int32, true),
+        Field::new("min_d", DataType::Int32, true),
+        Field::new("max_d", DataType::Int32, true),
+    ]));
+
+    // 1. Unfiltered pushed MIN/MAX on ByteLen & CharLen (split-offsets + DictBitPack): 100%
+    //    answered from cached PGI1 LengthRange with ZERO offsets/dict/payload bytes read!
+    let src = db.open_table("t");
+    let (morsels, _) = src
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 4096)
+                .with_scan_fields(Some(&scan_fields)),
+        )
+        .unwrap();
+    assert_eq!(morsels.len(), 1);
+    let pm = morsels[0]
+        .with_pushed_aggregates(&aggs, Arc::clone(&partial))
+        .expect("length sub-column pushed agg");
+    let mut cur = src
+        .open_morsel_cursor(&pm, 1024, usize::MAX)
+        .unwrap()
+        .unwrap();
+    let batches = drain(&mut cur);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].get_row(0),
+        vec![
+            ScalarValue::Int32(0),  // min_b ("")
+            ScalarValue::Int32(50), // max_b ("中文😀"*5)
+            ScalarValue::Int32(0),  // min_c ("")
+            ScalarValue::Int32(15), // max_c ("中文😀"*5)
+            ScalarValue::Int32(2),  // min_d ("ab" / "éé" both 2 chars)
+            ScalarValue::Int32(9),  // max_d ("123456789")
+        ]
+    );
+    assert_eq!(src.scan_metrics().bytes_read, 0);
+
+    // 2. Filtered pushed MIN/MAX (id >= 64 excludes row 0..63, keeps page 1 only) falls back
+    //    cleanly.
+    let src_f = db.open_table("t");
+    let filter = col("id").gte(lit(64i64));
+    let (morsels_f, _) = src_f
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[filter], 4096)
+                .with_scan_fields(Some(&scan_fields)),
+        )
+        .unwrap();
+    let pm_f = morsels_f[0]
+        .with_pushed_aggregates(&aggs, Arc::clone(&partial))
+        .expect("filtered length sub-column pushed agg");
+    let mut cur_f = src_f
+        .open_morsel_cursor(&pm_f, 1024, usize::MAX)
+        .unwrap()
+        .unwrap();
+    let batches_f = drain(&mut cur_f);
+    assert_eq!(batches_f.len(), 1);
+    let expected_p1: Vec<&str> = s_col[64..]
+        .iter()
+        .filter_map(|v| match v {
+            ScalarValue::Utf8(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let exp_min_b = expected_p1.iter().map(|s| s.len() as i32).min().unwrap();
+    let exp_max_b = expected_p1.iter().map(|s| s.len() as i32).max().unwrap();
+    let exp_min_c = expected_p1
+        .iter()
+        .map(|s| s.chars().count() as i32)
+        .min()
+        .unwrap();
+    let exp_max_c = expected_p1
+        .iter()
+        .map(|s| s.chars().count() as i32)
+        .max()
+        .unwrap();
+    assert_eq!(
+        batches_f[0].get_row(0)[0..4],
+        [
+            ScalarValue::Int32(exp_min_b),
+            ScalarValue::Int32(exp_max_b),
+            ScalarValue::Int32(exp_min_c),
+            ScalarValue::Int32(exp_max_c),
+        ]
+    );
+
+    // 3. Deletion vector deleting row 0 (and all other "" rows) forces fallback and raises
+    //    min_b/min_c!
+    let mut deleted = RoaringTreemap::new();
+    for (i, v) in s_col.iter().enumerate() {
+        if matches!(v, ScalarValue::Utf8(s) if s.is_empty()) {
+            deleted.insert(i as u64);
+        }
+    }
+    let src_del = db.open_table("t");
+    let (morsels_d, _) = src_del
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 4096)
+                .with_scan_fields(Some(&scan_fields)),
+        )
+        .unwrap();
+    let pm_d = morsels_d[0]
+        .with_pushed_aggregates(&aggs, Arc::clone(&partial))
+        .unwrap();
+    let pm_d = with_goose_delete_positions(&pm_d, Arc::new(deleted)).unwrap();
+    let mut cur_d = src_del
+        .open_morsel_cursor(&pm_d, 1024, usize::MAX)
+        .unwrap()
+        .unwrap();
+    let batches_d = drain(&mut cur_d);
+    assert_eq!(batches_d[0].get_row(0)[0], ScalarValue::Int32(2)); // "é" is now min byte len!
+    assert_eq!(batches_d[0].get_row(0)[2], ScalarValue::Int32(1)); // "é" is now min char len!
 }

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use exn::Result;
+use goose_ir::ColumnProjection;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
@@ -199,11 +200,33 @@ fn append_agg_state_columns(
 }
 
 // The range planner and accumulator must agree before we omit a page read.
-// Only integral bounds (including unscaled decimals) are exact partial states.
-fn partial(op: &ScanAggOp, entry: &PageEntry) -> Option<(u64, Option<i128>)> {
+// Only integral bounds (including unscaled decimals) and exact length ranges are exact partial
+// states.
+fn partial(
+    op: &ScanAggOp,
+    proj: ColumnProjection,
+    entry: &PageEntry,
+) -> Option<(u64, Option<i128>)> {
     let n = u64::from(entry.num_rows.checked_sub(entry.null_count)?);
     if n == 0 || matches!(op, ScanAggOp::CountCol { .. }) {
         return Some((n, None));
+    }
+    if matches!(proj, ColumnProjection::ByteLen | ColumnProjection::CharLen) {
+        let lr = entry.length_range.filter(|r| r.exact && r.has_non_null)?;
+        let (min, max) = if proj == ColumnProjection::CharLen {
+            (lr.min_char_len, lr.max_char_len)
+        } else {
+            (lr.min_byte_len, lr.max_byte_len)
+        };
+        if i32::try_from(min).is_err() || i32::try_from(max).is_err() {
+            return None;
+        }
+        let value = match op {
+            ScanAggOp::MinCol { .. } => i128::from(min),
+            ScanAggOp::MaxCol { .. } => i128::from(max),
+            _ => return None,
+        };
+        return Some((n, Some(value)));
     }
     let (min, max) = match entry.min_max {
         PageMinMax::I64(a, b) => (i128::from(a), i128::from(b)),
@@ -223,20 +246,23 @@ fn partial(op: &ScanAggOp, entry: &PageEntry) -> Option<(u64, Option<i128>)> {
 }
 
 pub(crate) fn needs_payload(plan: &GoosePushedAggPlan, col: usize, entry: &PageEntry) -> bool {
-    plan.aggs.iter().any(|spec| match spec.op {
-        ScanAggOp::CountStar => false,
-        ScanAggOp::CountCol { output_slot }
-        | ScanAggOp::SumCol { output_slot }
-        | ScanAggOp::MinCol { output_slot }
-        | ScanAggOp::MaxCol { output_slot } => {
-            output_slot == col && partial(&spec.op, entry).is_none()
-        }
-        ScanAggOp::SumAdjustedProduct {
-            left_slot,
-            right_slot,
-            ..
-        } => left_slot == col || right_slot == col,
-    })
+    plan.aggs
+        .iter()
+        .zip(&plan.projections)
+        .any(|(spec, &proj)| match spec.op {
+            ScanAggOp::CountStar => false,
+            ScanAggOp::CountCol { output_slot }
+            | ScanAggOp::SumCol { output_slot }
+            | ScanAggOp::MinCol { output_slot }
+            | ScanAggOp::MaxCol { output_slot } => {
+                output_slot == col && partial(&spec.op, proj, entry).is_none()
+            }
+            ScanAggOp::SumAdjustedProduct {
+                left_slot,
+                right_slot,
+                ..
+            } => left_slot == col || right_slot == col,
+        })
 }
 
 #[inline]
@@ -279,6 +305,7 @@ struct PageAggInput<'a> {
     sel: Option<&'a SelectivityVector>,
     sparse_indices: Option<&'a [u32]>,
     decoded_cols: &'a [Option<Vector>],
+    sub_vec: Option<&'a Vector>,
 }
 
 impl GooseMorselCursor {
@@ -337,15 +364,17 @@ impl GooseMorselCursor {
                     | ScanAggOp::MaxCol { output_slot } => output_slot,
                     _ => continue,
                 };
+                let proj = plan.projections[agg_i];
                 if let Some(meta) = &self.cols[col].meta
-                    && let Some((count, value)) = partial(&spec.op, &meta.shared.index.pages[p_idx])
+                    && let Some((count, value)) =
+                        partial(&spec.op, proj, &meta.shared.index.pages[p_idx])
                 {
                     counts[agg_i] += count;
                     if let Some(v) = value {
                         // Page bounds use physical nanoseconds. Decoded rows already
                         // contribute microseconds to this same accumulator.
-                        let v = if self.morsel.schema.field(col).data_type
-                            == DataType::TimestampMicros
+                        let v = if proj == ColumnProjection::Full
+                            && self.morsel.schema.field(col).data_type == DataType::TimestampMicros
                         {
                             i128::from(goose_format::schema::nanos_i128_to_micros(v).into_io()?)
                         } else {
@@ -375,21 +404,26 @@ impl GooseMorselCursor {
                     .then(|| s.to_indices())
             });
 
-            // Fallback: materialize vectors only for columns needed by unhandled aggregates.
+            // Fallback: materialize base vectors for Full-projection unhandled aggregates.
             for &col_idx in payload_cols {
                 let needs_fallback = plan
                     .aggs
                     .iter()
+                    .zip(&plan.projections)
                     .enumerate()
                     .filter(|(agg_i, _)| !agg_handled[*agg_i])
-                    .any(|(_, spec)| match spec.op {
+                    .any(|(_, (spec, &proj))| match spec.op {
                         ScanAggOp::CountStar => false,
                         ScanAggOp::CountCol { output_slot } => {
-                            output_slot == col_idx && sel.is_some()
+                            output_slot == col_idx
+                                && proj == ColumnProjection::Full
+                                && sel.is_some()
                         }
                         ScanAggOp::SumCol { output_slot }
                         | ScanAggOp::MinCol { output_slot }
-                        | ScanAggOp::MaxCol { output_slot } => output_slot == col_idx,
+                        | ScanAggOp::MaxCol { output_slot } => {
+                            output_slot == col_idx && proj == ColumnProjection::Full
+                        }
                         ScanAggOp::SumAdjustedProduct {
                             left_slot,
                             right_slot,
@@ -409,10 +443,36 @@ impl GooseMorselCursor {
                 }
             }
 
+            let mut page_offsets_cache: Vec<Option<crate::goose_db::paged::DecodedPageOffsets>> =
+                vec![None; self.cols.len()];
+            let sub_out_rows = sparse_indices.as_deref().map_or(p_rows, <[u32]>::len);
             for (agg_i, spec) in plan.aggs.iter().enumerate() {
                 if agg_handled[agg_i] {
                     continue;
                 }
+                let proj = plan.projections[agg_i];
+                let sub_vec = if proj != ColumnProjection::Full {
+                    let col = match spec.op {
+                        ScanAggOp::CountCol { output_slot }
+                        | ScanAggOp::MinCol { output_slot }
+                        | ScanAggOp::MaxCol { output_slot } => output_slot,
+                        _ => unreachable!("sub-column agg only on Count/Min/Max"),
+                    };
+                    Some(self.decode_sub_column_output_for_page(
+                        col,
+                        proj,
+                        slot,
+                        p_idx,
+                        sub_out_rows,
+                        sparse_indices.as_deref(),
+                        &mut decoded_cols,
+                        &mut page_offsets_cache,
+                        &mut pooled.0,
+                        &mut pooled.1,
+                    )?)
+                } else {
+                    None
+                };
                 self.update_page_pushed_agg(
                     spec,
                     &PageAggInput {
@@ -421,6 +481,7 @@ impl GooseMorselCursor {
                         sel: sel.as_ref(),
                         sparse_indices: sparse_indices.as_deref(),
                         decoded_cols: &decoded_cols,
+                        sub_vec: sub_vec.as_ref(),
                     },
                     &mut counts[agg_i],
                     &mut vals[agg_i],
@@ -450,6 +511,7 @@ impl GooseMorselCursor {
             sel,
             sparse_indices,
             decoded_cols,
+            sub_vec,
         } = *input;
         match &spec.op {
             ScanAggOp::CountStar => {
@@ -468,10 +530,11 @@ impl GooseMorselCursor {
                     *count += u64::from(entry.num_rows.saturating_sub(entry.null_count));
                     return Ok(());
                 }
-                let vec = decoded_cols[col]
-                    .as_ref()
+                let vec = sub_vec
+                    .or_else(|| decoded_cols[col].as_ref())
                     .ok_or_else(|| IoError::internal("Missing decoded CountCol vector"))?;
-                let is_dense_sparse = sparse_indices.is_some() && !self.cols[col].evaluated;
+                let is_dense_sparse =
+                    sparse_indices.is_some() && (sub_vec.is_some() || !self.cols[col].evaluated);
                 if is_dense_sparse {
                     for r in 0..vec.len() {
                         if !vec.is_null(r) {
@@ -496,10 +559,11 @@ impl GooseMorselCursor {
             | ScanAggOp::MinCol { output_slot }
             | ScanAggOp::MaxCol { output_slot } => {
                 let col = *output_slot;
-                let vec = decoded_cols[col]
-                    .as_ref()
+                let vec = sub_vec
+                    .or_else(|| decoded_cols[col].as_ref())
                     .ok_or_else(|| IoError::internal("Missing decoded aggregate vector"))?;
-                let is_dense_sparse = sparse_indices.is_some() && !self.cols[col].evaluated;
+                let is_dense_sparse =
+                    sparse_indices.is_some() && (sub_vec.is_some() || !self.cols[col].evaluated);
                 let mut fold_one = |v: i128| -> Result<(), IoError> {
                     *count += 1;
                     match (&spec.op, acc.value.as_mut()) {

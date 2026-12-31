@@ -210,6 +210,43 @@ pub fn page_pruned_by_predicates(
     goose_format::pruning::page_pruned_by_predicates(entry, &field, &fmt)
 }
 
+pub(crate) fn page_pruned_by_length_predicates(
+    entry: &PageEntry,
+    char_length: bool,
+    preds: &[EarlyPredicate],
+) -> bool {
+    let fmt = to_format_predicates(preds, &DataType::Int32);
+    goose_format::pruning::page_pruned_by_length_predicates(entry, char_length, &fmt)
+}
+
+pub(crate) fn length_range_pruned_by_predicates(
+    range: goose_format::LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    char_length: bool,
+    preds: &[EarlyPredicate],
+) -> bool {
+    let fmt = to_format_predicates(preds, &DataType::Int32);
+    goose_format::pruning::length_range_pruned_by_predicates(
+        range,
+        null_count,
+        num_rows,
+        char_length,
+        &fmt,
+    )
+}
+
+pub(crate) fn empty_string_pruned_by_length_range(
+    range: goose_format::LengthRange,
+    null_count: u64,
+    num_rows: u64,
+    data_type: &DataType,
+    preds: &[EarlyPredicate],
+) -> bool {
+    let fmt = to_format_predicates(preds, data_type);
+    goose_format::pruning::empty_string_pruned_by_length_range(range, null_count, num_rows, &fmt)
+}
+
 fn bloom_candidates<'a>(
     data_type: &'a DataType,
     preds: &'a [EarlyPredicate],
