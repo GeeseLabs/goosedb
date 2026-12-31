@@ -59,8 +59,14 @@ pub mod internal {
 pub use database::Database;
 pub use database::DatabaseOptions;
 pub use database::ExecutionProgressSnapshot;
+pub use database::FromScalar;
+pub use database::IntoParam;
+pub use database::IntoParams;
+pub use database::Query;
 pub use database::QueryCancelHandle;
 pub use database::QueryStream;
+pub use database::Row;
+pub use database::RowIndex;
 pub use database::Session;
 pub use database::SessionOptions;
 pub use goose_session::SessionError as DataFrameError;
