@@ -186,10 +186,6 @@ impl FallbackSlots {
         self.slots.push(slot);
     }
 
-    fn reserve(&mut self, extra: usize) {
-        self.slots.reserve(extra);
-    }
-
     /// Applies `apply` to one group's state and adjusts the tracked total by
     /// the change in that state alone.
     pub fn update(&mut self, group: usize, apply: impl FnOnce(&mut AggSlot)) {
@@ -278,7 +274,7 @@ pub enum TypedAccCol {
     Fallback(FallbackSlots),
 }
 
-/// Every buffer of a fixed-width aggregate grows with the same group set.
+/// Fixed-size group buffers, including those beside variable-size aggregate state.
 /// Packed tables resize to the exact capacity admitted by the memory pool.
 pub(in crate::operators::hash_agg) enum FixedGroups<'a> {
     Push,
@@ -288,12 +284,21 @@ pub(in crate::operators::hash_agg) enum FixedGroups<'a> {
 }
 
 impl FixedGroups<'_> {
+    /// Reserving the outer vector never constructs a per-group state.
+    #[inline]
+    fn reserve<T>(&mut self, values: &mut Vec<T>) {
+        match *self {
+            Self::Reserve(extra) => values.reserve(extra),
+            Self::Merge(ref mut buffers) => buffers.reserve(values),
+            _ => unreachable!("variable-width aggregate requires its group initializer"),
+        }
+    }
+
     #[inline]
     pub(in crate::operators::hash_agg) fn apply<T: Clone>(&mut self, values: &mut Vec<T>, fill: T) {
         match *self {
             Self::Push => values.push(fill),
-            Self::Reserve(extra) => values.reserve(extra),
-            Self::Merge(ref mut buffers) => buffers.reserve(values),
+            Self::Reserve(_) | Self::Merge(_) => self.reserve(values),
             Self::Resize { len, capacity } => {
                 if capacity > values.capacity() {
                     values.reserve_exact(capacity - values.len());
@@ -459,8 +464,6 @@ impl TypedAccCol {
     #[inline]
     pub fn push_default(&mut self, spec: &AggSpec) {
         match self {
-            Self::Distinct(col) => col.push(),
-            Self::DistinctSum(col) => col.push(),
             Self::ViewExtrema(col) => col
                 .col
                 .values
@@ -471,13 +474,7 @@ impl TypedAccCol {
     }
 
     pub(crate) fn reserve(&mut self, extra: usize) {
-        match self {
-            Self::Distinct(col) => col.reserve(extra),
-            Self::DistinctSum(col) => col.reserve(extra),
-            Self::ViewExtrema(col) => col.col.values.reserve(extra),
-            Self::Fallback(v) => v.reserve(extra),
-            _ => self.update_fixed_groups(FixedGroups::Reserve(extra)),
-        }
+        self.update_fixed_groups(FixedGroups::Reserve(extra));
     }
 
     pub(crate) fn resize_fixed(&mut self, len: usize, capacity: usize) {
@@ -527,14 +524,10 @@ impl TypedAccCol {
                 );
                 groups.apply(has_val, 0);
             }
-            Self::Distinct(_) | Self::DistinctSum(_) | Self::ViewExtrema(_) | Self::Fallback(_) => {
-                let FixedGroups::Merge(buffers) = groups else {
-                    unreachable!("variable-width aggregate has no fixed group buffers");
-                };
-                if let Self::ViewExtrema(col) = self {
-                    buffers.reserve(&mut col.col.values);
-                }
-            }
+            Self::ViewExtrema(col) => groups.reserve(&mut col.col.values),
+            Self::Distinct(col) => col.update_groups(groups),
+            Self::DistinctSum(col) => col.update_groups(groups),
+            Self::Fallback(col) => groups.reserve(&mut col.slots),
         }
     }
 

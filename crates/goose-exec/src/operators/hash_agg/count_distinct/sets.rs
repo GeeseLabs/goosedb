@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 use goose_ir::variant::VariantRef;
 
+use crate::operators::hash_agg::count_distinct::DistinctMerge;
 use crate::primitives::open_addr::EMPTY_SLOT as EMPTY_GID;
 use crate::primitives::open_addr::LoadFactor;
 use crate::primitives::open_addr::grow_slots;
@@ -145,30 +146,75 @@ impl<S: FlatSlot> FlatSet<S> {
         self.slots.capacity().saturating_mul(size_of::<S>())
     }
 
+    const LOAD: LoadFactor = LoadFactor::SevenTenths;
+
+    #[inline(always)]
+    fn vacant(&self, gid: u32, key: S::Key) -> Option<usize> {
+        if self.slots.is_empty() {
+            return Some(0);
+        }
+        let idx = probe_slot(&self.slots, S::hash(gid, key), |slot| {
+            slot.gid() == EMPTY_GID || (slot.gid() == gid && slot.key() == key)
+        });
+        (self.slots[idx].gid() == EMPTY_GID).then_some(idx)
+    }
+
+    fn grow(&mut self, minimum: usize) {
+        grow_slots(
+            &mut self.slots,
+            minimum,
+            S::EMPTY,
+            |slot| slot.gid() == EMPTY_GID,
+            |slot| S::hash(slot.gid(), slot.key()),
+            None,
+        )
+        .expect("distinct slot capacity overflow");
+    }
+
+    pub(crate) fn merge_bulk(
+        &mut self,
+        other: &Self,
+        action: &mut DistinctMerge<'_>,
+        mut add: impl FnMut(usize, S::Key),
+    ) {
+        match action {
+            DistinctMerge::Admit { hits, buffers } => {
+                let limit = Self::LOAD.limit(self.slots.len());
+                if self.len + other.len <= limit {
+                    return;
+                }
+                let mut entries = self.len;
+                other.visit_all(|gid, key| {
+                    let dst = hits[gid as usize];
+                    if dst == EMPTY_GID || self.vacant(dst, key).is_some() {
+                        entries += 1;
+                    }
+                });
+                if entries > limit {
+                    let capacity = Self::LOAD.slots_for(entries).max(INIT_CAP);
+                    buffers.replace::<S>(self.slots.capacity(), capacity, || self.grow(capacity));
+                }
+            }
+            DistinctMerge::Apply(ids) => other.visit_all(|gid, key| {
+                let dst = ids[gid as usize];
+                if self.insert(dst, key) {
+                    add(dst as usize, key);
+                }
+            }),
+        }
+    }
+
     #[inline(always)]
     pub fn insert(&mut self, gid: u32, key: S::Key) -> bool {
         debug_assert_ne!(gid, EMPTY_GID);
-        let hash = S::hash(gid, key);
-        let mut idx = 0;
-        if !self.slots.is_empty() {
-            idx = probe_slot(&self.slots, hash, |slot| {
-                slot.gid() == EMPTY_GID || (slot.gid() == gid && slot.key() == key)
+        let Some(mut idx) = self.vacant(gid, key) else {
+            return false;
+        };
+        if self.len >= Self::LOAD.limit(self.slots.len()) {
+            self.grow(INIT_CAP);
+            idx = probe_slot(&self.slots, S::hash(gid, key), |slot| {
+                slot.gid() == EMPTY_GID
             });
-            if self.slots[idx].gid() != EMPTY_GID {
-                return false;
-            }
-        }
-        if self.len >= LoadFactor::SevenTenths.limit(self.slots.len()) {
-            grow_slots(
-                &mut self.slots,
-                INIT_CAP,
-                S::EMPTY,
-                |slot| slot.gid() == EMPTY_GID,
-                |slot| S::hash(slot.gid(), slot.key()),
-                None,
-            )
-            .expect("distinct slot capacity overflow");
-            idx = probe_slot(&self.slots, hash, |slot| slot.gid() == EMPTY_GID);
         }
         let _ = self.group_index.take();
         self.slots[idx] = S::new(gid, key);
@@ -367,6 +413,52 @@ impl SlotBytes {
     };
 }
 
+/// Allocation cursor for non-inline values. Admission advances a copy in
+/// donor slot order. The writer uses the same placement and capacity rules.
+struct BytePages {
+    sealed: usize,
+    used: usize,
+    capacity: usize,
+}
+
+impl BytePages {
+    fn from_set(set: &FlatSetBytes) -> Self {
+        Self {
+            sealed: set.pages.len(),
+            used: set.tail.len(),
+            capacity: set.tail.capacity(),
+        }
+    }
+
+    /// Return the old capacity of the page receiving this value. A new
+    /// page starts at zero. Oversize values own a separate allocation.
+    #[inline]
+    fn append(&mut self, len: usize) -> Option<usize> {
+        let record = len + size_of::<u32>();
+        if record > BYTES_PAGE_SIZE {
+            return None;
+        }
+        if self.used + record > BYTES_PAGE_SIZE {
+            if self.sealed + 1 >= MAX_INLINE_PAGES - 1 {
+                return None;
+            }
+            self.sealed += 1;
+            self.used = 0;
+            self.capacity = 0;
+        }
+        let old = self.capacity;
+        self.used += record;
+        if self.used > old {
+            self.capacity = if self.sealed == 0 {
+                self.used.max(old * 2).clamp(4096, BYTES_PAGE_SIZE)
+            } else {
+                BYTES_PAGE_SIZE
+            };
+        }
+        Some(old)
+    }
+}
+
 /// Shared flat open-addressing `(group_id: u32, bytes)` deduplication table (16 B/slot) backed
 /// by 64 KiB companion arena pages. Strings `<= 7` bytes live inline inside the 16-byte slot;
 /// longer payloads carry a 31-bit length+prefix tag alongside the 32-bit hash for fast rejection.
@@ -442,34 +534,19 @@ impl FlatSetBytes {
         if bytes.len() <= INLINE_BYTES_MAX {
             return pack_inline_bytes(bytes);
         }
-        let record_bytes = bytes.len() + 4;
-        if record_bytes > BYTES_PAGE_SIZE || self.pages.len() >= MAX_INLINE_PAGES - 1 {
+        let mut pages = BytePages::from_set(self);
+        let Some(old) = pages.append(bytes.len()) else {
             let idx = self.large.len() as u64;
             self.large_bytes = self.large_bytes.saturating_add(bytes.len());
             self.large.push(bytes.into());
             return LOC_LARGE_BIT | idx;
-        }
-        if !self.tail.is_empty() && self.tail.len().saturating_add(record_bytes) > BYTES_PAGE_SIZE {
+        };
+        if pages.sealed != self.pages.len() {
             self.sealed_bytes = self.sealed_bytes.saturating_add(self.tail.capacity());
             self.pages.push(std::mem::take(&mut self.tail));
-            if self.pages.len() >= MAX_INLINE_PAGES - 1 {
-                let idx = self.large.len() as u64;
-                self.large_bytes = self.large_bytes.saturating_add(bytes.len());
-                self.large.push(bytes.into());
-                return LOC_LARGE_BIT | idx;
-            }
         }
-        if self.tail.is_empty() {
-            let cap = if self.pages.is_empty() {
-                record_bytes.clamp(4096, BYTES_PAGE_SIZE)
-            } else {
-                BYTES_PAGE_SIZE
-            };
-            self.tail.reserve_exact(cap);
-        } else if self.tail.len() + record_bytes > self.tail.capacity()
-            && self.tail.capacity() >= BYTES_PAGE_SIZE / 2
-        {
-            self.tail.reserve_exact(BYTES_PAGE_SIZE - self.tail.len());
+        if pages.capacity != old {
+            self.tail.reserve_exact(pages.capacity - self.tail.len());
         }
         let page_idx = self.pages.len() as u64;
         let off = self.tail.len() as u64;
@@ -507,8 +584,13 @@ impl FlatSetBytes {
         inserted
     }
 
+    const LOAD: LoadFactor = LoadFactor::ThreeQuarters;
+
     #[inline(always)]
-    fn insert_hashed(&mut self, gid: u32, bytes: &[u8], val_hash: u32, is_variant: bool) -> bool {
+    fn vacant(&self, gid: u32, bytes: &[u8], val_hash: u32, is_variant: bool) -> Option<usize> {
+        if self.slots.is_empty() {
+            return Some(0);
+        }
         let is_inline = bytes.len() <= INLINE_BYTES_MAX;
         let packed_inline = if is_inline {
             pack_inline_bytes(bytes)
@@ -540,25 +622,86 @@ impl FlatSetBytes {
                 && ((slot.loc & LOC_LARGE_BIT) != 0 || (slot.loc & LOC_TAG_MASK) == tag31)
                 && self.slot_bytes(slot.loc, &mut inline_buf) == bytes
         };
-        let hash = pair_hash_u32(gid, val_hash);
-        let mut idx = 0;
-        if !self.slots.is_empty() {
-            idx = probe_slot(&self.slots, hash, matches_or_empty);
-            if self.slots[idx].gid != EMPTY_GID {
-                return false;
+        let idx = probe_slot(&self.slots, pair_hash_u32(gid, val_hash), matches_or_empty);
+        (self.slots[idx].gid == EMPTY_GID).then_some(idx)
+    }
+
+    fn grow(&mut self, minimum: usize) {
+        grow_slots(
+            &mut self.slots,
+            minimum,
+            SlotBytes::EMPTY,
+            |slot| slot.gid == EMPTY_GID,
+            |slot| pair_hash_u32(slot.gid, slot.val_hash),
+            None,
+        )
+        .expect("distinct slot capacity overflow");
+    }
+
+    pub(crate) fn merge_bulk(
+        &mut self,
+        other: &Self,
+        action: &mut DistinctMerge<'_>,
+        mut add: impl FnMut(usize, &[u8]),
+    ) {
+        match action {
+            DistinctMerge::Admit { hits, buffers } => {
+                let limit = Self::LOAD.limit(self.slots.len());
+                if self.len + other.len <= limit && other.tail.is_empty() && other.large.is_empty()
+                {
+                    return;
+                }
+                let mut entries = self.len;
+                let mut pages = BytePages::from_set(self);
+                let mut large = self.large.len();
+                other.visit_all(|gid, bytes, hash| {
+                    let dst = hits[gid as usize];
+                    if dst != EMPTY_GID && self.vacant(dst, bytes, hash, self.is_variant).is_none()
+                    {
+                        return;
+                    }
+                    entries += 1;
+                    if bytes.len() > INLINE_BYTES_MAX {
+                        match pages.append(bytes.len()) {
+                            Some(old) if old != pages.capacity => {
+                                buffers.payload(old, pages.capacity)
+                            }
+                            Some(_) => {}
+                            None => {
+                                large += 1;
+                                buffers.payload(0, bytes.len());
+                            }
+                        }
+                    }
+                });
+                buffers.reserve_count(&mut self.pages, pages.sealed);
+                buffers.reserve_count(&mut self.large, large);
+                if entries > limit {
+                    let capacity = Self::LOAD.slots_for(entries).max(INIT_CAP);
+                    buffers.replace::<SlotBytes>(self.slots.capacity(), capacity, || {
+                        self.grow(capacity)
+                    });
+                }
             }
+            DistinctMerge::Apply(ids) => other.visit_all(|gid, bytes, hash| {
+                let dst = ids[gid as usize];
+                if self.insert_with_hash(dst, bytes, hash) {
+                    add(dst as usize, bytes);
+                }
+            }),
         }
-        if self.len >= LoadFactor::ThreeQuarters.limit(self.slots.len()) {
-            grow_slots(
-                &mut self.slots,
-                INIT_CAP,
-                SlotBytes::EMPTY,
-                |slot| slot.gid == EMPTY_GID,
-                |slot| pair_hash_u32(slot.gid, slot.val_hash),
-                None,
-            )
-            .expect("distinct slot capacity overflow");
-            idx = probe_slot(&self.slots, hash, |slot| slot.gid == EMPTY_GID);
+    }
+
+    #[inline(always)]
+    fn insert_hashed(&mut self, gid: u32, bytes: &[u8], val_hash: u32, is_variant: bool) -> bool {
+        let Some(mut idx) = self.vacant(gid, bytes, val_hash, is_variant) else {
+            return false;
+        };
+        if self.len >= Self::LOAD.limit(self.slots.len()) {
+            self.grow(INIT_CAP);
+            idx = probe_slot(&self.slots, pair_hash_u32(gid, val_hash), |slot| {
+                slot.gid == EMPTY_GID
+            });
         }
         let loc = self.store_bytes(bytes);
         self.slots[idx] = SlotBytes { gid, val_hash, loc };

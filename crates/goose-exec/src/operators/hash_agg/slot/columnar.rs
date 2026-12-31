@@ -24,6 +24,7 @@ use goose_vector::Vector;
 use goose_vector::concrete;
 
 use crate::error::ExecError;
+use crate::operators::hash_agg::count_distinct::DistinctMerge;
 use crate::operators::hash_agg::numeric::Int64Col;
 use crate::operators::hash_agg::numeric::NumericAcc;
 use crate::operators::hash_agg::numeric::PartialCol;
@@ -343,12 +344,18 @@ impl ColumnarAccs {
         }
     }
 
-    pub(crate) fn merge_flat_distinct_bulk(&mut self, src: &ColumnarAccs, gid_map: &[u32]) {
+    pub(crate) fn merge_flat_distinct_bulk(
+        &mut self,
+        src: &ColumnarAccs,
+        mut action: DistinctMerge<'_>,
+    ) {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
             match (dst_col, src_col) {
-                (TypedAccCol::Distinct(a), TypedAccCol::Distinct(b)) => a.merge_bulk(b, gid_map),
+                (TypedAccCol::Distinct(a), TypedAccCol::Distinct(b)) => {
+                    a.merge_bulk(b, &mut action)
+                }
                 (TypedAccCol::DistinctSum(a), TypedAccCol::DistinctSum(b)) => {
-                    a.merge_bulk(b, gid_map)
+                    a.merge_bulk(b, &mut action)
                 }
                 _ => {}
             }

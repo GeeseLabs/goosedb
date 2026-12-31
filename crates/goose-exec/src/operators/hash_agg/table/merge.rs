@@ -17,6 +17,8 @@
 
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::count_distinct::DistinctMerge;
+use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::typed::FixedGroups;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::GroupKeyStore;
@@ -42,27 +44,54 @@ impl Growth {
 pub struct MergeBuffers {
     groups: usize,
     measure: Option<Growth>,
+    // Payloads follow the fixed buffers and directories during commit.
+    payload: Growth,
 }
 
 impl MergeBuffers {
     pub(in crate::operators::hash_agg) fn reserve<T>(&mut self, values: &mut Vec<T>) {
-        if self.groups <= values.capacity() {
-            return;
+        self.reserve_count(values, self.groups);
+    }
+
+    pub(in crate::operators::hash_agg) fn reserve_count<T>(
+        &mut self,
+        values: &mut Vec<T>,
+        groups: usize,
+    ) {
+        if groups > values.capacity() {
+            self.replace::<T>(values.capacity(), groups, || {
+                values.reserve_exact(groups - values.len());
+                debug_assert_eq!(values.capacity(), groups);
+            });
         }
+    }
+
+    pub(in crate::operators::hash_agg) fn payload(&mut self, old: usize, new: usize) {
+        if self.measure.is_some() {
+            self.payload.replace(old, new);
+        }
+    }
+
+    pub(in crate::operators::hash_agg) fn replace<T>(
+        &mut self,
+        old: usize,
+        new: usize,
+        allocate: impl FnOnce(),
+    ) {
         if let Some(growth) = &mut self.measure {
-            growth.replace(
-                values.capacity() * size_of::<T>(),
-                self.groups.saturating_mul(size_of::<T>()),
-            );
+            growth.replace(old * size_of::<T>(), new.saturating_mul(size_of::<T>()));
         } else {
-            values.reserve_exact(self.groups - values.len());
-            debug_assert_eq!(values.capacity(), self.groups);
+            allocate();
         }
     }
 }
 
 impl<K: GroupKeyStore> AggHashTable<K> {
-    fn visit_merge_buffers(&mut self, buffers: &mut MergeBuffers) {
+    fn visit_merge_buffers(
+        &mut self,
+        buffers: &mut MergeBuffers,
+        distinct: Option<(&ColumnarAccs, &[u32])>,
+    ) {
         if K::CACHE_HASH {
             buffers.reserve(&mut self.hashes);
         }
@@ -70,9 +99,18 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         for col in &mut self.accs.cols {
             col.update_fixed_groups(FixedGroups::Merge(buffers));
         }
+        if let Some((source, hits)) = distinct {
+            self.accs
+                .merge_flat_distinct_bulk(source, DistinctMerge::Admit { hits, buffers });
+        }
     }
 
-    fn merge_growth(&mut self, groups: usize, slots: usize) -> Growth {
+    fn merge_growth(
+        &mut self,
+        groups: usize,
+        slots: usize,
+        distinct: Option<(&ColumnarAccs, &[u32])>,
+    ) -> Growth {
         let mut growth = Growth::default();
         if slots > self.slots.len() {
             growth.replace(self.slots.bytes(), slots.saturating_mul(size_of::<u32>()));
@@ -80,9 +118,15 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let mut buffers = MergeBuffers {
             groups,
             measure: Some(growth),
+            payload: Growth::default(),
         };
-        self.visit_merge_buffers(&mut buffers);
-        buffers.measure.unwrap()
+        self.visit_merge_buffers(&mut buffers, distinct);
+        let mut growth = buffers.measure.unwrap();
+        growth.peak = growth
+            .peak
+            .max(growth.retained.saturating_add(buffers.payload.peak));
+        growth.retained = growth.retained.saturating_add(buffers.payload.retained);
+        growth
     }
 
     fn admit_merge(
@@ -91,15 +135,16 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         ctx: &K::MergeCtx,
         charge: &mut MemoryReservation,
         hits: &mut [u32],
-    ) -> exn::Result<(), ExecError> {
+        has_distinct: bool,
+    ) -> exn::Result<usize, ExecError> {
         // Small donors can retain every hit. For larger ones, skip preflight
         // if even a disjoint donor fits the existing slots and buffers.
         let upper = self.num_groups + other.num_groups;
         if other.num_groups > hits.len()
             && !self.needs_slots(other.num_groups)
-            && self.merge_growth(upper, self.slots.len()).peak == 0
+            && self.merge_growth(upper, self.slots.len(), None).peak == 0
         {
-            return Ok(());
+            return Ok(0);
         }
         // Each donor key occurs once. Its dedicated NULL row occupies payload
         // storage but never an index slot.
@@ -107,6 +152,9 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let mut misses = 0;
         for gid in 0..other.num_groups {
             if null == Some(gid as u32) {
+                if let Some(hit) = hits.get_mut(gid) {
+                    *hit = self.keys.null_group().unwrap_or(EMPTY_SLOT);
+                }
                 continue;
             }
             let hash = other.keys.hash_at(&other.hashes, gid);
@@ -119,24 +167,30 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             misses += usize::from(group.is_none());
         }
         let add_null = usize::from(null.is_some() && self.keys.null_group().is_none());
-        if misses + add_null == 0 {
-            return Ok(());
+        if misses + add_null == 0 && !has_distinct {
+            return Ok(0);
         }
         let slots = self.slot_target(misses);
         let groups = self.num_groups + misses + add_null;
-        let growth = self.merge_growth(groups, slots);
+        // A pair can be new even when every grouping key already exists.
+        let distinct = has_distinct.then_some((&other.accs, &*hits));
+        let growth = self.merge_growth(groups, slots, distinct);
         if growth.peak != 0 {
             charge.try_grow(growth.peak)?;
             if slots > self.slots.len() {
                 self.rehash_to(slots);
             }
-            self.visit_merge_buffers(&mut MergeBuffers {
-                groups,
-                measure: None,
-            });
-            charge.shrink(growth.peak - growth.retained);
+            self.visit_merge_buffers(
+                &mut MergeBuffers {
+                    groups,
+                    measure: None,
+                    payload: Growth::default(),
+                },
+                distinct,
+            );
         }
-        Ok(())
+        // A DISTINCT tail can still need its old allocation while copying.
+        Ok(growth.peak - growth.retained)
     }
 
     pub fn merge_from(
@@ -148,42 +202,48 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let mut ctx = self
             .keys
             .prepare_merge(&other.keys, self.num_groups, other.num_groups);
-        // Keep one 64-byte cache line of hits. Group IDs survive rehash,
-        // but a vacant slot can change on every insertion.
+        // DISTINCT needs a complete remap for its bulk scan. The same
+        // space holds lookup hits while admitting the donor.
         const INLINE_HITS: usize = 64 / size_of::<u32>();
-        let mut hits = [EMPTY_SLOT; INLINE_HITS];
+        let has_distinct = self.accs.has_flat_distinct();
+        let mut inline = [EMPTY_SLOT; INLINE_HITS];
+        let mut scratch;
+        let mut full;
+        let hits = if has_distinct && other.num_groups > INLINE_HITS {
+            scratch = MemoryReservation::new(retained.pool().cloned(), "DistinctGroupMap");
+            scratch.try_grow(other.num_groups * size_of::<u32>())?;
+            full = vec![EMPTY_SLOT; other.num_groups];
+            full.as_mut_slice()
+        } else {
+            &mut inline[..other.num_groups.min(INLINE_HITS)]
+        };
         // Only an untracked merge can preallocate for hypothetical misses.
         // Even one duplicate could otherwise double every full payload column.
-        if retained.pool().is_none() {
+        let temporary = if retained.pool().is_none() {
             let extra = other.num_groups.min(self.num_groups.max(64) / 2);
             self.reserve_for_additional(extra);
+            0
         } else {
-            self.admit_merge(other, &ctx, retained, &mut hits)?;
-        }
-        let mut target = |table: &mut Self, gid: usize| {
-            if let Some(&hit) = hits.get(gid)
-                && hit != EMPTY_SLOT
-            {
-                return hit;
-            }
-            let hash = other.keys.hash_at(&other.hashes, gid);
-            table.find_or_insert_stored(&mut other.keys, gid, hash, &mut ctx)
+            self.admit_merge(other, &ctx, retained, hits, has_distinct)?
         };
-        if self.accs.has_flat_distinct() {
-            let mut gid_map = Vec::with_capacity(other.num_groups);
-            for o_gid in 0..other.num_groups {
-                let t_gid = target(self, o_gid);
-                gid_map.push(t_gid);
-                self.accs
-                    .merge_donor_group(t_gid as usize, &mut other.accs, o_gid);
+        for gid in 0..other.num_groups {
+            let mut target = hits.get(gid).copied().unwrap_or(EMPTY_SLOT);
+            if target == EMPTY_SLOT {
+                let hash = other.keys.hash_at(&other.hashes, gid);
+                target = self.find_or_insert_stored(&mut other.keys, gid, hash, &mut ctx);
+                if has_distinct {
+                    hits[gid] = target;
+                }
             }
-            self.accs.merge_flat_distinct_bulk(&other.accs, &gid_map);
-        } else {
-            for o_gid in 0..other.num_groups {
-                let t_gid = target(self, o_gid);
-                self.accs
-                    .merge_donor_group(t_gid as usize, &mut other.accs, o_gid);
-            }
+            self.accs
+                .merge_donor_group(target as usize, &mut other.accs, gid);
+        }
+        if has_distinct {
+            self.accs
+                .merge_flat_distinct_bulk(&other.accs, DistinctMerge::Apply(hits));
+        }
+        if temporary != 0 {
+            retained.shrink(temporary);
         }
         Ok(())
     }

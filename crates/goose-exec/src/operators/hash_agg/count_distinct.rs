@@ -34,3 +34,14 @@ pub use self::sets::SlotU64;
 #[cfg(feature = "test-utils")]
 pub use self::sets::SlotU128;
 pub use self::sums::DistinctSums;
+use crate::operators::hash_agg::table::MergeBuffers;
+
+/// During admission a missing group has no target yet. Every pair in
+/// such a group is new. Commit receives the complete group map.
+pub(crate) enum DistinctMerge<'a> {
+    Admit {
+        hits: &'a [u32],
+        buffers: &'a mut MergeBuffers,
+    },
+    Apply(&'a [u32]),
+}

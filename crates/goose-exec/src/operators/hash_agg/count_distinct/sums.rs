@@ -23,12 +23,14 @@ use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::canonical_f32_bits;
 use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::count_distinct::DistinctMerge;
 use crate::operators::hash_agg::count_distinct::FlatSetU32;
 use crate::operators::hash_agg::count_distinct::FlatSetU64;
 use crate::operators::hash_agg::count_distinct::FlatSetU128;
 use crate::operators::hash_agg::numeric::WideDecimal;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::finish_signed_sum;
+use crate::operators::hash_agg::slot::typed::FixedGroups;
 
 pub enum DistinctSums {
     SignedI32 {
@@ -125,45 +127,30 @@ impl DistinctSums {
     }
 
     pub fn push(&mut self) {
-        match self {
-            Self::SignedI32 { sums, has_val, .. } | Self::SignedI64 { sums, has_val, .. } => {
-                sums.push(0);
-                has_val.push(0);
-            }
-            Self::UnsignedU32 { sums, has_val, .. } | Self::UnsignedU64 { sums, has_val, .. } => {
-                sums.push(0);
-                has_val.push(0);
-            }
-            Self::Float32 { sums, has_val, .. } | Self::Float64 { sums, has_val, .. } => {
-                sums.push(0.0);
-                has_val.push(0);
-            }
-            Self::Decimal { sums, has_val, .. } => {
-                sums.push(WideDecimal::default());
-                has_val.push(0);
-            }
-        }
+        self.update_groups(FixedGroups::Push);
     }
 
-    pub(crate) fn reserve(&mut self, extra: usize) {
-        match self {
+    #[inline]
+    pub(in crate::operators::hash_agg) fn update_groups(&mut self, mut groups: FixedGroups<'_>) {
+        let flags = match self {
             Self::SignedI32 { sums, has_val, .. } | Self::SignedI64 { sums, has_val, .. } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
+                groups.apply(sums, 0);
+                has_val
             }
             Self::UnsignedU32 { sums, has_val, .. } | Self::UnsignedU64 { sums, has_val, .. } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
+                groups.apply(sums, 0);
+                has_val
             }
             Self::Float32 { sums, has_val, .. } | Self::Float64 { sums, has_val, .. } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
+                groups.apply(sums, 0.0);
+                has_val
             }
             Self::Decimal { sums, has_val, .. } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
+                groups.apply(sums, WideDecimal::default());
+                has_val
             }
-        }
+        };
+        groups.apply(flags, 0);
     }
 
     pub fn merge(&mut self, dst: usize, other: &Self, src: usize) {
@@ -279,76 +266,48 @@ impl DistinctSums {
         }
     }
 
-    pub(crate) fn merge_bulk(&mut self, other: &Self, gid_map: &[u32]) {
+    pub(crate) fn merge_bulk(&mut self, other: &Self, action: &mut DistinctMerge<'_>) {
         match (self, other) {
             (Self::SignedI32 { sums, has_val, set }, Self::SignedI32 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] = sums[g].saturating_add(i128::from(k as i32));
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] = sums[g].saturating_add(i128::from(k as i32));
+                    has_val[g] = 1;
                 });
             }
             (Self::SignedI64 { sums, has_val, set }, Self::SignedI64 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] = sums[g].saturating_add(i128::from(k as i64));
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] = sums[g].saturating_add(i128::from(k as i64));
+                    has_val[g] = 1;
                 });
             }
             (Self::UnsignedU32 { sums, has_val, set }, Self::UnsignedU32 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] = sums[g].saturating_add(u128::from(k));
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] = sums[g].saturating_add(u128::from(k));
+                    has_val[g] = 1;
                 });
             }
             (Self::UnsignedU64 { sums, has_val, set }, Self::UnsignedU64 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] = sums[g].saturating_add(u128::from(k));
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] = sums[g].saturating_add(u128::from(k));
+                    has_val[g] = 1;
                 });
             }
             (Self::Float32 { sums, has_val, set }, Self::Float32 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] += f64::from(f32::from_bits(k));
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] += f64::from(f32::from_bits(k));
+                    has_val[g] = 1;
                 });
             }
             (Self::Float64 { sums, has_val, set }, Self::Float64 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g] += f64::from_bits(k);
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g] += f64::from_bits(k);
+                    has_val[g] = 1;
                 });
             }
             (Self::Decimal { sums, has_val, set }, Self::Decimal { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        let g = t_gid as usize;
-                        sums[g].add(k);
-                        has_val[g] = 1;
-                    }
+                set.merge_bulk(os, action, |g, k| {
+                    sums[g].add(k);
+                    has_val[g] = 1;
                 });
             }
             _ => unreachable!(),

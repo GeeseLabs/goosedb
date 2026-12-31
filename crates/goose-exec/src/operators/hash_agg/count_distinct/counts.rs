@@ -21,10 +21,12 @@ use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::canonical_f32_bits;
 use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::count_distinct::DistinctMerge;
 use crate::operators::hash_agg::count_distinct::FlatSetBytes;
 use crate::operators::hash_agg::count_distinct::FlatSetU32;
 use crate::operators::hash_agg::count_distinct::FlatSetU64;
 use crate::operators::hash_agg::count_distinct::FlatSetU128;
+use crate::operators::hash_agg::slot::typed::FixedGroups;
 
 pub enum DistinctCounts {
     Null,
@@ -74,24 +76,18 @@ impl DistinctCounts {
     }
 
     pub fn push(&mut self) {
-        match self {
-            Self::Null => {}
-            Self::Bool(v) => v.push(0),
-            Self::U32 { counts, .. }
-            | Self::U64 { counts, .. }
-            | Self::U128 { counts, .. }
-            | Self::Bytes { counts, .. } => counts.push(0),
-        }
+        self.update_groups(FixedGroups::Push);
     }
 
-    pub(crate) fn reserve(&mut self, extra: usize) {
+    #[inline]
+    pub(in crate::operators::hash_agg) fn update_groups(&mut self, mut groups: FixedGroups<'_>) {
         match self {
             Self::Null => {}
-            Self::Bool(v) => v.reserve(extra),
+            Self::Bool(v) => groups.apply(v, 0),
             Self::U32 { counts, .. }
             | Self::U64 { counts, .. }
             | Self::U128 { counts, .. }
-            | Self::Bytes { counts, .. } => counts.reserve(extra),
+            | Self::Bytes { counts, .. } => groups.apply(counts, 0),
         }
     }
 
@@ -158,51 +154,32 @@ impl DistinctCounts {
     }
 
     /// Merges all groups from `other` into `self` in a single `O(other.len())` sequential scan.
-    pub(crate) fn merge_bulk(&mut self, other: &Self, gid_map: &[u32]) {
+    pub(crate) fn merge_bulk(&mut self, other: &Self, action: &mut DistinctMerge<'_>) {
         match (self, other) {
             (Self::Null, Self::Null) => {}
             (Self::Bool(a), Self::Bool(b)) => {
-                for (o_gid, &t_gid) in gid_map.iter().enumerate() {
-                    a[t_gid as usize] |= b[o_gid];
+                if let DistinctMerge::Apply(ids) = action {
+                    for (gid, &target) in ids.iter().enumerate() {
+                        a[target as usize] |= b[gid];
+                    }
                 }
             }
-            (Self::U32 { counts, set }, Self::U32 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        counts[t_gid as usize] += 1;
-                    }
-                });
+            (Self::U32 { counts, set }, Self::U32 { set: donor, .. }) => {
+                set.merge_bulk(donor, action, |g, _| counts[g] += 1);
             }
-            (Self::U64 { counts, set }, Self::U64 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        counts[t_gid as usize] += 1;
-                    }
-                });
+            (Self::U64 { counts, set }, Self::U64 { set: donor, .. }) => {
+                set.merge_bulk(donor, action, |g, _| counts[g] += 1);
             }
-            (Self::U128 { counts, set }, Self::U128 { set: os, .. }) => {
-                os.visit_all(|o_gid, k| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert(t_gid, k) {
-                        counts[t_gid as usize] += 1;
-                    }
-                });
+            (Self::U128 { counts, set }, Self::U128 { set: donor, .. }) => {
+                set.merge_bulk(donor, action, |g, _| counts[g] += 1);
             }
-            (Self::Bytes { counts, set }, Self::Bytes { set: os, .. }) => {
-                os.visit_all(|o_gid, bytes, vh| {
-                    let t_gid = gid_map[o_gid as usize];
-                    if set.insert_with_hash(t_gid, bytes, vh) {
-                        counts[t_gid as usize] += 1;
-                    }
-                });
+            (Self::Bytes { counts, set }, Self::Bytes { set: donor, .. }) => {
+                set.merge_bulk(donor, action, |g, _| counts[g] += 1);
             }
             _ => unreachable!(),
         }
     }
 
-    /// Distributes all distinct entries across target partition columns in one linear scan.
     pub(crate) fn split_bulk(&self, targets: &mut [&mut Self], part_map: &[(u32, u32)]) {
         match self {
             Self::Null => {}
