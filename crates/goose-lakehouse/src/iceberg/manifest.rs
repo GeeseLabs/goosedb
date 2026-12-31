@@ -761,15 +761,13 @@ pub(crate) fn read_snapshot_manifest_at(
     read_snapshot_manifest_at_with_schemas(store, key, manifest, expected_bytes, &[])
 }
 
-pub(crate) fn read_snapshot_manifest_at_with_schemas(
+fn read_bounded_manifest_bytes(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,
-    manifest: &ManifestListEntry,
-    expected_bytes: Option<usize>,
-    historical_schemas: &[IcebergSchema],
-) -> exn::Result<Vec<ManifestEntry>, IoError> {
-    let mut entries = match (expected_bytes, store) {
-        (Some(size), Some(store)) => {
+    size: usize,
+) -> exn::Result<Vec<u8>, IoError> {
+    match store {
+        Some(store) => {
             let bytes = crate::object_store::admitted_range(store, key, 0, size)?;
             if bytes.len() != size {
                 exn::bail!(IoError::data_corruption(format!(
@@ -777,9 +775,9 @@ pub(crate) fn read_snapshot_manifest_at_with_schemas(
                     bytes.len()
                 )));
             }
-            parse_manifest_file_bytes_with_schemas(bytes.as_ref(), key, historical_schemas)?
+            Ok(bytes.to_vec())
         }
-        (Some(size), None) => {
+        None => {
             let invalid = |e| IoError::data_corruption(format!("Iceberg manifest {key}: {e}"));
             let file = crate::local_io::AdmittedFile::open(key).map_err(invalid)?;
             if file.metadata().map_err(invalid)?.len() != size as u64 {
@@ -791,9 +789,42 @@ pub(crate) fn read_snapshot_manifest_at_with_schemas(
             file.take(size as u64)
                 .read_to_end(&mut bytes)
                 .map_err(invalid)?;
+            Ok(bytes)
+        }
+    }
+}
+
+pub(crate) fn read_snapshot_raw_manifest_at(
+    store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
+    key: &str,
+    manifest: &ManifestListEntry,
+    expected_bytes: usize,
+) -> exn::Result<Vec<spec_raw::RawManifestEntry>, IoError> {
+    let bytes = read_bounded_manifest_bytes(store, key, expected_bytes)?;
+    let label = crate::redact_uri(key);
+    let (_, raw_entries) = spec_raw::decode_manifest(&bytes)
+        .map_err(|e| IoError::data_corruption(format!("Failed to parse manifest {label}: {e}")))?;
+    spec_raw::check_manifest_entry_counts(manifest, raw_entries.len()).map_err(|e| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "Iceberg manifest {key}: {e}"
+        )))
+    })?;
+    Ok(raw_entries)
+}
+
+pub(crate) fn read_snapshot_manifest_at_with_schemas(
+    store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
+    key: &str,
+    manifest: &ManifestListEntry,
+    expected_bytes: Option<usize>,
+    historical_schemas: &[IcebergSchema],
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    let mut entries = match expected_bytes {
+        Some(size) => {
+            let bytes = read_bounded_manifest_bytes(store, key, size)?;
             parse_manifest_file_bytes_with_schemas(&bytes, key, historical_schemas)?
         }
-        (None, _) => read_manifest_file_at_with_schemas(store, key, historical_schemas)?,
+        None => read_manifest_file_at_with_schemas(store, key, historical_schemas)?,
     };
     check_manifest_entry_count(key, manifest, &entries)?;
     resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;

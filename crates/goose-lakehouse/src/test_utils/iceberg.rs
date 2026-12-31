@@ -399,7 +399,8 @@ pub mod partition {
     pub use crate::iceberg::partition::transform_value;
 
     pub fn partition_hash(value: &goose_ir::ScalarValue) -> Option<u32> {
-        crate::iceberg::partition::partition_hash(value)
+        let literal = crate::iceberg::partition::scalar_to_transform_literal(value)?;
+        goose_iceberg_spec::transform::hash(&literal).ok()
     }
 }
 

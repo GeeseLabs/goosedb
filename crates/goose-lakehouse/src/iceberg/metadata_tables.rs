@@ -23,9 +23,19 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_iceberg_spec::TableMetadata as SpecTableMetadata;
+use goose_iceberg_spec::manifest::raw::RawManifestEntry;
+use goose_iceberg_spec::metadata_tables::FileRecord;
+use goose_iceberg_spec::metadata_tables::ManifestRecord;
+use goose_iceberg_spec::metadata_tables::MetadataTableKind;
+use goose_iceberg_spec::metadata_tables::PartitionAggregator;
+use goose_iceberg_spec::metadata_tables::PartitionRecord;
+use goose_iceberg_spec::metadata_tables::extract_files;
 use goose_iceberg_spec::metadata_tables::extract_history;
+use goose_iceberg_spec::metadata_tables::extract_manifests;
 use goose_iceberg_spec::metadata_tables::extract_snapshots;
 use goose_iceberg_spec::metadata_tables::hex_encode;
+use goose_iceberg_spec::metadata_tables::partition_to_json;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -40,14 +50,12 @@ use goose_vector::Vector;
 
 use crate::IoError;
 use crate::ObjectStore;
-use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::parse_manifest_list_bytes;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
+use crate::iceberg::manifest::read_snapshot_raw_manifest_at;
 use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergField;
-use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::resolve_checked_iceberg_location;
@@ -73,24 +81,25 @@ impl IcebergMetadataTable {
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "snapshots" => Some(Self::Snapshots),
-            "history" => Some(Self::History),
-            "files" => Some(Self::Files),
-            "manifests" => Some(Self::Manifests),
-            "partitions" => Some(Self::Partitions),
+        match MetadataTableKind::parse(name)? {
+            MetadataTableKind::Snapshots => Some(Self::Snapshots),
+            MetadataTableKind::History => Some(Self::History),
+            MetadataTableKind::Files => Some(Self::Files),
+            MetadataTableKind::Manifests => Some(Self::Manifests),
+            MetadataTableKind::Partitions => Some(Self::Partitions),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Snapshots => "snapshots",
-            Self::History => "history",
-            Self::Files => "files",
-            Self::Manifests => "manifests",
-            Self::Partitions => "partitions",
-        }
+        let kind = match self {
+            Self::Snapshots => MetadataTableKind::Snapshots,
+            Self::History => MetadataTableKind::History,
+            Self::Files => MetadataTableKind::Files,
+            Self::Manifests => MetadataTableKind::Manifests,
+            Self::Partitions => MetadataTableKind::Partitions,
+        };
+        kind.as_str()
     }
 
     pub fn schema(self) -> Schema {
@@ -170,51 +179,20 @@ fn json_variant(value: &serde_json::Value) -> exn::Result<ScalarValue, IoError> 
     Ok(ScalarValue::Variant(variant))
 }
 
-fn scalar_to_json(val: &Option<ScalarValue>) -> serde_json::Value {
-    match val {
-        None | Some(ScalarValue::Null(_)) => serde_json::Value::Null,
-        Some(ScalarValue::Boolean(b)) => serde_json::Value::Bool(*b),
-        Some(ScalarValue::Int8(v)) => serde_json::json!(*v),
-        Some(ScalarValue::Int16(v)) => serde_json::json!(*v),
-        Some(ScalarValue::Int32(v)) => serde_json::json!(*v),
-        Some(ScalarValue::Int64(v)) => serde_json::json!(*v),
-        Some(ScalarValue::UInt8(v)) => serde_json::json!(*v),
-        Some(ScalarValue::UInt16(v)) => serde_json::json!(*v),
-        Some(ScalarValue::UInt32(v)) => serde_json::json!(*v),
-        Some(ScalarValue::UInt64(v)) => serde_json::json!(*v),
-        Some(ScalarValue::Float32(v)) if v.is_finite() => serde_json::json!(*v),
-        Some(ScalarValue::Float64(v)) if v.is_finite() => serde_json::json!(*v),
-        Some(ScalarValue::Utf8(s)) => serde_json::Value::String(s.clone()),
-        Some(other) => serde_json::Value::String(other.to_string()),
-    }
-}
-
-fn partition_to_json(partition: &HashMap<String, Option<ScalarValue>>) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    let ordered: BTreeMap<&str, &Option<ScalarValue>> =
-        partition.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    for (k, v) in ordered {
-        map.insert(k.to_owned(), scalar_to_json(v));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn i32_i64_map_to_json(values: &HashMap<i32, i64>) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    let ordered: BTreeMap<i32, i64> = values.iter().map(|(&k, &v)| (k, v)).collect();
-    for (k, v) in ordered {
+fn i32_i64_map_to_json(values: &BTreeMap<i32, i64>) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(values.len());
+    for (&k, &v) in values {
         map.insert(k.to_string(), serde_json::json!(v));
     }
     serde_json::Value::Object(map)
 }
 
 fn bounds_map_to_json(
-    bounds: &HashMap<i32, Vec<u8>>,
+    bounds: &BTreeMap<i32, Vec<u8>>,
     field_types: &HashMap<i32, (IcebergField, DataType)>,
 ) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    let ordered: BTreeMap<i32, &Vec<u8>> = bounds.iter().map(|(&k, v)| (k, v)).collect();
-    for (fid, bytes) in ordered {
+    let mut map = serde_json::Map::with_capacity(bounds.len());
+    for (&fid, bytes) in bounds {
         let rendered = field_types
             .get(&fid)
             .and_then(|(field, dt)| field.decode_bound(bytes, dt))
@@ -378,7 +356,6 @@ fn open_metadata_table_from_loaded(
             store,
             policy,
             manifest_list: Arc::new(manifest_list),
-            all_schemas: Arc::new(metadata.schemas),
             field_types: Arc::new(field_types),
         }));
     }
@@ -401,6 +378,7 @@ fn open_metadata_table_from_loaded(
             }));
         }
         IcebergMetadataTable::Partitions => {
+            let spec_meta = metadata.to_spec_metadata()?;
             let manifests = LazyManifests {
                 manifest_list_path: manifest_list_path_for(&metadata, &table_dir, &policy)?,
                 table_dir,
@@ -408,17 +386,11 @@ fn open_metadata_table_from_loaded(
                 store,
                 policy,
             };
-            let snap_ts_by_id = metadata
-                .snapshots
-                .iter()
-                .map(|s| (s.snapshot_id, s.timestamp_ms))
-                .collect();
             return Ok(Arc::new(IcebergPartitionsTableSource {
                 name: canonical_name.to_owned(),
                 schema,
                 manifests,
-                snap_ts_by_id,
-                all_schemas: metadata.schemas,
+                spec_meta,
             }));
         }
     };
@@ -492,7 +464,6 @@ struct IcebergFilesTableSource {
     store: Option<Arc<dyn ObjectStore>>,
     policy: crate::LocationPolicy,
     manifest_list: Arc<Vec<ManifestListEntry>>,
-    all_schemas: Arc<Vec<IcebergSchema>>,
     field_types: Arc<HashMap<i32, (IcebergField, DataType)>>,
 }
 
@@ -529,28 +500,26 @@ fn check_metadata_scan_active() -> exn::Result<(), IoError> {
 
 fn files_col_value(
     col_idx: usize,
-    entry: &ManifestEntry,
-    partition_spec_id: i32,
+    file: &FileRecord,
     field_types: &HashMap<i32, (IcebergField, DataType)>,
 ) -> exn::Result<ScalarValue, IoError> {
-    let df = &entry.data_file;
     Ok(match col_idx {
-        0 => ScalarValue::Int32(df.content),
-        1 => ScalarValue::Utf8(df.file_path.clone()),
-        2 => ScalarValue::Utf8(df.file_format.clone()),
-        3 => ScalarValue::Int32(partition_spec_id),
-        4 => json_variant(&partition_to_json(&df.partition))?,
-        5 => ScalarValue::Int64(df.record_count),
-        6 => ScalarValue::Int64(df.file_size_in_bytes),
-        7 => json_variant(&i32_i64_map_to_json(&df.column_sizes))?,
-        8 => json_variant(&i32_i64_map_to_json(&df.value_counts))?,
-        9 => json_variant(&i32_i64_map_to_json(&df.null_value_counts))?,
-        10 => json_variant(&i32_i64_map_to_json(&df.nan_value_counts))?,
-        11 => json_variant(&bounds_map_to_json(&df.lower_bounds, field_types))?,
-        12 => json_variant(&bounds_map_to_json(&df.upper_bounds, field_types))?,
-        13 => json_variant(&serde_json::json!(df.split_offsets))?,
-        14 => json_variant(&serde_json::json!(df.equality_ids))?,
-        15 => df
+        0 => ScalarValue::Int32(file.content),
+        1 => ScalarValue::Utf8(file.file_path.clone()),
+        2 => ScalarValue::Utf8(file.file_format.clone()),
+        3 => ScalarValue::Int32(file.spec_id),
+        4 => json_variant(&partition_to_json(&file.partition))?,
+        5 => ScalarValue::Int64(file.record_count),
+        6 => ScalarValue::Int64(file.file_size_in_bytes),
+        7 => json_variant(&i32_i64_map_to_json(&file.column_sizes))?,
+        8 => json_variant(&i32_i64_map_to_json(&file.value_counts))?,
+        9 => json_variant(&i32_i64_map_to_json(&file.null_value_counts))?,
+        10 => json_variant(&i32_i64_map_to_json(&file.nan_value_counts))?,
+        11 => json_variant(&bounds_map_to_json(&file.lower_bounds, field_types))?,
+        12 => json_variant(&bounds_map_to_json(&file.upper_bounds, field_types))?,
+        13 => json_variant(&serde_json::json!(file.split_offsets))?,
+        14 => json_variant(&serde_json::json!(file.equality_ids))?,
+        15 => file
             .referenced_data_file
             .clone()
             .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
@@ -681,14 +650,13 @@ fn manifest_list_entry_bytes(entry: &ManifestListEntry) -> usize {
     std::mem::size_of::<ManifestListEntry>() + entry.manifest_path.len() + summary_bytes
 }
 
-fn read_checked_manifest(
+fn read_checked_raw_manifest(
     store: Option<&Arc<dyn ObjectStore>>,
     table_dir: &Path,
     table_location: &str,
     policy: &crate::LocationPolicy,
     manifest: &ManifestListEntry,
-    schemas: &[IcebergSchema],
-) -> exn::Result<Vec<ManifestEntry>, IoError> {
+) -> exn::Result<Vec<RawManifestEntry>, IoError> {
     check_metadata_scan_active()?;
     let key = resolve_checked_iceberg_location(
         table_dir,
@@ -713,7 +681,7 @@ fn read_checked_manifest(
     // projections (`SELECT COUNT(*)`) and zero-length v1 manifest entries cannot bypass
     // `ScanByteBudget`.
     goose_vector::ScanByteBudget::current().charge(byte_len.max(1))?;
-    read_snapshot_manifest_at_with_schemas(store, &key, manifest, Some(byte_len), schemas)
+    read_snapshot_raw_manifest_at(store, &key, manifest, byte_len)
 }
 
 impl TableSource for IcebergFilesTableSource {
@@ -831,27 +799,20 @@ impl TableSource for IcebergFilesTableSource {
             ));
         };
         let manifest = &self.manifest_list[fm.manifest_idx];
-        let entries = read_checked_manifest(
+        let entries = read_checked_raw_manifest(
             self.store.as_ref(),
             &self.table_dir,
             &self.table_location,
             &self.policy,
             manifest,
-            &self.all_schemas,
         )?;
+        let files = extract_files(manifest.partition_spec_id, &entries);
         stream_projected_iter(
             &self.schema,
             fm.projection.as_deref(),
-            entries.iter().filter(|e| e.status != 2),
+            files,
             batch_size,
-            |col_idx, entry| {
-                files_col_value(
-                    col_idx,
-                    entry,
-                    manifest.partition_spec_id,
-                    &self.field_types,
-                )
-            },
+            |col_idx, file| files_col_value(col_idx, file, &self.field_types),
             on_batch,
         )
         .map(drop)
@@ -882,18 +843,16 @@ impl LazyManifests {
         Ok(list)
     }
 
-    fn read_manifest(
+    fn read_raw_manifest(
         &self,
         manifest: &ManifestListEntry,
-        schemas: &[IcebergSchema],
-    ) -> exn::Result<Vec<ManifestEntry>, IoError> {
-        read_checked_manifest(
+    ) -> exn::Result<Vec<RawManifestEntry>, IoError> {
+        read_checked_raw_manifest(
             self.store.as_ref(),
             &self.table_dir,
             &self.table_location,
             &self.policy,
             manifest,
-            schemas,
         )
     }
 
@@ -957,25 +916,24 @@ struct IcebergManifestsTableSource {
     manifests: LazyManifests,
 }
 
-fn manifests_col_value(col_idx: usize, m: &ManifestListEntry) -> exn::Result<ScalarValue, IoError> {
+fn manifests_col_value(col_idx: usize, m: &ManifestRecord) -> exn::Result<ScalarValue, IoError> {
     let optional =
         |count: Option<i64>| count.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64);
     Ok(match col_idx {
         0 => ScalarValue::Int32(m.content),
-        1 => ScalarValue::Utf8(m.manifest_path.clone()),
-        2 => ScalarValue::Int64(m.manifest_length),
+        1 => ScalarValue::Utf8(m.path.clone()),
+        2 => ScalarValue::Int64(m.length),
         3 => ScalarValue::Int32(m.partition_spec_id),
         4 => ScalarValue::Int64(m.added_snapshot_id),
-        5 => ScalarValue::Int32(m.added_files_count.unwrap_or(-1)),
-        6 => ScalarValue::Int32(m.existing_files_count.unwrap_or(-1)),
-        7 => ScalarValue::Int32(m.deleted_files_count.unwrap_or(-1)),
+        5 => ScalarValue::Int32(m.added_data_files_count.unwrap_or(-1)),
+        6 => ScalarValue::Int32(m.existing_data_files_count.unwrap_or(-1)),
+        7 => ScalarValue::Int32(m.deleted_data_files_count.unwrap_or(-1)),
         8 => optional(m.added_rows_count),
         9 => optional(m.existing_rows_count),
         10 => ScalarValue::Int64(m.deleted_rows_count.unwrap_or(-1)),
         11 => json_variant(&serde_json::Value::Array(
-            m.partitions
+            m.partition_summaries
                 .iter()
-                .flatten()
                 .map(|s| {
                     serde_json::json!({
                         "contains_null": s.contains_null,
@@ -998,74 +956,35 @@ struct IcebergPartitionsTableSource {
     name: String,
     schema: Schema,
     manifests: LazyManifests,
-    snap_ts_by_id: HashMap<i64, i64>,
-    all_schemas: Vec<IcebergSchema>,
+    spec_meta: SpecTableMetadata,
 }
 
-#[derive(Default)]
-struct PartitionTotals {
-    partition: serde_json::Value,
-    record_count: i64,
-    file_count: i32,
-    total_data_file_size_in_bytes: i64,
-    pos_del_records: i64,
-    pos_del_files: i32,
-    eq_del_records: i64,
-    eq_del_files: i32,
-    /// Timestamp in milliseconds and snapshot ID.
-    last_updated: Option<(i64, i64)>,
-}
-
-impl PartitionTotals {
-    fn add(&mut self, entry: &ManifestEntry, updated: Option<(i64, i64)>) {
-        let df = &entry.data_file;
-        match df.content {
-            0 => {
-                self.total_data_file_size_in_bytes = self
-                    .total_data_file_size_in_bytes
-                    .saturating_add(df.file_size_in_bytes);
-                self.record_count = self.record_count.saturating_add(df.record_count);
-                self.file_count = self.file_count.saturating_add(1);
-            }
-            1 => {
-                self.pos_del_records = self.pos_del_records.saturating_add(df.record_count);
-                self.pos_del_files = self.pos_del_files.saturating_add(1);
-            }
-            2 => {
-                self.eq_del_records = self.eq_del_records.saturating_add(df.record_count);
-                self.eq_del_files = self.eq_del_files.saturating_add(1);
-            }
-            _ => {}
-        }
-        self.last_updated = self.last_updated.max(updated);
-    }
-
-    fn col_value(&self, col_idx: usize, spec_id: i32) -> exn::Result<ScalarValue, IoError> {
-        Ok(match col_idx {
-            0 => json_variant(&self.partition)?,
-            1 => ScalarValue::Int32(spec_id),
-            2 => ScalarValue::Int64(self.record_count),
-            3 => ScalarValue::Int32(self.file_count),
-            4 => ScalarValue::Int64(self.total_data_file_size_in_bytes),
-            5 => ScalarValue::Int64(self.pos_del_records),
-            6 => ScalarValue::Int32(self.pos_del_files),
-            7 => ScalarValue::Int64(self.eq_del_records),
-            8 => ScalarValue::Int32(self.eq_del_files),
-            9 => self
-                .last_updated
-                .map_or(ScalarValue::Null(DataType::TimestampMicros), |(ms, _)| {
-                    ScalarValue::TimestampMicros(ms_to_micros(ms))
-                }),
-            10 => self
-                .last_updated
-                .map_or(ScalarValue::Null(DataType::Int64), |(_, id)| {
-                    ScalarValue::Int64(id)
-                }),
-            other => exn::bail!(IoError::internal(format!(
-                "Invalid $partitions column index {other}"
-            ))),
-        })
-    }
+fn partition_col_value(
+    col_idx: usize,
+    record: &PartitionRecord,
+) -> exn::Result<ScalarValue, IoError> {
+    Ok(match col_idx {
+        0 => json_variant(&partition_to_json(&record.partition))?,
+        1 => ScalarValue::Int32(record.spec_id),
+        2 => ScalarValue::Int64(record.record_count),
+        3 => ScalarValue::Int32(record.file_count),
+        4 => ScalarValue::Int64(record.total_data_file_size_in_bytes),
+        5 => ScalarValue::Int64(record.position_delete_record_count),
+        6 => ScalarValue::Int32(record.position_delete_file_count),
+        7 => ScalarValue::Int64(record.equality_delete_record_count),
+        8 => ScalarValue::Int32(record.equality_delete_file_count),
+        9 => record
+            .last_updated_at_ms
+            .map_or(ScalarValue::Null(DataType::TimestampMicros), |ms| {
+                ScalarValue::TimestampMicros(ms_to_micros(ms))
+            }),
+        10 => record
+            .last_updated_snapshot_id
+            .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+        other => exn::bail!(IoError::internal(format!(
+            "Invalid $partitions column index {other}"
+        ))),
+    })
 }
 
 /// The parts of [`TableSource`] both lazy relations share.
@@ -1129,13 +1048,13 @@ impl TableSource for IcebergManifestsTableSource {
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
         let projection = lazy_projection(morsel)?;
-        let manifests = self.manifests.read_list()?;
+        let manifests = extract_manifests(&self.manifests.read_list()?);
         stream_projected_iter(
             &self.schema,
             projection,
-            &manifests,
+            manifests,
             batch_size,
-            |col_idx, m| manifests_col_value(col_idx, m),
+            manifests_col_value,
             on_batch,
         )
         .map(drop)
@@ -1154,48 +1073,39 @@ impl TableSource for IcebergPartitionsTableSource {
     ) -> exn::Result<(), IoError> {
         let projection = lazy_projection(morsel)?;
         let budget = goose_vector::ScanByteBudget::current();
-        let mut groups: BTreeMap<(i32, String), PartitionTotals> = BTreeMap::new();
+        let mut aggregator = PartitionAggregator::new(&self.spec_meta);
         let mut processed = 0usize;
         for manifest in self.manifests.read_list()? {
-            for entry in self.manifests.read_manifest(&manifest, &self.all_schemas)? {
+            for entry in self.manifests.read_raw_manifest(&manifest)? {
                 processed = processed.wrapping_add(1);
                 if processed.is_multiple_of(256) {
                     check_metadata_scan_active()?;
                 }
-                if entry.status == 2 {
-                    continue;
-                }
-                let partition = partition_to_json(&entry.data_file.partition);
-                let key_str = partition.to_string();
-                let snapshot = entry.snapshot_id.unwrap_or(manifest.added_snapshot_id);
-                let updated = self.snap_ts_by_id.get(&snapshot).map(|&ms| (ms, snapshot));
-                let group_key = (manifest.partition_spec_id, key_str);
-                match groups.entry(group_key) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        occ.get_mut().add(&entry, updated);
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        let key_bytes = vac.key().1.len();
-                        budget.charge(
-                            std::mem::size_of::<(i32, String)>()
-                                + std::mem::size_of::<PartitionTotals>()
-                                + key_bytes.saturating_mul(2),
-                        )?;
-                        let totals = vac.insert(PartitionTotals {
-                            partition,
-                            ..Default::default()
-                        });
-                        totals.add(&entry, updated);
-                    }
+                if aggregator.observe_entry(
+                    manifest.partition_spec_id,
+                    manifest.added_snapshot_id,
+                    &entry,
+                ) {
+                    let key_bytes: usize = entry
+                        .data_file
+                        .partition
+                        .iter()
+                        .map(|(k, _)| k.len().saturating_add(16))
+                        .sum();
+                    budget.charge(
+                        std::mem::size_of::<(i32, String)>()
+                            + std::mem::size_of::<PartitionRecord>()
+                            + key_bytes.saturating_mul(2),
+                    )?;
                 }
             }
         }
         stream_projected_iter(
             &self.schema,
             projection,
-            groups,
+            aggregator.finish(),
             batch_size,
-            |col_idx, ((spec_id, _), totals)| totals.col_value(col_idx, *spec_id),
+            partition_col_value,
             on_batch,
         )
         .map(drop)

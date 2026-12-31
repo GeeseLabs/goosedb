@@ -90,3 +90,22 @@ fn temporal_offsets_floor_before_the_epoch() {
         }
     }
 }
+
+#[test]
+fn identity_transform_preserves_all_scalar_types() {
+    let ts = parse_iso_timestamp_micros("2026-01-15T12:34:56").unwrap();
+    for value in [
+        ScalarValue::TimestampMicros(ts),
+        ScalarValue::Boolean(true),
+        ScalarValue::Float64(3.25),
+        ScalarValue::Int64(42),
+        ScalarValue::Utf8("us-east".into()),
+        ScalarValue::Null(goose_ir::DataType::TimestampMicros),
+        ScalarValue::Null(goose_ir::DataType::Boolean),
+    ] {
+        assert_eq!(
+            transform_value(PartitionTransform::Identity, value.clone()).unwrap(),
+            value
+        );
+    }
+}
