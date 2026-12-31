@@ -41,7 +41,6 @@ pub(crate) mod key_pack;
 pub(crate) mod lane_ir;
 pub(crate) mod open_addr;
 pub(crate) mod pipeline;
-pub(crate) mod pipeline_finalize;
 pub(crate) mod radix_scatter;
 pub(crate) mod scatter_agg;
 pub(crate) mod scatter_agg_acc;

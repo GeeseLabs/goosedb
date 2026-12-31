@@ -14,14 +14,19 @@
 
 //! Single-pipeline integration of the fused execution primitives (`Filter* -> Project* ->
 //! Aggregate`) into `goose-exec`, preserving `MemoryPool`, `SpillArbiter`, and
-//! `ExecutionProfile` contracts with seamless fallback to `HashAggExec`.
+//! `ExecutionProfile` contracts. Start with `FusedAggPlan` for admission.
+//! `finalize` combines driver outcomes and `replay` reduces spilled partials.
 
+mod finalize;
 mod replay;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+pub(crate) use finalize::FusedAggSink;
+pub use finalize::FusedDriverOutcome;
+pub(crate) use finalize::finalize_fused_primitives;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
@@ -63,9 +68,6 @@ use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
-pub(crate) use crate::primitives::pipeline_finalize::FusedAggSink;
-pub(crate) use crate::primitives::pipeline_finalize::FusedDriverOutcome;
-pub(crate) use crate::primitives::pipeline_finalize::finalize_fused_primitives;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::TileGroupInput;
