@@ -145,7 +145,7 @@ pub fn ingest_rollup_driver(
         .map_err(ExecError::from_vector)?;
         projected.selection = b.selection.clone();
         drop(b);
-        sink.ingest(&projected, None)?;
+        sink.ingest_ordinary(&projected, None)?;
         drop(input_charge);
     }
     Ok(())
@@ -264,7 +264,7 @@ fn aggregate_level(
     let rows = AtomicUsize::new(0);
     let agg = Arc::new(agg);
     let sinks = run_partition_merge_tasks((0..count).collect(), count, |_| {
-        let mut sink = AggregateSink::new(agg.clone(), spill.clone(), pool.cloned());
+        let mut sink = AggregateSink::ordinary(agg.clone(), spill.clone(), pool.cloned());
         ingest_rollup_driver(
             &mut sink,
             partial_schema,
@@ -281,7 +281,7 @@ fn aggregate_level(
     // Keep every driver registered until the last claimed frame has been read.
     let states = sinks
         .into_iter()
-        .map(AggregateSink::finish)
+        .map(AggregateSink::finish_ordinary)
         .collect::<exn::Result<Vec<_>, _>>()?;
     let partials = if let Some(coord) = &spill {
         coord.finalize(

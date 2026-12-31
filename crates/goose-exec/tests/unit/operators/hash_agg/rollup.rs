@@ -408,7 +408,7 @@ fn cascading_rollup_uses_bounded_pool_limit_and_finishes_ingest() {
     let batches = [mk_batch(0, 20_000), mk_batch(20_000, 20_000)];
     let input = BatchStream::from_references(batches.to_vec());
     let rows = AtomicUsize::new(0);
-    let mut sink = AggregateSink::new(Arc::new(agg), None, Some(unbounded.clone()));
+    let mut sink = AggregateSink::ordinary(Arc::new(agg), None, Some(unbounded.clone()));
     ingest_rollup_driver(
         &mut sink,
         &schema,
@@ -419,7 +419,7 @@ fn cascading_rollup_uses_bounded_pool_limit_and_finishes_ingest() {
         &rows,
     )
     .unwrap();
-    let (state, charge) = sink.finish().unwrap();
+    let (state, charge) = sink.finish_ordinary().unwrap();
     assert_eq!(rows.into_inner(), 40_000);
     let DriverAggState::Radix(stage) = state else {
         panic!("expected radix driver state after exceeding local threshold");

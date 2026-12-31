@@ -194,8 +194,7 @@ fn flush_driver_sink(
 ) -> exn::Result<(), ExecError> {
     match sink {
         DriverSink::HashAggStreamingPartial(agg) => agg.flush_groups(ctx),
-        DriverSink::HashAgg(agg) => agg.flush_memory(),
-        DriverSink::FusedPrimitives(agg) => agg.flush_memory(&|| ctx.check_cancelled()),
+        DriverSink::HashAgg(agg) => agg.flush_memory(&|| ctx.check_cancelled()),
         DriverSink::SpillableSort(_, state, _) => {
             let mut sort = state.lock();
             sort.check_spill_error()?;
@@ -231,8 +230,7 @@ fn union_sink_needs_seal(
         | PipelineSinkKind::GracePartition(_)
         | PipelineSinkKind::SpillBoundary
         | PipelineSinkKind::HashAggStreamingPartial(..)
-        | PipelineSinkKind::HashAgg(_, Some(_))
-        | PipelineSinkKind::FusedPrimitives(_, Some(_))
+        | PipelineSinkKind::HashAgg { spill: Some(_), .. }
         | PipelineSinkKind::Sort(..) => false,
         PipelineSinkKind::TopN(fetch, schema, programs, ..) => {
             let drivers =
@@ -278,8 +276,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 | PipelineSinkKind::GracePartition(_)
                 | PipelineSinkKind::SpillBoundary
                 | PipelineSinkKind::HashAggStreamingPartial(..)
-                | PipelineSinkKind::HashAgg(_, Some(_))
-                | PipelineSinkKind::FusedPrimitives(_, Some(_)),
+                | PipelineSinkKind::HashAgg { spill: Some(_), .. },
             ) => {}
             (PipelineSource::Grace { .. }, _) => source = seal_pipeline_output(source, ctx)?,
             (PipelineSource::Union(inputs, ..), _)
