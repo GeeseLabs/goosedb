@@ -292,16 +292,26 @@ pub struct OpenAddrSet64 {
 }
 
 impl OpenAddrSet64 {
-    /// Inserts `key`, returning `true` if `key` was not already present.
-    ///
-    /// Acquires `reservation` only on the cold rehash path so sharded callers do not
-    /// contend on hits or in-place inserts.
+    /// Creates an empty set pre-sized to accept `entries` distinct non-zero keys without rehashing.
+    pub fn with_capacity(entries: usize) -> Self {
+        let cap = if entries == 0 {
+            0
+        } else {
+            LoadFactor::SevenEighths.slots_for(entries).max(4)
+        };
+        Self {
+            slots: vec![0; cap],
+            len: 0,
+            has_zero: false,
+        }
+    }
+
     #[inline(always)]
-    pub fn insert_shared(
+    fn insert_inner<E>(
         &mut self,
         key: u64,
-        reservation: &Mutex<MemoryReservation>,
-    ) -> exn::Result<bool, ExecError> {
+        grow: impl FnOnce(&mut Vec<u64>) -> Result<(), E>,
+    ) -> Result<bool, E> {
         if key == 0 {
             return Ok(!std::mem::replace(&mut self.has_zero, true));
         }
@@ -314,19 +324,43 @@ impl OpenAddrSet64 {
             }
         }
         if self.len >= LoadFactor::SevenEighths.limit(self.slots.len()) {
-            grow_slots(
-                &mut self.slots,
-                4,
-                0,
-                |v| v == 0,
-                mix_key,
-                Some(&mut reservation.lock()),
-            )?;
+            grow(&mut self.slots)?;
             pos = probe_slot(&self.slots, hash, |v| v == 0);
         }
         self.slots[pos] = key;
         self.len += 1;
         Ok(true)
+    }
+
+    /// Inserts `key` without memory-pool reservation accounting, returning `true` when new.
+    #[inline(always)]
+    pub fn insert(&mut self, key: u64) -> bool {
+        self.insert_inner(key, |slots| {
+            grow_slots(slots, 4, 0, |v| v == 0, mix_key, None)
+        })
+        .expect("unbounded OpenAddrSet64 capacity overflow")
+    }
+
+    /// Inserts `key`, returning `true` if `key` was not already present.
+    ///
+    /// Acquires `reservation` only on the cold rehash path so sharded callers do not
+    /// contend on hits or in-place inserts.
+    #[inline(always)]
+    pub fn insert_shared(
+        &mut self,
+        key: u64,
+        reservation: &Mutex<MemoryReservation>,
+    ) -> exn::Result<bool, ExecError> {
+        self.insert_inner(key, |slots| {
+            grow_slots(
+                slots,
+                4,
+                0,
+                |v| v == 0,
+                mix_key,
+                Some(&mut reservation.lock()),
+            )
+        })
     }
 }
 

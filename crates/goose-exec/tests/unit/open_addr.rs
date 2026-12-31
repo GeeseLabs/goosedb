@@ -273,6 +273,16 @@ fn open_addr_set64_handles_zero_duplicates_and_oom_rollback() {
     assert_eq!(pool.reserved_bytes(), 32);
     assert!(!set.insert_shared(0, &res).unwrap());
     assert!(!set.insert_shared(33, &res).unwrap());
+
+    let mut unbounded = OpenAddrSet64::with_capacity(8);
+    assert!(unbounded.insert(0));
+    assert!(!unbounded.insert(0));
+    for k in 1..=64u64 {
+        assert!(unbounded.insert(k));
+    }
+    for k in 1..=64u64 {
+        assert!(!unbounded.insert(k));
+    }
 }
 
 #[test]
