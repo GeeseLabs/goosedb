@@ -942,9 +942,11 @@ impl RowTupleStore {
                     if is_null {
                         self.col_has_null[col_idx] = true;
                     } else {
-                        let view =
-                            self.var_arena
-                                .adopt_view(arena, views[gid], &mut col_bases[col_idx]);
+                        let view = self.var_arena.adopt_view(
+                            arena,
+                            views[gid],
+                            col_bases.get_mut(col_idx).unwrap_or(&mut None),
+                        );
                         write_view(slot, off, view);
                     }
                 }

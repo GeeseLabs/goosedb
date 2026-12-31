@@ -164,7 +164,12 @@ impl GroupKeyStore for I64KeyStore {
         self.keys.reserve(extra);
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &mut Self, _: &Self::MergeCtx) {
+    fn reserve_merge_keys(
+        &mut self,
+        buffers: &mut MergeBuffers,
+        _: &mut Self,
+        _: &mut Self::MergeCtx,
+    ) {
         buffers.reserve(&mut self.keys);
     }
 
@@ -434,7 +439,7 @@ impl GroupKeyStore for Utf8KeyStore {
         &mut self,
         buffers: &mut MergeBuffers,
         source: &mut Self,
-        base: &Option<u32>,
+        base: &mut Option<u32>,
     ) {
         buffers.reserve(&mut self.views);
         self.arena.reserve_merge(&mut source.arena, *base, buffers);
@@ -683,6 +688,17 @@ impl RowKeyStore {
             .push_from_readers(readers, row, &mut self.key_cols);
     }
 
+    fn external_arena(&self, col: usize, gid: usize) -> Option<&StringArena> {
+        if self.row_store.is_empty() {
+            self.key_cols[col].external_arena(gid)
+        } else {
+            self.row_store
+                .view(gid, col)
+                .filter(|v| !v.is_inline())
+                .map(|_| &self.row_store.var_arena)
+        }
+    }
+
     fn ensure_rows(&mut self, groups: usize) {
         if self.row_store.len() < groups {
             self.row_store
@@ -850,21 +866,28 @@ impl GroupKeyStore for RowKeyStore {
                     .var_arena
                     .merge_base(&source.row_store.var_arena),
             );
-        } else if let RowMergeCtx::Columns { bases, .. } = ctx {
+        } else if let RowMergeCtx::Columns { bases, .. } | RowMergeCtx::Mixed { bases } = ctx {
             for &i in &self.row_store.layout.var_cols {
                 if bases.get(i).is_some_and(Option::is_some) {
                     continue;
                 }
-                if let Some(src) = source.key_cols[i].external_arena(gid)
-                    && let StoredKeyCol::Bytes { arena, .. } = &self.key_cols[i]
-                {
-                    if bases.is_empty() {
-                        let count = self.key_cols.len();
-                        scratch.try_grow(count * size_of::<Option<u32>>())?;
-                        *bases = vec![None; count];
-                    }
-                    bases[i] = Some(arena.merge_base(src));
+                let Some(src) = source.external_arena(i, gid) else {
+                    continue;
+                };
+                let dest = if self.row_store.is_empty() {
+                    let StoredKeyCol::Bytes { arena, .. } = &self.key_cols[i] else {
+                        unreachable!()
+                    };
+                    arena
+                } else {
+                    &self.row_store.var_arena
+                };
+                if bases.is_empty() {
+                    let count = self.key_cols.len();
+                    scratch.try_grow(count * size_of::<Option<u32>>())?;
+                    *bases = vec![None; count];
                 }
+                bases[i] = Some(dest.merge_base(src));
             }
         }
         Ok(())
@@ -874,24 +897,36 @@ impl GroupKeyStore for RowKeyStore {
         &mut self,
         buffers: &mut MergeBuffers,
         source: &mut Self,
-        ctx: &RowMergeCtx,
+        ctx: &mut RowMergeCtx,
     ) {
         match ctx {
-            RowMergeCtx::Mixed { .. } if self.row_store.is_empty() => {
-                for (dst, &nulls) in self.key_cols.iter_mut().zip(&source.row_store.col_has_null) {
-                    dst.reserve_merge(buffers, nulls);
+            RowMergeCtx::Mixed { bases } if self.row_store.is_empty() => {
+                let rows = &mut source.row_store;
+                if !bases.is_empty() {
+                    rows.var_arena.reserve_seal(buffers);
+                }
+                for (i, dst) in self.key_cols.iter_mut().enumerate() {
+                    dst.reserve_merge(buffers, rows.col_has_null[i]);
+                    if let Some(&Some(base)) = bases.get(i)
+                        && let StoredKeyCol::Bytes { arena, .. } = dst
+                    {
+                        arena.reserve_append(&rows.var_arena, base, buffers);
+                    }
                 }
             }
             RowMergeCtx::Mixed { .. } | RowMergeCtx::Rows { .. } => {
                 self.row_store
                     .rows
                     .reserve_to(buffers.groups, |old, new| buffers.replace_bytes(old, new));
-                if let RowMergeCtx::Rows { base } = ctx {
-                    self.row_store.var_arena.reserve_merge(
-                        &mut source.row_store.var_arena,
-                        *base,
-                        buffers,
-                    );
+                let arena = &mut self.row_store.var_arena;
+                match ctx {
+                    RowMergeCtx::Rows { base } => {
+                        arena.reserve_merge(&mut source.row_store.var_arena, *base, buffers)
+                    }
+                    RowMergeCtx::Mixed { bases } => {
+                        arena.reserve_columns(&mut source.key_cols, bases, buffers)
+                    }
+                    RowMergeCtx::Columns { .. } => unreachable!(),
                 }
             }
             RowMergeCtx::Columns { packed, bases } => {
@@ -997,9 +1032,14 @@ impl GroupKeyStore for RowKeyStore {
 
     #[inline]
     fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, ctx: &mut RowMergeCtx) {
-        if let RowMergeCtx::Mixed { bases } = ctx
+        if let RowMergeCtx::Mixed { bases } | RowMergeCtx::Columns { bases, .. } = ctx
             && bases.is_empty()
-            && self.row_store.layout.has_var_cols()
+            && self
+                .row_store
+                .layout
+                .var_cols
+                .iter()
+                .any(|&i| other.external_arena(i, o_gid).is_some())
         {
             bases.resize(self.key_cols.len(), None);
         }
@@ -1017,7 +1057,7 @@ impl GroupKeyStore for RowKeyStore {
                             key.push_stored_view(
                                 rows.view(o_gid, i),
                                 &mut rows.var_arena,
-                                &mut bases[i],
+                                bases.get_mut(i).unwrap_or(&mut None),
                             );
                         }
                     }
@@ -1036,16 +1076,12 @@ impl GroupKeyStore for RowKeyStore {
                 );
             }
             RowMergeCtx::Columns { packed, bases } => {
-                let count = self.key_cols.len();
                 for (i, (dst, src)) in self
                     .key_cols
                     .iter_mut()
                     .zip(&mut other.key_cols)
                     .enumerate()
                 {
-                    if bases.is_empty() && src.external_arena(o_gid).is_some() {
-                        bases.resize(count, None);
-                    }
                     dst.push_from_stored(src, o_gid, bases.get_mut(i).unwrap_or(&mut None));
                 }
                 if *packed {

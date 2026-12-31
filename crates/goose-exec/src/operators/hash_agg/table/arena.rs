@@ -19,6 +19,7 @@ use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_GROUPS;
 use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_SLAB_BYTES;
 use crate::operators::hash_agg::table::MergeBuffers;
 use crate::operators::hash_agg::table::SharedSlabs;
+use crate::operators::hash_agg::table::StoredKeyCol;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::VariantRef;
@@ -144,25 +145,89 @@ impl StringArena {
         u32::try_from(self.sealed_len()).expect("too many string buffers")
     }
 
-    /// Both inputs already own their page bytes. Sealing moves each tail
-    /// into an Arc and adoption clones handles, so only the directories grow.
+    /// Sealing moves the existing allocation into a shared page. Only
+    /// the handle directory grows. Visit this once per distinct source.
+    pub(super) fn reserve_seal(&mut self, buffers: &mut MergeBuffers) {
+        let len = self.sealed_len();
+        buffers.reserve_count(&mut self.buffers, len);
+        if buffers.admitted() {
+            self.seal();
+        }
+    }
+
+    pub(super) fn reserve_append(&mut self, source: &Self, base: u32, buffers: &mut MergeBuffers) {
+        if (base as usize) < self.buffers.len() {
+            return;
+        }
+        buffers.reserve_count(&mut self.buffers, base as usize + source.sealed_len());
+        if buffers.admitted() {
+            let appended = self.append_pages(source);
+            debug_assert_eq!(appended, base);
+        }
+    }
+
     pub(super) fn reserve_merge(
         &mut self,
         source: &mut Self,
         base: Option<u32>,
         buffers: &mut MergeBuffers,
     ) {
-        let Some(base) = base else { return };
-        if (base as usize) < self.buffers.len() {
-            return;
+        if let Some(base) = base {
+            source.reserve_seal(buffers);
+            self.reserve_append(source, base, buffers);
         }
-        let pages = source.sealed_len();
-        buffers.reserve_count(&mut source.buffers, pages);
-        buffers.reserve_count(&mut self.buffers, base as usize + pages);
-        if buffers.admitted() {
-            source.seal();
-            let appended = self.append_pages(source);
-            debug_assert_eq!(appended, base);
+    }
+
+    /// Several columns can point into the same pages after a row table was
+    /// split. Plan their bases in column order and grow the row directory once.
+    pub(super) fn reserve_columns(
+        &mut self,
+        source: &mut [StoredKeyCol],
+        bases: &mut [Option<u32>],
+        buffers: &mut MergeBuffers,
+    ) {
+        let mut end = self.sealed_len();
+        for i in 0..bases.len() {
+            let Some(base) = bases[i] else { continue };
+            if (base as usize) < self.buffers.len() {
+                continue;
+            }
+            let (previous, rest) = source.split_at_mut(i);
+            let StoredKeyCol::Bytes { arena, .. } = &mut rest[0] else {
+                unreachable!()
+            };
+            if !buffers.admitted() {
+                if !arena.has_tail()
+                    && let Some(shared) =
+                        previous.iter().zip(&bases[..i]).find_map(|(col, &start)| {
+                            let StoredKeyCol::Bytes { arena: prev, .. } = col else {
+                                return None;
+                            };
+                            start?.checked_add(prev.lookup_slice(&arena.buffers)?)
+                        })
+                {
+                    bases[i] = Some(shared);
+                    continue;
+                }
+                bases[i] = Some(u32::try_from(end).expect("too many string buffers"));
+            } else if (base as usize) < end {
+                continue;
+            }
+            arena.reserve_seal(buffers);
+            end += arena.sealed_len();
+        }
+        if end > self.sealed_len() {
+            buffers.reserve_count(&mut self.buffers, end);
+            if buffers.admitted() {
+                for (col, &base) in source.iter().zip(bases.iter()) {
+                    if let StoredKeyCol::Bytes { arena, .. } = col
+                        && base.is_some_and(|offset| offset as usize == self.sealed_len())
+                    {
+                        self.append_pages(arena);
+                    }
+                }
+                debug_assert_eq!(self.buffers.len(), end);
+            }
         }
     }
 

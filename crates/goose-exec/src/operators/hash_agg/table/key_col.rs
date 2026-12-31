@@ -646,7 +646,7 @@ pub trait GroupKeyStore: Send + Sync + Sized {
         &mut self,
         buffers: &mut MergeBuffers,
         source: &mut Self,
-        ctx: &Self::MergeCtx,
+        ctx: &mut Self::MergeCtx,
     );
     fn null_group(&self) -> Option<u32> {
         None

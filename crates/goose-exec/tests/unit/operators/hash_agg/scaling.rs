@@ -576,15 +576,41 @@ fn mixed_key_merges_preserve_external_views_across_split_and_probe() {
         groups
     };
 
+    let merge = |base: &mut GenericAggTable, donor: &mut GenericAggTable| {
+        let bytes = |a: &GenericAggTable, b: &GenericAggTable| {
+            let mut slabs = goose_exec::test_utils::memory_pool::SharedSlabs::default();
+            a.approx_memory_bytes_dedup(&mut slabs) + b.approx_memory_bytes_dedup(&mut slabs)
+        };
+        let before = bytes(base, donor);
+        let groups = (base.num_groups, donor.num_groups);
+        let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(before + (1 << 20));
+        let mut charge = budget.reservation("inputs");
+        charge.try_grow(before).unwrap();
+        // Admit the temporary column bases alone. Neither directory may change.
+        let mut blocker = budget.reservation("competitor");
+        blocker
+            .try_grow((1 << 20) - types.len() * size_of::<Option<u32>>())
+            .unwrap();
+        let err = base.merge_from(donor, &mut charge).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!((base.num_groups, donor.num_groups), groups);
+        assert_eq!(bytes(base, donor), before);
+        drop(blocker);
+        assert_eq!(budget.reserved_bytes(), before);
+        base.merge_from(donor, &mut charge).unwrap();
+        assert_eq!(bytes(base, donor), charge.bytes());
+        drop(charge);
+        budget.assert_clean();
+    };
+
     // The first donor contributes an external string only. The second needs
     // distinct buffer bases for its two columns, with every hash colliding.
-    let mut charge = goose_exec::memory_pool::MemoryReservation::new(None, "test");
     let mut columns = make();
     assert_eq!(probe(&mut columns, &[0, 1], true), [0, 1]);
     for indices in [&[0, 2][..], &[2, 3, 4]] {
         let mut donor = make();
         let original = probe(&mut donor, indices, false);
-        columns.merge_from(&mut donor, &mut charge).unwrap();
+        merge(&mut columns, &mut donor);
         assert!(columns.keys.row_store.is_empty());
         assert_eq!(probe(&mut donor, indices, false), original);
     }
@@ -593,7 +619,7 @@ fn mixed_key_merges_preserve_external_views_across_split_and_probe() {
     let mut rows = make();
     assert_eq!(probe(&mut rows, &[4], false), [0]);
     let before = columns.approx_memory_bytes();
-    rows.merge_from(&mut columns, &mut charge).unwrap();
+    merge(&mut rows, &mut columns);
     assert_eq!(columns.approx_memory_bytes(), before);
     assert!(columns.keys.row_store.is_empty());
     assert_eq!(probe(&mut rows, &[0, 1, 2, 3, 4], false), [1, 2, 3, 4, 0]);

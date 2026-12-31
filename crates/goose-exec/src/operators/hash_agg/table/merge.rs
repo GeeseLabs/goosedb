@@ -103,7 +103,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         &mut self,
         buffers: &mut MergeBuffers,
         source: &mut K,
-        ctx: &K::MergeCtx,
+        ctx: &mut K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) {
         if K::CACHE_HASH {
@@ -124,7 +124,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         groups: usize,
         slots: usize,
         source: &mut K,
-        ctx: &K::MergeCtx,
+        ctx: &mut K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) -> Growth {
         let mut growth = Growth::default();
