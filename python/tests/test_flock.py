@@ -14,7 +14,6 @@
 
 """Exercise process-local Flock bindings with real loopback coordinator processes."""
 
-import json
 import os
 import subprocess
 import sys

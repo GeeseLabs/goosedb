@@ -294,6 +294,62 @@ fn workspace_init_check_validates_mounts_and_read_only_hint() {
         String::from_utf8_lossy(&missing_tbl_chk.stderr)
     );
 
+    // `sample://` table URIs and existing `file://` glob URIs pass `workspace check`, while
+    // nonexistent `file://` glob roots fail cleanly.
+    let existing_glob_dir = home.0.join("glob_ok");
+    fs::create_dir_all(&existing_glob_dir).unwrap();
+    let existing_file_uri = format!(
+        "file://{}{}",
+        if existing_glob_dir.to_string_lossy().starts_with('/') {
+            ""
+        } else {
+            "/"
+        },
+        existing_glob_dir.to_string_lossy().replace('\\', "/")
+    );
+    let sample_and_file_glob_ws = home.0.join("sample_and_file_glob.toml");
+    fs::write(
+        &sample_and_file_glob_ws,
+        format!(
+            "version = 1\n\
+             [tables.tpch_nation]\nuri = \"sample://tpch/nation\"\n\
+             [tables.local_star]\nuri = \"{existing_file_uri}/*.parquet\"\n\
+             [tables.local_qmark]\nuri = \"{existing_file_uri}/part_?.parquet\"\n"
+        ),
+    )
+    .unwrap();
+    let valid_uri_chk = goose(&home.0)
+        .args([
+            "workspace",
+            "check",
+            sample_and_file_glob_ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        valid_uri_chk.status.success(),
+        "expected sample:// and existing file:// glob URIs to pass:\n{}",
+        String::from_utf8_lossy(&valid_uri_chk.stderr)
+    );
+    let missing_file_glob_ws = home.0.join("missing_file_glob.toml");
+    fs::write(
+        &missing_file_glob_ws,
+        format!(
+            "version = 1\n[tables.bad_file_glob]\nuri = \"{existing_file_uri}/nope/*.parquet\"\n"
+        ),
+    )
+    .unwrap();
+    let missing_file_glob_chk = goose(&home.0)
+        .args(["workspace", "check", missing_file_glob_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!missing_file_glob_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_file_glob_chk.stderr).contains("tables.bad_file_glob.uri"),
+        "{}",
+        String::from_utf8_lossy(&missing_file_glob_chk.stderr)
+    );
+
     // 2. `goose workspace check --show -w ./Goosefile.toml` normalizes away `/./` segments.
     let show = goose(&home.0)
         .args(["workspace", "check", "--show", "-w", "./Goosefile.toml"])

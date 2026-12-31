@@ -216,20 +216,22 @@ fn online(
     Ok(())
 }
 
-/// Returns the longest static directory prefix before the first glob metacharacter.
-fn static_glob_root(pattern: &str) -> PathBuf {
-    let mut prefix = PathBuf::new();
-    for comp in Path::new(pattern).components() {
-        let s = comp.as_os_str().to_string_lossy();
-        if s.contains(['*', '?', '[']) {
-            break;
-        }
-        prefix.push(comp);
-    }
-    if prefix.as_os_str().is_empty() {
-        PathBuf::from(".")
+/// Returns the static local directory prefix before the first glob metacharacter, decoding
+/// `file://` URIs before checking existence.
+fn static_glob_root(uri: &str) -> exn::Result<PathBuf, CliError> {
+    let before_glob = match uri.find(['*', '?', '[']) {
+        Some(idx) => &uri[..idx],
+        None => uri,
+    };
+    let dir_prefix = match before_glob.rfind(['/', '\\']) {
+        Some(sep) => &before_glob[..=sep],
+        None => return Ok(PathBuf::from(".")),
+    };
+    let path = goose_io::local_path_from_location(dir_prefix).map_err(CliError::from_io)?;
+    if path.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
     } else {
-        prefix
+        Ok(path)
     }
 }
 
@@ -239,7 +241,9 @@ fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError>
     use goose_io::workspace::CatalogSpec;
     for (name, catalog) in &spec.catalogs {
         match catalog {
-            CatalogSpec::Directory { uri, .. } if !goose_io::is_remote_uri(uri) => {
+            CatalogSpec::Directory { uri, .. }
+                if !goose_io::is_remote_uri(uri) && !goose_io::is_sample_uri(uri) =>
+            {
                 let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
                 if !path.exists() {
                     exn::bail!(CliError::invalid_arg(format!(
@@ -254,7 +258,9 @@ fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError>
                     )));
                 }
             }
-            CatalogSpec::Iceberg { uri, .. } if !goose_io::is_remote_uri(uri) => {
+            CatalogSpec::Iceberg { uri, .. }
+                if !goose_io::is_remote_uri(uri) && !goose_io::is_sample_uri(uri) =>
+            {
                 let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
                 if !path.exists() {
                     exn::bail!(CliError::invalid_arg(format!(
@@ -268,11 +274,14 @@ fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError>
     }
     for (name, table) in &spec.tables {
         for uri in table.uri.as_ref() {
-            if uri.starts_with(crate::job_ref::TABLE_URI_PREFIX) || goose_io::is_remote_uri(uri) {
+            if uri.starts_with(crate::job_ref::TABLE_URI_PREFIX)
+                || goose_io::is_remote_uri(uri)
+                || goose_io::is_sample_uri(uri)
+            {
                 continue;
             }
             if goose_io::contains_glob(uri) {
-                let root = static_glob_root(uri);
+                let root = static_glob_root(uri)?;
                 if !root.exists() {
                     exn::bail!(CliError::invalid_arg(format!(
                         "tables.{name}.uri: local mount directory '{}' does not exist",
