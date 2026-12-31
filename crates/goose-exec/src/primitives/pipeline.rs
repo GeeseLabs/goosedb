@@ -16,6 +16,8 @@
 //! Aggregate`) into `goose-exec`, preserving `MemoryPool`, `SpillArbiter`, and
 //! `ExecutionProfile` contracts with seamless fallback to `HashAggExec`.
 
+mod replay;
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -25,6 +27,8 @@ use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
+pub(crate) use replay::PackedPartition;
+pub(crate) use replay::PackedReplay;
 
 use crate::engine::grouping::sink::AggregateDriver;
 use crate::engine::steps::PipelineSource;
@@ -497,43 +501,71 @@ impl PrimitiveMode {
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
             }
-            Self::Grouped64 { table, accs } => {
-                emit_grouped_partial_chunks(table, accs, plan, chunks, check, &mut on_chunk)
-            }
-            Self::Grouped128 { table, accs } => {
-                emit_grouped_partial_chunks(table, accs, plan, chunks, check, &mut on_chunk)
-            }
+            Self::Grouped64 { table, accs } => emit_grouped_chunks(
+                table,
+                accs,
+                plan,
+                GroupedOutput::Partial(chunks),
+                check,
+                &mut on_chunk,
+            ),
+            Self::Grouped128 { table, accs } => emit_grouped_chunks(
+                table,
+                accs,
+                plan,
+                GroupedOutput::Partial(chunks),
+                check,
+                &mut on_chunk,
+            ),
         }
     }
 }
 
-pub(super) fn emit_grouped_partial_chunks<K: PackedKey>(
+pub(super) enum GroupedOutput<'a> {
+    Partial(&'a PartialChunks),
+    Final(usize),
+}
+
+pub(super) fn emit_grouped_chunks<K: PackedKey>(
     table: &OpenAddrTable<K>,
     accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
-    chunks: &PartialChunks,
+    output: GroupedOutput<'_>,
     check: CheckCancelled<'_>,
-    on_chunk: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    on_chunk: &mut dyn FnMut(RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
+    let (schema, mode, chunk_size, mut start) = match output {
+        GroupedOutput::Partial(chunks) => (
+            &chunks.schema,
+            HashAggMode::Partial,
+            chunks.rows,
+            chunks.first,
+        ),
+        GroupedOutput::Final(size) => (
+            &plan.agg_exec.output_schema,
+            plan.agg_exec.mode.clone(),
+            size.max(1),
+            0,
+        ),
+    };
     let ng = table.num_groups();
     if ng == 0 {
         return Ok(());
     }
     let layout = plan.key_layout.as_ref().expect("grouped layout");
-    let mut start = chunks.first;
     while start < ng {
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
-        let len = (ng - start).min(chunks.rows);
+        let len = (ng - start).min(chunk_size);
         let slice_null = table
             .null_group
             .filter(|&g| (start..start + len).contains(&(g as usize)))
             .map(|g| g - start as u32);
         let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], slice_null);
         for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-            cols.extend(col.emit_slice(start, len, spec, HashAggMode::Partial)?);
+            cols.extend(col.emit_slice(start, len, spec, mode.clone())?);
         }
-        let batch = RowVector::new_with_rows(Arc::clone(&chunks.schema), cols, len)
+        let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
             .map_err(ExecError::from_vector)?;
         on_chunk(batch)?;
         start += len;
@@ -555,6 +587,15 @@ impl PrimitiveDriverInner {
         reservation: &mut MemoryReservation,
         initial_check: Option<CheckCancelled<'_>>,
     ) -> exn::Result<Self, ExecError> {
+        Self::admit_for_program(plan, &plan.program, reservation, initial_check)
+    }
+
+    fn admit_for_program(
+        plan: &FusedAggPlan,
+        program: &LaneProgram,
+        reservation: &mut MemoryReservation,
+        initial_check: Option<CheckCancelled<'_>>,
+    ) -> exn::Result<Self, ExecError> {
         let pool = reservation.pool().cloned();
         let state_bytes = match &plan.key_layout {
             None => plan.est_acc_bytes_per_group,
@@ -566,7 +607,7 @@ impl PrimitiveDriverInner {
                 plan.grouped_bytes(table_bytes, MIN_TABLE_SLOTS)
             }
         };
-        let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
+        let register_bytes = TileRegisterFile::bytes_for_program(program);
         let initial = state_bytes.saturating_add(register_bytes);
         if let (Some(pool), Some(check)) = (&pool, initial_check) {
             pool.spill_arbiter
@@ -578,12 +619,12 @@ impl PrimitiveDriverInner {
         // leave the fixed register charge untouched throughout ingestion.
         let mut register_charge = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
         register_charge.take_charge(reservation, register_bytes)?;
-        let inner = Self::new(plan, register_charge);
+        let inner = Self::new(plan, program, register_charge);
         debug_assert_eq!(state_bytes, inner.mode.approx_memory_bytes());
         Ok(inner)
     }
 
-    fn new(plan: &FusedAggPlan, register_charge: MemoryReservation) -> Self {
+    fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
         let mode = match &plan.key_layout {
             None => {
                 let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
@@ -606,7 +647,7 @@ impl PrimitiveDriverInner {
         };
         Self {
             mode: Box::new(mode),
-            regs: TileRegisterFile::for_program(&plan.program),
+            regs: TileRegisterFile::for_program(program),
             register_charge,
         }
     }

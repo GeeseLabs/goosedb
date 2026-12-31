@@ -421,7 +421,11 @@ impl LaneLowerer {
         self.lower_node(&mut LaneRegion::new(block), id)
     }
 
-    fn lower_column(&mut self, base_idx: usize, dt: &DataType) -> Option<LoweredVal> {
+    pub(in crate::primitives) fn lower_column(
+        &mut self,
+        base_idx: usize,
+        dt: &DataType,
+    ) -> Option<LoweredVal> {
         if let Some(bound) = self.env.get(base_idx)? {
             return (bound.data_type == *dt).then(|| bound.clone());
         }
