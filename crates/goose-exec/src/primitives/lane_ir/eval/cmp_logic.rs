@@ -299,16 +299,26 @@ pub(crate) fn eval_select(
     dst: Reg,
     cond: Reg,
     then_val: Reg,
-    else_val: Reg,
+    else_val: Option<Reg>,
     ty: LaneType,
 ) {
-    let (d, c, t, e) = (
-        dst.0 as usize,
-        cond.0 as usize,
-        then_val.0 as usize,
-        else_val.0 as usize,
-    );
+    let (d, c, t) = (dst.0 as usize, cond.0 as usize, then_val.0 as usize);
     let take_then = ctx.regs.valid[c] & ctx.regs.lo[c][0] & ctx.active_mask;
+    let Some(other) = else_val else {
+        // Inactive payloads are unobservable. Copy the input and narrow its
+        // validity, avoiding a 64-lane blend with a synthetic NULL register.
+        ctx.regs.valid[d] = take_then & ctx.regs.valid[t];
+        if ty == LaneType::Bool {
+            ctx.regs.lo[d][0] = take_then & ctx.regs.lo[t][0];
+        } else {
+            ctx.regs.lo[d] = ctx.regs.lo[t];
+            if ty == LaneType::Wide128 {
+                ctx.regs.hi[d] = ctx.regs.hi[t];
+            }
+        }
+        return;
+    };
+    let e = other.0 as usize;
     let take_else = (!take_then) & ctx.active_mask;
     ctx.regs.valid[d] = (take_then & ctx.regs.valid[t]) | (take_else & ctx.regs.valid[e]);
     if ty == LaneType::Bool {

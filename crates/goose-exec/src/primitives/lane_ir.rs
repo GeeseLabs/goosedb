@@ -291,12 +291,13 @@ pub enum LaneInst {
     /// SQL three-valued NOT.
     BoolNot { dst: Reg, src: Reg },
 
-    /// Branchless per-lane select (`cond == true && cond_valid ? then_val : else_val`).
+    /// Select the true branch only for valid, true conditions. A missing
+    /// alternative makes the other lanes NULL without a dedicated register.
     Select {
         dst: Reg,
         cond: Reg,
         then_val: Reg,
-        else_val: Reg,
+        else_val: Option<Reg>,
         ty: LaneType,
     },
     /// Always-valid SQL `IS NULL` (`negated == false`) or `IS NOT NULL` (`negated == true`).

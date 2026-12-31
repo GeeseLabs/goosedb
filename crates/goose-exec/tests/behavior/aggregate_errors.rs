@@ -47,8 +47,8 @@ fn fused_aggregate_preserves_batch_error_order() {
     let x = col_ref(schema.field(0));
     let quotient = sum(binary(x.clone() + lit(1_i64), BinaryOp::IntDiv, x.clone()));
 
-    let check =
-        |agg: &Expr, zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
+    let check_plan =
+        |aggs: &[Expr], zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
             let mut values = vec![ScalarValue::Int64(1); zero.max(max) + 1];
             values[zero] = ScalarValue::Int64(0);
             values[max] = ScalarValue::Int64(i64::MAX);
@@ -68,15 +68,19 @@ fn fused_aggregate_preserves_batch_error_order() {
                     predicate,
                 };
             }
-            let output = Field::new("s", agg.get_type(), true);
+            let output = Schema::from_fields(
+                aggs.iter()
+                    .enumerate()
+                    .map(|(i, agg)| Field::nullable(format!("s{i}"), agg.get_type())),
+            );
             let plan = PhysicalPlan::HashAgg {
                 input: Box::new(input),
                 group_exprs: vec![],
-                aggr_exprs: vec![agg.clone()],
+                aggr_exprs: aggs.to_vec(),
                 default_groups: vec![],
                 default_key_positions: vec![],
                 mode: HashAggMode::Single,
-                schema: Schema::new(vec![output]),
+                schema: output,
             };
             for enabled in ["0", "1"] {
                 let _guard = GlobalContext::isolated()
@@ -96,6 +100,17 @@ fn fused_aggregate_preserves_batch_error_order() {
                 );
             }
         };
+
+    let check = |agg: &Expr, zero, max, batch_size, filter, expected| {
+        check_plan(
+            std::slice::from_ref(agg),
+            zero,
+            max,
+            batch_size,
+            filter,
+            expected,
+        );
+    };
 
     // The addition in SUM((x + 1) DIV x) runs over the whole batch before division.
     check(&quotient, 0, 63, 129, None, Err(ErrorCode::Overflow));
@@ -132,8 +147,25 @@ fn fused_aggregate_preserves_batch_error_order() {
         Ok(ScalarValue::Int64(126)),
     );
 
+    // Two guarded arguments fail on different tiles. Whole-batch evaluation
+    // visits the first argument first, even when the second fails on row 0.
+    let on = |mut agg: Expr, selected: i64| {
+        let Expr::Aggregate { filter, .. } = &mut agg else {
+            unreachable!()
+        };
+        *filter = Some(Box::new(x.clone().eq(lit(selected))));
+        agg
+    };
+    let mut pair = [
+        on(sum(x.clone() + lit(1_i64)), i64::MAX),
+        on(sum(binary(lit(1_i64), BinaryOp::IntDiv, x.clone())), 0),
+    ];
+    check_plan(&pair, 0, 64, 129, None, Err(ErrorCode::Overflow));
+    check_plan(&pair, 0, 64, 64, None, Err(ErrorCode::DivisionByZero));
+    pair.reverse();
+    check_plan(&pair, 0, 64, 129, None, Err(ErrorCode::DivisionByZero));
+
     // Aggregate FILTER must hide both faults, including a NULL predicate at zero.
-    // A direct column may use a register. The fallible quotient needs a guard.
     for (mut agg, expected) in [(sum(x), 63), (quotient, 126)] {
         let Expr::Aggregate { filter, .. } = &mut agg else {
             unreachable!()

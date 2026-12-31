@@ -162,7 +162,7 @@ impl FusedAggPlan {
         let bound = if agg_exec
             .agg_specs
             .iter()
-            .all(|spec| spec.arg_expr.is_none())
+            .all(|spec| spec.arg_expr.is_none() && spec.filter_expr.is_none())
             && let Some(Some(groups)) = agg_exec.compiled_groups.get()
         {
             // The ordinary grouping program already covers every input to COUNT(*).
@@ -223,22 +223,29 @@ impl FusedAggPlan {
         let mut filtered = HashMap::new();
         let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
         for (spec, prim) in agg_exec.agg_specs.iter().zip(&prim_specs) {
-            if spec.arg_expr.is_none() {
-                agg_arg_regs.push(None);
-                continue;
-            }
-            let arg = *arguments.next()?;
-            if spec.filter_expr.is_some() {
+            let arg = if spec.arg_expr.is_some() {
+                Some(*arguments.next()?)
+            } else {
+                None
+            };
+            if let Some(filter) = &spec.filter_expr {
                 let predicate = *arguments.next()?;
                 let reg = match filtered.entry((arg, predicate)) {
                     Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        *entry.insert(lowerer.lower_filtered_column(&mut region, arg, predicate)?)
-                    }
+                    Entry::Vacant(entry) => *entry.insert(lowerer.lower_filtered_argument(
+                        &mut region,
+                        arg,
+                        predicate,
+                        filter,
+                    )?),
                 };
                 agg_arg_regs.push(Some(reg));
                 continue;
             }
+            let Some(arg) = arg else {
+                agg_arg_regs.push(None);
+                continue;
+            };
             let mut val = lowerer.lower_node(&mut region, arg)?;
             if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
                 val = lowerer.coerce_val(&val, &DataType::Float64)?;

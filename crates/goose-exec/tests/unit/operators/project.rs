@@ -484,3 +484,63 @@ fn decimal_alignment_keeps_explicit_cast_values_and_errors() {
         );
     }
 }
+
+#[test]
+fn case_without_else_keeps_only_the_matching_payloads() {
+    use ScalarValue::Boolean;
+    use ScalarValue::Decimal128;
+    use ScalarValue::Int64;
+    use ScalarValue::Null;
+
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Schema::from_fields([
+        Field::nullable("p", DataType::Boolean),
+        Field::nullable("n", DataType::Int64),
+        Field::nullable("d", DataType::Decimal(38, 0)),
+    ])
+    .with_global_ids();
+    let p = goose_ir::col_ref(schema.field(0));
+    let cases = schema
+        .fields
+        .iter()
+        .map(|field| goose_ir::Expr::Case {
+            operand: None,
+            when_then: vec![(p.clone(), goose_ir::col_ref(field))],
+            else_expr: None,
+            data_type: field.data_type.clone(),
+        })
+        .collect();
+    let op = ProjectOp::new_compiled(
+        cases,
+        &schema,
+        Arc::new(schema.clone()),
+        OperatorMetrics::new_arc(),
+    );
+    let mut columns = [const { Vec::new() }; 3];
+    for i in 0..65_i64 {
+        columns[0]
+            .push([Boolean(true), Boolean(false), Null(DataType::Boolean)][i as usize % 3].clone());
+        columns[1].push(if i % 5 == 0 {
+            Null(DataType::Int64)
+        } else {
+            Int64(i - 20)
+        });
+        columns[2].push(Decimal128((1_i128 << 92) - i128::from(i), 38, 0));
+    }
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &columns);
+    let outputs = eval_lane_outputs(&op, &batch).expect("lane CASE").unwrap();
+    assert_eq!(outputs.len(), schema.len());
+    for (i, column) in outputs.iter().enumerate() {
+        for row in 0..batch.num_rows {
+            let expected = if columns[0][row] == Boolean(true) {
+                columns[i][row].clone()
+            } else {
+                Null(schema.field(i).data_type.clone())
+            };
+            assert_eq!(column.get_scalar(row), expected, "output {i}, row {row}");
+        }
+    }
+}
