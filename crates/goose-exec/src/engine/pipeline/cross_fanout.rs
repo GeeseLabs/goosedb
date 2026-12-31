@@ -140,8 +140,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
         if let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded())
             && matches!(
                 sink_kind.target(),
-                PipelineSinkKind::HashAgg(..)
-                    | PipelineSinkKind::FusedPrimitives(..)
+                PipelineSinkKind::HashAgg { .. }
                     | PipelineSinkKind::HashAggStreamingPartial(..)
                     | PipelineSinkKind::Sort(..)
                     | PipelineSinkKind::TopN(..)

@@ -130,14 +130,14 @@ pub(crate) fn apply(
         projected = true;
         break;
     }
-    let direct_agg = !projected
-        && matches!(
-            sink,
-            PipelineSinkKind::HashAgg(..) | PipelineSinkKind::HashAggStreamingPartial(..)
-        );
     if !projected {
-        let (PipelineSinkKind::HashAgg(agg, _) | PipelineSinkKind::HashAggStreamingPartial(agg, _)) =
-            sink.target()
+        // A compiled aggregate tail is already bound to the incoming columns.
+        let (PipelineSinkKind::HashAgg {
+            exec: agg,
+            lanes: None,
+            ..
+        }
+        | PipelineSinkKind::HashAggStreamingPartial(agg, _)) = sink.target()
         else {
             return;
         };
@@ -181,11 +181,14 @@ pub(crate) fn apply(
     };
     // Raw spill replay and dynamically assigned splits keep the original scan ABI.
     let can_fuse = projected
-        || (direct_agg
-            && matches!(
-                sink,
-                PipelineSinkKind::HashAgg(_, None) | PipelineSinkKind::HashAggStreamingPartial(..)
-            ));
+        || matches!(
+            sink,
+            PipelineSinkKind::HashAgg {
+                lanes: None,
+                spill: None,
+                ..
+            } | PipelineSinkKind::HashAggStreamingPartial(..)
+        );
     let fused = can_fuse
         && !leaves.is_empty()
         && match morsels {
@@ -249,7 +252,11 @@ pub(crate) fn apply(
             }
         }
         if !projected
-            && let PipelineSinkKind::HashAgg(agg, _)
+            && let PipelineSinkKind::HashAgg {
+                exec: agg,
+                lanes: None,
+                ..
+            }
             | PipelineSinkKind::HashAggStreamingPartial(agg, _) = sink
         {
             let agg = Arc::make_mut(agg);

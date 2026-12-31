@@ -15,7 +15,7 @@
 //! High-intensity automated verification for `goose_exec::primitives`:
 //! 1. 1,000+ randomized nested expression & all-vector-shape differential oracle vs
 //!    `CompiledProgram`;
-//! 2. `FusedAggDriver` memory-pressure, mixed-fallback, spill-on-finalize, early-cancel chaos
+//! 2. `AggregateDriver` memory-pressure, mixed-fallback, spill-on-finalize, early-cancel chaos
 //!    oracle vs baseline `HashAgg` (with hard `memory_pool.reserved_bytes() == 0` assertions) plus
 //!    `CandidateJoin` / `NotIn` schema-mutation regressions.
 
@@ -945,7 +945,7 @@ fn expr_1000_randomized_differential_oracle() {
 }
 
 // ---------------------------------------------------------------------------
-// Layer 2: FusedAggDriver Chaos Oracle (Spill, Mixed Fallback, Cancel, Pool=0)
+// Layer 2: AggregateDriver Chaos Oracle (Spill, Mixed Fallback, Cancel, Pool=0)
 // ---------------------------------------------------------------------------
 
 type NormRow = Vec<(V, bool)>;

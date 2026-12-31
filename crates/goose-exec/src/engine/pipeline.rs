@@ -108,12 +108,12 @@ pub enum PipelineSinkKind<'a> {
         Option<crate::operators::window::RankPrefix>,
     ),
 
-    HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
+    HashAgg {
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        lanes: Option<Arc<crate::primitives::pipeline::FusedAggPlan>>,
+    },
     HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
-    FusedPrimitives(
-        Arc<crate::primitives::pipeline::FusedAggPlan>,
-        Option<Arc<AggSpillCoordinator>>,
-    ),
 
     TopN(
         usize,
@@ -162,12 +162,7 @@ impl PipelineSinkKind<'_> {
 
     fn supports_parallel_unmatched(&self) -> bool {
         match self.target() {
-            Self::HashAgg(exec, _) | Self::HashAggStreamingPartial(exec, _) => exec
-                .agg_specs
-                .iter()
-                .all(|spec| spec.capabilities().radix_stage_final),
-            Self::FusedPrimitives(plan, _) => plan
-                .agg_exec
+            Self::HashAgg { exec, .. } | Self::HashAggStreamingPartial(exec, _) => exec
                 .agg_specs
                 .iter()
                 .all(|spec| spec.capabilities().radix_stage_final),
@@ -186,9 +181,7 @@ impl PipelineSinkKind<'_> {
     fn can_flush_memory(&self) -> bool {
         matches!(
             self.target(),
-            Self::HashAggStreamingPartial(..)
-                | Self::HashAgg(_, Some(_))
-                | Self::FusedPrimitives(_, Some(_))
+            Self::HashAggStreamingPartial(..) | Self::HashAgg { spill: Some(_), .. }
         )
     }
 }

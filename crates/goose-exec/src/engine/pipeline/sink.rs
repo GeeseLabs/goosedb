@@ -104,19 +104,15 @@ pub fn build_driver_sink<'a>(
             Ok(DriverSink::GracePull(sink, None, source_metrics.clone()))
         }
         PipelineSinkKind::Witness(index) => Ok(DriverSink::Witness(index)),
-        PipelineSinkKind::HashAgg(exec, spill) => Ok(DriverSink::HashAgg(AggregateSink::new(
-            exec.clone(),
-            spill.clone(),
-            ctx.memory_pool.clone(),
-        ))),
-        PipelineSinkKind::FusedPrimitives(plan, spill) => Ok(DriverSink::FusedPrimitives(
-            crate::primitives::pipeline::FusedAggSink::new(
-                Arc::clone(plan),
+        PipelineSinkKind::HashAgg { exec, spill, lanes } => {
+            Ok(DriverSink::HashAgg(AggregateSink::new(
+                Arc::clone(exec),
                 spill.clone(),
+                lanes.clone(),
                 ctx.memory_pool.clone(),
                 &|| ctx.check_cancelled(),
-            ),
-        )),
+            )))
+        }
         PipelineSinkKind::HashAggStreamingPartial(exec, target) => {
             Ok(DriverSink::HashAggStreamingPartial(Box::new(
                 DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
@@ -227,25 +223,15 @@ pub fn collect_global_sink_result(
             }
             Ok(GlobalSinkResult::Batches(BatchStream::concat(streams)))
         }
-        PipelineSinkKind::HashAgg(_, _) => {
-            let mut states = Vec::with_capacity(sinks.len());
-            for s in sinks {
-                let DriverSink::HashAgg(agg) = s else {
-                    unreachable!("hash aggregate has a dedicated driver sink")
-                };
-                states.push(agg.finish()?);
-            }
-            Ok(GlobalSinkResult::AggStates(states))
-        }
-        PipelineSinkKind::FusedPrimitives(_, _) => {
+        PipelineSinkKind::HashAgg { .. } => {
             let mut outcomes = Vec::with_capacity(sinks.len());
-            for s in sinks {
-                let DriverSink::FusedPrimitives(agg) = s else {
-                    unreachable!("fused primitives aggregate has a dedicated driver sink")
+            for sink in sinks {
+                let DriverSink::HashAgg(agg) = sink else {
+                    unreachable!("hash aggregate has a dedicated driver sink")
                 };
                 outcomes.push(agg.finish()?);
             }
-            Ok(GlobalSinkResult::FusedPrimitives(outcomes))
+            Ok(GlobalSinkResult::AggStates(outcomes))
         }
         PipelineSinkKind::HashAggStreamingPartial(exec, _) => {
             let identity = exec.group_exprs.is_empty() && sinks.iter().all(|sink| {
@@ -353,8 +339,10 @@ pub(crate) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkK
     else {
         return true;
     };
-    let (PipelineSinkKind::HashAgg(exec, _) | PipelineSinkKind::HashAggStreamingPartial(exec, _)) =
-        sink
+    let (PipelineSinkKind::HashAgg {
+        exec, lanes: None, ..
+    }
+    | PipelineSinkKind::HashAggStreamingPartial(exec, _)) = sink
     else {
         return true;
     };

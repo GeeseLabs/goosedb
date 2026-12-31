@@ -860,7 +860,7 @@ pub mod pool {
 }
 
 pub mod primitives {
-    pub use crate::primitives::pipeline::FusedDriverOutcome;
+    pub use crate::engine::grouping::sink::AggregateOutcome;
 
     pub mod compact {
         pub use crate::primitives::compact::*;

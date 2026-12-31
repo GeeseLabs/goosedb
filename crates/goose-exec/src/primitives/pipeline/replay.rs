@@ -24,6 +24,7 @@ use super::PrimitiveMode;
 use super::emit_grouped_chunks;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::HashAggExec;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::TILE_LANES;
@@ -40,17 +41,19 @@ use crate::spill_arbiter::CheckCancelled;
 /// Bound once for all partitions, including recursive repartitioning.
 pub(crate) struct PackedReplay<'a> {
     plan: &'a FusedAggPlan,
+    exec: &'a HashAggExec,
     program: LaneProgram,
     keys: KeyRegisters,
 }
 
 impl<'a> PackedReplay<'a> {
-    pub(crate) fn try_new(plan: &'a FusedAggPlan) -> Option<Self> {
+    pub(crate) fn try_new(plan: &'a FusedAggPlan, exec: &'a HashAggExec) -> Option<Self> {
         let layout = plan.key_layout()?;
-        let mut lowerer = LaneLowerer::from_schema(plan.agg_exec.partial_state_schema());
+        let mut lowerer = LaneLowerer::from_schema(exec.partial_state_schema());
         let keys = lowerer.lower_group_keys(layout, KeySource::Partial)?;
         Some(Self {
             plan,
+            exec,
             program: lowerer.finish(),
             keys,
         })
@@ -93,7 +96,7 @@ impl PackedPartition<'_> {
         let sel = view.sel_slice();
         let total = view.active_len() as usize;
         let plan = replay.plan;
-        let columns = &batch.columns[plan.agg_exec.key_types.len()..];
+        let columns = &batch.columns[replay.exec.key_types.len()..];
         let regs = &mut self.inner.regs;
         let kr = replay.keys.key.0 as usize;
         let hr = replay.keys.hash.0 as usize;
@@ -114,7 +117,7 @@ impl PackedPartition<'_> {
             let valid_mask = replay.keys.validity(regs, outcome.active_mask);
             let gids = &mut groups[..len];
             let admit = |bytes, capacity| charge.try_resize(plan.grouped_bytes(bytes, capacity));
-            let accs = match self.inner.mode.as_mut() {
+            let accs = match &mut self.inner.mode {
                 PrimitiveMode::Grouped64 { table, accs } => {
                     probe_groups(
                         table,
@@ -167,8 +170,8 @@ impl PackedPartition<'_> {
         emit: &mut dyn FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         let plan = self.replay.plan;
-        let output = GroupedOutput::Final(batch_size);
-        match *self.inner.into_mode() {
+        let output = GroupedOutput::Final(self.replay.exec, batch_size);
+        match self.inner.into_mode() {
             PrimitiveMode::Grouped64 { table, accs } => {
                 emit_grouped_chunks(&table, &accs, plan, output, check, emit)
             }
