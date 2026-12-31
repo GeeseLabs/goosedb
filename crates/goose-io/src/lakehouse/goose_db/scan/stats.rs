@@ -16,6 +16,7 @@ use goose_ir::ScalarValue;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 
+use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::scan::CachedNdv;
 use crate::goose_db::scan::GooseTableSource;
 use crate::goose_db::scan::SortedStripeBounds;

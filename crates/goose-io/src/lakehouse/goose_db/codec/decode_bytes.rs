@@ -15,6 +15,17 @@
 use std::sync::Arc;
 
 use exn::Result;
+use goose_format::paged::DICT_ENTRIES_ZSTD;
+use goose_format::paged::IntLikeKind;
+use goose_format::paged::MAX_DICT_CARD;
+use goose_format::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
+use goose_format::paged::MAX_ZSTD_WINDOW_LOG;
+use goose_format::paged::decode_null_header;
+use goose_format::paged::low_bits_mask;
+use goose_format::paged::read_packed_bits;
+use goose_format::paged::unpack_bits_with;
+use goose_format::paged::unpack_u64_lanes;
+use goose_format::paged::unpack_u64_selected;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantRef;
@@ -35,18 +46,7 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::paged::DICT_ENTRIES_ZSTD;
-use crate::paged::MAX_DICT_CARD;
-use crate::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
-use crate::paged::MAX_ZSTD_WINDOW_LOG;
-use crate::paged::bitpack::decode_null_header;
-use crate::paged::bitpack::low_bits_mask;
-use crate::paged::bitpack::read_packed_bits;
-use crate::paged::bitpack::unpack_bits_with;
-use crate::paged::bitpack::unpack_u64_lanes;
-use crate::paged::bitpack::unpack_u64_selected;
-use crate::paged::decode::PageDecodeScratch;
-use crate::paged::int_like::IntLikeKind;
+use crate::goose_db::codec::decode::PageDecodeScratch;
 
 fn read_dict_entries(
     body: &[u8],
@@ -1046,6 +1046,13 @@ impl SharedDict {
     }
 
     #[inline]
+    #[cfg_attr(
+        not(feature = "test-utils"),
+        expect(
+            dead_code,
+            reason = "Paired with len() for upcoming ColumnProjection dictionary evaluation"
+        )
+    )]
     pub fn is_empty(&self) -> bool {
         self.vector.is_empty()
     }
@@ -1056,6 +1063,13 @@ impl SharedDict {
     }
 
     #[inline]
+    #[cfg_attr(
+        not(feature = "test-utils"),
+        expect(
+            dead_code,
+            reason = "Used by goose-io tests and upcoming ColumnProjection dictionary evaluation"
+        )
+    )]
     pub fn utf8_values(&self) -> Option<&Arc<FlatVector>> {
         self.utf8_values.as_ref()
     }
@@ -1063,6 +1077,13 @@ impl SharedDict {
     /// Evaluates `ByteLen` (`char_length = false`) or `CharLen` (`char_length = true`) once over
     /// all `Utf8`/`Binary` entries of this stripe dictionary, returning a shared `Int32`
     /// `FlatVector` ready for `Vector::Dictionary` emission without touching row payloads.
+    #[cfg_attr(
+        not(feature = "test-utils"),
+        expect(
+            dead_code,
+            reason = "Used by goose-io tests and upcoming ColumnProjection dictionary evaluation"
+        )
+    )]
     pub fn compute_length_values(
         &self,
         char_length: bool,

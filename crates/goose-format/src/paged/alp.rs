@@ -763,7 +763,7 @@ fn decode_body_selected<T: AlpFloat>(
     Ok(buf)
 }
 
-/// Decodes a body written by [`try_encode_alp_f64_body`] into `num_rows` values. Null rows
+/// Decodes a body written by `try_encode_alp_f64_body` into `num_rows` values. Null rows
 /// hold unspecified values.
 pub fn decode_alp_f64_to_buffer(
     body: &[u8],
@@ -772,7 +772,7 @@ pub fn decode_alp_f64_to_buffer(
     decode_body(body, num_rows)
 }
 
-/// Decodes a body written by [`try_encode_alp_f32_body`] into `num_rows` values.
+/// Decodes a body written by `try_encode_alp_f32_body` into `num_rows` values.
 pub fn decode_alp_f32_to_buffer(
     body: &[u8],
     num_rows: usize,

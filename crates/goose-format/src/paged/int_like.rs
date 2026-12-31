@@ -211,7 +211,7 @@ pub enum IntLikeKind {
 }
 
 /// A page's integer values, written by the decoder straight into a typed output buffer.
-pub(crate) trait IntLikeFill {
+pub trait IntLikeFill {
     /// Writes `conv(value)` into every slot of `out`, in order.
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError>;
 }
@@ -276,7 +276,7 @@ impl IntLikeKind {
 
     /// Builds a `len`-row flat vector whose values `src` writes directly into the output
     /// buffer of this kind, without an intermediate `i64` buffer.
-    pub(crate) fn vector_from_fill(
+    pub fn vector_from_fill(
         self,
         len: usize,
         nulls: Option<Bitmap>,

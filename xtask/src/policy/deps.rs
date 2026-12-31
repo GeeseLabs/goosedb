@@ -175,7 +175,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "bytes",
             "crc32fast",
             "exn",
-            "goose-function",
             "goose-ir",
             "goose-vector",
             "hashcrew",
@@ -439,6 +438,7 @@ pub fn check_normal_dependencies(
     let wall: &[&str] = match package_name {
         "goose-control" => &["goose-cli", "goose-dataframe"],
         "goose-format" => &[
+            "goose-function",
             "goose-io",
             "goose-parquet",
             "parquet",

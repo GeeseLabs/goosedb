@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "unit/fsst.rs"]
-mod fsst;
-#[path = "unit/paged.rs"]
-mod paged;
-#[path = "unit/roundtrip_hardening.rs"]
-mod roundtrip_hardening;
-#[path = "unit/skip_index.rs"]
-mod skip_index;
+#[path = "unit/paged/alp.rs"]
+mod alp;
+#[path = "unit/paged/fastlanes.rs"]
+mod fastlanes;
 #[path = "unit/stripe.rs"]
 mod stripe;
+#[path = "unit/paged/zone_maps.rs"]
+mod zone_maps;

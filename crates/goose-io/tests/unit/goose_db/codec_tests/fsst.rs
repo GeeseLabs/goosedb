@@ -14,14 +14,14 @@
 
 mod tests {
     use goose_format::fsst::FsstTable;
-    use goose_format::paged::PageDecodeScratch;
-    use goose_format::test_utils::FsstPageRef;
-    use goose_format::test_utils::decode_utf8_fsst_selected_to_vector;
-    use goose_format::test_utils::decode_utf8_fsst_to_vector;
     use goose_format::test_utils::encode_utf8_fsst_rows;
-    use goose_format::test_utils::eval_fsst_eq_page;
-    use goose_format::test_utils::eval_fsst_like_page;
-    use goose_format::test_utils::eval_fsst_prefix_page;
+    use goose_io::test_utils::goose_db::codec::FsstPageRef;
+    use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+    use goose_io::test_utils::goose_db::codec::decode_utf8_fsst_selected_to_vector;
+    use goose_io::test_utils::goose_db::codec::decode_utf8_fsst_to_vector;
+    use goose_io::test_utils::goose_db::codec::eval_fsst_eq_page;
+    use goose_io::test_utils::goose_db::codec::eval_fsst_like_page;
+    use goose_io::test_utils::goose_db::codec::eval_fsst_prefix_page;
     use goose_vector::MutableBitmap;
 
     struct SplitMix64(u64);

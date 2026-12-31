@@ -30,6 +30,7 @@ use goose_vector::TableSource;
 use roaring::RoaringTreemap;
 
 use crate::IoError;
+use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::paged::PAGE_ROWS;
 use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;

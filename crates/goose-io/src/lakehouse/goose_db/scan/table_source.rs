@@ -29,6 +29,7 @@ use goose_vector::WireGrantEntry;
 use goose_vector::source::TableStorage;
 
 use crate::IoError;
+use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseMorselLease;

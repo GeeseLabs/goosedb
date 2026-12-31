@@ -32,14 +32,10 @@
 //! Both are advisory: readers that predate them read files identically, and a reader that finds an
 //! entry whose size or checksum does not match falls back to reading every page or stripe.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use goose_function::predicate::EarlyPredicate;
-use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -169,22 +165,7 @@ pub fn pages_with_selected_codes(
     )
 }
 
-/// True when every predicate is false for a NULL value, so a NULL row can never be selected.
-pub fn predicates_reject_nulls(preds: &[EarlyPredicate]) -> bool {
-    !preds.is_empty()
-        && preds.iter().all(|p| match p {
-            EarlyPredicate::IsNull => false,
-            EarlyPredicate::Cmp { op, .. } => op.is_comparison(),
-            EarlyPredicate::IsNotNull
-            | EarlyPredicate::Runtime(_)
-            | EarlyPredicate::Between { .. }
-            | EarlyPredicate::InSet(_)
-            | EarlyPredicate::Like(_)
-            | EarlyPredicate::NotLike(_) => true,
-        })
-}
-
-fn bloom_supported(data_type: &DataType) -> bool {
+pub fn bloom_supported(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Int32
@@ -221,19 +202,6 @@ fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> 
         (DataType::Binary, FlatVector::Binary { views, buffers, .. }) => {
             hash_bytes(views.as_slice()[row].0.as_bytes(buffers))
         }
-        _ => return None,
-    })
-}
-
-/// Hashes a normalized probe exactly as [`hash_row`] hashes an equal column value.
-fn hash_literal(value: &ScalarValue) -> Option<u64> {
-    Some(match value {
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => hash_bytes(&i64::from(*v).to_le_bytes()),
-        ScalarValue::Int64(v) => hash_bytes(&v.to_le_bytes()),
-        ScalarValue::UInt64(v) => hash_bytes(&v.to_le_bytes()),
-        ScalarValue::Decimal128(v, ..) => hash_bytes(&v.to_le_bytes()),
-        ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
-        ScalarValue::Binary(b) => hash_bytes(b),
         _ => return None,
     })
 }
@@ -295,7 +263,7 @@ fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     Bytes::from(out)
 }
 
-fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
+pub fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
     let (header, body) = filter.split_first_chunk::<BLOOM_HEADER_BYTES>()?;
     if header[0] != BLOOM_VERSION || header[1] != BLOOM_HASH_XXH3_64 {
         return None;
@@ -305,36 +273,4 @@ fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
         return None;
     }
     Sbbf256::new(body)
-}
-
-fn bloom_candidates<'a>(
-    data_type: &'a DataType,
-    preds: &'a [EarlyPredicate],
-) -> impl Iterator<Item = Cow<'a, [ScalarValue]>> {
-    let eligible = bloom_supported(data_type) && predicates_reject_nulls(preds);
-    let candidates = if eligible { preds } else { &[] };
-    candidates
-        .iter()
-        .filter_map(move |pred| pred.bloom_probes(data_type, MAX_BLOOM_PROBES))
-}
-
-/// True when a filter of a `data_type` column could prune a stripe for `preds`: the type is
-/// supported, no predicate can select NULL rows, and some conjunct is an equality or a bounded
-/// `IN` list. Planning reads a stripe's filter only when this holds.
-pub fn bloom_can_prune(data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
-    bloom_candidates(data_type, preds).next().is_some()
-}
-
-/// True when some conjunct is an equality or `IN` list whose every literal is definitely absent
-/// from the stripe. Never prunes when a predicate can select NULL rows, the type is unsupported,
-/// a literal does not convert exactly, or the filter is malformed.
-pub fn bloom_excludes(filter: &[u8], data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
-    let Some(filter) = decode_bloom(filter) else {
-        return false;
-    };
-    bloom_candidates(data_type, preds).any(|values| {
-        values
-            .iter()
-            .all(|v| hash_literal(v).is_some_and(|h| !filter.might_contain(h)))
-    })
 }
