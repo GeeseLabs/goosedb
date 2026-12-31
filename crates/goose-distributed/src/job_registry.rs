@@ -165,12 +165,12 @@ impl Default for WorkerJobRegistry {
     }
 }
 
-pub struct WorkerStageGuard<'a> {
-    inbox: &'a WorkerJobRegistry,
+pub struct WorkerStageGuard {
+    inbox: Arc<WorkerJobRegistry>,
     job_id: u64,
 }
 
-impl Drop for WorkerStageGuard<'_> {
+impl Drop for WorkerStageGuard {
     fn drop(&mut self) {
         let mut inner = self.inbox.inner.lock();
         let job = inner.jobs.get_mut(&self.job_id).expect("active job");
@@ -499,10 +499,10 @@ impl WorkerJobRegistry {
     }
 
     pub fn enter_stage(
-        &self,
+        self: &Arc<Self>,
         job_id: u64,
         require_open: bool,
-    ) -> Result<WorkerStageGuard<'_>, DistributedError> {
+    ) -> Result<WorkerStageGuard, DistributedError> {
         let mut inner = self.inner.lock();
         if require_open {
             inner.pipeline_flag(job_id)?;
@@ -511,7 +511,7 @@ impl WorkerJobRegistry {
         }
         inner.jobs.get_mut(&job_id).expect("open job").active_stages += 1;
         Ok(WorkerStageGuard {
-            inbox: self,
+            inbox: Arc::clone(self),
             job_id,
         })
     }
