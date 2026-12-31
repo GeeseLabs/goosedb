@@ -124,17 +124,11 @@ fn io_bridge_rejects_calls_from_async_runtime_threads() {
 
 #[test]
 fn forked_hosts_share_the_executor_but_not_prefetch_state() {
-    let process = IoGlobalContext::current();
+    let process = IoGlobalContext::of(&GlobalContext::current());
     let first = GlobalContext::isolated().build();
     let other = GlobalContext::isolated().build();
-    let first_services = {
-        let _context = first.enter();
-        IoGlobalContext::current()
-    };
-    let other_services = {
-        let _context = other.enter();
-        IoGlobalContext::current()
-    };
+    let first_services = IoGlobalContext::of(&first);
+    let other_services = IoGlobalContext::of(&other);
     assert!(Arc::ptr_eq(&process.runtime(), &first_services.runtime()));
     assert!(Arc::ptr_eq(
         &first_services.runtime(),

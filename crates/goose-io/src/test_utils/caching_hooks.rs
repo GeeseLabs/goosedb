@@ -526,7 +526,6 @@ pub mod global {
     pub use crate::global::MAX_UNCERTAIN_PUBLISHES;
     pub use crate::global::UNCERTAIN_PUBLISH_HANDOFF_TTL;
     pub use crate::global::UncertainPublishes;
-    pub use crate::global::is_io_runtime_thread;
 
     pub fn io_worker_count(host: &goose_ir::GlobalContext) -> usize {
         crate::global::io_worker_count(host)

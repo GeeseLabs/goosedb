@@ -329,7 +329,7 @@ async fn cancelled_first_waiter_still_publishes_the_cold_tier() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let (config, _) = test_cache_settings().configs().unwrap();
     let tier = Arc::new(LazyTier::new(
-        goose_io::IoGlobalContext::current(),
+        goose_io::IoGlobalContext::of(&goose_ir::GlobalContext::current()),
         dir.join("cold.cache"),
         config,
     ));

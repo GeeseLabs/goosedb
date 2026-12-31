@@ -49,7 +49,6 @@ use backend::CLEANUP_DEADLINE_MS;
 pub use backend::OpenDalSpillBackend;
 pub use backend::RemoteSpillBackend;
 pub use backend::RemoteSpillUpload;
-use backend::on_io_thread;
 pub use budget::DEFAULT_MAX_PART_RETRIES;
 pub use budget::DEFAULT_MAX_REMOTE_SPILL_WORKSPACE_BYTES;
 pub use budget::DEFAULT_REMOTE_SPILL_PART_BYTES;
@@ -65,6 +64,7 @@ const REMOTE_COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct ObjectSpillShared {
     host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     backend: Arc<dyn RemoteSpillBackend>,
     prefix: String,
     account: Arc<QuerySpillAccount>,
@@ -120,7 +120,7 @@ impl ObjectSpillShared {
             key,
             bytes,
         };
-        if on_io_thread() {
+        if self.io.is_io_runtime_thread_in() {
             self.governor.remote.queue.lock().push_back(item);
         } else {
             let _scope = QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS)).replace();
@@ -131,7 +131,7 @@ impl ObjectSpillShared {
 
 impl Drop for ObjectSpillShared {
     fn drop(&mut self) {
-        if self.pending.load(Ordering::Acquire) != 0 && !on_io_thread() {
+        if self.pending.load(Ordering::Acquire) != 0 && !self.io.is_io_runtime_thread_in() {
             self.governor.remote.reconcile(Some(&self.pending));
         }
     }
@@ -212,9 +212,11 @@ impl ObjectStoreSpillRuntime {
             Arc::new(WorkerUploadSlots::new(policy.max_worker_uploads))
         };
         let budget = Arc::new(QueryUploadBudget::new(policy, worker_slots));
+        let governor = io.spill_governor().clone();
         Self {
             shared: Arc::new(ObjectSpillShared {
                 host,
+                io,
                 backend,
                 prefix,
                 account,
@@ -225,7 +227,7 @@ impl ObjectStoreSpillRuntime {
                 files_created: AtomicU64::new(0),
                 next_file_seq: AtomicU64::new(1),
                 open_writers: AtomicUsize::new(0),
-                governor: io.spill_governor().clone(),
+                governor,
                 pending: Arc::default(),
             }),
         }
@@ -239,6 +241,7 @@ impl ObjectStoreSpillRuntime {
         let run_id = crate::sink::lock::new_run_id_for_host(&self.shared.host);
         let shared = Arc::new(ObjectSpillShared {
             host: Arc::clone(&self.shared.host),
+            io: Arc::clone(&self.shared.io),
             backend: Arc::clone(&self.shared.backend),
             prefix: format!("{}/{run_id}", self.shared.prefix),
             account: Arc::clone(&self.shared.account),

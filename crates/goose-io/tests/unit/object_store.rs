@@ -1109,12 +1109,14 @@ fn staged_pipeline_consumer_panic_unwinds_without_deadlocking() {
 
 #[test]
 fn run_io_polls_exclusively_on_goose_io_threads_and_propagates_panics() {
-    assert!(!goose_io::test_utils::global::is_io_runtime_thread());
+    let io = goose_io::IoGlobalContext::of(&goose_ir::GlobalContext::current());
+    assert!(!io.is_io_runtime_thread_in());
     let caller_id = std::thread::current().id();
-    let (polled_on_io, worker_id) = run_io(async {
+    let io_in_task = Arc::clone(&io);
+    let (polled_on_io, worker_id) = run_io(async move {
         tokio::time::sleep(Duration::from_millis(5)).await;
         (
-            goose_io::test_utils::global::is_io_runtime_thread(),
+            io_in_task.is_io_runtime_thread_in(),
             std::thread::current().id(),
         )
     });

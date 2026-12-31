@@ -174,7 +174,10 @@ impl JobManager {
         for (alias, upstream_id) in &req.inputs {
             if let Some(id) = upstream_id.strip_prefix("upload:") {
                 let upload = self.uploads.lookup(control, id)?;
-                bound_sources.push((alias.clone(), upload.open(alias, &self.options)?));
+                bound_sources.push((
+                    alias.clone(),
+                    upload.open(&control.global, alias, &self.options)?,
+                ));
                 pins.push(upload);
                 continue;
             }

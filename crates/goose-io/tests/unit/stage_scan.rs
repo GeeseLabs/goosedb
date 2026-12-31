@@ -69,7 +69,7 @@ fn stage_decode_enforces_worker_policy_before_calling_driver_and_prefers_worker_
     let host = GlobalContext::isolated().build();
     let _scope = host.enter();
     let global = Arc::new(TestDriver(AtomicUsize::new(0)));
-    goose_io::IoGlobalContext::current()
+    goose_io::IoGlobalContext::of(&host)
         .format_registry()
         .register(global.clone())
         .unwrap();

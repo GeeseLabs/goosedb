@@ -160,7 +160,8 @@ impl ControlCatalog {
         options: goose_ir::SinkOptions,
         probes: Option<&Arc<asyncband::semaphore::Semaphore>>,
     ) -> exn::Result<TableRecord, ControlError> {
-        let _context = self.read_session().global_context().enter();
+        let host = Arc::clone(self.read_session().global_context());
+        let _context = host.enter();
         let credentials = self.scope_credentials(credentials);
         for location in &locations {
             self.check_read_location(location)?;
@@ -194,7 +195,7 @@ impl ControlCatalog {
             _ => None,
         };
         let keys = src.keys().to_vec();
-        let files = parquet_stamps_with_limit(probes, &keys, &credentials)?;
+        let files = parquet_stamps_with_limit(&host, probes, &keys, &credentials)?;
         let location = primary_location(&locations);
         let partition_by = src.partition_columns();
         let record = TableRecord::new(

@@ -15,6 +15,7 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_common::GlobalContext;
 use goose_common::task_path::*;
 
 #[test]
@@ -25,7 +26,7 @@ fn completion_spread_and_exclusive_tail_have_different_boundaries() {
     }
     fn measure(complete: bool) -> Sample {
         NOW.store(0, Ordering::Relaxed);
-        let attempt = Attempt::begin(clock);
+        let attempt = Attempt::begin_for_host(GlobalContext::current(), clock);
         {
             let scope = Fork::detach(3);
             for (driver, time) in [(2, 20), (0, 30), (1, 50)] {
@@ -52,7 +53,7 @@ fn completion_spread_and_exclusive_tail_have_different_boundaries() {
     );
 
     NOW.store(0, Ordering::Relaxed);
-    let attempt = Attempt::begin(clock);
+    let attempt = Attempt::begin_for_host(GlobalContext::current(), clock);
     {
         let outer = Fork::detach(2);
         let branch = outer.branch();
@@ -87,7 +88,7 @@ fn nested_waits_and_parallel_quanta_count_only_one_path() {
     fn step(n: u64) {
         NOW.fetch_add(n, Ordering::Relaxed);
     }
-    let attempt = Attempt::begin(clock);
+    let attempt = Attempt::begin_for_host(GlobalContext::current(), clock);
     let input = wait(Wait::Input);
     step(10);
     {
@@ -137,7 +138,7 @@ fn rest_breakdown_waits_preserve_enclosing_spill_and_track_worker_wall() {
     fn step(n: u64) {
         NOW.fetch_add(n, Ordering::Relaxed);
     }
-    let attempt = Attempt::begin(clock);
+    let attempt = Attempt::begin_for_host(GlobalContext::current(), clock);
     {
         let _setup = wait(Wait::StageSetup);
         step(11);

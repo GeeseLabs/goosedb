@@ -241,7 +241,7 @@ impl ControlPlane {
                         };
                         (probe, validation)
                     };
-                    if let Some(key) = probe.and_then(|p| p.compute_key()) {
+                    if let Some(key) = probe.and_then(|p| p.compute_key(&self.global)) {
                         if let Some(cached) = self.result_cache.get(&key) {
                             *ctx.chosen_route = RoutingMode::LocalScaleUp;
                             return Ok((

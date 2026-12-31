@@ -377,7 +377,7 @@ impl Drop for SegmentUpload {
         let Some(tx) = self.cmd_tx.take() else {
             return;
         };
-        if !crate::global::is_io_runtime_thread() {
+        if !self.io.is_io_runtime_thread_in() {
             let (reply_tx, reply_rx) = io_oneshot();
             if tx
                 .send(UploadCmd::Abort {

@@ -621,7 +621,7 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         assert_eq!(opts.max_prefetch_bytes, 2 * GIB);
         // Host IO scheduler and IoGlobalContext align with the same core spec.
         assert_eq!(
-            goose_io::IoGlobalContext::current()
+            goose_io::IoGlobalContext::of(&host_32c)
                 .io_semaphore_ref()
                 .available_permits(),
             512
@@ -640,7 +640,7 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         let expected_container_80 = (2 * GIB) / 100 * 80 + (2 * GIB) % 100 * 80 / 100;
         assert_eq!(opts.max_prefetch_bytes, expected_container_80 / 8);
         assert_eq!(
-            goose_io::IoGlobalContext::current()
+            goose_io::IoGlobalContext::of(&host_4c_tight)
                 .io_semaphore_ref()
                 .available_permits(),
             64
@@ -664,7 +664,7 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         let expected_80 = (2 * GIB) / 100 * 80 + (2 * GIB) % 100 * 80 / 100;
         assert_eq!(opts.max_prefetch_bytes, expected_80);
         assert_eq!(
-            goose_io::IoGlobalContext::current()
+            goose_io::IoGlobalContext::of(&tuned)
                 .io_semaphore_ref()
                 .available_permits(),
             256

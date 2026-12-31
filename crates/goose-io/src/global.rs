@@ -39,10 +39,6 @@ use crate::caching::CachingObjectStore;
 use crate::object_store::IoRequestContext;
 use crate::storage_provider::IoStorageProvider;
 
-pub fn is_io_runtime_thread() -> bool {
-    Handle::try_current().is_ok_and(|_| IoGlobalContext::current().is_io_runtime_thread_in())
-}
-
 /// One I/O worker per pair of cores on large hosts. Reserve enough room
 /// for in-flight reads and uploads on memory-constrained containers.
 pub(crate) fn io_worker_count(host: &GlobalContext) -> usize {
@@ -164,6 +160,16 @@ pub(crate) struct IoGlobalServices {
     pub(crate) baselines: crate::sink::lock::Baselines,
 }
 
+impl IoGlobalServices {
+    pub(crate) fn is_io_runtime_thread(&self) -> bool {
+        Handle::try_current().is_ok_and(|handle| {
+            self.io_runtime
+                .get()
+                .is_some_and(|runtime| runtime.handle().id() == handle.id())
+        })
+    }
+}
+
 impl GlobalService for IoGlobalServices {
     const SLOT: fn(&GlobalServices) -> &Slot = |s| &s.io;
 
@@ -256,8 +262,13 @@ impl IoGlobalContext {
         let object_capacity = scheduler.object_capacity();
         let weighted_io = scheduler.objects.clone();
         let devices = scheduler.devices.clone();
+        let services: Arc<IoGlobalServices> = host.runtime_service();
+        let spill_governor = Arc::new(
+            crate::spill::governor::SpillGovernor::default()
+                .with_io_services(Arc::clone(&services)),
+        );
         Self {
-            services: host.runtime_service(),
+            services,
             requests: Default::default(),
             custom_runtime: None,
             decoded: crate::decoded_cache::DecodedCaches::for_host(host),
@@ -282,7 +293,7 @@ impl IoGlobalContext {
             uncertain_publishes: Mutex::default(),
             deferred_segment_aborts: Mutex::default(),
             reconcile_aborts_in_flight: AtomicBool::new(false),
-            spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
+            spill_governor,
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
                 crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
@@ -293,10 +304,6 @@ impl IoGlobalContext {
 impl IoGlobalContext {
     pub fn of(host: &GlobalContext) -> Arc<Self> {
         host.service_or_init(Self::for_host)
-    }
-
-    pub fn current() -> Arc<Self> {
-        Self::of(&GlobalContext::current())
     }
 
     pub fn is_io_runtime_thread_in(&self) -> bool {
@@ -324,11 +331,6 @@ impl IoGlobalContext {
         host: &GlobalContext,
     ) -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {
         Self::of(host).queue_snapshots_in()
-    }
-
-    /// Live queues for this host, including devices kept alive by open readers or writers.
-    pub fn queue_snapshots() -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {
-        Self::current().queue_snapshots_in()
     }
 
     fn queue_snapshots_in(&self) -> Vec<(String, goose_vector::io_scheduler::IoQueueSnapshot)> {

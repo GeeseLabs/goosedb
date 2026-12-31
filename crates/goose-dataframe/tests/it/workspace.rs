@@ -301,8 +301,13 @@ fn scan_ceiling_applies_to_view_execution() {
     let path = dir.path().join("events.csv");
     fs::write(&path, format!("id\n{}", "42\n".repeat(1000))).unwrap();
     let mut ctx = SessionContext::new();
-    let source =
-        goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap();
+    let source = goose_io::open_any_location_for_host(
+        ctx.global_context(),
+        "events",
+        path.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     ctx.register_table("events", source);
     ctx.apply_workspace(
         &spec("[limits]\nmax_scan = 8\n[views.v]\nsql = 'select * from events'"),
@@ -1059,9 +1064,13 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
             scan_byte_budget: host.clone(),
             ..Default::default()
         });
-        let source =
-            goose_io::open_any_location("events", path.to_str().unwrap(), Default::default())
-                .unwrap();
+        let source = goose_io::open_any_location_for_host(
+            ctx.global_context(),
+            "events",
+            path.to_str().unwrap(),
+            Default::default(),
+        )
+        .unwrap();
         ctx.register_table("events", source);
         ctx.apply_workspace(&spec("[limits]\nmax_scan = 4000"), TrustedHost)
             .unwrap();
@@ -1339,7 +1348,13 @@ fn csv_scan_context(path: &Path, host: ScanByteBudget) -> SessionContext {
     });
     ctx.register_table(
         "events",
-        goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap(),
+        goose_io::open_any_location_for_host(
+            ctx.global_context(),
+            "events",
+            path.to_str().unwrap(),
+            Default::default(),
+        )
+        .unwrap(),
     );
     ctx.apply_workspace(
         &spec("[limits]\nmax_scan = 4000\n[views.v]\nsql = 'SELECT * FROM events'"),
@@ -2077,7 +2092,8 @@ fn compressed_csv_enforces_callback_only_credit_locally_and_on_workers() {
                 });
                 ctx.register_table(
                     "events",
-                    goose_io::open_any_location(
+                    goose_io::open_any_location_for_host(
+                        ctx.global_context(),
                         "events",
                         path.to_str().unwrap(),
                         Default::default(),

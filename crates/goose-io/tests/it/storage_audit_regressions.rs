@@ -480,7 +480,10 @@ async fn compaction_cleanup_preserves_only_uncertain_uploads() {
             } else {
                 assert!(store.keys_with_prefix(key).is_empty());
             }
-            assert!(!IoGlobalContext::current().take_uncertain_uploads(&prefix));
+            assert!(
+                !IoGlobalContext::of(&goose_ir::GlobalContext::current())
+                    .take_uncertain_uploads(&prefix)
+            );
         }
     })
     .await

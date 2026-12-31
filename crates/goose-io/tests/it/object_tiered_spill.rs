@@ -685,7 +685,7 @@ fn opendal_file_uri_remote_and_tiered_spill_roundtrip() {
 fn host_retains_failed_io_thread_cleanup_after_runtime_drop() {
     let host = goose_ir::GlobalContext::builder_from_host().build();
     let _scope = host.enter();
-    let io = goose_io::IoGlobalContext::current();
+    let io = goose_io::IoGlobalContext::of(&host);
     let backend = SimulatedSpillBackend::new();
     let account = io.spill_governor().open_query(None);
     let remote = ObjectStoreSpillRuntime::with_backend(

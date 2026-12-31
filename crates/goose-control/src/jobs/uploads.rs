@@ -497,22 +497,27 @@ impl JobManager {
 impl Upload {
     pub(crate) fn open(
         &self,
+        host: &goose_ir::GlobalContext,
         alias: &str,
         options: &JobOptions,
     ) -> exn::Result<Arc<dyn TableSource>, ControlError> {
         let source: Arc<dyn TableSource> = match &self.data {
             Data::Shared(_, uri) => {
-                return goose_io::open_any_location(
+                return goose_io::open_any_location_for_host(
+                    host,
                     alias,
                     uri,
                     options.state_credentials.clone().unwrap_or_default(),
                 )
                 .map_err(ControlError::from_io);
             }
-            Data::Scratch { path, .. } => {
-                goose_io::open_any_location(alias, &path.to_string_lossy(), Default::default())
-                    .map_err(ControlError::from_io)?
-            }
+            Data::Scratch { path, .. } => goose_io::open_any_location_for_host(
+                host,
+                alias,
+                &path.to_string_lossy(),
+                Default::default(),
+            )
+            .map_err(ControlError::from_io)?,
             Data::Memory(format, bytes) => match format.as_str() {
                 "parquet" => Arc::new(
                     goose_io::ParquetTableSource::from_bytes(alias, bytes.clone())

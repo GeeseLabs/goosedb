@@ -908,7 +908,9 @@ pub(crate) fn with_scheduled_transfer<T>(
     if !tag.is_some_and(is_bulk_tag) {
         return transfer();
     }
-    let host = goose_vector::io_scheduler::HostIoScheduler::current();
+    let host = goose_vector::io_scheduler::HostIoScheduler::current_for_host(
+        &goose_exec::pool::active_driver_host(),
+    );
     let queue = match direction {
         Direction::Send => &host.network,
         Direction::Receive => &host.network_receive,

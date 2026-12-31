@@ -29,10 +29,6 @@ use crate::opendal_store::OpenDalObjectStore;
 pub(crate) const CLEANUP_DEADLINE_MS: u64 = 10_000;
 const ABORT_DEADLINE_MS: u64 = 5_000;
 
-pub(crate) fn on_io_thread() -> bool {
-    crate::global::is_io_runtime_thread()
-}
-
 /// Streaming upload handle for one immutable remote spill segment object.
 pub trait RemoteSpillUpload: Send {
     fn write_part(&mut self, bytes: Bytes) -> exn::Result<(), IoError>;
@@ -187,7 +183,7 @@ impl Drop for OpenDalSpillUpload {
         };
         let host = Arc::clone(&self.host);
         let io = Arc::clone(&self.io);
-        if on_io_thread() {
+        if io.is_io_runtime_thread_in() {
             let _entered = host.enter();
             io.defer_segment_abort(writer, None);
             return;
@@ -243,7 +239,7 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
     }
 
     fn delete_object(&self, key: &str) -> exn::Result<(), IoError> {
-        if on_io_thread() {
+        if self.io.is_io_runtime_thread_in() {
             // A synchronous delete cannot wait on its own executor.
             exn::bail!(IoError::transport(
                 "Remote spill deletion requires a cleanup worker"

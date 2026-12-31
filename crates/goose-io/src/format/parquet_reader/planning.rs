@@ -751,9 +751,9 @@ impl ParquetTableSource {
                     scan_end += 1;
                 }
                 wave_end = index.prefetch_wave(
+                    &self.host,
                     store,
-                    rg_idx,
-                    scan_end,
+                    rg_idx..scan_end,
                     &wave_groups,
                     self.object_store_opts.coalesce,
                     prefetch_budget,

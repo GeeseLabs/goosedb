@@ -624,7 +624,7 @@ fn write_planning_and_io_metrics(
             p99,
         );
     }
-    let queues = goose_io::IoGlobalContext::queue_snapshots();
+    let queues = goose_io::IoGlobalContext::queue_snapshots_for_host(host);
     type QueueValue = fn(&goose_vector::io_scheduler::IoQueueSnapshot) -> u64;
     let queue_metrics: &[(&str, &str, QueueValue)] = &[
         (

@@ -530,10 +530,10 @@ fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAcce
 impl CacheProbe {
     /// Phase 2 (lock-free): resolves any pending filesystem/object-store stamps
     /// and hashes all identity, policy, session, plan, and source fingerprints.
-    pub(crate) fn compute_key(self) -> Option<ResultCacheKey> {
+    pub(crate) fn compute_key(self, host: &goose_ir::GlobalContext) -> Option<ResultCacheKey> {
         let mut source_fps = Vec::with_capacity(self.sources.len());
         for (name, probe) in self.sources {
-            let fp = resolve_source_probe(probe)?;
+            let fp = resolve_source_probe(host, probe)?;
             source_fps.push((name, fp));
         }
 

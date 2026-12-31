@@ -131,7 +131,7 @@ fn independent_spill_and_pread_handles_compete_on_the_same_device() {
     let reader = goose_io::PreadFile::open(&source)
         .unwrap()
         .with_tenant(tag.clone());
-    let account = IoGlobalContext::current()
+    let account = IoGlobalContext::of(&host)
         .spill_governor()
         .open_query_for_tenant(&tag, None);
     assert!(account.query_id().starts_with("disk/"));

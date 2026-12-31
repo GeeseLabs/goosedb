@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use x::policy::globals::ambient_global_context_sites;
 use x::policy::globals::process_singleton_sites;
 use x::policy::globals::task_local_sites;
 use x::policy::globals::thread_local_sites;
@@ -101,4 +102,36 @@ fn inert() {
     assert_eq!(thread_local_sites(&tokens).len(), 2);
     // POOL, ALIASED, TYPEDEF, SELF_TYPEDEF, ARRAY_TUPLE, REENTRANT, COND, RAW, HIDDEN = 9.
     assert_eq!(process_singleton_sites(&tokens).len(), 9);
+}
+
+#[test]
+fn ambient_global_context_detector_catches_direct_aliased_and_fn_value_calls() {
+    let source = r#"
+use goose_ir::GlobalContext as Gc;
+use goose_io::IoGlobalContext as IoGc;
+use goose_vector::io_scheduler::HostIoScheduler;
+
+fn calls() {
+    let _ = goose_ir::GlobalContext::current();
+    let _ = Gc::current();
+    let _ = Option::None.unwrap_or_else(Gc::current);
+    let _ = IoGc::current();
+    let _ = HostIoScheduler::current();
+}
+
+fn allowed(host: &Gc) {
+    let _ = goose_io::IoGlobalContext::of(host);
+    let _ = HostIoScheduler::current_for_host(host);
+    let _ = stringify!(GlobalContext::current());
+}
+
+#[cfg(test)]
+mod tests {
+    fn in_tests() {
+        let _ = goose_ir::GlobalContext::current();
+    }
+}
+"#;
+    let tokens = production_tokens(source);
+    assert_eq!(ambient_global_context_sites(&tokens).len(), 5);
 }

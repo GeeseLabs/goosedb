@@ -558,13 +558,14 @@ fn worker_pool_contention_attributes_driver_zero_queue_wait() {
         let _ = release_tx.send(());
     });
 
-    let attempt = goose_ir::task_path::Attempt::begin(|| {
-        static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
-        ORIGIN
-            .get_or_init(fastant::Instant::now)
-            .elapsed()
-            .as_nanos() as u64
-    });
+    let attempt =
+        goose_ir::task_path::Attempt::begin_for_host(goose_ir::GlobalContext::current(), || {
+            static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
+            ORIGIN
+                .get_or_init(fastant::Instant::now)
+                .elapsed()
+                .as_nanos() as u64
+        });
     pool.scope(1, &|_| {});
     let sample = attempt.finish();
     blocker.join().unwrap();

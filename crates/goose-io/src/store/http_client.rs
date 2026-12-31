@@ -36,7 +36,6 @@ use crate::IoError;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 use crate::opendal_store::http_request_error;
-use crate::opendal_store::send_admitted;
 use crate::opendal_store::send_admitted_for_host;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -274,38 +273,25 @@ async fn request_with_policy_in(
             ),
             RequestMode::Catalog { retry } => {
                 let request = crate::object_store::IoRequestContext::for_poll().await;
-                host = match host_ctx {
-                    Some(h) => goose_vector::io_scheduler::HostIoScheduler::current_for_host(h),
-                    None => goose_vector::io_scheduler::HostIoScheduler::current(),
-                };
+                let fallback_host = host_ctx.is_none().then(|| request.resolved_host_and_io().0);
+                let resolved_host = host_ctx
+                    .or(fallback_host.as_deref())
+                    .expect("catalog request resolves a host");
+                host = goose_vector::io_scheduler::HostIoScheduler::current_for_host(resolved_host);
                 let admit = || async {
                     let mut permit = host.catalog.acquire(request.tenant(), sent).await;
                     permit.set_service(Some(sent));
                     Ok(permit)
                 };
-                let (resp, permit) = match host_ctx {
-                    Some(h) => {
-                        send_admitted_for_host(
-                            h,
-                            req,
-                            "HTTP request failed",
-                            retry,
-                            |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
-                            admit,
-                        )
-                        .await?
-                    }
-                    None => {
-                        send_admitted(
-                            req,
-                            "HTTP request failed",
-                            retry,
-                            |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
-                            admit,
-                        )
-                        .await?
-                    }
-                };
+                let (resp, permit) = send_admitted_for_host(
+                    resolved_host,
+                    req,
+                    "HTTP request failed",
+                    retry,
+                    |status| matches!(status.as_u16(), 429 | 502 | 503 | 504),
+                    admit,
+                )
+                .await?;
                 (resp, Some(permit))
             }
         };

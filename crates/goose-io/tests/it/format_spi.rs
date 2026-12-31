@@ -451,7 +451,7 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
     let host = goose_ir::GlobalContext::builder_from_host().build();
     let _scope = host.enter();
     let global = Arc::new(BcolDriver::default());
-    IoGlobalContext::current()
+    IoGlobalContext::of(&host)
         .format_registry()
         .register(global.clone())
         .unwrap();
@@ -463,8 +463,13 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
     let path = dir.join("table.bcol");
     let (schema, batches) = dataset(1, 2);
     std::fs::write(&path, encode_file(&schema, &batches).unwrap()).unwrap();
-    let table =
-        goose_io::open_any_location("table", path.to_str().unwrap(), Default::default()).unwrap();
+    let table = goose_io::open_any_location_for_host(
+        &host,
+        "table",
+        path.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     let payload = table.encode_stage_source(&[]).unwrap().unwrap();
 
     let provider = IoStorageProvider::default().with_format_registry(registry.clone());

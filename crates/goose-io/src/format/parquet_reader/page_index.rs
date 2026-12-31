@@ -249,13 +249,14 @@ impl IndexFile<'_> {
     /// instead of thousands of tiny per-column requests.
     pub(crate) fn prefetch_wave(
         &mut self,
+        host: &goose_ir::GlobalContext,
         store: &Arc<dyn ObjectStore>,
-        wave_start: usize,
-        scan_end: usize,
+        row_groups: std::ops::Range<usize>,
         groups: &[(usize, Vec<ByteRange>)],
         mut options: CoalesceOptions,
         budget: usize,
     ) -> exn::Result<usize, IoError> {
+        let (wave_start, scan_end) = (row_groups.start, row_groups.end);
         self.regions.clear();
         if groups.is_empty() {
             return Ok(scan_end);
@@ -339,7 +340,7 @@ impl IndexFile<'_> {
         if requests.is_empty() {
             return Ok(wave_end);
         }
-        let width = goose_vector::io_scheduler::HostIoScheduler::current()
+        let width = goose_vector::io_scheduler::HostIoScheduler::current_for_host(host)
             .object_capacity()
             .clamp(1, 128);
         for wave in requests.chunks(width) {

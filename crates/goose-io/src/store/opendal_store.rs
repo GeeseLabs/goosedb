@@ -117,20 +117,6 @@ pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
     crate::caching::ambient_host()
 }
 
-pub(crate) async fn send_admitted<
-    G,
-    F: std::future::Future<Output = exn::Result<G, IoError>> + Send,
->(
-    request: reqwest::RequestBuilder,
-    context: &str,
-    retry: bool,
-    transient_status: impl Fn(StatusCode) -> bool,
-    admit: impl Fn() -> F,
-) -> exn::Result<(reqwest::Response, G), IoError> {
-    let host = ambient_host();
-    send_admitted_for_host(&host, request, context, retry, transient_status, admit).await
-}
-
 pub(crate) async fn send_admitted_for_host<
     G,
     F: std::future::Future<Output = exn::Result<G, IoError>> + Send,
