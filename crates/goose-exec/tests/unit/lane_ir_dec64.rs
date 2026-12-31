@@ -665,3 +665,157 @@ fn dec64_decimal_sum_near_i128_max_preserves_overflow_flag() {
     assert_eq!(expected, Err(ErrorCode::Overflow));
     assert_eq!(actual, Err(ErrorCode::Overflow));
 }
+
+#[test]
+fn dec64_try_preserves_negative_sign_for_captured_and_returned_decimals() {
+    use goose_ir::UnaryOp;
+
+    let dec10 = DataType::Decimal(10, 2);
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("a", dec10.clone(), false),
+            Field::new("b", dec10.clone(), false),
+            Field::new("d", dec10.clone(), false),
+            Field::new("flag", DataType::Boolean, false),
+        ])
+        .with_global_ids(),
+    );
+
+    let a_col = col_ref(schema.field(0));
+    let b_col = col_ref(schema.field(1));
+    let d_col = col_ref(schema.field(2));
+    let flag_col = col_ref(schema.field(3));
+
+    // `diff = a - b` is computed in the outer program (shared by output 0) so `TRY(diff * 2)`
+    // and `TRY(diff / d)` capture the outer negative `Dec64` register directly.
+    let diff = binary(a_col.clone(), BinaryOp::Sub, b_col);
+    let two = Expr::Literal(ScalarValue::Decimal128(200, 10, 2));
+    let try_captured_mul = Expr::Try(Box::new(binary(diff.clone(), BinaryOp::Mul, two)));
+    // Division by zero on row 2 forces binary-split recursive `TRY` recovery while capturing
+    // the same outer negative `Dec64` register (`Decimal / Decimal -> Float64`).
+    let try_captured_div = Expr::Try(Box::new(binary(diff.clone(), BinaryOp::Div, d_col)));
+    // Narrowing `CAST(diff AS DECIMAL(2, 2))` succeeds only on row 2 (`-0.75`) and overflows
+    // rows 0/1/3 (`-1.00`, `-5.25`, `-5.00`), exercising recursive binary-split `TRY` recovery
+    // that returns a negative `Dec64` `Wide128` result.
+    let try_captured_cast = Expr::Try(Box::new(Expr::Cast {
+        expr: Box::new(diff.clone()),
+        data_type: DataType::Decimal(2, 2),
+    }));
+    // Inner negative `Dec64` produced inside `TRY(-a)` and written back to outer `ctx.regs`.
+    let try_neg = Expr::Try(Box::new(Expr::UnaryExpr {
+        op: UnaryOp::Neg,
+        expr: Box::new(a_col),
+        data_type: dec10.clone(),
+    }));
+    // `active == 0` `TRY(-a)` inside a false `CASE` arm followed by downstream decimal arithmetic.
+    let zero_dec = Expr::Literal(ScalarValue::Decimal128(0, 10, 2));
+    let one_dec = Expr::Literal(ScalarValue::Decimal128(100, 10, 2));
+    let masked_try = binary(
+        Expr::Case {
+            operand: None,
+            when_then: vec![(flag_col, try_neg.clone())],
+            else_expr: Some(Box::new(zero_dec)),
+            data_type: dec10,
+        },
+        BinaryOp::Add,
+        one_dec,
+    );
+
+    let program = ExprCompiler::compile(
+        &[
+            diff,
+            try_captured_mul,
+            try_captured_div,
+            try_captured_cast,
+            try_neg,
+            masked_try,
+        ],
+        &schema,
+        None,
+    )
+    .unwrap();
+
+    // Row 0: a=1.00, b=2.00 => diff=-1.00, diff*2=-2.0000, diff/1.00=-1.0, -a=-1.00
+    // Row 1: a=3.50, b=8.75 => diff=-5.25, diff*2=-10.5000, diff/2.00=-2.625, -a=-3.50
+    // Row 2: a=0.25, b=1.00 => diff=-0.75, diff*2=-1.5000, diff/0.00=NULL, -a=-0.25
+    // Row 3: a=-4.00, b=1.00 => diff=-5.00, diff*2=-10.0000, diff/-2.00=2.5, -a=4.00
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&[100, 350, 25, -400]),
+                precision: 10,
+                scale: 2,
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&[200, 875, 100, 100]),
+                precision: 10,
+                scale: 2,
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&[100, 200, 0, -200]),
+                precision: 10,
+                scale: 2,
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Boolean {
+                values: goose_vector::Bitmap::from_bools(&[false, false, false, false]),
+                nulls: None,
+            }),
+        ],
+    )
+    .unwrap();
+
+    let out = program.eval(&batch).unwrap();
+    let got_mul: Vec<ScalarValue> = (0..4).map(|r| out[1].get_scalar(r)).collect();
+    assert_eq!(
+        got_mul,
+        vec![
+            ScalarValue::Decimal128(-20000, 21, 4),
+            ScalarValue::Decimal128(-105000, 21, 4),
+            ScalarValue::Decimal128(-15000, 21, 4),
+            ScalarValue::Decimal128(-100000, 21, 4),
+        ],
+        "TRY(captured_negative_dec64 * 2) must preserve negative sign"
+    );
+
+    // `TRY(diff / d)` with row 2 div-by-zero recovers cleanly and preserves negative signs.
+    assert_eq!(out[2].get_scalar(0), ScalarValue::Float64(-1.0));
+    assert_eq!(out[2].get_scalar(1), ScalarValue::Float64(-2.625));
+    assert!(
+        out[2].get_scalar(2).is_null(),
+        "div-by-zero row must become NULL"
+    );
+    assert_eq!(out[2].get_scalar(3), ScalarValue::Float64(2.5));
+
+    // `TRY(CAST(diff AS DECIMAL(2, 2)))` overflows rows 0, 1, 3 and returns `-0.75` on row 2.
+    assert!(out[3].get_scalar(0).is_null());
+    assert!(out[3].get_scalar(1).is_null());
+    assert_eq!(
+        out[3].get_scalar(2),
+        ScalarValue::Decimal128(-75, 2, 2),
+        "TRY binary-split Wide128 return must preserve negative Dec64 sign"
+    );
+    assert!(out[3].get_scalar(3).is_null());
+
+    let got_neg: Vec<ScalarValue> = (0..4).map(|r| out[4].get_scalar(r)).collect();
+    assert_eq!(
+        got_neg,
+        vec![
+            ScalarValue::Decimal128(-100, 10, 2),
+            ScalarValue::Decimal128(-350, 10, 2),
+            ScalarValue::Decimal128(-25, 10, 2),
+            ScalarValue::Decimal128(400, 10, 2),
+        ],
+        "TRY(-a) must preserve negative sign for inner Dec64 results"
+    );
+
+    let got_masked: Vec<ScalarValue> = (0..4).map(|r| out[5].get_scalar(r)).collect();
+    assert_eq!(
+        got_masked,
+        vec![ScalarValue::Decimal128(100, 11, 2); 4],
+        "active==0 TRY(-a) branch must keep dec64_bound consistent"
+    );
+}
