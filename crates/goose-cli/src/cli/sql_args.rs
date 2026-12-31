@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Argument definitions for `sql`, `copy`, and `ui` commands plus agent-mode detection.
+//! Argument definitions for `sql` and `ui` commands plus agent-mode detection.
 
 use std::path::PathBuf;
 
@@ -23,15 +23,12 @@ use crate::cli::Command;
 use crate::cli::ConfigFiles;
 use crate::cli::ConnectionArgs;
 use crate::cli::ExecutionArgs;
+use crate::cli::FlockArgs;
 use crate::cli::FlockCommand;
 use crate::cli::JobCommand;
 use crate::cli::ObjectCacheArgs;
 use crate::cli::OutputFormat;
 use crate::cli::TableJsonFormat;
-use crate::cli::WorkerCommand;
-use crate::cli::WorkerDrainArgs;
-use crate::cli::WorkerListArgs;
-use crate::cli::WorkerUndrainArgs;
 use crate::config::ByteSize;
 use crate::error::CliError;
 
@@ -55,108 +52,6 @@ pub enum InputFormatArg {
     Jsonl,
     Parquet,
     Goose,
-}
-
-/// Supported file/stream formats for `goose copy <src> <dst>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "lowercase")]
-pub enum CopyFormat {
-    Csv,
-    Tsv,
-    Json,
-    #[value(alias = "ndjson")]
-    Jsonl,
-    Parquet,
-    Goose,
-}
-
-impl CopyFormat {
-    pub(crate) fn from_format_name(name: &str) -> Option<Self> {
-        match name {
-            "csv" => Some(Self::Csv),
-            "tsv" => Some(Self::Tsv),
-            "json" => Some(Self::Json),
-            "jsonl" => Some(Self::Jsonl),
-            "parquet" => Some(Self::Parquet),
-            "goose" => Some(Self::Goose),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn text_format(self) -> Option<goose_io::TextFormat> {
-        match self {
-            Self::Csv => Some(goose_io::TextFormat::Csv),
-            Self::Tsv => Some(goose_io::TextFormat::Tsv),
-            Self::Json | Self::Jsonl => Some(goose_io::TextFormat::Jsonl),
-            Self::Parquet | Self::Goose => None,
-        }
-    }
-
-    pub fn from_location(location: &str) -> Option<Self> {
-        Self::from_format_name(crate::dataset::format_name(location)?)
-    }
-
-    pub fn from_destination(location: &str) -> Option<Self> {
-        Self::from_format_name(crate::dataset::output_format_name(location)?)
-    }
-
-    pub fn is_binary(self) -> bool {
-        matches!(self, Self::Parquet | Self::Goose)
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Csv => "csv",
-            Self::Tsv => "tsv",
-            Self::Json => "json",
-            Self::Jsonl => "jsonl",
-            Self::Parquet => "parquet",
-            Self::Goose => "goose",
-        }
-    }
-
-    pub(crate) fn reader_fn(self) -> &'static str {
-        match self {
-            Self::Csv => "read_csv",
-            Self::Tsv => "read_tsv",
-            Self::Json | Self::Jsonl => "read_jsonl",
-            Self::Parquet => "read_parquet",
-            Self::Goose => "read_goose",
-        }
-    }
-
-    pub(crate) fn from_reader_fn(function: &str) -> Option<Self> {
-        [
-            Self::Csv,
-            Self::Tsv,
-            Self::Jsonl,
-            Self::Parquet,
-            Self::Goose,
-        ]
-        .into_iter()
-        .find(|format| format.reader_fn() == function)
-    }
-
-    pub(crate) fn to_input_format(self) -> InputFormatArg {
-        match self {
-            Self::Csv => InputFormatArg::Csv,
-            Self::Tsv => InputFormatArg::Tsv,
-            Self::Json => InputFormatArg::Json,
-            Self::Jsonl => InputFormatArg::Jsonl,
-            Self::Parquet => InputFormatArg::Parquet,
-            Self::Goose => InputFormatArg::Goose,
-        }
-    }
-
-    pub(crate) fn from_stdin_format(fmt: crate::stdin_sniff::StdinDataFormat) -> Self {
-        match fmt {
-            crate::stdin_sniff::StdinDataFormat::Csv => Self::Csv,
-            crate::stdin_sniff::StdinDataFormat::Tsv => Self::Tsv,
-            crate::stdin_sniff::StdinDataFormat::Jsonl => Self::Jsonl,
-            crate::stdin_sniff::StdinDataFormat::Parquet => Self::Parquet,
-            crate::stdin_sniff::StdinDataFormat::Goose => Self::Goose,
-        }
-    }
 }
 
 #[derive(Args, Default)]
@@ -355,8 +250,6 @@ pub(crate) fn json_error_mode(
                 log_json,
             )
         }
-        Command::Inspect(args) => log_json || args.agent || explicit_env_agent,
-        Command::Diff(args) => log_json || args.agent || explicit_env_agent,
         Command::Job(args) => {
             log_json
                 || args.agent
@@ -374,131 +267,28 @@ pub(crate) fn json_error_mode(
                     }
                 )
         }
-        Command::Flock(cmd) => {
+        Command::Flock(FlockArgs { command, .. }) => {
             log_json
                 || explicit_env_agent
                 || matches!(
-                    cmd,
-                    FlockCommand::Profiles {
-                        format: Some(TableJsonFormat::Json),
+                    command,
+                    FlockCommand::Status {
+                        format: TableJsonFormat::Json,
+                    } | FlockCommand::Workers {
+                        format: TableJsonFormat::Json,
+                    } | FlockCommand::Drain {
+                        format: TableJsonFormat::Json,
                         ..
-                    } | FlockCommand::Up {
-                        format: Some(TableJsonFormat::Json),
+                    } | FlockCommand::Undrain {
+                        format: TableJsonFormat::Json,
                         ..
-                    } | FlockCommand::Ls {
-                        format: Some(TableJsonFormat::Json),
-                    } | FlockCommand::Status {
-                        format: Some(TableJsonFormat::Json),
-                        ..
-                    } | FlockCommand::Down {
-                        format: Some(TableJsonFormat::Json),
-                        ..
+                    } | FlockCommand::Reload {
+                        format: TableJsonFormat::Json,
                     }
-                )
-        }
-        Command::Worker(w) => {
-            log_json
-                || explicit_env_agent
-                || matches!(
-                    &w.command,
-                    Some(
-                        WorkerCommand::List(WorkerListArgs {
-                            format: TableJsonFormat::Json,
-                            ..
-                        }) | WorkerCommand::Drain(WorkerDrainArgs {
-                            format: TableJsonFormat::Json,
-                            ..
-                        }) | WorkerCommand::Undrain(WorkerUndrainArgs {
-                            format: TableJsonFormat::Json,
-                            ..
-                        })
-                    )
                 )
         }
         _ => log_json || explicit_env_agent,
     }
-}
-
-#[derive(Args)]
-#[command(after_help = r#"Examples:
-  goose copy sales.csv sales.parquet --compression zstd --overwrite
-  goose copy events.jsonl report.tsv --where "status = 'ok'" --limit 500
-  cat raw.csv | goose copy - - --to-format jsonl
-  goose copy sales.csv lake.analytics.sales -w Goosefile.toml --overwrite
-  goose copy - lake.ns.events --connect http://127.0.0.1:8080 --append
-  goose copy lake.ns.events export.parquet --connect http://127.0.0.1:8080
-  goose copy sales.csv sales.parquet --show-sql"#)]
-pub struct CopyArgs {
-    /// Source file path, remote URI, table/relation, or `-` for stdin
-    #[arg(value_name = "SRC")]
-    pub source: String,
-    /// Destination file path, remote URI, table name, or `-` for stdout
-    #[arg(value_name = "DST")]
-    pub target: String,
-    #[command(flatten)]
-    pub remote: ConnectionArgs,
-    /// Local warehouse directory or remote catalog URI for local table targets (env:
-    /// GOOSE_CATALOG)
-    #[arg(
-        help_heading = "Workspace & Data",
-        long,
-        conflicts_with = "connect",
-        value_name = "NAME_OR_PATH"
-    )]
-    pub catalog: Option<String>,
-    /// Choose a Goosefile for workspace relations, local tables, or remote URI auth
-    #[arg(short = 'w', long, value_name = "FILE")]
-    pub workspace: Option<String>,
-    /// Disable automatic Goosefile discovery
-    #[arg(long)]
-    pub no_workspace: bool,
-    /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
-    /// Writer identity for table mutations: adhoc (default), override, or managed:<owner>
-    #[arg(
-        long,
-        value_name = "ORIGIN",
-        value_parser = WriteOriginArg::parse,
-        help_heading = "Connection"
-    )]
-    pub write_origin: Option<WriteOriginArg>,
-    /// Idempotency key for one remote copy job; requires --connect (-C)
-    #[arg(long, value_name = "KEY", help_heading = "Connection")]
-    pub idempotency_key: Option<String>,
-    /// Explicit source format (defaults to file extension or stdin auto-detection)
-    #[arg(long = "from-format", value_enum, value_name = "FMT")]
-    pub from_format: Option<CopyFormat>,
-    /// Explicit destination format (defaults to destination extension; required for stdout `-`)
-    #[arg(long = "to-format", value_enum, value_name = "FMT")]
-    pub to_format: Option<CopyFormat>,
-    /// Overwrite an existing destination file or replace an existing table
-    #[arg(long, conflicts_with = "append")]
-    pub overwrite: bool,
-    /// Append rows by name into an existing destination table
-    #[arg(long)]
-    pub append: bool,
-    /// Compression codec for Parquet/Goose output (e.g. zstd, snappy, lz4, uncompressed)
-    #[arg(long, value_name = "CODEC")]
-    pub compression: Option<String>,
-    /// Single ASCII character field delimiter for CSV input/output (e.g. `;` or `|`)
-    #[arg(long, value_name = "CHAR")]
-    pub delimiter: Option<String>,
-    /// Treat delimited input as headerless and omit headers on CSV/TSV output
-    #[arg(long)]
-    pub no_header: bool,
-    /// Optional SQL WHERE predicate to filter rows before writing
-    #[arg(long = "where", value_name = "EXPR")]
-    pub filter: Option<String>,
-    /// Maximum number of rows to copy
-    #[arg(long, value_name = "N")]
-    pub limit: Option<u64>,
-    /// Print the runnable GooseDB SQL and exit without executing
-    #[arg(long)]
-    pub show_sql: bool,
-    /// Allow writing raw binary formats (Parquet/Goose) directly to a terminal
-    #[arg(long)]
-    pub force: bool,
 }
 
 /// Writer identity sent with remote job submissions (`--write-origin`).
@@ -694,12 +484,6 @@ pub struct UiArgs {
 impl std::fmt::Debug for SqlOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlOptions").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for CopyArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CopyArgs").finish_non_exhaustive()
     }
 }
 

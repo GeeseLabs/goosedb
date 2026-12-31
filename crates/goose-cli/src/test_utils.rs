@@ -18,9 +18,8 @@ pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
     pub use crate::cli::ConfigFiles;
-    pub use crate::cli::CopyArgs;
-    pub use crate::cli::CopyFormat;
     pub use crate::cli::ExploreTarget;
+    pub use crate::cli::FlockArgs;
     pub use crate::cli::FlockCommand;
     pub use crate::cli::InputFormatArg;
     pub use crate::cli::JobCommand;
@@ -29,8 +28,7 @@ pub mod cli {
     pub use crate::cli::OutputFormat;
     pub use crate::cli::ShuffleCompressionArg;
     pub use crate::cli::ShuffleModeArg;
-    pub use crate::cli::TableJsonFormat as WorkerOutputFormat;
-    pub use crate::cli::WorkerCommand;
+    pub use crate::cli::TableJsonFormat;
     pub use crate::cli::WriteOriginArg;
     pub use crate::cli::parse_cli_from;
 }
@@ -49,26 +47,10 @@ pub mod completions {
     pub use crate::completions::ShellArg;
     pub use crate::completions::generate;
 }
-pub mod copy {
-    pub use crate::cli::CopyArgs;
-    pub use crate::cli::CopyFormat;
-    pub use crate::copy::compile_copy_sql;
-}
 pub mod dataset {
     pub use crate::dataset::DATA_FILE_EXTENSIONS;
-    pub use crate::dataset::Dataset;
-    pub use crate::dataset::discover;
     pub use crate::dataset::format_name;
     pub use crate::dataset::output_format_name;
-}
-pub mod diff {
-    pub use crate::diff::ColumnDef;
-    pub use crate::diff::DiffFormat;
-    pub use crate::diff::OrderChange;
-    pub use crate::diff::SharedColumn;
-    pub use crate::diff::build_keyed_diff_sql;
-    pub use crate::diff::build_multiset_diff_sql;
-    pub use crate::diff::compute_schema_diff;
 }
 pub mod config {
     pub use crate::config::ByteSize;
@@ -126,16 +108,6 @@ pub mod job_ref {
     pub use crate::job_ref::resolve;
     pub use crate::job_ref::sanitize_endpoint;
     pub use crate::job_ref::tag_name;
-}
-pub mod flock {
-    pub use crate::flock::LocalWorkers;
-    pub mod profile {
-        pub use crate::flock::profile::GIB;
-        pub use crate::flock::profile::LocalFlockSpec;
-        pub use crate::flock::profile::NodeLimits;
-        pub use crate::flock::profile::lookup_profile;
-        pub use crate::flock::profile::max_local_nodes;
-    }
 }
 pub mod mcp {
     pub use crate::mcp::LineRead;

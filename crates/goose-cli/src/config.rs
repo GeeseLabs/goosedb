@@ -159,6 +159,7 @@ impl DurationSecs {
         self.0.as_duration()
     }
 
+    #[cfg(feature = "test-utils")]
     pub const fn as_secs(self) -> u64 {
         self.0.as_secs()
     }

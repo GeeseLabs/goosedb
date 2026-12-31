@@ -32,11 +32,9 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::json;
 
-pub(crate) use self::agent::AGENT_MAX_PAYLOAD_BYTES;
 pub(crate) use self::agent::DEFAULT_AGENT_MAX_ROWS;
 pub(crate) use self::agent::bound_agent_rows;
 pub(crate) use self::agent::render_agent_markdown;
-pub(crate) use self::agent::truncate_agent_value;
 pub use self::cell::OutputColumn;
 #[cfg(feature = "test-utils")]
 pub use self::cell::clipped;

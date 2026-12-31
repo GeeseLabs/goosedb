@@ -75,7 +75,7 @@ async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_u
 }
 
 #[test]
-fn worker_subcommands_and_global_logging_flags_parse() {
+fn worker_daemon_flock_subcommands_and_global_logging_flags_parse() {
     // Existing daemon syntax stays fully compatible.
     let daemon = api::cli::parse_cli_from([
         "goose",
@@ -90,7 +90,6 @@ fn worker_subcommands_and_global_logging_flags_parse() {
     .unwrap();
     match daemon.command {
         api::cli::Command::Worker(args) => {
-            assert!(args.command.is_none());
             assert_eq!(args.join.as_deref(), Some("http://127.0.0.1:8080"));
             assert_eq!(args.id.as_deref(), Some("w1"));
             assert_eq!(args.threads, Some(4));
@@ -98,7 +97,20 @@ fn worker_subcommands_and_global_logging_flags_parse() {
         other => panic!("expected Worker daemon, got {other:?}"),
     }
 
-    // `goose worker list` & alias `ls`, including global flags before subcommand.
+    // Removed `goose worker {list, ls, drain, undrain}` subcommands are rejected.
+    for removed in [
+        &["goose", "worker", "list"][..],
+        &["goose", "worker", "ls"][..],
+        &["goose", "worker", "drain", "node-1"][..],
+        &["goose", "worker", "undrain", "node-1"][..],
+    ] {
+        assert!(
+            api::cli::parse_cli_from(removed.iter().copied()).is_err(),
+            "expected removed worker subcommand to fail: {removed:?}"
+        );
+    }
+
+    // `goose flock workers` & alias `ls`, including global flags before subcommand.
     let list = api::cli::parse_cli_from([
         "goose",
         "--log-level",
@@ -107,8 +119,8 @@ fn worker_subcommands_and_global_logging_flags_parse() {
         "json",
         "--connect",
         "http://127.0.0.1:8080",
-        "worker",
-        "list",
+        "flock",
+        "workers",
         "--format",
         "json",
     ])
@@ -116,23 +128,52 @@ fn worker_subcommands_and_global_logging_flags_parse() {
     assert_eq!(list.log_level, Some(api::cli::LogLevelArg::Info));
     assert_eq!(list.log_format, Some(api::cli::LogFormatArg::Json));
     match list.command {
-        api::cli::Command::Worker(args) => match args.command {
-            Some(api::cli::WorkerCommand::List(list_args)) => {
-                assert_eq!(
-                    list_args.remote.connect.as_deref(),
-                    Some("http://127.0.0.1:8080")
-                );
-                assert_eq!(list_args.format, api::cli::WorkerOutputFormat::Json);
-            }
-            other => panic!("expected WorkerCommand::List, got {other:?}"),
-        },
-        other => panic!("expected Worker, got {other:?}"),
+        api::cli::Command::Flock(args) => {
+            assert_eq!(
+                args.remote.connect.as_deref(),
+                Some("http://127.0.0.1:8080")
+            );
+            assert!(matches!(
+                args.command,
+                api::cli::FlockCommand::Workers {
+                    format: api::cli::TableJsonFormat::Json
+                }
+            ));
+        }
+        other => panic!("expected Flock, got {other:?}"),
     }
 
-    // `goose worker drain <id> --wait --timeout 15s`
+    // `goose flock status`
+    let status = api::cli::parse_cli_from([
+        "goose",
+        "flock",
+        "status",
+        "--connect",
+        "http://127.0.0.1:8080",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    match status.command {
+        api::cli::Command::Flock(args) => {
+            assert_eq!(
+                args.remote.connect.as_deref(),
+                Some("http://127.0.0.1:8080")
+            );
+            assert!(matches!(
+                args.command,
+                api::cli::FlockCommand::Status {
+                    format: api::cli::TableJsonFormat::Json
+                }
+            ));
+        }
+        other => panic!("expected Flock, got {other:?}"),
+    }
+
+    // `goose flock drain <id> --wait --timeout 15s`
     let drain = api::cli::parse_cli_from([
         "goose",
-        "worker",
+        "flock",
         "drain",
         "node-1",
         "--connect",
@@ -145,22 +186,27 @@ fn worker_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match drain.command {
-        api::cli::Command::Worker(args) => match args.command {
-            Some(api::cli::WorkerCommand::Drain(d)) => {
-                assert_eq!(d.id, "node-1");
-                assert!(d.wait);
-                assert_eq!(d.timeout.unwrap().as_secs(), 15);
-                assert_eq!(d.format, api::cli::WorkerOutputFormat::Json);
+        api::cli::Command::Flock(args) => match args.command {
+            api::cli::FlockCommand::Drain {
+                id,
+                wait,
+                timeout,
+                format,
+            } => {
+                assert_eq!(id, "node-1");
+                assert!(wait);
+                assert_eq!(timeout.unwrap().as_secs(), 15);
+                assert_eq!(format, api::cli::TableJsonFormat::Json);
             }
-            other => panic!("expected WorkerCommand::Drain, got {other:?}"),
+            other => panic!("expected FlockCommand::Drain, got {other:?}"),
         },
-        other => panic!("expected Worker, got {other:?}"),
+        other => panic!("expected Flock, got {other:?}"),
     }
 
-    // `goose worker undrain <id>`
+    // `goose flock undrain <id>`
     let undrain = api::cli::parse_cli_from([
         "goose",
-        "worker",
+        "flock",
         "undrain",
         "node-1",
         "--connect",
@@ -168,14 +214,37 @@ fn worker_subcommands_and_global_logging_flags_parse() {
     ])
     .unwrap();
     match undrain.command {
-        api::cli::Command::Worker(args) => match args.command {
-            Some(api::cli::WorkerCommand::Undrain(u)) => {
-                assert_eq!(u.id, "node-1");
-                assert_eq!(u.format, api::cli::WorkerOutputFormat::Table);
+        api::cli::Command::Flock(args) => match args.command {
+            api::cli::FlockCommand::Undrain { id, format } => {
+                assert_eq!(id, "node-1");
+                assert_eq!(format, api::cli::TableJsonFormat::Table);
             }
-            other => panic!("expected WorkerCommand::Undrain, got {other:?}"),
+            other => panic!("expected FlockCommand::Undrain, got {other:?}"),
         },
-        other => panic!("expected Worker, got {other:?}"),
+        other => panic!("expected Flock, got {other:?}"),
+    }
+
+    // `goose flock reload`
+    let reload = api::cli::parse_cli_from([
+        "goose",
+        "flock",
+        "reload",
+        "--connect",
+        "http://127.0.0.1:8080",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    match reload.command {
+        api::cli::Command::Flock(args) => {
+            assert!(matches!(
+                args.command,
+                api::cli::FlockCommand::Reload {
+                    format: api::cli::TableJsonFormat::Json
+                }
+            ));
+        }
+        other => panic!("expected Flock, got {other:?}"),
     }
 
     // `--version` outputs `0.1.0 (<git_sha>)`.

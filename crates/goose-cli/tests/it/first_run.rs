@@ -14,8 +14,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::common::CliFixture;
+use crate::common::ServerGuard;
 use crate::common::clear_agent_env;
 use crate::common::pipe;
 use crate::common::start_server;
@@ -24,7 +27,6 @@ fn goose(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
     cmd.current_dir(root)
         .env("HOME", root)
-        .env("GOOSE_FLOCK_DIR", root.join("flocks"))
         .env("GOOSE_NO_CONFIG", "true")
         .env_remove("GOOSE_WORKSPACE")
         .env_remove("GOOSE_CATALOG")
@@ -167,44 +169,71 @@ fn same_sql_runs_locally_and_on_a_local_flock_with_placement_summaries() {
     let local_err = String::from_utf8(local_out.stderr).unwrap();
     assert!(local_err.contains("placement=local"), "{local_err}");
 
-    // Start a 1-worker local Flock with low scale-out thresholds to exercise both flags and worker
-    // placement reporting.
-    let _up = ok(
-        &home.0,
+    // Start a coordinator + 1 worker with low scale-out thresholds to exercise worker placement
+    // reporting.
+    let (_srv, url) = start_server(
+        goose(&home.0),
         &[
-            "flock",
-            "up",
-            "first-run",
             "--threads",
-            "1",
-            "--workers",
             "1",
             "--scale-out-threshold",
             "1B",
             "--max-local-scan",
             "1B",
+            "--result-cache-bytes",
+            "0",
+            "--allow-local-paths",
             "-w",
             goosefile.to_str().unwrap(),
         ],
     );
+    let mut worker = ServerGuard(
+        goose(&home.0)
+            .args([
+                "--log-level",
+                "info",
+                "worker",
+                "--join",
+                &url,
+                "--id",
+                "first-run-w1",
+                "--threads",
+                "1",
+                "--allow-local-paths",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let worker_stderr = worker.0.stderr.take().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut ready_tx = Some(ready_tx);
+        for line in std::io::BufReader::new(worker_stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("Goose worker started: worker_id=first-run-w1")
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for worker registration");
 
     let remote_out = goose(&home.0)
-        .args([
-            "-C",
-            "flock://first-run",
-            "--agent",
-            "--format",
-            "jsonl",
-            "-c",
-            sql,
-        ])
+        .args(["-C", &url, "--agent", "--format", "jsonl", "-c", sql])
         .output()
         .unwrap();
     let remote_expanded = goose(&home.0)
-        .args(["-C", "flock://first-run", "-x", "-c", sql])
+        .args(["-C", &url, "-x", "-c", sql])
         .output()
         .unwrap();
-    let _down = ok(&home.0, &["flock", "down", "first-run"]);
 
     assert!(
         remote_out.status.success(),
@@ -213,9 +242,10 @@ fn same_sql_runs_locally_and_on_a_local_flock_with_placement_summaries() {
     );
     let remote_rows = String::from_utf8(remote_out.stdout).unwrap();
     assert_eq!(remote_rows, local_rows);
+    let host_label = url.strip_prefix("http://").unwrap_or(&url);
     let remote_err = String::from_utf8(remote_out.stderr).unwrap();
     assert!(
-        remote_err.contains("placement=flock first-run (1 worker)"),
+        remote_err.contains(&format!("placement={host_label} (1 worker)")),
         "{remote_err}"
     );
     assert!(
@@ -225,7 +255,7 @@ fn same_sql_runs_locally_and_on_a_local_flock_with_placement_summaries() {
     );
     let expanded_text = String::from_utf8(remote_expanded.stdout).unwrap();
     assert!(
-        expanded_text.contains(" · flock first-run (1 worker)"),
+        expanded_text.contains(&format!(" · {host_label} (1 worker)")),
         "{expanded_text}"
     );
 }

@@ -105,7 +105,7 @@ pub struct Options {
     /// Goosefile profile (env: GOOSE_PROFILE)
     #[arg(long)]
     profile: Option<String>,
-    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>]
+    /// Remote coordinator target: http(s)://URL or [connection.<name>]
     #[arg(short = 'C', long, value_name = "TARGET", conflicts_with_all = ["workspace", "profile"])]
     connect: Option<String>,
     /// Coordinator bearer token (env: GOOSE_TOKEN)
@@ -172,13 +172,17 @@ pub(crate) async fn run(
             opts.token_file.as_deref(),
             || Ok(None),
         )?;
-        let resolved =
-            config::client::resolve_remote_target(ctx, &target_spec, token, &opts.files)?
-                .ok_or_else(|| {
-                    CliError::invalid_arg(format!(
-                        "Unknown connection '{target_spec}' (expected http(s)://URL, flock://<name>, or [connection.<name>])"
-                    ))
-                })?;
+        let resolved = config::client::resolve_remote_target(
+            ctx,
+            &target_spec,
+            token,
+            &opts.files,
+        )?
+        .ok_or_else(|| {
+            CliError::invalid_arg(format!(
+                "Unknown connection '{target_spec}' (expected http(s)://URL or [connection.<name>])"
+            ))
+        })?;
         let remote = Remote::from_target(ctx, &resolved)?;
         (Backend::Remote(Box::new(remote)), "remote", None)
     } else {

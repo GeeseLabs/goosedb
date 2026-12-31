@@ -143,7 +143,7 @@ fn is_compute_name(name: &str) -> bool {
 }
 
 fn is_compute_target(name: &str) -> bool {
-    is_compute_name(name) || name.strip_prefix("flock://").is_some_and(is_compute_name)
+    is_compute_name(name)
 }
 
 /// Identifiers that are safe as a single cache path component.
@@ -167,15 +167,8 @@ pub(crate) fn client_state_root(ctx: &goose_ir::GlobalContext) -> PathBuf {
     std::env::temp_dir().join("goose")
 }
 
-/// `$GOOSE_FLOCK_DIR/../recent_jobs.jsonl`, defaulting beside the Flock registry.
+/// `$XDG_CACHE_HOME/goose/recent_jobs.jsonl` or `~/.cache/goose/recent_jobs.jsonl`.
 pub(crate) fn recent_jobs_path(ctx: &goose_ir::GlobalContext) -> PathBuf {
-    if let Some(dir) = crate::config::non_empty_env_in(ctx, "GOOSE_FLOCK_DIR") {
-        let dir = PathBuf::from(dir);
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            return parent.join(RECENT_FILE);
-        }
-        return dir.join(RECENT_FILE);
-    }
     client_state_root(ctx).join(RECENT_FILE)
 }
 

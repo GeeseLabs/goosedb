@@ -834,123 +834,12 @@ finally:
 fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnostics() {
     let home = CliFixture::new();
     let root = &home.0;
-    let outside = CliFixture::new();
 
-    // --- A. Pure local file/stdin/stdout `goose copy` + `--no-workspace` across
-    // `copy`/`inspect`/`diff` ---
     fs::create_dir_all(root.join("data")).unwrap();
     fs::write(root.join("raw_a.csv"), "id,val\n1,10\n2,20\n").unwrap();
     fs::write(root.join("raw_b.csv"), "id,val\n1,10\n2,99\n").unwrap();
-    // Auto-discovered `./Goosefile.toml` with untrusted `[auth.s3]` (`aws_chain`) AND writable
-    // catalog (which fails if loaded under auto-discovery unless ignored or bypassed).
-    fs::write(
-        root.join("Goosefile.toml"),
-        r#"
-[defaults]
-read_only = true
 
-[auth.cloud]
-type = "aws_chain"
-
-[catalogs.lake]
-type = "directory"
-uri = "./data"
-read_only = false
-"#,
-    )
-    .unwrap();
-
-    // 1. Pure file->file (inside and outside CWD), stdin->file, and stdin->stdout succeed WITHOUT
-    //    `-w` or `--no-workspace` despite the untrusted `./Goosefile.toml` in CWD!
-    let out_inside = root.join("pure_inside.parquet");
-    let out_outside = outside.0.join("pure_outside.parquet");
-    for dst in [&out_inside, &out_outside] {
-        let cp = goose(root)
-            .args(["copy", "raw_a.csv", dst.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            cp.status.success(),
-            "pure file copy to {} failed:\n{}",
-            dst.display(),
-            String::from_utf8_lossy(&cp.stderr)
-        );
-        assert!(dst.is_file());
-    }
-    let _ = pipe(
-        goose(root),
-        &["copy", "-", "from_stdin.parquet"],
-        "id,val\n7,70\n",
-    );
-    assert!(root.join("from_stdin.parquet").is_file());
-
-    let stdin_to_stdout = pipe(
-        goose(root),
-        &["copy", "-", "-", "--to-format", "jsonl"],
-        "id,val\n9,90\n",
-    );
-    assert_eq!(stdin_to_stdout.trim(), r#"{"id":9,"val":90}"#);
-
-    // Copying into a workspace catalog table WITHOUT `-w` still enforces untrusted Goosefile fence.
-    let untrusted_tbl = goose(root)
-        .args(["copy", "raw_a.csv", "lake.blocked_tbl"])
-        .output()
-        .unwrap();
-    assert!(!untrusted_tbl.status.success());
-
-    // 2. `--no-workspace` is accepted and disables `./Goosefile.toml` discovery on `copy`,
-    //    `inspect`, and `diff` (including `--show-sql`).
-    let cp_nw = goose(root)
-        .args(["copy", "--no-workspace", "raw_a.csv", "nw_out.jsonl"])
-        .output()
-        .unwrap();
-    assert!(
-        cp_nw.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cp_nw.stderr)
-    );
-    let insp_nw = goose(root)
-        .args(["inspect", "--no-workspace", "--format", "json", "raw_a.csv"])
-        .output()
-        .unwrap();
-    assert!(
-        insp_nw.status.success(),
-        "{}",
-        String::from_utf8_lossy(&insp_nw.stderr)
-    );
-    let diff_nw = goose(root)
-        .args([
-            "diff",
-            "--no-workspace",
-            "--key",
-            "id",
-            "--format",
-            "json",
-            "raw_a.csv",
-            "raw_b.csv",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        diff_nw.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&diff_nw.stderr)
-    );
-    let diff_sql_nw = goose(root)
-        .args([
-            "diff",
-            "--no-workspace",
-            "--show-sql",
-            "raw_a.csv",
-            "raw_b.csv",
-        ])
-        .output()
-        .unwrap();
-    assert!(diff_sql_nw.status.success());
-
-    // --- B. Local & remote `--write-origin`, `--idempotency-key`, `goose.managed_by`, & inspect
-    // dir SSOT ---
+    // --- Local & remote `--write-origin`, `--idempotency-key`, `goose.managed_by`, & 404 hints ---
     let cas_root = root.join("cas_wh");
     fs::create_dir_all(&cas_root).unwrap();
     let cas_ws = root.join("CasGoosefile.toml");
@@ -981,7 +870,7 @@ read_only = false
         String::from_utf8_lossy(&create_managed.stderr)
     );
 
-    // Ad-hoc local `goose sql` AND ad-hoc/mismatched `goose copy` fail with `access_denied` and
+    // Ad-hoc and mismatched local `goose sql` writes fail with `access_denied` and
     // `--write-origin managed:<owner>` / `--write-origin override` hint (NEVER `--token`!).
     for bad_args in [
         vec![
@@ -991,22 +880,12 @@ read_only = false
             "INSERT INTO cas_lake.core.kpi VALUES (2, 20)",
         ],
         vec![
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.kpi",
             "-w",
             cas_ws.to_str().unwrap(),
-            "--append",
-        ],
-        vec![
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.kpi",
-            "-w",
-            cas_ws.to_str().unwrap(),
-            "--append",
             "--write-origin",
             "managed:other_owner",
+            "-c",
+            "INSERT INTO cas_lake.core.kpi VALUES (2, 20)",
         ],
     ] {
         let denied = goose(root).args(&bad_args).output().unwrap();
@@ -1044,47 +923,42 @@ read_only = false
         "{denied_json}"
     );
 
-    // Matching `--write-origin managed:gooseflow` and `--write-origin override` on local `goose
-    // copy` succeed!
-    let copy_managed = goose(root)
+    // Matching `--write-origin managed:gooseflow` and `--write-origin override` on local SQL
+    // succeed!
+    let sql_managed = goose(root)
         .args([
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.kpi",
             "-w",
             cas_ws.to_str().unwrap(),
-            "--append",
             "--write-origin",
             "managed:gooseflow",
+            "-c",
+            "INSERT INTO cas_lake.core.kpi SELECT * FROM 'raw_a.csv'",
         ])
         .output()
         .unwrap();
     assert!(
-        copy_managed.status.success(),
+        sql_managed.status.success(),
         "{}",
-        String::from_utf8_lossy(&copy_managed.stderr)
+        String::from_utf8_lossy(&sql_managed.stderr)
     );
-    let copy_override = goose(root)
+    let sql_override = goose(root)
         .args([
-            "copy",
-            "raw_b.csv",
-            "cas_lake.core.kpi",
             "-w",
             cas_ws.to_str().unwrap(),
-            "--overwrite",
             "--write-origin",
             "override",
+            "-c",
+            "CREATE OR REPLACE TABLE cas_lake.core.kpi AS SELECT * FROM 'raw_b.csv'",
         ])
         .output()
         .unwrap();
     assert!(
-        copy_override.status.success(),
+        sql_override.status.success(),
         "{}",
-        String::from_utf8_lossy(&copy_override.stderr)
+        String::from_utf8_lossy(&sql_override.stderr)
     );
 
-    // Local `--idempotency-key` without `-C` and empty `--idempotency-key` fail cleanly on both
-    // `sql` and `copy`.
+    // Local `--idempotency-key` without `-C` and empty `--idempotency-key` fail cleanly.
     for idem_args in [
         &[
             "-w",
@@ -1095,28 +969,12 @@ read_only = false
             "SELECT 1",
         ][..],
         &[
-            "copy",
-            "raw_a.csv",
-            "out_idem.parquet",
-            "--idempotency-key",
-            "k1",
-        ][..],
-        &[
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.kpi",
             "-w",
             cas_ws.to_str().unwrap(),
-            "--append",
-            "--idempotency-key",
-            "k1",
-        ][..],
-        &[
-            "copy",
-            "raw_a.csv",
-            "out_idem.parquet",
             "--idempotency-key",
             "   ",
+            "-c",
+            "SELECT 1",
         ][..],
     ] {
         let idem_err = goose(root).args(idem_args).output().unwrap();
@@ -1128,71 +986,8 @@ read_only = false
         );
     }
 
-    // 2. `goose inspect <cas_wh>`: skips `_catalog/`, `_gooseflow/`, `.hidden/`, `target/`,
-    //    `node_modules/`!
-    fs::create_dir_all(cas_root.join("_gooseflow/runs")).unwrap();
-    fs::write(
-        cas_root.join("_gooseflow/runs/state.json"),
-        r#"{"internal":true}"#,
-    )
-    .unwrap();
-    fs::create_dir_all(cas_root.join(".hidden")).unwrap();
-    fs::write(cas_root.join(".hidden/secret.csv"), "a\n1\n").unwrap();
-    fs::create_dir_all(cas_root.join("target")).unwrap();
-    fs::write(cas_root.join("target/build.json"), r#"{"artifact":1}"#).unwrap();
-    fs::create_dir_all(cas_root.join("node_modules/pkg")).unwrap();
-    fs::write(
-        cas_root.join("node_modules/pkg/package.json"),
-        r#"{"name":"x"}"#,
-    )
-    .unwrap();
-    fs::write(cas_root.join("user_export.csv"), "k,v\nx,1\n").unwrap();
-    assert!(
-        cas_root.join("_catalog").is_dir(),
-        "CAS catalog must have created _catalog/ with JSON pointer files"
-    );
-
-    let inspect_cas_dir = goose(root)
-        .args([
-            "inspect",
-            "--no-workspace",
-            "--format",
-            "json",
-            cas_root.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        inspect_cas_dir.status.success(),
-        "{}",
-        String::from_utf8_lossy(&inspect_cas_dir.stderr)
-    );
-    let inspect_doc: Value = serde_json::from_slice(&inspect_cas_dir.stdout).unwrap();
-    let rel_names: Vec<&str> = inspect_doc["relations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect();
-    assert!(
-        rel_names.iter().any(|n| n.ends_with("user_export.csv")),
-        "{rel_names:?}"
-    );
-    for forbidden in [
-        "_catalog",
-        "_gooseflow",
-        ".hidden",
-        "target",
-        "node_modules",
-    ] {
-        assert!(
-            !rel_names.iter().any(|n| n.contains(forbidden)),
-            "inspect leaked skipped directory `{forbidden}` in {rel_names:?}"
-        );
-    }
-
-    // 3. Remote `-C` `goose copy` with `--write-origin` and `--idempotency-key` + control-plane 404
-    //    hints!
+    // 2. Remote `-C` SQL with `--write-origin`, `--input`, and `--idempotency-key` + control-plane
+    //    404 hints!
     let (_cas_srv, cas_url) = start_server(
         goose(root),
         &["-w", cas_ws.to_str().unwrap(), "--allow-local-paths"],
@@ -1215,12 +1010,12 @@ read_only = false
     );
     let remote_denied = goose(root)
         .args([
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.remote_fenced",
             "-C",
             &cas_url,
-            "--append",
+            "--input",
+            "raw=raw_a.csv",
+            "-c",
+            "INSERT INTO cas_lake.core.remote_fenced SELECT * FROM raw",
         ])
         .output()
         .unwrap();
@@ -1231,18 +1026,18 @@ read_only = false
         String::from_utf8_lossy(&remote_denied.stderr)
     );
 
-    // Remote upload `goose copy` with `--write-origin` succeeds, and repeating a remote table
-    // `goose copy` twice with the same `--idempotency-key` deduplicates onto the original job!
+    // Remote upload SQL with `--write-origin` succeeds, and repeating a remote table insert twice
+    // with the same `--idempotency-key` deduplicates onto the original job!
     let remote_upload_ok = goose(root)
         .args([
-            "copy",
-            "raw_a.csv",
-            "cas_lake.core.remote_fenced",
             "-C",
             &cas_url,
-            "--append",
+            "--input",
+            "raw=raw_a.csv",
             "--write-origin",
             "managed:pipeline_x",
+            "-c",
+            "INSERT INTO cas_lake.core.remote_fenced SELECT * FROM raw",
         ])
         .output()
         .unwrap();
@@ -1268,16 +1063,14 @@ read_only = false
     for _ in 0..2 {
         let remote_idem = goose(root)
             .args([
-                "copy",
-                "cas_lake.core.remote_batch",
-                "cas_lake.core.remote_fenced",
                 "-C",
                 &cas_url,
-                "--append",
                 "--write-origin",
                 "managed:pipeline_x",
                 "--idempotency-key",
-                "copy-remote-idem-key-1",
+                "sql-remote-idem-key-1",
+                "-c",
+                "INSERT INTO cas_lake.core.remote_fenced SELECT * FROM cas_lake.core.remote_batch",
             ])
             .output()
             .unwrap();
@@ -1305,16 +1098,16 @@ read_only = false
         "1 initial + 2 uploaded + 1 idempotent remote batch (not 2!) = 4 rows"
     );
 
-    // Control-plane worker & job 404 errors must guide to `goose worker list` / `goose job list`,
+    // Control-plane worker & job 404 errors must guide to `goose flock workers` / `goose job list`,
     // NEVER `SHOW TABLES`.
     let worker_404 = goose(root)
-        .args(["worker", "drain", "ghost-worker", "-C", &cas_url])
+        .args(["flock", "drain", "ghost-worker", "-C", &cas_url])
         .output()
         .unwrap();
     assert!(!worker_404.status.success());
     let w404_err = String::from_utf8(worker_404.stderr).unwrap();
     assert!(
-        w404_err.contains("worker") && !w404_err.contains("SHOW TABLES"),
+        w404_err.contains("goose flock workers") && !w404_err.contains("SHOW TABLES"),
         "{w404_err}"
     );
     let job_404 = goose(root)
@@ -1616,15 +1409,11 @@ read_only = false
 }
 
 #[test]
-fn workspace_selection_unifies_no_workspace_and_pure_local_diff() {
+fn remote_sql_honors_no_workspace_flag() {
     let home = CliFixture::new();
     let root = &home.0;
-    let outside = CliFixture::new();
 
     fs::create_dir_all(root.join("data")).unwrap();
-    fs::write(root.join("a.csv"), "id,val\n1,10\n2,20\n").unwrap();
-    let outside_csv = outside.0.join("b.csv");
-    fs::write(&outside_csv, "id,val\n1,10\n2,99\n").unwrap();
 
     // Local directory Goosefile that confines paths when auto-discovered and is rejected as a
     // remote workspace (`Remote workspaces cannot use local files`).
@@ -1635,38 +1424,8 @@ fn workspace_selection_unifies_no_workspace_and_pure_local_diff() {
     )
     .unwrap();
 
-    // 1. Pure local file-to-file `goose diff` (normal and `--show-sql`) outside CWD succeeds
-    //    without `-w` or `--no-workspace` despite `./Goosefile.toml` in CWD.
-    let diff_local = goose(root)
-        .args([
-            "diff",
-            "--key",
-            "id",
-            "--format",
-            "json",
-            outside_csv.to_str().unwrap(),
-            "a.csv",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        diff_local.status.code(),
-        Some(1),
-        "pure local diff failed:\n{}",
-        String::from_utf8_lossy(&diff_local.stderr)
-    );
-    let diff_local_sql = goose(root)
-        .args(["diff", "--show-sql", outside_csv.to_str().unwrap(), "a.csv"])
-        .output()
-        .unwrap();
-    assert!(
-        diff_local_sql.status.success(),
-        "pure local diff --show-sql failed:\n{}",
-        String::from_utf8_lossy(&diff_local_sql.stderr)
-    );
-
-    // 2. Remote `diff`, `diff --show-sql`, and `inspect` honor `--no-workspace` by suppressing both
-    //    `./Goosefile.toml` auto-discovery and `GOOSE_WORKSPACE`.
+    // Remote SQL honors `--no-workspace` by suppressing both `./Goosefile.toml` auto-discovery and
+    // `GOOSE_WORKSPACE`.
     let srv_wh = root.join("srv_wh");
     fs::create_dir_all(&srv_wh).unwrap();
     let (_srv, url) = start_server(goose(root), &["--catalog", srv_wh.to_str().unwrap()]);
@@ -1686,45 +1445,26 @@ fn workspace_selection_unifies_no_workspace_and_pure_local_diff() {
         String::from_utf8_lossy(&seed.stderr)
     );
 
-    for args in [
-        vec![
-            "diff",
-            "-C",
-            &url,
-            "--no-workspace",
-            "--show-sql",
-            "t1",
-            "t1",
-        ],
-        vec![
-            "diff",
+    let out = goose(root)
+        .env("GOOSE_WORKSPACE", &local_ws)
+        .args([
             "-C",
             &url,
             "--no-workspace",
             "--format",
-            "json",
-            "t1",
-            "t1",
-        ],
-        vec![
-            "inspect",
-            "-C",
-            &url,
-            "--no-workspace",
-            "--format",
-            "json",
-            "t1",
-        ],
-    ] {
-        let out = goose(root)
-            .env("GOOSE_WORKSPACE", &local_ws)
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "remote {args:?} with GOOSE_WORKSPACE + --no-workspace failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+            "jsonl",
+            "-c",
+            "SELECT * FROM t1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "remote sql with GOOSE_WORKSPACE + --no-workspace failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        r#"{"id":1,"val":10}"#
+    );
 }

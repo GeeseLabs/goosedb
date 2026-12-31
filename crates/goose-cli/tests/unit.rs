@@ -20,8 +20,6 @@ mod unit {
     mod config_layers;
     mod entry;
     mod error;
-    mod flock;
-    mod flock_profile;
     mod grant_cli;
     mod job;
     mod job_ref;
@@ -51,5 +49,4 @@ mod unit {
     mod worker;
     mod workspace;
     mod workspace_edits;
-    mod zero_sql;
 }

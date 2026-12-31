@@ -14,38 +14,32 @@
 
 //! Elastic worker daemon runtime supporting both direct TCP and outbound tunnel transports.
 
-pub(crate) mod config;
-pub(crate) mod ops;
-
+use std::path::PathBuf;
 use std::time::Duration;
 
+use goose_control::http_post_json;
 use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
 use serde_json::json;
 
-use self::config::ResolvedWorkerConfig;
-pub use self::config::resolve_worker_config;
-pub use self::config::resolve_worker_id;
-#[cfg(feature = "test-utils")]
-pub use self::config::resolve_worker_id_with;
-pub use self::config::worker_location_policy;
-use self::ops::register_worker_session;
-use self::ops::route_host;
-use self::ops::run_worker_drain;
-use self::ops::run_worker_list;
-use self::ops::run_worker_undrain;
-use self::ops::worker_post;
 use crate::cli::WorkerArgs;
-use crate::cli::WorkerCommand;
 use crate::cli::WorkerTransportArg;
 use crate::config as cli_config;
+use crate::config::ServerConfigFile;
 use crate::error::CliError;
 use crate::execution_log::ConsoleLog;
 use crate::platform::BackgroundReconciler;
 use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
+use crate::platform::derive_memory_envelope;
 use crate::platform::open_cache;
 use crate::platform::reconcile_shutdown;
+use crate::platform::resolve_drain_timeout;
+use crate::platform::resolve_idle_exit;
+use crate::platform::resolve_node_cache_settings;
+use crate::platform::resolve_scratch_dir;
+use crate::platform::resolve_size;
+use crate::platform::resolve_threads;
 
 const TUNNEL_HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(9);
 
@@ -98,22 +92,9 @@ struct WorkerRunContext {
 
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
-    mut args: WorkerArgs,
+    args: WorkerArgs,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    if let Some(command) = args.command.take() {
-        return match command {
-            WorkerCommand::List(list_args) => {
-                run_worker_list(ctx, &args.files, list_args, console).await
-            }
-            WorkerCommand::Drain(drain_args) => {
-                run_worker_drain(ctx, &args.files, drain_args, console).await
-            }
-            WorkerCommand::Undrain(undrain_args) => {
-                run_worker_undrain(ctx, &args.files, undrain_args, console).await
-            }
-        };
-    }
     crate::platform::ignore_hangup();
     let server_file = cli_config::layers::Settings::load_in(ctx, &args.files, true)?.file;
     let resolved = resolve_worker_config(ctx, &args, &server_file)?;
@@ -817,4 +798,277 @@ async fn drain_worker(
             || json!({"worker_id": id, "active_tasks": 0}),
         );
     }
+}
+
+// UDP connect selects a local route without sending a packet or contacting the coordinator.
+async fn route_host(url: &str, bind: std::net::SocketAddr) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default()?;
+    for remote in tokio::net::lookup_host((host, port)).await.ok()? {
+        if remote.is_ipv4() == bind.is_ipv4() {
+            let socket = std::net::UdpSocket::bind((bind.ip(), 0)).ok()?;
+            if socket.connect(remote).is_ok() {
+                let ip = socket.local_addr().ok()?.ip();
+                if !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn worker_post(
+    url: &str,
+    body: &serde_json::Value,
+    token: Option<&str>,
+) -> exn::Result<goose_control::HttpResponse, CliError> {
+    if let Some(token) = token {
+        let body = serde_json::to_vec(body).map_err(|e| CliError::internal(e.to_string()))?;
+        return goose_control::http_request(
+            "POST",
+            url,
+            Some(&body),
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await
+        .map_err(CliError::from_control);
+    }
+    http_post_json(url, body)
+        .await
+        .map_err(CliError::from_control)
+}
+
+async fn register_worker_session(
+    url: &str,
+    payload: &serde_json::Value,
+    token: Option<&str>,
+) -> exn::Result<u64, CliError> {
+    let response = worker_post(url, payload, token).await.inspect_err(|e| {
+        goose_io::execution_log::warning("registration_failed", || json!({
+            "worker_id":payload["worker_id"],"reason":e.code.as_str(),"errno":goose_io::execution_log::os_errno(&e.message),"file_category":"socket"
+        }));
+    })?;
+    if response.status != 200 {
+        goose_io::execution_log::warning("registration_failed", || {
+            json!({
+                "worker_id":payload["worker_id"],"http_status":response.status,
+                "errno":goose_io::execution_log::os_errno(&String::from_utf8_lossy(&response.body))
+            })
+        });
+    }
+    if matches!(response.status, 401 | 403) {
+        return Err(CliError::from_http_status(response.status, format!(
+            "Worker registration returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.", response.status)).into());
+    }
+    if response.status != 200 {
+        let hint = if response.status == 503 {
+            concat!(
+                "\nCheck that the coordinator can reach this worker's RPC address and runs the same GooseDB build (this worker: ",
+                env!("CARGO_PKG_VERSION"),
+                ")."
+            )
+        } else {
+            ""
+        };
+        return Err(CliError::from_http_status(
+            response.status,
+            format!(
+                "Worker registration returned HTTP {}: {}{hint}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ),
+        )
+        .into());
+    }
+    let registered: serde_json::Value = serde_json::from_slice(&response.body)
+        .map_err(|e| CliError::transport(format!("Invalid worker registration response: {e}")))?;
+    registered["generation"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| CliError::transport("Worker registration response lacks generation").into())
+}
+
+pub struct ResolvedWorkerConfig {
+    pub(crate) scratch_dir: Option<PathBuf>,
+    pub remote_spill_uri: Option<String>,
+    pub(crate) cache: goose_io::caching::CacheSettings,
+    pub threads: usize,
+    pub memory_limit_bytes: Option<usize>,
+    pub shuffle_inbox_limit_bytes: Option<usize>,
+    pub(crate) shuffle_force_spill: bool,
+    pub idle_exit: Option<Duration>,
+    pub(crate) drain_timeout: Duration,
+    pub allow_local_paths: bool,
+    pub grants: Vec<goose_io::policy::LocationGrant>,
+}
+
+pub fn worker_location_policy(resolved: &ResolvedWorkerConfig) -> goose_io::LocationPolicy {
+    let mut policy = if resolved.allow_local_paths {
+        goose_io::LocationPolicy::default()
+            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
+    } else {
+        goose_io::LocationPolicy::confined(Vec::new())
+    };
+    if let Some(scratch) = resolved.scratch_dir.as_ref() {
+        policy = policy.with_denied_local_roots(vec![scratch.clone()]);
+    }
+    if let Some(remote_spill) = resolved.remote_spill_uri.as_deref() {
+        policy = policy.with_denied_remote_prefixes(vec![remote_spill.to_owned()]);
+    }
+    if !resolved.grants.is_empty() {
+        policy = policy.with_grants(resolved.grants.clone());
+    }
+    policy
+}
+
+fn sanitize_worker_host(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            if ch == '-' && prev_sep {
+                continue;
+            }
+            out.push(ch);
+            prev_sep = ch == '-';
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub fn resolve_worker_id(ctx: &goose_ir::GlobalContext, explicit_id: Option<&str>) -> String {
+    resolve_worker_id_with(ctx, explicit_id, os_hostname(ctx).as_deref())
+}
+
+pub fn resolve_worker_id_with(
+    ctx: &goose_ir::GlobalContext,
+    explicit_id: Option<&str>,
+    os_host: Option<&str>,
+) -> String {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    let host = cli_config::non_empty_env_in(ctx, "HOSTNAME")
+        .as_deref()
+        .and_then(sanitize_worker_host)
+        .or_else(|| os_host.and_then(sanitize_worker_host))
+        .unwrap_or_else(|| "worker".to_owned());
+    let suffix = ctx.entropy_u64(goose_ir::runtime::EntropyDomain::Ids) as u32;
+    format!("{host}-{}-{suffix:08x}", std::process::id())
+}
+
+#[cfg(unix)]
+fn os_hostname(_ctx: &goose_ir::GlobalContext) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable stack buffer of length `buf.len()`, and we explicitly
+    // bound the slice at the first NUL byte or `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..end]) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn os_hostname(ctx: &goose_ir::GlobalContext) -> Option<String> {
+    cli_config::non_empty_env_in(ctx, "COMPUTERNAME").map(|s| s.trim().to_owned())
+}
+
+pub fn resolve_worker_config(
+    ctx: &goose_ir::GlobalContext,
+    args: &WorkerArgs,
+    file: &ServerConfigFile,
+) -> exn::Result<ResolvedWorkerConfig, CliError> {
+    let scratch_dir = resolve_scratch_dir(
+        ctx,
+        args.scratch_dir.as_deref(),
+        file.execution.scratch_dir.as_deref(),
+    );
+    let remote_spill_uri = args
+        .remote_spill_uri
+        .clone()
+        .or_else(|| cli_config::non_empty_env_in(ctx, "GOOSE_REMOTE_SPILL_URI"))
+        .or_else(|| file.server.remote_spill_uri.clone());
+    if let Some(uri) = remote_spill_uri.as_deref()
+        && !goose_io::is_remote_uri(uri)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "--remote-spill-uri must be a remote object-store URI (for example s3://bucket/_goose_spill); use --scratch-dir for local node spill"
+        ));
+    }
+    let cache =
+        resolve_node_cache_settings(ctx, &args.cache, &file.execution, scratch_dir.as_deref())?;
+    let threads = resolve_threads(ctx, args.threads, file.execution.threads)?;
+    // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
+    // transport concurrency by default while WorkerNode's shared root pool enforces 80% of
+    // usable host/cgroup capacity via worker_memory_budget().
+    let memory_limit_bytes = resolve_size(
+        ctx,
+        args.memory_limit,
+        "GOOSE_MEMORY_LIMIT",
+        file.execution.memory_limit,
+    )?
+    .map(crate::config::ByteSize::as_usize)
+    .transpose()?;
+    // Bound worker shuffle retention by both the host/container memory envelope (15% of
+    // physical or cgroup capacity) and the per-worker `--memory-limit` so neither a single
+    // node nor multiple workers sharing one larger host can oversubscribe memory.
+    let host_inbox_limit = ctx
+        .memory_capacity_bytes()
+        .map(|b| derive_memory_envelope(b).1);
+    let shuffle_inbox_limit_bytes = match (host_inbox_limit, memory_limit_bytes) {
+        (Some(host), Some(limit)) => Some(host.min(limit)),
+        (Some(host), None) => Some(host),
+        (None, Some(limit)) => Some(limit),
+        (None, None) => None,
+    };
+    let shuffle_force_spill =
+        cli_config::parse_bool_env(ctx, "GOOSE_SHUFFLE_FORCE_SPILL", true, "")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+    let idle_exit = resolve_idle_exit(ctx, args.idle_exit, file.server.idle_exit)?;
+    let drain_timeout = resolve_drain_timeout(ctx, args.drain_timeout, file.server.drain_timeout)?;
+    let allow_local_paths = cli_config::resolve_allow_local_paths(
+        ctx,
+        args.allow_local_paths,
+        file.server.allow_local_paths.unwrap_or(false),
+    )?;
+    let grants = cli_config::resolve_grants(ctx, &args.grants, &file.server.grants)?;
+
+    Ok(ResolvedWorkerConfig {
+        scratch_dir,
+        remote_spill_uri,
+        cache,
+        threads,
+        memory_limit_bytes,
+        shuffle_inbox_limit_bytes,
+        shuffle_force_spill,
+        idle_exit,
+        drain_timeout,
+        allow_local_paths,
+        grants,
+    })
 }

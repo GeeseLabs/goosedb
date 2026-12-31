@@ -210,7 +210,7 @@ pub(crate) fn classify_agent_error(
                 (
                     "table_not_found",
                     Some(Cow::Borrowed(
-                        "Run 'goose worker list' to inspect registered workers on the coordinator.",
+                        "Run 'goose flock workers' to inspect registered workers on the coordinator.",
                     )),
                 )
             } else if message.contains("Unknown job") || message.contains("Job '") {
@@ -350,7 +350,7 @@ fn sandbox_grant_hint(message: &str) -> Option<Cow<'static, str>> {
                 "r:<dir>"
             });
         return Some(Cow::Owned(format!(
-            "Start the server with `goose serve --grant \"{grant}\"` (or declare the catalog in Goosefile.toml), or bind a local file with `goose -C <target> --input data=<local_path> \"<SQL>\"` or `goose copy <local_path> <target_table>`."
+            "Start the server with `goose serve --grant \"{grant}\"` (or declare the catalog in Goosefile.toml), or bind a local file with `goose -C <target> --input data=<local_path> \"<SQL>\"`."
         )));
     }
     if message.contains("Remote location is outside the configured grants") {

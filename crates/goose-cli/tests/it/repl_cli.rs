@@ -274,7 +274,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
     let home = CliFixture::new();
     std::fs::write(home.0.join("it's a file.sql"), "SELECT 22 AS from_file;").unwrap();
     std::fs::create_dir(home.0.join("warehouse")).unwrap();
-    let (_server, endpoint) = start_server(command(&home.0), &["warehouse"]);
+    let (_server, endpoint) = start_server(command(&home.0), &["-d", "warehouse"]);
     let input = concat!(
         ".mode;\n.maxrows;\n.set max_width;\n.nullvalue;\n.headers;\n.timer;\n",
         ".perf;\n.explain;\n.set echo;\n.output;\n",
@@ -637,7 +637,7 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
 fn local_and_remote_sql_errors_point_to_the_submitted_source() {
     let home = CliFixture::new();
     std::fs::create_dir(home.0.join("warehouse")).unwrap();
-    let (_server, endpoint) = start_server(command(&home.0), &["warehouse"]);
+    let (_server, endpoint) = start_server(command(&home.0), &["-d", "warehouse"]);
     for remote in [None, Some(endpoint.as_str())] {
         for (script, expected) in [
             (
@@ -869,9 +869,9 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let help_text = String::from_utf8(help.stdout).unwrap();
     assert!(
         help_text.contains("GooseDB by GeeseLabs")
-            && help_text.contains("goose inspect")
             && help_text.contains("sql")
-            && help_text.contains("copy")
+            && help_text.contains("flock")
+            && !help_text.contains("goose inspect")
     );
     std::fs::create_dir(fixture.0.join("events")).unwrap();
     let directory = command(&fixture.0).arg("./events").output().unwrap();
@@ -958,13 +958,6 @@ auth="sales"
         serde_json::from_slice::<serde_json::Value>(&schema.stdout).unwrap()["properties"]["version"]
             ["const"],
         1
-    );
-    let diff = run(&["diff", "Goosefile", "Goosefile"]);
-    assert!(diff.status.success());
-    assert!(
-        !String::from_utf8(diff.stdout)
-            .unwrap()
-            .contains("literal-credential-canary")
     );
 }
 
@@ -1089,7 +1082,17 @@ fn workspace_online_reads_catalogs_and_binds_views_only_on_request() {
             .output()
             .unwrap()
     };
-    assert!(check(&[]).status.success());
+    let missing_offline = check(&["--format", "json"]);
+    assert!(!missing_offline.status.success());
+    let missing_report: serde_json::Value =
+        serde_json::from_slice(&missing_offline.stdout).unwrap();
+    assert!(
+        missing_report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("events"),
+        "{missing_report}"
+    );
     let denied = check(&["--online", "--format", "json"]);
     assert!(!denied.status.success());
     let report: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
@@ -1101,6 +1104,7 @@ fn workspace_online_reads_catalogs_and_binds_views_only_on_request() {
         "{report}"
     );
     std::fs::create_dir(home.0.join("data")).unwrap();
+    assert!(check(&[]).status.success());
     assert!(check(&["--online"]).status.success());
     std::fs::write(&path, "[views.bad]\nsql='SELECT * FROM absent_source'").unwrap();
     assert!(!check(&["--online"]).status.success());
@@ -1134,6 +1138,7 @@ fn workspace_online_reads_catalogs_and_binds_views_only_on_request() {
 #[test]
 fn workspace_plan_and_save_preserve_sources_and_reject_embedded_credentials() {
     let home = CliFixture::new();
+    std::fs::create_dir(home.0.join("data")).unwrap();
     let run = |args: &[&str]| {
         command(&home.0)
             .arg("workspace")
@@ -1713,18 +1718,22 @@ sql = "SELECT * FROM raw.does_not_exist"
 fn cli_ux_details_jsonl_line_readonly_create_scope_list_and_export_confirm() {
     let home = CliFixture::new();
 
-    // 1. `goose inspect bad.jsonl` reports the actual file line number (line 3), not line 1.
+    // 1. Reading bad.jsonl reports the actual file line number (line 3), not line 1.
     let bad_jsonl = home.0.join("bad.jsonl");
     std::fs::write(&bad_jsonl, "{\"id\": 1}\n{\"id\": 2}\n{not valid json}\n").unwrap();
-    let inspect = command(&home.0)
-        .args(["inspect", bad_jsonl.to_str().unwrap()])
+    let bad_read = command(&home.0)
+        .args([
+            "sql",
+            "-c",
+            &format!("SELECT * FROM '{}'", bad_jsonl.display()),
+        ])
         .output()
         .unwrap();
-    assert!(!inspect.status.success());
-    let inspect_err = String::from_utf8_lossy(&inspect.stderr);
+    assert!(!bad_read.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_read.stderr);
     assert!(
-        inspect_err.contains("line 3"),
-        "expected real file line 3 in JSONL error, got: {inspect_err}"
+        bad_err.contains("line 3"),
+        "expected real file line 3 in JSONL error, got: {bad_err}"
     );
 
     // 2. Local `read_only = true` directory CREATE TABLE prioritizes read-only catalog error.
@@ -1885,12 +1894,26 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
     assert_eq!(count.trim(), r#"{"n":3145728}"#);
     pipe(
         command(&home.0),
-        &["copy", "-", "lake.ns.events", "--connect", &url],
+        &[
+            "--connect",
+            &url,
+            "--input",
+            "raw=-",
+            "-c",
+            "CREATE TABLE lake.ns.events AS SELECT * FROM raw",
+        ],
         "id\n1\n2\n",
     );
     pipe(
         command(&home.0),
-        &["copy", "-", "lake.ns.events", "--connect", &url, "--append"],
+        &[
+            "--connect",
+            &url,
+            "--input",
+            "raw=-",
+            "-c",
+            "INSERT INTO lake.ns.events SELECT * FROM raw",
+        ],
         "id\n3\n",
     );
     let count = pipe(
@@ -1914,25 +1937,29 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
         .output()
         .unwrap();
     let msg = String::from_utf8_lossy(&denied.stderr);
-    assert!(
-        msg.contains("--input") && msg.contains("goose copy"),
-        "{msg}"
-    );
+    assert!(msg.contains("--input"), "{msg}");
     pipe(
         command(&home.0),
         &[
-            "copy",
-            "-",
-            "lake.ns.events",
             "-w",
             "server.toml",
-            "--overwrite",
+            "--input",
+            "raw=-",
+            "-c",
+            "CREATE OR REPLACE TABLE lake.ns.events AS SELECT * FROM raw",
         ],
         "id\n4\n",
     );
     pipe(
         command(&home.0),
-        &["copy", "-", "lake.ns.order", "--connect", &url],
+        &[
+            "--connect",
+            &url,
+            "--input",
+            "raw=-",
+            "-c",
+            r#"CREATE TABLE lake.ns."order" AS SELECT * FROM raw"#,
+        ],
         "id\n7\n8\n",
     );
     let count = pipe(

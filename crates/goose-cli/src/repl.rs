@@ -43,7 +43,6 @@ pub(crate) use history::path as history_path;
 pub(crate) use history::safe_to_echo_sql;
 pub(crate) use ident::expand_path;
 pub(crate) use ident::parse_dotted_segments;
-pub(crate) use ident::quote_table;
 pub(crate) use ident::table_matches;
 pub(crate) use progress::ProgressLine;
 pub(crate) use syntax::first_sql_word;

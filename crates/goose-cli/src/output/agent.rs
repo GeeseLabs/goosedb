@@ -32,7 +32,6 @@ use crate::output::cell::rows;
 
 pub(crate) const DEFAULT_AGENT_MAX_ROWS: usize = 50;
 pub(crate) const AGENT_MAX_VALUE_CHARS: usize = 512;
-pub(crate) const AGENT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 
 fn agent_type_label(data_type: &str) -> &str {
     match data_type {

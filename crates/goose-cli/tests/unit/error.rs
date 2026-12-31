@@ -101,7 +101,7 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
         (
             ErrorCode::TableNotFound,
             "HTTP 404 Not Found: Worker 'w-missing' is not registered",
-            Some("goose worker list"),
+            Some("goose flock workers"),
         ),
         (
             ErrorCode::TableNotFound,

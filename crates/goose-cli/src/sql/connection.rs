@@ -171,7 +171,7 @@ impl Connection {
             || target.is_empty()
         {
             exn::bail!(CliError::invalid_arg(
-                "Expected a local path, local, :memory:, http(s)://URL, flock://<name>, or [connection.<name>]"
+                "Expected a local path, local, :memory:, http(s)://URL, or [connection.<name>]"
             ));
         }
         if cancel.is_cancelled() {

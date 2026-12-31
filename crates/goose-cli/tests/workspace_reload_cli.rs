@@ -187,10 +187,10 @@ threads = 4
     )
     .unwrap();
 
-    // 1. Run `goose workspace reload --connect ... --token ... --format json`.
+    // 1. Run `goose flock reload --connect ... --token ... --format json`.
     let out_json = Command::new(goose_bin())
         .args([
-            "workspace",
+            "flock",
             "reload",
             "--connect",
             &base,
@@ -200,7 +200,7 @@ threads = 4
             "json",
         ])
         .output()
-        .expect("run workspace reload json");
+        .expect("run flock reload json");
     assert!(
         out_json.status.success(),
         "reload json failed: stderr={}",
@@ -239,7 +239,7 @@ threads = 4
     // 2. Text mode displays summary and restart warning.
     let out_text = Command::new(goose_bin())
         .args([
-            "workspace",
+            "flock",
             "reload",
             "-C",
             &base,
@@ -247,30 +247,32 @@ threads = 4
             "secret-admin-token",
         ])
         .output()
-        .expect("run workspace reload text");
+        .expect("run flock reload text");
     assert!(out_text.status.success());
     let stdout = String::from_utf8_lossy(&out_text.stdout);
     assert!(stdout.contains("Reloaded coordinator configuration"));
     assert!(stdout.contains("Restart required"));
     assert!(stdout.contains("server.read_only"));
 
-    // 3. `--agent` outputs valid JSON on both success and auth failure.
-    let out_agent_err = Command::new(goose_bin())
+    // 3. Invalid token returns non-zero with a structured auth error.
+    let out_auth_err = Command::new(goose_bin())
         .args([
-            "workspace",
+            "flock",
             "reload",
             "--connect",
             &base,
             "--token",
             "wrong-token",
-            "--agent",
+            "--format",
+            "json",
         ])
         .output()
-        .expect("run workspace reload agent error");
-    assert!(!out_agent_err.status.success());
-    let err_json: Value = serde_json::from_slice(&out_agent_err.stdout).unwrap();
-    assert_eq!(err_json["reloaded"], false);
-    assert!(err_json["error"]["message"].is_string());
+        .expect("run flock reload auth error");
+    assert!(!out_auth_err.status.success());
+    assert!(
+        !out_auth_err.stderr.is_empty(),
+        "expected auth error on stderr"
+    );
 
     // 4. Security downgrade in goose.toml blocks POST /api/v1/cluster/reload, and
     //    `/api/v1/workspace` is 404.
@@ -448,166 +450,6 @@ fn ui_supports_reload_sighup_and_watch() {
             assert!(wait_for_catalog(&client, &base, None, "ui_hup", Duration::from_secs(5)).await);
         }
         let _ = &child;
-    });
-}
-
-#[test]
-fn flock_up_supports_reload_workspace_cli_sighup_and_watch() {
-    let dir = tempfile::tempdir().unwrap();
-    let flock_dir = dir.path().join("flocks");
-    let ws_path = dir.path().join("Goosefile.toml");
-    std::fs::write(
-        &ws_path,
-        "[catalogs.flock_one]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
-    )
-    .unwrap();
-
-    let flock_name = "reloadtest";
-    let up = Command::new(goose_bin())
-        .env("GOOSE_FLOCK_DIR", &flock_dir)
-        .args([
-            "flock",
-            "up",
-            flock_name,
-            "--workers",
-            "0",
-            "--idle-exit",
-            "60s",
-            "-w",
-            ws_path.to_str().unwrap(),
-            "--watch",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run flock up");
-    assert!(
-        up.status.success(),
-        "flock up failed: {}",
-        String::from_utf8_lossy(&up.stderr)
-    );
-    let record: Value = serde_json::from_slice(&up.stdout).unwrap();
-    let endpoint = record["endpoint"].as_str().unwrap().to_owned();
-    let pid = record["pid"].as_u64().unwrap() as i32;
-    let reader_token = std::fs::read_to_string(flock_dir.join(flock_name).join("reader.token"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let admin_token = std::fs::read_to_string(flock_dir.join(flock_name).join("admin.token"))
-        .unwrap()
-        .trim()
-        .to_owned();
-
-    // Ensure teardown even on assertion failure.
-    struct FlockCleanup {
-        dir: std::path::PathBuf,
-        name: String,
-    }
-    impl Drop for FlockCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new(goose_bin())
-                .env("GOOSE_FLOCK_DIR", &self.dir)
-                .args(["flock", "down", &self.name])
-                .output();
-        }
-    }
-    let _cleanup = FlockCleanup {
-        dir: flock_dir.clone(),
-        name: flock_name.to_owned(),
-    };
-
-    // 1. `goose workspace reload --connect flock://reloadtest --format json` succeeds!
-    std::fs::write(
-        &ws_path,
-        "[catalogs.flock_two]\ntype = \"sample\"\ndataset = \"market\"\n",
-    )
-    .unwrap();
-    let reload_cli = Command::new(goose_bin())
-        .env("GOOSE_FLOCK_DIR", &flock_dir)
-        .args([
-            "workspace",
-            "reload",
-            "--connect",
-            &format!("flock://{flock_name}"),
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("workspace reload flock");
-    assert!(
-        reload_cli.status.success(),
-        "workspace reload flock failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&reload_cli.stdout),
-        String::from_utf8_lossy(&reload_cli.stderr)
-    );
-    let summary: Value = serde_json::from_slice(&reload_cli.stdout).unwrap();
-    assert_eq!(summary["reloaded"], true);
-    assert_eq!(summary["mounts"], 1);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let client = reqwest::Client::new();
-        assert!(
-            wait_for_catalog(
-                &client,
-                &endpoint,
-                Some(&reader_token),
-                "flock_two",
-                Duration::from_secs(5),
-            )
-            .await
-        );
-
-        // Verify GET /api/v1/workspace is removed (404) on managed flock.
-        let ws_resp = client
-            .get(format!("{endpoint}/api/v1/workspace"))
-            .bearer_auth(&admin_token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ws_resp.status(), 404);
-
-        // 2. --watch auto-reloads disk change on flock.
-        std::fs::write(
-            &ws_path,
-            "[catalogs.flock_watch]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
-        )
-        .unwrap();
-        assert!(
-            wait_for_catalog(
-                &client,
-                &endpoint,
-                Some(&reader_token),
-                "flock_watch",
-                Duration::from_secs(6),
-            )
-            .await
-        );
-
-        // 3. SIGHUP triggers reload on managed flock daemon (no longer ignored).
-        #[cfg(unix)]
-        {
-            std::fs::write(
-                &ws_path,
-                "[catalogs.flock_hup]\ntype = \"sample\"\ndataset = \"market\"\n",
-            )
-            .unwrap();
-            // SAFETY: sending SIGHUP to the managed flock daemon we started.
-            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-            assert!(
-                wait_for_catalog(
-                    &client,
-                    &endpoint,
-                    Some(&reader_token),
-                    "flock_hup",
-                    Duration::from_secs(5),
-                )
-                .await
-            );
-        }
     });
 }
 

@@ -33,114 +33,67 @@ use crate::cli::TableJsonFormat;
 use crate::config::ByteSize;
 use crate::config::DurationSecs;
 
-/// Manage shared local Flocks (up, ls, status, down, profiles)
+/// Operate a remote distributed Flock (status, workers, drain, undrain, reload).
+#[derive(Args)]
+pub struct FlockArgs {
+    #[command(flatten)]
+    pub remote: ConnectionArgs,
+    #[command(subcommand)]
+    pub command: FlockCommand,
+}
+
+impl std::fmt::Debug for FlockArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlockArgs")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Remote distributed Flock operations.
 #[derive(Debug, Subcommand)]
 pub enum FlockCommand {
-    /// List recommended physical Flock node sizes or validate a local capacity request
-    Profiles {
-        /// Optional physical node-size preset to resolve (dev, small, medium, large)
-        #[arg(long)]
-        node_size: Option<String>,
-        /// Execution threads per node
-        #[arg(long, value_name = "N")]
-        threads: Option<usize>,
-        /// Memory limit per node (e.g. 2GiB, 512MiB)
-        #[arg(long, value_name = "SIZE")]
-        memory_limit: Option<ByteSize>,
-        /// Number of static local workers (default 0)
-        #[arg(long, default_value_t = 0)]
-        workers: usize,
-        /// Output format (table or json)
-        #[arg(long, value_enum)]
-        format: Option<TableJsonFormat>,
-    },
-    /// Start a shared local Flock with physical resource limits and optional idle shutdown
-    Up {
-        /// Lowercase Flock name (used with `--connect flock://<NAME>`)
-        name: String,
-        /// Recommended physical node-size preset (dev, small, medium, large); explicit flags
-        /// override it
-        #[arg(long)]
-        node_size: Option<String>,
-        /// Execution threads per node (defaults to node size or host share)
-        #[arg(long, value_name = "N")]
-        threads: Option<usize>,
-        /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to node size or unlimited)
-        #[arg(long, value_name = "SIZE")]
-        memory_limit: Option<ByteSize>,
-        /// Number of static local workers (default 0: coordinator-only pool)
-        #[arg(long, default_value_t = 0)]
-        workers: usize,
-        /// Idle shutdown timeout (default 300s; e.g. 30s, 5m, or integer seconds; 0 disables idle
-        /// auto-exit)
-        #[arg(long, default_value = "300s", value_name = "DURATION")]
-        idle_exit: DurationSecs,
-        /// Optional server Goosefile loaded by the coordinator
-        #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
-        workspace: Option<String>,
-        /// Watch the workspace file for changes and automatically reload
-        #[arg(long)]
-        watch: bool,
-        /// Scan size above which warm workers run a query (e.g. 64MiB; default 64MiB)
-        #[arg(long, value_name = "SIZE")]
-        scale_out_threshold: Option<ByteSize>,
-        /// Require workers above this estimated scan size (e.g. 256MiB)
-        #[arg(long, value_name = "SIZE")]
-        max_local_scan: Option<ByteSize>,
-        /// Accept PostgreSQL clients on this loopback port; the password is the Flock's reader
-        /// token and 0 picks a free port
-        #[arg(long, value_name = "PORT")]
-        pg_port: Option<u16>,
-        /// Output format (table or json)
-        #[arg(long, value_enum)]
-        format: Option<TableJsonFormat>,
-    },
-    /// List running local Flocks
-    Ls {
-        /// Output format (table or json)
-        #[arg(long, value_enum)]
-        format: Option<TableJsonFormat>,
-    },
-    /// Show live coordinator and worker status for a local Flock
+    /// Show live coordinator and cluster status for a remote Flock
     Status {
-        name: String,
         /// Output format (table or json)
-        #[arg(long, value_enum)]
-        format: Option<TableJsonFormat>,
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
     },
-    /// Stop a running local Flock and clean up its scratch state
-    Down {
-        name: String,
+    /// List registered workers on a remote coordinator
+    #[command(alias = "ls")]
+    Workers {
         /// Output format (table or json)
-        #[arg(long, value_enum)]
-        format: Option<TableJsonFormat>,
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
     },
-    #[command(hide = true, name = "_serve")]
-    ServeInternal {
+    /// Drain a worker so it stops receiving new query fragments
+    Drain {
+        /// Worker identifier to drain
+        id: String,
+        /// Wait until active stages on the worker drain to zero
         #[arg(long)]
-        name: String,
-        #[arg(long)]
-        node_size: Option<String>,
-        #[arg(long)]
-        threads: usize,
-        #[arg(long)]
-        memory_bytes: Option<usize>,
-        #[arg(long)]
-        workers: usize,
-        #[arg(long)]
-        idle_exit: u64,
-        #[arg(long)]
-        state_dir: PathBuf,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        watch: bool,
-        #[arg(long)]
-        scale_out_threshold_bytes: Option<u64>,
-        #[arg(long)]
-        max_local_scan_bytes: Option<u64>,
-        #[arg(long)]
-        pg_port: Option<u16>,
+        wait: bool,
+        /// Maximum duration to wait when --wait is enabled (default: 60s; e.g. 30s, 5m, or
+        /// seconds)
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<DurationSecs>,
+        /// Output format (table or json)
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
+    },
+    /// Restore a draining worker back to healthy schedulable state
+    Undrain {
+        /// Worker identifier to restore to healthy state
+        id: String,
+        /// Output format (table or json)
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
+    },
+    /// Trigger a live configuration and workspace reload on a running coordinator
+    Reload {
+        /// Output format (table or json)
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
     },
 }
 
@@ -284,13 +237,10 @@ pub struct ServeArgs {
     /// GOOSE_CATALOG)
     #[arg(
         help_heading = "Workspace & Data",
+        short = 'd',
         long = "catalog",
-        value_name = "CATALOG",
-        conflicts_with = "catalog"
+        value_name = "CATALOG"
     )]
-    pub catalog_flag: Option<String>,
-    /// Positional catalog path or URI (equivalent to `--catalog <CATALOG>`)
-    #[arg(value_name = "CATALOG", conflicts_with = "catalog_flag")]
     pub catalog: Option<String>,
     /// Permit SQL and API access to all local filesystem paths (env: GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Workspace & Data", long)]
@@ -531,7 +481,7 @@ pub struct ServeArgs {
 
 impl ServeArgs {
     pub fn effective_catalog(&self) -> Option<&str> {
-        self.catalog_flag.as_deref().or(self.catalog.as_deref())
+        self.catalog.as_deref()
     }
 }
 
@@ -550,98 +500,8 @@ pub enum WorkerTransportArg {
     Tunnel,
 }
 
-#[derive(Debug, Default, Args)]
-pub struct WorkerRemoteArgs {
-    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
-    /// GOOSE_CONNECT)
-    #[arg(short = 'C', long, value_name = "TARGET", help_heading = "Connection")]
-    pub connect: Option<String>,
-    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "TOKEN",
-        conflicts_with = "token_file",
-        allow_hyphen_values = true
-    )]
-    pub token: Option<String>,
-    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "PATH",
-        conflicts_with = "token"
-    )]
-    pub token_file: Option<PathBuf>,
-}
-
-impl WorkerRemoteArgs {
-    pub(crate) fn to_connection_args(&self, files: &ConfigFiles) -> ConnectionArgs {
-        ConnectionArgs {
-            files: ConfigFiles {
-                config: files.config.clone(),
-                no_config: files.no_config,
-            },
-            connect: self.connect.clone(),
-            token: self.token.clone(),
-            token_file: self.token_file.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-pub struct WorkerListArgs {
-    #[command(flatten)]
-    pub remote: WorkerRemoteArgs,
-    /// Output format (table or json)
-    #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
-    pub format: TableJsonFormat,
-}
-
-#[derive(Debug, Args)]
-pub struct WorkerDrainArgs {
-    /// Worker identifier to drain
-    pub id: String,
-    #[command(flatten)]
-    pub remote: WorkerRemoteArgs,
-    /// Wait until active stages on the worker drain to zero
-    #[arg(long)]
-    pub wait: bool,
-    /// Maximum duration to wait when --wait is enabled (default: 60s; e.g. 30s, 5m, or seconds)
-    #[arg(long, value_name = "DURATION")]
-    pub timeout: Option<DurationSecs>,
-    /// Output format (table or json)
-    #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
-    pub format: TableJsonFormat,
-}
-
-#[derive(Debug, Args)]
-pub struct WorkerUndrainArgs {
-    /// Worker identifier to restore to healthy state
-    pub id: String,
-    #[command(flatten)]
-    pub remote: WorkerRemoteArgs,
-    /// Output format (table or json)
-    #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
-    pub format: TableJsonFormat,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum WorkerCommand {
-    /// List registered workers on a coordinator
-    #[command(alias = "ls")]
-    List(WorkerListArgs),
-    /// Drain a worker so it stops receiving new query fragments
-    Drain(WorkerDrainArgs),
-    /// Restore a draining worker back to healthy schedulable state
-    Undrain(WorkerUndrainArgs),
-}
-
 #[derive(Args)]
-#[command(args_conflicts_with_subcommands = true)]
 pub struct WorkerArgs {
-    #[command(subcommand)]
-    pub command: Option<WorkerCommand>,
     /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,

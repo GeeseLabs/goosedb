@@ -27,24 +27,18 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub use self::cluster_args::FlockArgs;
 pub use self::cluster_args::FlockCommand;
 pub use self::cluster_args::JobArgs;
 pub use self::cluster_args::JobCommand;
 pub use self::cluster_args::ServeArgs;
 pub use self::cluster_args::WorkerArgs;
-pub use self::cluster_args::WorkerCommand;
-pub use self::cluster_args::WorkerDrainArgs;
-pub use self::cluster_args::WorkerListArgs;
-pub use self::cluster_args::WorkerRemoteArgs;
 pub use self::cluster_args::WorkerTransportArg;
-pub use self::cluster_args::WorkerUndrainArgs;
 pub(crate) use self::shorthand::bind_file_explore_views;
 pub(crate) use self::shorthand::file_source_sql;
 pub use self::shorthand::parse_cli_from;
 pub(crate) use self::shorthand::preview_row_limit;
 pub(crate) use self::shorthand::render_dir_inventory;
-pub use self::sql_args::CopyArgs;
-pub use self::sql_args::CopyFormat;
 pub use self::sql_args::ExploreTarget;
 pub use self::sql_args::InputFormatArg;
 pub use self::sql_args::SqlArgs;
@@ -130,12 +124,10 @@ Examples:
   cat events.jsonl | goose "SELECT * FROM _ WHERE latency_ms > 20"  # piped stdin as `_`
   goose "SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1"
   goose --perf --perf-out profile.html "CALL sample_query('tpch', 6)"
-  goose inspect data.parquet --sample 5                       # schema, stats & top values
-  goose copy raw.csv clean.parquet --compression zstd         # file/table/stdio copy & conversion
-  goose diff before.parquet after.parquet --key id            # schema, summary & row diff
   goose mcp -w Goosefile.toml                                 # MCP 2025-03-26 stdio server
   goose ui                                                    # local Web Console on 127.0.0.1
-  goose serve --http 127.0.0.1:8080                           # HTTP coordinator & Web Console"#
+  goose serve --http 127.0.0.1:8080                           # HTTP coordinator & Web Console
+  goose flock status -C http://127.0.0.1:8080                 # inspect remote distributed Flock"#
 )]
 pub struct Cli {
     /// Minimum log level on stderr: error, warn, info, debug, or trace (env: GOOSE_LOG_LEVEL)
@@ -152,12 +144,6 @@ pub struct Cli {
 pub enum Command {
     /// Serve GooseDB tools over Model Context Protocol stdio
     Mcp(crate::mcp::Options),
-    /// Inspect a local file, directory, stdin (`-`), or workspace relation
-    Inspect(crate::inspect::Inspect),
-    /// Compare schemas, summaries, and rows across two files, URIs, or relations
-    Diff(crate::diff::DiffArgs),
-    /// Copy or convert between files, remote URIs, tables, and stdio (`-`)
-    Copy(Box<CopyArgs>),
     /// Generate shell completion scripts for bash, zsh, fish, or powershell
     Completions(crate::completions::CompletionsArgs),
     /// Run SQL or open a local or remote SQL REPL
@@ -169,15 +155,14 @@ pub enum Command {
     /// Serve SQL over HTTP with an embedded console
     #[command(after_help = CONFIG_ORDER)]
     Serve(Box<ServeArgs>),
-    /// Join a coordinator as an elastic worker or manage registered workers
+    /// Join a coordinator as an elastic worker daemon
     #[command(after_help = CONFIG_ORDER)]
     Worker(Box<WorkerArgs>),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
-    /// Manage shared local Flocks (up, ls, status, down, profiles)
-    #[command(subcommand)]
-    Flock(FlockCommand),
-    /// Create, check, diff, or reload a Goosefile workspace
+    /// Operate a remote distributed Flock (status, workers, drain, undrain, reload)
+    Flock(FlockArgs),
+    /// Create or validate a local Goosefile workspace
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
 }
@@ -350,8 +335,7 @@ pub struct ObjectCacheArgs {
 pub struct ConnectionArgs {
     #[command(flatten)]
     pub files: ConfigFiles,
-    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
-    /// GOOSE_CONNECT)
+    /// Remote coordinator target: http(s)://URL or [connection.<name>] (env: GOOSE_CONNECT)
     #[arg(
         short = 'C',
         long,

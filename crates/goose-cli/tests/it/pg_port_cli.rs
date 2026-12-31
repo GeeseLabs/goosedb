@@ -23,7 +23,6 @@ use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::common::CliFixture;
 use crate::common::ServerGuard;
 
 /// Starts a session and returns the first message kind together with its code.
@@ -92,33 +91,4 @@ fn check_shutdown(connected: bool) {
     let status = server.0.wait().unwrap();
     assert!(status.success(), "connected={connected}, exit={status}");
     log.join().unwrap();
-}
-
-#[test]
-fn flock_up_reports_its_pg_address() {
-    let home = CliFixture::new();
-    let flock = |args: &[&str]| {
-        let output = crate::common::goose_bin()
-            .env("HOME", &home.0)
-            .env("GOOSE_FLOCK_DIR", home.0.join("flocks"))
-            .args(["flock"])
-            .args(args)
-            .args(["pg", "--format", "json"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
-    };
-    let up = flock(&["up", "--threads", "1", "--pg-port", "0"]);
-    let addr = up["pg_addr"].as_str().unwrap().to_owned();
-    // A Flock always authenticates its clients.
-    let (_session, kind, code) = greet(&addr);
-    let status = flock(&["status"]);
-    flock(&["down"]);
-    assert_eq!((kind, code), (b'R', 3));
-    assert_eq!(status["pg_addr"], addr.as_str());
 }
