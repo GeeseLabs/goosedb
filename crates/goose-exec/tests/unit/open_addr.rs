@@ -81,6 +81,9 @@ fn packed_collisions_wrap_and_resume_at_the_first_missing_key() {
         0
     );
     assert_eq!(ids, std::array::from_fn(|i| i as u32));
+    assert_eq!(table.keys.null_group, Some(1));
+    assert_eq!(table.keys.values[0], 0);
+    assert_eq!(&table.keys.values[2..table.num_groups()], &keys[2..]);
 }
 
 #[test]

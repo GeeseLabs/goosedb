@@ -69,6 +69,7 @@ use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::primitives::open_addr::EMPTY_SLOT;
 use crate::primitives::open_addr::GroupIndex;
+use crate::primitives::open_addr::GroupTable;
 use crate::primitives::open_addr::LoadFactor::SevenTenths;
 use crate::primitives::open_addr::probe_group;
 use crate::primitives::open_addr::probe_slot;
@@ -152,14 +153,7 @@ pub fn slot_hash(hash: u64) -> u64 {
         .rotate_right(32)
 }
 
-pub struct AggHashTable<K: GroupKeyStore> {
-    pub slots: GroupIndex,
-    pub(crate) hashes: Vec<u64>,
-    pub num_groups: usize,
-    pub(crate) rehash_count: u64,
-    pub keys: K,
-    pub accs: ColumnarAccs,
-}
+pub type AggHashTable<K> = GroupTable<K, ColumnarAccs>;
 
 impl<K: GroupKeyStore> AggHashTable<K> {
     pub fn approx_memory_bytes(&self) -> usize {
@@ -168,29 +162,14 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub fn approx_memory_bytes_dedup(&self, seen_slabs: &mut SharedSlabs) -> usize {
-        let slots_bytes = self.slots.bytes();
-        let hashes_bytes = self
-            .hashes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<u64>());
-        let keys_bytes = self.keys.allocated_key_bytes(seen_slabs);
-        let accs_bytes = self.accs.approx_memory_bytes();
-        slots_bytes
-            .saturating_add(hashes_bytes)
-            .saturating_add(keys_bytes)
-            .saturating_add(accs_bytes)
+        self.index_bytes()
+            .saturating_add(self.keys.allocated_key_bytes(seen_slabs))
+            .saturating_add(self.accs.approx_memory_bytes())
     }
 
     pub fn with_config(cfg: &K::Config, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         let cap = init_cap.max(16).next_power_of_two();
-        Self {
-            slots: GroupIndex::new(cap),
-            hashes: Vec::new(),
-            num_groups: 0,
-            rehash_count: 0,
-            keys: K::new_store(cfg),
-            accs: ColumnarAccs::new(specs),
-        }
+        Self::empty(cap, Vec::new(), K::new_store(cfg), ColumnarAccs::new(specs))
     }
 
     /// The value whose low bits select a group's home slot. Every probe and
@@ -274,9 +253,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     fn rehash_to(&mut self, new_cap: usize) {
-        self.rehash_count = self.rehash_count.saturating_add(1);
-        self.slots = GroupIndex::rebuild(new_cap, self.num_groups, self.keys.null_group(), |gid| {
-            let key = Self::slot_key(self.keys.hash_at(&self.hashes, gid));
+        self.rebuild_index(new_cap, self.keys.null_group(), |keys, hashes, gid| {
+            let key = Self::slot_key(keys.hash_at(hashes, gid));
             (key, Self::slot_bits(new_cap - 1, key).1)
         });
     }
