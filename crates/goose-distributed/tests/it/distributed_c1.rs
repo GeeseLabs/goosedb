@@ -1236,12 +1236,57 @@ fn in_process_pages_fit_below_the_full_result_and_cancel_with_carry() {
 
 #[test]
 fn tcp_root_payloads_obey_both_memory_limits() {
-    let worker = WorkerNode::start_with_storage(
+    use std::sync::OnceLock;
+    use std::sync::Weak;
+
+    use goose_distributed::protocol::WireMessage;
+    use goose_distributed::test_utils::WorkerNodeTestExt;
+    use goose_distributed::test_utils::cluster::worker::WorkerState;
+    use goose_ir::GlobalContext;
+    use goose_ir::runtime::SimClock;
+
+    let clock = Arc::new(SimClock::new(
+        goose_exec::pool::active_driver_host().monotonic_ns(),
+    ));
+    let host = GlobalContext::builder_from_host()
+        .monotonic_clock(clock.clone())
+        .build();
+    let state = Arc::new(OnceLock::<Weak<WorkerState>>::new());
+    let observed = state.clone();
+    let (send, replies) = std::sync::mpsc::channel();
+    let worker = WorkerNode::start_with_optional_observer_for_host(
+        host,
         "127.0.0.1:0",
         ExecutionConfig::default().with_num_drivers(1),
         goose_io::io_storage_provider(),
+        None,
+        Some(Box::new(move |job, _, _, _| {
+            let worker = observed.get().unwrap().upgrade().unwrap();
+            let clock = clock.clone();
+            let send = send.clone();
+            Box::new(move |reply| {
+                if let WireMessage::StageResult { batches_bytes, .. } = reply {
+                    // Between stage execution and the write, even an expired idle lease
+                    // must not retire a job that still owns an inline reply.
+                    clock.advance_by(3_600_000_000_000);
+                    worker.inbox.reap_idle();
+                    send.send((
+                        worker.memory.reserved_bytes(),
+                        batches_bytes.len(),
+                        worker.inbox.flag(job).is_ok(),
+                    ))
+                    .unwrap();
+                }
+            })
+        })),
     )
     .unwrap();
+    state.set(Arc::downgrade(worker.state())).unwrap();
+    let check_reply = || {
+        let (reserved, bytes, live) = replies.try_recv().unwrap();
+        assert!(bytes > 0 && reserved >= bytes);
+        assert!(live, "retired a job with {reserved} bytes still charged");
+    };
     let plan = PhysicalPlan::Values {
         schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
         rows: (0..4096).map(|i| vec![ScalarValue::Int64(i)]).collect(),
@@ -1266,11 +1311,16 @@ fn tcp_root_payloads_obey_both_memory_limits() {
             assert!(error.message.contains(label), "{error:?}");
             assert_eq!(worker.memory_reserved_bytes(), 0);
             assert_eq!(pools.try_recv().unwrap().reserved_bytes(), 0);
+            if local.is_some() {
+                check_reply();
+            }
         }
         cfg.memory_limit_bytes = None;
         cfg.remote_stage_memory_limit_bytes = None;
         let (rows, _) = coord.execute_plan(&plan, &cfg, &HashMap::new()).unwrap();
         assert_eq!(rows.iter().map(RowVector::active_rows).sum::<usize>(), 4096);
+        check_reply();
+        assert_eq!(worker.memory_reserved_bytes(), 0);
         assert_eq!(pools.try_recv().unwrap().reserved_bytes(), 0);
     }
 }

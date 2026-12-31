@@ -30,6 +30,8 @@ use crate::goose_db::catalog;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::fsst::FsstTable;
 #[cfg(feature = "test-utils")]
+use crate::goose_db::paged::OffsetsBlock;
+#[cfg(feature = "test-utils")]
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
 #[cfg(feature = "test-utils")]
@@ -52,17 +54,18 @@ use crate::goose_db::stripe::ColumnChunkMeta;
 #[cfg(feature = "test-utils")]
 use crate::pread::ColumnChunkSlice;
 
-/// Validates that a paged column's data and its optional dict/FSST/Zstd dict spans exactly tile
-/// one byte window that starts at `data_offset` and ends with the page index, and returns the
-/// window's length. Overlapping, out-of-window, or gapped spans are read separately instead.
+/// Validates that a paged column's in-stripe data and optional dict/FSST/Zstd dict/offsets spans
+/// exactly tile one contiguous byte window starting at `data_offset`, and returns the window's
+/// length. Overlapping, out-of-window, or gapped spans are read separately instead. (`page_index`
+/// lives in the file's trailing contiguous `PGI1` region right before the footer.)
 pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
     let span = |s: &BlockSpan| Some((s.offset, u64::from(s.compressed_len)));
     let mut spans = [
         Some((p.data_offset, p.data_len)),
-        span(&p.page_index),
         p.dict.as_ref().and_then(span),
         p.fsst.as_ref().and_then(span),
         p.zstd_dict.as_ref().and_then(span),
+        p.offsets.as_ref().and_then(span),
     ];
     spans.sort_unstable();
     let mut end = p.data_offset;
@@ -72,12 +75,11 @@ pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
         }
         end = offset.checked_add(len)?;
     }
-    let index_end = p
-        .page_index
-        .offset
-        .checked_add(u64::from(p.page_index.compressed_len))?;
     let contiguous_len = end.checked_sub(p.data_offset)?;
-    if end == index_end && contiguous_len == p.storage_bytes() {
+    let expected = p
+        .storage_bytes()
+        .checked_sub(u64::from(p.page_index.compressed_len))?;
+    if contiguous_len == expected {
         usize::try_from(contiguous_len).ok()
     } else {
         None
@@ -90,6 +92,7 @@ pub(crate) enum MetaSlotKind {
     Dict(BlockSpan),
     Fsst(BlockSpan),
     ZstdDict(BlockSpan),
+    Offsets(BlockSpan),
     WholeCol,
     PageDictMask(BlockSpan),
 }
@@ -125,10 +128,16 @@ pub(crate) fn verified_page_dict_mask(span: &BlockSpan, bytes: Bytes) -> Option<
     span.verify(&bytes).is_ok().then_some(bytes)
 }
 
-type CoalescedColSlices = (Bytes, Bytes, Option<Bytes>, Option<Bytes>, Option<Bytes>);
+#[derive(Debug)]
+pub struct CoalescedColSlices {
+    pub data: Bytes,
+    pub dict: Option<Bytes>,
+    pub fsst: Option<Bytes>,
+    pub zdict: Option<Bytes>,
+    pub offsets: Option<Bytes>,
+}
 
-/// Splits a coalesced `[data .. page_index]` byte slice into verified `(data, idx, dict, fsst,
-/// zdict)`.
+/// Splits a coalesced in-stripe column slice (`[data .. sidecars]`) into verified components.
 pub fn slice_coalesced_paged_col(
     p: &PagedColumnMeta,
     bytes: &Bytes,
@@ -159,11 +168,17 @@ pub fn slice_coalesced_paged_col(
         Ok(sub)
     };
     let data = bytes.slice(0..data_len);
-    let idx = slice_span(&p.page_index)?;
     let dict = p.dict.as_ref().map(slice_span).transpose()?;
     let fsst = p.fsst.as_ref().map(slice_span).transpose()?;
     let zdict = p.zstd_dict.as_ref().map(slice_span).transpose()?;
-    Ok((data, idx, dict, fsst, zdict))
+    let offsets = p.offsets.as_ref().map(slice_span).transpose()?;
+    Ok(CoalescedColSlices {
+        data,
+        dict,
+        fsst,
+        zdict,
+        offsets,
+    })
 }
 
 /// Estimates expected surviving rows in one stripe from resident catalog min/max/distinct stats
@@ -268,18 +283,28 @@ impl GooseTableSource {
             let mut raw_dict: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_fsst: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_zdict: Vec<Option<Bytes>> = vec![None; columns.len()];
+            let mut raw_offsets: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_data: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_masks: Vec<Option<Bytes>> = vec![None; columns.len()];
 
+            let opened = &self.files[0];
             for &i in &missing {
                 let p = &columns[i].paged;
+                if let Some(cached) = opened.file.cached_page_index_bytes(&p.page_index)? {
+                    raw_idx[i] = Some(cached);
+                } else {
+                    ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
+                    slots.push(MetaSlotSpec {
+                        col: i,
+                        kind: MetaSlotKind::PageIndex(p.page_index),
+                    });
+                }
                 if let Some(pre_slice) = prefetched.and_then(|m| m.get(&i)) {
-                    let (_data, idx, dict, fsst, zdict) =
-                        slice_coalesced_paged_col(p, pre_slice.data())?;
-                    raw_idx[i] = Some(idx);
-                    raw_dict[i] = dict;
-                    raw_fsst[i] = fsst;
-                    raw_zdict[i] = zdict.map(|b| Bytes::copy_from_slice(&b));
+                    let sliced = slice_coalesced_paged_col(p, pre_slice.data())?;
+                    raw_dict[i] = sliced.dict;
+                    raw_fsst[i] = sliced.fsst;
+                    raw_zdict[i] = sliced.zdict.map(|b| Bytes::copy_from_slice(&b));
+                    raw_offsets[i] = sliced.offsets;
                     self.scan_metrics
                         .bytes_read
                         .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
@@ -315,15 +340,16 @@ impl GooseTableSource {
                             kind: MetaSlotKind::ZstdDict(z),
                         });
                     }
-                    ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
-                    slots.push(MetaSlotSpec {
-                        col: i,
-                        kind: MetaSlotKind::PageIndex(p.page_index),
-                    });
+                    if let Some(o) = p.offsets {
+                        ranges.push((o.offset, o.compressed_len as usize));
+                        slots.push(MetaSlotSpec {
+                            col: i,
+                            kind: MetaSlotKind::Offsets(o),
+                        });
+                    }
                 }
             }
             if !ranges.is_empty() {
-                let opened = &self.files[0];
                 let (raw_bytes, read_bytes) = opened.reader.read_ranges_coalesced_with_gap(
                     &opened.location,
                     &ranges,
@@ -340,13 +366,12 @@ impl GooseTableSource {
                         }
                         MetaSlotKind::WholeCol => {
                             let p = &columns[col_i].paged;
-                            let (data, idx, dict, fsst, zdict) =
-                                slice_coalesced_paged_col(p, &bytes)?;
-                            raw_data[col_i] = Some(data);
-                            raw_idx[col_i] = Some(idx);
-                            raw_dict[col_i] = dict;
-                            raw_fsst[col_i] = fsst;
-                            raw_zdict[col_i] = zdict;
+                            let sliced = slice_coalesced_paged_col(p, &bytes)?;
+                            raw_data[col_i] = Some(sliced.data);
+                            raw_dict[col_i] = sliced.dict;
+                            raw_fsst[col_i] = sliced.fsst;
+                            raw_zdict[col_i] = sliced.zdict;
+                            raw_offsets[col_i] = sliced.offsets;
                         }
                         MetaSlotKind::PageIndex(span) => {
                             span.verify(&bytes)?;
@@ -364,6 +389,10 @@ impl GooseTableSource {
                             span.verify(&bytes)?;
                             raw_zdict[col_i] = Some(bytes);
                         }
+                        MetaSlotKind::Offsets(span) => {
+                            span.verify(&bytes)?;
+                            raw_offsets[col_i] = Some(bytes);
+                        }
                     }
                 }
             }
@@ -373,6 +402,11 @@ impl GooseTableSource {
                 let narrow_dec = p.is_narrow_decimal(&field.data_type);
                 let index =
                     PageIndex::decode(raw_idx[i].as_ref().unwrap(), p.page_count, p.data_len)?;
+                if index.split_offsets != p.offsets.is_some() {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose page index split-offsets flag disagrees with offsets block span"
+                    ));
+                }
                 let dict = match &raw_dict[i] {
                     Some(b) => Some(SharedDict::from_vector(decode_dict_vector(
                         b,
@@ -385,11 +419,20 @@ impl GooseTableSource {
                     Some(b) => Some(Arc::new(FsstTable::deserialize(b)?)),
                     None => None,
                 };
+                let offsets = match raw_offsets[i].take() {
+                    Some(b) => Some(Arc::new(OffsetsBlock::decode(
+                        b,
+                        p.page_count,
+                        field.data_type == goose_ir::DataType::Utf8,
+                    )?)),
+                    None => None,
+                };
                 guard[i] = Some(Arc::new(SharedColMeta {
                     index,
                     dict,
                     fsst,
                     raw_zdict: raw_zdict[i].take(),
+                    offsets,
                     physical_type: p.physical_type,
                     narrow_decimal_i64: narrow_dec,
                     prefetched_data: raw_data[i].take(),

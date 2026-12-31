@@ -31,6 +31,7 @@ use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::FastPath;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::inputs::AggregateInputs;
 use crate::engine::grouping::partial::DriverPartialAgg;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::pipeline::CrossJoinFanout;
@@ -133,6 +134,7 @@ pub enum StreamStep {
         op: ProjectOp,
         name: String,
     },
+    AggregateInputs(Box<AggregateInputs>),
     FusedFilterProject(Box<crate::primitives::fused_filter_project::FusedFilterProjectOp>),
 
     Expand(ExpandOp),
@@ -190,6 +192,7 @@ impl StreamStep {
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
+            Self::AggregateInputs(op) => ("AggregateInputs", &op.metrics),
             Self::FusedFilterProject(op) => ("FusedFilterProject", op.metrics()),
 
             Self::Expand(op) => ("Expand", &op.metrics),
@@ -603,6 +606,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             StreamStep::Project { op, .. } => {
                 batch = op.process(batch)?;
             }
+            StreamStep::AggregateInputs(op) => batch = op.process(batch)?,
             StreamStep::FusedFilterProject(op) => match op.process(batch)? {
                 Some(b) => batch = b,
                 None => return Ok(()),
@@ -1038,6 +1042,13 @@ pub(crate) fn step_profile_node(
             kind: Kind::Project,
             rf_meta: Default::default(),
             operator: name.clone(),
+            metrics: op.metrics.snapshot(),
+            children: vec![child],
+        },
+        StreamStep::AggregateInputs(op) => ExecutionProfileNode {
+            kind: Kind::Project,
+            rf_meta: Default::default(),
+            operator: "AggregateInputs".into(),
             metrics: op.metrics.snapshot(),
             children: vec![child],
         },

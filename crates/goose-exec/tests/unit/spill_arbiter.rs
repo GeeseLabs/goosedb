@@ -213,6 +213,9 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
     use goose_vector::Vector;
     use parking_lot::Mutex;
 
+    // Enough groups for the slot array alone to exceed a partial chunk's scratch.
+    const GROUPS: usize = 8192;
+
     #[derive(Clone)]
     enum Fault {
         DiskFull {
@@ -231,11 +234,15 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
                 _ => 0,
             }
         }
-        fn write_batch(&mut self, _batch: &RowVector) -> exn::Result<u64, IoError> {
+        fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
             match self {
                 Self::DiskFull { pool, table_bytes } => {
-                    // Forced eviction writes with only the source table charged.
-                    assert_eq!(pool.reserved_bytes(), *table_bytes);
+                    // At this power of two the key and hash arrays are equal in
+                    // size, and two u32 slots per group match each u64 count.
+                    // Half the table stays charged alongside the emitted slice.
+                    let live = pool.reserved_bytes();
+                    assert!(live >= *table_bytes / 2 + batch.approx_memory_bytes());
+                    assert!(live + GROUPS * size_of::<u64>() < *table_bytes);
                     exn::bail!(IoError::internal("disk full during fused agg eviction"))
                 }
                 Self::CancelOnWrite(cancelled) => cancelled.store(true, Ordering::SeqCst),
@@ -291,7 +298,7 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
     // Measure the same table after normal ingestion releases its register file.
     let mut probe = agg.fused_sink(&schema, Arc::clone(&pool)).unwrap();
     let minimum = pool.reserved_bytes();
-    probe.ingest(make_batch(0, 128), None).unwrap();
+    probe.ingest(make_batch(0, GROUPS), None).unwrap();
     let outcome = probe.finish().unwrap();
     let table_bytes = pool.reserved_bytes();
     assert!(table_bytes > 0);
@@ -323,6 +330,7 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
         } else {
             Arc::new(fault.clone())
         };
+        let agg = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
         let spill = Arc::new(AggSpillCoordinator::new(
             Arc::clone(&agg),
             runtime,
@@ -340,7 +348,7 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
         };
         let error = match fault {
             Fault::DiskFull { .. } => {
-                sink.ingest(make_batch(0, 128), None).unwrap();
+                sink.ingest(make_batch(0, GROUPS), None).unwrap();
                 let err = evict();
                 assert!(
                     err.to_string()

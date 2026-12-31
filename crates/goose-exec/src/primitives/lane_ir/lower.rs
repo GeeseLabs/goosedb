@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
-#[cfg(feature = "test-utils")]
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -29,6 +28,7 @@ use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
 use crate::expr_compile::prepare::BoundSlot;
+use crate::expr_compile::prepare::simple_predicate;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyKind;
@@ -62,6 +62,22 @@ impl<'a> LaneRegion<'a> {
         Self {
             block,
             values: vec![None; block.nodes.len()],
+        }
+    }
+
+    // The binder puts a fallible RHS in its own block. Infallible operands
+    // share the current block, including any dominating values.
+    fn binary(&self, id: usize) -> Option<(BinaryOp, usize, usize, Option<&'a DagBlock>)> {
+        let node = self.block.nodes.get(id)?;
+        match (node.op.as_ref(), node.inputs.as_slice()) {
+            (Op::Binary(entry), &[left, right]) => Some((entry.op, left, right, None)),
+            (Op::Guard(entry, rhs), &[left]) => {
+                let [right] = rhs.outputs[..] else {
+                    return None;
+                };
+                Some((entry.op, left, right, Some(rhs)))
+            }
+            _ => None,
         }
     }
 }
@@ -236,26 +252,15 @@ impl LaneLowerer {
     // projected AND uses the broader NotFalse mask to preserve three-valued logic.
     #[stacksafe::stacksafe]
     fn lower_conjuncts(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<()> {
-        let node = region.block.nodes.get(id)?;
-        match (node.op.as_ref(), node.inputs.as_slice()) {
-            (Op::Binary(entry), &[left, right]) if entry.op == BinaryOp::And => {
-                self.lower_conjuncts(region, left)?;
-                return self.lower_conjuncts(region, right);
-            }
-            (Op::Guard(entry, rhs), &[left]) if entry.op == BinaryOp::And => {
-                self.lower_conjuncts(region, left)?;
-                let [right] = rhs.outputs[..] else {
-                    return None;
-                };
-                return self.lower_conjuncts(&mut LaneRegion::new(rhs), right);
-            }
-            _ => {}
+        if let Some((BinaryOp::And, left, right, guard)) = region.binary(id) {
+            self.lower_conjuncts(region, left)?;
+            return match guard {
+                Some(rhs) => self.lower_conjuncts(&mut LaneRegion::new(rhs), right),
+                None => self.lower_conjuncts(region, right),
+            };
         }
-        let val = self.lower_node(region, id)?;
-        if val.lane_ty != LaneType::Bool {
-            return None;
-        }
-        self.emit(LaneInst::EmitMask { src: val.reg });
+        let src = self.lower_bool(region, id)?;
+        self.emit(LaneInst::EmitMask { src });
         Some(())
     }
 
@@ -442,24 +447,84 @@ impl LaneLowerer {
         })
     }
 
-    /// Lower `x FILTER (WHERE p)` as `CASE WHEN p THEN x END`. Only direct
-    /// columns can be read eagerly here. A fallible argument needs a guard.
-    pub(in crate::primitives) fn lower_filtered_column(
+    /// A FILTER can suppress errors in its argument. Reuse a dominating value,
+    /// but never publish an expression evaluated on a subset to a sibling.
+    pub(in crate::primitives) fn lower_filtered_argument(
         &mut self,
         region: &mut LaneRegion<'_>,
-        arg: usize,
+        arg: Option<usize>,
         predicate: usize,
+        filter: &Expr,
     ) -> Option<Reg> {
-        for (id, ty) in [(arg, DataType::Int64), (predicate, DataType::Boolean)] {
+        let cond = self.lower_filter_truth(region, predicate, Some(filter))?;
+        let cond = (cond.lane_ty == LaneType::Bool).then_some(cond.reg)?;
+        let (reg, ty) = if let Some(id) = arg {
             let node = region.block.nodes.get(id)?;
-            if !matches!(node.op.as_ref(), Op::Column(_)) || node.output_type != ty {
+            if node.output_type != DataType::Int64 {
                 return None;
             }
+            let value = if node.infallible || region.values[id].is_some() {
+                self.lower_node(region, id)?
+            } else {
+                self.push_mask(cond, MaskPushMode::TrueOnly)?;
+                let value = self.lower_node(&mut LaneRegion::new(region.block), id)?;
+                self.pop_mask();
+                value
+            };
+            (value.reg, value.lane_ty)
+        } else {
+            // COUNT(*) FILTER needs a valid value only on true rows.
+            (cond, LaneType::Bool)
+        };
+        self.emit_select(cond, reg, None, ty)
+    }
+
+    /// Match predicate_mask: only the leftmost conjunct sees the original
+    /// selection. On a narrowed mask, FILTER propagates through both AND and
+    /// OR, but scalar operands (including NOT) still need three-valued logic.
+    #[stacksafe::stacksafe]
+    fn lower_filter_truth(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        id: usize,
+        original: Option<&Expr>,
+    ) -> Option<LoweredVal> {
+        if region.block.nodes.get(id)?.infallible || region.values[id].is_some() {
+            return self.lower_node(region, id);
         }
-        let cond = self.lower_node(region, predicate)?.reg;
-        let value = self.lower_node(region, arg)?;
-        let null = self.emit_null(value.lane_ty)?;
-        self.emit_select(cond, value.reg, null, value.lane_ty)
+        let Some((op, left, right, guard)) = region.binary(id) else {
+            return self.lower_node(region, id);
+        };
+        let (mode, left_expr) = match (op, original) {
+            (
+                BinaryOp::And,
+                Some(Expr::BinaryExpr {
+                    left,
+                    op: BinaryOp::And,
+                    ..
+                }),
+            ) => (MaskPushMode::TrueOnly, Some(left.as_ref())),
+            (BinaryOp::And, None) => (MaskPushMode::TrueOnly, None),
+            (BinaryOp::Or, _) if original.is_none_or(simple_predicate) => {
+                (MaskPushMode::NotTrue, None)
+            }
+            _ => return self.lower_node(region, id),
+        };
+        let lhs = self.lower_filter_truth(region, left, left_expr)?;
+        let rhs = if let Some(block) = guard {
+            self.push_mask(lhs.reg, mode)?;
+            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right, None)?;
+            self.pop_mask();
+            rhs
+        } else {
+            self.lower_node(region, right)?
+        };
+        self.lower_binary(lhs, op, rhs, &DataType::Boolean)
+    }
+
+    fn lower_bool(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
+        let val = self.lower_node(region, id)?;
+        (val.lane_ty == LaneType::Bool).then_some(val.reg)
     }
 
     fn emit_null(&mut self, ty: LaneType) -> Option<Reg> {
@@ -472,7 +537,7 @@ impl LaneLowerer {
         &mut self,
         cond: Reg,
         then_val: Reg,
-        else_val: Reg,
+        else_val: Option<Reg>,
         ty: LaneType,
     ) -> Option<Reg> {
         let dst = self.alloc_reg(ty)?;
@@ -656,28 +721,24 @@ impl LaneLowerer {
                     self.push_mask(cond.reg, MaskPushMode::NotTrue)?;
                     pushed_not_true += 1;
                 }
-                let mut acc = match else_expr {
+                let mut result = match else_expr {
                     Some(e) => {
                         let ev = self.lower_single(e)?;
-                        self.coerce_val(&ev, out_dt)?
+                        Some(self.coerce_val(&ev, out_dt)?.reg)
                     }
-                    None => LoweredVal {
-                        reg: self.emit_null(target_lane)?,
-                        lane_ty: target_lane,
-                        data_type: out_dt.clone(),
-                    },
+                    None => None,
                 };
                 for _ in 0..pushed_not_true {
                     self.pop_mask();
                 }
-                for (cond_reg, then_reg) in branches.into_iter().rev() {
-                    acc = LoweredVal {
-                        reg: self.emit_select(cond_reg, then_reg, acc.reg, target_lane)?,
-                        lane_ty: target_lane,
-                        data_type: out_dt.clone(),
-                    };
+                for (cond, then_val) in branches.into_iter().rev() {
+                    result = Some(self.emit_select(cond, then_val, result, target_lane)?);
                 }
-                acc
+                LoweredVal {
+                    reg: result?,
+                    lane_ty: target_lane,
+                    data_type: out_dt.clone(),
+                }
             }
             _ => return None,
         };

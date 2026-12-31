@@ -79,11 +79,11 @@ impl WorkerTunnelDispatcher {
                         rx,
                     ))
                 });
-                let (reply, _charge) = crate::cluster::worker::dispatch::stage_reply(
+                let response = crate::cluster::worker::dispatch::stage_reply(
                     msg, &st_stage, &sh_stage, channel,
                 );
                 streams_stage.lock().remove(&call_id);
-                let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &response.0.encode());
                 let _ = (tx_stage)(frame);
             },
         );

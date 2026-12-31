@@ -403,7 +403,7 @@ pub fn start_listener_with_auth(
         auth,
         None,
         None,
-        move |msg, _| (respond(msg), None),
+        move |msg, _| (respond(msg), ()),
     )
 }
 
@@ -423,25 +423,19 @@ pub fn start_stage_listener(
         auth,
         scopes,
         None,
-        move |msg, socket| (respond(msg, socket), None),
+        move |msg, socket| (respond(msg, socket), ()),
     )
     .map(|listener| listener.thread)
 }
 
-pub(crate) fn start_stage_listener_with_data(
+pub(crate) fn start_stage_listener_with_data<Guard: 'static>(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     credit_server: bool,
     auth: Option<RpcAuthToken>,
     scopes: Option<TransferScopes>,
     data_server: Option<Arc<data_server::DataFetchServer>>,
-    respond: impl Fn(
-        WireMessage,
-        Option<TcpStream>,
-    ) -> (WireMessage, Option<goose_exec::MemoryReservation>)
-    + Send
-    + Sync
-    + 'static,
+    respond: impl Fn(WireMessage, Option<TcpStream>) -> (WireMessage, Guard) + Send + Sync + 'static,
 ) -> io::Result<ListenerThread> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
@@ -498,13 +492,12 @@ pub(crate) fn start_stage_listener_with_data(
                             _ => None,
                         };
                         let streaming = output.is_some();
-                        let (reply, _charge) = stage_respond(msg, output);
+                        let response = stage_respond(msg, output);
                         let reusable =
-                            !streaming || matches!(&reply, WireMessage::StageResult { .. });
-                        if timeouts.write_frame(&mut stream, &reply).is_ok()
-                            && reusable
-                            && !sh.load(Ordering::Acquire)
-                        {
+                            !streaming || matches!(&response.0, WireMessage::StageResult { .. });
+                        let sent = timeouts.write_frame(&mut stream, &response.0).is_ok();
+                        drop(response);
+                        if sent && reusable && !sh.load(Ordering::Acquire) {
                             return_idle_conn(&idle, stream, timeouts);
                         }
                     },

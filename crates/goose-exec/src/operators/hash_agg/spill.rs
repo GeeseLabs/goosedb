@@ -808,6 +808,18 @@ pub struct DistinctAggregation<'a> {
     pub parent_cancelled: Option<&'a AtomicBool>,
 }
 impl DistinctAggregation<'_> {
+    fn replay(
+        &self,
+        input: &BatchStream,
+        visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        input.visit_batches_checking(
+            self.resources.pool.as_ref(),
+            &|| check_cancelled(self.cancelled, self.parent_cancelled),
+            visit,
+        )
+    }
+
     pub fn evaluate(
         &self,
         input: BatchStream,
@@ -891,8 +903,7 @@ impl DistinctAggregation<'_> {
         });
         let mut state = self.exec.new_spill_partition_state();
         let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
-        let attempt = input.visit_batches(self.resources.pool.as_ref(), |batch| {
-            check_cancelled(self.cancelled, self.parent_cancelled)?;
+        let attempt = self.replay(&input, |batch| {
             self.exec.ingest_batch_impl(
                 &mut state,
                 &batch,
@@ -1034,7 +1045,7 @@ impl DistinctAggregation<'_> {
             let mut accs = crate::operators::hash_agg::ColumnarAccs::new(specs);
             accs.push_group();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggReplay");
-            if original.distinct {
+            let distinct = if original.distinct {
                 // Deduplicate the argument tuple (value, extra argument, ORDER BY keys),
                 // then replay it through the ordinary accumulator.
                 if original.arg_expr.is_none() {
@@ -1069,8 +1080,7 @@ impl DistinctAggregation<'_> {
                     .collect();
                 let mut schema = None;
                 let mut values = self.resources.collector(1);
-                raw.visit_batches(self.resources.pool.as_ref(), |b| {
-                    check_cancelled(self.cancelled, self.parent_cancelled)?;
+                self.replay(raw, |b| {
                     let b = select_input(b, original)?;
                     if b.num_rows == 0 {
                         return Ok(());
@@ -1140,40 +1150,24 @@ impl DistinctAggregation<'_> {
                 // below compare borrowed keys row by row.
                 accs = crate::operators::hash_agg::ColumnarAccs::new(Arc::new(vec![spec]));
                 accs.push_group();
-                dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(
-                    self.resources.pool.as_ref(),
-                    |b| {
-                        check_cancelled(self.cancelled, self.parent_cancelled)?;
-                        let b = b.compact();
-                        let args =
-                            crate::operators::hash_agg::filtered::arguments(&accs.specs, &b)?;
-                        crate::operators::hash_agg::filtered::update_with(
-                            &mut accs,
-                            b.num_rows,
-                            None,
-                            &[],
-                            &args,
-                            false,
-                        );
-                        charge.try_resize(accs.approx_memory_bytes())
-                    },
-                )?;
+                Some(dedup.evaluate(values.finish()?, empty, 0)?)
             } else {
-                raw.visit_batches(self.resources.pool.as_ref(), |b| {
-                    check_cancelled(self.cancelled, self.parent_cancelled)?;
-                    let b = b.compact();
-                    let args = crate::operators::hash_agg::filtered::arguments(&accs.specs, &b)?;
-                    crate::operators::hash_agg::filtered::update_with(
-                        &mut accs,
-                        b.num_rows,
-                        None,
-                        &[],
-                        &args,
-                        false,
-                    );
-                    charge.try_resize(accs.approx_memory_bytes())
-                })?;
-            }
+                None
+            };
+            self.replay(distinct.as_ref().unwrap_or(raw), |b| {
+                let b = b.compact();
+                let args = crate::operators::hash_agg::filtered::arguments(&accs.specs, &b)?;
+                crate::operators::hash_agg::filtered::update_with(
+                    &mut accs,
+                    b.num_rows,
+                    None,
+                    &[],
+                    &args,
+                    false,
+                );
+                charge.try_resize(accs.approx_memory_bytes())
+            })?;
+            drop(distinct);
             columns.extend(accs.cols[0].emit_slice(0, 1, &accs.specs[0], HashAggMode::Single)?);
         }
         RowVector::new(self.exec.output_schema.clone(), columns).map_err(ExecError::from_vector)
@@ -1214,8 +1208,7 @@ impl DistinctAggregation<'_> {
         let prepared_arg =
             crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref());
         let mut count = 0;
-        raw.visit_batches(self.resources.pool.as_ref(), |batch| {
-            check_cancelled(self.cancelled, self.parent_cancelled)?;
+        self.replay(raw, |batch| {
             let batch = select_input(batch, spec)?;
             let values = prepared_arg.eval(arg, &batch, batch.selection.as_ref())?;
             let indices = (0..values.len())
@@ -1261,8 +1254,7 @@ impl DistinctAggregation<'_> {
         let mut run = 0;
         let mut longest = 0;
         let rank = q.map(|q| crate::operators::hash_agg::ordered::discrete_index(count, q));
-        sorted.visit_batches(self.resources.pool.as_ref(), |batch| {
-            check_cancelled(self.cancelled, self.parent_cancelled)?;
+        self.replay(&sorted, |batch| {
             let values = batch.column(0);
             if let Some(rank) = rank {
                 if (offset..offset + batch.num_rows).contains(&rank) {
@@ -1313,8 +1305,7 @@ impl DistinctAggregation<'_> {
             crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref());
         for shift in (0..=56).rev().step_by(8) {
             counts.iter_mut().for_each(|b| b.fill(0));
-            raw.visit_batches(self.resources.pool.as_ref(), |batch| {
-                check_cancelled(self.cancelled, self.parent_cancelled)?;
+            self.replay(raw, |batch| {
                 let batch = select_input(batch, spec)?;
                 if batch.num_rows == 0 {
                     return Ok(());

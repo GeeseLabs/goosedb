@@ -227,12 +227,20 @@ pub fn zero(v: &ScalarValue) -> bool {
 
 impl AggSpec {
     pub(crate) fn conditional(&self) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
-        if self.distinct
-            || !matches!(
-                self.func,
-                AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-            )
-        {
+        if self.distinct || self.filter_expr.is_some() {
+            return None;
+        }
+        Self::conditional_arg(self.func, self.arg_expr.as_ref()?)
+    }
+
+    pub(crate) fn conditional_arg(
+        func: AggFunc,
+        expr: &Expr,
+    ) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
+        if !matches!(
+            func,
+            AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+        ) {
             return None;
         }
         let Expr::Case {
@@ -240,7 +248,7 @@ impl AggSpec {
             when_then,
             else_expr,
             ..
-        } = self.arg_expr.as_ref()?
+        } = expr
         else {
             return None;
         };
@@ -249,7 +257,7 @@ impl AggSpec {
         };
         let other = match else_expr.as_deref() {
             None | Some(Expr::Literal(ScalarValue::Null(_))) => None,
-            Some(Expr::Literal(v)) if self.func == AggFunc::Sum && zero(v) => Some(v),
+            Some(Expr::Literal(v)) if func == AggFunc::Sum && zero(v) => Some(v),
             _ => return None,
         };
         Some((pred, val, other))
@@ -577,6 +585,23 @@ fn predicate_mask<'a>(
     Ok(mask)
 }
 
+/// Raw spill stores one truth bitmap per filter. Use the same conjunction
+/// and active-row rules as ordinary aggregation before persisting the input.
+pub(crate) fn replay_selection(
+    expr: &Expr,
+    batch: &RowVector,
+    compiled: Option<&CompiledPredicate>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let mut ctx = PredicateEvalCtx {
+        batch,
+        masks: &mut Vec::new(),
+        cache: &mut Vec::new(),
+        specs: &[],
+        earlier: &[],
+    };
+    predicate_mask(expr, batch.selection.as_ref(), &mut ctx, compiled)
+}
+
 fn eval_cached_arg<'a>(
     e: &'a Expr,
     batch: &RowVector,
@@ -642,11 +667,15 @@ pub struct PreparedArguments {
 }
 
 impl PreparedArguments {
+    pub(crate) fn applies_to(&self, specs: &Arc<Vec<AggSpec>>) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(specs)
+    }
+
     pub fn fused_decimal_plan(
         &self,
         specs: &Arc<Vec<AggSpec>>,
     ) -> Option<&crate::operators::hash_agg::fused_decimal::FusedDecimalPlan> {
-        (self.source.as_ptr() == Arc::as_ptr(specs))
+        self.applies_to(specs)
             .then_some(self.fused_decimal.as_ref())
             .flatten()
     }
@@ -841,7 +870,7 @@ pub fn arguments_for_execution(
 ) -> exn::Result<Vec<Argument>, ExecError> {
     // Rebinding for external aggregation replaces the argument list. Arc::make_mut
     // dissociates this weak reference even when there is only one strong owner.
-    let prepared = prepared.filter(|p| p.source.as_ptr() == Arc::as_ptr(specs));
+    let prepared = prepared.filter(|p| p.applies_to(specs));
     arguments_with_programs(specs, batch, prepared, allow_narrow_decimal)
 }
 

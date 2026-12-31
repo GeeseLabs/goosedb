@@ -74,6 +74,8 @@ use crate::paged::index::PageEntry;
 use crate::paged::index::SubBlockEntry;
 use crate::paged::int_like::IntLikeFill;
 use crate::paged::int_like::IntLikeKind;
+use crate::paged::offsets::DecodedPageOffsets;
+use crate::paged::offsets::predicates_supported_by_offsets;
 use crate::paged::pfor::decode_pfor_selected;
 use crate::paged::pfor::decode_pfor_to_vector;
 use crate::paged::pfor::eval_pfor_predicates;
@@ -282,6 +284,7 @@ pub struct ColumnDecodeContext<'a> {
     pub emit_narrow_i64: bool,
     pub dict: Option<&'a SharedDict>,
     pub fsst: Option<&'a FsstTable>,
+    pub page_offsets: Option<&'a DecodedPageOffsets>,
 }
 
 impl ColumnDecodeContext<'_> {
@@ -306,6 +309,7 @@ pub fn decode_sub_block_raw(
     compressed: &[u8],
     sb: &SubBlockEntry,
     field: &Field,
+    page_offsets: Option<(&DecodedPageOffsets, usize)>,
     decomp: &mut PageDecompressor,
     decomp_ctx: &mut StripeDecomp,
     scratch: &mut PageDecodeScratch,
@@ -329,7 +333,11 @@ pub fn decode_sub_block_raw(
         sb.codec,
         decomp_ctx,
     )?;
-    decode_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
+    if let Some((po, row_start)) = page_offsets {
+        po.decode_sub_block_payload_owned(raw, row_start, sb.num_rows as usize)
+    } else {
+        decode_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
+    }
 }
 
 /// Decodes a whole `PageEncoding::SubBlocks` page from its stored (compressed) bytes. Each
@@ -339,12 +347,14 @@ pub fn decode_sub_blocks(
     raw: &[u8],
     entry: &PageEntry,
     field: &Field,
+    page_offsets: Option<&DecodedPageOffsets>,
     decomp: &mut PageDecompressor,
     decomp_ctx: &mut StripeDecomp,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
     let sub_blocks = entry.sub_blocks();
     let mut parts = Vec::with_capacity(sub_blocks.len());
+    let mut row_start = 0usize;
     for sb in sub_blocks {
         let start = sb.rel_offset as usize;
         let end = start
@@ -355,10 +365,12 @@ pub fn decode_sub_blocks(
             &raw[start..end],
             sb,
             field,
+            page_offsets.map(|po| (po, row_start)),
             decomp,
             decomp_ctx,
             scratch,
         )?);
+        row_start = row_start.saturating_add(sb.num_rows as usize);
     }
     if parts.len() == 1 {
         Ok(parts.pop().unwrap())
@@ -879,6 +891,44 @@ fn decode_page_inner(
     }
     let num_rows = entry.num_rows as usize;
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    if let Some(page_offsets) = ctx.page_offsets {
+        match encoding {
+            PageEncoding::Plain
+                if matches!(ctx.field.data_type, DataType::Utf8 | DataType::Binary) =>
+            {
+                return page_offsets.decode_plain_payload(raw, active_rows);
+            }
+            PageEncoding::Fsst => {
+                if ctx.field.data_type != DataType::Utf8 {
+                    exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
+                }
+                if page_offsets.all_null {
+                    return Ok(Vector::new_null(DataType::Utf8, out_rows));
+                }
+                let tbl = ctx
+                    .fsst
+                    .ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
+                let nulls = match active_rows {
+                    None => page_offsets.nulls.clone(),
+                    Some(rows) => page_offsets.selected_nulls(rows),
+                };
+                return match active_rows {
+                    None => {
+                        decode_utf8_fsst_to_vector(raw, num_rows, nulls, tbl, &mut scratch.tmp_u64)
+                    }
+                    Some(rows) => decode_utf8_fsst_selected_to_vector(
+                        raw,
+                        num_rows,
+                        nulls,
+                        rows,
+                        tbl,
+                        &mut scratch.tmp_u64,
+                    ),
+                };
+            }
+            _ => {}
+        }
+    }
     let (nulls, body_start, all_null) = match active_rows {
         None => decode_null_header(raw, num_rows)?,
         Some(rows) => decode_null_header_selected(raw, num_rows, rows)?,
@@ -1112,14 +1162,32 @@ pub fn eval_page_predicates(
         need_output_vector,
     } = eval;
 
+    // Fast path 0: Offsets-only predicates (IS [NOT] NULL, = '', <> '', etc.) on split-stream
+    // pages evaluate directly against `DecodedPageOffsets` without scanning payload bytes.
+    if let Some(page_offsets) = ctx.page_offsets
+        && predicates_supported_by_offsets(preds, &ctx.field.data_type)
+        && let Some(sel) = page_offsets.eval_predicates(preds, &ctx.field.data_type, initial_active)
+    {
+        let vec = if need_output_vector && sel.active_count() > 0 {
+            Some(decode_page(raw, entry, ctx, scratch)?)
+        } else {
+            None
+        };
+        return Ok((sel, vec));
+    }
+
     // Fast path 1: FSST encoded-domain Eq, prefix LIKE, and zero-StringView slab LIKE/NOT LIKE.
     if encoding == PageEncoding::Fsst
         && ctx.field.data_type == DataType::Utf8
         && let Some(tbl) = ctx.fsst
     {
-        let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+        let (nulls, body, all_null) = if let Some(po) = ctx.page_offsets {
+            (po.nulls.clone(), raw, po.all_null)
+        } else {
+            let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+            (nulls, &raw[body_start..], all_null)
+        };
         if !all_null {
-            let body = &raw[body_start..];
             let mut cur_sel: Option<SelectivityVector> = initial_active.cloned();
             let mut residual: Vec<&EarlyPredicate> = Vec::new();
             for pred in preds {

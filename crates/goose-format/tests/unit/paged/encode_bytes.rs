@@ -114,16 +114,39 @@ mod tests {
             let field = Field::new("s", self.data_type.clone(), false);
             let dict = self.dict().map(SharedDict::from_vector);
             let fsst = self.fsst();
+            let offsets = self.result.meta.offsets.as_ref().map(|span| {
+                let raw = bytes::Bytes::copy_from_slice(self.span(span));
+                goose_format::paged::OffsetsBlock::decode(
+                    raw,
+                    self.result.meta.page_count,
+                    self.data_type == DataType::Utf8,
+                )
+                .unwrap()
+            });
+            let mut decomp = PageDecompressor::new(None).unwrap();
+            let mut dctx = StripeDecomp::new();
             let mut scratch = PageDecodeScratch::new();
-            let ctx = ColumnDecodeContext {
-                field: &field,
-                physical_type: goose_format::schema::PhysicalType::Binary,
-                emit_narrow_i64: false,
-                dict: dict.as_ref(),
-                fsst: fsst.as_ref(),
-            };
             let mut rows = Vec::new();
-            for (entry, raw) in self.raw_pages() {
+            for (page_idx, (entry, raw)) in self.raw_pages().into_iter().enumerate() {
+                let page_offsets = offsets.as_ref().map(|ob| {
+                    ob.decode_page(
+                        page_idx,
+                        entry.num_rows as usize,
+                        entry.null_count,
+                        &mut decomp,
+                        &mut dctx,
+                        &mut scratch.tmp_u64,
+                    )
+                    .unwrap()
+                });
+                let ctx = ColumnDecodeContext {
+                    field: &field,
+                    physical_type: goose_format::schema::PhysicalType::Binary,
+                    emit_narrow_i64: false,
+                    dict: dict.as_ref(),
+                    fsst: fsst.as_ref(),
+                    page_offsets: page_offsets.as_ref(),
+                };
                 let page = decode_page(&raw, &entry, ctx, &mut scratch).unwrap();
                 rows.extend((0..page.len()).map(|r| match page.get_scalar(r) {
                     ScalarValue::Utf8(s) => s.into_bytes(),
@@ -467,15 +490,15 @@ mod tests {
                 target.as_str(),
             ),
         ];
+        let offsets = written.result.meta.offsets.as_ref().map(|span| {
+            let raw = bytes::Bytes::copy_from_slice(written.span(span));
+            goose_format::paged::OffsetsBlock::decode(raw, written.result.meta.page_count, true)
+                .unwrap()
+        });
+        let mut off_decomp = PageDecompressor::new(None).unwrap();
+        let mut off_dctx = StripeDecomp::new();
         for (pred, needle) in &preds {
             let mut matched = Vec::new();
-            let decode_ctx = ColumnDecodeContext {
-                field: &field,
-                physical_type: goose_format::schema::PhysicalType::Binary,
-                emit_narrow_i64: false,
-                dict: None,
-                fsst: Some(&tbl),
-            };
             let page_preds = PagePredicates {
                 preds: std::slice::from_ref(pred),
                 dict_match_mask: None,
@@ -483,6 +506,25 @@ mod tests {
                 need_output_vector: false,
             };
             for (page, (entry, raw)) in written.raw_pages().into_iter().enumerate() {
+                let page_offsets = offsets.as_ref().map(|ob| {
+                    ob.decode_page(
+                        page,
+                        entry.num_rows as usize,
+                        entry.null_count,
+                        &mut off_decomp,
+                        &mut off_dctx,
+                        &mut scratch.tmp_u64,
+                    )
+                    .unwrap()
+                });
+                let decode_ctx = ColumnDecodeContext {
+                    field: &field,
+                    physical_type: goose_format::schema::PhysicalType::Binary,
+                    emit_narrow_i64: false,
+                    dict: None,
+                    fsst: Some(&tbl),
+                    page_offsets: page_offsets.as_ref(),
+                };
                 let (sel, _) =
                     eval_page_predicates(&raw, &entry, decode_ctx, page_preds, &mut scratch)
                         .unwrap();

@@ -55,8 +55,8 @@ Single-file `.goose` targets reject `PARTITION_BY`.
 
 | `ENCODING` | Compatible SQL Column Types |
 | --- | --- |
-| `auto`, `plain`, `frame` | All SQL types |
-| `dictionary` | All non-`Null` types (`<= 65,536` distinct values per stripe) |
+| `auto`, `plain` | All SQL types |
+| `dictionary` | All non-`Null`, non-`Variant` types (`<= 65,536` distinct values per stripe) |
 | `for` | Signed/unsigned integers, `Date32`, `TimestampMicros`, `Decimal(1..=18, s)` |
 | `delta`, `rle` | Signed/unsigned integers except `UInt64`, `Date32`, `TimestampMicros`, `Decimal(1..=18, s)` |
 | `byte_stream_split` | Signed/unsigned integers, `Float32`, `Float64`, `Date32`, `TimestampMicros`, `Decimal(1..=38, s)` |

@@ -83,7 +83,8 @@ impl SetOperation<'_> {
         mut visit: impl FnMut(&RowVector, &[u64]) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         let mut scratch = self.resources.charge();
-        input.visit_batches(self.resources.pool.as_ref(), |b| {
+        let pool = self.resources.pool.as_ref();
+        input.visit_batches_checking(pool, &|| self.check_cancelled(), |b| {
             let rows = b.active_rows();
             if rows == 0 {
                 return Ok(());
@@ -337,8 +338,11 @@ impl SetOperation<'_> {
         let rhs = self.partition_consuming(right, depth)?;
         let mut out = self.resources.collector(1).coalesce(self.batch_size);
         for (l, r) in lhs.into_iter().zip(rhs) {
-            self.evaluate(l, r, depth + 1)?
-                .visit_batches(None, |b| out.push(b))?;
+            self.evaluate(l, r, depth + 1)?.visit_batches_checking(
+                None,
+                &|| self.check_cancelled(),
+                |b| out.push(b),
+            )?;
         }
         out.finish()
     }

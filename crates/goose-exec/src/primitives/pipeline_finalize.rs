@@ -43,6 +43,7 @@ use crate::primitives::open_addr::next_capacity;
 use crate::primitives::pipeline::DriverStateKind;
 use crate::primitives::pipeline::FusedAggDriver;
 use crate::primitives::pipeline::FusedAggPlan;
+use crate::primitives::pipeline::PartialChunks;
 use crate::primitives::pipeline::PrimitiveMode;
 use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
@@ -269,14 +270,15 @@ fn spill_grouped_tables<K: PackedKey>(
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupedMergeResult, ExecError> {
-    let partial_schema = plan.agg_exec.partial_state_schema();
-    let mut hash_buf = Vec::new();
-    for (table, accs, charge) in tables {
+    for (mut table, accs, mut charge) in tables {
+        table.release_index(&mut charge);
+        let chunks = PartialChunks::new(plan, &charge, table.num_groups())?;
+        let mut hash_buf = Vec::new();
         emit_grouped_partial_chunks(
             &table,
             &accs,
             plan,
-            &partial_schema,
+            &chunks,
             &|| ctx.check_cancelled(),
             &mut |chunk| spill.spill_partial_batch(chunk, &mut hash_buf, None),
         )?;
@@ -569,31 +571,41 @@ pub(crate) fn finalize_fused_primitives(
     // Finalize its committed prefix even when no table remains in memory.
     let spilled = spill_coord.filter(|spill| spill.has_spilled());
     if any_fallback || spilled.is_some() {
-        let mut hashes = Vec::new();
         let mut pairs = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             match outcome {
                 FusedDriverOutcome::Evicted => debug_assert!(spilled.is_some()),
                 FusedDriverOutcome::Fallback(st, res) => pairs.push((*st, res)),
-                FusedDriverOutcome::Primitive(mode, source) => {
+                FusedDriverOutcome::Primitive(mut mode, mut source) => {
+                    mode.release_index(&mut source);
+                    let chunks = PartialChunks::new(plan, &source, mode.num_groups())?;
                     if let Some(spill) = spilled {
-                        mode.for_each_partial_chunk(plan, &|| ctx.check_cancelled(), |chunk| {
-                            spill.spill_partial_batch(chunk, &mut hashes, None)
-                        })?;
+                        let mut hashes = Vec::new();
+                        mode.for_each_partial_chunk(
+                            plan,
+                            &chunks,
+                            &|| ctx.check_cancelled(),
+                            |chunk| spill.spill_partial_batch(chunk, &mut hashes, None),
+                        )?;
                         drop((mode, source));
                         continue;
                     }
                     let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
                     let mut st = plan.agg_exec.new_driver_state();
-                    mode.for_each_partial_chunk(plan, &|| ctx.check_cancelled(), |chunk| {
-                        ingest_partial_chunk_with_spill(
-                            &plan.agg_exec,
-                            spill_coord,
-                            &mut st,
-                            &mut res,
-                            chunk,
-                        )
-                    })?;
+                    mode.for_each_partial_chunk(
+                        plan,
+                        &chunks,
+                        &|| ctx.check_cancelled(),
+                        |chunk| {
+                            ingest_partial_chunk_with_spill(
+                                &plan.agg_exec,
+                                spill_coord,
+                                &mut st,
+                                &mut res,
+                                chunk,
+                            )
+                        },
+                    )?;
                     drop((mode, source));
                     st.finish_ingest(&mut res)?;
                     pairs.push((st, res));

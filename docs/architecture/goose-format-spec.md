@@ -18,8 +18,9 @@ Offsets below are half-open byte ranges. Integers are little-endian. Checksums u
 | `0..8` | Magic `GOOSEDB1` |
 | `8..10` | Version as `u16` |
 | `10..12` | Flags as `u16`, zero |
-| `12..footer_offset` | Stripes, page indexes, sidecars and skip indexes |
-| `footer_offset..file_len - 56` | Stored `GooseFileFooter` |
+| `12..pgi_offset` | Stripes (column data pages, required sidecars including `GOF1` `VarlenOffsets`, and advisory skip indexes) |
+| `pgi_offset..footer_offset` | Contiguous `PGI1` Page Index region for all columns and stripes (column-major) |
+| `footer_offset..file_len - 56` | Stored `FooterEnvelope::V1(GooseFileFooter)` |
 | `file_len - 56..file_len` | Fixed `FileTrailer` |
 
 ### Trailer and opening
@@ -47,7 +48,9 @@ The footer starts at or after byte 12 and ends exactly at the trailer. Its decod
 
 ## Footer
 
-The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`, column summaries, `WriteOptions`, key-value metadata, sort keys and extensions.
+The `rkyv` archive wraps `GooseFileFooter` inside a versioned zero-copy `FooterEnvelope::V1(...)` enum containing the schema, row and storage totals, a `StripeBatch`, column summaries, `WriteOptions`, key-value metadata, sort keys and extensions.
+
+- All `PGI1` page indexes across every column and stripe are flushed contiguously right before `footer_offset`, so the initial 64 KiB tail read covers both footer and page indexes on small/medium files (zero extra I/O) and larger files can fetch them in a single contiguous Range GET.
 
 - `SortKey` identifies a clustering column by `Field.id` along with `descending` and `nulls_first` flags.
 - `TableColumnSummary` stores `null_count`, `storage_bytes`, `logical_bytes`, encoded `min_scalar` and `max_scalar`, an exact distinct count when known across stripes, and `hll_registers` (a 1,024-register HyperLogLog sketch at `p = 10`, one byte per register, merged by element-wise maximum).
@@ -63,14 +66,13 @@ The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`,
 | `uncompressed_len`, `logical_bytes`, `null_count` | `S * C` | Decoded page bytes, pre-decode logical budget charge, NULL row count |
 | `distinct_kind`, `distinct_value` | `S * C` | `Unknown` (`0`), `Exact` (`1`), or `Approximate` (`2`) distinct count |
 | `paged_data_offset`, `paged_data_len` | `S * C` | Byte span of the column chunk's pages |
-| `paged_page_index` | `S * C` | 24-byte `BlockSpan` of the chunk's `PGI1` page index |
+| `paged_page_index` | `S * C` | 24-byte `BlockSpan` of the chunk's `PGI1` page index in the trailing contiguous region |
 | `paged_page_count`, `paged_physical_type` | `S * C` | Page count and `PhysicalType` tag |
 | `min_scalars`, `max_scalars` | `ScalarPool` | Stripe zone-map bounds |
-| `dict_spans`, `fsst_spans`, `zstd_dict_spans` | sparse | `IndexedBlockSpan` sidecars sorted by chunk index |
+| `streams` | sparse | Unified `StreamSpan { chunk_idx, kind, flags, span }` directory sorted by `(chunk_idx, kind)` |
 | `chunk_metadata` | sparse | Chunk index, key and value tuples |
-| `bloom_spans`, `page_dict_mask_spans` | sparse | Optional skip-index spans |
 
-`BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `IndexedBlockSpan` pairs `chunk_idx: u32` with `span: BlockSpan`.
+`BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `StreamSpan` unifies all auxiliary chunk streams with an open wire discriminant `kind: u16` (`Dictionary = 1`, `FsstTable = 2`, `ZstdDict = 3`, `BloomFilter = 4`, `PageDictMask = 5`, `VarlenOffsets = 6`) and mutually exclusive `flags: u16` (`STREAM_FLAG_REQUIRED = 1 << 0` fail-closed vs `STREAM_FLAG_ADVISORY = 1 << 1` fail-open); unknown `REQUIRED` stream kinds fail closed, whereas unknown `ADVISORY` stream kinds are skipped forward-compatibly.
 
 `ScalarPool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 
@@ -80,12 +82,12 @@ The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`,
 
 ### Skip indexes
 
-Skip indexes reside in the data region so footer size scales only with schema width and stripe count. Both `page_dict_mask_spans` and `bloom_spans` are sparse `IndexedBlockSpan` vectors stored uncompressed (`compressed_len == uncompressed_len`) with a CRC32 checksum. Invalid, out-of-bounds, or checksum-mismatched skip-index spans are ignored without failing the scan.
+Skip indexes reside in the data region and are indexed in `StripeBatch.streams` with `STREAM_FLAG_ADVISORY`, stored uncompressed (`compressed_len == uncompressed_len`) with a CRC32 checksum. Invalid, out-of-bounds, disordered, or checksum-mismatched advisory spans are ignored without failing the scan.
 
-| Field | Written for | Entry wire layout |
+| Stream kind | Written for | Entry wire layout |
 | --- | --- | --- |
-| `page_dict_mask_spans` | Dictionary chunks with `>= 2` pages and `<= 4 KiB` bitmap | `rows * ceil(page_count / 8)` bytes, code-major. `rows` is the dictionary size (up to `4,096`) or a power-of-two bucket count (`>= 64`) smaller than the dictionary; code `c` maps to `c` or `c & (rows - 1)`. Bit `p % 8` of byte `row * ceil(page_count / 8) + p / 8` is set when page `p` contains that row's code. |
-| `bloom_spans` | `INTEGER`, `DATE`, `BIGINT`, `UBIGINT`, `DECIMAL`, `VARCHAR`, and `VARBINARY` chunks with `>= 1,024` non-null rows and up to `262,144` distinct values (`>= 32` for dictionary chunks, `>= 2` otherwise) | 8-byte header (`version: u8 = 1`, `hash: u8 = 1`, two zero bytes, `block_count: u32` in `1..=8,192`), followed by `block_count` 32-byte split blocks of eight `u32` words. |
+| `PageDictMask` (`5`) | Dictionary chunks with `>= 2` pages and `<= 4 KiB` bitmap | `rows * ceil(page_count / 8)` bytes, code-major. `rows` is the dictionary size (up to `4,096`) or a power-of-two bucket count (`>= 64`) smaller than the dictionary; code `c` maps to `c` or `c & (rows - 1)`. Bit `p % 8` of byte `row * ceil(page_count / 8) + p / 8` is set when page `p` contains that row's code. |
+| `BloomFilter` (`4`) | `INTEGER`, `DATE`, `BIGINT`, `UBIGINT`, `DECIMAL`, `VARCHAR`, and `VARBINARY` chunks with `>= 1,024` non-null rows and up to `262,144` distinct values (`>= 32` for dictionary chunks, `>= 2` otherwise) | 8-byte header (`version: u8 = 1`, `hash: u8 = 1`, two zero bytes, `block_count: u32` in `1..=8,192`), followed by `block_count` 32-byte split blocks of eight `u32` words. |
 
 Stripe Bloom filters use **XXH3-64** with seed `0` over the little-endian 64-bit integer (`INTEGER` and `DATE` sign-extended to `i64`), `u64`, `i128` decimal mantissa, or raw UTF-8/binary bytes:
 
@@ -123,11 +125,11 @@ Every column pairs one of seven `PhysicalType` tags with a `GooseLogicalType` en
 
 ## Paged column chunks
 
-Every column chunk writes contiguous pages, optional uncompressed sidecars, and a trailing `PGI1` page index. All columns within a stripe align on identical page row boundaries so page pruning applies across projected columns without row-offset translation.
+Every column chunk writes contiguous pages and optional required sidecars (`dict`, `fsst`, `zstd_dict`, `offsets`) inside its stripe, while all `PGI1` page indexes across the file are flushed contiguously right before the footer. All columns within a stripe align on identical page row boundaries so page pruning applies across projected columns without row-offset translation.
 
 ```text
 paged_data_offset
-│ page 0 │ page 1 │ … │ page n-1 │ dict? │ fsst? │ zstd_dict? │ PGI1 page index │
+│ page 0 │ page 1 │ … │ page n-1 │ dict? │ fsst? │ zstd_dict? │ GOF1 offsets? │ page_dict_mask? │
 ```
 
 ### `PGI1` page index
@@ -139,7 +141,7 @@ The page index starts with a 16-byte header followed by `page_count` variable-le
 | `0..4` | Magic `PGI1` |
 | `4..6` | `version: u16 = 1` |
 | `6..8` | `fixed_entry_bytes: u16 = 26` (readers skip trailing fixed bytes added by newer minor layouts) |
-| `8..10` | `incompat_flags: u16` (bit `0` is `PAGE_INDEX_INCOMPAT_SUB_BLOCKS`; any other bit fails with `DataCorruption`) |
+| `8..10` | `incompat_flags: u16` (bit `0` is `PAGE_INDEX_INCOMPAT_SUB_BLOCKS`, bit `1` is `PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS`; any other bit fails with `DataCorruption`) |
 | `10..12` | `compat_flags: u16` (ignored by v1 readers) |
 | `12..16` | `page_count: u32` (must match `paged_page_count`) |
 
@@ -168,6 +170,7 @@ Defined TLV record kinds:
 | `dict` | Stripe dictionary for `DictBitPack` pages. Integers: `count: u32` followed by `count` `i64` values. Byte strings: `count: u32` followed by `len: u32` and raw bytes per entry. |
 | `fsst` | FSST symbol table: `nsyms: u8` (`<= 255`), followed by `len: u8` (`1..=8`) and symbol bytes per entry. |
 | `zstd_dict` | Raw Zstandard dictionary buffer referenced by `ZstdDict` pages. |
+| `offsets` (`GOF1`) | Split-stream `StreamKind::VarlenOffsets` physical block for non-dictionary variable-width (`Utf8`/`Binary`) chunks: 12-byte header (`GOF1`, `version: u16 = 1`, `flags: u8`, `reserved: u8`, `page_count: u32`), per-page 9-byte directory (`comp_len`, `uncomp_len`, `codec`), and per-page `[flags(kind, is_ascii, has_utf8_delta) + validity + FOR-bitpack byte_len + 1-bit is_ascii-gated utf8_delta]`. Data pages hold pure contiguous payload bytes; `DictBitPack`, all-Constant, and all-Null chunks emit zero offsets bytes. |
 
 ### Page wire encodings and codecs
 
