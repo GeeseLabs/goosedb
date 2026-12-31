@@ -1960,30 +1960,27 @@ fn fused_merge_charges_the_merged_tables() {
         let predicate = Vector::from_scalars(&DataType::Boolean, &p).unwrap();
         RowVector::new(schema.clone(), vec![column.clone(), column, predicate]).unwrap()
     };
-    // One key packs into 64 bits and two into 128.
-    for (key_bytes, group_exprs) in [(8, vec![col("a")]), (16, vec![col("a"), col("b")])] {
-        let mut fields: Vec<_> = schema.fields[..group_exprs.len()].to_vec();
-        fields.push(Field::new("n", DataType::Int64, false));
-        fields.push(Field::new("s", DataType::Int64, true));
-        // Exercise both raw and filtered partial sums across the same spill boundary.
-        let value = sum(col_ref(schema.field(1)));
+    // Replay reads the computed key directly. Applying the expression
+    // again would flip its sign, and NULL must stay distinct from zero.
+    let a = col_ref(schema.field(0));
+    let b = col_ref(schema.field(1));
+    let computed = Expr::Case {
+        operand: None,
+        when_then: vec![(
+            a.clone().neq(goose_ir::lit(1i64)),
+            -goose_ir::cast(a.clone(), DataType::Float64),
+        )],
+        else_expr: None,
+        data_type: DataType::Float64,
+    };
+    for (key_bytes, group_exprs) in [(8, vec![computed]), (16, vec![a, b.clone()])] {
+        let value = sum(b.clone());
         let total = if key_bytes == 16 {
             filtered(value, col_ref(schema.field(2)))
         } else {
             value
         };
-        let agg = Arc::new(
-            HashAggExec::new(
-                group_exprs,
-                &[count_star(), total],
-                &schema,
-                HashAggMode::Single,
-                Arc::new(Schema::new(fields)),
-                2,
-                OperatorMetrics::new_arc(),
-            )
-            .unwrap(),
-        );
+        let agg = single_aggregate(&schema, group_exprs, &[count_star(), total]);
         let largest = table_bytes(8192, key_bytes, 8192);
         // With 8,400 input groups, at least one of the two partitions must
         // admit 4,200 entries beside the input tables and the gid index.
@@ -2056,6 +2053,10 @@ fn fused_merge_charges_the_merged_tables() {
                     expected[3][3],
                     ScalarValue::Int64(if inputs[1].start == 0 { 6 } else { 3 })
                 );
+            } else {
+                assert_eq!(expected[0][0], ScalarValue::Null(DataType::Float64));
+                assert_eq!(expected[1][0], ScalarValue::Float64(1.0 - groups as f64));
+                assert_eq!(expected[groups - 1][0], ScalarValue::Float64(0.0));
             }
             if inputs[0].end == 4000 {
                 assert!(run(merged_bytes, false).0.unwrap() == expected, "{label}");

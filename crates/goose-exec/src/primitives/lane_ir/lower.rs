@@ -40,6 +40,7 @@ use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::MAX_MASK_STACK;
 use crate::primitives::lane_ir::MaskPushMode;
 use crate::primitives::lane_ir::Reg;
+use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::span::Wide128;
 
 /// Typed SSA value emitted by [`LaneLowerer`], preserving logical `DataType` alongside register ID.
@@ -79,6 +80,28 @@ impl<'a> LaneRegion<'a> {
             }
             _ => None,
         }
+    }
+}
+
+/// A partial frame stores the bound key results in its leading columns.
+pub(in crate::primitives) enum KeySource<'a, 'b> {
+    Input(&'a mut LaneRegion<'b>, &'a [usize]),
+    Partial,
+}
+
+pub(in crate::primitives) struct KeyRegisters {
+    pub key: Reg,
+    pub hash: Reg,
+    pub nullable_direct: bool,
+    non_null: Vec<Reg>,
+}
+
+impl KeyRegisters {
+    /// An untagged NULL would otherwise alias the zero payload.
+    pub(in crate::primitives) fn fits(&self, regs: &TileRegisterFile, active: u64) -> bool {
+        self.non_null
+            .iter()
+            .all(|r| active & !regs.valid[r.0 as usize] == 0)
     }
 }
 
@@ -323,11 +346,7 @@ impl LaneLowerer {
         self.lower_str_column(slot, max_bytes)
     }
 
-    pub(in crate::primitives) fn lower_str_column(
-        &mut self,
-        slot: usize,
-        max_bytes: u8,
-    ) -> Option<LoweredVal> {
+    fn lower_str_column(&mut self, slot: usize, max_bytes: u8) -> Option<LoweredVal> {
         if max_bytes > 12 {
             return None;
         }
@@ -427,11 +446,7 @@ impl LaneLowerer {
         self.lower_node(&mut LaneRegion::new(block), id)
     }
 
-    pub(in crate::primitives) fn lower_column(
-        &mut self,
-        base_idx: usize,
-        dt: &DataType,
-    ) -> Option<LoweredVal> {
+    fn lower_column(&mut self, base_idx: usize, dt: &DataType) -> Option<LoweredVal> {
         if let Some(bound) = self.env.get(base_idx)? {
             return (bound.data_type == *dt).then(|| bound.clone());
         }
@@ -1344,92 +1359,90 @@ impl LaneLowerer {
         })
     }
 
-    /// Emits `PackKey64` / `PackKey128` + `HashMix64` instructions for `key_vals` under `layout`.
-    /// Returns `(key_reg, hash_reg)`.
-    pub fn emit_key_pack_and_hash(
+    pub(in crate::primitives) fn lower_group_keys(
         &mut self,
         layout: &KeyPackLayout,
-        key_vals: &[LoweredVal],
-    ) -> Option<(Reg, Reg)> {
-        if layout.kind == PackedKeyKind::Direct64 {
-            let k = &key_vals[0];
-            let key_reg = if k.data_type.is_narrow_decimal() && k.lane_ty == LaneType::Wide128 {
-                let dst = self.alloc_reg(LaneType::I64)?;
-                self.emit(LaneInst::Narrow128To64 {
-                    dst,
-                    src: k.reg,
-                    to: LaneType::I64,
-                    from_precision: None,
-                    decimal_scale: 0,
-                    try_cast: false,
-                });
-                dst
-            } else if k.data_type == DataType::Float64 {
-                let dst = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::PackKey64 {
-                    dst,
-                    parts: [k.reg, Reg(0), Reg(0), Reg(0)],
-                    shifts: [0; 4],
-                    payload_masks: [u64::MAX, 0, 0, 0],
-                    null_bits: [0; 4],
-                    is_float: [2, 0, 0, 0],
-                    count: 1,
-                });
-                dst
-            } else {
-                k.reg
+        mut source: KeySource<'_, '_>,
+    ) -> Option<KeyRegisters> {
+        let mut values = Vec::with_capacity(layout.fields.len());
+        let mut non_null = Vec::new();
+        for (i, field) in layout.fields.iter().enumerate() {
+            let value = match &mut source {
+                KeySource::Input(region, keys) => {
+                    let id = *keys.get(i)?;
+                    let node = &region.block.nodes[id];
+                    if node.output_type != field.data_type {
+                        return None;
+                    }
+                    if field.inline_str_max_bytes == 0 {
+                        self.lower_output(region, id)?
+                    } else {
+                        let Op::Column(slot) = node.op.as_ref() else {
+                            return None;
+                        };
+                        self.lower_str_column(*slot, field.inline_str_max_bytes)?
+                    }
+                }
+                KeySource::Partial if field.inline_str_max_bytes == 0 => {
+                    self.lower_column(i, &field.data_type)?
+                }
+                KeySource::Partial => self.lower_str_column(i, field.inline_str_max_bytes)?,
             };
-            let hash_reg = self.alloc_reg(LaneType::U64)?;
-            self.emit(LaneInst::HashMix64 {
-                dst: hash_reg,
-                src: key_reg,
-                src_is_128: false,
-                seed: DEFAULT_HASH_SEED,
-            });
-            return Some((key_reg, hash_reg));
-        }
-        if layout.kind == PackedKeyKind::Direct128 {
-            let k = &key_vals[0];
-            let hash_reg = self.alloc_reg(LaneType::U64)?;
-            self.emit(LaneInst::HashMix64 {
-                dst: hash_reg,
-                src: k.reg,
-                src_is_128: true,
-                seed: DEFAULT_HASH_SEED,
-            });
-            return Some((k.reg, hash_reg));
-        }
-
-        match layout.width() {
-            PackedKeyWidth::U64 => {
-                let key_reg = self.emit_pack64_word(layout, key_vals, 0, 64)?;
-                let hash_reg = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::HashMix64 {
-                    dst: hash_reg,
-                    src: key_reg,
-                    src_is_128: false,
-                    seed: DEFAULT_HASH_SEED,
-                });
-                Some((key_reg, hash_reg))
+            if !field.has_null_bit {
+                non_null.push(value.reg);
             }
-            PackedKeyWidth::W128 => {
-                let lo_reg = self.emit_pack64_word(layout, key_vals, 0, 64)?;
-                let hi_reg = self.emit_pack64_word(layout, key_vals, 64, 128)?;
-                let key_reg = self.alloc_reg(LaneType::Wide128)?;
+            values.push(value);
+        }
+        let key = match layout.kind {
+            PackedKeyKind::Direct64 if values[0].data_type != DataType::Float64 => {
+                self.key_word(&values[0])?
+            }
+            PackedKeyKind::Direct128 => values[0].reg,
+            // Direct floats also need SQL equality for signed zeros and NaNs.
+            PackedKeyKind::Direct64 | PackedKeyKind::BitPacked(PackedKeyWidth::U64) => {
+                self.emit_pack64_word(layout, &values, 0, 64)?
+            }
+            PackedKeyKind::BitPacked(PackedKeyWidth::W128) => {
+                let lo_reg = self.emit_pack64_word(layout, &values, 0, 64)?;
+                let hi_reg = self.emit_pack64_word(layout, &values, 64, 128)?;
+                let dst = self.alloc_reg(LaneType::Wide128)?;
                 self.emit(LaneInst::PackKey128 {
-                    dst: key_reg,
+                    dst,
                     lo_reg,
                     hi_reg,
                 });
-                let hash_reg = self.alloc_reg(LaneType::U64)?;
-                self.emit(LaneInst::HashMix64 {
-                    dst: hash_reg,
-                    src: key_reg,
-                    src_is_128: true,
-                    seed: DEFAULT_HASH_SEED,
-                });
-                Some((key_reg, hash_reg))
+                dst
             }
+        };
+        let hash = self.alloc_reg(LaneType::U64)?;
+        self.emit(LaneInst::HashMix64 {
+            dst: hash,
+            src: key,
+            src_is_128: layout.width() == PackedKeyWidth::W128,
+            seed: DEFAULT_HASH_SEED,
+        });
+        Some(KeyRegisters {
+            key,
+            hash,
+            nullable_direct: layout.kind.is_direct() && layout.fields[0].has_null_bit,
+            non_null,
+        })
+    }
+
+    fn key_word(&mut self, value: &LoweredVal) -> Option<Reg> {
+        if value.data_type.is_narrow_decimal() && value.lane_ty == LaneType::Wide128 {
+            let dst = self.alloc_reg(LaneType::I64)?;
+            self.emit(LaneInst::Narrow128To64 {
+                dst,
+                src: value.reg,
+                to: LaneType::I64,
+                from_precision: None,
+                decimal_scale: 0,
+                try_cast: false,
+            });
+            Some(dst)
+        } else {
+            Some(value.reg)
         }
     }
 
@@ -1454,36 +1467,22 @@ impl LaneLowerer {
             if count >= 4 {
                 return None;
             }
-            let src_reg = if field.data_type.is_narrow_decimal() && val.lane_ty == LaneType::Wide128
-            {
-                let narrowed = self.alloc_reg(LaneType::I64)?;
-                self.emit(LaneInst::Narrow128To64 {
-                    dst: narrowed,
-                    src: val.reg,
-                    to: LaneType::I64,
-                    from_precision: None,
-                    decimal_scale: 0,
-                    try_cast: false,
-                });
-                narrowed
-            } else {
-                val.reg
-            };
-            parts[count] = src_reg;
+            parts[count] = self.key_word(val)?;
             shifts[count] = field.bit_offset - min_bit;
-            if field.inline_str_max_bytes > 0 {
-                // `LoadStrPack64` already embeds length + non-null tag.
-                let w = field.bit_width;
-                payload_masks[count] = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                null_bits[count] = 0;
+            // Direct keys track NULL in the table. Inline strings already
+            // carry their tag from LoadStrPack64.
+            let bits = if layout.kind.is_direct() || field.inline_str_max_bytes > 0 {
+                field.bit_width
             } else {
-                let pbits = field.payload_bits();
-                payload_masks[count] = if pbits >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << pbits) - 1
-                };
-                null_bits[count] = if field.has_null_bit { 1u64 << pbits } else { 0 };
+                field.payload_bits()
+            };
+            payload_masks[count] = if bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            if bits < field.bit_width {
+                null_bits[count] = 1u64 << bits;
             }
             is_float[count] = match field.data_type {
                 DataType::Float32 => 1,

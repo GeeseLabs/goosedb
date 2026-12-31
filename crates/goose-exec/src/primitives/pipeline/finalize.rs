@@ -718,7 +718,7 @@ pub(crate) fn finalize_fused_primitives(
     let output_schema = Arc::clone(&plan.agg_exec.output_schema);
     let mut out_batches: Vec<RowVector> = Vec::new();
 
-    if let Some(layout) = &plan.key_layout {
+    if let Some(layout) = plan.key_layout() {
         let merged = match layout.width() {
             PackedKeyWidth::U64 => {
                 let tables = drivers

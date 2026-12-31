@@ -62,6 +62,8 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::lower::KeyRegisters;
+use crate::primitives::lane_ir::lower::KeySource;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::MIN_TABLE_SLOTS;
@@ -93,24 +95,29 @@ pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> boo
 /// so a tight `MemoryPool` never needs to materialize an entire hash table in one `RowVector`.
 const PARTIAL_CHUNK_GROUPS: usize = 512;
 
+struct Grouping {
+    layout: KeyPackLayout,
+    keys: KeyRegisters,
+    allow_segmented: bool,
+}
+
 /// Compiled single-pipeline fused plan (`Filter* -> Project* -> Aggregate`).
 pub struct FusedAggPlan {
     pub agg_exec: Arc<HashAggExec>,
     pub program: LaneProgram,
-    pub key_layout: Option<KeyPackLayout>,
-    pub key_reg: Option<Reg>,
-    pub hash_reg: Option<Reg>,
-    /// Registers whose packed fields omit a NULL tag.
-    non_null_keys: Vec<Reg>,
+    grouping: Option<Grouping>,
     pub agg_specs: Vec<PrimitiveAccSpec>,
     pub agg_arg_regs: Vec<Option<Reg>>,
-    pub allow_segmented: bool,
     pub est_acc_bytes_per_group: usize,
     pub(crate) host: Arc<goose_ir::GlobalContext>,
     tail_steps: Vec<StreamStep>,
 }
 
 impl FusedAggPlan {
+    pub(super) fn key_layout(&self) -> Option<&KeyPackLayout> {
+        self.grouping.as_ref().map(|g| &g.layout)
+    }
+
     pub(super) fn grouped_bytes(&self, table_bytes: usize, capacity: usize) -> usize {
         table_bytes.saturating_add(capacity.saturating_mul(self.est_acc_bytes_per_group))
     }
@@ -185,9 +192,8 @@ impl FusedAggPlan {
         let block = lowerer.bound_block(bound, cur_schema)?;
         let mut region = LaneRegion::new(block);
         let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
-        let mut non_null_keys = Vec::new();
-        let (key_layout, key_reg, hash_reg) = if keys.is_empty() {
-            (None, None, None)
+        let grouping = if keys.is_empty() {
+            None
         } else {
             let non_null = keys
                 .iter()
@@ -197,27 +203,16 @@ impl FusedAggPlan {
                 })
                 .collect::<Vec<_>>();
             let layout = KeyPackLayout::plan(&agg_exec.key_types, &non_null)?;
-            let mut key_vals = Vec::with_capacity(keys.len());
-            for (&id, field) in keys.iter().zip(&layout.fields) {
-                let node = &block.nodes[id];
-                if node.output_type != field.data_type {
-                    return None;
-                }
-                let val = if field.inline_str_max_bytes > 0 {
-                    let Op::Column(slot) = node.op.as_ref() else {
-                        return None;
-                    };
-                    lowerer.lower_str_column(*slot, field.inline_str_max_bytes)?
-                } else {
-                    lowerer.lower_output(&mut region, id)?
-                };
-                if !field.has_null_bit {
-                    non_null_keys.push(val.reg);
-                }
-                key_vals.push(val);
-            }
-            let (kr, hr) = lowerer.emit_key_pack_and_hash(&layout, &key_vals)?;
-            (Some(layout), Some(kr), Some(hr))
+            let keys = lowerer.lower_group_keys(&layout, KeySource::Input(&mut region, keys))?;
+            let allow_segmented = layout.width() == PackedKeyWidth::U64
+                && prim_specs
+                    .iter()
+                    .all(PrimitiveAccSpec::supports_segmented_reduce);
+            Some(Grouping {
+                layout,
+                keys,
+                allow_segmented,
+            })
         };
 
         let mut arguments = arguments.iter();
@@ -261,12 +256,6 @@ impl FusedAggPlan {
         }
 
         let program = lowerer.finish();
-        let allow_segmented = key_layout
-            .as_ref()
-            .is_some_and(|l| l.width() == PackedKeyWidth::U64)
-            && prim_specs
-                .iter()
-                .all(PrimitiveAccSpec::supports_segmented_reduce);
         let est_acc_bytes_per_group: usize = prim_specs
             .iter()
             .map(PrimitiveAccSpec::bytes_per_group)
@@ -275,13 +264,9 @@ impl FusedAggPlan {
         Some(Arc::new(Self {
             agg_exec: Arc::clone(agg_exec),
             program,
-            key_layout,
-            key_reg,
-            hash_reg,
-            non_null_keys,
+            grouping,
             agg_specs: prim_specs,
             agg_arg_regs,
-            allow_segmented,
             est_acc_bytes_per_group,
             host,
             tail_steps: if tail_start == 0 {
@@ -560,7 +545,7 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
     if ng == 0 {
         return Ok(());
     }
-    let layout = plan.key_layout.as_ref().expect("grouped layout");
+    let layout = plan.key_layout().expect("grouped layout");
     while start < ng {
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
@@ -604,7 +589,7 @@ impl PrimitiveDriverInner {
         initial_check: Option<CheckCancelled<'_>>,
     ) -> exn::Result<Self, ExecError> {
         let pool = reservation.pool().cloned();
-        let state_bytes = match &plan.key_layout {
+        let state_bytes = match plan.key_layout() {
             None => plan.est_acc_bytes_per_group,
             Some(layout) => {
                 let table_bytes = match layout.width() {
@@ -632,7 +617,7 @@ impl PrimitiveDriverInner {
     }
 
     fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
-        let mode = match &plan.key_layout {
+        let mode = match plan.key_layout() {
             None => {
                 let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
                 accs.resize_groups(1);
@@ -837,12 +822,6 @@ impl FusedAggDriver {
         let cols = view.cols_slice();
         let sel = view.sel_slice();
         let total = view.active_len() as usize;
-        let nullable_direct = self
-            .plan
-            .key_layout
-            .as_ref()
-            .is_some_and(|l| l.kind.is_direct() && l.fields[0].has_null_bit);
-
         let mut surviving_rows = 0u64;
         let mut counts = self.plan.program.filter_counts();
         let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
@@ -884,46 +863,40 @@ impl FusedAggDriver {
             }
             let active = outcome.active_mask;
             if active != 0 {
-                // A later batch may introduce NULLs under the same column ID.
-                // A packed field without a NULL tag would conflate NULL and zero.
-                // Replay the entire uncommitted tile with the ordinary key store.
-                if self
-                    .plan
-                    .non_null_keys
-                    .iter()
-                    .any(|reg| active & !inner.regs.valid[reg.0 as usize] != 0)
-                {
-                    break;
-                }
-                let input = || TileGroupInput {
+                let input = |group: &Grouping| TileGroupInput {
                     arg_regs: &self.plan.agg_arg_regs,
                     regs: &inner.regs,
-                    key_reg: self.plan.key_reg.expect("grouped key_reg"),
-                    hash_reg: self.plan.hash_reg.expect("grouped hash_reg"),
+                    key_reg: group.keys.key,
+                    hash_reg: group.keys.hash,
                     active_mask: active,
                     tile_len,
-                    nullable_direct_key: nullable_direct,
+                    nullable_direct_key: group.keys.nullable_direct,
                 };
                 let admit = |bytes, groups| {
                     self.reservation
                         .try_resize(self.plan.grouped_bytes(bytes, groups))
                 };
-                let result = match inner.mode.as_mut() {
-                    PrimitiveMode::Global { accs, has_rows } => {
+                let result = match (&self.plan.grouping, inner.mode.as_mut()) {
+                    (None, PrimitiveMode::Global { accs, has_rows }) => {
                         *has_rows = true;
                         global_reduce(accs, &self.plan.agg_arg_regs, &inner.regs, active, tile_len);
                         Ok(())
                     }
-                    PrimitiveMode::Grouped64 { table, accs } => ingest_tile_grouped_64(
-                        table,
-                        accs,
-                        input(),
-                        self.plan.allow_segmented,
-                        admit,
-                    ),
-                    PrimitiveMode::Grouped128 { table, accs } => {
-                        ingest_tile_grouped_128(table, accs, input(), admit)
+                    // A late NULL needs the ordinary key store for this uncommitted tile.
+                    (Some(group), _) if !group.keys.fits(&inner.regs, active) => break,
+                    (Some(group), PrimitiveMode::Grouped64 { table, accs }) => {
+                        ingest_tile_grouped_64(
+                            table,
+                            accs,
+                            input(group),
+                            group.allow_segmented,
+                            admit,
+                        )
                     }
+                    (Some(group), PrimitiveMode::Grouped128 { table, accs }) => {
+                        ingest_tile_grouped_128(table, accs, input(group), admit)
+                    }
+                    _ => unreachable!("aggregate state does not match its grouping plan"),
                 };
                 if let Err(err) = result {
                     let Some(spill) = self

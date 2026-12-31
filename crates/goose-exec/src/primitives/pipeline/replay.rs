@@ -26,9 +26,10 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
-use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::lane_ir::lower::KeyRegisters;
+use crate::primitives::lane_ir::lower::KeySource;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::ProbeInput;
 use crate::primitives::scatter_agg::probe_groups;
@@ -40,35 +41,18 @@ use crate::spill_arbiter::CheckCancelled;
 pub(crate) struct PackedReplay<'a> {
     plan: &'a FusedAggPlan,
     program: LaneProgram,
-    key: Reg,
-    hash: Reg,
-    non_null: Vec<Reg>,
+    keys: KeyRegisters,
 }
 
 impl<'a> PackedReplay<'a> {
     pub(crate) fn try_new(plan: &'a FusedAggPlan) -> Option<Self> {
-        let layout = plan.key_layout.as_ref()?;
+        let layout = plan.key_layout()?;
         let mut lowerer = LaneLowerer::from_schema(plan.agg_exec.partial_state_schema());
-        let mut values = Vec::with_capacity(layout.fields.len());
-        let mut non_null = Vec::new();
-        for (index, field) in layout.fields.iter().enumerate() {
-            let val = if field.inline_str_max_bytes > 0 {
-                lowerer.lower_str_column(index, field.inline_str_max_bytes)?
-            } else {
-                lowerer.lower_column(index, &field.data_type)?
-            };
-            if !field.has_null_bit {
-                non_null.push(val.reg);
-            }
-            values.push(val);
-        }
-        let (key, hash) = lowerer.emit_key_pack_and_hash(layout, &values)?;
+        let keys = lowerer.lower_group_keys(layout, KeySource::Partial)?;
         Some(Self {
             plan,
             program: lowerer.finish(),
-            key,
-            hash,
-            non_null,
+            keys,
         })
     }
 
@@ -109,11 +93,10 @@ impl PackedPartition<'_> {
         let sel = view.sel_slice();
         let total = view.active_len() as usize;
         let plan = replay.plan;
-        let layout = plan.key_layout.as_ref().expect("grouped replay");
-        let columns = &batch.columns[layout.fields.len()..];
+        let columns = &batch.columns[plan.agg_exec.key_types.len()..];
         let regs = &mut self.inner.regs;
-        let kr = replay.key.0 as usize;
-        let hr = replay.hash.0 as usize;
+        let kr = replay.keys.key.0 as usize;
+        let hr = replay.keys.hash.0 as usize;
         let mut rows = [0usize; TILE_LANES];
         let mut groups = [0u32; TILE_LANES];
         for base in (0..total).step_by(TILE_LANES) {
@@ -122,19 +105,13 @@ impl PackedPartition<'_> {
             // SAFETY: the bound key program reads only validated columns in this live view.
             let outcome =
                 unsafe { eval_tile(program, view.cols_slice(), &mut [], sel, base, len, regs) };
-            if outcome.error_mask != 0
-                || replay
-                    .non_null
-                    .iter()
-                    .any(|r| tile_mask_for_len(len) & !regs.valid[r.0 as usize] != 0)
-            {
+            if outcome.error_mask != 0 || !replay.keys.fits(regs, tile_mask_for_len(len)) {
                 exn::bail!(ExecError::data_corruption(
                     "Spilled key does not fit its original group layout"
                 ));
             }
             let hashes = &regs.lo[hr][..len];
-            let valid_mask = (layout.kind.is_direct() && layout.fields[0].has_null_bit)
-                .then_some(regs.valid[kr]);
+            let valid_mask = replay.keys.nullable_direct.then_some(regs.valid[kr]);
             let gids = &mut groups[..len];
             let admit = |bytes, capacity| charge.try_resize(plan.grouped_bytes(bytes, capacity));
             let accs = match self.inner.mode.as_mut() {
