@@ -25,6 +25,7 @@ use goose_exec::test_utils::primitives::lane_ir::LaneLowerer;
 use goose_exec::test_utils::primitives::lane_ir::Reg;
 use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
+use goose_exec::test_utils::primitives::lane_ir::eval_tile;
 use goose_exec::test_utils::primitives::lane_ir::run_program_batch;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable64;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable128;
@@ -540,6 +541,79 @@ fn tight_memory_pool_spill_fallback_matches_baseline() {
     let cand = run_tight(true);
     assert_eq!(cand.len(), 5000);
     assert_eq!(cand, base);
+}
+
+#[test]
+fn filter_and_case_only_report_overflow_on_live_lanes() {
+    use ScalarValue::Boolean;
+    use ScalarValue::Int64;
+    use ScalarValue::Null;
+    use goose_ir::lit;
+
+    let schema = Schema::from_fields([
+        Field::nullable("p", DataType::Boolean),
+        Field::new("x", DataType::Int64, false),
+        Field::new("q", DataType::Boolean, false),
+    ])
+    .with_global_ids();
+    let batch = goose_test_kit::fixtures::row_batch(
+        &schema,
+        &[
+            vec![Null(DataType::Boolean), Boolean(true), Boolean(false)],
+            vec![Int64(i64::MAX), Int64(0), Int64(i64::MAX)],
+            vec![Boolean(true), Boolean(false), Boolean(false)],
+        ],
+    );
+    let x = col(&schema, 1);
+    let positive = (x.clone() + lit(1_i64)).gt(lit(0_i64));
+    let guarded = col(&schema, 0).and(positive.clone());
+    let q = col(&schema, 2);
+    let case = |otherwise| {
+        Expr::Case {
+            operand: None,
+            when_then: vec![(guarded.clone(), lit(1_i64))],
+            else_expr: Some(Box::new(otherwise)),
+            data_type: DataType::Int64,
+        }
+        .eq(lit(1_i64))
+    };
+
+    // A NULL left operand excludes row 0 from filter AND, even under OR.
+    // A nonliteral ELSE disables the CASE filter specialization. Like NOT,
+    // its scalar condition must still evaluate the right operand on row 0.
+    for (predicate, errors, selected) in [
+        (guarded.clone().or(q.clone()), 0, 0b011),
+        (case(lit(0_i64)), 0, 0b010),
+        (q.and(positive), 1, 0),
+        (case(x), 1, 0b010),
+        (goose_ir::unary(goose_ir::UnaryOp::Not, guarded), 1, 0b100),
+    ] {
+        let mut lowerer = LaneLowerer::new(&schema);
+        lowerer.lower_filter(&predicate, &schema).unwrap();
+        let program = lowerer.finish();
+        let view = HostBatchView::from_row_vector(&batch, Some(&program.used_cols)).unwrap();
+        let mut regs = TileRegisterFile::for_program(&program);
+        // SAFETY: the dense view covers this tile. The lowered SSA filter has no stores.
+        let tile = unsafe {
+            eval_tile(
+                &program,
+                view.cols_slice(),
+                &mut [],
+                None,
+                0,
+                batch.num_rows,
+                &mut regs,
+            )
+        };
+        let kind = if errors == 0 {
+            KernelErrorKind::None
+        } else {
+            KernelErrorKind::Overflow
+        };
+        assert_eq!(tile.error_kind, kind, "{predicate:?}");
+        assert_eq!(tile.error_mask, errors, "{predicate:?}");
+        assert_eq!(tile.active_mask & !errors, selected, "{predicate:?}");
+    }
 }
 
 #[test]

@@ -373,6 +373,52 @@ fn true_division_rounds_wide_integers_only_once() {
 }
 
 #[test]
+fn mixed_projection_preserves_same_row_error_order() {
+    use goose_ir::ErrorCode;
+
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Schema::from_fields([
+        Field::new("s", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let batch = |s: &str, d| {
+        goose_test_kit::fixtures::row_batch(
+            &schema,
+            &[
+                vec![ScalarValue::Utf8(s.into())],
+                vec![ScalarValue::Int64(d)],
+            ],
+        )
+    };
+    let output = Arc::new(Schema::from_fields(
+        ["a", "b"].map(|name| Field::new(name, DataType::Int64, false)),
+    ));
+    // The tile runs the division before the fallback string cast in either order.
+    let cast = goose_ir::cast(goose_ir::col_ref(schema.field(0)), DataType::Int64);
+    let div = binary(
+        lit(1_i64),
+        BinaryOp::IntDiv,
+        goose_ir::col_ref(schema.field(1)),
+    );
+    for (exprs, first) in [
+        (vec![cast.clone(), div.clone()], ErrorCode::TypeMismatch),
+        (vec![div, cast], ErrorCode::DivisionByZero),
+    ] {
+        let op =
+            ProjectOp::new_compiled(exprs, &schema, output.clone(), OperatorMetrics::new_arc());
+        let cols = eval_lane_outputs(&op, &batch("7", 1))
+            .expect("mixed lane projection")
+            .unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(op.process(batch("bad", 0)).unwrap_err().code, first);
+    }
+}
+
+#[test]
 fn projected_casts_do_not_hide_distinct_intermediate_overflow() {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
     let input = Vector::from_scalars(&DataType::Int32, &[0i32.into(), i32::MAX.into()]).unwrap();
