@@ -184,8 +184,8 @@ impl FusedAggSink {
                 {
                     driver.transition_to_fallback(check, None)?;
                 }
-                if let DriverStateKind::Fallback(agg_sink) = &mut driver.state {
-                    agg_sink.flush_memory()?;
+                if let DriverStateKind::Fallback(ordinary) = &mut driver.state {
+                    ordinary.flush_memory()?;
                 }
                 Ok(())
             }
@@ -205,14 +205,13 @@ impl FusedAggSink {
                     .into_inner()
             }
         };
-        driver.check_poison()?;
         match driver.state {
             DriverStateKind::Primitive(inner) => Ok(FusedDriverOutcome::Primitive(
                 inner.into_mode(),
                 driver.reservation,
             )),
-            DriverStateKind::Fallback(agg_sink) => {
-                let (state, res) = agg_sink.finish()?;
+            DriverStateKind::Fallback(ordinary) => {
+                let (state, res) = ordinary.finish()?;
                 Ok(FusedDriverOutcome::Fallback(Box::new(state), res))
             }
         }
