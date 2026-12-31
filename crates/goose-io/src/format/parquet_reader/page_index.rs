@@ -46,7 +46,7 @@ pub struct IndexFile<'a> {
     pub leaf_schema: Option<&'a Schema>,
     pub pread: Option<&'a crate::pread::PreadFile>,
     pub tail_bytes: Option<&'a Bytes>,
-    pub(crate) regions: std::collections::BTreeMap<u64, Bytes>,
+    pub regions: std::collections::BTreeMap<u64, Bytes>,
 }
 
 impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
@@ -64,12 +64,12 @@ impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
     }
 }
 
-pub(crate) struct PagePlanRequest<'a> {
-    pub(crate) rg_idx: usize,
-    pub(crate) projection: &'a [usize],
-    pub(crate) predicates: Option<&'a [(usize, Vec<EarlyPredicate>)]>,
-    pub(crate) store: Option<&'a Arc<dyn ObjectStore>>,
-    pub(crate) coalesce: CoalesceOptions,
+pub struct PagePlanRequest<'a> {
+    pub rg_idx: usize,
+    pub projection: &'a [usize],
+    pub predicates: Option<&'a [(usize, Vec<EarlyPredicate>)]>,
+    pub store: Option<&'a Arc<dyn ObjectStore>>,
+    pub coalesce: CoalesceOptions,
 }
 
 impl PageIndexCache {
@@ -122,7 +122,7 @@ impl PageIndexCache {
     /// columns are read first; offset indexes are read only when a column index
     /// rejects at least one page. `probe` skips predicate columns whose page index
     /// has stopped pruning and records the outcome for the rest.
-    pub(crate) fn plan_probed(
+    pub fn plan_probed(
         &self,
         file: &IndexFile<'_>,
         req: &PagePlanRequest<'_>,
@@ -391,7 +391,7 @@ pub fn bloom_excludes(
     )
 }
 
-pub(crate) fn bloom_excludes_leaves(
+pub fn bloom_excludes_leaves(
     file: &IndexFile<'_>,
     leaves: &[std::ops::Range<usize>],
     group: usize,

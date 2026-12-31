@@ -35,13 +35,13 @@ use goose_io::caching::close_process_cache;
 use goose_io::caching::install_process_cache;
 use goose_io::caching::process_cache;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::rest_client::IcebergRestClient;
 use goose_session::SessionContext;
 use serde_json::json;
 
@@ -125,7 +125,7 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
     tokio::task::spawn_blocking(move || {
         let location = format!("S3A://{TEST_BUCKET}/retention");
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
-        goose_io::IcebergTableWriter::create_empty_table_location(
+        goose_lakehouse::IcebergTableWriter::create_empty_table_location(
             &location,
             &schema,
             &[],
@@ -136,7 +136,7 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
         .unwrap();
         bg.insert("retention/metadata/unreferenced.txt", b"extra".to_vec());
         // Ad-hoc orphan retention enforces a 24-hour floor.
-        let too_short = goose_io::iceberg::remove_orphan_files_location(
+        let too_short = goose_lakehouse::iceberg::remove_orphan_files_location(
             &location,
             Some(0),
             false,
@@ -157,7 +157,7 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
                 .fixed_time(now)
                 .build()
                 .enter();
-            goose_io::iceberg::remove_orphan_files_location(
+            goose_lakehouse::iceberg::remove_orphan_files_location(
                 &location,
                 Some(86_400_000),
                 dry_run,
@@ -841,7 +841,7 @@ async fn check_remote_origin_counters() {
     let batch = rows_from_columns(&schema, &[&[ScalarValue::Int64(2), ScalarValue::Int64(40)]]);
     write_parquet_file(&dir.path().join("input.parquet"), &schema, &[batch], 1024).unwrap();
     let table = dir.path().join("orders");
-    let metadata_path = goose_io::IcebergTableWriter::create_empty_table_location(
+    let metadata_path = goose_lakehouse::IcebergTableWriter::create_empty_table_location(
         table.to_str().unwrap(),
         &schema,
         &[],
@@ -949,7 +949,7 @@ url_style="path""#
             ]),
         )
         .unwrap();
-        let table = goose_io::IcebergTableSource::open_location(
+        let table = goose_lakehouse::IcebergTableSource::open_location(
             "orders",
             "s3://fixture/orders",
             None,
@@ -972,8 +972,8 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
+    use goose_lakehouse::iceberg::expire_snapshots_location;
     use goose_session::SqlOutput;
 
     const BUCKET: &str = "tt-bucket";
@@ -1036,7 +1036,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
                  TO '{uri}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
             ))
             .unwrap();
-        let s1 = goose_io::IcebergTableSource::open_location("m1", &uri, None, creds.clone())
+        let s1 = goose_lakehouse::IcebergTableSource::open_location("m1", &uri, None, creds.clone())
             .unwrap()
             .current_snapshot_id()
             .unwrap();
@@ -1049,7 +1049,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
             c2.execute_etl_sql("INSERT INTO remote_events SELECT 2::BIGINT AS id, 20::BIGINT AS val")
                 .unwrap();
         }
-        let s2 = goose_io::IcebergTableSource::open_location("m2", &uri, None, creds.clone())
+        let s2 = goose_lakehouse::IcebergTableSource::open_location("m2", &uri, None, creds.clone())
             .unwrap()
             .current_snapshot_id()
             .unwrap();
@@ -1063,7 +1063,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
             c3.execute_etl_sql("INSERT INTO remote_events SELECT 3::BIGINT AS id, 30::BIGINT AS val")
                 .unwrap();
         }
-        let s3 = goose_io::IcebergTableSource::open_location("m3", &uri, None, creds.clone())
+        let s3 = goose_lakehouse::IcebergTableSource::open_location("m3", &uri, None, creds.clone())
             .unwrap()
             .current_snapshot_id()
             .unwrap();
@@ -1171,8 +1171,8 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
+    use goose_lakehouse::iceberg::expire_snapshots_location;
     use goose_session::SqlOutput;
 
     const BUCKET: &str = "meta-bucket";

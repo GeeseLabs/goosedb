@@ -41,7 +41,53 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::basic::SortOrder;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
-use roaring::RoaringTreemap;
+/// Row-position bitmap abstraction for Parquet scans with position deletes.
+///
+/// Lakehouse layers (such as Iceberg v2/v3 position deletes and Puffin deletion vectors)
+/// implement this trait over `RoaringTreemap` without coupling `goose-io` to `roaring`.
+pub trait RowDeleteMask: fmt::Debug + Send + Sync {
+    fn is_empty(&self) -> bool;
+    fn contains(&self, row: u64) -> bool;
+    fn range_cardinality(&self, start: u64, end_exclusive: u64) -> u64;
+    fn range_cardinality_from(&self, start: u64) -> u64;
+}
+
+/// Compact sorted-vector [`RowDeleteMask`] for tests and small delete sets without pulling in
+/// `roaring`.
+#[derive(Debug, Clone, Default)]
+pub struct SortedRowDeleteMask(Vec<u64>);
+
+impl SortedRowDeleteMask {
+    pub fn from_unsorted(mut rows: Vec<u64>) -> Self {
+        rows.sort_unstable();
+        rows.dedup();
+        Self(rows)
+    }
+}
+
+impl RowDeleteMask for SortedRowDeleteMask {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains(&self, row: u64) -> bool {
+        self.0.binary_search(&row).is_ok()
+    }
+
+    fn range_cardinality(&self, start: u64, end_exclusive: u64) -> u64 {
+        if start >= end_exclusive {
+            return 0;
+        }
+        let lo = self.0.partition_point(|&r| r < start);
+        let hi = self.0.partition_point(|&r| r < end_exclusive);
+        (hi - lo) as u64
+    }
+
+    fn range_cardinality_from(&self, start: u64) -> u64 {
+        let lo = self.0.partition_point(|&r| r < start);
+        (self.0.len() - lo) as u64
+    }
+}
 
 use crate::IoError;
 use crate::object_store::ObjectStore;
@@ -49,7 +95,7 @@ use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::parquet_reader::prefetch::PrefetchMorselTicket;
 use crate::pread::PreadFile;
 
-pub(crate) fn collect_morsel(
+pub fn collect_morsel(
     source: &dyn TableSource,
     morsel: &IoMorsel,
     batch_size: usize,
@@ -62,7 +108,7 @@ pub(crate) fn collect_morsel(
     Ok(batches)
 }
 
-pub(crate) fn emit_window(
+pub fn emit_window(
     batch: RowVector,
     batch_size: usize,
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
@@ -106,7 +152,7 @@ pub struct ParquetMorsel {
     /// A projected root with no entry supplies its complete Variant value.
     pub struct_leaf_paths: Option<Arc<std::collections::HashMap<usize, Vec<Vec<String>>>>>,
     pub full_schema: Arc<Schema>,
-    pub delete_positions: Option<Arc<RoaringTreemap>>,
+    pub delete_positions: Option<Arc<dyn RowDeleteMask>>,
     pub cached_metadata: Option<Arc<ParquetMetaData>>,
     /// Original footer flags. Decoded integer statistics do not preserve explicit false flags.
     pub exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
@@ -115,7 +161,7 @@ pub struct ParquetMorsel {
     pub scan_filters: Arc<Vec<Expr>>,
     pub filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
     pub object_store: Option<Box<ObjectStoreMorselContext>>,
-    pub(crate) plan: Option<Box<crate::parquet_reader::ParquetMorselPlan>>,
+    pub plan: Option<Box<crate::parquet_reader::ParquetMorselPlan>>,
 }
 
 impl fmt::Debug for ParquetMorsel {
@@ -184,26 +230,21 @@ impl ParquetMorsel {
         self.struct_leaf_paths = (!paths.is_empty()).then(|| Arc::new(paths));
     }
 
-    pub(crate) fn projected_range_bytes(
-        bytes: u64,
-        total_rows: usize,
-        start: usize,
-        rows: usize,
-    ) -> u64 {
+    pub fn projected_range_bytes(bytes: u64, total_rows: usize, start: usize, rows: usize) -> u64 {
         let prefix = |row: usize| {
             u128::from(bytes) * row.min(total_rows) as u128 / total_rows.max(1) as u128
         };
         (prefix(start.saturating_add(rows)) - prefix(start)) as u64
     }
 
-    pub(crate) fn range_bytes(meta: &ParquetMetaData, rg: usize, rows: usize) -> Option<u64> {
+    pub fn range_bytes(meta: &ParquetMetaData, rg: usize, rows: usize) -> Option<u64> {
         let rg = meta.row_groups().get(rg)?;
         let bytes = u128::try_from(rg.compressed_size()).ok()?;
         let total = u128::try_from(rg.num_rows()).ok()?.max(1);
         u64::try_from((bytes * rows as u128).div_ceil(total)).ok()
     }
 
-    pub(crate) fn local_metadata(&self) -> Option<&ParquetMetaData> {
+    pub fn local_metadata(&self) -> Option<&ParquetMetaData> {
         self.cached_metadata.as_deref()
     }
 
@@ -307,7 +348,7 @@ impl ParquetMorsel {
         })
     }
 
-    pub(crate) fn integer_bounds(&self, output: usize) -> Option<(i64, i64)> {
+    pub fn integer_bounds(&self, output: usize) -> Option<(i64, i64)> {
         if !self.runtime_filters.is_empty() || !self.scan_filters.is_empty() {
             return None;
         }
@@ -481,7 +522,7 @@ pub fn source_partition_columns(source: &dyn TableSource) -> Vec<String> {
 
 /// Accumulates [`goose_vector::TableSource::estimated_key_spread`] over storage units.
 #[derive(Default)]
-pub(crate) struct KeySpread {
+pub struct KeySpread {
     domain: Option<(i128, i128)>,
     rows: f64,
     weighted_span: f64,
@@ -489,11 +530,7 @@ pub(crate) struct KeySpread {
 
 impl KeySpread {
     /// Returns `None` when a unit with non-null keys has no integer bounds.
-    pub(crate) fn add(
-        &mut self,
-        rows: u64,
-        stats: &goose_function::stats::ColumnStats,
-    ) -> Option<()> {
+    pub fn add(&mut self, rows: u64, stats: &goose_function::stats::ColumnStats) -> Option<()> {
         if rows == 0 || stats.null_count == Some(rows) {
             return Some(());
         }
@@ -509,7 +546,7 @@ impl KeySpread {
         Some(())
     }
 
-    pub(crate) fn finish(self) -> Option<f64> {
+    pub fn finish(self) -> Option<f64> {
         let (min, max) = self.domain?;
         Some(
             self.weighted_span
@@ -521,13 +558,13 @@ impl KeySpread {
 
 /// Deterministic 128-bit FNV-1a fingerprint used to derive zero-I/O table statistics versions
 /// from resident metadata.
-pub(crate) struct StatsFingerprint {
+pub struct StatsFingerprint {
     lo: u64,
     hi: u64,
 }
 
 impl StatsFingerprint {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let mut fp = Self {
             lo: 0xcbf2_9ce4_8422_2325,
             hi: 0xaf63_dc4c_8601_ec8c,
@@ -536,7 +573,7 @@ impl StatsFingerprint {
         fp
     }
 
-    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+    pub fn bytes(&mut self, bytes: &[u8]) {
         self.u64(bytes.len() as u64);
         for &b in bytes {
             self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
@@ -544,11 +581,11 @@ impl StatsFingerprint {
         }
     }
 
-    pub(crate) fn str(&mut self, s: &str) {
+    pub fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
 
-    pub(crate) fn u64(&mut self, n: u64) {
+    pub fn u64(&mut self, n: u64) {
         for b in n.to_le_bytes() {
             self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
             self.hi = (self.hi ^ u64::from(b.wrapping_add(0x37))).wrapping_mul(0x0100_0000_01b3);
@@ -565,7 +602,7 @@ impl StatsFingerprint {
         }
     }
 
-    pub(crate) fn opt_i64(&mut self, n: Option<i64>) {
+    pub fn opt_i64(&mut self, n: Option<i64>) {
         match n {
             Some(v) => {
                 self.u64(1);
@@ -575,13 +612,13 @@ impl StatsFingerprint {
         }
     }
 
-    pub(crate) fn finish(self, prefix: &str) -> String {
+    pub fn finish(self, prefix: &str) -> String {
         format!("{prefix}:{:016x}{:016x}", self.lo, self.hi)
     }
 }
 
 /// Trivial cursor that yields zero batches.
-pub(crate) struct EmptyCursor;
+pub struct EmptyCursor;
 
 impl MorselBatchCursor for EmptyCursor {
     fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
@@ -633,7 +670,7 @@ pub(crate) fn wait_for_io(
 
 /// Drives any [`MorselBatchCursor`] synchronously to completion (or early stop),
 /// parking on the cursor's [`IoWakeSignal`] with deadline enforcement whenever I/O is pending.
-pub(crate) fn drive_cursor_blocking(
+pub fn drive_cursor_blocking(
     mut cursor: Box<dyn MorselBatchCursor>,
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
@@ -653,16 +690,18 @@ pub(crate) fn drive_cursor_blocking(
 /// Builds a selectivity vector excluding deleted row positions in
 /// `[file_row_start, file_row_start + num_rows)`. Returns `None` when no row in the span is
 /// deleted, using O(log n) `range_cardinality` to avoid bitmap construction on untouched spans.
-pub(crate) fn build_delete_selectivity(
+pub fn build_delete_selectivity(
     num_rows: usize,
     file_row_start: u64,
-    deletes: &RoaringTreemap,
+    deletes: &dyn RowDeleteMask,
 ) -> Option<SelectivityVector> {
     if num_rows == 0 || deletes.is_empty() {
         return None;
     }
-    let file_row_end = file_row_start.saturating_add(num_rows as u64);
-    let deleted_in_span = deletes.range_cardinality(file_row_start..file_row_end);
+    let deleted_in_span = match file_row_start.checked_add(num_rows as u64) {
+        Some(end) => deletes.range_cardinality(file_row_start, end),
+        None => deletes.range_cardinality_from(file_row_start),
+    };
     if deleted_in_span == 0 {
         return None;
     }

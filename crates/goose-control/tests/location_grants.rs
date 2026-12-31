@@ -139,10 +139,10 @@ fn control_plane_enforces_location_grants_for_read_write_and_actionable_hints() 
 
     // 7. P0-1: Workspace reload mounting an ungranted remote prefix MUST fail closed against the
     //    host's remote --grant ceiling, and a granted sub-prefix stays read-only (never widened).
-    let mut evil_ws = goose_io::workspace::WorkspaceSpec::default();
+    let mut evil_ws = goose_lakehouse::workspace::WorkspaceSpec::default();
     evil_ws.catalogs.insert(
         "pwn".to_owned(),
-        goose_io::workspace::CatalogSpec::Directory {
+        goose_lakehouse::workspace::CatalogSpec::Directory {
             uri: "s3://ungranted/pwn".to_owned(),
             auth: None,
             read_only: false,
@@ -155,10 +155,10 @@ fn control_plane_enforces_location_grants_for_read_write_and_actionable_hints() 
         .unwrap_err();
     assert_eq!(reload_err.code, ErrorCode::AccessDenied, "{reload_err}");
 
-    let mut sub_ws = goose_io::workspace::WorkspaceSpec::default();
+    let mut sub_ws = goose_lakehouse::workspace::WorkspaceSpec::default();
     sub_ws.catalogs.insert(
         "sub".to_owned(),
-        goose_io::workspace::CatalogSpec::Directory {
+        goose_lakehouse::workspace::CatalogSpec::Directory {
             uri: "s3://bucket/wh/sub".to_owned(),
             auth: None,
             read_only: false,

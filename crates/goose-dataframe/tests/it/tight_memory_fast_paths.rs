@@ -22,9 +22,9 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
-use goose_io::GooseFileWriter;
-use goose_io::GooseWriteOptions;
 use goose_ir::ScalarValue;
+use goose_lakehouse::GooseFileWriter;
+use goose_lakehouse::GooseWriteOptions;
 use goose_session::SessionContext;
 
 use crate::parquet_fixture::collect_rows;
@@ -162,7 +162,7 @@ fn partitioned_running_sum_fits_with_and_without_prefix_scan() {
             let workers: Vec<_> = (0..2)
                 .map(|i| {
                     let spill = dir.path().join(format!("worker{i}"));
-                    let storage = goose_io::io_storage_provider_with_spill_dir(Some(spill));
+                    let storage = goose_lakehouse::io_storage_provider_with_spill_dir(Some(spill));
                     WorkerNode::start_with_storage("127.0.0.1:0", config.clone(), storage).unwrap()
                 })
                 .collect();

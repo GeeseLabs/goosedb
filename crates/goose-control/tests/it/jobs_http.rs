@@ -2854,7 +2854,7 @@ async fn query_timeout_bounds_wait_even_while_a_reader_is_blocked() {
 #[derive(Debug)]
 struct FixtureReader;
 
-impl goose_io::FormatDriver for FixtureReader {
+impl goose_lakehouse::FormatDriver for FixtureReader {
     fn name(&self) -> &str {
         "fixture"
     }
@@ -2863,7 +2863,7 @@ impl goose_io::FormatDriver for FixtureReader {
     }
     fn open_table(
         &self,
-        ctx: &goose_io::FormatOpenContext<'_>,
+        ctx: &goose_lakehouse::FormatOpenContext<'_>,
     ) -> exn::Result<Arc<dyn goose_io::TableSource>, goose_io::IoError> {
         assert_eq!(
             ctx.location_policy().local,
@@ -3259,7 +3259,7 @@ async fn stale_insert_guard_is_a_conflict() {
         allowed_local_roots: vec![dir.path().to_owned()],
         ..Default::default()
     });
-    let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         r#"[defaults]
 catalog="lake.sales"
 [catalogs.lake]

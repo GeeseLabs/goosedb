@@ -21,72 +21,13 @@ use goose_ir::VariantBuilder;
 use goose_parquet::variant;
 use goose_vector::RowVector;
 use parquet::file::metadata::ParquetMetaData;
-pub(crate) use variant::has_nested_parquet_fields;
-pub(crate) use variant::root_leaf_ranges;
-pub(crate) use variant::top_level_parquet_schema_lenient;
+pub use variant::ArrowScanCache;
+pub use variant::has_nested_parquet_fields;
+pub use variant::root_leaf_ranges;
+pub use variant::top_level_parquet_schema_lenient;
 
 use crate::IoError;
-use crate::iceberg::reader::variant_evolution;
-use crate::iceberg::reader::variant_evolution::EvolvedField;
 use crate::table_source::ParquetMorsel;
-
-pub(crate) mod test_internal {
-    #[derive(Debug, Default, Clone)]
-    pub struct ArrowScanCache {
-        pub inner: goose_parquet::variant::ArrowScanCache,
-        pub(crate) iceberg_fields: std::collections::HashMap<
-            usize,
-            std::sync::Arc<crate::iceberg::reader::variant_evolution::EvolvedField>,
-        >,
-    }
-}
-pub(crate) use test_internal::ArrowScanCache;
-
-impl ArrowScanCache {
-    pub fn select_iceberg_children(
-        &mut self,
-        metadata: &ParquetMetaData,
-        root: usize,
-        leaf_start: usize,
-        selected: &crate::iceberg::metadata::IcebergField,
-        names: Option<&Arc<std::collections::HashMap<String, i32>>>,
-    ) -> exn::Result<Vec<usize>, IoError> {
-        let schema = self.inner.schema(metadata)?;
-        let field = EvolvedField {
-            logical: selected.clone(),
-            names: names.map(Arc::clone),
-            leaf_start,
-        };
-        let (layout, leaves) = field.plan(&schema, root)?;
-        self.inner.set_projection(root, layout, leaves.clone());
-        self.iceberg_fields.insert(root, Arc::new(field));
-        Ok(leaves)
-    }
-
-    pub fn projected_iceberg(
-        &self,
-        meta: &ParquetMetaData,
-        paths: &[(usize, Arc<[Vec<String>]>)],
-    ) -> Option<Self> {
-        let mut cache = self.clone();
-        for (root, paths) in paths {
-            let source = self.iceberg_fields.get(root)?;
-            let mut field = source.logical.clone();
-            let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            variant_evolution::project_struct(&mut field.ty, &paths);
-            cache
-                .select_iceberg_children(
-                    meta,
-                    *root,
-                    source.leaf_start,
-                    &field,
-                    source.names.as_ref(),
-                )
-                .ok()?;
-        }
-        Some(cache)
-    }
-}
 
 /// The native decoder addresses physical leaf columns. Convert scalar roots to leaf indices
 /// when nested columns exist elsewhere in the file.
@@ -113,7 +54,7 @@ pub(crate) fn native_scalar_layout(
     Some((native, native_projection))
 }
 
-pub(crate) fn read_arrow_rows(
+pub fn read_arrow_rows(
     morsel: &ParquetMorsel,
     metadata: &ParquetMetaData,
     cache: Option<&ArrowScanCache>,
@@ -127,7 +68,7 @@ pub(crate) fn read_arrow_rows(
     }
     let spec = variant::ArrowReadSpec {
         metadata,
-        cache: cache.map(|cache| &cache.inner),
+        cache,
         proj_indices,
         proj_schema,
         batch_size,
@@ -193,7 +134,7 @@ pub(crate) fn open_arrow_rows(
 }
 
 /// Converts a `serde_json::Value` directly into a Goose binary [`goose_ir::VariantValue`].
-pub(crate) fn serde_json_to_variant_value(
+pub fn serde_json_to_variant_value(
     v: &serde_json::Value,
 ) -> exn::Result<goose_ir::VariantValue, IoError> {
     let mut vb = VariantBuilder::new();

@@ -1451,7 +1451,7 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
     let first_run = Arc::new(OnceLock::new());
     let failed = Arc::new(AtomicBool::new(false));
     let delivered = Arc::new(AtomicUsize::new(0));
-    let storage = Arc::new(goose_io::IoStorageProvider::default());
+    let storage = Arc::new(goose_lakehouse::IoStorageProvider::default());
     for id in 0..width {
         let worker =
             WorkerNode::start_with_storage("127.0.0.1:0", cfg.clone(), storage.clone()).unwrap();

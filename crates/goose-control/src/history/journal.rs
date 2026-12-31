@@ -68,7 +68,7 @@ impl QueryHistory {
         if !dir.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("Expected a query history directory"));
         }
-        let owner = goose_io::sink::open_lock_file(&dir.join(".history.lock"))?;
+        let owner = goose_lakehouse::sink::open_lock_file(&dir.join(".history.lock"))?;
         owner.try_lock().map_err(io::Error::other)?;
         let path = dir.join("queries.jsonl");
         if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {

@@ -164,10 +164,10 @@ async fn read_only_allows_declarative_cluster_reload_and_enforces_admin_scope() 
         .with_workspace_file(ws_path.clone());
     let target = base.clone();
     let control = base.with_reloader(Arc::new(move || {
-        let loaded = goose_io::workspace::load_from_path(
+        let loaded = goose_lakehouse::workspace::load_from_path(
             &ws_for_reload,
             None,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .map_err(ControlError::from_io)?;
         target.reload_workspace_with_summary(None, Some(&loaded.spec))
@@ -366,7 +366,7 @@ async fn s3_workspace_conditional_load_and_declarative_reload() {
     let reload_source = source.clone();
     let control = base.with_reloader(Arc::new(move || {
         let doc = reload_source.load()?;
-        let spec = goose_io::workspace::WorkspaceSpec::parse(&doc.content)
+        let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&doc.content)
             .map_err(ControlError::from_io)?;
         target.reload_workspace_with_summary(None, Some(&spec))
     }));
@@ -419,7 +419,7 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
     use std::sync::atomic::Ordering;
 
     let spec_for = |name: &str| {
-        goose_io::workspace::WorkspaceSpec::parse(&format!(
+        goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
             "[catalogs.{name}]\ntype = \"sample\"\ndataset = \"market\"\n"
         ))
         .unwrap()
@@ -427,7 +427,8 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
     let spec_alpha = spec_for("alpha");
     let spec_beta = spec_for("beta");
     let invalid_spec =
-        goose_io::workspace::WorkspaceSpec::parse("[defaults]\ncatalog = \"missing\"\n").unwrap();
+        goose_lakehouse::workspace::WorkspaceSpec::parse("[defaults]\ncatalog = \"missing\"\n")
+            .unwrap();
 
     let control = ControlPlane::new(ControlPlaneConfig::default())
         .with_job_store(Arc::new(MemoryJobStore::new(32)), JobOptions::default())

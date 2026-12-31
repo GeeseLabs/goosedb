@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_io::IcebergTableMetadata;
-use goose_io::IcebergTableSource;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::IcebergTableMetadata;
+use goose_lakehouse::IcebergTableSource;
 use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -229,8 +229,11 @@ fn lake_workspace(warehouse: &Path) -> String {
 
 fn lake_session(workspace: &str) -> SessionContext {
     let mut ctx = SessionContext::new();
-    ctx.apply_workspace_text(workspace, goose_io::workspace::TrustPosture::TrustedHost)
-        .unwrap();
+    ctx.apply_workspace_text(
+        workspace,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
+    )
+    .unwrap();
     ctx
 }
 
@@ -241,8 +244,8 @@ fn lake_control(workspace: &str) -> ControlPlane {
     });
     control
         .apply_workspace(
-            &goose_io::workspace::WorkspaceSpec::parse(workspace).unwrap(),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            &goose_lakehouse::workspace::WorkspaceSpec::parse(workspace).unwrap(),
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     control
@@ -575,8 +578,8 @@ fn persistent_and_temp_views_share_principal_current_user_ssot() {
     });
     control
         .apply_workspace(
-            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            &goose_lakehouse::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
 

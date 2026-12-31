@@ -68,20 +68,13 @@ pub mod local_scan {
     pub use crate::local_scan::LocalUringDriver;
 }
 
-pub mod location {
-    pub use crate::location::parquet_member;
-}
-
 pub mod object_store {
     pub use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
 
+    pub use crate::object_store::meta_pipeline;
     pub use crate::object_store::sim::AsyncTokenBucket;
     pub use crate::object_store::span_internal::CoalescedSpan;
     pub use crate::object_store::test_internal::JoinAllResults;
-
-    pub mod meta_pipeline {
-        pub use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
-    }
 
     pub fn spawn_io<F>(future: F) -> tokio::task::JoinHandle<F::Output>
     where
@@ -362,56 +355,6 @@ pub mod shuffle_store {
     }
 }
 
-pub mod sink {
-    pub const GOOSE_STRIPE_ENCODE_COPIES: usize = crate::sink::GOOSE_STRIPE_ENCODE_COPIES;
-    pub use crate::sink::memory::GooseMemory;
-    pub use crate::sink::memory::IcebergLayoutKey;
-    pub use crate::sink::memory::RetainedOutput;
-
-    pub mod lock {
-        pub use crate::sink::lock::lock_sink_target;
-    }
-
-    pub fn shared_iceberg_write_layout(
-        key: Option<IcebergLayoutKey>,
-        resolve: impl FnOnce() -> exn::Result<
-            (
-                std::sync::Arc<crate::iceberg::metadata::IcebergSchema>,
-                crate::iceberg::metadata::IcebergDataFormat,
-            ),
-            crate::IoError,
-        >,
-    ) -> exn::Result<
-        (
-            std::sync::Arc<crate::iceberg::metadata::IcebergSchema>,
-            crate::iceberg::metadata::IcebergDataFormat,
-        ),
-        crate::IoError,
-    > {
-        crate::sink::shared_iceberg_write_layout(key, resolve)
-    }
-
-    pub trait SinkConfigTestExt {
-        fn goose_write_options(&self) -> crate::goose_db::GooseWriteOptions;
-    }
-
-    impl SinkConfigTestExt for crate::sink::SinkConfig {
-        fn goose_write_options(&self) -> crate::goose_db::GooseWriteOptions {
-            self.goose_write_options()
-        }
-    }
-
-    pub trait DriverSinkWriterTestExt {
-        fn set_memory_reservations(&mut self, reservations: goose_vector::SinkMemoryReservations);
-    }
-
-    impl DriverSinkWriterTestExt for crate::sink::DriverSinkWriter {
-        fn set_memory_reservations(&mut self, reservations: goose_vector::SinkMemoryReservations) {
-            self.set_memory_reservations(reservations);
-        }
-    }
-}
-
 pub mod spill {
     pub const SPILL_DIR_PREFIX: &str = crate::spill::SPILL_DIR_PREFIX;
     pub use crate::spill::DiskSpillRuntime;
@@ -420,24 +363,19 @@ pub mod spill {
 
 pub mod stage_scan {
     pub const CUSTOM_STAGE_SCAN: u8 = crate::stage_scan::CUSTOM_STAGE_SCAN;
-    pub use crate::stage_scan::decode_stage_source;
     pub use crate::stage_scan::encode_custom_stage_source;
     pub use crate::stage_scan::encode_custom_stage_source_with_options;
     pub const STAGE_HEADER_LEN: usize = crate::stage_scan::STAGE_HEADER_LEN;
-    pub use crate::stage_scan::test_internal::IcebergStageDataEntry;
-    pub use crate::stage_scan::test_internal::IcebergStageScan;
     pub use crate::stage_scan::test_internal::IoStageScanPayload;
     pub use crate::stage_scan::test_internal::ParquetStageFile;
     pub use crate::stage_scan::test_internal::ParquetStageScan;
+    pub use crate::stage_scan::test_internal::RawStageJson;
     pub use crate::stage_scan::test_internal::TextStageFile;
     pub use crate::stage_scan::test_internal::TextStageScan;
-    pub use crate::stage_scan::test_internal::WireDataFileEntry;
-    pub use crate::stage_scan::test_internal::WireDataType;
     pub use crate::stage_scan::test_internal::WireField;
     pub use crate::stage_scan::test_internal::WireScalar;
     pub use crate::stage_scan::test_internal::WireSchema;
     pub use crate::stage_scan::test_internal::WireTextFormat;
-    pub use crate::stage_scan::test_internal::WireTrackedFile;
 
     pub fn encode_io_stage_scan(
         payload: &IoStageScanPayload,

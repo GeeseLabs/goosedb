@@ -45,7 +45,7 @@ use crate::adaptive_encoder::PROBE_BYTES;
 use crate::adaptive_encoder::SAMPLE_BYTES;
 use crate::adaptive_encoder::SAMPLE_ROWS;
 
-pub(crate) mod encoder_profile_serde {
+pub mod encoder_profile_serde {
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(remote = "crate::adaptive_encoder::EncoderProfile")]
     pub(crate) enum EncoderProfileDef {
@@ -54,14 +54,14 @@ pub(crate) mod encoder_profile_serde {
         CompactArchive,
     }
 
-    pub(crate) fn serialize<S: serde::Serializer>(
+    pub fn serialize<S: serde::Serializer>(
         profile: &crate::adaptive_encoder::EncoderProfile,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         EncoderProfileDef::serialize(profile, serializer)
     }
 
-    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<crate::adaptive_encoder::EncoderProfile, D::Error> {
         EncoderProfileDef::deserialize(deserializer)
@@ -287,7 +287,7 @@ pub(crate) fn measure(
             ScalarValue::Decimal128(n, ..) => append(&n.to_le_bytes()),
             ScalarValue::Boolean(b) => append(&[u8::from(*b)]),
             ScalarValue::Utf8(s) if uuid => {
-                let id = crate::iceberg::stored_type::parse_uuid(s)
+                let id = crate::format::arrow_batch::parse_uuid(s)
                     .ok_or_else(|| IoError::data_corruption("Invalid UUID in Parquet sample"))?;
                 append(&id);
             }

@@ -28,8 +28,8 @@ use std::path::PathBuf;
 use goose_control::split_sql_statement_ranges;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
-use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use self::connection::Connection;
 pub(crate) use self::connection::connection_words;

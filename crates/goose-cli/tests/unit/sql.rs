@@ -129,7 +129,7 @@ fn embedded_warehouse_kind_and_explain_display() {
     let catalog = local("https://catalog.example");
     assert!(matches!(
         catalog.baseline.catalogs["main"],
-        goose_io::workspace::CatalogSpec::IcebergRest { .. }
+        goose_lakehouse::workspace::CatalogSpec::IcebergRest { .. }
     ));
     let sql = local(":memory:");
     for mode in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE"] {
@@ -153,7 +153,7 @@ fn sql_use_switches_session_catalog_and_namespace_and_rejects_unknown() {
     let mut spec = sql.session.workspace();
     spec.catalogs.insert(
         "lake".to_owned(),
-        goose_io::workspace::CatalogSpec::Directory {
+        goose_lakehouse::workspace::CatalogSpec::Directory {
             uri: dir.path().to_string_lossy().into_owned(),
             auth: None,
             read_only: true,
@@ -228,7 +228,7 @@ fn file_warehouse_use_memory_clears_baseline_main_catalog() {
 
     // Switching to a workspace catalog and back to `memory` clears both workspace default and
     // baseline `main`.
-    let spec: goose_io::workspace::WorkspaceSpec = toml::from_str(
+    let spec: goose_lakehouse::workspace::WorkspaceSpec = toml::from_str(
         "version = 1\n[defaults]\ncatalog = \"demo\"\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
     )
     .unwrap();

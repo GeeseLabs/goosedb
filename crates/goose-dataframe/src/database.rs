@@ -37,13 +37,13 @@ use goose_io::LocationPolicy;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::close_process_cache_in;
 use goose_io::caching::install_process_cache_in;
-use goose_io::workspace::CatalogSpec;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::TenantTag;
+use goose_lakehouse::workspace::CatalogSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::CatalogMetadata;
 use goose_session::SessionContext;
 use goose_vector::RowVector;
@@ -335,7 +335,7 @@ impl Database {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 workspace.catalogs.entry("main".into())
             {
-                let mount = goose_io::mounts::MountSpec::new(
+                let mount = goose_lakehouse::mounts::MountSpec::new(
                     uri_or_path,
                     Some("main".into()),
                     [],
@@ -778,16 +778,16 @@ impl Session {
     #[cfg(feature = "test-utils")]
     pub fn apply_workspace(
         &self,
-        spec: &goose_io::workspace::WorkspaceSpec,
-        posture: goose_io::workspace::TrustPosture,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
+        posture: goose_lakehouse::workspace::TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
         self.apply_workspace_with_posture(spec, posture)
     }
 
     fn apply_workspace_with_posture(
         &self,
-        spec: &goose_io::workspace::WorkspaceSpec,
-        posture: goose_io::workspace::TrustPosture,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
+        posture: goose_lakehouse::workspace::TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
         let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();

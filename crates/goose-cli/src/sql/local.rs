@@ -22,9 +22,9 @@ use std::time::Duration;
 
 use goose_dataframe::Database;
 use goose_dataframe::Session;
-use goose_io::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
 #[cfg(feature = "test-utils")]
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
 use crate::client;
@@ -217,7 +217,7 @@ impl LocalSql {
             sink_summary: profile
                 .sink_summary
                 .as_ref()
-                .map(goose_io::SinkCommitSummary::from_commit_info),
+                .map(goose_lakehouse::SinkCommitSummary::from_commit_info),
             schema,
             batches,
             plans,

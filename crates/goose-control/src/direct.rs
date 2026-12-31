@@ -136,7 +136,7 @@ impl ControlPlane {
                 let Some(ice) = resolved.source.as_deref().and_then(|source| {
                     source
                         .as_any()
-                        .downcast_ref::<goose_io::IcebergTableSource>()
+                        .downcast_ref::<goose_lakehouse::IcebergTableSource>()
                 }) else {
                     continue;
                 };
@@ -360,7 +360,7 @@ impl ControlPlane {
             true
         };
         let catalog_write_ok = match &target.catalog {
-            Some(goose_io::iceberg::CatalogTableTarget::S3Cas(cas)) => target
+            Some(goose_lakehouse::iceberg::CatalogTableTarget::S3Cas(cas)) => target
                 .credentials
                 .location_policy()
                 .check_write_path(&goose_io::child_uri(&cas.warehouse, "_catalog"))
@@ -465,7 +465,7 @@ impl ControlPlane {
                 .iter()
                 .map(String::as_str)
                 .chain(self.warehouse_dir.iter().filter_map(|path| path.to_str()))
-                .any(|root| goose_io::same_storage_location(root, &record.location))
+                .any(|root| goose_lakehouse::same_storage_location(root, &record.location))
         {
             exn::bail!(ControlError::invalid_sql(
                 "Refusing to purge the warehouse root"
@@ -609,7 +609,7 @@ impl ControlPlane {
                         let committed = outcome.committed;
                         if committed {
                             // Keep the status batch's row count separate from affected rows.
-                            sink_summary = Some(goose_io::SinkCommitSummary {
+                            sink_summary = Some(goose_lakehouse::SinkCommitSummary {
                                 target_path: goose_io::redact_uri(&outcome.target.location).into(),
                                 format: SinkFormat::Iceberg,
                                 write_mode: goose_ir::SinkWriteMode::Overwrite,
@@ -632,7 +632,7 @@ impl ControlPlane {
                                 || staged_refreshes.iter().any(
                                     |(expected_loc, expected_rev, fresh)| {
                                         self.catalog.get_table(&fresh.name).is_none_or(|cur| {
-                                            !goose_io::same_storage_location(
+                                            !goose_lakehouse::same_storage_location(
                                                 &cur.location,
                                                 expected_loc,
                                             ) || cur.fingerprint_revision() != *expected_rev
@@ -641,7 +641,7 @@ impl ControlPlane {
                                 )
                                 || staged_names.iter().any(|name| {
                                     self.catalog.get_table(name).is_none_or(|cur| {
-                                        !goose_io::same_storage_location(
+                                        !goose_lakehouse::same_storage_location(
                                             &cur.location,
                                             &opt_target.location,
                                         )
@@ -677,7 +677,7 @@ impl ControlPlane {
                                 state.session.catalog().keys().any(|name| {
                                     state.session.sink_target(name).is_some_and(|t| {
                                         t.format == SinkFormat::Iceberg
-                                            && goose_io::same_storage_location(
+                                            && goose_lakehouse::same_storage_location(
                                                 &t.path,
                                                 &opt_target.location,
                                             )
@@ -781,15 +781,14 @@ impl ControlPlane {
             let state = self.catalog.read_state();
             let mut names = std::collections::BTreeSet::new();
             for (name, stamp) in state.session.table_stamps() {
-                if goose_io::same_storage_location(&stamp.location, location) {
+                if goose_lakehouse::same_storage_location(&stamp.location, location) {
                     names.insert(name.clone());
                 }
             }
             for name in state.session.catalog().keys() {
-                if state
-                    .table_record(name)
-                    .is_some_and(|rec| goose_io::same_storage_location(&rec.location, location))
-                {
+                if state.table_record(name).is_some_and(|rec| {
+                    goose_lakehouse::same_storage_location(&rec.location, location)
+                }) {
                     names.insert(name.clone());
                 }
             }
@@ -863,7 +862,7 @@ fn validate_optimize_record(record: &TableRecord) -> exn::Result<(), ControlErro
     Ok(())
 }
 
-fn iceberg_needs_auto_compaction(ice: &goose_io::IcebergTableSource) -> bool {
+fn iceberg_needs_auto_compaction(ice: &goose_lakehouse::IcebergTableSource) -> bool {
     const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
     let Ok(delete_files) = ice.try_delete_file_count() else {
         return false;

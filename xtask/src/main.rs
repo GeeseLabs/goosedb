@@ -139,7 +139,7 @@ fn execute() -> Result<(), String> {
                 "run",
                 "--release",
                 "-p",
-                "goose-io",
+                "goose-lakehouse",
                 "--example",
                 "tpchgen",
                 "--",

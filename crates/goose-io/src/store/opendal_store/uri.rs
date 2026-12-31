@@ -85,7 +85,7 @@ pub fn is_remote_uri(location: &str) -> bool {
 }
 
 /// Returns true when `location` uses an `http://` or `https://` scheme.
-pub(crate) fn is_http_uri(location: &str) -> bool {
+pub fn is_http_uri(location: &str) -> bool {
     strip_any_scheme(location, &["http://", "https://"]).is_some()
 }
 
@@ -851,7 +851,7 @@ pub fn child_uri(base_uri: &str, rel_path: &str) -> String {
     format!("{base}/{encoded_rel}")
 }
 
-pub(crate) fn percent_encode_uri_path(raw: &str) -> String {
+pub fn percent_encode_uri_path(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric()

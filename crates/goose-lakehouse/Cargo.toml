@@ -1,0 +1,107 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+description = "Native .goose storage, Apache Iceberg v1-v3 lakehouse runtime, dataset sinks, and Goosefile workspaces"
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+name = "goose-lakehouse"
+publish = false
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+credential-test-fixtures = ["goose-io/credential-test-fixtures"]
+test-utils = [
+  "goose-format/test-utils",
+  "goose-io/test-utils",
+  "goose-parquet/test-utils",
+  "goose-vector/test-utils",
+]
+workspace-schema = ["dep:schemars"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+asyncband = { workspace = true, features = ["once-cell"] }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
+datasketches = { workspace = true, features = ["theta"] }
+exn = { workspace = true }
+fastant = { workspace = true }
+flate2 = { workspace = true }
+goose-format = { workspace = true }
+goose-function = { workspace = true }
+goose-iceberg-catalog = { workspace = true }
+goose-iceberg-spec = { workspace = true }
+goose-iceberg-workspace = { workspace = true }
+goose-io = { workspace = true }
+goose-ir = { workspace = true }
+goose-parquet = { workspace = true }
+goose-sample = { workspace = true }
+goose-vector = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+log = { workspace = true }
+lz4_flex = { workspace = true }
+parking_lot = { workspace = true }
+parquet = { workspace = true }
+quick-xml = { workspace = true }
+reqsign-aws-v4 = { workspace = true }
+reqsign-core = { workspace = true }
+reqwest = { workspace = true }
+roaring = { workspace = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = { workspace = true }
+toml = { workspace = true }
+zstd = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+cache2 = { workspace = true }
+clap = { workspace = true }
+futures-core = { workspace = true }
+goose-lakehouse = { workspace = true, features = [
+  "credential-test-fixtures",
+  "test-utils",
+  "workspace-schema",
+] }
+goose-test-kit = { workspace = true }
+num-integer = { workspace = true }
+opendal = { workspace = true }
+rand = { workspace = true }
+rand_pcg = { workspace = true }
+s1 = { workspace = true }
+snap = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tpchgen = { workspace = true }
+tpchgen-arrow = { workspace = true }
+
+[[example]]
+name = "tpchgen"
+test = true

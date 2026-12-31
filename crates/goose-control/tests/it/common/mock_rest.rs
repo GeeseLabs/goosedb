@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_io::test_utils::aws_credentials::sigv4::SigV4Verifier;
+use goose_lakehouse::test_utils::sigv4::SigV4Verifier;
 use parking_lot::Mutex;
 use serde_json::Value;
 use serde_json::json;

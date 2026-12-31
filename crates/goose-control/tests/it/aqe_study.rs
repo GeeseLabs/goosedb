@@ -129,7 +129,7 @@ fn attach(ctx: &mut SessionContext, warehouse: &Path) {
     );
     ctx.apply_workspace(
         &crate::common::workspace(&dsl),
-        goose_io::workspace::TrustPosture::TrustedHost,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
 }

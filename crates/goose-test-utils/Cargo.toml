@@ -37,6 +37,7 @@ fuzz = [
   "goose-distributed/test-utils",
   "goose-exec/test-utils",
   "goose-io/test-utils",
+  "goose-lakehouse/test-utils",
 ]
 test-utils = [
   "goose-dataframe/test-utils",
@@ -53,6 +54,7 @@ goose-exec = { workspace = true }
 goose-function = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-lakehouse = { workspace = true }
 goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-test-kit = { workspace = true }

@@ -15,13 +15,13 @@
 mod aggregates;
 mod alignment;
 mod cached_file;
-pub(crate) mod cursor;
+pub mod cursor;
 mod local_snapshot;
-pub(crate) mod metadata;
-pub(crate) mod morsel;
-pub(crate) mod page_index;
-pub(crate) mod planning;
-pub(crate) mod prefetch;
+pub mod metadata;
+pub mod morsel;
+pub mod page_index;
+pub mod planning;
+pub mod prefetch;
 mod stage;
 mod stats;
 mod table_source;
@@ -36,20 +36,20 @@ pub(crate) use alignment::ParquetAlignment;
 use alignment::ParquetLocalPrefetcher;
 pub(crate) use alignment::ParquetMorselPlan;
 use alignment::align_parquet_batch;
-pub(crate) use alignment::arm_parquet_prefetch;
-pub(crate) use alignment::indexed_morsel;
-pub(crate) use alignment::indexed_morsel_parts;
-pub(crate) use alignment::open_parquet_morsel_cursor;
+pub use alignment::arm_parquet_prefetch;
+pub use alignment::indexed_morsel;
+pub use alignment::indexed_morsel_parts;
+pub use alignment::open_parquet_morsel_cursor;
 #[cfg(feature = "test-utils")]
 pub(crate) use alignment::open_scan_cursor;
 pub(crate) use alignment::open_scan_cursor_in;
-pub(crate) use alignment::parallel_row_group_threshold;
+pub use alignment::parallel_row_group_threshold;
 pub(crate) use alignment::plan_parquet_prefetch;
-pub(crate) use alignment::prefetch_parquet_morsel;
-pub(crate) use alignment::read_parquet_morsel_streaming;
+pub use alignment::prefetch_parquet_morsel;
+pub use alignment::read_parquet_morsel_streaming;
 use alignment::requested_columns;
-pub(crate) use alignment::row_group_stride;
-pub(crate) use alignment::stream_parquet_or_hive;
+pub use alignment::row_group_stride;
+pub use alignment::stream_parquet_or_hive;
 pub(crate) use alignment::stream_parquet_or_hive_in;
 use alignment::tail_morsel;
 use alignment::unify_file_schemas;
@@ -58,11 +58,11 @@ use cached_file::Interrupt;
 pub use cached_file::LazyParquetFile;
 use cached_file::MAX_STAGE_INLINE_FOOTER_BYTES;
 pub(crate) use cached_file::ParquetFiles;
-pub(crate) use cached_file::ParquetListing;
+pub use cached_file::ParquetListing;
 use cached_file::initial_revision;
 pub(crate) use cached_file::is_parquet_ext;
-pub(crate) use cached_file::row_group_span;
-pub(crate) use cached_file::uninterrupted;
+pub use cached_file::row_group_span;
+pub use cached_file::uninterrupted;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_ir::stats::Estimate;
@@ -77,17 +77,17 @@ pub(crate) use stage::synthetic_parquet_table_source;
 use stage::validate_physical_hive_consistency;
 pub use stats::ColumnEstimates;
 
-pub(crate) use self::filter::collect_table_early_predicates;
-pub(crate) use self::filter::parquet_supports_exact_filter;
-pub(crate) use self::filter::parquet_supports_exact_runtime_filter;
+pub use self::filter::collect_table_early_predicates;
+pub use self::filter::parquet_supports_exact_filter;
+pub use self::filter::parquet_supports_exact_runtime_filter;
 pub(crate) use self::local_snapshot::Snapshots;
-pub(crate) use self::metadata::extract_rg_col_stats_with_order;
-pub(crate) use self::metadata::map_parquet_type;
+pub use self::metadata::extract_rg_col_stats_with_order;
+pub use self::metadata::map_parquet_type;
 pub use self::metadata::read_parquet_schema;
-pub(crate) use self::metadata::rg_compressed_bytes;
-pub(crate) use self::metadata::row_group_rows;
-pub(crate) use self::morsel::decode_rg_column_slice;
-pub(crate) use self::morsel::stream_planned_parquet_morsel;
+pub use self::metadata::rg_compressed_bytes;
+pub use self::metadata::row_group_rows;
+pub use self::morsel::decode_rg_column_slice;
+pub use self::morsel::stream_planned_parquet_morsel;
 use self::prefetch::ObjectStoreScanOptions;
 use crate::IoError;
 use crate::dataset_layout::PartitionLayoutSpec;
@@ -272,7 +272,7 @@ impl ParquetTableSource {
         )
     }
 
-    pub(crate) fn open_expanded_locations(
+    pub fn open_expanded_locations(
         name: impl Into<String>,
         expanded: &[ExpandedFile],
         listed_sizes: &HashMap<String, u64>,

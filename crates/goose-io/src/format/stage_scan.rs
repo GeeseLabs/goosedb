@@ -25,25 +25,22 @@ use goose_vector::WireGrantEntry;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::format_spi::FormatRegistry;
-use crate::format_spi::FormatStageContext;
-use crate::iceberg::IcebergTableSource;
 use crate::parquet_reader::ParquetTableSource;
 use crate::text_source::TextTableSource;
 
-pub(crate) mod custom;
-pub(crate) mod test_internal;
+pub mod custom;
+pub mod test_internal;
 
 use custom::decode_custom_stage_scan;
 pub use custom::encode_custom_stage_source;
 pub use custom::encode_custom_stage_source_with_options;
 
-const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
+pub const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
 const STAGE_SCAN_FORMAT_VERSION_V2: u8 = 2;
 const BUILTIN_STAGE_SCAN: u8 = 0;
-pub(crate) const CUSTOM_STAGE_SCAN: u8 = 1;
-const SAMPLE_STAGE_SCAN: u8 = goose_sample::SAMPLE_STAGE_SCAN_KIND;
-pub(crate) const STAGE_HEADER_LEN: usize = 3;
+pub const CUSTOM_STAGE_SCAN: u8 = 1;
+pub const SAMPLE_STAGE_SCAN: u8 = goose_sample::SAMPLE_STAGE_SCAN_KIND;
+pub const STAGE_HEADER_LEN: usize = 3;
 
 fn stage_scan_header(kind: u8, http: crate::HttpUrlPolicy) -> [u8; STAGE_HEADER_LEN] {
     stage_scan_header_with_version(STAGE_SCAN_FORMAT_VERSION, kind, http)
@@ -61,20 +58,18 @@ fn stage_scan_header_with_version(
     [version, kind, policy]
 }
 
-pub(crate) use test_internal::IcebergStageDataEntry;
-pub(crate) use test_internal::IcebergStageScan;
-pub(crate) use test_internal::IoStageScanPayload;
-pub(crate) use test_internal::ParquetStageFile;
-pub(crate) use test_internal::ParquetStageScan;
-pub(crate) use test_internal::TextStageFile;
-pub(crate) use test_internal::TextStageScan;
-pub(crate) use test_internal::WireField;
-pub(crate) use test_internal::WireScalar;
-pub(crate) use test_internal::WireSchema;
-pub(crate) use test_internal::WireTextFormat;
-pub(crate) use test_internal::WireTrackedFile;
+pub use test_internal::IoStageScanPayload;
+pub use test_internal::ParquetStageFile;
+pub use test_internal::ParquetStageScan;
+pub use test_internal::RawStageJson;
+pub use test_internal::TextStageFile;
+pub use test_internal::TextStageScan;
+pub use test_internal::WireField;
+pub use test_internal::WireScalar;
+pub use test_internal::WireSchema;
+pub use test_internal::WireTextFormat;
 
-pub(crate) fn without_hidden_virtual(
+pub fn without_hidden_virtual(
     schema: &Schema,
     virtual_cols: usize,
     hidden_cols: usize,
@@ -90,7 +85,7 @@ pub(crate) fn without_hidden_virtual(
     )
 }
 
-pub(crate) fn encode_io_stage_scan(
+pub fn encode_io_stage_scan(
     payload: &IoStageScanPayload,
     footer_blobs: &[Bytes],
     http_policy: crate::HttpUrlPolicy,
@@ -134,7 +129,7 @@ pub(crate) fn encode_io_stage_scan(
     Ok(out)
 }
 
-pub(crate) fn decode_io_stage_scan(
+pub fn decode_io_stage_scan(
     bytes: &[u8],
 ) -> exn::Result<(IoStageScanPayload, Vec<Bytes>, crate::HttpUrlPolicy), IoError> {
     let Some((&[version, kind, policy], bytes)) = bytes.split_first_chunk::<STAGE_HEADER_LEN>()
@@ -198,34 +193,13 @@ pub(crate) fn decode_io_stage_scan(
     Ok((payload, blobs, http_policy))
 }
 
-/// Decodes a self-contained `goose-io` stage scan payload into a live worker [`TableSource`]
-/// without reading any catalog state, Iceberg metadata/manifests, or remote REST endpoints.
-#[cfg(feature = "test-utils")]
-pub fn decode_stage_source(
+/// Decodes a core `goose-io` stage scan payload (`Range`, `Parquet`, `Text`, `Sample`).
+/// Upper-layer payloads (`Iceberg`, `Goose`, `Custom`) are decoded by `goose-lakehouse`.
+pub fn decode_core_stage_source(
     name: &str,
-    schema: &Schema,
+    _schema: &Schema,
     payload: &[u8],
     credentials: Vec<WireGrantEntry>,
-) -> exn::Result<Arc<dyn TableSource>, IoError> {
-    let io = crate::object_store::ambient_io();
-    decode_stage_source_with_registry(
-        &io,
-        name,
-        schema,
-        payload,
-        credentials,
-        None,
-        &StorageCredentials::default(),
-    )
-}
-
-pub(crate) fn decode_stage_source_with_registry(
-    io: &crate::IoGlobalContext,
-    name: &str,
-    schema: &Schema,
-    payload: &[u8],
-    credentials: Vec<WireGrantEntry>,
-    registry: Option<&FormatRegistry>,
     provider_credentials: &StorageCredentials,
 ) -> exn::Result<Arc<dyn TableSource>, IoError> {
     if let Some((&[version, kind, _policy], body)) = payload.split_first_chunk::<STAGE_HEADER_LEN>()
@@ -235,24 +209,14 @@ pub(crate) fn decode_stage_source_with_registry(
         return goose_sample::decode_stage_source_body(name, body);
     }
     let (decoded, footer_blobs, http) = decode_io_stage_scan(payload)?;
-    let is_custom = matches!(decoded, IoStageScanPayload::Custom(_));
     let mut policy = provider_credentials.location_policy().clone();
     if http == crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
         policy.http = http;
     }
-    let creds = if is_custom && credentials.is_empty() {
-        provider_credentials.clone()
-    } else {
-        StorageCredentials::from_wire_entries(credentials)?
-    };
-    let creds = creds.with_location_policy(policy);
+    let creds = StorageCredentials::from_wire_entries(credentials)?.with_location_policy(policy);
     match decoded {
         IoStageScanPayload::Range(scan) => {
             let src = crate::RangeTableSource::from_stage(name, scan)?;
-            Ok(Arc::new(src))
-        }
-        IoStageScanPayload::Goose(scan) => {
-            let src = crate::GooseTableSource::from_stage(name, schema, scan, creds)?;
             Ok(Arc::new(src))
         }
         IoStageScanPayload::Parquet(scan) => Ok(ParquetTableSource::from_stage_scan(
@@ -261,33 +225,16 @@ pub(crate) fn decode_stage_source_with_registry(
             &footer_blobs,
             creds,
         )?),
-        IoStageScanPayload::Iceberg(scan) => {
-            let src = IcebergTableSource::from_stage_scan(name, schema.clone(), scan, creds)?;
-            Ok(Arc::new(src))
-        }
         IoStageScanPayload::Text(scan) => {
             let src = TextTableSource::from_stage_scan(name, scan, creds)?;
             Ok(Arc::new(src))
         }
-        IoStageScanPayload::Custom(scan) => {
-            if let Some(location) = scan.location.as_deref() {
-                creds.location_policy().check_read_path(location)?;
-            }
-            let driver = registry
-                .and_then(|registry| registry.get(&scan.driver))
-                .or_else(|| io.format_registry().get(&scan.driver))
-                .ok_or_else(|| {
-                    IoError::invalid_sql(format!("Unknown custom stage format {}", scan.driver))
-                })?;
-            let context = FormatStageContext::new(
-                name,
-                schema,
-                scan.location.as_deref(),
-                &scan.options,
-                &footer_blobs,
-                &creds,
-            );
-            driver.decode_stage_source(&scan.payload, &context)
+        IoStageScanPayload::Iceberg(_)
+        | IoStageScanPayload::Goose(_)
+        | IoStageScanPayload::Custom(_) => {
+            exn::bail!(IoError::internal(
+                "Lakehouse or custom stage scan requires goose-lakehouse decoder"
+            ))
         }
     }
 }

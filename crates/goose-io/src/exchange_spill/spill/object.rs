@@ -203,7 +203,7 @@ impl ObjectStoreSpillRuntime {
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
         let trimmed = root_uri.trim_end_matches('/');
-        let generation = crate::sink::lock::new_run_id_for_host(&host);
+        let generation = crate::new_run_id_for_host(&host);
         let prefix = format!("{trimmed}/spill/v1/{generation}");
         let shared_slots = io.spill_upload_slots();
         let worker_slots = if policy.max_worker_uploads == shared_slots.limit {
@@ -238,7 +238,7 @@ impl ObjectStoreSpillRuntime {
             shared.cancelled = cancelled;
             return self;
         }
-        let run_id = crate::sink::lock::new_run_id_for_host(&self.shared.host);
+        let run_id = crate::new_run_id_for_host(&self.shared.host);
         let shared = Arc::new(ObjectSpillShared {
             host: Arc::clone(&self.shared.host),
             io: Arc::clone(&self.shared.io),

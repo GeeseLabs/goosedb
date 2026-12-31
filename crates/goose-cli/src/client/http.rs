@@ -377,7 +377,7 @@ fn percent_encode_form(input: &str) -> String {
 }
 
 pub async fn fetch_oauth2_token(
-    creds: &goose_io::iceberg::rest_client::OAuthClientCredentials,
+    creds: &goose_lakehouse::iceberg::rest_client::OAuthClientCredentials,
 ) -> exn::Result<String, CliError> {
     let token_url = creds
         .token_endpoint

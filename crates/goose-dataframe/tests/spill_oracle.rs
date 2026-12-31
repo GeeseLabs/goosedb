@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../goose-io/tests/common/scan_faults.rs"]
+#[path = "../../goose-lakehouse/tests/common/scan_faults.rs"]
 mod scan_faults;
 
 use std::io;

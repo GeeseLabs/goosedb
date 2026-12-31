@@ -42,6 +42,7 @@ exn = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-lakehouse = { workspace = true }
 goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
@@ -61,6 +62,10 @@ goose-dataframe = { workspace = true, features = ["test-utils"] }
 goose-distributed = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = [
+  "credential-test-fixtures",
+  "test-utils",
+] }
+goose-lakehouse = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
 ] }

@@ -13,16 +13,16 @@
 // limitations under the License.
 
 use goose_exec::ExecutionConfig;
-use goose_io::IcebergTableWriter;
-use goose_io::PartitionConfig;
-use goose_io::PartitionTransform;
-use goose_io::iceberg::IcebergTableMetadata;
-use goose_io::iceberg::manifest::read_manifest_file;
-use goose_io::iceberg::manifest::read_manifest_list;
-use goose_io::iceberg::manifest::write_manifest_file_with_version;
-use goose_io::iceberg::manifest::write_manifest_list_with_meta;
-use goose_io::iceberg::metadata::resolve_iceberg_path;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableWriter;
+use goose_lakehouse::PartitionConfig;
+use goose_lakehouse::PartitionTransform;
+use goose_lakehouse::iceberg::IcebergTableMetadata;
+use goose_lakehouse::iceberg::manifest::read_manifest_file;
+use goose_lakehouse::iceberg::manifest::read_manifest_list;
+use goose_lakehouse::iceberg::manifest::write_manifest_file_with_version;
+use goose_lakehouse::iceberg::manifest::write_manifest_list_with_meta;
+use goose_lakehouse::iceberg::metadata::resolve_iceberg_path;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 

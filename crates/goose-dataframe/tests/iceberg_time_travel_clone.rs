@@ -17,11 +17,11 @@
 
 use std::path::Path;
 
-use goose_io::IcebergTableMetadata;
 use goose_io::LocationPolicy;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableMetadata;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 
@@ -458,7 +458,7 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
         .current_snapshot_id
         .unwrap();
     ctx.execute_etl_sql("INSERT INTO src VALUES (2)").unwrap();
-    let pinned_src = goose_io::iceberg::IcebergTableSource::open_location(
+    let pinned_src = goose_lakehouse::iceberg::IcebergTableSource::open_location(
         "src_pinned",
         &src_dir.to_string_lossy(),
         Some(snap1),
@@ -535,16 +535,19 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
 
     let mut dir_ctx = SessionContext::new();
     dir_ctx.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
-    let mount_ws = goose_io::workspace::parse_str(
+    let mount_ws = goose_lakehouse::workspace::parse_str(
         &format!(
             "version = 1\n[catalogs.finance]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
             mount_root.display()
         ),
-        goose_io::workspace::WorkspaceFormat::Toml,
+        goose_lakehouse::workspace::WorkspaceFormat::Toml,
     )
     .unwrap();
     dir_ctx
-        .apply_workspace(&mount_ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(
+            &mount_ws,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     dir_ctx.set_catalog_filter(|_name, _alias, path, _scan| {
         !path.is_some_and(|p| p.contains("/audits/"))
@@ -593,7 +596,7 @@ fn clone_keeps_rows_and_lineage_after_source_gc() {
     );
     let read_clone = || {
         let mut reader = SessionContext::new();
-        let table = goose_io::IcebergTableSource::open_location(
+        let table = goose_lakehouse::IcebergTableSource::open_location(
             "dst",
             &dst.to_string_lossy(),
             None,
@@ -664,7 +667,7 @@ fn clone_retention_matches_reference_oracle_across_random_gc() {
     };
 
     let snapshot_id = |dir: &std::path::Path| {
-        goose_io::IcebergTableMetadata::load_from_table_dir(dir)
+        goose_lakehouse::IcebergTableMetadata::load_from_table_dir(dir)
             .unwrap()
             .current_snapshot_id
     };
@@ -726,7 +729,8 @@ fn clone_retention_matches_reference_oracle_across_random_gc() {
                 let use_hist = !snapshots.is_empty() && next_u64() % 2 == 0;
                 if use_hist {
                     // Only pick snapshots still live in src metadata.
-                    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(&src).unwrap();
+                    let meta =
+                        goose_lakehouse::IcebergTableMetadata::load_from_table_dir(&src).unwrap();
                     let live: Vec<_> = snapshots
                         .iter()
                         .filter(|(sid, _)| meta.snapshots.iter().any(|s| s.snapshot_id == *sid))

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use fastant::Instant;
 use goose_bench::BenchError;
-use goose_io::IcebergTableSource;
+use goose_lakehouse::IcebergTableSource;
 use goose_session::SessionContext;
 use serde::Serialize;
 

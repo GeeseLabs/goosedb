@@ -123,15 +123,15 @@ pub(crate) fn unify_file_schemas(files: &mut [CachedParquetFile]) -> exn::Result
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ParquetMorselPlan {
-    pub(crate) alignment: Option<Arc<ParquetAlignment>>,
-    pub(crate) pages: Option<Arc<PageScanPlan>>,
-    pub(crate) arrow_cache: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
-    pub(crate) filters: Option<Arc<BatchFilters>>,
+pub struct ParquetMorselPlan {
+    pub alignment: Option<Arc<ParquetAlignment>>,
+    pub pages: Option<Arc<PageScanPlan>>,
+    pub arrow_cache: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
+    pub filters: Option<Arc<BatchFilters>>,
 }
 
 impl ParquetMorselPlan {
-    pub(crate) fn into_opt(self) -> Option<Box<Self>> {
+    pub fn into_opt(self) -> Option<Box<Self>> {
         if self.alignment.is_none()
             && self.pages.is_none()
             && self.arrow_cache.is_none()
@@ -145,7 +145,7 @@ impl ParquetMorselPlan {
 }
 
 #[derive(Debug)]
-pub(crate) struct ParquetAlignment {
+pub struct ParquetAlignment {
     pub(crate) full_schema: Schema,
     /// Full output projection indices into `full_schema` (`None` = all columns).
     pub(crate) full_projection: Vec<usize>,
@@ -157,10 +157,7 @@ pub(crate) struct ParquetAlignment {
     pub(crate) promoted_filters: Vec<(usize, Vec<crate::parquet_decoder::EarlyPredicate>)>,
 }
 
-pub(crate) fn indexed_morsel(
-    mut inner: ParquetMorsel,
-    pages: Option<Arc<PageScanPlan>>,
-) -> IoMorsel {
+pub fn indexed_morsel(mut inner: ParquetMorsel, pages: Option<Arc<PageScanPlan>>) -> IoMorsel {
     if let Some(pages) = pages {
         inner
             .plan
@@ -170,7 +167,7 @@ pub(crate) fn indexed_morsel(
     IoMorsel::custom(inner)
 }
 
-pub(crate) fn indexed_morsel_parts(
+pub fn indexed_morsel_parts(
     split: &IoMorsel,
 ) -> Option<(&ParquetMorsel, Option<&Arc<PageScanPlan>>)> {
     let m = split.downcast_custom::<ParquetMorsel>()?;
@@ -226,13 +223,13 @@ pub(crate) fn tail_morsel(split: &IoMorsel) -> Option<&ParquetMorsel> {
 }
 
 /// Leave two schedulable row groups per driver so one slow group can be stolen.
-pub(crate) fn parallel_row_group_threshold(drivers: usize) -> usize {
+pub fn parallel_row_group_threshold(drivers: usize) -> usize {
     drivers.max(1).saturating_mul(2)
 }
 
 /// A whole group avoids starting a second decoder on the same column chunks.
 /// Limit it to two ordinary tasks to bound work between scheduling points.
-pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: bool) -> usize {
+pub fn row_group_stride(rows: usize, task_rows: usize, enough_groups: bool) -> usize {
     if enough_groups && rows <= task_rows.saturating_mul(2) {
         rows.max(1)
     } else {
@@ -243,7 +240,7 @@ pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: boo
 /// A decoder predicate can run before materialization. Other exact predicates
 /// need an aligned vector (including synthesized NULLs for missing columns).
 #[derive(Debug)]
-pub(crate) struct BatchFilters {
+pub struct BatchFilters {
     pub(crate) output: Arc<Schema>,
     pub(crate) tests: Vec<(usize, filter::ColumnPredicate)>,
 }
@@ -327,7 +324,7 @@ pub(crate) fn open_scan_cursor_in(
 
 /// Submits a speculative `io_uring` read of the column chunks a local Parquet split needs.
 /// Returns `None` for any other split, or when the split reads on demand.
-pub(crate) fn prefetch_parquet_morsel(
+pub fn prefetch_parquet_morsel(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
     budget_bytes: usize,
@@ -340,7 +337,7 @@ pub(crate) fn prefetch_parquet_morsel(
 
 /// Opens a cursor over a Parquet split that starts from the chunks `handle` prefetched and
 /// reads the rest through the driver's ring. Takes `handle` in every case.
-pub(crate) fn open_parquet_morsel_cursor(
+pub fn open_parquet_morsel_cursor(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
     handle: &mut Option<Box<dyn Any + Send>>,
@@ -371,7 +368,7 @@ fn open_parquet_morsel_cursor_in(
 
 /// Streams a Parquet split from the chunks `handle` prefetched, reading the rest through the
 /// driver's ring.
-pub(crate) fn read_parquet_morsel_streaming(
+pub fn read_parquet_morsel_streaming(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
     handle: Option<Box<dyn Any + Send>>,
@@ -472,7 +469,7 @@ fn prefetch_ticket(morsel: &IoMorsel) -> Option<&Arc<PrefetchMorselTicket>> {
     parquet.object_store.as_ref()?.prefetch_ticket.as_ref()
 }
 
-pub(crate) fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
+pub fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
     if let Some(ticket) = morsels.iter().find_map(prefetch_ticket) {
         ticket.arm();
     }
@@ -525,7 +522,7 @@ pub(crate) fn plan_parquet_prefetch(
     true
 }
 
-pub(crate) fn stream_parquet_or_hive(
+pub fn stream_parquet_or_hive(
     morsel: &IoMorsel,
     batch_size: usize,
     max_window_bytes: usize,

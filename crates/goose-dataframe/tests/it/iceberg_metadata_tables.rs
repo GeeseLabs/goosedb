@@ -622,14 +622,14 @@ fn optimize_incremental_replaces_preserve_appends_and_completed_batches() {
         "OPTIMIZE events WITH (FORCE, STRATEGY 'binpack', TARGET_FILE_SIZE '1B', BATCH_GROUPS 2)";
     let replaces = "SELECT count(*) FROM iceberg_snapshots('events') WHERE operation = 'replace'";
     // Force the third LPT input to fail after publishing the first pair.
-    let config = goose_io::DataCompactionConfig {
+    let config = goose_lakehouse::DataCompactionConfig {
         target_file_size_bytes: 1,
         force_rewrite_all: true,
         ..Default::default()
     };
-    let plan = goose_io::plan_data_compaction(&root, &config).unwrap();
+    let plan = goose_lakehouse::plan_data_compaction(&root, &config).unwrap();
     assert_eq!(plan.groups.len(), 6);
-    let path = goose_io::iceberg::metadata::resolve_iceberg_path(
+    let path = goose_lakehouse::iceberg::metadata::resolve_iceberg_path(
         &root,
         &plan.groups[2].input_file_paths[0],
     );
@@ -683,7 +683,7 @@ fn optimize_cluster_ranges_and_curves() {
     ctx.execute_etl_sql("OPTIMIZE points WITH (STRATEGY 'binpack', MIN_FILE_SIZE '1B')")
         .unwrap();
     assert_eq!(single_i64(&mut ctx, snapshots), before);
-    let total_input_bytes: u64 = goose_io::IcebergTableSource::open("points", &root, None)
+    let total_input_bytes: u64 = goose_lakehouse::IcebergTableSource::open("points", &root, None)
         .unwrap()
         .try_data_files()
         .unwrap()
@@ -695,7 +695,7 @@ fn optimize_cluster_ranges_and_curves() {
         "OPTIMIZE points WITH (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
     );
     ctx.execute_etl_sql(&cluster).unwrap();
-    let table = goose_io::IcebergTableSource::open("points", &root, None).unwrap();
+    let table = goose_lakehouse::IcebergTableSource::open("points", &root, None).unwrap();
     let mut ranges: Vec<_> = table
         .try_data_files()
         .unwrap()
@@ -762,7 +762,10 @@ read_only = false
     {
         let mut setup = fixed_ctx(BASE_TS_MS);
         setup
-            .apply_workspace_text(&ws_toml, goose_io::workspace::TrustPosture::TrustedHost)
+            .apply_workspace_text(
+                &ws_toml,
+                goose_lakehouse::workspace::TrustPosture::TrustedHost,
+            )
             .unwrap();
         setup
             .execute_etl_sql(&format!(
@@ -799,8 +802,11 @@ read_only = false
     // 2. Fresh SQL session: direct-path, directory-mount, and CAS-catalog queries on `$snapshots`,
     //    `$history`, and `EXPLAIN` on `$manifests`/`$partitions` must succeed with zero `.avro`.
     let mut ctx = fixed_ctx(BASE_TS_MS + 1000);
-    ctx.apply_workspace_text(&ws_toml, goose_io::workspace::TrustPosture::TrustedHost)
-        .unwrap();
+    ctx.apply_workspace_text(
+        &ws_toml,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
+    )
+    .unwrap();
 
     for (target, expected_snaps) in [
         (direct_loc.as_str(), 2),

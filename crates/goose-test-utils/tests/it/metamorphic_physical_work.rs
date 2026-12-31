@@ -20,12 +20,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_io::IcebergTableSource;
-use goose_io::IcebergTableWriter;
 use goose_io::ParquetMorsel;
 use goose_io::TableSource;
-use goose_io::iceberg::metadata::IcebergField;
-use goose_io::test_utils::iceberg::reader::IcebergTableSourceTestExt;
 use goose_ir::ColumnId;
 use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
@@ -44,6 +40,10 @@ use goose_ir::col_ref;
 use goose_ir::next_column_id;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::IcebergTableWriter;
+use goose_lakehouse::iceberg::metadata::IcebergField;
+use goose_lakehouse::test_utils::iceberg::reader::IcebergTableSourceTestExt;
 use goose_optimizer::Optimizer;
 use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
@@ -319,7 +319,8 @@ fn iceberg_field_id_direct_projection_stays_on_native_parquet_morsel() {
 
     // Evolve metadata: prepend an added optional column `added` (id=3) and reverse `(b, a)`
     // order so NO column has `file_col_idx == table_idx`, and rename `a` -> `alpha`.
-    let mut metadata = goose_io::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let mut metadata =
+        goose_lakehouse::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
     let mut evolved = metadata.schemas[0].clone();
     evolved.schema_id = 1;
     let f_a = evolved.fields[0].clone();

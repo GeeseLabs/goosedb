@@ -22,8 +22,8 @@ use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
 
-use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use reqwest::Client;
 use reqwest::Method;
 use reqwest::Url;
@@ -195,7 +195,7 @@ impl Remote {
             .auth
             .get(name)
             .ok_or_else(|| CliError::invalid_arg(format!("Undefined auth reference '{name}'")))?;
-        let Some(secret) = goose_io::workspace::compile_auth(name, auth_spec, posture)
+        let Some(secret) = goose_lakehouse::workspace::compile_auth(name, auth_spec, posture)
             .map_err(CliError::from_io)?
         else {
             exn::bail!(CliError::invalid_arg(format!(
@@ -204,15 +204,15 @@ impl Remote {
         };
         let auth = secret.rest_auth(endpoint).map_err(CliError::from_io)?;
         let token = match auth {
-            goose_io::iceberg::rest_client::RestCatalogAuth::None => None,
-            goose_io::iceberg::rest_client::RestCatalogAuth::Bearer(token) => Some(token),
-            goose_io::iceberg::rest_client::RestCatalogAuth::BearerFile(path) => {
+            goose_lakehouse::iceberg::rest_client::RestCatalogAuth::None => None,
+            goose_lakehouse::iceberg::rest_client::RestCatalogAuth::Bearer(token) => Some(token),
+            goose_lakehouse::iceberg::rest_client::RestCatalogAuth::BearerFile(path) => {
                 Some(crate::config::read_token(ctx, &path)?)
             }
-            goose_io::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
+            goose_lakehouse::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
                 Some(http::fetch_oauth2_token(&creds).await?)
             }
-            goose_io::iceberg::rest_client::RestCatalogAuth::SigV4(_) => {
+            goose_lakehouse::iceberg::rest_client::RestCatalogAuth::SigV4(_) => {
                 exn::bail!(CliError::invalid_arg(format!(
                     "Remote catalog auth '{name}' must use type 'bearer' or 'oauth2'"
                 )))

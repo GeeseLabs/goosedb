@@ -30,9 +30,9 @@ use goose_control::TableAuthorizer;
 use goose_control::TableResource;
 use goose_control::error::ErrorEnvelope;
 use goose_io::auth::Principal;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::SessionContext;
 use goose_vector::ScanByteBudget;
 
@@ -54,8 +54,8 @@ fn lakehouse_metadata_functions_enforce_catalog_registered_and_path_rbac() {
     std::fs::create_dir_all(&pub_wh).unwrap();
     std::fs::create_dir_all(&sec_wh).unwrap();
 
-    let pub_uri = goose_io::iceberg::metadata::path_to_file_uri(&pub_wh).unwrap();
-    let sec_uri = goose_io::iceberg::metadata::path_to_file_uri(&sec_wh).unwrap();
+    let pub_uri = goose_lakehouse::iceberg::metadata::path_to_file_uri(&pub_wh).unwrap();
+    let sec_uri = goose_lakehouse::iceberg::metadata::path_to_file_uri(&sec_wh).unwrap();
     let ws_toml = format!(
         r#"[defaults]
 catalog = "public_lake"

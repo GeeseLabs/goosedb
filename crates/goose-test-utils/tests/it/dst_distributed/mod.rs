@@ -310,7 +310,7 @@ fn simulate(scenario: &Scenario) -> Report {
     let spill_dir = |node: usize| -> PathBuf { dir.path().join(node.to_string()) };
     let network = Arc::new(Network::start(
         &config,
-        |node| goose_io::io_storage_provider_with_spill_dir(Some(spill_dir(node))),
+        |node| goose_lakehouse::io_storage_provider_with_spill_dir(Some(spill_dir(node))),
         NODES,
         scenario.faults.clone(),
         cancel_at,

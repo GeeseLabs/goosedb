@@ -111,7 +111,7 @@ impl Drop for CachingObjectStore {
     }
 }
 
-pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
+pub fn ambient_host() -> Arc<goose_ir::GlobalContext> {
     crate::object_store::ambient_host()
 }
 
@@ -1071,7 +1071,7 @@ impl ObjectStore for CachingObjectStore {
             .next()
             .unwrap_or(key)
             .trim_end_matches('/');
-        if crate::goose_db::is_goose_location(path) {
+        if crate::is_goose_location(path) {
             return None;
         }
         self.inner.version_lease_ttl(key)
@@ -1244,7 +1244,7 @@ pub fn process_cache() -> Option<Arc<CachingObjectStore>> {
 pub fn process_cache_in(io: &crate::IoGlobalContext) -> Option<Arc<CachingObjectStore>> {
     io.object_cache.read().clone()
 }
-pub(crate) fn invalidate_process_cache_version(key: &str) {
+pub fn invalidate_process_cache_version(key: &str) {
     invalidate_process_cache_version_in(&ambient_io(), key);
 }
 
@@ -1254,7 +1254,7 @@ pub(crate) fn invalidate_process_cache_version_in(io: &crate::IoGlobalContext, k
     }
 }
 
-pub(crate) fn invalidate_process_cache_version_prefix(key: &str) {
+pub fn invalidate_process_cache_version_prefix(key: &str) {
     invalidate_process_cache_version_prefix_in(&ambient_io(), key);
 }
 

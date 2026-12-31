@@ -17,8 +17,8 @@
 use std::path::PathBuf;
 
 use goose_io::ParquetEncodeReport;
-use goose_io::SinkCommitSummary;
 use goose_ir::Schema;
+use goose_lakehouse::SinkCommitSummary;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;

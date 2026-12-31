@@ -985,7 +985,7 @@ async fn worker_undrain_requires_cluster_auth_when_configured() {
     let mut worker = goose_distributed::WorkerNode::start_with_storage_and_token(
         "127.0.0.1:0",
         goose_exec::ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
         Some(goose_distributed::transport::RpcAuthToken::new(
             "cluster-secret-token",
         )),

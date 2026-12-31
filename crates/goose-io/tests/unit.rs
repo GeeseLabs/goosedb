@@ -15,49 +15,28 @@
 mod unit {
     pub(crate) mod request_log;
 
-    mod adaptive_encoder;
     mod arrow_batch;
     mod arrow_ffi;
     mod arrow_ipc;
     mod auth;
-    mod avro_source;
-    mod aws_credentials;
     mod cache_degradation;
-    mod cached_reader;
-    mod caching;
     mod credentials;
-    mod dataset_layout;
-    mod delegation;
     mod glob_hive;
     mod global;
-    mod goose_db;
     mod http_client;
-    mod iceberg;
     mod io_channel;
     mod io_scheduler;
-    mod local_io;
     mod local_scan;
-    mod location;
-    mod mounts;
     mod object_store;
-    mod opendal_store;
     mod parquet_reader;
-    mod parquet_variant;
     mod percent;
     mod policy;
     mod pread;
     mod prefetch;
     mod range_source;
-    mod secrets;
-    mod shuffle_store;
-    mod sink;
     mod spill;
-    mod stage_scan;
-    mod storage_provider;
-    mod text_source;
     mod uring;
     mod windows_file;
-    mod workspace;
 }
 
 pub(crate) fn replace_with_matching_times(path: &std::path::Path, replacement: &std::path::Path) {

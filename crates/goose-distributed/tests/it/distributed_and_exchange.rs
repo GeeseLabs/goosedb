@@ -174,12 +174,15 @@ fn test_distributed_in_process_and_tcp_cluster_equivalence() {
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let cfg_tcp = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_execution_mode(ExecutionMode::DistributedTcp {

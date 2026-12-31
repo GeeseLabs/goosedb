@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goose_io::BuiltinFileFormat;
 use goose_io::IoError;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
@@ -23,10 +22,11 @@ use goose_io::TextFormat;
 use goose_io::TextScanOptions;
 use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::workspace::TableFormatSpec;
-use goose_io::workspace::TableSpec;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::BuiltinFileFormat;
+use goose_lakehouse::workspace::TableFormatSpec;
+use goose_lakehouse::workspace::TableSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::DataFrameError;
 use crate::context::runtime::workspace::ExternalTable;
@@ -130,7 +130,7 @@ impl SessionContext {
         };
         Ok(match format {
             TableFormatSpec::Auto if locations.len() == 1 => {
-                goose_io::open_any_location_with_registry(
+                goose_lakehouse::open_any_location_with_registry(
                     name,
                     single()?,
                     credentials,
@@ -179,7 +179,7 @@ impl SessionContext {
                 None,
                 Default::default(),
             )?,
-            TableFormatSpec::Avro => goose_io::open_with_format(
+            TableFormatSpec::Avro => goose_lakehouse::open_with_format(
                 name,
                 single()?,
                 "avro",
@@ -190,9 +190,9 @@ impl SessionContext {
             TableFormatSpec::Plugin { driver, options } => {
                 let options = options
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), goose_io::workspace::scalar_text(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), goose_lakehouse::workspace::scalar_text(v)?)))
                     .collect::<exn::Result<_, IoError>>()?;
-                goose_io::open_with_format(
+                goose_lakehouse::open_with_format(
                     name,
                     single()?,
                     driver,

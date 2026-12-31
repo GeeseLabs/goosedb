@@ -69,6 +69,7 @@ fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
         "goose-distributed",
         "goose-parquet",
         "goose-io",
+        "goose-lakehouse",
         "goose-cli",
         "goose-test-kit",
         "goose-test-utils",
@@ -131,6 +132,31 @@ fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
         with_internal.insert(forbidden);
         let err = check_normal_dependencies("goose-format", &with_internal).unwrap_err();
         assert!(err.contains("goose-format"), "{err}");
+    }
+
+    let io_allowed = expected_normal_dependencies("goose-io").unwrap();
+    for forbidden in [
+        "goose-format",
+        "goose-iceberg-catalog",
+        "goose-iceberg-spec",
+        "goose-iceberg-workspace",
+        "goose-lakehouse",
+        "roaring",
+        "datasketches",
+        "schemars",
+        "toml",
+    ] {
+        assert!(
+            !io_allowed.contains(&forbidden),
+            "goose-io must not depend on {forbidden}"
+        );
+    }
+    let lh_allowed = expected_normal_dependencies("goose-lakehouse").unwrap();
+    for forbidden in ["opendal", "cache2", "arrow-ipc", "io-uring", "tokio"] {
+        assert!(
+            !lh_allowed.contains(&forbidden),
+            "goose-lakehouse must not depend on {forbidden}"
+        );
     }
 }
 

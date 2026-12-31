@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceFormat;
-use goose_io::workspace::WorkspaceSpec;
-use goose_io::workspace::{self};
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceFormat;
+use goose_lakehouse::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::{self};
 use serde_json::json;
 
 use crate::error::CliError;
@@ -236,7 +236,7 @@ fn static_glob_root(uri: &str) -> exn::Result<PathBuf, CliError> {
 /// Validates that every local catalog mount and local table path declared in `spec` exists on
 /// disk.
 fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
-    use goose_io::workspace::CatalogSpec;
+    use goose_lakehouse::workspace::CatalogSpec;
     for (name, catalog) in &spec.catalogs {
         match catalog {
             CatalogSpec::Directory { uri, .. }
@@ -313,8 +313,8 @@ fn normalize_dot_segments(uri: &str) -> String {
 }
 
 fn tidy_resolved_uris(spec: &mut WorkspaceSpec) {
-    use goose_io::workspace::CatalogSpec;
-    use goose_io::workspace::OneOrMany;
+    use goose_lakehouse::workspace::CatalogSpec;
+    use goose_lakehouse::workspace::OneOrMany;
     for catalog in spec.catalogs.values_mut() {
         if let CatalogSpec::Iceberg { uri, .. } | CatalogSpec::Directory { uri, .. } = catalog {
             *uri = normalize_dot_segments(uri);

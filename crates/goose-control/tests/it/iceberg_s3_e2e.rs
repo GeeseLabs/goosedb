@@ -20,9 +20,9 @@ use std::sync::atomic::Ordering;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::TrustPosture;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::workspace::TrustPosture;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_session::context::OptimizeOptions;
@@ -464,7 +464,7 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
 
     tokio::task::spawn_blocking(move || {
         let ws = workspace_toml(addr, "iceberg-s3", false);
-        let spec = goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap();
+        let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&ws).unwrap();
         let control = ControlPlane::new(ControlPlaneConfig::default());
         control
             .apply_workspace(&spec, TrustPosture::TrustedHost)
@@ -512,7 +512,7 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
 
         // Read-only iceberg-s3 mount rejects writes and OPTIMIZE.
         let ro_ws = workspace_toml(addr, "iceberg-s3", true);
-        let ro_spec = goose_io::workspace::WorkspaceSpec::parse(&ro_ws).unwrap();
+        let ro_spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&ro_ws).unwrap();
         let ro_control = ControlPlane::new(ControlPlaneConfig::default());
         ro_control
             .apply_workspace(&ro_spec, TrustPosture::TrustedHost)
@@ -608,7 +608,7 @@ async fn iceberg_s3_mounted_tables_follow_external_pointer_commits() {
         let control = ControlPlane::new(ControlPlaneConfig::default());
         control
             .apply_workspace(
-                &goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap(),
+                &goose_lakehouse::workspace::WorkspaceSpec::parse(&ws).unwrap(),
                 TrustPosture::TrustedHost,
             )
             .unwrap();
@@ -703,7 +703,7 @@ async fn iceberg_s3_managed_creates_record_their_owner() {
 fn iceberg_register_table_nested_list_struct_map_e2e() {
     let warehouse = tempfile::tempdir().unwrap();
     let table_dir = warehouse.path().join("default").join("nested");
-    goose_io::test_utils::iceberg::write_nested_iceberg_table_fixture(&table_dir).unwrap();
+    goose_lakehouse::test_utils::iceberg::write_nested_iceberg_table_fixture(&table_dir).unwrap();
 
     let ws = format!(
         r#"[catalogs.ice]
@@ -889,7 +889,7 @@ async fn cas_s3_control_plane_multi_format_governance_e2e() {
     let state = Arc::new(MockS3Server::new(HashMap::new()));
     let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
     let ws = workspace_toml(addr, "cas", false);
-    let spec = goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap();
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&ws).unwrap();
 
     let control = ControlPlane::new(ControlPlaneConfig::default());
     let apply_ctrl = control.clone();

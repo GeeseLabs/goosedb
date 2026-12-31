@@ -45,10 +45,10 @@ fn split_file_charges_local_pruning_to_owned_row_groups() {
     let values: Vec<_> = (0..128).map(ScalarValue::Int64).collect();
     let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
     let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
-    goose_io::IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 32, &[])
+    goose_lakehouse::IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 32, &[])
         .unwrap();
     let source: Arc<dyn TableSource> =
-        Arc::new(goose_io::IcebergTableSource::open("t", dir.path(), None).unwrap());
+        Arc::new(goose_lakehouse::IcebergTableSource::open("t", dir.path(), None).unwrap());
     // Price each whole row group independently of the workers' split boundaries.
     let (groups, _) = source
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 32))

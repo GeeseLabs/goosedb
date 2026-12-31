@@ -18,11 +18,11 @@ use std::sync::atomic::Ordering;
 
 use goose_io::IoError;
 use goose_io::TableSource;
-use goose_io::iceberg::rest_client::TableIdentifier;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::rest_client::TableIdentifier;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::WorkspaceTestExt;
 use crate::prelude::*;
@@ -66,8 +66,8 @@ fn stage_execution_mode_stays_independent_of_workspace_boundaries() {
 
 #[test]
 fn directory_catalog_scans_the_registered_iceberg_revision() {
-    use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
-    use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+    use goose_lakehouse::iceberg::metadata::find_latest_metadata_file_with_version;
+    use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 
     let root = std::env::temp_dir().join(format!("goose-directory-{}", goose_io::new_run_id()));
     let table_dir = root.join("physical-table");
@@ -378,7 +378,7 @@ fn optimizes_local_iceberg_data_from_sql() {
 
 #[derive(Debug, Default)]
 struct CountingDriver(AtomicUsize);
-impl goose_io::FormatDriver for CountingDriver {
+impl goose_lakehouse::FormatDriver for CountingDriver {
     fn name(&self) -> &str {
         "counting"
     }
@@ -387,7 +387,7 @@ impl goose_io::FormatDriver for CountingDriver {
     }
     fn open_table(
         &self,
-        ctx: &goose_io::FormatOpenContext<'_>,
+        ctx: &goose_lakehouse::FormatOpenContext<'_>,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(goose_io::MemoryTableSource::new(
@@ -429,9 +429,9 @@ read_only=false"#,
 
 #[test]
 fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
+    use goose_lakehouse::workspace::TrustPosture;
+    use goose_lakehouse::workspace::WorkspaceFormat;
+    use goose_lakehouse::workspace::parse_str;
     use goose_vector::ScanByteBudget;
     let mut ctx = SessionContext::new();
     let budget = ScanByteBudget::tracked(Some(100));
@@ -474,7 +474,7 @@ fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
     })));
     let _caller = ambient.enter();
     let ctx = SessionContext::new();
-    let limits = goose_io::workspace::WorkspaceLimits {
+    let limits = goose_lakehouse::workspace::WorkspaceLimits {
         max_scan_bytes: Some(60),
         ..Default::default()
     };
@@ -493,9 +493,9 @@ fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
 
 #[test]
 fn external_storage_protects_equivalent_remote_keys_and_directory_prefixes() {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
+    use goose_lakehouse::workspace::TrustPosture;
+    use goose_lakehouse::workspace::WorkspaceFormat;
+    use goose_lakehouse::workspace::parse_str;
 
     let mut session = SessionContext::new();
     session
@@ -545,7 +545,7 @@ scope="s3://archive/delegated"
 type="directory"
 uri="s3://archive/root"
 read_only=false"#,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     let mut session = baseline.fork().with_restricted_runtime(true);
@@ -556,7 +556,7 @@ read_only=false"#,
 type="directory"
 uri="s3://archive/root"
 read_only=false"#,
-            goose_io::workspace::TrustPosture::RemoteUntrusted,
+            goose_lakehouse::workspace::TrustPosture::RemoteUntrusted,
         )
         .unwrap();
     let runtime = session.runtime_context();
@@ -587,9 +587,9 @@ read_only=false"#,
 
 #[test]
 fn workspace_credentials_defaults_and_mount_authority() {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
+    use goose_lakehouse::workspace::TrustPosture;
+    use goose_lakehouse::workspace::WorkspaceFormat;
+    use goose_lakehouse::workspace::parse_str;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key");
     std::fs::write(&path, "fixture-secret\n").unwrap();
@@ -697,7 +697,7 @@ read_only=false"#,
         assert_eq!(scalar(ctx.fixture_output(&format!("SELECT COUNT(*) FROM information_schema.{source} WHERE table_type='VIEW' AND table_schema='sales'")).unwrap()),ScalarValue::Int64(2));
     }
 
-    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         root.to_str().unwrap(),
         Default::default(),
     )
@@ -720,9 +720,9 @@ read_only=false"#,
         scalar(ctx.fixture_output("SELECT n FROM nested_v").unwrap()),
         ScalarValue::Int64(3)
     );
-    let stale = goose_io::iceberg::ReplaceViewRequest::new(
+    let stale = goose_lakehouse::iceberg::ReplaceViewRequest::new(
         old.metadata.current_schema().unwrap().clone(),
-        vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+        vec![goose_lakehouse::iceberg::ViewRepresentation::goose_sql(
             "SELECT 99 AS n",
         )],
         id.namespace.clone(),
@@ -934,7 +934,7 @@ read_only=false"#,
         };
         assert!(format!("{err:?}").contains("re-create the view"), "{err:?}");
     }
-    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         root.to_str().unwrap(),
         Default::default(),
     )
@@ -948,9 +948,9 @@ read_only=false"#,
         .unwrap()
         .unwrap()
         .metadata;
-    let mut req = goose_io::iceberg::CreateViewRequest::new(
+    let mut req = goose_lakehouse::iceberg::CreateViewRequest::new(
         md.current_schema().unwrap().clone(),
-        vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+        vec![goose_lakehouse::iceberg::ViewRepresentation::goose_sql(
             "SELECT 1 AS n",
         )],
         id.namespace.clone(),

@@ -32,13 +32,7 @@ use goose_exec::ProfileOperatorKind;
 use goose_exec::ShuffleMode;
 use goose_exec::execute_physical_plan_stream;
 use goose_io::DiskSpillRuntime;
-use goose_io::IcebergTableSource;
-use goose_io::IcebergTableWriter;
-use goose_io::PartitionConfig;
-use goose_io::PartitionTransform;
 use goose_io::TableSource;
-use goose_io::iceberg::metadata::IcebergDataFormat;
-use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -49,6 +43,12 @@ use goose_ir::ScalarValue::Utf8;
 use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::IcebergTableWriter;
+use goose_lakehouse::PartitionConfig;
+use goose_lakehouse::PartitionTransform;
+use goose_lakehouse::iceberg::metadata::IcebergDataFormat;
+use goose_lakehouse::iceberg::metadata::find_latest_metadata_file_with_version;
 use goose_session::SessionContext;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
@@ -119,7 +119,9 @@ fn cluster(workers: usize, mode: ShuffleMode, dir: &Path) -> (Vec<WorkerNode>, S
             WorkerNode::start_with_storage(
                 "127.0.0.1:0",
                 cfg.clone(),
-                goose_io::io_storage_provider_with_spill_dir(Some(dir.join(format!("worker{i}")))),
+                goose_lakehouse::io_storage_provider_with_spill_dir(Some(
+                    dir.join(format!("worker{i}")),
+                )),
             )
             .unwrap()
         })
@@ -245,7 +247,7 @@ fn many_files_pruning_shuffle_and_partitioned_sink() {
             &root,
             &schema,
             std::slice::from_ref(&data),
-            goose_io::iceberg::BatchTableWriteOptions {
+            goose_lakehouse::iceberg::BatchTableWriteOptions {
                 partition: Some(PartitionConfig {
                     source_col: "p".into(),
                     partition_field_name: "partition_p".into(),

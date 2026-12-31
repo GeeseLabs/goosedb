@@ -25,9 +25,6 @@ use goose_distributed::test_utils::ext::*;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
-use goose_io::GooseFileWriter;
-use goose_io::GooseTableSource;
-use goose_io::GooseWriteOptions;
 use goose_io::TableSource;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -38,6 +35,9 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_lakehouse::GooseFileWriter;
+use goose_lakehouse::GooseTableSource;
+use goose_lakehouse::GooseWriteOptions;
 use goose_session::SessionContext;
 use goose_test_utils::fixtures::row_batch;
 
@@ -246,7 +246,7 @@ fn distributed_goose_scans_return_the_rows_of_local_scans() {
             WorkerNode::start_with_storage(
                 "127.0.0.1:0",
                 ExecutionConfig::default().with_num_drivers(2),
-                goose_io::io_storage_provider(),
+                goose_lakehouse::io_storage_provider(),
             )
             .unwrap()
         })

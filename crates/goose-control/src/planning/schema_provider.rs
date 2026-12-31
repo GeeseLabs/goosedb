@@ -240,7 +240,8 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.default_table_format().or_else(|| {
             self.warehouse_location
                 .filter(|loc| {
-                    !goose_sample::is_sample_uri(loc) && goose_io::goose_db::is_goose_location(loc)
+                    !goose_sample::is_sample_uri(loc)
+                        && goose_lakehouse::goose_db::is_goose_location(loc)
                 })
                 .map(|_| SinkFormat::Goose)
         })

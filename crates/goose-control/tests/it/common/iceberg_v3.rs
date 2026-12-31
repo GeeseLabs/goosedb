@@ -16,19 +16,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_io::iceberg::manifest::read_manifest_file;
-use goose_io::iceberg::manifest::read_manifest_list;
-use goose_io::iceberg::manifest::write_manifest_file_with_version;
-use goose_io::iceberg::manifest::write_manifest_list_with_meta;
-use goose_io::iceberg::metadata::IcebergTableMetadata;
-use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
-use goose_io::iceberg::writer::IcebergTableWriter;
-use goose_io::iceberg::writer::PartitionConfig;
-use goose_io::iceberg::writer::PartitionTransform;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::manifest::read_manifest_file;
+use goose_lakehouse::iceberg::manifest::read_manifest_list;
+use goose_lakehouse::iceberg::manifest::write_manifest_file_with_version;
+use goose_lakehouse::iceberg::manifest::write_manifest_list_with_meta;
+use goose_lakehouse::iceberg::metadata::IcebergTableMetadata;
+use goose_lakehouse::iceberg::metadata::resolve_iceberg_path_with_location;
+use goose_lakehouse::iceberg::writer::IcebergTableWriter;
+use goose_lakehouse::iceberg::writer::PartitionConfig;
+use goose_lakehouse::iceberg::writer::PartitionTransform;
 
 use super::test_dir::TestDir;
 

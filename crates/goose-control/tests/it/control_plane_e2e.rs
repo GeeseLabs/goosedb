@@ -21,16 +21,16 @@ use goose_control::HttpControlServer;
 use goose_control::http_post_json;
 use goose_control::http_request;
 use goose_exec::ExecutionConfig;
-use goose_io::IcebergTableWriter;
-use goose_io::PartitionConfig;
-use goose_io::PartitionTransform;
-use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
+use goose_lakehouse::IcebergTableWriter;
+use goose_lakehouse::PartitionConfig;
+use goose_lakehouse::PartitionTransform;
+use goose_lakehouse::iceberg::rest_client::IcebergRestClient;
 use serde_json::Value;
 use serde_json::json;
 
@@ -1263,10 +1263,11 @@ fn unified_catalog_and_prepare_sql_fast_path() {
     let ice_schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     let ice_batch = rows_from_columns(&ice_schema, &[&[ScalarValue::Int32(1)]]);
     IcebergTableWriter::write_table(&ice_dir, &ice_schema, &[ice_batch], None, 64, &[]).unwrap();
-    let snap_id = goose_io::iceberg::metadata::IcebergTableMetadata::load_from_table_dir(&ice_dir)
-        .unwrap()
-        .current_snapshot_id
-        .expect("expected snapshot id");
+    let snap_id =
+        goose_lakehouse::iceberg::metadata::IcebergTableMetadata::load_from_table_dir(&ice_dir)
+            .unwrap()
+            .current_snapshot_id
+            .expect("expected snapshot id");
     control
         .catalog
         .register_iceberg("pinned_ice", &ice_dir, Some(snap_id))

@@ -14,8 +14,6 @@
 
 //! Schema DDL and table changes against attached Iceberg catalogs.
 
-use goose_io::iceberg::rest_table::CreatedRestTable;
-use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_ir::ErrorCode;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
@@ -23,6 +21,8 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableChange;
 use goose_ir::plan::IcebergCatalogWrite;
+use goose_lakehouse::iceberg::rest_table::CreatedRestTable;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 
 use crate::context::runtime::iceberg_target::LoadedCatalogBackend;
 use crate::context::runtime::sql_views::MANAGED_BY;
@@ -292,7 +292,9 @@ impl SessionContext {
         let mut dropped = Vec::new();
         let result = self.drop_schema_contents(&store, &label, schema, &contents, &mut dropped);
         for location in dropped {
-            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
+            self.unregister_sinks_at(|path| {
+                goose_lakehouse::same_storage_location(path, &location)
+            });
             self.storage_committed(&location);
         }
         self.clear_adhoc_sources();
@@ -322,17 +324,17 @@ impl SessionContext {
         dropped: &mut Vec<String>,
     ) -> exn::Result<(), IoError> {
         let levels = vec![schema.to_owned()];
-        let rest = |client: &goose_io::iceberg::rest_client::IcebergRestClient, table: &str| {
+        let rest = |client: &goose_lakehouse::iceberg::rest_client::IcebergRestClient,
+                    table: &str| {
             RestTable::new(client.clone(), levels.clone(), table)
         };
         let mut tables = Vec::with_capacity(contents.tables.len());
         for table in &contents.tables {
-            let found = match store {
-                Store::Cas(catalog) => {
-                    catalog
-                        .load_table_entry(&levels, table)?
-                        .map(|entry| match entry {
-                            goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
+            let found =
+                match store {
+                    Store::Cas(catalog) => catalog.load_table_entry(&levels, table)?.map(|entry| {
+                        match entry {
+                            goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
                                 loaded,
                             ) => {
                                 let json = loaded.metadata.json();
@@ -340,19 +342,19 @@ impl SessionContext {
                                 let owner = json["properties"][MANAGED_BY].as_str();
                                 (location.to_owned(), owner.map(str::to_owned), true)
                             }
-                            goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(
+                            goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(
                                 loaded,
                             ) => {
                                 let owner = loaded.pointer.properties.get(MANAGED_BY).cloned();
                                 (loaded.pointer.location, owner, false)
                             }
-                        })
-                }
-                Store::Rest(client) => rest(client, table).load()?.map(|mut loaded| {
-                    let owner = loaded.metadata.properties.remove(MANAGED_BY);
-                    (loaded.metadata.location, owner, true)
-                }),
-            };
+                        }
+                    }),
+                    Store::Rest(client) => rest(client, table).load()?.map(|mut loaded| {
+                        let owner = loaded.metadata.properties.remove(MANAGED_BY);
+                        (loaded.metadata.location, owner, true)
+                    }),
+                };
             // A table that disappeared meanwhile needs no further action.
             if let Some((location, owner, is_iceberg)) = found {
                 self.check_owner(&format!("{label}.{table}"), owner.as_deref())?;
@@ -531,9 +533,13 @@ impl SessionContext {
         let credentials = self
             .credentials_for_sink(&location, Some(name))
             .map_err(DataFrameError::from_io)?;
-        let changed =
-            goose_io::iceberg::writer::alter_table(&location, change, &options, &credentials)
-                .map_err(DataFrameError::from_io)?;
+        let changed = goose_lakehouse::iceberg::writer::alter_table(
+            &location,
+            change,
+            &options,
+            &credentials,
+        )
+        .map_err(DataFrameError::from_io)?;
         if !changed {
             return Ok(format!("Table '{name}' is unchanged"));
         }
@@ -634,7 +640,9 @@ impl SessionContext {
             let code = error.code;
             error.raise(DataFrameError::new(code, message))
         })?;
-        self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &old_location));
+        self.unregister_sinks_at(|path| {
+            goose_lakehouse::same_storage_location(path, &old_location)
+        });
         self.clear_adhoc_sources();
         self.storage_committed(&old_location);
         Ok(format!("Renamed table '{name}' to '{label}'"))
@@ -644,10 +652,10 @@ impl SessionContext {
         &mut self,
         name: &str,
         catalog: &S3CasCatalogAdapter,
-        loaded: goose_io::iceberg::s3_cas_catalog::LoadedGenericTable,
+        loaded: goose_lakehouse::iceberg::s3_cas_catalog::LoadedGenericTable,
         change: &TableChange,
     ) -> exn::Result<String, DataFrameError> {
-        goose_io::governance::check_managed_write(
+        goose_lakehouse::governance::check_managed_write(
             name,
             &loaded.pointer.properties,
             &self.write_origin,

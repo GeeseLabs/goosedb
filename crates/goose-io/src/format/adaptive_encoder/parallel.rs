@@ -254,7 +254,7 @@ impl AdaptiveParquetWriter {
         self.prepare_shared_batch_with_wait(batch, None)
     }
 
-    pub(crate) fn prepare_shared_batch_with_wait(
+    pub fn prepare_shared_batch_with_wait(
         &mut self,
         batch: &RowVector,
         wait: Option<SinkIoWait>,

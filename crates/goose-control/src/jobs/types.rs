@@ -128,7 +128,7 @@ pub struct JobRequest {
     pub sql: String,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
-    pub workspace: Option<goose_io::workspace::WorkspaceSpec>,
+    pub workspace: Option<goose_lakehouse::workspace::WorkspaceSpec>,
     pub wait_ms: Option<u64>,
     pub limits: JobLimits,
     pub result_mode: Option<String>,
@@ -175,7 +175,7 @@ pub(crate) struct SubmissionOptions {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobEnvelope {
-    #[serde(default, with = "goose_io::governance::WriteOriginDef")]
+    #[serde(default, with = "goose_lakehouse::governance::WriteOriginDef")]
     write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
@@ -238,10 +238,10 @@ impl TryFrom<JobEnvelope> for JobRequest {
 
 pub(crate) fn parse_remote_workspace(
     raw: &serde_json::value::RawValue,
-) -> exn::Result<goose_io::workspace::WorkspaceSpec, ControlError> {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
+) -> exn::Result<goose_lakehouse::workspace::WorkspaceSpec, ControlError> {
+    use goose_lakehouse::workspace::TrustPosture;
+    use goose_lakehouse::workspace::WorkspaceFormat;
+    use goose_lakehouse::workspace::parse_str;
     // Decode the original JSON so repeated keys are not silently overwritten.
     let spec = if let Ok(text) = serde_json::from_str::<String>(raw.get()) {
         parse_str(&text, WorkspaceFormat::sniff(&text))
@@ -418,7 +418,7 @@ pub struct JobRecord {
     #[serde(default = "crate::history::default_tenant_weight", skip_serializing)]
     pub tenant_weight: u32,
     pub job_id: String,
-    #[serde(default, with = "goose_io::governance::WriteOriginDef")]
+    #[serde(default, with = "goose_lakehouse::governance::WriteOriginDef")]
     pub write_origin: goose_ir::WriteOriginWire,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
@@ -471,7 +471,7 @@ pub struct JobRecord {
     pub physical_plan: Option<String>,
     pub rbo_trace: Vec<RboTraceDto>,
     pub profile: Option<ProfileNodeDto>,
-    pub sink_summary: Option<goose_io::SinkCommitSummary>,
+    pub sink_summary: Option<goose_lakehouse::SinkCommitSummary>,
     #[serde(default)]
     pub encode_report: Option<goose_io::ParquetEncodeReport>,
     pub result_uri: Option<String>,

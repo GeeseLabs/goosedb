@@ -26,5 +26,5 @@ pub fn start_worker(
 }
 
 pub fn local_worker(config: ExecutionConfig) -> WorkerNode {
-    start_worker(config, goose_io::io_storage_provider())
+    start_worker(config, goose_lakehouse::io_storage_provider())
 }

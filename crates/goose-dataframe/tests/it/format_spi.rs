@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../../goose-io/tests/it/format_spi/bcol.rs"]
+#[path = "../../../goose-lakehouse/tests/it/format_spi/bcol.rs"]
 mod bcol;
 
 use std::collections::BTreeMap;
@@ -24,12 +24,12 @@ use bcol::dataset;
 use bcol::encode_file;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_io::FormatRegistry;
-use goose_io::IoStorageProvider;
 use goose_io::LocationPolicy;
-use goose_io::SinkFormat;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::FormatRegistry;
+use goose_lakehouse::IoStorageProvider;
+use goose_lakehouse::SinkFormat;
 use goose_session::SessionContext;
 use goose_vector::RowVector;
 
@@ -85,11 +85,11 @@ trait FormatCopy {
         format: &str,
         path: impl AsRef<std::path::Path>,
         options: BTreeMap<String, String>,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError>;
     fn copy_with_config(
         &self,
-        config: goose_io::SinkConfig,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+        config: goose_lakehouse::SinkConfig,
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError>;
     fn copy_sql(
         &self,
         format: &str,
@@ -97,7 +97,7 @@ trait FormatCopy {
         overwrite: bool,
         size: Option<u64>,
         options: &BTreeMap<String, String>,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError>;
 }
 impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
     fn copy_to(
@@ -105,7 +105,7 @@ impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
         format: &str,
         path: impl AsRef<std::path::Path>,
         options: BTreeMap<String, String>,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError> {
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError> {
         self.copy_sql(
             format,
             &path.as_ref().to_string_lossy(),
@@ -116,12 +116,12 @@ impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
     }
     fn copy_with_config(
         &self,
-        config: goose_io::SinkConfig,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError> {
+        config: goose_lakehouse::SinkConfig,
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError> {
         let overwrite = match config.write_mode {
-            goose_io::SinkWriteMode::Overwrite => true,
-            goose_io::SinkWriteMode::ErrorIfExists => false,
-            goose_io::SinkWriteMode::Append => {
+            goose_lakehouse::SinkWriteMode::Overwrite => true,
+            goose_lakehouse::SinkWriteMode::ErrorIfExists => false,
+            goose_lakehouse::SinkWriteMode::Append => {
                 panic!("COPY TO does not support append; use INSERT INTO on a table")
             }
         };
@@ -140,7 +140,7 @@ impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
         overwrite: bool,
         size: Option<u64>,
         options: &BTreeMap<String, String>,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError> {
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_dataframe::DataFrameError> {
         let mut opts = format!("FORMAT '{format}', OVERWRITE {overwrite}");
         if let Some(size) = size {
             opts.push_str(&format!(", MAX_FILE_SIZE {size}"));
@@ -204,7 +204,7 @@ uri='{}'
 read_only=false"#,
                 dir.path().display()
             ),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     assert_eq!(
@@ -350,7 +350,7 @@ fn distributed_custom_stage_scans_two_stateless_workers() {
 
     let options = BTreeMap::from([("write_label".to_owned(), "provisioned".to_owned())]);
     let result_path = fixture.path().join("output");
-    let mut sink_cfg = goose_io::SinkConfig::new(&result_path)
+    let mut sink_cfg = goose_lakehouse::SinkConfig::new(&result_path)
         .with_custom_driver("bcol")
         .with_custom_options(options.clone());
     sink_cfg.max_file_size_bytes = 16 * 1024;
@@ -544,8 +544,8 @@ fn builtin_write_format_and_same_session_overwrite_observe_fresh_rows() {
 
 #[test]
 fn file_uri_custom_sinks_preserve_directory_modes() {
-    use goose_io::SinkConfig;
-    use goose_io::SinkWriteMode;
+    use goose_lakehouse::SinkConfig;
+    use goose_lakehouse::SinkWriteMode;
 
     let dir = TestDir::new("spi-file-uri");
     let file = dir.path().join("single file.bcol");

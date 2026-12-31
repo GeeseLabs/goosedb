@@ -323,7 +323,7 @@ pub struct QueryOutput {
     pub pruned_row_groups: u64,
     pub plans: String,
     pub profile: Option<ProfileNodeDto>,
-    pub sink_summary: Option<goose_io::SinkCommitSummary>,
+    pub sink_summary: Option<goose_lakehouse::SinkCommitSummary>,
     pub explain_text: Option<String>,
 }
 
@@ -584,13 +584,13 @@ pub(crate) fn write_binary_output(
     let staged_path = parent.join(format!(".goose-out-{}.{fmt}", goose_io::new_run_id()));
     let mut staged = StagingFile(Some(staged_path.clone()));
     if fmt == "goose" {
-        goose_io::write_goose_file(
+        goose_lakehouse::write_goose_file(
             &staged_path,
             &output.schema,
             &output.batches,
-            goose_io::GooseWriteOptions::default(),
+            goose_lakehouse::GooseWriteOptions::default(),
             &[],
-            goose_io::SinkWriteMode::Overwrite,
+            goose_lakehouse::SinkWriteMode::Overwrite,
         )
         .map_err(CliError::from_io)?;
     } else if fmt == "parquet" {

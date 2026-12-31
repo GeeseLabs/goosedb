@@ -22,9 +22,9 @@ use asyncband::shutdown::Shutdown;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_io::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
-use goose_io::test_utils::aws_credentials::sigv4::SigV4Verifier;
 use goose_ir::ErrorCode;
+use goose_lakehouse::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
+use goose_lakehouse::test_utils::sigv4::SigV4Verifier;
 use serde_json::Value;
 use serde_json::json;
 

@@ -315,7 +315,7 @@ impl<W: Write + Send> CrcWriter<W> {
         Ok(())
     }
 
-    pub(crate) fn memory_size(&self) -> usize {
+    pub fn memory_size(&self) -> usize {
         self.group
             .writers
             .iter()
@@ -331,16 +331,16 @@ impl<W: Write + Send> CrcWriter<W> {
             .sum()
     }
 
-    pub(crate) fn in_progress_rows(&self) -> usize {
+    pub fn in_progress_rows(&self) -> usize {
         self.group.rows
     }
     pub(crate) fn bytes_written(&self) -> usize {
         self.file.bytes_written()
     }
-    pub(crate) fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
         self.file.flushed_row_groups()
     }
-    pub(crate) fn inner(&self) -> &W {
+    pub fn inner(&self) -> &W {
         self.file.inner()
     }
     pub(crate) fn inner_mut(&mut self) -> &mut W {
@@ -417,11 +417,14 @@ impl StreamingParquetWriter {
         .map(Self)
     }
 
-    pub fn set_iceberg_types(
+    pub fn transform_arrow_schema(
         &mut self,
-        columns: &[crate::iceberg::metadata::IcebergField],
+        transform: impl FnOnce(
+            &crate::adaptive_encoder::ParquetEncodePlan,
+            &mut ArrowSchema,
+        ) -> exn::Result<(), IoError>,
     ) -> exn::Result<(), IoError> {
-        self.0.set_iceberg_types(columns)
+        self.0.transform_arrow_schema(transform)
     }
 
     pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
@@ -496,7 +499,7 @@ pub(crate) fn to_arrow_schema_with_field_ids(
                 ));
             }
             let mut field = if field_ids.is_some() && f.data_type == DataType::Variant {
-                crate::iceberg::nested_parquet::variant_field(&f.name, f.nullable)
+                crate::format::nested_arrow::variant_field(&f.name, f.nullable)
             } else {
                 arrow_field(f, "arrow.json")
             };

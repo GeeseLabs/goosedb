@@ -852,7 +852,9 @@ impl ParquetMorselCursor {
             if let Some(del_set) = &self.morsel.delete_positions {
                 let batch_file_start = self.morsel.rg_file_row_offset
                     + (self.morsel.start_row_in_rg + fb.read_so_far) as u64;
-                if let Some(ds) = build_delete_selectivity(chunk, batch_file_start, del_set) {
+                if let Some(ds) =
+                    build_delete_selectivity(chunk, batch_file_start, del_set.as_ref())
+                {
                     if ds.active_count() == 0 {
                         for s in &mut fb.slots {
                             s.pending_skip += chunk;

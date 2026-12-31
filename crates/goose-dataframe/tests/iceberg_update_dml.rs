@@ -14,12 +14,12 @@
 
 use std::collections::BTreeMap;
 
-use goose_io::IcebergTableMetadata;
-use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableMetadata;
+use goose_lakehouse::IcebergTableSource;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 

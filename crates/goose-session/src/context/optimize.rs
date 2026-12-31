@@ -30,19 +30,19 @@ use goose_distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_exec::pool::QuantumStep;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::CatalogTableTarget;
-use goose_io::iceberg::CompactionGroupOutcome;
-use goose_io::iceberg::DataCompactionConfig;
-use goose_io::iceberg::DataCompactionPlan;
-use goose_io::iceberg::DataCompactionReport;
-use goose_io::iceberg::compact::CompactionExecution;
-use goose_io::iceberg::compact::CompactionRequest;
-use goose_io::iceberg::compact::CompactionRun;
-use goose_io::iceberg::compact::CompactionStrategy;
-use goose_io::iceberg::decode_compaction_outcome_json;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_lakehouse::iceberg::CatalogTableTarget;
+use goose_lakehouse::iceberg::CompactionGroupOutcome;
+use goose_lakehouse::iceberg::DataCompactionConfig;
+use goose_lakehouse::iceberg::DataCompactionPlan;
+use goose_lakehouse::iceberg::DataCompactionReport;
+use goose_lakehouse::iceberg::compact::CompactionExecution;
+use goose_lakehouse::iceberg::compact::CompactionRequest;
+use goose_lakehouse::iceberg::compact::CompactionRun;
+use goose_lakehouse::iceberg::compact::CompactionStrategy;
+use goose_lakehouse::iceberg::decode_compaction_outcome_json;
 use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
@@ -102,7 +102,7 @@ impl OptimizeOptions {
         let dry_run = read_bool(&mut options, "dry_run", false)?;
         let force_rewrite_all = read_bool(&mut options, "force", false)?;
         let target_file_size_bytes = read_byte_size(&mut options, "target_file_size")?
-            .unwrap_or(goose_io::iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES);
+            .unwrap_or(goose_lakehouse::iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES);
         let min_file_size_bytes = read_byte_size(&mut options, "min_file_size")?
             .unwrap_or_else(|| (target_file_size_bytes / 2).max(1));
         let profile = options
@@ -400,7 +400,7 @@ impl SessionContext {
                     pinned: Some(_),
                     ..
                 }
-            ) || !goose_io::same_storage_location(&stamp.location, &target.location)
+            ) || !goose_lakehouse::same_storage_location(&stamp.location, &target.location)
         });
         self.catalog_changed();
         Ok(())
@@ -482,7 +482,7 @@ pub fn execute_optimize_target_with_cancel_for_host(
     cancel: Option<&AtomicBool>,
     committed: &mut bool,
 ) -> exn::Result<MaintenanceCounts, DataFrameError> {
-    use goose_io::iceberg::*;
+    use goose_lakehouse::iceberg::*;
     let io = DataFrameError::from_io;
     if maintenance_cancelled(cancel) {
         exn::bail!(DataFrameError::new(
@@ -655,7 +655,7 @@ pub fn execute_optimize_target_with_cancel_for_host(
 }
 
 fn non_iceberg_location_format(location: &str) -> Option<&'static str> {
-    if goose_io::goose_db::is_goose_location(location) {
+    if goose_lakehouse::goose_db::is_goose_location(location) {
         return Some("goose");
     }
     let clean = location.split(['?', '#']).next().unwrap_or(location);
@@ -696,7 +696,7 @@ struct RemoteCompactionCleanup<'a> {
 impl Drop for RemoteCompactionCleanup<'_> {
     fn drop(&mut self) {
         if self.armed {
-            goose_io::iceberg::cleanup_aborted_remote_compaction(
+            goose_lakehouse::iceberg::cleanup_aborted_remote_compaction(
                 self.location,
                 self.snapshot,
                 &self.run,
@@ -747,7 +747,7 @@ fn execute_data_compaction_with_cancel(
     cancel: Option<&AtomicBool>,
     committed: &mut bool,
 ) -> exn::Result<(DataCompactionReport, usize), DistributedError> {
-    use goose_io::iceberg::*;
+    use goose_lakehouse::iceberg::*;
     let io = DistributedError::from_io;
     let CompactionWorkers {
         worker_addrs,

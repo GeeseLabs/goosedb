@@ -48,13 +48,9 @@ use goose_exec::FastPathSet;
 use goose_exec::PhysicalPlanner;
 use goose_exec::ShuffleWireCompression;
 use goose_exec::StageExecutionMode;
-use goose_io::GooseTableSource;
-use goose_io::GooseWriteOptions;
 use goose_io::ParquetTableSource;
-use goose_io::SinkWriteMode;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::write_goose_file;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -65,6 +61,10 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
+use goose_lakehouse::GooseTableSource;
+use goose_lakehouse::GooseWriteOptions;
+use goose_lakehouse::SinkWriteMode;
+use goose_lakehouse::write_goose_file;
 use goose_optimizer::Optimizer;
 use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
@@ -229,7 +229,7 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
     let cluster = TestWorkerCluster::with_storage(
         2,
         &ExecutionConfig::default().with_num_drivers(2),
-        &goose_io::io_storage_provider(),
+        &goose_lakehouse::io_storage_provider(),
     );
 
     let local_1 = register_all(ExecutionConfig::default().with_num_drivers(1), &tables);

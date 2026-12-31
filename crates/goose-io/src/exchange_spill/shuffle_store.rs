@@ -98,7 +98,7 @@ impl OpenDalShuffleStore {
         self
     }
 
-    pub(crate) fn with_cancellation(mut self, cancelled: Option<Arc<AtomicBool>>) -> Self {
+    pub fn with_cancellation(mut self, cancelled: Option<Arc<AtomicBool>>) -> Self {
         self.cancelled = cancelled;
         self
     }

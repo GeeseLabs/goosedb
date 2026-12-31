@@ -225,7 +225,7 @@ fn tcp_workers_return_the_same_rows() {
     let config = ExecutionConfig::default().with_num_drivers(2);
     let nodes: Vec<_> = (0..3)
         .map(|_| {
-            let storage = goose_io::io_storage_provider_with_spill_dir(None);
+            let storage = goose_lakehouse::io_storage_provider_with_spill_dir(None);
             WorkerNode::start_with_storage("127.0.0.1:0", config.clone(), storage).unwrap()
         })
         .collect();

@@ -112,7 +112,7 @@ impl RangeTableSource {
         Self::from_stage(name, spec)
     }
 
-    pub(crate) fn from_stage(name: &str, spec: RangeStageScan) -> Result<Self, IoError> {
+    pub fn from_stage(name: &str, spec: RangeStageScan) -> Result<Self, IoError> {
         if spec.step == 0 {
             exn::bail!(IoError::invalid_sql("Range step must be nonzero"));
         }

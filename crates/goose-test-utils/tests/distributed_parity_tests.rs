@@ -75,14 +75,14 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
         })
         .collect::<Vec<_>>();
     let iceberg = dir.join("iceberg");
-    goose_io::IcebergTableWriter::write_table(
+    goose_lakehouse::IcebergTableWriter::write_table(
         &iceberg,
         &schema,
         &[batch],
-        Some(goose_io::PartitionConfig {
+        Some(goose_lakehouse::PartitionConfig {
             source_col: "id".into(),
             partition_field_name: "split_id".into(),
-            transform: goose_io::PartitionTransform::Identity,
+            transform: goose_lakehouse::PartitionTransform::Identity,
         }),
         1,
         &[],
@@ -95,7 +95,8 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
         broadcast_threshold_bytes: 0,
         ..ExecutionConfig::default().with_num_drivers(1)
     };
-    let workers = TestWorkerCluster::with_storage(4, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(4, &config, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(config);
     local.register_parquet("pq", paths).unwrap();
     local.register_iceberg("ice", &iceberg, None).unwrap();
@@ -255,7 +256,7 @@ fn partitioned_vs_broadcast_not_in_parity_across_two_and_four_workers() {
 
     let base_config = ExecutionConfig::default().with_num_drivers(1);
     let workers =
-        TestWorkerCluster::with_storage(4, &base_config, &goose_io::io_storage_provider());
+        TestWorkerCluster::with_storage(4, &base_config, &goose_lakehouse::io_storage_provider());
 
     let register = |cfg: ExecutionConfig| {
         let mut ctx = SessionContext::with_config(cfg);
@@ -415,7 +416,8 @@ fn partitioned_not_in_reduces_per_worker_build_memory_on_four_workers() {
     let build_paths = write_files("build", 160_000, 2);
 
     let base = ExecutionConfig::default().with_num_drivers(1);
-    let workers = TestWorkerCluster::with_storage(4, &base, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(4, &base, &goose_lakehouse::io_storage_provider());
 
     let run = |strategy: JoinDistribution, sql: &str| {
         let mut cfg = base.clone();
@@ -517,7 +519,8 @@ fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
             aqe_broadcast_join_threshold_bytes: 0,
             ..ExecutionConfig::default().with_num_drivers(1)
         };
-        let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+        let workers =
+            TestWorkerCluster::with_storage(2, &config, &goose_lakehouse::io_storage_provider());
         let mut local = SessionContext::with_config(config);
         local.register_parquet("probes", probes.clone()).unwrap();
         local.register_parquet("members", members.clone()).unwrap();
@@ -712,8 +715,11 @@ impl OracleContexts {
             ctx
         };
         let two_drivers = ExecutionConfig::default().with_num_drivers(2);
-        let workers =
-            TestWorkerCluster::with_storage(2, &two_drivers, &goose_io::io_storage_provider());
+        let workers = TestWorkerCluster::with_storage(
+            2,
+            &two_drivers,
+            &goose_lakehouse::io_storage_provider(),
+        );
         Self {
             serial: parquet(ExecutionConfig::default().with_num_drivers(1)),
             parallel: parquet(
@@ -1477,7 +1483,8 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
         .collect();
     oracle.register_memory("t", schema, vec![batch]);
     local.register_parquet("t", paths).unwrap();
-    let workers = TestWorkerCluster::with_storage(4, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(4, &config, &goose_lakehouse::io_storage_provider());
     let tcp = tcp_with_catalog(&local, &workers, 2);
     let four = tcp_with_catalog(&local, &workers, 4);
     let rollup = "SELECT k,small_amt,GROUPING(k,small_amt) AS gid,SUM(large_amt) AS total,COUNT(*) AS n,AVG(medium_amt) AS av,MIN(small_amt) AS lo,MAX(large_amt) AS hi FROM t";
@@ -1731,7 +1738,8 @@ fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill()
         assert!((estimate - cardinality).abs() <= cardinality / 50);
     }
 
-    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(2, &config, &goose_lakehouse::io_storage_provider());
     let mut tcp = SessionContext::with_config(config.clone().with_execution_mode(
         ExecutionMode::DistributedTcp {
             worker_addrs: workers.addresses(),
@@ -1812,7 +1820,8 @@ fn decimal_distinct_sum_cancels_across_files_workers_and_spill() {
     }
 
     let config = ExecutionConfig::default().with_num_drivers(2);
-    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(2, &config, &goose_lakehouse::io_storage_provider());
     let tcp = config
         .clone()
         .with_execution_mode(ExecutionMode::DistributedTcp {
@@ -2301,7 +2310,7 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     )
     .unwrap();
     local.register_parquet("fact", vec![path]).unwrap();
-    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_lakehouse::io_storage_provider());
     let tcp = tcp_with_catalog(&local, &workers, 2);
     let exchange = |spec, key: goose_ir::Expr| {
         Box::new(PhysicalPlan::Exchange {
@@ -3048,7 +3057,7 @@ fn distributed_partial_hash_agg_uses_disjoint_key_ranges_on_worker_shards() {
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
-    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg);
     local.register_parquet("t", paths).unwrap();
     let tcp = tcp_with_catalog(&local, &workers, 2);
@@ -3282,7 +3291,7 @@ fn distributed_colocated_anti_join_agg_and_shared_cte_self_join_match_local_on_t
     cfg.pipeline_overlap_enabled = false;
     cfg.broadcast_threshold_bytes = 0;
 
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg.clone());
     local.register_parquet("sales", vec![sales_path]).unwrap();
     local.register_parquet("returns", vec![ret_path]).unwrap();
@@ -3410,7 +3419,7 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
     // Keep all 4 workers active on every exchange stage so multi-worker partial
     // state merging and in-place rollup pruning are exercised across all 4 shards.
     cfg.aqe_target_stage_bytes_per_worker = 1;
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg.clone());
     local.register_parquet("t", vec![path]).unwrap();
     let tcp = tcp_with_catalog(&local, &workers, 4);
@@ -3604,7 +3613,7 @@ fn distributed_hash_join_publishes_multi_key_and_non_equi_range_filters_for_row_
     cfg.broadcast_threshold_bytes = 0;
     cfg.aqe_broadcast_join_threshold_bytes = 0;
 
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg.clone());
     local.register_parquet("inventory", vec![inv_path]).unwrap();
     local
@@ -3928,7 +3937,7 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
     // With CASE/Decimal NDV known, force the 800-row fixture over the broadcast threshold
     // so this parity test still exercises the 4-shard ExpandExec path.
     cfg.broadcast_threshold_bytes = 1;
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg);
     local.register_parquet("t", vec![path]).unwrap();
     let tcp = tcp_with_catalog(&local, &workers, 4);
@@ -4081,7 +4090,7 @@ fn distributed_rollup_window_preserves_fallible_project_errors_on_pruned_rows() 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_target_stage_bytes_per_worker = 1;
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg);
     local.register_parquet("t", vec![path]).unwrap();
     let tcp = tcp_with_catalog(&local, &workers, 4);
@@ -4189,7 +4198,7 @@ fn distributed_dictionary_rollup_matches_local_with_nulls_and_window_pruning() {
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_target_stage_bytes_per_worker = 1;
-    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_lakehouse::io_storage_provider());
     let mut local = SessionContext::with_config(cfg);
     local.register_parquet("dim", vec![dim_path]).unwrap();
     local.register_parquet("fact", fact_paths).unwrap();
@@ -4697,7 +4706,7 @@ fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
 fn f6_distributed_stage_topology_and_runtime_filter_differential_fuzzer() {
     use goose_distributed::WorkerNode;
     use goose_io::MemoryTableSource;
-    use goose_io::io_storage_provider_with_spill_dir;
+    use goose_lakehouse::io_storage_provider_with_spill_dir;
 
     let gctx = goose_ir::GlobalContext::current();
     let start_seed: u64 = gctx

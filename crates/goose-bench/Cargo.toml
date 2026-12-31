@@ -29,7 +29,7 @@ workspace = true
 
 [features]
 bench-internals = ["goose-exec/bench-internals"]
-test-utils = ["goose-io/test-utils"]
+test-utils = ["goose-io/test-utils", "goose-lakehouse/test-utils"]
 
 [[bin]]
 name = "adaptive_bench"
@@ -53,6 +53,7 @@ goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-lakehouse = { workspace = true }
 goose-session = { workspace = true }
 goose-test-utils = { workspace = true }
 goose-vector = { workspace = true }

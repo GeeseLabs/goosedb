@@ -20,7 +20,7 @@ on:
     - cron: "20 4 * * 1"
   pull_request:
     paths:
-      - "crates/goose-io/src/iceberg/**"
+      - "crates/goose-lakehouse/src/iceberg/**"
       - "crates/goose-control/**"
       - "python/tests/iceberg_interop/**"
       - ".github/workflows/iceberg-interop.yml"

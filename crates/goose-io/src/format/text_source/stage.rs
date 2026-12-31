@@ -42,7 +42,7 @@ use crate::text_source::TextFormat;
 use crate::text_source::TextTableSource;
 
 impl TextTableSource {
-    pub(crate) fn from_stage_scan(
+    pub fn from_stage_scan(
         name: &str,
         scan: TextStageScan,
         credentials: StorageCredentials,

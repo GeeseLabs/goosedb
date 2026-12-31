@@ -294,7 +294,8 @@ fn distributed_asof_broadcast_hash_and_single_match_local_oracle() {
         .with_num_drivers(2)
         .with_batch_size(3);
     let local = ctx_with_fixtures(config.clone());
-    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(2, &config, &goose_lakehouse::io_storage_provider());
     let tcp = config.with_execution_mode(ExecutionMode::DistributedTcp {
         worker_addrs: workers.addresses(),
     });
@@ -348,7 +349,8 @@ fn distributed_asof_ties_preserve_build_order_across_shards() {
     let config = ExecutionConfig::default()
         .with_num_drivers(3)
         .with_batch_size(1);
-    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let workers =
+        TestWorkerCluster::with_storage(2, &config, &goose_lakehouse::io_storage_provider());
     // With strided VALUES shards, each shard carries the later row for a
     // different timestamp. Concatenating the shards in either order is wrong.
     let history = "(VALUES (900,7,10), (800,7,20), (100,7,20), (200,7,10))";

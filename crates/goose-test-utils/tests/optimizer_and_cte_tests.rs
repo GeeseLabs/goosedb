@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_io::IcebergTableWriter;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::IcebergTableWriter;
 use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::*;
@@ -1196,10 +1196,10 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     use goose_distributed::protocol::encode_physical_plan;
     use goose_exec::planner::PhysicalPlan;
     use goose_exec::planner::PhysicalPlanner;
-    use goose_io::iceberg::metadata::IcebergTableMetadata;
     use goose_ir::ColumnId;
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
+    use goose_lakehouse::iceberg::metadata::IcebergTableMetadata;
     use goose_sql::SchemaProvider;
 
     // 1. Expr::Column & OuterColumn PartialEq/Hash compare by bound ColumnId only.

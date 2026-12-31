@@ -113,12 +113,15 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let addrs = vec![w1.addr(), w2.addr()];
     let coord = Coordinator::default();
 

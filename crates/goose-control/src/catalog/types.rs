@@ -230,10 +230,10 @@ impl TableRecord {
     pub(crate) fn from_mounted_table(
         name: String,
         namespace: String,
-        mount: &goose_io::mounts::MountSpec,
+        mount: &goose_lakehouse::mounts::MountSpec,
         resolved: goose_session::context::MountedTable,
     ) -> Self {
-        use goose_io::mounts::MountKind;
+        use goose_lakehouse::mounts::MountKind;
 
         let goose_session::context::MountedTable {
             source,

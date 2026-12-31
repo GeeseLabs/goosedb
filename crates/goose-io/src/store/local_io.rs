@@ -259,7 +259,7 @@ pub struct AdmittedFile {
 }
 
 impl AdmittedFile {
-    pub(crate) fn create(path: &std::path::Path) -> io::Result<Self> {
+    pub fn create(path: &std::path::Path) -> io::Result<Self> {
         Self::create_with(path, false)
     }
     pub(crate) fn create_with(path: &std::path::Path, exclusive: bool) -> io::Result<Self> {
@@ -273,7 +273,7 @@ impl AdmittedFile {
             File::create(path)?
         })
     }
-    pub(crate) fn read_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    pub fn read_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
         let mut file = Self::open(path)?;
         let mut out = Vec::new();
         file.read_to_end(&mut out)?;
@@ -333,7 +333,7 @@ impl AdmittedFile {
         self.device.tenant.clone_from(tenant);
     }
 
-    pub(crate) fn with_device<T>(
+    pub fn with_device<T>(
         &mut self,
         bytes: usize,
         operation: impl FnOnce(&mut File) -> Result<T, IoError>,
@@ -350,7 +350,7 @@ impl AdmittedFile {
         self.file.metadata()
     }
 
-    pub(crate) fn new(file: File) -> io::Result<Self> {
+    pub fn new(file: File) -> io::Result<Self> {
         let device = Device::for_file(&file.metadata()?);
         Ok(Self { file, device })
     }
@@ -406,14 +406,14 @@ pub(crate) mod test_internal {
         pub(crate) bytes: usize,
     }
 }
-pub(crate) use test_internal::IoMemoryCharge;
+pub use test_internal::IoMemoryCharge;
 
 impl IoMemoryCharge {
-    pub(crate) fn new(budget: Option<goose_vector::ContainerMemory>) -> Self {
+    pub fn new(budget: Option<goose_vector::ContainerMemory>) -> Self {
         Self { budget, bytes: 0 }
     }
 
-    pub(crate) fn shrink_to(&mut self, bytes: usize) {
+    pub fn shrink_to(&mut self, bytes: usize) {
         if let Some(budget) = &self.budget {
             let release = self.bytes.saturating_sub(bytes);
             budget.release(release);
@@ -421,7 +421,7 @@ impl IoMemoryCharge {
         }
     }
 
-    pub(crate) fn grow_to(&mut self, bytes: usize, owner: &str) -> exn::Result<(), crate::IoError> {
+    pub fn grow_to(&mut self, bytes: usize, owner: &str) -> exn::Result<(), crate::IoError> {
         if let Some(budget) = &self.budget {
             let delta = bytes.saturating_sub(self.bytes);
             budget

@@ -57,11 +57,15 @@ fn start_two_workers() -> (WorkerNode, WorkerNode, Vec<String>) {
     let w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let w2 = WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-        .unwrap();
+    let w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let addrs = vec![w1.addr(), w2.addr()];
     (w1, w2, addrs)
 }
@@ -855,12 +859,15 @@ fn work_lease_morsels_single_file_multi_rg_local_broadcast_rf_resubdivision_pari
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let addrs = vec![w1.addr(), w2.addr()];
 
     let fact_schema = Schema::new(vec![
@@ -1258,7 +1265,7 @@ fn tcp_root_payloads_obey_both_memory_limits() {
         host,
         "127.0.0.1:0",
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
         None,
         Some(Box::new(move |job, _, _, _| {
             let worker = observed.get().unwrap().upgrade().unwrap();

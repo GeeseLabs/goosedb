@@ -3234,7 +3234,7 @@ fn wide_ordered_copy_spills_and_preserves_global_order() {
     let ctx = ExecutionContext::local(&config, &catalog)
         .with_memory_pool(pool.clone())
         .with_spill_runtime(spill.clone())
-        .with_sink_runtime(goose_io::io_sink_runtime());
+        .with_sink_runtime(goose_lakehouse::io_sink_runtime());
     let (summary, _) = execute_sink_plan(&plan, &ctx).unwrap();
     assert_eq!(summary.rows_written, 24 * 1024);
     assert!(spill.files_created() > 0);
@@ -3265,7 +3265,7 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
         WorkerNode::start_with_storage(
             "127.0.0.1:0",
             config.clone(),
-            goose_io::io_storage_provider_with_spill_dir(Some(dir.join("spill"))),
+            goose_lakehouse::io_storage_provider_with_spill_dir(Some(dir.join("spill"))),
         )
         .unwrap()
     };
@@ -3289,7 +3289,7 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
         &physical,
         &config,
         &catalog,
-        goose_io::io_sink_runtime(),
+        goose_lakehouse::io_sink_runtime(),
     );
     w1.stop();
     w2.stop();

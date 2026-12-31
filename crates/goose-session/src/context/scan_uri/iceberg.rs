@@ -17,9 +17,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::TableSource;
+use goose_lakehouse::IcebergTableSource;
 
 use crate::context::SessionContext;
 use crate::context::scan_uri::codec::ScanUriOptions;
@@ -37,10 +37,18 @@ impl SessionContext {
             params.branch.as_deref(),
             params.tag.as_deref(),
         ) {
-            (Some(id), None, None, None) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
-            (None, Some(ts), None, None) => goose_io::IcebergSnapshotSelector::TimestampMs(ts),
-            (None, None, Some(b), None) => goose_io::IcebergSnapshotSelector::Branch(b.to_owned()),
-            (None, None, None, Some(t)) => goose_io::IcebergSnapshotSelector::Tag(t.to_owned()),
+            (Some(id), None, None, None) => {
+                goose_lakehouse::IcebergSnapshotSelector::SnapshotId(id)
+            }
+            (None, Some(ts), None, None) => {
+                goose_lakehouse::IcebergSnapshotSelector::TimestampMs(ts)
+            }
+            (None, None, Some(b), None) => {
+                goose_lakehouse::IcebergSnapshotSelector::Branch(b.to_owned())
+            }
+            (None, None, None, Some(t)) => {
+                goose_lakehouse::IcebergSnapshotSelector::Tag(t.to_owned())
+            }
             _ => {
                 exn::bail!(IoError::invalid_sql(
                     "Missing Iceberg time-travel selector (snapshot_id, as_of_timestamp_ms, branch, or tag)"
@@ -85,9 +93,10 @@ impl SessionContext {
                 .as_deref()
                 .ok_or_else(|| IoError::invalid_sql("Missing Iceberg metadata_table parameter"))?,
         };
-        let meta_kind = goose_io::IcebergMetadataTable::parse(meta_name).ok_or_else(|| {
-            IoError::invalid_sql(format!("Unsupported Iceberg metadata table '{meta_name}'"))
-        })?;
+        let meta_kind =
+            goose_lakehouse::IcebergMetadataTable::parse(meta_name).ok_or_else(|| {
+                IoError::invalid_sql(format!("Unsupported Iceberg metadata table '{meta_name}'"))
+            })?;
         let func_name = format!("iceberg_{}", meta_kind.as_str());
         if self.registered_source(&params.uri).is_none()
             && let Some((location, credentials)) =
@@ -165,13 +174,15 @@ impl SessionContext {
                 } else {
                     creds
                 };
-                Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
-                    canonical_name,
-                    meta_loc,
-                    params.from_snapshot_id,
-                    params.to_snapshot_id,
-                    creds,
-                )?) as Arc<dyn TableSource>)
+                Ok(
+                    Arc::new(goose_lakehouse::IcebergDiffTableSource::open_location(
+                        canonical_name,
+                        meta_loc,
+                        params.from_snapshot_id,
+                        params.to_snapshot_id,
+                        creds,
+                    )?) as Arc<dyn TableSource>,
+                )
             },
         )? {
             return Ok(diff);
@@ -185,20 +196,22 @@ impl SessionContext {
         }
         self.location_policy().check_read_path(&params.uri)?;
         let credentials = self.credentials_for_location(&params.uri)?;
-        Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
-            canonical_name,
-            &params.uri,
-            params.from_snapshot_id,
-            params.to_snapshot_id,
-            credentials,
-        )?))
+        Ok(Arc::new(
+            goose_lakehouse::IcebergDiffTableSource::open_location(
+                canonical_name,
+                &params.uri,
+                params.from_snapshot_id,
+                params.to_snapshot_id,
+                credentials,
+            )?,
+        ))
     }
 
     pub(crate) fn open_iceberg_time_travel_scan(
         &self,
         canonical_name: &str,
         uri: &str,
-        selector: goose_io::IcebergSnapshotSelector,
+        selector: goose_lakehouse::IcebergSnapshotSelector,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         if self
             .catalog_filter

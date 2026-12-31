@@ -705,24 +705,24 @@ fn goose_native_varlen_offsets_dict_and_is_valid_zero_payload_io() {
 
     let tmp = tempfile::tempdir().unwrap();
     let goose_path = tmp.path().join("hits_subcol.goose");
-    let opts = goose_io::GooseWriteOptions {
+    let opts = goose_lakehouse::GooseWriteOptions {
         page_rows: Some(2048),
         stripe_rows: Some(6000),
         ..Default::default()
     };
-    goose_io::write_goose_file(
+    goose_lakehouse::write_goose_file(
         &goose_path,
         &schema,
         std::slice::from_ref(&batch),
         opts,
         &[],
-        goose_io::SinkWriteMode::Overwrite,
+        goose_lakehouse::SinkWriteMode::Overwrite,
     )
     .unwrap();
 
     let open_goose = || {
         Arc::new(
-            goose_io::GooseTableSource::open_location(
+            goose_lakehouse::GooseTableSource::open_location(
                 "hits_goose",
                 goose_path.to_str().unwrap(),
                 goose_io::credentials::StorageCredentials::default(),

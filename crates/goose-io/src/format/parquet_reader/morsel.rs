@@ -20,7 +20,7 @@ use goose_ir::Schema;
 pub(crate) use goose_parquet::decoder::fallback::DecodeScratch;
 pub(crate) use goose_parquet::decoder::fallback::decode_column_chunk;
 pub(crate) use goose_parquet::decoder::fallback::decode_fallback_payload_column;
-pub(crate) use goose_parquet::decoder::fallback::decode_rg_column_slice;
+pub use goose_parquet::decoder::fallback::decode_rg_column_slice;
 pub(crate) use goose_parquet::decoder::fallback::open_slice_column_reader;
 pub(crate) use goose_parquet::decoder::fallback::skip_column_records;
 use goose_vector::FlatVector;
@@ -151,13 +151,17 @@ pub(crate) fn try_build_native_window_column(
     }))
 }
 
-fn delete_span_cardinality(del_set: &roaring::RoaringTreemap, start: u64, len: usize) -> u64 {
+fn delete_span_cardinality(
+    del_set: &dyn crate::table_source::RowDeleteMask,
+    start: u64,
+    len: usize,
+) -> u64 {
     if len == 0 || del_set.is_empty() {
         return 0;
     }
     match start.checked_add(len as u64) {
-        Some(end) => del_set.range_cardinality(start..end),
-        None => del_set.range_cardinality(start..=u64::MAX),
+        Some(end) => del_set.range_cardinality(start, end),
+        None => del_set.range_cardinality_from(start),
     }
 }
 
@@ -166,7 +170,7 @@ pub(crate) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Opti
         return ControlFlow::Continue(None);
     };
     let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-    let deleted = delete_span_cardinality(del_set, base, morsel.num_rows);
+    let deleted = delete_span_cardinality(del_set.as_ref(), base, morsel.num_rows);
     if deleted == 0 {
         return ControlFlow::Continue(None);
     }
@@ -378,7 +382,7 @@ pub fn plan_local_morsel_prefetch<'a>(
     (!reqs.is_empty()).then_some((pread, reqs))
 }
 
-pub(crate) fn stream_planned_parquet_morsel(
+pub fn stream_planned_parquet_morsel(
     morsel: &ParquetMorsel,
     pages: Option<Arc<PageScanPlan>>,
     arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,
@@ -399,14 +403,14 @@ pub(crate) fn stream_planned_parquet_morsel(
     crate::table_source::drive_cursor_blocking(cursor, emit)
 }
 
-pub(crate) use crate::table_source::build_delete_selectivity;
+pub use crate::table_source::build_delete_selectivity;
 
 /// Builds a selectivity vector keeping only rows whose 0-based file position is present in
 /// `keep_set`.
-pub(crate) fn build_include_selectivity(
+pub fn build_include_selectivity(
     chunk: usize,
     batch_file_start: u64,
-    keep_set: &roaring::RoaringTreemap,
+    keep_set: &dyn crate::table_source::RowDeleteMask,
 ) -> SelectivityVector {
     let mut mb = MutableBitmap::with_capacity(chunk);
     for i in 0..chunk {

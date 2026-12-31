@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use goose_io::http_client::*;
-use goose_io::test_utils::http_client::*;
 #[tokio::test]
 async fn http_client_supports_https_urls_and_requires_complete_bodies() {
     use tokio::io::AsyncReadExt;

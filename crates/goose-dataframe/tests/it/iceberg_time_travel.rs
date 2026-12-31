@@ -16,11 +16,11 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_io::IcebergTableMetadata;
-use goose_io::iceberg::expire_snapshots;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableMetadata;
+use goose_lakehouse::iceberg::expire_snapshots;
 
 use crate::prelude::*;
 use crate::test_dir::TestDir;

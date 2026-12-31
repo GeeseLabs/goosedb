@@ -65,7 +65,7 @@ fn start_workers(n: usize) -> (Vec<WorkerNode>, Vec<String>) {
         let w = WorkerNode::start_with_storage(
             "127.0.0.1:0",
             w_cfg.clone(),
-            goose_io::io_storage_provider(),
+            goose_lakehouse::io_storage_provider(),
         )
         .unwrap();
         addrs.push(w.addr());

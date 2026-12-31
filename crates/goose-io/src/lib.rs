@@ -13,22 +13,21 @@
 // limitations under the License.
 
 //! Format-agnostic storage and codec layer isolating Apache OpenDAL (`fs`, `s3`, `gcs`, `azblob`,
-//! `http`), `cache2` sparse block caching, Parquet scans and writes, Apache Iceberg v2/v3,
-//! streaming JSONL/CSV/TSV, `lz4_flex` operator spill, and the dependency-free `#[repr(C)]` Apache
-//! Arrow C Data & Stream Interface.
+//! `http`), `cache2` sparse block caching, Parquet scans and writes, streaming JSONL/CSV/TSV and
+//! Avro readers, `lz4_flex` operator spill, and the dependency-free `#[repr(C)]` Apache Arrow C
+//! Data & Stream Interface.
 
-use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 mod global;
 pub use global::IoGlobalContext;
 pub use global::IoRuntime;
 
+pub mod auth_core;
 pub mod cache;
 pub mod exchange_spill;
 pub mod format;
-pub mod lakehouse;
 pub mod store;
-pub mod workspace;
 
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
@@ -46,11 +45,17 @@ pub use arrow_ffi::ArrowArrayStream;
 pub use arrow_ffi::ArrowSchema;
 pub use arrow_ffi::export_arrow_stream;
 pub use arrow_ffi::import_arrow_stream;
+pub use auth_core::auth;
+pub use auth_core::aws_credentials;
+pub use auth_core::credentials;
+pub use auth_core::execution_log;
+pub use auth_core::grant;
+pub use auth_core::policy;
 pub use avro_source::AvroTableSource;
 pub use bytes::Bytes;
-use cache::cached_reader;
+pub use cache::cached_reader;
 pub use cache::caching;
-use cache::decoded_cache;
+pub use cache::decoded_cache;
 pub use cached_reader::CachedChunkReader;
 pub use cached_reader::CachedObjectReader;
 pub use cached_reader::CachedObjectStream;
@@ -69,110 +74,39 @@ pub use error_detail::error_detail;
 pub use error_detail::is_missing_bucket_or_container;
 pub use exchange_spill::shuffle_store;
 pub use exchange_spill::spill;
-pub use exchange_spill::storage_provider;
-pub(crate) use format::adaptive_encoder;
-use format::arrow_batch;
+pub use format::adaptive_encoder;
+pub use format::arrow_batch;
 pub use format::arrow_ffi;
 pub use format::arrow_ipc;
-pub(crate) use format::avro_source;
+pub use format::avro_source;
 pub use format::dataset_layout;
-pub use format::format_spi;
 pub use format::glob_hive;
-use format::local_scan;
-pub(crate) use format::parquet_reader;
-pub(crate) use format::parquet_variant;
-pub(crate) use format::parquet_writer;
-pub(crate) use format::range_source;
-pub(crate) use format::stage_scan;
+pub use format::local_scan;
+pub use format::nested_arrow;
+pub use format::parquet_reader;
+pub use format::parquet_variant;
+pub use format::parquet_writer;
+pub use format::range_source;
+pub use format::stage_scan;
 pub use format::table_source;
-pub(crate) use format::text_source;
-use format::text_stream;
-pub use format_spi::FormatDriver;
-pub use format_spi::FormatOpenContext;
-pub use format_spi::FormatRegistry;
-pub use format_spi::FormatSinkDestination;
-pub use format_spi::FormatSinkPart;
-pub use format_spi::FormatSinkWriter;
-pub use format_spi::FormatStageContext;
+pub use format::text_source;
+pub use format::text_stream;
 pub use glob_hive::absolute_local_path;
 pub use glob_hive::contains_glob;
 pub use glob_hive::expand_locations_with_roots;
 pub use glob_hive::is_supported_data_extension;
 pub use glob_hive::is_text_data_extension;
 pub use global::build_http_client;
-pub use goose_db::GooseColumnWriteOptions;
-pub use goose_db::GooseFile;
-pub use goose_db::GooseFileWriter;
-pub use goose_db::GooseSortKey;
-pub use goose_db::GooseTableSource;
-pub use goose_db::GooseWriteOptions;
-pub use goose_db::GooseWriteSummary;
-pub use goose_db::write_goose_file;
-pub use goose_format;
 pub use goose_parquet::decoder as parquet_decoder;
 pub use goose_sample::is_sample_uri;
 pub use goose_vector::IoError;
 pub use goose_vector::MemoryTableSource;
-pub use iceberg::CompactionGroupOutcome;
-pub use iceberg::CompactionGroupTask;
-pub use iceberg::DEFAULT_COMPACT_MANIFEST_BYTES;
-pub use iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES;
-pub use iceberg::DataCompactionConfig;
-pub use iceberg::DataCompactionReport;
-pub use iceberg::ExpireSnapshotsReport;
-pub use iceberg::IcebergCloneReport;
-pub use iceberg::IcebergCloneRequest;
-pub use iceberg::IcebergDiffTableSource;
-pub use iceberg::IcebergMetadataTable;
-pub use iceberg::IcebergRefKind;
-pub use iceberg::IcebergSnapshot;
-pub use iceberg::IcebergSnapshotSelector;
-pub use iceberg::IcebergTableMetadata;
-pub use iceberg::IcebergTableSource;
-pub use iceberg::IcebergTableWriter;
-pub use iceberg::OrphanFilesReport;
-pub use iceberg::PartitionConfig;
-pub use iceberg::PartitionTransform;
-pub use iceberg::RewriteManifestsReport;
-pub use iceberg::cleanup_aborted_remote_compaction;
-pub use iceberg::clone_iceberg_table;
-pub use iceberg::commit_data_compaction;
-pub use iceberg::commit_data_compaction_location;
-pub use iceberg::decode_compaction_outcome_json;
-pub use iceberg::encode_compaction_task_json;
-pub use iceberg::execute_compaction_group;
-pub use iceberg::execute_compaction_group_location;
-pub use iceberg::expire_snapshots;
-pub use iceberg::expire_snapshots_location;
-pub use iceberg::plan_data_compaction;
-pub use iceberg::plan_data_compaction_location;
-pub use iceberg::remote_compaction_staging_dir;
-pub use iceberg::remove_orphan_files;
-pub use iceberg::remove_orphan_files_location;
-pub use iceberg::rewrite_manifests;
-pub use iceberg::rewrite_manifests_location;
 pub use io_channel::IoOneshotReceiver;
 pub use io_channel::IoOneshotSender;
 pub use io_channel::IoReceiver;
 pub use io_channel::IoSender;
 pub use io_channel::bounded_io_channel;
 pub use io_channel::io_oneshot;
-pub use lakehouse::goose_db;
-pub use lakehouse::iceberg;
-pub use lakehouse::sink;
-pub use location::PurgeOutcome;
-pub use location::StorageLocation;
-pub use location::delete_location_directory;
-pub use location::delete_location_files;
-pub use location::hive_partition;
-pub use location::is_dedicated_dir_location;
-pub use location::is_parquet_dataset;
-pub use location::is_parquet_layout;
-pub use location::is_text_dataset;
-pub use location::purge_dataset_directory;
-pub use location::purge_dataset_directory_with_outcome;
-pub use location::same_storage_location;
-pub use location::validate_dataset_ancestors;
 pub use object_store::BoxFuture;
 pub use object_store::ByteRange;
 pub use object_store::CoalesceOptions;
@@ -210,25 +144,6 @@ pub use policy::LocalPathPolicy;
 pub use policy::LocationPolicy;
 pub use pread::PreadFile;
 pub use range_source::RangeTableSource;
-pub use sink::CommitOutcome;
-pub use sink::DriverSinkOutcome;
-pub use sink::DriverSinkWriter;
-pub use sink::SinkCommitSummary;
-pub use sink::SinkConfig;
-pub use sink::SinkFormat;
-pub use sink::SinkWriteMode;
-pub use sink::cleanup_staging_dir;
-pub use sink::commit_custom_local_directory;
-pub use sink::commit_custom_single_file;
-pub use sink::commit_sink;
-pub use sink::decode_driver_outcomes_json;
-pub use sink::decode_sink_commit_summary_json;
-pub use sink::discover_parquet_files;
-pub use sink::encode_driver_outcomes_json;
-pub use sink::encode_sink_commit_summary_json;
-pub use sink::new_run_id;
-pub use sink::staging_dir_for;
-pub use sink::staging_dir_for_location;
 pub use spill::DiskSpillRuntime;
 pub use spill::governor::DeviceAccountingSnapshot;
 pub use spill::governor::QuerySpillAccount;
@@ -258,29 +173,23 @@ pub use spill::volume::SpillVolumeProbe;
 pub use spill::volume::SpillVolumeSnapshot;
 pub use stage_scan::encode_custom_stage_source;
 pub use stage_scan::encode_custom_stage_source_with_options;
-pub use storage_provider::IoStorageProvider;
-pub use storage_provider::io_sink_runtime;
-pub use storage_provider::io_storage_provider;
-pub use storage_provider::io_storage_provider_with_policy;
-pub use storage_provider::io_storage_provider_with_spill;
-pub use storage_provider::io_storage_provider_with_spill_dir;
-use store::error_detail;
+pub use store::error_detail;
 pub use store::http_client;
-use store::io_channel;
-pub(crate) use store::io_scheduler;
-use store::local_io;
-use store::location;
+pub use store::io_channel;
+pub use store::io_scheduler;
+pub use store::local_io;
 pub use store::object_store;
 pub use store::opendal_store;
 pub use store::percent;
-pub(crate) use store::pread;
-use store::uring;
+pub use store::pread;
+pub use store::uring;
 #[cfg(any(windows, feature = "test-utils"))]
-use store::windows_file;
+pub use store::windows_file;
 pub use table_source::CustomMorsel;
 pub use table_source::IoMorsel;
 pub use table_source::MemoryMorsel;
 pub use table_source::ParquetMorsel;
+pub use table_source::RowDeleteMask;
 pub use table_source::ScanPlanRequest;
 pub use table_source::ScanPlanStats;
 pub use table_source::SinkCommitInfo;
@@ -297,16 +206,51 @@ pub use text_source::TextScanOptions;
 pub use text_source::TextTableSource;
 pub use text_source::is_stdin_location;
 pub use text_stream::TextCompression;
-pub use workspace::auth;
-pub use workspace::aws_credentials;
-pub use workspace::credentials;
-use workspace::delegation;
-pub use workspace::execution_log;
-pub use workspace::governance;
-pub use workspace::grant;
-pub use workspace::mounts;
-pub use workspace::policy;
-pub use workspace::secrets;
+
+/// Returns whether `path` ends with the native `.goose` file extension.
+pub fn has_native_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("goose"))
+}
+
+/// Returns whether `location` refers to a native `.goose` file path or URI.
+pub fn is_goose_location(location: &str) -> bool {
+    has_native_extension(glob_hive::data_path(location))
+}
+
+/// Generates a random RFC 4122 version 4 UUID string using the OS cryptographic RNG.
+pub fn new_table_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).expect("OS cryptographic RNG unavailable");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let high = u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let low = u64::from_be_bytes(bytes[8..].try_into().expect("8 bytes"));
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xffff,
+        high & 0xffff,
+        low >> 48,
+        low & 0xffff_ffff_ffff
+    )
+}
+
+/// Generates a unique run ID for staging directories, spill prefixes, and append-safe shards.
+pub fn new_run_id() -> String {
+    new_run_id_for_host(&object_store::ambient_host())
+}
+
+/// Generates a unique run ID using `host`'s clock and monotonic sequence counter.
+pub fn new_run_id_for_host(host: &goose_ir::GlobalContext) -> String {
+    let seq = goose_ir::GlobalContext::next_opaque_id();
+    let nanos = host
+        .now_system_time()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:x}-{:x}-{}", std::process::id(), nanos, seq)
+}
 
 /// Converts filesystem failures without exposing authentication state.
 pub fn local_access_error(path: &std::path::Path, error: std::io::Error) -> IoError {
@@ -327,7 +271,7 @@ pub fn local_access_error(path: &std::path::Path, error: std::io::Error) -> IoEr
     }
 }
 
-pub(crate) fn is_disk_full_os_error(error: &std::io::Error) -> bool {
+pub fn is_disk_full_os_error(error: &std::io::Error) -> bool {
     if error.kind() == std::io::ErrorKind::StorageFull {
         return true;
     }
@@ -341,7 +285,7 @@ pub(crate) fn is_disk_full_os_error(error: &std::io::Error) -> bool {
     }
 }
 
-fn unique_folded_names<'a, T>(
+pub(crate) fn unique_folded_names<'a, T>(
     entries: impl Iterator<Item = (&'a str, T)>,
 ) -> std::collections::HashMap<String, Option<T>> {
     let mut folded = std::collections::HashMap::new();
@@ -352,439 +296,4 @@ fn unique_folded_names<'a, T>(
             .or_insert(Some(value));
     }
     folded
-}
-
-/// Recognizes path and URI syntax, including extensions registered by this session.
-pub fn looks_like_data_location_with_registry(name: &str, registry: &FormatRegistry) -> bool {
-    format_spi::FormatCandidates::new(registry).recognizes_extension(name)
-        || name.starts_with("goose_scan://")
-        || is_remote_uri(name)
-        || name
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
-        || name == "-"
-        || contains_glob(name)
-        || name.contains('/')
-        || std::path::Path::new(name).is_absolute()
-        || goose_db::is_goose_location(name)
-        || is_supported_data_extension(name)
-        || name.to_ascii_lowercase().ends_with(".metadata.json")
-}
-
-/// Physical file formats accepted by a built-in scan. Open options are supplied
-/// by the SQL binder or by explicit registration; neither path re-detects them.
-#[derive(Clone, Copy)]
-pub enum BuiltinFileFormat {
-    Goose,
-    Parquet,
-    Avro,
-    Text(Option<TextFormat>),
-    Iceberg,
-}
-
-impl BuiltinFileFormat {
-    pub fn named(name: &str) -> Option<Self> {
-        match name {
-            "goose" => Some(Self::Goose),
-            "parquet" => Some(Self::Parquet),
-            "avro" => Some(Self::Avro),
-            "csv" => Some(Self::Text(Some(TextFormat::Csv))),
-            "tsv" => Some(Self::Text(Some(TextFormat::Tsv))),
-            "jsonl" | "ndjson" => Some(Self::Text(Some(TextFormat::Jsonl))),
-            "iceberg" => Some(Self::Iceberg),
-            _ => None,
-        }
-    }
-
-    pub fn open(
-        self,
-        name: &str,
-        location: &str,
-        credentials: credentials::StorageCredentials,
-        table: Option<&str>,
-        snapshot: Option<i64>,
-        options: TextScanOptions,
-    ) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-        Ok(match self {
-            Self::Goose => {
-                if table.is_some() {
-                    exn::bail!(IoError::invalid_sql(
-                        "Single .goose files contain one table; TABLE option is unsupported"
-                    ));
-                }
-                if !contains_glob(location) && goose_db::is_goose_location(location) {
-                    Arc::new(GooseFile::open_location(location, credentials)?.open_table(name))
-                } else {
-                    let expanded = glob_hive::expand_with_listed_sizes(
-                        &[location.to_owned()],
-                        &credentials,
-                        Some(goose_db::is_goose_location),
-                        None,
-                    )?;
-                    let uris: Vec<String> = expanded.into_iter().map(|f| f.uri).collect();
-                    Arc::new(GooseTableSource::open_locations(name, uris, credentials)?)
-                }
-            }
-            Self::Parquet => {
-                parquet_reader::ParquetListing::expand(&[location.to_owned()], &credentials)?
-                    .open_shared(name, credentials, options.filename)?
-            }
-            Self::Avro => Arc::new(AvroTableSource::open_locations(
-                name,
-                vec![location.to_owned()],
-                credentials,
-                options.filename,
-            )?),
-            Self::Text(format) => Arc::new(TextTableSource::open_locations_with_options(
-                name,
-                vec![location.to_owned()],
-                format,
-                options,
-                credentials,
-            )?),
-            Self::Iceberg => Arc::new(IcebergTableSource::open_location(
-                name,
-                location,
-                snapshot,
-                credentials,
-            )?),
-        })
-    }
-}
-
-/// Opens a local or remote dataset using built-in formats and `host`'s registered drivers.
-pub fn open_any_location_for_host(
-    host: &goose_ir::GlobalContext,
-    name: impl Into<String>,
-    location: &str,
-    credentials: credentials::StorageCredentials,
-) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-    open_any_location_with_registry(
-        name,
-        location,
-        credentials,
-        IoGlobalContext::of(host).format_registry(),
-    )
-}
-
-/// Opens a dataset with session registrations taking precedence over host registrations.
-/// Built-in types remain authoritative for their file extensions and table directories.
-pub fn open_any_location_with_registry(
-    name: impl Into<String>,
-    location: &str,
-    credentials: credentials::StorageCredentials,
-    registry: &FormatRegistry,
-) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-    let trimmed = location.trim();
-    credentials.location_policy().check_read_path(trimmed)?;
-    let table_name = name.into();
-    let clean = glob_hive::data_path(trimmed);
-
-    let open = |format: BuiltinFileFormat| {
-        format.open(
-            &table_name,
-            trimmed,
-            credentials.clone(),
-            None,
-            None,
-            TextScanOptions::default(),
-        )
-    };
-    if goose_db::is_goose_location(trimmed) {
-        return open(BuiltinFileFormat::Goose);
-    }
-    if glob_hive::is_parquet_extension(clean) {
-        return open(BuiltinFileFormat::Parquet);
-    }
-    if glob_hive::is_avro_extension(clean) {
-        return open(BuiltinFileFormat::Avro);
-    }
-    if is_text_data_extension(clean) || text_source::is_stdin_location(trimmed) {
-        return open(BuiltinFileFormat::Text(None));
-    }
-    if clean.to_ascii_lowercase().ends_with(".metadata.json") {
-        return open(BuiltinFileFormat::Iceberg);
-    }
-
-    let candidates = format_spi::FormatCandidates::new(registry);
-    let non_glob = !contains_glob(trimmed);
-    let is_dir = !candidates.is_empty()
-        && (clean.ends_with('/')
-            || (!is_remote_uri(trimmed)
-                && non_glob
-                && local_path_from_location(trimmed)?.is_dir()));
-    let custom = (!is_dir && non_glob)
-        .then(|| candidates.by_extension(trimmed))
-        .flatten();
-    if let Some(driver) = custom {
-        return driver.open_table(&FormatOpenContext::new(
-            &table_name,
-            trimmed,
-            &Default::default(),
-            &credentials,
-        ));
-    }
-
-    // Direct HTTP object stores do not support catalog directory listings.
-    let http_magic_probe = non_glob
-        && !is_dir
-        && candidates.has_magic_probe()
-        && opendal_store::uri::is_http_uri(clean);
-
-    // Iceberg accepts explicit .json metadata as well as table directories.
-    if non_glob && (!http_magic_probe || clean.to_ascii_lowercase().ends_with(".json")) {
-        let is_iceberg = if is_remote_uri(trimmed) {
-            let store = OpenDalObjectStore::from_uri(trimmed, credentials.clone())?;
-            iceberg::metadata::find_latest_metadata_location_in_store(&store, trimmed)?.is_some()
-        } else {
-            iceberg::metadata::try_is_iceberg_table_dir(&local_path_from_location(trimmed)?)?
-        };
-        if is_iceberg {
-            return open(BuiltinFileFormat::Iceberg);
-        }
-    }
-
-    if !http_magic_probe {
-        let mut listed_sizes = std::collections::HashMap::new();
-        let BuiltinDirectoryFiles {
-            text,
-            parquet,
-            avro,
-            goose,
-        } = builtin_directory_files(
-            trimmed,
-            &credentials,
-            non_glob && !is_dir && candidates.has_magic_probe(),
-            &mut listed_sizes,
-        )?;
-        if !parquet.is_empty() {
-            return Ok(parquet_reader::ParquetListing {
-                files: parquet,
-                sizes: listed_sizes,
-                has_glob_or_dir: true,
-            }
-            .open_shared(&table_name, credentials, false)?);
-        }
-        if !avro.is_empty() {
-            return Ok(std::sync::Arc::new(AvroTableSource::open_expanded(
-                table_name,
-                avro,
-                credentials,
-            )?));
-        }
-        if !goose.is_empty() {
-            let uris: Vec<String> = goose.into_iter().map(|f| f.uri).collect();
-            return Ok(std::sync::Arc::new(GooseTableSource::open_locations(
-                table_name,
-                uris,
-                credentials,
-            )?));
-        }
-        if !text.is_empty() {
-            return Ok(std::sync::Arc::new(TextTableSource::open_expanded(
-                table_name,
-                text,
-                credentials,
-                text_source::DEFAULT_TEXT_STRIPE_BYTES,
-            )?));
-        }
-    }
-
-    if !is_dir
-        && non_glob
-        && let Some(driver) = candidates.by_magic(trimmed, &credentials)?
-    {
-        return driver.open_table(&FormatOpenContext::new(
-            &table_name,
-            trimmed,
-            &Default::default(),
-            &credentials,
-        ));
-    }
-
-    exn::bail!(IoError::table_not_found(format!(
-        "No supported data files at '{}'",
-        redact_uri(trimmed)
-    )))
-}
-
-struct BuiltinDirectoryFiles {
-    text: Vec<glob_hive::ExpandedFile>,
-    parquet: Vec<glob_hive::ExpandedFile>,
-    avro: Vec<glob_hive::ExpandedFile>,
-    goose: Vec<glob_hive::ExpandedFile>,
-}
-
-fn builtin_directory_files(
-    trimmed: &str,
-    credentials: &credentials::StorageCredentials,
-    allow_missing: bool,
-    listed_sizes: &mut std::collections::HashMap<String, u64>,
-) -> exn::Result<BuiltinDirectoryFiles, IoError> {
-    let is_data =
-        |path: &str| is_supported_data_extension(path) || goose_db::is_goose_location(path);
-    // Plain directory or wildcard glob containing Parquet, Avro, Goose, or Text files (incl. Hive
-    // k=v/)
-    let files = match glob_hive::expand_with_listed_sizes(
-        &[trimmed.to_owned()],
-        credentials,
-        Some(is_data),
-        Some(listed_sizes),
-    ) {
-        Ok(files) => files,
-        Err(error) if allow_missing && error.code == goose_ir::ErrorCode::TableNotFound => {
-            Vec::new()
-        }
-        Err(error) => return Err(error),
-    };
-    let mut text = Vec::new();
-    let mut parquet = Vec::new();
-    let mut avro = Vec::new();
-    let mut goose = Vec::new();
-    for f in files {
-        let in_metadata_dir = f.scan_root.as_ref().is_some_and(|root| {
-            f.uri
-                .strip_prefix(root.trim_end_matches('/'))
-                .is_some_and(|relative| {
-                    relative
-                        .trim_start_matches('/')
-                        .rsplit_once('/')
-                        .is_some_and(|(dirs, _)| dirs.split('/').any(|dir| dir == "metadata"))
-                })
-        });
-        if in_metadata_dir {
-            continue;
-        }
-        if goose_db::is_goose_location(&f.uri) {
-            goose.push(f);
-        } else if is_text_data_extension(&f.uri) {
-            text.push(f);
-        } else if glob_hive::is_avro_extension(&f.uri) {
-            avro.push(f);
-        } else if is_supported_data_extension(&f.uri) {
-            parquet.push(f);
-        }
-    }
-    Ok(BuiltinDirectoryFiles {
-        text,
-        parquet,
-        avro,
-        goose,
-    })
-}
-
-/// Opens a dataset in an explicitly named built-in or registered format.
-pub fn open_with_format(
-    name: impl Into<String>,
-    location: &str,
-    format: &str,
-    options: &std::collections::BTreeMap<String, String>,
-    credentials: credentials::StorageCredentials,
-    registry: &FormatRegistry,
-) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-    let location = location.trim();
-    credentials.location_policy().check_read_path(location)?;
-    if is_stdin_location(location) {
-        exn::bail!(IoError::invalid_sql(
-            "Explicit format opens do not accept stdin"
-        ));
-    }
-    let name = name.into();
-    let format = format.trim().to_ascii_lowercase();
-    if let Some(driver) = registry.resolve(&format) {
-        return driver.open_table(&FormatOpenContext::new(
-            &name,
-            location,
-            options,
-            &credentials,
-        ));
-    }
-    if !options.is_empty() {
-        exn::bail!(IoError::invalid_sql("Unsupported explicit format options"));
-    }
-    BuiltinFileFormat::named(&format)
-        .ok_or_else(|| IoError::invalid_sql("Unknown format driver"))?
-        .open(
-            &name,
-            location,
-            credentials,
-            None,
-            None,
-            TextScanOptions::default(),
-        )
-}
-
-/// Converts any persisted [`iceberg::s3_cas_catalog::GenericColumnSpec`] list on a CAS
-/// [`iceberg::s3_cas_catalog::GenericTablePointer`] into an authoritative [`goose_ir::Schema`].
-pub fn generic_pointer_declared_schema(
-    pointer: &iceberg::s3_cas_catalog::GenericTablePointer,
-) -> exn::Result<Option<goose_ir::Schema>, IoError> {
-    let Some(specs) = pointer.schema() else {
-        return Ok(None);
-    };
-    let mut fields = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let dt = TextScanOptions::parse_column_type(&spec.data_type).map_err(|_| {
-            IoError::data_corruption(format!(
-                "Unsupported column type '{}' for column '{}' in generic table pointer",
-                spec.data_type, spec.name
-            ))
-        })?;
-        fields.push(goose_ir::Field::new(&spec.name, dt, spec.nullable));
-    }
-    Ok(Some(goose_ir::Schema::new(fields)))
-}
-
-/// Opens a CAS generic table pointer, honoring any persisted [`goose_ir::Schema`] on text
-/// formats (`jsonl`, `csv`, `tsv`) and any persisted partition column layout in
-/// `pointer.properties`.
-pub fn open_cas_generic_table(
-    name: impl Into<String>,
-    pointer: &iceberg::s3_cas_catalog::GenericTablePointer,
-    options: &std::collections::BTreeMap<String, String>,
-    credentials: credentials::StorageCredentials,
-    registry: &FormatRegistry,
-) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-    let cas_partitions = dataset_layout::decode_cas_partition_columns(&pointer.properties);
-    if let Some(declared_schema) = generic_pointer_declared_schema(pointer)? {
-        let fmt = pointer.format.trim().to_ascii_lowercase();
-        if registry.resolve(&fmt).is_none()
-            && options.is_empty()
-            && let Some(BuiltinFileFormat::Text(forced_format)) = BuiltinFileFormat::named(&fmt)
-        {
-            let location = pointer.location.trim();
-            credentials.location_policy().check_read_path(location)?;
-            if is_stdin_location(location) {
-                exn::bail!(IoError::invalid_sql(
-                    "Explicit format opens do not accept stdin"
-                ));
-            }
-            let mut source = TextTableSource::open_locations_with_schema(
-                name,
-                vec![location.to_owned()],
-                forced_format,
-                TextScanOptions::default(),
-                declared_schema,
-                credentials,
-            )?;
-            if !cas_partitions.is_empty() {
-                source = source.with_declared_partition_columns(&cas_partitions);
-            }
-            return Ok(std::sync::Arc::new(source));
-        }
-    }
-    let source = open_with_format(
-        name,
-        &pointer.location,
-        &pointer.format,
-        options,
-        credentials,
-        registry,
-    )?;
-    if !cas_partitions.is_empty()
-        && let Some(rebound) = source.with_declared_partition_columns(&cas_partitions)
-    {
-        return Ok(rebound);
-    }
-    Ok(source)
 }

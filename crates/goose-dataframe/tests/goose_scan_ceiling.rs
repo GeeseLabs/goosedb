@@ -37,9 +37,6 @@ use goose_exec::ExecutionConfig;
 use goose_exec::pool::MorselThreadPool;
 use goose_io::BoxFuture;
 use goose_io::CoalesceOptions;
-use goose_io::GooseFile;
-use goose_io::GooseFileWriter;
-use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::LocalFileStore;
 use goose_io::LocalPathPolicy;
@@ -47,13 +44,16 @@ use goose_io::ObjectStore;
 use goose_io::ObjectStoreScanMode;
 use goose_io::ObjectStoreScanOptions;
 use goose_io::credentials::StorageCredentials;
-use goose_io::sink::SinkWriteMode;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
+use goose_lakehouse::GooseFile;
+use goose_lakehouse::GooseFileWriter;
+use goose_lakehouse::GooseWriteOptions;
+use goose_lakehouse::sink::SinkWriteMode;
 use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
@@ -234,7 +234,7 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         gate_first_data_get: AtomicBool::new(true),
         // Stripe 0 starts immediately after the 12-byte fixed file header.
         should_gate: Box::new(|start, _len| {
-            start == goose_io::goose_format::file::FILE_HEADER_BYTES as u64
+            start == goose_lakehouse::goose_format::file::FILE_HEADER_BYTES as u64
         }),
         entered_tx: Mutex::new(Some(s0_tx)),
         gated_hits: AtomicUsize::new(0),

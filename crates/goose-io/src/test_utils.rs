@@ -18,24 +18,20 @@
 
 mod caching_hooks;
 mod formats;
-pub mod iceberg;
 mod storage;
 
 pub use caching_hooks::auth;
 pub use caching_hooks::aws_credentials;
 pub use caching_hooks::caching;
 pub use caching_hooks::credentials;
-pub use caching_hooks::delegation;
 pub use caching_hooks::global;
 pub use caching_hooks::http_client;
 pub use caching_hooks::policy;
-pub use caching_hooks::secrets;
 pub use formats::adaptive_encoder;
 pub use formats::arrow_batch;
 pub use formats::arrow_ffi;
 pub use formats::dirty_parquet;
 pub use formats::glob_hive;
-pub use formats::goose_db;
 pub use formats::parquet_reader;
 pub use formats::parquet_variant;
 pub use formats::prefetch;
@@ -46,13 +42,11 @@ pub use storage::io_channel;
 pub use storage::io_scheduler;
 pub use storage::local_io;
 pub use storage::local_scan;
-pub use storage::location;
 pub use storage::object_store;
 pub use storage::opendal_store;
 pub use storage::pread;
 pub use storage::range_source;
 pub use storage::shuffle_store;
-pub use storage::sink;
 pub use storage::spill;
 pub use storage::stage_scan;
 pub use storage::table_source;

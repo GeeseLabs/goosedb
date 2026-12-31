@@ -43,7 +43,7 @@ pub mod arrow_ffi {
 }
 
 pub mod glob_hive {
-    pub const HIVE_DEFAULT_PARTITION: &str = crate::glob_hive::HIVE_DEFAULT_PARTITION;
+    pub use crate::glob_hive::HIVE_DEFAULT_PARTITION;
 
     pub fn contains_glob_for(location: &str, windows_paths: bool) -> bool {
         crate::glob_hive::contains_glob_for(location, windows_paths)
@@ -59,186 +59,6 @@ pub mod glob_hive {
         windows_paths: bool,
     ) -> Vec<&'a str> {
         crate::glob_hive::extract_relative_dir_segments_for(uri, scan_root, windows_paths)
-    }
-}
-
-pub mod goose_db {
-    pub use crate::goose_db::write::GooseFragment;
-
-    pub mod codec {
-        pub use crate::goose_db::codec::bitpack::encode_null_header;
-        pub use crate::goose_db::codec::bitpack::encode_pfor_body;
-        pub use crate::goose_db::codec::catalog::ColumnViewStatsExt;
-        pub use crate::goose_db::codec::catalog::summarize_columns;
-        pub use crate::goose_db::codec::decode::ColumnDecodeContext;
-        pub use crate::goose_db::codec::decode::PageDecodeScratch;
-        pub use crate::goose_db::codec::decode::PagePredicates;
-        pub use crate::goose_db::codec::decode::decode_byte_stream_split;
-        pub use crate::goose_db::codec::decode::decode_page;
-        pub use crate::goose_db::codec::decode::decode_page_selected;
-        pub use crate::goose_db::codec::decode::decode_sub_block_raw;
-        pub use crate::goose_db::codec::decode::decode_sub_blocks;
-        pub use crate::goose_db::codec::decode::eval_page_predicates;
-        pub use crate::goose_db::codec::decode::precompute_dict_pred_mask;
-        pub use crate::goose_db::codec::decode_bytes::SharedDict;
-        pub use crate::goose_db::codec::decode_bytes::decode_dict_codes;
-        pub use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
-        pub use crate::goose_db::codec::decode_bytes::decode_dict_vector;
-        pub use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
-        pub use crate::goose_db::codec::encode::PagedColumnWriteResult;
-        pub use crate::goose_db::codec::encode::WriteColOpts;
-        pub use crate::goose_db::codec::encode::write_paged_column_with_pgi as write_paged_column;
-        pub use crate::goose_db::codec::encode_bytes::encode_plain_page;
-        pub use crate::goose_db::codec::encode_bytes::write_bytes_column_with_pgi as write_bytes_column;
-        pub use crate::goose_db::codec::encode_scalar::write_u64_column_with_pgi as write_u64_column;
-        pub use crate::goose_db::codec::file::GooseFileView;
-        pub use crate::goose_db::codec::file::GooseFileWriter;
-        pub use crate::goose_db::codec::fsst::FsstPageRef;
-        pub use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
-        pub use crate::goose_db::codec::fsst::decode_utf8_fsst_to_vector;
-        pub use crate::goose_db::codec::fsst::eval_fsst_eq_page;
-        pub use crate::goose_db::codec::fsst::eval_fsst_like_page;
-        pub use crate::goose_db::codec::fsst::eval_fsst_prefix_page;
-        pub use crate::goose_db::codec::fsst::literal_like_prefix;
-        pub use crate::goose_db::codec::int_like::IntLikeKind;
-        pub use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
-        pub use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
-        pub use crate::goose_db::codec::pfor::decode_pfor_selected;
-        pub use crate::goose_db::codec::pfor::decode_pfor_to_vector;
-        pub use crate::goose_db::codec::pfor::eval_pfor_predicates;
-        pub use crate::goose_db::codec::pfor::pfor_supports_predicate;
-        pub use crate::goose_db::codec::pruning::page_pruned_by_predicates;
-        pub use crate::goose_db::codec::schema::PagedColumnMetaExt;
-        pub use crate::goose_db::codec::schema::goose_field_from_ir;
-        pub use crate::goose_db::codec::schema::goose_schema_to_ir;
-        pub use crate::goose_db::codec::skip_index::bloom_can_prune;
-        pub use crate::goose_db::codec::skip_index::bloom_excludes;
-        pub use crate::goose_db::codec::skip_index::build_flat_bloom;
-        pub use crate::goose_db::codec::skip_index::build_page_dict_masks;
-        pub use crate::goose_db::codec::skip_index::predicates_reject_nulls;
-        pub use crate::goose_db::codec::stripe::EncodeThreads;
-        pub use crate::goose_db::codec::stripe::column_type_compatible;
-        pub use crate::goose_db::codec::stripe::write_stripe_with_pgi as write_stripe;
-        pub use crate::goose_db::codec::stripe::write_stripe_with_threads_and_pgi as write_stripe_with_threads;
-    }
-
-    pub trait GooseFileTestExt {
-        fn remote_tail_range(len: u64) -> (u64, usize);
-    }
-
-    impl GooseFileTestExt for crate::goose_db::GooseFile {
-        fn remote_tail_range(len: u64) -> (u64, usize) {
-            crate::goose_db::GooseFile::remote_tail_range(len)
-        }
-    }
-
-    pub trait GooseTableSourceTestExt {
-        fn load_shared_v2_col_metas(
-            &self,
-            shared: &crate::goose_db::scan::SharedStripeMeta,
-            col_indices: &[usize],
-            columns: &[goose_format::stripe::ColumnChunkMeta],
-            schema: &goose_ir::Schema,
-            prefetch_data: bool,
-            prefetched: Option<&std::collections::HashMap<usize, crate::pread::ColumnChunkSlice>>,
-        ) -> exn::Result<
-            Vec<(usize, std::sync::Arc<crate::goose_db::scan::SharedColMeta>)>,
-            crate::IoError,
-        >;
-        fn sorted_stripe_bounds(
-            &self,
-            orig_col: usize,
-        ) -> Option<&crate::goose_db::scan::SortedStripeBounds>;
-        fn total_stripes(&self) -> usize;
-        fn stripe_at(
-            &self,
-            global_idx: usize,
-        ) -> exn::Result<goose_format::catalog::StripeView<'_>, crate::IoError>;
-        fn hub_planned_bytes(morsel: &goose_vector::IoMorsel) -> Option<u64>;
-        fn morsel_filter_feedback(
-            morsel: &goose_vector::IoMorsel,
-        ) -> Option<std::sync::Arc<crate::table_source::AdaptiveFilterFeedback>>;
-    }
-
-    impl GooseTableSourceTestExt for crate::goose_db::GooseTableSource {
-        fn load_shared_v2_col_metas(
-            &self,
-            shared: &crate::goose_db::scan::SharedStripeMeta,
-            col_indices: &[usize],
-            columns: &[goose_format::stripe::ColumnChunkMeta],
-            schema: &goose_ir::Schema,
-            prefetch_data: bool,
-            prefetched: Option<&std::collections::HashMap<usize, crate::pread::ColumnChunkSlice>>,
-        ) -> exn::Result<
-            Vec<(usize, std::sync::Arc<crate::goose_db::scan::SharedColMeta>)>,
-            crate::IoError,
-        > {
-            self.load_shared_v2_col_metas(
-                shared,
-                col_indices,
-                columns,
-                schema,
-                prefetch_data,
-                prefetched,
-            )
-        }
-        fn sorted_stripe_bounds(
-            &self,
-            orig_col: usize,
-        ) -> Option<&crate::goose_db::scan::SortedStripeBounds> {
-            crate::goose_db::GooseTableSource::sorted_stripe_bounds(self, orig_col)
-        }
-        fn total_stripes(&self) -> usize {
-            crate::goose_db::GooseTableSource::total_stripes(self)
-        }
-        fn stripe_at(
-            &self,
-            global_idx: usize,
-        ) -> exn::Result<goose_format::catalog::StripeView<'_>, crate::IoError> {
-            crate::goose_db::GooseTableSource::stripe_at(self, global_idx)
-        }
-        fn hub_planned_bytes(morsel: &goose_vector::IoMorsel) -> Option<u64> {
-            Self::hub_planned_bytes(morsel)
-        }
-        fn morsel_filter_feedback(
-            morsel: &goose_vector::IoMorsel,
-        ) -> Option<std::sync::Arc<crate::table_source::AdaptiveFilterFeedback>> {
-            Self::morsel_filter_feedback(morsel)
-        }
-    }
-
-    pub trait ParquetMorselTestExt {
-        fn projected_range_bytes(bytes: u64, total_rows: usize, start: usize, rows: usize) -> u64;
-    }
-
-    impl ParquetMorselTestExt for crate::ParquetMorsel {
-        fn projected_range_bytes(bytes: u64, total_rows: usize, start: usize, rows: usize) -> u64 {
-            Self::projected_range_bytes(bytes, total_rows, start, rows)
-        }
-    }
-
-    pub mod scan {
-        pub use crate::goose_db::scan::GooseMorsel;
-        pub use crate::goose_db::scan::SharedColMeta;
-        pub use crate::goose_db::scan::SharedStripeMeta;
-        pub use crate::goose_db::scan::prefetch::check_coalesce_whole_col;
-        pub use crate::goose_db::scan::prefetch::slice_coalesced_paged_col;
-        pub use crate::goose_db::scan::with_goose_delete_positions;
-        pub mod coalesce {
-            pub use crate::goose_db::scan::coalesce::CoalescePolicy;
-            pub use crate::goose_db::scan::coalesce::CoalescedReadPlan;
-        }
-        pub mod cursor {
-            pub use crate::goose_db::scan::cursor::aggregate::WIDE_DECIMAL_RADIX;
-        }
-        pub mod packed_exec {
-            pub use crate::goose_db::scan::tautology::stripe_always_true_by_predicates;
-        }
-        pub mod table_source {
-            pub use crate::goose_db::scan::GooseMorsel;
-            pub use crate::test_utils::formats::goose_db::GooseTableSourceTestExt;
-            pub use crate::test_utils::formats::goose_db::ParquetMorselTestExt;
-        }
     }
 }
 
@@ -292,7 +112,9 @@ pub mod parquet_reader {
     ) -> goose_vector::IoMorsel {
         let (inner, pages) = crate::parquet_reader::indexed_morsel_parts(morsel).unwrap();
         let mut inner = inner.clone();
-        inner.delete_positions = Some(std::sync::Arc::new(positions.iter().copied().collect()));
+        inner.delete_positions = Some(std::sync::Arc::new(
+            crate::table_source::SortedRowDeleteMask::from_unsorted(positions.to_vec()),
+        ));
         crate::parquet_reader::indexed_morsel(inner, pages.cloned())
     }
 
@@ -497,11 +319,7 @@ pub mod parquet_reader {
 }
 
 pub mod parquet_variant {
-    pub use crate::parquet_variant::test_internal::ArrowScanCache;
-    pub mod iceberg_evolution {
-        pub use crate::iceberg::reader::variant_evolution::Child;
-        pub use crate::iceberg::reader::variant_evolution::Layout;
-    }
+    pub use crate::parquet_variant::ArrowScanCache;
 }
 
 pub mod prefetch {

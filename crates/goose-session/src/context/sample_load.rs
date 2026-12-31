@@ -247,13 +247,18 @@ impl SessionContext {
         let credentials = self
             .credentials_for_sink(path, sink.table_name.as_deref())
             .map_err(DataFrameError::from_io)?;
-        let mut config = goose_io::sink::sink_spec_to_config(sink).with_credentials(credentials);
+        let mut config =
+            goose_lakehouse::sink::sink_spec_to_config(sink).with_credentials(credentials);
         if !goose_io::is_remote_uri(path) {
             config.target_path =
                 goose_io::local_path_from_location(path).map_err(DataFrameError::from_io)?;
         }
-        goose_io::sink::validate_sample_target(&config, sample.schema(), sample.generated_rows())
-            .map_err(DataFrameError::from_io)
+        goose_lakehouse::sink::validate_sample_target(
+            &config,
+            sample.schema(),
+            sample.generated_rows(),
+        )
+        .map_err(DataFrameError::from_io)
     }
 
     fn reserve_sample_destination(
@@ -318,7 +323,7 @@ impl SessionContext {
             options = target.options;
             if let Some(root) = requested_location {
                 let requested = sample_child(root.trim(), leaf, &target.format)?;
-                if !goose_io::same_storage_location(&requested, &target.path) {
+                if !goose_lakehouse::same_storage_location(&requested, &target.path) {
                     exn::bail!(DataFrameError::invalid_sql(format!(
                         "Sample location does not match the catalog location for '{name}'"
                     )));
@@ -477,13 +482,13 @@ impl SessionContext {
         if sink.format == SinkFormat::Iceberg {
             let store = goose_io::OpenDalObjectStore::from_uri(path, credentials)
                 .map_err(DataFrameError::from_io)?;
-            return goose_io::iceberg::metadata::find_latest_metadata_location_in_store(
+            return goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store(
                 &store, path,
             )
             .map(|metadata| metadata.is_some())
             .map_err(DataFrameError::from_io);
         }
-        let result = goose_io::open_with_format(
+        let result = goose_lakehouse::open_with_format(
             name,
             path,
             sink.format.as_str(),

@@ -18,7 +18,7 @@ use std::io;
 use std::io::Read;
 
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::TrustPosture;
+use goose_lakehouse::workspace::TrustPosture;
 use goose_session::SessionContext;
 use serde_json::json;
 

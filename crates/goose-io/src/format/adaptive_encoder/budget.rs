@@ -25,7 +25,7 @@ use crate::adaptive_encoder::WriterState;
 /// Charge shared by the query and container pools, independently held by each part through
 /// final footer creation and remote upload. Bounds retained engine payload and encoder inputs.
 /// The native codec allocator and process RSS are outside parquet-rs's accounting API.
-pub(crate) struct ParquetMemory {
+pub struct ParquetMemory {
     resize: SinkMemoryReservation,
     fixed: usize,
     group_footer: usize,
@@ -34,10 +34,7 @@ pub(crate) struct ParquetMemory {
 }
 
 impl ParquetMemory {
-    pub(crate) fn new(
-        make: &SinkMemoryReservations,
-        schema: &Schema,
-    ) -> exn::Result<Self, IoError> {
+    pub fn new(make: &SinkMemoryReservations, schema: &Schema) -> exn::Result<Self, IoError> {
         let mut resize = (make.create)();
         // Schema and plan.
         // One footer descriptor per flat column, including
@@ -56,7 +53,7 @@ impl ParquetMemory {
         })
     }
 
-    pub(crate) fn write(
+    pub fn write(
         &mut self,
         writer: &mut AdaptiveParquetWriter,
         batch: &RowVector,
@@ -170,7 +167,7 @@ impl ParquetMemory {
     }
 
     /// Close a directory shard before its growing footer competes with subsequent row groups.
-    pub(crate) fn should_roll(&self, writer: &AdaptiveParquetWriter) -> bool {
+    pub fn should_roll(&self, writer: &AdaptiveParquetWriter) -> bool {
         let (groups, _, output) = state(writer);
         groups
             .saturating_mul(self.group_footer)

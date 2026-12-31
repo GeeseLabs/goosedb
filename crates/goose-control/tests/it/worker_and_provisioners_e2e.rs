@@ -516,7 +516,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     assert_eq!(spoof_err.code, goose_ir::ErrorCode::InvalidSql);
 
     // 2. Start two tunnel-only workers with NO inbound TCP sockets bound (`direct_addr() == None`).
-    let storage = goose_io::io_storage_provider_with_spill_dir(None);
+    let storage = goose_lakehouse::io_storage_provider_with_spill_dir(None);
     let worker_cfg = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let mut w1 = goose_distributed::WorkerNode::start_tunnel_only(
         worker_cfg.clone(),

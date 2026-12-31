@@ -227,12 +227,12 @@ WHERE cnt <> 8
 
 #[test]
 fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
-    use goose_io::IcebergTableSource;
-    use goose_io::iceberg::metadata::IcebergField;
-    use goose_io::iceberg::metadata::IcebergSchema;
-    use goose_io::iceberg::metadata::path_to_file_uri;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
+    use goose_lakehouse::IcebergTableSource;
+    use goose_lakehouse::iceberg::metadata::IcebergField;
+    use goose_lakehouse::iceberg::metadata::IcebergSchema;
+    use goose_lakehouse::iceberg::metadata::path_to_file_uri;
     use goose_session::SessionContext;
     use goose_session::SqlOutput;
 

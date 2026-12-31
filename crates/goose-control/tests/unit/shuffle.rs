@@ -14,8 +14,8 @@
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 #[test]
 fn coordinator_rejects_client_compute_bindings() {

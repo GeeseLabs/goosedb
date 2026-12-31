@@ -21,8 +21,8 @@ use goose_control::JobState;
 use goose_control::ResultCacheConfig;
 use goose_control::http_protocol::ParsedHttpRequest;
 use goose_control::http_server::route_request_for_test;
-use goose_io::workspace::ViewSpec;
 use goose_ir::TenantTag;
+use goose_lakehouse::workspace::ViewSpec;
 use serde_json::json;
 
 #[tokio::test]

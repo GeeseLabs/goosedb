@@ -342,7 +342,7 @@ impl Cluster {
                     ExecutionConfig::default().with_num_drivers(1),
                     Arc::new(Storage {
                         scan: Arc::clone(&scan),
-                        io: goose_io::io_storage_provider(),
+                        io: goose_lakehouse::io_storage_provider(),
                     }),
                 )
                 .unwrap();
@@ -502,7 +502,7 @@ fn run(
     let _budget = budget.enter();
     let storage = Arc::new(Storage {
         scan: Arc::clone(&cluster.peers[0].scan),
-        io: goose_io::io_storage_provider(),
+        io: goose_lakehouse::io_storage_provider(),
     });
     let (rows, profile) = Coordinator::with_sink_runtime(storage)
         .execute_plan(plan, config, &catalog())

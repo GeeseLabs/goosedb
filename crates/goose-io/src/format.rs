@@ -15,20 +15,20 @@
 //! Table-source traits, custom `FormatDriver` SPI, dataset/Hive layout discovery, Parquet, Avro,
 //! CSV/TSV/JSONL readers and encoders, and Apache Arrow IPC / C Data Interface interoperability.
 
-pub(crate) mod adaptive_encoder;
-pub(crate) mod arrow_batch;
+pub mod adaptive_encoder;
+pub mod arrow_batch;
 pub mod arrow_ffi;
 pub mod arrow_ipc;
-pub(crate) mod avro_source;
+pub mod avro_source;
 pub mod dataset_layout;
-pub mod format_spi;
 pub mod glob_hive;
-pub(crate) mod local_scan;
-pub(crate) mod parquet_reader;
-pub(crate) mod parquet_variant;
-pub(crate) mod parquet_writer;
-pub(crate) mod range_source;
-pub(crate) mod stage_scan;
+pub mod local_scan;
+pub mod nested_arrow;
+pub mod parquet_reader;
+pub mod parquet_variant;
+pub mod parquet_writer;
+pub mod range_source;
+pub mod stage_scan;
 pub mod table_source;
-pub(crate) mod text_source;
-pub(crate) mod text_stream;
+pub mod text_source;
+pub mod text_stream;

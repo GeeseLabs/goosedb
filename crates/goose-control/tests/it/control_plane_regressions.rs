@@ -710,10 +710,13 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
             None,
         )
         .unwrap();
-    let ro_spec: goose_io::workspace::WorkspaceSpec =
+    let ro_spec: goose_lakehouse::workspace::WorkspaceSpec =
         serde_json::from_value(json!({"version": 1, "defaults": {"read_only": true}})).unwrap();
     ro_control
-        .apply_workspace(&ro_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(
+            &ro_spec,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     let ro_err = ro_control
         .execute_sql("DELETE FROM ro_events WHERE id = 1", None)

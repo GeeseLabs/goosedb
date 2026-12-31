@@ -158,7 +158,7 @@ fn inspect_local_file_columns(
         "parquet" => goose_io::read_parquet_schema(&path).ok()?,
         "goose" => {
             let loc = path.to_string_lossy();
-            goose_io::GooseFile::open_location(
+            goose_lakehouse::GooseFile::open_location(
                 &loc,
                 goose_io::credentials::StorageCredentials::default(),
             )

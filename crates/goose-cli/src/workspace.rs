@@ -26,11 +26,11 @@ use goose_io::IoError;
 use goose_io::ObjectStore;
 use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
-use goose_io::secrets::SecretRegistry;
-use goose_io::workspace;
-use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceFormat;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::secrets::SecretRegistry;
+use goose_lakehouse::workspace;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::WorkspaceFormat;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::error::CliError;
 use crate::execution_log::ConsoleLog;
@@ -459,7 +459,7 @@ fn change_catalog(
             }
             absolute.to_string_lossy().into_owned()
         };
-        let mount = goose_io::mounts::MountSpec::new(
+        let mount = goose_lakehouse::mounts::MountSpec::new(
             &uri,
             Some(name.clone()),
             [],

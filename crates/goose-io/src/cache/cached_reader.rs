@@ -36,7 +36,6 @@ use crate::ByteRange;
 use crate::CacheHint;
 use crate::CoalesceOptions;
 use crate::IoError;
-use crate::LocationPolicy;
 use crate::ObjectReadMetadata;
 use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
@@ -46,7 +45,6 @@ use crate::object_store::run_io;
 use crate::object_store::scope_io;
 use crate::object_store::validate_range_batch;
 use crate::object_store::verify_pinned_ranges;
-use crate::secrets::SecretRegistry;
 
 /// Range coalescing, stream refill sizing, and the optional full-object read limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,40 +156,6 @@ impl CachedObjectReader {
         policy.check_read_path(&location)?;
         let store = crate::opendal_store::open_reader_store_in(&io, &location, credentials)?;
         Ok(Self::new_in(io, store, location))
-    }
-
-    /// Resolves scoped object credentials while retaining the caller's path and endpoint policies.
-    pub fn open_with_secrets(
-        location: impl Into<Arc<str>>,
-        secrets: &SecretRegistry,
-        policy: &LocationPolicy,
-        restricted: bool,
-    ) -> exn::Result<Self, IoError> {
-        let location = location.into();
-        let credentials = secrets
-            .for_object_location(&location, restricted)
-            .map(|secret| secret.storage_credentials(&location))
-            .transpose()?
-            .unwrap_or_default()
-            .with_location_policy(policy.clone());
-        Self::open(location, credentials)
-    }
-
-    pub fn open_with_secrets_in(
-        io: Arc<crate::IoGlobalContext>,
-        location: impl Into<Arc<str>>,
-        secrets: &SecretRegistry,
-        policy: &LocationPolicy,
-        restricted: bool,
-    ) -> exn::Result<Self, IoError> {
-        let location = location.into();
-        let credentials = secrets
-            .for_object_location(&location, restricted)
-            .map(|secret| secret.storage_credentials(&location))
-            .transpose()?
-            .unwrap_or_default()
-            .with_location_policy(policy.clone());
-        Self::open_in(io, location, credentials)
     }
 
     pub fn with_cache_hint(mut self, hint: CacheHint) -> Self {

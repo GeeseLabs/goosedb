@@ -8,7 +8,7 @@ source: /architecture/crates
 
 只写在文档里的架构图很快就会腐烂。在大型 Rust 工作区里，只要某个算子随手引入一次 `tokio` 或调用一次 `std::env::var`，核心执行层就会悄无声息地耦合进宿主操作系统，确定性单测随即瓦解，编译依赖图也会雪崩。
 
-GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作区由 `crates/` 下的 25 个 Crate 加 `xtask` 构建辅助工具组成（共 26 个工作区包，另含独立的 `fuzz/` 工作区），由 `cargo x lint`（`xtask/src/policy/`）在每次 CI 中机械化校验——任何越界依赖、依赖环、特性泄漏、宿主直调、状态型 TLS 或新增全局单例都会直接导致构建失败。最低支持 Rust 版本（MSRV）为 **1.98**。
+GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作区由 `crates/` 下的 26 个 Crate 加 `xtask` 构建辅助工具组成（共 27 个工作区包，另含独立的 `fuzz/` 工作区），由 `cargo x lint`（`xtask/src/policy/`）在每次 CI 中机械化校验——任何越界依赖、依赖环、特性泄漏、宿主直调、状态型 TLS 或新增全局单例都会直接导致构建失败。最低支持 Rust 版本（MSRV）为 **1.98**。
 
 <ArchDiagram id="crate-boundaries" />
 
@@ -33,11 +33,11 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 ## 禁止依赖与各层边界
 
-- **10 个 I/O 专属依赖（仅限 `goose-io`）**：`arrow-ipc`、`cache2`、`crc32fast`、`flate2`、`lz4_flex`、`opendal`、`opendal-http-transport-reqwest`、`roaring`、`snap`、`zstd`（窄豁免：`goose-distributed` 可用 `lz4_flex`；`goose-format` 可用 `crc32fast`/`lz4_flex`/`zstd`；`goose-parquet` 可用 `lz4_flex`/`snap`/`zstd`）。
-- **十个核心 Crate 额外禁用**：`goose-distributed`、`goose-format`、`goose-io`、`goose-parquet`、`goose-sample`、`tokio`、`serde`、`arrow-array`、`arrow-buffer`、`arrow-schema`、`parquet`。
-- **`goose-distributed` 单向承上启下**：依赖纯本地内核 `goose-exec`（及用于分布式线协议压缩的 `lz4_flex`），禁止依赖 `goose-format`、`goose-io`、`goose-parquet`、`goose-sample`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`、`tokio`、`serde`、`arrow-*`、`parquet` 及其他 `IO_ONLY`。
-- **`goose-format` 零引擎依赖独立 SDK 边界**：仅允许 `bytes`、`crc32fast`、`exn`、`hashcrew`、`lz4_flex`、`rkyv`、`zstd` 七个外部依赖，严格保持 **`0` 个内部 `goose-*` 依赖**，彻底隔离存储/网络客户端、异步运行时、Arrow/Parquet 与全部引擎内部包；引擎向量/谓词/统计适配层统一位于 `goose-io`。
-- **`goose-io` 严禁反向依赖上层**：可使用核心数据词汇与编解码 Crate（`goose-ir`、`goose-vector`、`goose-function`、`goose-format`、`goose-parquet`、`goose-sample`），但绝不可依赖 `goose-parser`、`goose-sql`、`goose-optimizer`、`goose-exec`、`goose-distributed`、`goose-session`、`goose-dataframe`、`goose-control` 或 `goose-cli`。
+- **10 个 I/O 专属依赖（仅限 `goose-io`）**：`arrow-ipc`、`cache2`、`crc32fast`、`flate2`、`lz4_flex`、`opendal`、`opendal-http-transport-reqwest`、`roaring`、`snap`、`zstd`（窄豁免：`goose-distributed` 可用 `lz4_flex`；`goose-format` 可用 `crc32fast`/`lz4_flex`/`zstd`；`goose-parquet` 可用 `lz4_flex`/`snap`/`zstd`；`goose-lakehouse` 可用 `crc32fast`/`flate2`/`lz4_flex`/`roaring`/`zstd`）。
+- **十个核心 Crate 额外禁用**：`goose-distributed`、`goose-format`、`goose-io`、`goose-lakehouse`、`goose-parquet`、`goose-sample`、`tokio`、`serde`、`arrow-array`、`arrow-buffer`、`arrow-schema`、`parquet`。
+- **`goose-distributed` 单向承上启下**：依赖纯本地内核 `goose-exec`（及用于分布式线协议压缩的 `lz4_flex`），禁止依赖 `goose-format`、`goose-io`、`goose-lakehouse`、`goose-parquet`、`goose-sample`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`、`tokio`、`serde`、`arrow-*`、`parquet` 及其他 `IO_ONLY`。
+- **`goose-format` 零引擎依赖独立 SDK 边界**：仅允许 `bytes`、`crc32fast`、`exn`、`hashcrew`、`lz4_flex`、`rkyv`、`zstd` 七个外部依赖，严格保持 **`0` 个内部 `goose-*` 依赖**，彻底隔离存储/网络客户端、异步运行时、Arrow/Parquet 与全部引擎内部包；引擎向量/谓词/统计适配层统一位于 `goose-lakehouse`。
+- **`goose-io` 与 `goose-lakehouse` 两层单向分层**：`goose-io` 负责底层对象存储传输（OpenDAL）、`cache2`、Spill/Shuffle 存储、Parquet/CSV/JSON/Avro/Arrow I/O 与核心凭证/授权，严格禁止依赖 `goose-format`、`goose-iceberg-*`、`goose-lakehouse`、`roaring`、`datasketches`、`schemars`、`toml` 及全部上层 Crate；`goose-lakehouse` 严格位于 `goose-io` 之上，承载原生 `.goose` 表读写、Apache Iceberg v1–v3 Catalog/DML/Compaction、数据集 Sink、`FormatDriver` SPI 与 `Goosefile` 工作区/挂载治理，并禁止引入 `opendal`、`cache2`、`arrow-ipc`、`io-uring`、`tokio` 及全部上层 Crate（`goose-parser`、`goose-sql`、`goose-optimizer`、`goose-exec`、`goose-distributed`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`）。
 - **上层单向分层**：
   - `goose-session` 不可依赖 `goose-dataframe`、`goose-control` 或 `goose-cli`；
   - `goose-dataframe` 不可依赖 `goose-control` 或 `goose-cli`；
@@ -52,7 +52,7 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 ## 库代码纯净度规则
 
-针对全部 20 个库 Crate（`LIBRARIES`）的 `src/`（非纯测试代码），`cargo x lint` 与工作区 Clippy 联合强制四条纪律：
+针对全部 21 个库 Crate（`LIBRARIES`）的 `src/`（非纯测试代码），`cargo x lint` 与工作区 Clippy 联合强制四条纪律：
 1. 禁止字符串错误（如 `Result<_, String>`），必须使用带结构化错误码的强类型错误；
 2. 禁止 `println!` / `eprintln!`，统一走返回值、流式结果或结构化日志；
 3. 禁止在非测试模块出现 `#[tokio::test]`；

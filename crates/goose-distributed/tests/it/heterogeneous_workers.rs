@@ -87,7 +87,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
                     .with_num_drivers(drivers)
                     .with_memory_limit_bytes(Some(mib << 20))
                     .with_morsel_size(morsel),
-                goose_io::io_storage_provider(),
+                goose_lakehouse::io_storage_provider(),
             )
             .unwrap()
         })

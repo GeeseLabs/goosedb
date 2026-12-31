@@ -161,7 +161,7 @@ impl ObjectStoreScanOptions {
 
     /// Effective per-scan prefetch byte budget bounded by any tighter
     /// [`goose_vector::ContainerMemory`] query limit.
-    pub(crate) fn effective_max_prefetch_bytes(
+    pub fn effective_max_prefetch_bytes(
         &self,
         memory: Option<&goose_vector::ContainerMemory>,
     ) -> usize {
@@ -983,7 +983,7 @@ impl MorselPrefetchHub {
         hub
     }
 
-    pub(crate) fn new_deferred(
+    pub fn new_deferred(
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
         plans: Vec<RgPrefetchPlan>,
@@ -1129,7 +1129,7 @@ impl MorselPrefetchHub {
         });
     }
 
-    pub(crate) fn arm(&self) {
+    pub fn arm(&self) {
         self.inner.driver_handle.get_or_init(|| {
             let inner = &self.inner;
             let (planned_bytes, full_planned_bytes) = inner
@@ -1308,13 +1308,13 @@ impl fmt::Debug for PrefetchMorselTicket {
 
 impl PrefetchMorselTicket {
     /// Late column reads belong to the same scan as the prefetched predicate ranges.
-    pub(crate) fn planned_bytes(&self) -> u64 {
+    pub fn planned_bytes(&self) -> u64 {
         self.touched.store(true, Ordering::Release);
         self.arm();
         self.hub.inner.planned_bytes.load(Ordering::Acquire)
     }
 
-    pub(crate) fn arm(&self) {
+    pub fn arm(&self) {
         self.touched.store(true, Ordering::Release);
         self.hub.arm();
     }
@@ -1341,7 +1341,7 @@ impl PrefetchMorselTicket {
         self.hub.plan_speculation(order, skip);
     }
 
-    pub(crate) fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
+    pub fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
         self.hub.arm();
         let inner = &self.hub.inner;
         if !inner.speculative_stopped.load(Ordering::Acquire) {
@@ -1368,7 +1368,7 @@ impl PrefetchMorselTicket {
         self.pending_io_signal().is_some()
     }
 
-    pub(crate) fn poll_chunks(
+    pub fn poll_chunks(
         &self,
     ) -> exn::Result<crate::io_channel::PollAsyncSlot<Option<Arc<Chunks>>>, IoError> {
         self.touched.store(true, Ordering::Release);

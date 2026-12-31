@@ -25,12 +25,12 @@ use std::path::PathBuf;
 
 use goose_io::ParquetTableSource;
 use goose_io::test_utils::dirty_parquet;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_vector::TableSource;
@@ -1098,7 +1098,7 @@ fn golden_g10_g11_g14_g15_g16_g17_g21_g22_clean_room_invariants() {
 }
 
 fn find_cas_table_dir(warehouse: &Path, schema: &str, table: &str) -> PathBuf {
-    let adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let adapter = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         warehouse.to_str().unwrap(),
         Default::default(),
     )

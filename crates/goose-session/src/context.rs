@@ -40,12 +40,12 @@ pub use dml::DmlOutcome;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
 use goose_exec::flow::FlowSink;
-use goose_io::SinkCommitSummary;
 use goose_io::TableSource;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
+use goose_lakehouse::SinkCommitSummary;
 use goose_optimizer::Optimizer;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
@@ -259,7 +259,7 @@ pub struct SessionSnapshot {
     pub config: ExecutionConfig,
     pub catalog_revision: u64,
     storage_revision: u64,
-    pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
+    pub(crate) format_registry: Arc<goose_lakehouse::FormatRegistry>,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
     location_policy: goose_io::LocationPolicy,
     max_recursion_ceiling: Option<u64>,
@@ -548,13 +548,17 @@ impl SessionContext {
         })
     }
 
-    pub(crate) fn visible_in_mount(&self, mount: &goose_io::mounts::MountSpec, name: &str) -> bool {
+    pub(crate) fn visible_in_mount(
+        &self,
+        mount: &goose_lakehouse::mounts::MountSpec,
+        name: &str,
+    ) -> bool {
         self.catalog_filter
             .as_ref()
             .is_none_or(|filter| filter(name, Some(&mount.alias), None, false))
     }
 
-    fn visible_mount(&self, mount: &goose_io::mounts::MountSpec) -> bool {
+    fn visible_mount(&self, mount: &goose_lakehouse::mounts::MountSpec) -> bool {
         self.catalog_filter.as_ref().is_none_or(|filter| {
             filter(&mount.alias, Some(&mount.alias), Some(&mount.source), false)
         })
@@ -680,8 +684,8 @@ impl SessionContext {
     /// Registers a driver for this session and future forks.
     pub fn register_format_driver(
         &mut self,
-        driver: Arc<dyn goose_io::FormatDriver>,
-    ) -> exn::Result<Option<Arc<dyn goose_io::FormatDriver>>, DataFrameError> {
+        driver: Arc<dyn goose_lakehouse::FormatDriver>,
+    ) -> exn::Result<Option<Arc<dyn goose_lakehouse::FormatDriver>>, DataFrameError> {
         let previous = Arc::make_mut(&mut self.format_registry)
             .register(driver)
             .map_err(DataFrameError::from_io)?;
@@ -692,7 +696,7 @@ impl SessionContext {
     pub fn unregister_format_driver(
         &mut self,
         name: &str,
-    ) -> Option<Arc<dyn goose_io::FormatDriver>> {
+    ) -> Option<Arc<dyn goose_lakehouse::FormatDriver>> {
         let previous = Arc::make_mut(&mut self.format_registry).unregister(name);
         if previous.is_some() {
             self.clear_adhoc_sources();
@@ -700,7 +704,7 @@ impl SessionContext {
         previous
     }
 
-    pub fn format_driver(&self, name: &str) -> Option<Arc<dyn goose_io::FormatDriver>> {
+    pub fn format_driver(&self, name: &str) -> Option<Arc<dyn goose_lakehouse::FormatDriver>> {
         let _context = self.enter_context();
         self.format_registry.resolve(name)
     }
@@ -720,7 +724,7 @@ impl SessionContext {
     }
 
     /// The custom formats registered for this session.
-    pub fn format_registry(&self) -> &Arc<goose_io::FormatRegistry> {
+    pub fn format_registry(&self) -> &Arc<goose_lakehouse::FormatRegistry> {
         &self.format_registry
     }
 
@@ -815,7 +819,7 @@ impl SessionContext {
         let credentials = if self
             .runtime
             .workspace_posture()
-            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost)
+            .is_some_and(|p| *p != goose_lakehouse::workspace::TrustPosture::TrustedHost)
         {
             Default::default()
         } else {
@@ -851,7 +855,7 @@ impl SessionContext {
         let untrusted_workspace = self
             .runtime
             .workspace_posture()
-            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost);
+            .is_some_and(|p| *p != goose_lakehouse::workspace::TrustPosture::TrustedHost);
         !local_disabled && !untrusted_workspace
     }
 

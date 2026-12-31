@@ -82,14 +82,17 @@ pub(crate) trait WorkspaceTestExt {
 
 impl WorkspaceTestExt for goose_session::SessionContext {
     fn edit_workspace(&mut self, text: &str) -> exn::Result<(), goose_dataframe::DataFrameError> {
-        self.apply_workspace_text(text, goose_io::workspace::TrustPosture::TrustedHost)
+        self.apply_workspace_text(text, goose_lakehouse::workspace::TrustPosture::TrustedHost)
     }
 
     fn edit_restricted_workspace(
         &mut self,
         text: &str,
     ) -> exn::Result<(), goose_dataframe::DataFrameError> {
-        self.apply_workspace_text(text, goose_io::workspace::TrustPosture::RemoteUntrusted)
+        self.apply_workspace_text(
+            text,
+            goose_lakehouse::workspace::TrustPosture::RemoteUntrusted,
+        )
     }
 }
 

@@ -14,9 +14,9 @@
 
 use std::path::Path;
 
-use goose_io::IcebergTableMetadata;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableMetadata;
 
 use crate::prelude::*;
 use crate::test_dir::TestDir;

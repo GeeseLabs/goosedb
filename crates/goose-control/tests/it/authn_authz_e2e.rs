@@ -665,8 +665,8 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceSpec;
+    use goose_lakehouse::workspace::TrustPosture;
+    use goose_lakehouse::workspace::WorkspaceSpec;
     use tokio::io::AsyncReadExt;
 
     let vectors: Value = serde_json::from_str(include_str!("auth_vectors.json")).unwrap();
@@ -900,7 +900,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
 
 #[tokio::test]
 async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
-    use goose_io::workspace::WorkspaceSpec;
+    use goose_lakehouse::workspace::WorkspaceSpec;
 
     let mut tokens = StaticTokens::default();
     for (token, role, scopes) in [
@@ -1116,8 +1116,11 @@ read_only=false
     );
     {
         let mut ctx = goose_session::SessionContext::new();
-        ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
-            .unwrap();
+        ctx.apply_workspace_text(
+            &workspace,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
         ctx.execute_etl_sql("CREATE TABLE hidden.sales.orders AS SELECT 1 AS id")
             .unwrap();
         ctx.execute_etl_sql(
@@ -1125,7 +1128,7 @@ read_only=false
         )
         .unwrap();
     }
-    let spec = goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap();
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&workspace).unwrap();
     let mut tokens = StaticTokens::default();
     let mut reader = Principal::operator();
     reader.roles = vec!["reader".into()];
@@ -1242,7 +1245,7 @@ fn remote_mount_matches_aliases_and_globs() {
     use goose_control::TableAuthorizer;
     use goose_control::TableResource;
     let plane = ControlPlane::new(Default::default());
-    let spec = goose_io::workspace::WorkspaceSpec::parse(
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(
         r#"[catalogs.remote]
 type="directory"
 uri="s3://bucket/private""#,
@@ -1376,12 +1379,12 @@ async fn denied_default_catalog_keeps_builtin_metadata_views_and_show_open_over_
         .unwrap();
 
     let plane = control(Authenticator::Static(tokens));
-    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let ws = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         "[defaults]\ncatalog = \"secret_cat.secret_ns\"\n\
          [catalogs.wh]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n\
          [catalogs.secret_cat]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n",
-        goose_io::iceberg::metadata::path_to_file_uri(&wh_dir).unwrap(),
-        goose_io::iceberg::metadata::path_to_file_uri(&secret_dir).unwrap(),
+        goose_lakehouse::iceberg::metadata::path_to_file_uri(&wh_dir).unwrap(),
+        goose_lakehouse::iceberg::metadata::path_to_file_uri(&secret_dir).unwrap(),
     ))
     .unwrap();
     plane.reload_workspace(None, Some(&ws)).unwrap();

@@ -18,16 +18,10 @@
 //! Set `GOOSE_FUZZ_SMOKE_SEED` to explore another mutation stream and `GOOSE_FUZZ_SMOKE_CASES`
 //! to override the per-target case count; a failure prints the case number and input bytes.
 
-use goose_io::GooseWriteOptions;
 use goose_io::arrow_ipc::decode_batches_from_arrow_ipc;
 use goose_io::arrow_ipc::encode_batches_to_arrow_ipc;
-use goose_io::goose_format::file::GooseFileView;
-use goose_io::goose_format::paged::PageIndex;
-use goose_io::iceberg::decode_deletion_vector_v1;
-use goose_io::iceberg::encode_deletion_vector_v1;
 use goose_io::parquet_decoder::test_utils::thrift_scan::FastPageScanner;
 use goose_io::parquet_decoder::test_utils::thrift_scan::crc32_ieee;
-use goose_io::test_utils::goose_db::codec::GooseFileWriter;
 use goose_io::test_utils::parquet_reader::decode_parquet_footer_metadata;
 use goose_io::test_utils::parquet_reader::footer_length;
 use goose_ir::DataType;
@@ -36,6 +30,12 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::variant::VariantValue;
+use goose_lakehouse::GooseWriteOptions;
+use goose_lakehouse::goose_format::file::GooseFileView;
+use goose_lakehouse::goose_format::paged::PageIndex;
+use goose_lakehouse::iceberg::decode_deletion_vector_v1;
+use goose_lakehouse::iceberg::encode_deletion_vector_v1;
+use goose_lakehouse::test_utils::goose_db::codec::GooseFileWriter;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::fuzz;
 use goose_test_utils::fuzz::Smoke;

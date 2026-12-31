@@ -22,13 +22,13 @@ use std::time::UNIX_EPOCH;
 
 use goose_dataframe::Database;
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::TrustPosture::*;
-use goose_io::workspace::WorkspaceFormat;
-use goose_io::workspace::WorkspaceSpec;
-use goose_io::workspace::parse_str;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
+use goose_lakehouse::workspace::TrustPosture::*;
+use goose_lakehouse::workspace::WorkspaceFormat;
+use goose_lakehouse::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::parse_str;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_sql::SchemaProvider;
@@ -301,7 +301,7 @@ fn scan_ceiling_applies_to_view_execution() {
     let path = dir.path().join("events.csv");
     fs::write(&path, format!("id\n{}", "42\n".repeat(1000))).unwrap();
     let mut ctx = SessionContext::new();
-    let source = goose_io::open_any_location_for_host(
+    let source = goose_lakehouse::open_any_location_for_host(
         ctx.global_context(),
         "events",
         path.to_str().unwrap(),
@@ -1064,7 +1064,7 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
             scan_byte_budget: host.clone(),
             ..Default::default()
         });
-        let source = goose_io::open_any_location_for_host(
+        let source = goose_lakehouse::open_any_location_for_host(
             ctx.global_context(),
             "events",
             path.to_str().unwrap(),
@@ -1348,7 +1348,7 @@ fn csv_scan_context(path: &Path, host: ScanByteBudget) -> SessionContext {
     });
     ctx.register_table(
         "events",
-        goose_io::open_any_location_for_host(
+        goose_lakehouse::open_any_location_for_host(
             ctx.global_context(),
             "events",
             path.to_str().unwrap(),
@@ -2092,7 +2092,7 @@ fn compressed_csv_enforces_callback_only_credit_locally_and_on_workers() {
                 });
                 ctx.register_table(
                     "events",
-                    goose_io::open_any_location_for_host(
+                    goose_lakehouse::open_any_location_for_host(
                         ctx.global_context(),
                         "events",
                         path.to_str().unwrap(),
@@ -2715,7 +2715,7 @@ uri="{}"
 read_only=false"#,
             root.to_string_lossy().replace('\\', "\\\\")
         ),
-        goose_io::workspace::TrustPosture::TrustedHost,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
     ctx
@@ -2755,7 +2755,7 @@ fn assert_published_customer(ctx: &mut SessionContext, fresh: &mut SessionContex
     assert_eq!(first(fresh, count), ScalarValue::Int64(1500));
     let mut physical = SessionContext::new();
     // A mounted reader follows the CAS pointer, independent of the standalone version hint.
-    let cat = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let cat = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         path.parent().unwrap().to_str().unwrap(),
         Default::default(),
     )
@@ -3741,7 +3741,7 @@ fn legacy_warehouse_tables_are_discovered_only_for_reads() {
             ))
             .unwrap();
     }
-    let cat = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let cat = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         root.path().to_str().unwrap(),
         Default::default(),
     )
@@ -3806,7 +3806,7 @@ auth = "s3_prod"
 "#,
         wh.to_string_lossy().replace('\\', "\\\\")
     );
-    let parsed = goose_io::workspace::WorkspaceSpec::parse(&toml).unwrap();
+    let parsed = goose_lakehouse::workspace::WorkspaceSpec::parse(&toml).unwrap();
     let _guard = goose_ir::GlobalContext::isolated().build().enter();
 
     let local = parsed.clone().resolve_profile(None).unwrap();

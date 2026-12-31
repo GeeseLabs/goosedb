@@ -15,6 +15,6 @@
 //! Two-tier `cache2` object caching, singleflight chunk readers, and decoded metadata/dictionary
 //! caches.
 
-pub(crate) mod cached_reader;
+pub mod cached_reader;
 pub mod caching;
-pub(crate) mod decoded_cache;
+pub mod decoded_cache;

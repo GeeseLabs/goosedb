@@ -38,9 +38,9 @@ use goose_io::LocationPolicy;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
 use goose_io::policy::LocationGrant;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::WriteOriginWire;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::SessionContext;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -121,7 +121,7 @@ fn seed_managed_iceberg_table(
         warehouse.display()
     ))
     .unwrap();
-    ctx.apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)
+    ctx.apply_workspace(&spec, goose_lakehouse::workspace::TrustPosture::TrustedHost)
         .unwrap();
     ctx.execute_etl_sql(&format!(
         "CREATE SCHEMA IF NOT EXISTS {catalog}.{namespace}"
@@ -629,7 +629,10 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     ))
     .unwrap();
     seed_cas
-        .apply_workspace(&cas_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(
+            &cas_spec,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     seed_cas
         .execute_etl_sql("CREATE SCHEMA IF NOT EXISTS cas.ns")
@@ -662,7 +665,10 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     );
     let mut maint_cas = SessionContext::new().with_location_policy(split_policy);
     maint_cas
-        .apply_workspace(&cas_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(
+            &cas_spec,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     maint_cas
         .execute_etl_sql("OPTIMIZE TABLE cas.ns.items")

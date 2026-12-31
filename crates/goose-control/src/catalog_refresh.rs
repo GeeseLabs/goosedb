@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
-use goose_io::discover_parquet_files;
+use goose_lakehouse::discover_parquet_files;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -242,7 +242,7 @@ pub fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError
 }
 pub(crate) fn metadata_stamp(location: &Path) -> exn::Result<(String, u64, u64), ControlError> {
     let path = if location.is_dir() {
-        goose_io::iceberg::metadata::find_latest_metadata_file_with_version(
+        goose_lakehouse::iceberg::metadata::find_latest_metadata_file_with_version(
             &location.join("metadata"),
         )
         .map_err(ControlError::from_io)?
@@ -266,8 +266,10 @@ pub(crate) fn metadata_stamp_location(
             let od = goose_io::OpenDalObjectStore::from_uri(location, credentials.clone())
                 .map_err(ControlError::from_io)?;
             let Some((_, uri, _)) =
-                goose_io::iceberg::metadata::find_latest_metadata_location_in_store(&od, location)
-                    .map_err(ControlError::from_io)?
+                goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store(
+                    &od, location,
+                )
+                .map_err(ControlError::from_io)?
             else {
                 return Ok(None);
             };

@@ -19,14 +19,14 @@ use std::collections::HashMap;
 
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::IcebergTableMetadata;
-use goose_io::mounts::MountKind;
-use goose_io::mounts::MountSpec;
-use goose_io::workspace::TableFormatSpec;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::WindowFunc;
+use goose_lakehouse::iceberg::IcebergTableMetadata;
+use goose_lakehouse::mounts::MountKind;
+use goose_lakehouse::mounts::MountSpec;
+use goose_lakehouse::workspace::TableFormatSpec;
 use goose_sql::FuncRegistry;
 use goose_sql::SinkTableTarget;
 use goose_sql::TABLE_FUNCTIONS;
@@ -140,7 +140,7 @@ pub(crate) fn table_format_and_read_only(
             );
             ctx.mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
-                    goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                         &mount.source,
                         creds,
                     )
@@ -268,7 +268,7 @@ pub(crate) fn table_properties_rows(
                 .map(|t| &t.format)
             {
                 for (k, v) in options {
-                    if let Ok(val) = goose_io::workspace::scalar_text(v) {
+                    if let Ok(val) = goose_lakehouse::workspace::scalar_text(v) {
                         entries.insert(
                             (
                                 catalog.to_owned(),
@@ -317,11 +317,11 @@ pub(crate) fn table_properties_rows(
             );
             if let Ok(Some((
                 _,
-                goose_io::iceberg::s3_cas_catalog::CatalogTablePointer::Generic(generic),
+                goose_lakehouse::iceberg::s3_cas_catalog::CatalogTablePointer::Generic(generic),
             ))) = ctx
                 .mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
-                    goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                         &mount.source,
                         creds,
                     )

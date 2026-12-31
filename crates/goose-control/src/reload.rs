@@ -199,7 +199,7 @@ impl ControlPlane {
     /// tables (which take precedence in session overlays).
     pub fn shadowed_workspace_warnings(
         &self,
-        spec: &goose_io::workspace::WorkspaceSpec,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
     ) -> Vec<String> {
         let shared = self.catalog.read_session();
         let shared_catalog = shared.catalog();
@@ -266,7 +266,7 @@ impl ControlPlane {
     pub fn reload_server(
         &self,
         warehouse: Option<&str>,
-        spec: &goose_io::workspace::WorkspaceSpec,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
         auth: AuthState,
         access: Option<CatalogAccessPolicy>,
     ) -> exn::Result<ReloadSummary, ControlError> {
@@ -276,7 +276,7 @@ impl ControlPlane {
     pub fn reload_server_with_source(
         &self,
         warehouse: Option<&str>,
-        spec: &goose_io::workspace::WorkspaceSpec,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
         auth: AuthState,
         access: Option<CatalogAccessPolicy>,
         source: Option<Arc<dyn WorkspaceSource>>,
@@ -302,7 +302,7 @@ impl ControlPlane {
     pub fn reload_workspace_with_summary(
         &self,
         warehouse: Option<&str>,
-        spec: Option<&goose_io::workspace::WorkspaceSpec>,
+        spec: Option<&goose_lakehouse::workspace::WorkspaceSpec>,
     ) -> exn::Result<ReloadSummary, ControlError> {
         let baseline = self.prepare_baseline(warehouse, spec, self.has_remote_workspace())?;
         let warnings = spec
@@ -378,7 +378,7 @@ impl ControlPlane {
     pub fn reload_workspace(
         &self,
         warehouse: Option<&str>,
-        spec: Option<&goose_io::workspace::WorkspaceSpec>,
+        spec: Option<&goose_lakehouse::workspace::WorkspaceSpec>,
     ) -> exn::Result<(), ControlError> {
         let baseline = self.prepare_baseline(warehouse, spec, self.has_remote_workspace())?;
         let mut generation = self.cluster.generation.write();
@@ -392,7 +392,7 @@ impl ControlPlane {
     pub(crate) fn prepare_baseline(
         &self,
         warehouse: Option<&str>,
-        spec: Option<&goose_io::workspace::WorkspaceSpec>,
+        spec: Option<&goose_lakehouse::workspace::WorkspaceSpec>,
         remote: bool,
     ) -> exn::Result<InstanceBaseline, ControlError> {
         let _context = self.global.enter();
@@ -407,9 +407,9 @@ impl ControlPlane {
             .with_denied_remote_prefixes(denied_remote);
         baseline_policy.inherit_remote_grants(self.catalog.read_session().location_policy());
         session.set_location_policy(baseline_policy);
-        use goose_io::mounts::MountKind;
-        use goose_io::workspace::CatalogSpec;
-        use goose_io::workspace::TrustPosture;
+        use goose_lakehouse::mounts::MountKind;
+        use goose_lakehouse::workspace::CatalogSpec;
+        use goose_lakehouse::workspace::TrustPosture;
         let mut full = spec.cloned().unwrap_or_default();
         if full.catalogs.values().any(|m| m.remote_target().is_some()) {
             exn::bail!(ControlError::invalid_sql(
@@ -417,7 +417,7 @@ impl ControlPlane {
             ));
         }
         if let Some(location) = warehouse {
-            let inferred = goose_io::mounts::MountSpec::new(
+            let inferred = goose_lakehouse::mounts::MountSpec::new(
                 location,
                 Some("main".into()),
                 [],

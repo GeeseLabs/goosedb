@@ -19,9 +19,9 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_io::SinkWriteMode;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::GlobalContext;
+use goose_lakehouse::SinkWriteMode;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use serde_json::Value;
 
 use crate::error::CliError;
@@ -279,7 +279,7 @@ pub(crate) fn save(ctx: &GlobalContext, dir: &Path, result: &QueryOutput) -> io:
     let dest = validate_dest(ctx, &dir.join(format!("{}.goose", result.query_id)))?;
     let stage = staging_dir(dir, ".draft-")?;
     let file = stage.path().join("result.goose");
-    goose_io::write_goose_file(
+    goose_lakehouse::write_goose_file(
         &file,
         &result.schema,
         &result.batches,

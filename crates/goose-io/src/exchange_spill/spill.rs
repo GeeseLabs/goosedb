@@ -219,7 +219,7 @@ impl DiskSpillRuntime {
     ) -> Self {
         let dir = spill_root.into().join(format!(
             "{SPILL_DIR_PREFIX}{}",
-            crate::sink::lock::new_run_id_for_host(&host)
+            crate::new_run_id_for_host(&host)
         ));
         let pool = io.spill_io_pool();
         let read_cache_limit = read_cache_fd_limit_for_host(&host);
@@ -592,7 +592,7 @@ pub struct DiskSpillFileWriter {
 }
 
 impl DiskSpillFileWriter {
-    pub(crate) fn num_batches(&self) -> usize {
+    pub fn num_batches(&self) -> usize {
         self.index.len()
     }
 

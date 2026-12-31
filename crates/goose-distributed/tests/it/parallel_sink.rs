@@ -249,14 +249,14 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     use goose_distributed::protocol::BufWriter;
     use goose_distributed::protocol::decode_physical_plan;
     use goose_distributed::protocol::encode_physical_plan;
-    use goose_io::IcebergTableSource;
     use goose_io::ParquetTableSource;
-    use goose_io::discover_parquet_files;
     use goose_ir::ParquetEncoderProfile;
     use goose_ir::SinkFormat;
     use goose_ir::SinkOptions;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
+    use goose_lakehouse::IcebergTableSource;
+    use goose_lakehouse::discover_parquet_files;
 
     let dir = std::env::temp_dir().join(format!(
         "goose_exec_sink_test_{}_{}",
@@ -328,10 +328,11 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     let decoded = decode_physical_plan(&mut br).unwrap();
     assert_eq!(sink_phys.display_tree(), decoded.display_tree());
 
-    let sink_ctx =
-        || ExecutionContext::local(&cfg, &cat).with_sink_runtime(goose_io::io_sink_runtime());
+    let sink_ctx = || {
+        ExecutionContext::local(&cfg, &cat).with_sink_runtime(goose_lakehouse::io_sink_runtime())
+    };
     let (summary, profile) = execute_sink_plan(&sink_phys, &sink_ctx()).unwrap();
-    let rich_summary = goose_io::SinkCommitSummary::from_commit_info(&summary);
+    let rich_summary = goose_lakehouse::SinkCommitSummary::from_commit_info(&summary);
     assert_eq!(summary.rows_written, 5000);
     assert!(summary.files_written >= 1);
     assert!(summary.bytes_written > 0);
@@ -364,7 +365,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         &single_phys,
         &cfg,
         &cat,
-        goose_io::io_sink_runtime(),
+        goose_lakehouse::io_sink_runtime(),
     )
     .unwrap();
     assert_eq!(single_batches[0].get_row(0)[0], ScalarValue::Int64(10_000));
@@ -504,7 +505,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         &dist_phys,
         &cfg_inproc,
         &cat,
-        goose_io::io_sink_runtime(),
+        goose_lakehouse::io_sink_runtime(),
     )
     .unwrap();
     assert_eq!(d_batches[0].get_row(0)[0], ScalarValue::Int64(10_000));
@@ -515,12 +516,15 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let cfg_tcp = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_execution_mode(ExecutionMode::DistributedTcp {
@@ -543,7 +547,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         &tcp_phys,
         &cfg_tcp,
         &cat,
-        goose_io::io_sink_runtime(),
+        goose_lakehouse::io_sink_runtime(),
     )
     .unwrap();
     assert_eq!(t_batches[0].get_row(0)[0], ScalarValue::Int64(10_000));
@@ -574,7 +578,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
             &tcp_phys,
             &failing_config,
             &cat,
-            goose_io::io_sink_runtime(),
+            goose_lakehouse::io_sink_runtime(),
         )
         .is_err()
     );

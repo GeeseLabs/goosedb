@@ -25,8 +25,8 @@ use goose_control::TableAccess;
 use goose_control::TableAuthorizer;
 use goose_control::TableResource;
 use goose_io::auth::Principal;
-use goose_io::test_utils::aws_credentials::sigv4::SigV4Verifier;
 use goose_ir::ErrorCode;
+use goose_lakehouse::test_utils::sigv4::SigV4Verifier;
 use serde_json::Value;
 use serde_json::json;
 
@@ -590,7 +590,7 @@ fn check_guards(lake: &Lake) {
     managed
         .apply_workspace_text(
             &lake.workspace,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     managed.set_write_origin(goose_ir::WriteOriginWire::Managed("postberg".into()));
@@ -1088,7 +1088,7 @@ fn check_owned_storage(lake: &Lake, stages: bool) {
     session
         .apply_workspace_text(
             &lake.workspace,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     session

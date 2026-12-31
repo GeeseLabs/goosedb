@@ -17,11 +17,11 @@ use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::runtime::SimClock;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 
 use crate::WorkspaceTestExt;
 use crate::prelude::*;

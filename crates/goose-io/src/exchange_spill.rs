@@ -17,4 +17,3 @@
 
 pub mod shuffle_store;
 pub mod spill;
-pub mod storage_provider;

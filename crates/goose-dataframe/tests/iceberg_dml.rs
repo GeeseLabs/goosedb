@@ -278,7 +278,7 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
     tt_ctx
         .execute_etl_sql("INSERT INTO tt_events VALUES (1), (2)")
         .unwrap();
-    let s1 = goose_io::IcebergTableSource::open_location(
+    let s1 = goose_lakehouse::IcebergTableSource::open_location(
         "tt_events",
         &tt_loc.to_string_lossy(),
         None,
@@ -353,16 +353,19 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
         .execute_etl_sql("INSERT INTO m_events VALUES (1, 10), (2, 20)")
         .unwrap();
     let mut mount_ctx = SessionContext::new();
-    let mount_ws = goose_io::workspace::parse_str(
+    let mount_ws = goose_lakehouse::workspace::parse_str(
         &format!(
             "version = 1\n[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
             mount_root.display()
         ),
-        goose_io::workspace::WorkspaceFormat::Toml,
+        goose_lakehouse::workspace::WorkspaceFormat::Toml,
     )
     .unwrap();
     mount_ctx
-        .apply_workspace(&mount_ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(
+            &mount_ws,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     // Prime `adhoc_sources` with S1 (`[1, 2]`) under both qualified and default-catalog names.
     assert_eq!(

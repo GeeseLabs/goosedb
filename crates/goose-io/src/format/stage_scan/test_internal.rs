@@ -14,8 +14,6 @@
 
 //! Serde wire types for pre-pruned Parquet, Iceberg, text, Goose, and Range stage scans.
 
-use std::collections::HashMap;
-
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -24,13 +22,47 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::IoError;
-use crate::iceberg::manifest::DataFileEntry;
-use crate::iceberg::metadata::IcebergField;
-use crate::iceberg::metadata::IcebergSchema;
-use crate::iceberg::metadata::PartitionSpec;
-use crate::iceberg::reader::TrackedFile;
 use crate::stage_scan::custom::CustomStageScan;
 use crate::text_source::TextFormat;
+
+/// Opaque JSON payload wrapper preserving byte-for-byte wire compatibility for upper-layer
+/// stage scan variants (`Iceberg`, `Goose`) without coupling `goose-io` to their types.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RawStageJson(pub Box<serde_json::value::RawValue>);
+
+impl Clone for RawStageJson {
+    fn clone(&self) -> Self {
+        Self(
+            serde_json::value::RawValue::from_string(self.0.get().to_owned())
+                .expect("raw JSON value is already valid JSON"),
+        )
+    }
+}
+
+impl RawStageJson {
+    pub fn from_serialize<T: Serialize>(value: &T) -> exn::Result<Self, IoError> {
+        let json = serde_json::to_string(value).map_err(|e| {
+            exn::Exn::new(IoError::internal(format!(
+                "Failed to serialize stage scan descriptor: {e}"
+            )))
+        })?;
+        let raw = serde_json::value::RawValue::from_string(json).map_err(|e| {
+            exn::Exn::new(IoError::internal(format!(
+                "Invalid serialized stage scan JSON: {e}"
+            )))
+        })?;
+        Ok(Self(raw))
+    }
+
+    pub fn deserialize<T: for<'de> Deserialize<'de>>(&self) -> exn::Result<T, IoError> {
+        serde_json::from_str(self.0.get()).map_err(|e| {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Invalid stage scan JSON payload: {e}"
+            )))
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireDataType {
@@ -279,185 +311,6 @@ pub struct ParquetStageScan {
     pub fallback_bytes_per_file: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireDataFileEntry {
-    pub content: i32,
-    pub file_path: String,
-    pub file_format: String,
-    pub partition: Vec<(String, Option<WireScalar>)>,
-    pub record_count: i64,
-    pub file_size_in_bytes: i64,
-    // Each worker receives every surviving entry, so empty metrics are omitted; a decoded
-    // entry without one has none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub column_sizes: Vec<(i32, i64)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub value_counts: Vec<(i32, i64)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub null_value_counts: Vec<(i32, i64)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nan_value_counts: Vec<(i32, i64)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lower_bounds: Vec<(i32, Vec<u8>)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub upper_bounds: Vec<(i32, Vec<u8>)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub split_offsets: Vec<i64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub equality_ids: Vec<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub referenced_data_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_offset: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_size_in_bytes: Option<i64>,
-}
-
-impl From<&DataFileEntry> for WireDataFileEntry {
-    fn from(df: &DataFileEntry) -> Self {
-        let mut partition: Vec<(String, Option<WireScalar>)> = df
-            .partition
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_ref().map(WireScalar::from)))
-            .collect();
-        partition.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut column_sizes: Vec<(i32, i64)> =
-            df.column_sizes.iter().map(|(&k, &v)| (k, v)).collect();
-        column_sizes.sort_by_key(|(k, _)| *k);
-        let mut value_counts: Vec<(i32, i64)> =
-            df.value_counts.iter().map(|(&k, &v)| (k, v)).collect();
-        value_counts.sort_by_key(|(k, _)| *k);
-        let mut null_value_counts: Vec<(i32, i64)> =
-            df.null_value_counts.iter().map(|(&k, &v)| (k, v)).collect();
-        null_value_counts.sort_by_key(|(k, _)| *k);
-        let mut nan_value_counts: Vec<_> =
-            df.nan_value_counts.iter().map(|(&k, &v)| (k, v)).collect();
-        nan_value_counts.sort_unstable();
-        let mut lower_bounds: Vec<(i32, Vec<u8>)> = df
-            .lower_bounds
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-        lower_bounds.sort_by_key(|(k, _)| *k);
-        let mut upper_bounds: Vec<(i32, Vec<u8>)> = df
-            .upper_bounds
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-        upper_bounds.sort_by_key(|(k, _)| *k);
-        Self {
-            content: df.content,
-            file_path: df.file_path.clone(),
-            file_format: df.file_format.clone(),
-            partition,
-            record_count: df.record_count,
-            file_size_in_bytes: df.file_size_in_bytes,
-            column_sizes,
-            value_counts,
-            null_value_counts,
-            nan_value_counts,
-            lower_bounds,
-            upper_bounds,
-            split_offsets: df.split_offsets.clone(),
-            equality_ids: df.equality_ids.clone(),
-            referenced_data_file: df.referenced_data_file.clone(),
-            content_offset: df.content_offset,
-            content_size_in_bytes: df.content_size_in_bytes,
-        }
-    }
-}
-
-impl WireDataFileEntry {
-    pub fn into_entry(self) -> exn::Result<DataFileEntry, IoError> {
-        let mut partition = HashMap::with_capacity(self.partition.len());
-        for (k, v) in self.partition {
-            let decoded = match v {
-                Some(ws) => Some(ws.into_ir()?),
-                None => None,
-            };
-            partition.insert(k, decoded);
-        }
-        Ok(DataFileEntry {
-            content: self.content,
-            file_path: self.file_path,
-            file_format: self.file_format,
-            partition,
-            record_count: self.record_count,
-            file_size_in_bytes: self.file_size_in_bytes,
-            column_sizes: self.column_sizes.into_iter().collect(),
-            value_counts: self.value_counts.into_iter().collect(),
-            null_value_counts: self.null_value_counts.into_iter().collect(),
-            nan_value_counts: self.nan_value_counts.into_iter().collect(),
-            lower_bounds: self.lower_bounds.into_iter().collect(),
-            upper_bounds: self.upper_bounds.into_iter().collect(),
-            split_offsets: self.split_offsets,
-            equality_ids: self.equality_ids,
-            referenced_data_file: self.referenced_data_file,
-            content_offset: self.content_offset,
-            content_size_in_bytes: self.content_size_in_bytes,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireTrackedFile {
-    pub file: WireDataFileEntry,
-    pub spec_id: i32,
-    pub sequence_number: i64,
-    pub legacy_mixed_manifest: bool,
-}
-
-impl From<&TrackedFile> for WireTrackedFile {
-    fn from(tf: &TrackedFile) -> Self {
-        Self {
-            file: WireDataFileEntry::from(&tf.file),
-            spec_id: tf.spec_id,
-            sequence_number: tf.sequence_number,
-            legacy_mixed_manifest: tf.legacy_mixed_manifest,
-        }
-    }
-}
-
-impl WireTrackedFile {
-    pub fn into_tracked(self) -> exn::Result<TrackedFile, IoError> {
-        Ok(TrackedFile {
-            file: self.file.into_entry()?,
-            spec_id: self.spec_id,
-            sequence_number: self.sequence_number,
-            legacy_mixed_manifest: self.legacy_mixed_manifest,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IcebergStageDataEntry {
-    pub tracked: WireTrackedFile,
-    pub first_row_id: Option<i64>,
-    pub sequence_number: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IcebergStageScan {
-    pub table_dir: String,
-    pub table_location: String,
-    pub format_version: i32,
-    pub current_snapshot_id: Option<i64>,
-    pub next_row_id: Option<i64>,
-    pub ice_fields: Vec<IcebergField>,
-    pub all_schemas: Vec<IcebergSchema>,
-    #[serde(default)]
-    pub name_mapping: Option<Vec<(String, i32)>>,
-    pub default_spec_id: i32,
-    pub partition_specs: Vec<(i32, PartitionSpec)>,
-    pub surviving_data: Vec<IcebergStageDataEntry>,
-    pub applicable_pos_deletes: Vec<WireTrackedFile>,
-    pub applicable_eq_deletes: Vec<WireTrackedFile>,
-    #[serde(default)]
-    pub pre_pruned_files: usize,
-    #[serde(default)]
-    pub file_counts_incomplete: bool,
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum WireTextFormat {
     Csv,
@@ -520,9 +373,9 @@ pub struct TextStageScan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IoStageScanPayload {
     Parquet(ParquetStageScan),
-    Iceberg(IcebergStageScan),
+    Iceberg(RawStageJson),
     Text(TextStageScan),
-    Goose(crate::goose_db::GooseStageScan),
+    Goose(RawStageJson),
     Range(crate::range_source::RangeStageScan),
     // Custom driver descriptors use dedicated bounded binary tags only.
     #[serde(skip)]

@@ -15,9 +15,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use goose_io::workspace::CatalogSpec;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::CteDef;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -27,6 +24,9 @@ use goose_ir::Transformed;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
+use goose_lakehouse::workspace::CatalogSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_sql::RemoteRewriteContext;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlBinder;

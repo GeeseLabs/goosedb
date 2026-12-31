@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use goose_exec::ExecutionProfile;
-use goose_io::workspace::RemoteRoute;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::RemoteRoute;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::RecordBatchStream;
 use goose_session::SessionContext;
 use goose_session::context::ResolvedRemoteSources;

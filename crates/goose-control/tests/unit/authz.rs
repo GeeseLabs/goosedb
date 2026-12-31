@@ -18,7 +18,7 @@ use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::authz::*;
 use goose_io::auth::Principal;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 #[test]
 fn custom_policy_filters_catalog_and_checks_sources_and_sinks() {
@@ -263,7 +263,7 @@ fn unauthorized_write_to_read_only_mount_does_not_leak_read_only_status() {
     let dir = tempfile::tempdir().unwrap();
     let marketing = dir.path().join("marketing");
     std::fs::create_dir_all(&marketing).unwrap();
-    let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         r#"version = 1
 [catalogs.marketing]
 type = "directory"

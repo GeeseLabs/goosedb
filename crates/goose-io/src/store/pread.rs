@@ -581,7 +581,7 @@ impl PreadFile {
         self
     }
 
-    pub(crate) fn version(&self) -> exn::Result<(u64, u64), IoError> {
+    pub fn version(&self) -> exn::Result<(u64, u64), IoError> {
         match &self.inner.backing {
             FdBacking::Pinned(file) => crate::object_store::local::file_handle_version(file),
             FdBacking::Pooled(slot) => slot.version(),

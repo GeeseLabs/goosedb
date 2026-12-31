@@ -171,7 +171,7 @@ async fn worker_channel_rejects_any_origin_header_and_allows_native_worker() {
     // Native worker without Origin connects cleanly.
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )
@@ -445,7 +445,7 @@ uri = '{}'
         public_dir.display(),
         secret_dir.display()
     );
-    let spec = goose_io::workspace::WorkspaceSpec::parse(&ws_toml).unwrap();
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&ws_toml).unwrap();
 
     let mut rules = std::collections::BTreeMap::new();
     rules.insert(
@@ -573,8 +573,8 @@ uri = '{}'
     let mut remote_session = goose_session::SessionContext::new();
     remote_session
         .apply_workspace(
-            &goose_io::workspace::WorkspaceSpec::default(),
-            goose_io::workspace::TrustPosture::RemoteUntrusted,
+            &goose_lakehouse::workspace::WorkspaceSpec::default(),
+            goose_lakehouse::workspace::TrustPosture::RemoteUntrusted,
         )
         .unwrap();
     remote_session.set_location_policy(

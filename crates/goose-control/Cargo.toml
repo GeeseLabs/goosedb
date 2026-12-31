@@ -42,6 +42,7 @@ goose-distributed = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-lakehouse = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
 goose-session = { workspace = true }
@@ -62,6 +63,7 @@ goose-dataframe = { workspace = true }
 goose-distributed = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = ["test-utils"] }
+goose-lakehouse = { workspace = true, features = ["test-utils"] }
 goose-session = { workspace = true, features = ["test-utils"] }
 goose-test-utils = { workspace = true }
 s1 = { workspace = true }

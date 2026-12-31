@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../../goose-io/tests/it/format_spi/bcol.rs"]
+#[path = "../../../goose-lakehouse/tests/it/format_spi/bcol.rs"]
 mod bcol;
 
 use std::sync::Arc;
@@ -24,9 +24,9 @@ use bcol::encode_file;
 use goose_control::RoutingMode;
 use goose_control::catalog::TableKind;
 use goose_exec::ExecutionConfig;
-use goose_io::FormatRegistry;
-use goose_io::IoStorageProvider;
 use goose_ir::ErrorCode;
+use goose_lakehouse::FormatRegistry;
+use goose_lakehouse::IoStorageProvider;
 use serde_json::json;
 
 use crate::common::local_coordinator;

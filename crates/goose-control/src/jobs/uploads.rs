@@ -503,7 +503,7 @@ impl Upload {
     ) -> exn::Result<Arc<dyn TableSource>, ControlError> {
         let source: Arc<dyn TableSource> = match &self.data {
             Data::Shared(_, uri) => {
-                return goose_io::open_any_location_for_host(
+                return goose_lakehouse::open_any_location_for_host(
                     host,
                     alias,
                     uri,
@@ -511,7 +511,7 @@ impl Upload {
                 )
                 .map_err(ControlError::from_io);
             }
-            Data::Scratch { path, .. } => goose_io::open_any_location_for_host(
+            Data::Scratch { path, .. } => goose_lakehouse::open_any_location_for_host(
                 host,
                 alias,
                 &path.to_string_lossy(),
@@ -524,7 +524,7 @@ impl Upload {
                         .map_err(ControlError::from_io)?,
                 ),
                 "goose" => Arc::new(
-                    goose_io::GooseFile::from_bytes(
+                    goose_lakehouse::GooseFile::from_bytes(
                         format!("memory://{alias}.goose"),
                         bytes.clone(),
                     )

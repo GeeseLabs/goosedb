@@ -63,7 +63,9 @@ fn cluster() -> (tempfile::TempDir, Vec<WorkerNode>, ExecutionConfig) {
             WorkerNode::start_with_storage(
                 "127.0.0.1:0",
                 cfg.clone(),
-                goose_io::io_storage_provider_with_spill_dir(Some(dir.path().join(id.to_string()))),
+                goose_lakehouse::io_storage_provider_with_spill_dir(Some(
+                    dir.path().join(id.to_string()),
+                )),
             )
             .unwrap()
         })

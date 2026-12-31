@@ -91,14 +91,14 @@ impl<F: Future> Future for CatchUnwindFuture<F> {
     }
 }
 
-pub(crate) struct AsyncIoFutureSlot<T> {
+pub struct AsyncIoFutureSlot<T> {
     result: Arc<Mutex<Option<std::thread::Result<T>>>>,
     signal: Arc<AsyncIoSignal>,
     abort: AbortHandle,
 }
 
 impl<T: Send + 'static> AsyncIoFutureSlot<T> {
-    pub(crate) fn spawn(fut: impl Future<Output = T> + Send + 'static) -> Self {
+    pub fn spawn(fut: impl Future<Output = T> + Send + 'static) -> Self {
         let result = Arc::new(Mutex::new(None));
         let signal = Arc::new(AsyncIoSignal::default());
         let res_bg = Arc::clone(&result);

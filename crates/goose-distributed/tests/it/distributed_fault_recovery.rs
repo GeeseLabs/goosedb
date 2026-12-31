@@ -597,7 +597,7 @@ fn sink_retry_late_cleanup_preserves_only_the_winning_manifest() {
         "127.0.0.1:0",
         cfg.clone(),
         Arc::new(ReplayReorderingProvider {
-            inner: goose_io::io_storage_provider(),
+            inner: goose_lakehouse::io_storage_provider(),
             sorted_batches: vec![],
             permuted_batches: vec![],
             replayed_off_owner: Arc::default(),
@@ -605,9 +605,12 @@ fn sink_retry_late_cleanup_preserves_only_the_winning_manifest() {
         }),
     )
     .unwrap();
-    let worker =
-        WorkerNode::start_with_storage("127.0.0.1:0", cfg.clone(), goose_io::io_storage_provider())
-            .unwrap();
+    let worker = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        cfg.clone(),
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let stop = Arc::new(AtomicBool::new(false));
@@ -649,7 +652,7 @@ fn sink_retry_late_cleanup_preserves_only_the_winning_manifest() {
         &plan,
         &cfg,
         &HashMap::new(),
-        goose_io::io_sink_runtime(),
+        goose_lakehouse::io_sink_runtime(),
     )
     .unwrap();
     release.send(()).unwrap();
@@ -748,7 +751,7 @@ fn fix_g_skew_split_recovery_restarts_cleanly_when_replayed_bytes_change() {
 
     let replayed_off_owner = Arc::new(AtomicBool::new(false));
     let provider: Arc<dyn WorkerStorageProvider> = Arc::new(ReplayReorderingProvider {
-        inner: goose_io::io_storage_provider(),
+        inner: goose_lakehouse::io_storage_provider(),
         sorted_batches: sorted_batches.clone(),
         permuted_batches,
         replayed_off_owner: Arc::clone(&replayed_off_owner),
@@ -1051,7 +1054,7 @@ impl SinkRuntime for NoCleanupSinkRuntime {
 
 #[test]
 fn fix_g_object_store_shuffle_requires_cleanup_store_before_dispatch() {
-    let storage = goose_io::io_storage_provider();
+    let storage = goose_lakehouse::io_storage_provider();
     let w_cfg = ExecutionConfig::default().with_num_drivers(1);
     let mut w1 =
         WorkerNode::start_with_storage("127.0.0.1:0", w_cfg.clone(), Arc::clone(&storage)).unwrap();
