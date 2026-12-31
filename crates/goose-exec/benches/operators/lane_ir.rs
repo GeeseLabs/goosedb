@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Checked DAG lowering, CPU tile execution and projection materialization.
-//! Compare the direct register output to the ordinary evaluator before timing.
+//! Checked DAG lowering, CPU tile execution, projection and grouped aggregation.
+//! Validate register, column and grouped results before timing.
 
 use std::collections::HashSet;
 use std::hash::DefaultHasher;
@@ -390,4 +390,213 @@ fn project<const LANES: bool>(bencher: Bencher, shape: Projection, rows: Option<
             drop(black_box(run()));
         });
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+// Each sample owns one fresh driver, so the pool peak describes one batch.
+#[divan::bench_group(sample_count = 25, sample_size = 1)]
+mod aggregate {
+    use std::collections::BTreeMap;
+
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionContext;
+    use goose_exec::HashAggMode;
+    use goose_exec::MemoryReservation;
+    use goose_exec::test_utils::operators::hash_agg::HashAggExec;
+    use goose_exec::test_utils::primitives::AggregateOutcome;
+    use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
+    use goose_ir::ScalarValue::Int64;
+    use goose_ir::ScalarValue::Null;
+    use goose_ir::count;
+    use goose_ir::sum;
+    use goose_test_kit::ResultPolicy;
+    use goose_test_kit::comparison::compare_rows;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Keys {
+        OneRepeated,
+        OneUnique,
+        TwoRepeated,
+        TwoUnique,
+    }
+
+    const KEYS: [Keys; 4] = [
+        Keys::OneRepeated,
+        Keys::OneUnique,
+        Keys::TwoRepeated,
+        Keys::TwoUnique,
+    ];
+
+    #[divan::bench(args = KEYS)]
+    fn tiles(bencher: Bencher, keys: Keys) {
+        run::<true>(bencher, keys);
+    }
+
+    #[divan::bench(args = KEYS)]
+    fn ordinary(bencher: Bencher, keys: Keys) {
+        run::<false>(bencher, keys);
+    }
+
+    fn input(keys: Keys) -> (RowVector, Vec<Vec<ScalarValue>>) {
+        let wide = matches!(keys, Keys::TwoRepeated | Keys::TwoUnique);
+        let rows = default_rows();
+        let groups = if matches!(keys, Keys::OneRepeated | Keys::TwoRepeated) {
+            8
+        } else {
+            rows
+        };
+        let width = 1 + usize::from(wide);
+        let fields = (0..width).map(|i| Field::new(format!("k{i}"), DataType::Int64, false));
+        let schema = Schema::from_fields(fields.chain([Field::nullable("v", DataType::Int64)]));
+        let mut cols = vec![Vec::new(); schema.len()];
+        let mut expected = BTreeMap::<_, (i64, i64)>::new();
+        for i in 0..rows {
+            let gid = (i % groups) as i64;
+            // Spread keys across the i64 domain. Both words contribute to group identity.
+            let mut key = vec![Int64((if wide { gid / 4 } else { gid }) << 32)];
+            if wide {
+                key.push(Int64(gid % 4));
+            }
+            for (col, value) in cols.iter_mut().zip(&key) {
+                col.push(value.clone());
+            }
+            let (n, total) = expected.entry(key).or_default();
+            // Keep one repeated group all NULL while also scattering NULLs over other groups.
+            cols[width].push(if i.is_multiple_of(8) || i.is_multiple_of(17) {
+                Null(DataType::Int64)
+            } else {
+                let v = (i * 43 % 1024) as i64 - 512;
+                *n += 1;
+                *total += v + 1;
+                Int64(v)
+            });
+        }
+        assert_eq!(expected.len(), groups);
+        let expected = expected
+            .into_iter()
+            .map(|(mut key, (n, total))| {
+                key.push(Int64(n));
+                key.push(if n == 0 {
+                    Null(DataType::Int64)
+                } else {
+                    Int64(total)
+                });
+                key
+            })
+            .collect();
+        (row_batch(&schema, &cols), expected)
+    }
+
+    fn run<const LANES: bool>(bencher: Bencher, keys: Keys) {
+        let (batch, expected) = input(keys);
+        let rows = batch.num_rows;
+        let schema = &batch.schema;
+        let width = schema.len() - 1;
+        let arg = col_ref(schema.field(width)) + lit(1i64);
+        let aggs = [count(arg.clone()), sum(arg)];
+        let output = Arc::new(Schema::from_fields(
+            schema.fields()[..width].iter().cloned().chain([
+                Field::new("n", DataType::Int64, false),
+                Field::nullable("s", DataType::Int64),
+            ]),
+        ));
+        let prepare = |pool: &Arc<MemoryPool>| {
+            Arc::new(
+                HashAggExec::new(
+                    schema.fields()[..width].iter().map(col_ref).collect(),
+                    &aggs,
+                    schema,
+                    HashAggMode::Single,
+                    output.clone(),
+                    1,
+                    OperatorMetrics::new_arc(),
+                )
+                .unwrap()
+                .with_memory_pool(Some(pool)),
+            )
+        };
+        let charge =
+            |pool: &Arc<MemoryPool>| MemoryReservation::new(Some(pool.clone()), "grouping");
+        let ingest =
+            |agg: &HashAggExec, state: &mut _, batch: RowVector, budget: &mut MemoryReservation| {
+                agg.ingest_driver_batch(state, &batch, Some(budget))
+                    .unwrap();
+                state.charge_to(budget).unwrap();
+            };
+
+        // Finalization checks complete results on a separate pool before timing.
+        let check = MemoryPool::new(64 << 20);
+        let agg = prepare(&check);
+        let batches = if LANES {
+            // A successful merge could have switched to the ordinary driver.
+            let mut sink = agg.fused_sink(schema, check.clone()).expect("lane plan");
+            sink.ingest(batch.clone(), None).unwrap();
+            assert!(matches!(
+                sink.finish().unwrap(),
+                AggregateOutcome::Primitive(..)
+            ));
+            assert_eq!(check.reserved_bytes(), 0);
+            let config = ExecutionConfig::default().with_num_drivers(1);
+            let tables = Default::default();
+            let ctx = ExecutionContext::local(&config, &tables).with_memory_pool(check.clone());
+            agg.fused_merge(vec![batch.clone()], &ctx).unwrap()
+        } else {
+            let mut state = agg.new_driver_state();
+            let mut budget = charge(&check);
+            ingest(&agg, &mut state, batch.clone(), &mut budget);
+            agg.finalize_parallel(vec![state], 1, rows).unwrap()
+        };
+        let mut actual = batches_to_rows(&batches);
+        actual.sort_unstable();
+        compare_rows(&expected, &actual, &ResultPolicy::ordered()).unwrap();
+        drop(batches);
+        assert_eq!(check.reserved_bytes(), 0);
+
+        let pool = MemoryPool::new(64 << 20);
+        let agg = prepare(&pool);
+        let bencher = bencher.counter(ItemsCount::new(rows));
+        if LANES {
+            bencher
+                .with_inputs(|| {
+                    (
+                        agg.fused_sink(schema, pool.clone()).expect("lane plan"),
+                        Some(batch.clone()),
+                    )
+                })
+                .bench_local_refs(|(sink, input)| {
+                    let _scope = EvalMemoryScope::enter(pool.clone());
+                    sink.ingest(input.take().unwrap(), None).unwrap();
+                    black_box(sink);
+                });
+        } else {
+            bencher
+                .with_inputs(|| (agg.new_driver_state(), charge(&pool), Some(batch.clone())))
+                .bench_local_refs(|(state, budget, input)| {
+                    let _scope = EvalMemoryScope::enter(pool.clone());
+                    ingest(&agg, state, input.take().unwrap(), budget);
+                    black_box(state);
+                });
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        if crate::enabled("GOOSE_BENCH_STATS") {
+            let name = if LANES { "tiles" } else { "ordinary" };
+            let (instructions, registers) = if LANES {
+                let plan = aggregate_plan(&agg, schema).unwrap();
+                (plan.program.insts.len(), plan.program.num_regs())
+            } else {
+                (0, 0)
+            };
+            let mut hash = DefaultHasher::new();
+            actual.hash(&mut hash);
+            eprintln!(
+                "lane_ir aggregate {name} {keys:?} rows={rows} groups={} instructions={instructions} registers={registers} peak_bytes={} hash={:016x}",
+                actual.len(),
+                pool.peak_bytes(),
+                hash.finish(),
+            );
+        }
+    }
 }
