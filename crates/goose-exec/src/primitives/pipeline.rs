@@ -1098,14 +1098,19 @@ impl AggregateDriver {
                 return Ok(());
             }
             DriverStateKind::Primitive(inner) if inner.mode.has_groups() => {
-                // Check the remaining arguments before a key migration can mask
-                // their SQL errors with a scratch reservation failure.
-                self.exec.prepare_ingest_values(batch, false)?;
-                if self.spill.as_ref().is_none_or(|spill| !spill.has_spilled())
-                    && let Some(key_type) = self
-                        .lanes
-                        .as_deref()
-                        .and_then(FusedAggPlan::direct_integral_key)
+                let plan = self.lanes.as_deref().expect("packed driver");
+                let direct = plan.direct_integral_key();
+                // A direct transfer needs no scratch. Ordinary ingestion evaluates
+                // keys before admission, but arguments and FILTERs only afterwards.
+                // A sibling can start spilling while the expressions run.
+                if direct.is_none()
+                    || self.spill.is_some()
+                    || plan.agg_arg_regs.iter().any(Option::is_some)
+                {
+                    self.exec.prepare_ingest_values(batch, false)?;
+                }
+                if let Some(key_type) = direct
+                    && self.spill.as_ref().is_none_or(|spill| !spill.has_spilled())
                 {
                     let mode = self.state.take_primitive().into_mode();
                     let state = mode
