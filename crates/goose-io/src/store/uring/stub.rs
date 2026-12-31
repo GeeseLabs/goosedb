@@ -24,10 +24,6 @@ use crate::uring::LocalIoMode;
 pub struct ScanStrategyCache;
 
 impl ScanStrategyCache {
-    pub fn new() -> Self {
-        Self
-    }
-
     pub fn for_host(
         _host: std::sync::Arc<goose_ir::GlobalContext>,
         _io: std::sync::Arc<crate::IoGlobalContext>,
