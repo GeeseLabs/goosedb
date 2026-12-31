@@ -295,6 +295,17 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
             + self.hashes.capacity() * size_of::<u64>()
     }
 
+    /// Retire the lookup index before consuming this table in group order.
+    /// The keys and NULL group remain valid for emission. No more probes,
+    /// growth or rollbacks are possible once the index has been dropped.
+    pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
+        let before = self.approx_memory_bytes();
+        self.slots = Vec::new();
+        self.hashes = Vec::new();
+        charge.shrink(before - self.approx_memory_bytes());
+        charge.flush_slack();
+    }
+
     /// Storage for an already rounded slot count, including the full key and hash arrays.
     pub(super) fn bytes_for_slots(slots: usize) -> usize {
         let groups = max_groups_for_slots(slots) as usize;
@@ -331,7 +342,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
             .count()
     }
 
-    /// Undo the probes of one uncommitted tile. Inserts and rehashes populate
+    /// Remove a suffix of groups without shrinking the table. Inserts and rehashes populate
     /// slots in gid order, so reverse deletion cannot break an older probe chain.
     pub(super) fn rollback_groups(&mut self, checkpoint: u32) {
         while self.num_groups > checkpoint {

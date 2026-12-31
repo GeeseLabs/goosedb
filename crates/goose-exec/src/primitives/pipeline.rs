@@ -51,7 +51,8 @@ use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
-use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::eval_tile_masked;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::MIN_TABLE_SLOTS;
@@ -333,13 +334,79 @@ pub enum PrimitiveMode {
     },
 }
 
-impl PrimitiveMode {
-    pub(crate) fn has_groups(&self) -> bool {
-        match self {
-            Self::Global { has_rows, .. } => *has_rows,
-            Self::Grouped64 { table, .. } => table.num_groups() > 0,
-            Self::Grouped128 { table, .. } => table.num_groups() > 0,
+/// Admit the unpacked keys and state vectors before materializing a chunk.
+/// Only inline keys and fixed-width partial states reach the packed path.
+/// Retained slices and codec buffers have separate staging and I/O charges.
+pub(super) struct PartialChunks {
+    schema: Arc<Schema>,
+    first: usize,
+    rows: usize,
+    _scratch: MemoryReservation,
+}
+
+impl PartialChunks {
+    pub(super) fn new(
+        plan: &FusedAggPlan,
+        source: &MemoryReservation,
+        groups: usize,
+    ) -> exn::Result<Self, ExecError> {
+        let scratch = MemoryReservation::new(source.pool().cloned(), "FusedAggPartial");
+        Self::admit(plan, scratch, groups)
+    }
+
+    fn admit(
+        plan: &FusedAggPlan,
+        mut scratch: MemoryReservation,
+        groups: usize,
+    ) -> exn::Result<Self, ExecError> {
+        let schema = plan.agg_exec.partial_state_schema();
+        let mut rows = groups.min(PARTIAL_CHUNK_GROUPS);
+        let header = size_of::<RowVector>().saturating_add(
+            schema
+                .len()
+                .saturating_mul(size_of::<goose_vector::Vector>()),
+        );
+        // A repartitioned slice can coexist with its source. Include the
+        // temporary packed words, hashes and row indices for this chunk.
+        let routing = size_of::<u128>() + size_of::<u64>() + size_of::<u32>();
+        while rows > 0 {
+            let valid = rows
+                .div_ceil(u64::BITS as usize)
+                .saturating_mul(size_of::<u64>())
+                .saturating_mul(schema.len());
+            let batch = header
+                .saturating_add(valid)
+                .saturating_add(rows.saturating_mul(schema.nominal_row_bytes()));
+            let bytes = batch
+                .saturating_mul(2)
+                .saturating_add(rows.saturating_mul(routing));
+            match scratch.try_resize(bytes) {
+                Ok(()) => break,
+                Err(err) if rows > 1 && err.code == ErrorCode::MemoryLimitExceeded => rows /= 2,
+                Err(err) => return Err(err),
+            }
         }
+        scratch.flush_slack();
+        Ok(Self {
+            schema,
+            first: 0,
+            rows: rows.max(1),
+            _scratch: scratch,
+        })
+    }
+}
+
+impl PrimitiveMode {
+    pub(super) fn num_groups(&self) -> usize {
+        match self {
+            Self::Global { has_rows, .. } => usize::from(*has_rows),
+            Self::Grouped64 { table, .. } => table.num_groups(),
+            Self::Grouped128 { table, .. } => table.num_groups(),
+        }
+    }
+
+    pub(crate) fn has_groups(&self) -> bool {
+        self.num_groups() != 0
     }
 
     fn approx_memory_bytes(&self) -> usize {
@@ -354,55 +421,97 @@ impl PrimitiveMode {
         }
     }
 
+    /// Only full migrations consume the index. A tail spill must still
+    /// roll back the emitted groups and probe the remaining ones.
+    pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
+        debug_assert_eq!(charge.bytes(), self.approx_memory_bytes());
+        match self {
+            Self::Global { .. } => charge.flush_slack(),
+            Self::Grouped64 { table, .. } => table.release_index(charge),
+            Self::Grouped128 { table, .. } => table.release_index(charge),
+        }
+    }
+
+    /// A denied growth only needs free group slots. An arbiter request
+    /// still evicts the entire table to release its reservation.
+    #[cold]
+    fn spill_tail(
+        &mut self,
+        plan: &FusedAggPlan,
+        source: &MemoryReservation,
+        spill: &AggSpillCoordinator,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<bool, ExecError> {
+        let keep = self.num_groups().saturating_sub(PARTIAL_CHUNK_GROUPS);
+        if keep == 0 {
+            return Ok(false);
+        }
+        let mut chunks = match PartialChunks::new(plan, source, PARTIAL_CHUNK_GROUPS) {
+            Ok(chunks) => chunks,
+            // Full eviction can reclaim the register file for scratch.
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        chunks.first = keep;
+        let mut hashes = Vec::new();
+        self.for_each_partial_chunk(plan, &chunks, check, |chunk| {
+            spill.spill_partial_batch(chunk, &mut hashes, None)?;
+            check()
+        })?;
+        let accs = match self {
+            Self::Global { .. } => unreachable!(),
+            Self::Grouped64 { table, accs } => {
+                table.rollback_groups(keep as u32);
+                accs
+            }
+            Self::Grouped128 { table, accs } => {
+                table.rollback_groups(keep as u32);
+                accs
+            }
+        };
+        accs.resize_groups(keep);
+        Ok(true)
+    }
+
     /// Streams accumulated state as bounded partial-state `RowVector` chunks (at most
     /// [`PARTIAL_CHUNK_GROUPS`] groups per chunk) into `on_chunk`, avoiding whole-table
     /// peak allocations during fallback or spill migration.
-    pub(crate) fn for_each_partial_chunk(
+    pub(super) fn for_each_partial_chunk(
         &self,
         plan: &FusedAggPlan,
+        chunks: &PartialChunks,
         check: CheckCancelled<'_>,
         mut on_chunk: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let partial_schema = plan.agg_exec.partial_state_schema();
         match self {
             Self::Global { accs, has_rows } => {
                 if !*has_rows {
                     return Ok(());
                 }
                 check()?;
-                let mut cols = Vec::with_capacity(partial_schema.len());
+                let mut cols = Vec::with_capacity(chunks.schema.len());
                 for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
                     cols.extend(col.emit_slice(0, 1, spec, HashAggMode::Partial)?);
                 }
-                let batch = RowVector::new_with_rows(partial_schema, cols, 1)
+                let batch = RowVector::new_with_rows(chunks.schema.clone(), cols, 1)
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
             }
-            Self::Grouped64 { table, accs } => emit_grouped_partial_chunks(
-                table,
-                accs,
-                plan,
-                &partial_schema,
-                check,
-                &mut on_chunk,
-            ),
-            Self::Grouped128 { table, accs } => emit_grouped_partial_chunks(
-                table,
-                accs,
-                plan,
-                &partial_schema,
-                check,
-                &mut on_chunk,
-            ),
+            Self::Grouped64 { table, accs } => {
+                emit_grouped_partial_chunks(table, accs, plan, chunks, check, &mut on_chunk)
+            }
+            Self::Grouped128 { table, accs } => {
+                emit_grouped_partial_chunks(table, accs, plan, chunks, check, &mut on_chunk)
+            }
         }
     }
 }
 
-pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
+pub(super) fn emit_grouped_partial_chunks<K: PackedKey>(
     table: &OpenAddrTable<K>,
     accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
-    partial_schema: &Arc<Schema>,
+    chunks: &PartialChunks,
     check: CheckCancelled<'_>,
     on_chunk: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
@@ -411,11 +520,11 @@ pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
         return Ok(());
     }
     let layout = plan.key_layout.as_ref().expect("grouped layout");
-    let mut start = 0usize;
+    let mut start = chunks.first;
     while start < ng {
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
-        let len = (ng - start).min(PARTIAL_CHUNK_GROUPS);
+        let len = (ng - start).min(chunks.rows);
         let slice_null = table
             .null_group
             .filter(|&g| (start..start + len).contains(&(g as usize)))
@@ -424,7 +533,7 @@ pub(crate) fn emit_grouped_partial_chunks<K: PackedKey>(
         for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
             cols.extend(col.emit_slice(start, len, spec, HashAggMode::Partial)?);
         }
-        let batch = RowVector::new_with_rows(Arc::clone(partial_schema), cols, len)
+        let batch = RowVector::new_with_rows(Arc::clone(&chunks.schema), cols, len)
             .map_err(ExecError::from_vector)?;
         on_chunk(batch)?;
         start += len;
@@ -439,6 +548,41 @@ pub(crate) struct PrimitiveDriverInner {
 }
 
 impl PrimitiveDriverInner {
+    /// Only initial construction can ask other drivers for memory. A registered
+    /// driver already holds its own lock when resuming after an eviction.
+    fn admit(
+        plan: &FusedAggPlan,
+        reservation: &mut MemoryReservation,
+        initial_check: Option<CheckCancelled<'_>>,
+    ) -> exn::Result<Self, ExecError> {
+        let pool = reservation.pool().cloned();
+        let state_bytes = match &plan.key_layout {
+            None => plan.est_acc_bytes_per_group,
+            Some(layout) => {
+                let table_bytes = match layout.width() {
+                    PackedKeyWidth::U64 => OpenAddrTable64::bytes_for_slots(MIN_TABLE_SLOTS),
+                    PackedKeyWidth::W128 => OpenAddrTable128::bytes_for_slots(MIN_TABLE_SLOTS),
+                };
+                plan.grouped_bytes(table_bytes, MIN_TABLE_SLOTS)
+            }
+        };
+        let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
+        let initial = state_bytes.saturating_add(register_bytes);
+        if let (Some(pool), Some(check)) = (&pool, initial_check) {
+            pool.spill_arbiter
+                .retry(|| reservation.try_resize(initial), check)?;
+        } else {
+            reservation.try_resize(initial)?;
+        }
+        // Admit the whole driver atomically. Table growth and shrinkage must
+        // leave the fixed register charge untouched throughout ingestion.
+        let mut register_charge = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
+        register_charge.take_charge(reservation, register_bytes)?;
+        let inner = Self::new(plan, register_charge);
+        debug_assert_eq!(state_bytes, inner.mode.approx_memory_bytes());
+        Ok(inner)
+    }
+
     fn new(plan: &FusedAggPlan, register_charge: MemoryReservation) -> Self {
         let mode = match &plan.key_layout {
             None => {
@@ -485,7 +629,78 @@ impl PrimitiveDriverInner {
 
 pub(crate) enum DriverStateKind {
     Primitive(PrimitiveDriverInner),
+    /// The coordinator owns every committed group. No live table or registers remain.
+    Evicted,
     Fallback(Box<AggregateDriver>),
+    Failed(ExecError),
+}
+
+impl DriverStateKind {
+    fn active(
+        &mut self,
+        plan: &FusedAggPlan,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<&mut PrimitiveDriverInner, ExecError> {
+        if matches!(self, Self::Evicted) {
+            *self = match PrimitiveDriverInner::admit(plan, charge, None) {
+                Ok(inner) => Self::Primitive(inner),
+                Err(error) => {
+                    *self = Self::Failed((*error).clone());
+                    return Err(error);
+                }
+            };
+        }
+        let Self::Primitive(inner) = self else {
+            unreachable!()
+        };
+        Ok(inner)
+    }
+
+    /// Serialize from the packed table while its charge is still live. A write
+    /// can fail after publishing frames, so a failed eviction cannot be retried.
+    #[cold]
+    fn evict(
+        &mut self,
+        plan: &FusedAggPlan,
+        charge: &mut MemoryReservation,
+        spill: &AggSpillCoordinator,
+        check: CheckCancelled<'_>,
+        mut work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
+        let Self::Primitive(inner) = std::mem::replace(self, Self::Evicted) else {
+            unreachable!()
+        };
+        let PrimitiveDriverInner {
+            mut mode,
+            regs,
+            register_charge,
+        } = inner;
+        drop(regs);
+        debug_assert!(mode.has_groups());
+        mode.release_index(charge);
+        // Reuse the register charge before competing with other drivers for
+        // scratch. A cancelled or failed write may have published a prefix.
+        let result = (|| {
+            let chunks = PartialChunks::admit(plan, register_charge, mode.num_groups())?;
+            let mut hashes = Vec::new();
+            let local = work.is_none();
+            mode.for_each_partial_chunk(plan, &chunks, check, |chunk| {
+                spill.spill_partial_batch(chunk, &mut hashes, work.as_deref_mut())?;
+                if local {
+                    check()?;
+                }
+                Ok(())
+            })?;
+            spill.flush_staged_with(work)?;
+            if local { check() } else { Ok(()) }
+        })();
+        drop(mode);
+        charge.clear();
+        if let Err(err) = &result {
+            *self = Self::Failed((**err).clone());
+        }
+        result
+    }
 }
 
 pub struct FusedAggDriver {
@@ -504,30 +719,8 @@ impl FusedAggDriver {
         check: CheckCancelled<'_>,
     ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
-        let state_bytes = match &plan.key_layout {
-            None => plan.est_acc_bytes_per_group,
-            Some(layout) => {
-                let table_bytes = match layout.width() {
-                    PackedKeyWidth::U64 => OpenAddrTable64::bytes_for_slots(MIN_TABLE_SLOTS),
-                    PackedKeyWidth::W128 => OpenAddrTable128::bytes_for_slots(MIN_TABLE_SLOTS),
-                };
-                plan.grouped_bytes(table_bytes, MIN_TABLE_SLOTS)
-            }
-        };
-        let register_bytes = TileRegisterFile::bytes_for_program(&plan.program);
-        let initial = state_bytes.saturating_add(register_bytes);
-        if let Some(pool) = spill.as_ref().and(pool.as_ref()) {
-            pool.spill_arbiter
-                .retry(|| reservation.try_resize(initial), check)?;
-        } else {
-            reservation.try_resize(initial)?;
-        }
-        // Admit the whole driver atomically. Table growth and shrinkage must
-        // leave the fixed register charge untouched throughout ingestion.
-        let mut register_charge = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
-        register_charge.take_charge(&mut reservation, register_bytes)?;
-        let inner = PrimitiveDriverInner::new(&plan, register_charge);
-        debug_assert_eq!(state_bytes, inner.mode.approx_memory_bytes());
+        let inner =
+            PrimitiveDriverInner::admit(&plan, &mut reservation, spill.as_ref().map(|_| check))?;
         Ok(Self {
             plan,
             state: DriverStateKind::Primitive(inner),
@@ -538,10 +731,11 @@ impl FusedAggDriver {
     }
 
     pub(crate) fn check_poison(&self) -> exn::Result<(), ExecError> {
-        if let DriverStateKind::Fallback(driver) = &self.state {
-            return driver.check_poison();
+        match &self.state {
+            DriverStateKind::Failed(err) => Err(exn::Exn::new(err.clone())),
+            DriverStateKind::Fallback(ordinary) => ordinary.check_poison(),
+            DriverStateKind::Primitive(_) | DriverStateKind::Evicted => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn ingest(
@@ -570,9 +764,7 @@ impl FusedAggDriver {
             return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
         };
 
-        let DriverStateKind::Primitive(inner) = &mut self.state else {
-            unreachable!()
-        };
+        let mut inner = self.state.active(&self.plan, &mut self.reservation)?;
 
         let cols = view.cols_slice();
         let sel = view.sel_slice();
@@ -588,17 +780,28 @@ impl FusedAggDriver {
         let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
         let mut base = 0usize;
 
+        let mut tile_capacity = TILE_LANES;
         while base < total {
-            let tile_len = (total - base).min(TILE_LANES);
-            // SAFETY: `view` stays alive across the loop and covers `0..total`.
+            // Dense bitmap loads require a word-aligned base, even when a
+            // denied probe splits one tile across several smaller tables.
+            let offset = base % TILE_LANES;
+            let base_idx = base - offset;
+            let tile_len = (total - base_idx).min(TILE_LANES);
+            let advance = (tile_len - offset).min(tile_capacity);
+            let active_mask = tile_mask_for_len(advance) << offset;
+            let slice = TileSlice {
+                sel,
+                base_idx,
+                tile_len,
+                active_mask,
+            };
+            // SAFETY: the aligned window stays inside the live batch view.
             let outcome = unsafe {
-                eval_tile(
+                eval_tile_masked(
                     &self.plan.program,
                     cols,
                     &mut empty_outs,
-                    sel,
-                    base,
-                    tile_len,
+                    slice,
                     &mut inner.regs,
                 )
             };
@@ -655,16 +858,51 @@ impl FusedAggDriver {
                     }
                 };
                 if let Err(err) = result {
-                    if err.code == ErrorCode::MemoryLimitExceeded && self.spill.is_some() {
-                        break;
+                    let Some(spill) = self
+                        .spill
+                        .as_ref()
+                        .filter(|_| err.code == ErrorCode::MemoryLimitExceeded)
+                    else {
+                        return Err(err);
+                    };
+                    // A denied probe rolls back the entire tile. Only committed
+                    // groups can be written. Neither the cursor nor counts advance.
+                    if inner.mode.has_groups() {
+                        self.reservation.flush_slack();
+                        match inner
+                            .mode
+                            .spill_tail(&self.plan, &self.reservation, spill, check)
+                        {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                self.state.evict(
+                                    &self.plan,
+                                    &mut self.reservation,
+                                    spill,
+                                    check,
+                                    None,
+                                )?;
+                                inner = self.state.active(&self.plan, &mut self.reservation)?;
+                            }
+                            Err(err) => {
+                                // A prefix of the frame may already be on disk.
+                                self.state = DriverStateKind::Failed((*err).clone());
+                                self.reservation.clear();
+                                return Err(err);
+                            }
+                        }
+                    } else if advance > 1 {
+                        // A minimum table can be smaller than one high-NDV tile.
+                        tile_capacity = advance / 2;
+                    } else {
+                        return Err(err);
                     }
-                    return Err(err);
+                    continue;
                 }
-                // Growth can fail before the tile is ingested. Replay owns that entire tile.
                 surviving_rows += active.count_ones() as u64;
             }
-            counts.record(&inner.regs, tile_mask_for_len(tile_len));
-            base += tile_len;
+            counts.record(&inner.regs, active_mask);
+            base += advance;
         }
 
         // Attribute fused filter/project step metrics and post-filter aggregate input rows.
@@ -800,7 +1038,7 @@ impl FusedAggDriver {
         if matches!(&self.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups()) {
             self.plan.agg_exec.prepare_ingest_values(&batch, false)?;
         }
-        self.transition_to_fallback(check, None)?;
+        self.transition_to_fallback(check)?;
         let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
@@ -808,13 +1046,22 @@ impl FusedAggDriver {
         Ok(self.plan.tail_steps.len() + 1)
     }
 
-    /// Keep the fused driver's spill registration across the transition.
-    /// Forced spills and refused partial batches go straight to the coordinator.
-    pub(crate) fn transition_to_fallback(
+    pub(crate) fn evict(
         &mut self,
         check: CheckCancelled<'_>,
-        mut spill_work: Option<&mut SpillWork>,
+        work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
+        self.state.evict(
+            &self.plan,
+            &mut self.reservation,
+            self.spill.as_deref().expect("registered spill coordinator"),
+            check,
+            work,
+        )
+    }
+
+    /// Only a change of input representation needs the ordinary evaluator.
+    fn transition_to_fallback(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {
         self.check_poison()?;
         if matches!(self.state, DriverStateKind::Fallback(_)) {
             return Ok(());
@@ -830,20 +1077,20 @@ impl FusedAggDriver {
         let DriverStateKind::Primitive(inner) = prev else {
             return Ok(());
         };
-        let mode = inner.into_mode();
-        debug_assert_eq!(self.reservation.bytes(), mode.approx_memory_bytes());
-        self.reservation.flush_slack();
+        let mut mode = inner.into_mode();
+        mode.release_index(&mut self.reservation);
         let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
         let spill = self.spill.as_ref();
-        let mut direct_spill = spill_work.is_some() && spill.is_some();
-        let mut hash_buf = Vec::new();
+        let mut direct_spill = false;
         let migrate_res = (|| -> exn::Result<(), ExecError> {
-            mode.for_each_partial_chunk(&self.plan, check, |chunk| {
+            let chunks = PartialChunks::new(&self.plan, &self.reservation, mode.num_groups())?;
+            let mut hash_buf = Vec::new();
+            mode.for_each_partial_chunk(&self.plan, &chunks, check, |chunk| {
                 if direct_spill {
                     let sp = spill.expect("direct_spill requires spill coordinator");
-                    return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
+                    return sp.spill_partial_batch(chunk, &mut hash_buf, None);
                 }
                 match ordinary.ingest_partial(&chunk) {
                     Ok(()) => Ok(()),
@@ -851,13 +1098,13 @@ impl FusedAggDriver {
                         let sp = spill.unwrap();
                         ordinary.flush_memory()?;
                         direct_spill = true;
-                        sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
+                        sp.spill_partial_batch(chunk, &mut hash_buf, None)
                     }
                     Err(err) => Err(err),
                 }
             })?;
             if direct_spill && let Some(sp) = spill {
-                sp.flush_staged_with(spill_work)?;
+                sp.flush_staged()?;
             }
             Ok(())
         })();
@@ -876,6 +1123,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
     fn reclaimable_bytes(&self) -> usize {
         let driver = self.lock();
         match &driver.state {
+            DriverStateKind::Evicted | DriverStateKind::Failed(_) => 0,
             DriverStateKind::Primitive(inner) => inner.reclaimable_bytes(&driver.reservation),
             DriverStateKind::Fallback(ordinary) => ordinary.reclaimable_bytes(),
         }
@@ -891,9 +1139,11 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
                 if freed == 0 {
                     return Ok(0);
                 }
-                driver.transition_to_fallback(work.cancellation(), Some(work))?;
+                driver.evict(work.cancellation(), Some(work))?;
                 Ok(freed)
             }
+            DriverStateKind::Evicted => Ok(0),
+            DriverStateKind::Failed(_) => unreachable!(),
             DriverStateKind::Fallback(ordinary) => ordinary.spill(work),
         }
     }

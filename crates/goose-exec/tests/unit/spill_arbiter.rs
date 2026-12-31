@@ -191,8 +191,10 @@ fn writer_growth_does_not_prevent_retrying_a_frame_or_other_victims() {
 #[test]
 fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
 
     use goose_exec::MemoryPool;
+    use goose_exec::memory_pool::MemoryReservation;
     use goose_exec::metrics::OperatorMetrics;
     use goose_exec::test_utils::ext::MemoryPoolTestExt;
     use goose_exec::test_utils::operators::hash_agg::HashAggExec;
@@ -209,27 +211,52 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
     use goose_vector::SpillFileWriter;
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
+    use parking_lot::Mutex;
+
+    // Enough groups for the slot array alone to exceed a partial chunk's scratch.
+    const GROUPS: usize = 8192;
 
     #[derive(Clone)]
-    struct FailingSpill {
-        pool: Arc<MemoryPool>,
-        table_bytes: usize,
+    enum Fault {
+        DiskFull {
+            pool: Arc<MemoryPool>,
+            table_bytes: usize,
+        },
+        CancelAtPoll(usize),
+        CancelOnWrite(Arc<AtomicBool>),
+        DenyResume(Arc<Mutex<MemoryReservation>>),
     }
-    impl SpillFileWriter for FailingSpill {
+
+    impl SpillFileWriter for Fault {
         fn retained_bytes(&self) -> usize {
-            0
+            match self {
+                Self::DenyResume(held) => held.lock().bytes(),
+                _ => 0,
+            }
         }
-        fn write_batch(&mut self, _batch: &RowVector) -> exn::Result<u64, IoError> {
-            // Direct eviction writes without staging. Only the source table is live.
-            assert_eq!(self.pool.reserved_bytes(), self.table_bytes);
-            exn::bail!(IoError::internal("disk full during fused agg eviction"))
+        fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            match self {
+                Self::DiskFull { pool, table_bytes } => {
+                    // At this power of two the key and hash arrays are equal in
+                    // size, and two u32 slots per group match each u64 count.
+                    // Half the table stays charged alongside the emitted slice.
+                    let live = pool.reserved_bytes();
+                    assert!(live >= *table_bytes / 2 + batch.approx_memory_bytes());
+                    assert!(live + GROUPS * size_of::<u64>() < *table_bytes);
+                    exn::bail!(IoError::internal("disk full during fused agg eviction"))
+                }
+                Self::CancelOnWrite(cancelled) => cancelled.store(true, Ordering::SeqCst),
+                Self::DenyResume(held) => held.lock().try_resize(1).unwrap(),
+                Self::CancelAtPoll(_) => unreachable!("uses the disk runtime"),
+            }
+            Ok(1)
         }
         fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
-            exn::bail!(IoError::internal("disk full during fused agg eviction"))
+            panic!("a failed eviction must not publish a reader")
         }
     }
 
-    impl SpillRuntime for FailingSpill {
+    impl SpillRuntime for Fault {
         fn create_spill_file(&self, _tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
             Ok(Box::new(self.clone()))
         }
@@ -270,19 +297,40 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
     let pool = MemoryPool::new(8 * 1024 * 1024);
     // Measure the same table after normal ingestion releases its register file.
     let mut probe = agg.fused_sink(&schema, Arc::clone(&pool)).unwrap();
-    probe.ingest(make_batch(0, 128), None).unwrap();
+    let minimum = pool.reserved_bytes();
+    probe.ingest(make_batch(0, GROUPS), None).unwrap();
     let outcome = probe.finish().unwrap();
     let table_bytes = pool.reserved_bytes();
     assert!(table_bytes > 0);
     drop(outcome);
     assert_eq!(pool.reserved_bytes(), 0);
-    // Direct eviction fails its first write. A normal flush can be cancelled
-    // before any chunk or after transferring one or two chunks of 512 groups.
-    for cancel_at in [None, Some(0), Some(1), Some(2)] {
-        let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpill {
-            pool: Arc::clone(&pool),
+    let tight = MemoryPool::new(minimum);
+    for fault in [
+        Fault::DiskFull {
+            pool: pool.clone(),
             table_bytes,
-        });
+        },
+        Fault::CancelAtPoll(0),
+        Fault::CancelAtPoll(1),
+        Fault::CancelAtPoll(2),
+        Fault::CancelOnWrite(Arc::new(AtomicBool::new(false))),
+        Fault::DenyResume(Arc::new(Mutex::new(MemoryReservation::new(
+            Some(tight.clone()),
+            "writer",
+        )))),
+    ] {
+        let pool = if matches!(fault, Fault::DenyResume(_)) {
+            tight.clone()
+        } else {
+            pool.clone()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let runtime: Arc<dyn SpillRuntime> = if matches!(fault, Fault::CancelAtPoll(_)) {
+            Arc::new(goose_io::DiskSpillRuntime::new(dir.path()))
+        } else {
+            Arc::new(fault.clone())
+        };
+        let agg = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
         let spill = Arc::new(AggSpillCoordinator::new(
             Arc::clone(&agg),
             runtime,
@@ -293,36 +341,65 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
         let mut sink = agg
             .fused_sink_with_spill(&schema, Some(spill), Arc::clone(&pool))
             .expect("fusible grouped count");
-        let groups = if cancel_at.is_some() { 1025 } else { 128 };
-        sink.ingest(make_batch(0, groups), None).unwrap();
         let evict = || {
             pool.spill_arbiter_ref()
                 .retry(denied, || Ok(()))
                 .unwrap_err()
         };
-        let error = if let Some(n) = cancel_at {
-            let polls = Cell::new(0);
-            let err = sink
-                .flush_memory(&|| {
-                    let i = polls.get();
-                    polls.set(i + 1);
-                    if i == n {
-                        return Err(exn::Exn::new(ExecError::cancelled("cancel migration")));
-                    }
-                    Ok(())
-                })
-                .unwrap_err();
-            assert_eq!(err.code, ErrorCode::Cancelled);
-            assert_eq!(polls.get(), n + 1);
-            err
-        } else {
-            let err = evict();
-            assert!(
-                err.to_string()
-                    .contains("disk full during fused agg eviction"),
-                "{err}"
-            );
-            err
+        let error = match fault {
+            Fault::DiskFull { .. } => {
+                sink.ingest(make_batch(0, GROUPS), None).unwrap();
+                let err = evict();
+                assert!(
+                    err.to_string()
+                        .contains("disk full during fused agg eviction"),
+                    "{err}"
+                );
+                err
+            }
+            Fault::CancelAtPoll(n) => {
+                sink.ingest(make_batch(0, 1025), None).unwrap();
+                let polls = Cell::new(0);
+                let err = sink
+                    .flush_memory(&|| {
+                        let i = polls.get();
+                        polls.set(i + 1);
+                        if i == n {
+                            return Err(exn::Exn::new(ExecError::cancelled("cancel migration")));
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Cancelled);
+                assert_eq!(polls.get(), n + 1);
+                err
+            }
+            Fault::CancelOnWrite(cancelled) => {
+                // One row is staged until the final flush. No next chunk can poll.
+                sink.ingest(make_batch(0, 1), None).unwrap();
+                let err = sink
+                    .flush_memory(&|| {
+                        if cancelled.load(Ordering::SeqCst) {
+                            exn::bail!(ExecError::cancelled("cancel during last write"));
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Cancelled);
+                assert_eq!(err.message, "cancel during last write");
+                err
+            }
+            Fault::DenyResume(held) => {
+                // A tile of distinct keys cannot fit in the minimum table.
+                // One byte retained by the writer prevents re-admission.
+                let err = sink.ingest(make_batch(0, 64), None).unwrap_err();
+                assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+                assert!(err.message.contains("FusedPrimitivesAgg"), "{err}");
+                assert_eq!(pool.reserved_bytes(), 1);
+                held.lock().clear();
+                assert_eq!(pool.reserved_bytes(), 0);
+                err
+            }
         };
 
         // Neither the arbiter nor the driver may resume a partially transferred table.

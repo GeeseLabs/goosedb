@@ -1160,7 +1160,7 @@ impl PrimitiveAccTable {
 
     #[inline]
     pub fn resize_groups(&mut self, new_groups: usize) {
-        if new_groups > self.num_groups {
+        if new_groups != self.num_groups {
             for col in &mut self.cols {
                 col.resize_groups(new_groups);
             }
