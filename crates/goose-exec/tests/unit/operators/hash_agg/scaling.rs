@@ -2455,10 +2455,11 @@ fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_sto
         let output = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, true),
             Field::new("s", DataType::Int64, true),
+            Field::new("cd", DataType::Int64, false),
         ]));
         let agg = HashAggExec::new(
             vec![col("k")],
-            &[goose_ir::sum(col("v"))],
+            &[goose_ir::sum(col("v")), goose_ir::count_distinct(col("v"))],
             &schema,
             HashAggMode::Single,
             output,
@@ -2493,18 +2494,22 @@ fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_sto
         s3.repartition_to(64);
 
         let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
-        let groups: usize = out.iter().map(|b| b.num_rows).sum();
-        let expected_groups = (0..n).filter(|i| i % 25 != 0).count() + 1;
-        assert_eq!(groups, expected_groups);
-        let sum: i64 = out
-            .iter()
-            .flat_map(|b| (0..b.num_rows).map(move |r| b.column(1).get_scalar(r)))
-            .map(|s| match s {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected i64 sum {other:?}"),
-            })
-            .sum();
-        assert_eq!(sum, expected_sum);
+        // Four drivers repeat the same values. The sum sees each copy, while
+        // the bulk DISTINCT transfer must deduplicate within the mapped group.
+        let mut expected = HashMap::<_, (i64, i64)>::new();
+        for (key, value) in ks.into_iter().zip(1..=n) {
+            let (sum, distinct) = expected.entry(key).or_default();
+            *sum += 4 * value;
+            *distinct += 1;
+        }
+        for b in out {
+            for r in 0..b.num_rows {
+                let (sum, distinct) = expected.remove(&b.column(0).get_scalar(r)).unwrap();
+                assert_eq!(b.column(1).get_scalar(r), ScalarValue::Int64(sum));
+                assert_eq!(b.column(2).get_scalar(r), ScalarValue::Int64(distinct));
+            }
+        }
+        assert!(expected.is_empty());
     }
 
     // 2. Utf8 key store

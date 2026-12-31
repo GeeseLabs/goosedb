@@ -67,6 +67,7 @@ use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+use crate::primitives::open_addr::LoadFactor::SevenTenths;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
 pub const MAX_ADOPTED_INPUT_SLAB_BYTES: usize = 16 * 1024 * 1024;
@@ -234,7 +235,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub(crate) fn slot_target(&self, additional: usize) -> usize {
-        ((self.indexed_groups() + additional) * 10 / 7 + 1).next_power_of_two()
+        SevenTenths.slots_for(self.indexed_groups().saturating_add(additional))
     }
 
     pub(crate) fn admit_groups(
@@ -370,7 +371,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         if extra == 0 {
             return;
         }
-        let target = ((self.num_groups + extra) * 10 / 7 + 1).next_power_of_two();
+        let target = SevenTenths.slots_for(self.num_groups.saturating_add(extra));
         if target > self.slots.len() {
             if self.num_groups == 0 {
                 self.slots = vec![u32::MAX; target];
@@ -454,21 +455,55 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
-    pub fn split_into_partitions_nonempty(mut self, num_partitions: usize) -> Vec<(usize, Self)> {
+    #[inline]
+    fn partition_hash(&self, gid: usize) -> u64 {
+        // A dedicated NULL group always travels to partition zero.
+        if self.keys.null_group() == Some(gid as u32) {
+            0
+        } else {
+            self.keys.hash_at(&self.hashes, gid)
+        }
+    }
+
+    /// Reuse the target key stores and group mapping for all fanouts. Only flat
+    /// DISTINCT columns need a retained map for their bulk transfer.
+    fn split_groups(mut self, parts: &mut [Self], target: impl Fn(u64) -> usize) {
+        let ctxs = self.keys.prepare_split_targets(parts, self.num_groups);
+        let insert = |parts: &mut [Self], gid| {
+            let hash = self.partition_hash(gid);
+            let part = target(hash);
+            let mapped = parts[part].find_or_insert_stored(&self.keys, gid, hash, &ctxs[part]);
+            (part, mapped)
+        };
+        if self.accs.has_flat_distinct() {
+            let mut part_map = Vec::with_capacity(self.num_groups);
+            for gid in 0..self.num_groups {
+                let (part, mapped) = insert(parts, gid);
+                part_map.push((part as u32, mapped));
+                parts[part]
+                    .accs
+                    .merge_non_distinct_group_from(mapped as usize, &self.accs, gid);
+            }
+            self.accs.split_flat_distinct_bulk(parts, &part_map);
+        } else {
+            for gid in 0..self.num_groups {
+                let (part, mapped) = insert(parts, gid);
+                parts[part]
+                    .accs
+                    .merge_group_from(mapped as usize, &self.accs, gid);
+            }
+        }
+    }
+
+    pub fn split_into_partitions_nonempty(self, num_partitions: usize) -> Vec<(usize, Self)> {
         if self.num_groups == 0 {
             return Vec::new();
         }
-        let p_mask = num_partitions - 1;
+        let mask = num_partitions - 1;
+        let bucket = |hash: u64| ((hash >> 48) as usize) & mask;
         let mut counts = vec![0usize; num_partitions];
-        let null_group = self.keys.null_group();
-        for o_gid in 0..self.num_groups {
-            let p = if null_group == Some(o_gid as u32) {
-                0
-            } else {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                ((h >> 48) as usize) & p_mask
-            };
-            counts[p] += 1;
+        for gid in 0..self.num_groups {
+            counts[bucket(self.partition_hash(gid))] += 1;
         }
         let cfg = self.keys.config();
         let mut bucket_to_dense = vec![u32::MAX; num_partitions];
@@ -478,90 +513,31 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             if count == 0 {
                 continue;
             }
-            let init_cap = (count * 10 / 7 + 1).next_power_of_two().max(16);
             bucket_to_dense[p] = parts.len() as u32;
             buckets.push(p);
             parts.push(Self::with_config(
                 &cfg,
                 Arc::clone(&self.accs.specs),
-                init_cap,
+                SevenTenths.slots_for(count),
             ));
         }
-        let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        if self.accs.has_flat_distinct() {
-            let mut part_map = Vec::with_capacity(self.num_groups);
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let p = if null_group == Some(o_gid as u32) {
-                    0
-                } else {
-                    ((h >> 48) as usize) & p_mask
-                };
-                let d = bucket_to_dense[p] as usize;
-                let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
-                part_map.push((d as u32, t_gid));
-                parts[d]
-                    .accs
-                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
-        } else {
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let p = if null_group == Some(o_gid as u32) {
-                    0
-                } else {
-                    ((h >> 48) as usize) & p_mask
-                };
-                let d = bucket_to_dense[p] as usize;
-                let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
-                parts[d]
-                    .accs
-                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-        }
+        self.split_groups(&mut parts, |hash| bucket_to_dense[bucket(hash)] as usize);
         buckets.into_iter().zip(parts).collect()
     }
 
-    pub fn split_into_partitions(mut self, num_partitions: usize) -> Vec<Self> {
-        let p_mask = num_partitions - 1;
+    pub fn split_into_partitions(self, num_partitions: usize) -> Vec<Self> {
+        self.split_uniform(num_partitions, 0)
+    }
+
+    fn split_uniform(self, count: usize, shift: u32) -> Vec<Self> {
         let cfg = self.keys.config();
-        let per_part = (self.num_groups / num_partitions).max(16);
-        let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
-        let mut parts: Vec<Self> = (0..num_partitions)
+        let per_part = (self.num_groups / count).max(16);
+        let init_cap = SevenTenths.slots_for(per_part);
+        let mut parts: Vec<Self> = (0..count)
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();
-        let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        if self.accs.has_flat_distinct() {
-            let mut part_map = Vec::with_capacity(self.num_groups);
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let p = if self.keys.null_group() == Some(o_gid as u32) {
-                    0
-                } else {
-                    ((h >> 48) as usize) & p_mask
-                };
-                let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
-                part_map.push((p as u32, t_gid));
-                parts[p]
-                    .accs
-                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
-        } else {
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let p = if self.keys.null_group() == Some(o_gid as u32) {
-                    0
-                } else {
-                    ((h >> 48) as usize) & p_mask
-                };
-                let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
-                parts[p]
-                    .accs
-                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-        }
+        let mask = count - 1;
+        self.split_groups(&mut parts, |hash| (((hash >> 48) as usize) >> shift) & mask);
         parts
     }
 
@@ -572,59 +548,20 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     /// old_partitions`, which is bit-identical to `((h >> 48) as usize) & (new_partitions -
     /// 1)`.
     pub(crate) fn split_into_sub_partitions(
-        mut self,
+        self,
         old_partitions: usize,
         new_partitions: usize,
     ) -> Vec<Self> {
         debug_assert!(old_partitions.is_power_of_two());
         debug_assert!(new_partitions.is_power_of_two() && new_partitions > old_partitions);
         let factor = new_partitions / old_partitions;
-        let shift = old_partitions.trailing_zeros();
-        let sub_mask = factor - 1;
-        let cfg = self.keys.config();
         if self.num_groups == 0 {
+            let cfg = self.keys.config();
             return (0..factor)
                 .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), 16))
                 .collect();
         }
-        let per_part = (self.num_groups / factor).max(16);
-        let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
-        let mut parts: Vec<Self> = (0..factor)
-            .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
-            .collect();
-        let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        let null_group = self.keys.null_group();
-        if self.accs.has_flat_distinct() {
-            let mut part_map = Vec::with_capacity(self.num_groups);
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let sub = if null_group == Some(o_gid as u32) {
-                    0
-                } else {
-                    (((h >> 48) as usize) >> shift) & sub_mask
-                };
-                let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
-                part_map.push((sub as u32, t_gid));
-                parts[sub]
-                    .accs
-                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
-        } else {
-            for o_gid in 0..self.num_groups {
-                let h = self.keys.hash_at(&self.hashes, o_gid);
-                let sub = if null_group == Some(o_gid as u32) {
-                    0
-                } else {
-                    (((h >> 48) as usize) >> shift) & sub_mask
-                };
-                let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
-                parts[sub]
-                    .accs
-                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
-            }
-        }
-        parts
+        self.split_uniform(factor, old_partitions.trailing_zeros())
     }
 
     pub(crate) fn emit_batches_with(
