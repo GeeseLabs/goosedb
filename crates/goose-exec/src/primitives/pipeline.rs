@@ -227,7 +227,7 @@ impl FusedAggPlan {
             } else {
                 None
             };
-            if spec.filter_expr.is_some() {
+            if let Some(filter) = &spec.filter_expr {
                 let predicate = *arguments.next()?;
                 let reg = match filtered.entry((arg, predicate)) {
                     Entry::Occupied(entry) => *entry.get(),
@@ -235,6 +235,7 @@ impl FusedAggPlan {
                         &mut region,
                         arg,
                         predicate,
+                        filter,
                     )?),
                 };
                 agg_arg_regs.push(Some(reg));

@@ -946,6 +946,74 @@ fn filtered_input(schema: &Schema, active: usize, stride: usize, replay: bool) -
 }
 
 #[test]
+fn aggregate_filter_distinguishes_narrowed_masks_from_scalar_truth() {
+    use goose_ir::ErrorCode::DivisionByZero;
+    use goose_ir::lit;
+
+    let schema = Schema::from_fields([
+        Field::new("g", DataType::Boolean, false),
+        Field::nullable("p", DataType::Boolean),
+        Field::new("d", DataType::Int64, false),
+        Field::new("q", DataType::Boolean, false),
+    ])
+    .with_global_ids();
+    let trues = vec![ScalarValue::Boolean(true); 65];
+    let mut flags = trues.clone();
+    let mut divisors = vec![ScalarValue::Int64(1); 65];
+    flags[64] = ScalarValue::Null(DataType::Boolean);
+    divisors[64] = ScalarValue::Int64(0);
+    let batch =
+        goose_test_kit::fixtures::row_batch(&schema, &[trues.clone(), flags, divisors, trues]);
+    let [g, p, d, q] = [0, 1, 2, 3].map(|i| col_ref(schema.field(i)));
+    let division =
+        goose_ir::binary(lit(8_i64), goose_ir::BinaryOp::IntDiv, d.clone()).gt(lit(0_i64));
+    let guarded = p.clone().and(division.clone());
+    let disjunction = guarded.clone().or(q.clone());
+    let not = |expr| goose_ir::unary(goose_ir::UnaryOp::Not, expr);
+    let overflow = (lit(i64::MAX) + (lit(1_i64) - d)).gt(lit(0_i64));
+    let config = goose_exec::ExecutionConfig::default();
+    let tables = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables);
+    for (predicate, expected) in [
+        (g.clone().and(disjunction.clone()), Ok(65)),
+        (g.clone().and(not(q.clone()).or(guarded)), Ok(64)),
+        (g.clone().and(q.clone().or(division.clone())), Ok(65)),
+        (p.clone().and(overflow).or(q.clone()), Ok(65)),
+        (disjunction.clone().and(g.clone()), Err(DivisionByZero)),
+        (g.clone().and(not(disjunction)), Err(DivisionByZero)),
+        (g.clone().and(division.clone().or(q)), Err(DivisionByZero)),
+        (g.and(p.or(division)), Err(DivisionByZero)),
+    ] {
+        let agg = single_aggregate(&schema, vec![], &[filtered(count_star(), predicate)]);
+        let mut state = agg.new_driver_state();
+        let ordinary = agg.ingest_batch(&mut state, &batch);
+        let mut sink = agg
+            .fused_sink(&schema, goose_exec::MemoryPool::new(1 << 20))
+            .unwrap();
+        let fused = sink.ingest(batch.clone(), None);
+        match expected {
+            Ok(count) => {
+                ordinary.unwrap();
+                fused.unwrap();
+                // Replay could hide a spurious error in the second tile.
+                assert!(matches!(
+                    sink.finish().unwrap(),
+                    FusedDriverOutcome::Primitive(..)
+                ));
+                let ordinary = agg.finalize_parallel(vec![state], 1, 1024).unwrap();
+                let fused = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
+                assert_eq!(ordinary[0].get_row(0), [ScalarValue::Int64(count)]);
+                assert_eq!(fused[0].get_row(0), ordinary[0].get_row(0));
+            }
+            Err(code) => {
+                assert_eq!(ordinary.unwrap_err().code, code);
+                assert_eq!(fused.unwrap_err().code, code);
+            }
+        }
+    }
+}
+
+#[test]
 fn aggregate_filters_share_values_without_removing_groups() {
     let schema = Schema::from_fields([
         Field::new("k", DataType::Int64, false),

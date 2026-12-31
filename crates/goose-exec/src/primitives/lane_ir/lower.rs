@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
-#[cfg(feature = "test-utils")]
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -29,6 +28,7 @@ use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
 use crate::expr_compile::prepare::BoundSlot;
+use crate::expr_compile::prepare::simple_predicate;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyKind;
@@ -67,17 +67,15 @@ impl<'a> LaneRegion<'a> {
 
     // The binder puts a fallible RHS in its own block. Infallible operands
     // share the current block, including any dominating values.
-    fn conjunction(&self, id: usize) -> Option<(usize, usize, Option<&'a DagBlock>)> {
+    fn binary(&self, id: usize) -> Option<(BinaryOp, usize, usize, Option<&'a DagBlock>)> {
         let node = self.block.nodes.get(id)?;
         match (node.op.as_ref(), node.inputs.as_slice()) {
-            (Op::Binary(entry), &[left, right]) if entry.op == BinaryOp::And => {
-                Some((left, right, None))
-            }
-            (Op::Guard(entry, rhs), &[left]) if entry.op == BinaryOp::And => {
+            (Op::Binary(entry), &[left, right]) => Some((entry.op, left, right, None)),
+            (Op::Guard(entry, rhs), &[left]) => {
                 let [right] = rhs.outputs[..] else {
                     return None;
                 };
-                Some((left, right, Some(rhs)))
+                Some((entry.op, left, right, Some(rhs)))
             }
             _ => None,
         }
@@ -254,7 +252,7 @@ impl LaneLowerer {
     // projected AND uses the broader NotFalse mask to preserve three-valued logic.
     #[stacksafe::stacksafe]
     fn lower_conjuncts(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<()> {
-        if let Some((left, right, guard)) = region.conjunction(id) {
+        if let Some((BinaryOp::And, left, right, guard)) = region.binary(id) {
             self.lower_conjuncts(region, left)?;
             return match guard {
                 Some(rhs) => self.lower_conjuncts(&mut LaneRegion::new(rhs), right),
@@ -456,8 +454,10 @@ impl LaneLowerer {
         region: &mut LaneRegion<'_>,
         arg: Option<usize>,
         predicate: usize,
+        filter: &Expr,
     ) -> Option<Reg> {
-        let cond = self.lower_filter_truth(region, predicate)?;
+        let cond = self.lower_filter_truth(region, predicate, Some(filter))?;
+        let cond = (cond.lane_ty == LaneType::Bool).then_some(cond.reg)?;
         let (reg, ty) = if let Some(id) = arg {
             let node = region.block.nodes.get(id)?;
             if node.output_type != DataType::Int64 {
@@ -479,28 +479,47 @@ impl LaneLowerer {
         self.emit_select(cond, reg, None, ty)
     }
 
-    /// At the root of FILTER, only true rows reach the next conjunct.
-    /// Nested boolean values still use the ordinary three-valued AND.
+    /// Match predicate_mask: only the leftmost conjunct sees the original
+    /// selection. On a narrowed mask, FILTER propagates through both AND and
+    /// OR, but scalar operands (including NOT) still need three-valued logic.
     #[stacksafe::stacksafe]
-    fn lower_filter_truth(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
+    fn lower_filter_truth(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        id: usize,
+        original: Option<&Expr>,
+    ) -> Option<LoweredVal> {
         if region.block.nodes.get(id)?.infallible || region.values[id].is_some() {
-            return self.lower_bool(region, id);
+            return self.lower_node(region, id);
         }
-        let Some((left, right, guard)) = region.conjunction(id) else {
-            return self.lower_bool(region, id);
+        let Some((op, left, right, guard)) = region.binary(id) else {
+            return self.lower_node(region, id);
         };
-        let lhs = self.lower_filter_truth(region, left)?;
+        let (mode, left_expr) = match (op, original) {
+            (
+                BinaryOp::And,
+                Some(Expr::BinaryExpr {
+                    left,
+                    op: BinaryOp::And,
+                    ..
+                }),
+            ) => (MaskPushMode::TrueOnly, Some(left.as_ref())),
+            (BinaryOp::And, None) => (MaskPushMode::TrueOnly, None),
+            (BinaryOp::Or, _) if original.is_none_or(simple_predicate) => {
+                (MaskPushMode::NotTrue, None)
+            }
+            _ => return self.lower_node(region, id),
+        };
+        let lhs = self.lower_filter_truth(region, left, left_expr)?;
         let rhs = if let Some(block) = guard {
-            self.push_mask(lhs, MaskPushMode::TrueOnly)?;
-            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right)?;
+            self.push_mask(lhs.reg, mode)?;
+            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right, None)?;
             self.pop_mask();
             rhs
         } else {
-            self.lower_bool(region, right)?
+            self.lower_node(region, right)?
         };
-        let dst = self.alloc_reg(LaneType::Bool)?;
-        self.emit(LaneInst::BoolAnd { dst, lhs, rhs });
-        Some(dst)
+        self.lower_binary(lhs, op, rhs, &DataType::Boolean)
     }
 
     fn lower_bool(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
