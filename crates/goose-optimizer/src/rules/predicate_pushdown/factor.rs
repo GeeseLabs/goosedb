@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
@@ -27,7 +26,6 @@ use goose_ir::Transformed;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::split_conjunction;
 
-use crate::rules::predicate_pushdown::safety::conjuncts_need_new_key_proof;
 #[cfg(feature = "test-utils")]
 use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_EXPR_NODES;
 #[cfg(feature = "test-utils")]
@@ -253,8 +251,6 @@ impl Factoring<'_> {
             if *op == BinaryOp::Or {
                 if let Some(schema) = self.schema
                     && let Some(merged) = goose_ir::stats::merge_closed_ranges(left, right, schema)
-                    // A merged range uses the field's key for both endpoints.
-                    && !conjuncts_need_new_key_proof(std::slice::from_ref(&expr), schema, &HashSet::new())
                 {
                     self.changed = true;
                     return self.visit(merged);

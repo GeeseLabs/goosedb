@@ -732,13 +732,6 @@ fn push_node(
     }
 }
 
-// Retained while implied.rs defines `legacy_join_side`.
-const _: fn(
-    &Expr,
-    &std::collections::HashSet<goose_ir::ColumnId>,
-    &std::collections::HashSet<goose_ir::ColumnId>,
-) -> JoinSide = implied::legacy_join_side;
-
 #[cfg(feature = "test-utils")]
 pub(crate) use cte::MAX_CTE_PREDICATE_NODES;
 #[cfg(feature = "test-utils")]
@@ -760,14 +753,12 @@ pub(crate) use safety::partition_filter;
 pub(crate) use safety::predicate_bytes;
 #[cfg(feature = "test-utils")]
 pub(crate) use safety::respects_value_equality;
-pub(crate) use safety::schema_has_unique_legacy_keys;
 #[cfg(feature = "test-utils")]
 pub(crate) use safety::unnest_arg_is_safe_array;
 
 pub(crate) mod types {
     use std::borrow::Cow;
     use std::cell::OnceCell;
-    use std::collections::HashMap;
     use std::collections::HashSet;
 
     use goose_ir::ColumnId;
@@ -779,7 +770,7 @@ pub(crate) mod types {
 
     #[derive(Default)]
     pub struct PartitionKeys {
-        pub(crate) columns: HashMap<usize, HashSet<ColumnId>>,
+        pub(crate) columns: HashSet<usize>,
         pub(crate) shapes: HashSet<(std::mem::Discriminant<Expr>, usize)>,
         pub(crate) expressions: HashSet<ExprKey>,
     }

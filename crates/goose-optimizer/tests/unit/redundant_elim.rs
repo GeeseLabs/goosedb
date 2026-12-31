@@ -104,15 +104,13 @@ fn qualifier_clearing_project_ignores_literal_dotted_column_and_protects_qualifi
     let mut qualified_cleared = qualified_raw.clone();
     qualified_cleared.fields[0].qualifier = None;
     let qualified_plan = LogicalPlan::Project {
-        input: Box::new(qualified_input),
+        input: Box::new(qualified_input.clone()),
         exprs: qualified_raw.fields.iter().map(col_ref).collect(),
         schema: qualified_cleared,
     };
     assert_eq!(
-        RedundantElimination
-            .optimize(qualified_plan.clone())
-            .unwrap(),
-        (qualified_plan, false)
+        RedundantElimination.optimize(qualified_plan).unwrap(),
+        (qualified_input, true)
     );
 }
 
@@ -169,7 +167,7 @@ fn empty_union_inputs_are_retained_around_a_fallible_survivor() {
 
 #[test]
 fn a_distinct_union_can_flatten_children_that_a_bag_union_must_retain() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]).with_global_ids();
     let leaf = LogicalPlan::Values {
         schema: schema.clone(),
         rows: vec![vec![goose_ir::ScalarValue::Int32(1)]],

@@ -14,7 +14,6 @@
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -44,8 +43,9 @@ use goose_optimizer::test_utils::subquery::eliminate_dependent_join;
 
 #[test]
 fn binding_equalities_guard_the_original_join_condition() {
+    let outer_scan = scan("outer", &["o"]);
     let outer = Expr::OuterColumn {
-        id: ColumnId::UNBOUND,
+        id: outer_scan.schema().field(0).column_id(),
         qualifier: None,
         name: "o".into(),
         data_type: DataType::Int64,
@@ -62,7 +62,7 @@ fn binding_equalities_guard_the_original_join_condition() {
         vec![],
         Some(condition),
     );
-    let plan = eliminate_dependent_join(scan("outer", &["o"]), inner).unwrap();
+    let plan = eliminate_dependent_join(outer_scan, inner).unwrap();
     let mut node = &plan;
     while let LogicalPlan::Project { input, .. } = node {
         node = input;

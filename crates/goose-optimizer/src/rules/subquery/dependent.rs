@@ -126,10 +126,8 @@ fn collect_bindings(plan: &LogicalPlan) -> Vec<Expr> {
 /// Whether `plan` reads `source` from a nested query or lateral input, which predicate lifting
 /// cannot reach, or from the probe of an `IN` predicate.
 pub(crate) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
-    let binds = |e: &Expr| {
-        matches!(e, Expr::OuterColumn { id, qualifier, name, .. }
-            if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
-    };
+    let binds =
+        |e: &Expr| matches!(e, Expr::OuterColumn { id, .. } if source.index_of_id(*id).is_some());
     let mut deep = false;
     visit_references(plan, Scope::default(), &mut |expr, depth| {
         deep |= depth > 1 && binds(expr);
@@ -233,16 +231,10 @@ impl DependentJoin {
         let mut exprs = Vec::new();
         let mut bindings = Vec::new();
         for reference in collect_bindings(inner) {
-            let Expr::OuterColumn {
-                id,
-                qualifier,
-                name,
-                ..
-            } = &reference
-            else {
+            let Expr::OuterColumn { id, .. } = &reference else {
                 unreachable!()
             };
-            let Some(slot) = outer_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+            let Some(slot) = outer_schema.index_of_id(*id) else {
                 // A LATERAL right input has its own binding at the same depth.
                 continue;
             };

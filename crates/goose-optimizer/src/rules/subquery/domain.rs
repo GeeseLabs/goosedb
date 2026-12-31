@@ -257,13 +257,8 @@ fn resolve_values_literals(plan: &LogicalPlan, expr: &Expr) -> Option<Vec<Scalar
             exprs,
             schema,
         } => match expr {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => {
-                let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+            Expr::Column { id, .. } => {
+                let slot = schema.index_of_id(*id)?;
                 resolve_values_literals(input, exprs.get(slot)?)
             }
             Expr::Literal(val) => Some(vec![val.clone(); static_row_upper_bound(input)? as usize]),
@@ -277,13 +272,8 @@ fn resolve_values_literals(plan: &LogicalPlan, expr: &Expr) -> Option<Vec<Scalar
             _ => None,
         },
         LogicalPlan::Values { schema, rows } => match expr {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => {
-                let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+            Expr::Column { id, .. } => {
+                let slot = schema.index_of_id(*id)?;
                 rows.iter().map(|row| row.get(slot).cloned()).collect()
             }
             Expr::Literal(val) => Some(vec![val.clone(); rows.len()]),
@@ -843,17 +833,10 @@ impl Rewrite {
         })?;
         let schema = source.schema();
         let outer_slot = |e: &Expr| {
-            let Expr::OuterColumn {
-                id,
-                qualifier,
-                name,
-                depth: 1,
-                ..
-            } = e
-            else {
+            let Expr::OuterColumn { id, depth: 1, .. } = e else {
                 return None;
             };
-            schema.resolve_column(*id, qualifier.as_deref(), name)
+            schema.index_of_id(*id)
         };
         let mut bindings = Vec::new();
         for predicate in &pulled.predicates {

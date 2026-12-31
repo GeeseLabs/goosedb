@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -308,20 +307,5 @@ impl<'a> JoinColumns<'a> {
             _ => return None,
         };
         Some(((**l).clone(), (**r).clone()))
-    }
-}
-
-pub(crate) fn legacy_join_side(
-    expr: &Expr,
-    left_keys: &HashSet<ColumnId>,
-    right_keys: &HashSet<ColumnId>,
-) -> JoinSide {
-    let mut refs = HashSet::new();
-    expr.referenced_column_ids(&mut refs);
-    match (!refs.is_disjoint(left_keys), !refs.is_disjoint(right_keys)) {
-        (true, false) if refs.is_subset(left_keys) => JoinSide::Left,
-        (false, true) if refs.is_subset(right_keys) => JoinSide::Right,
-        (true, true) => JoinSide::Both,
-        _ => JoinSide::Neither,
     }
 }
