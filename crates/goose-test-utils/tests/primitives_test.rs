@@ -358,7 +358,7 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
             hash_reg: Reg(1),
             active_mask: u64::MAX,
             tile_len: TILE_LANES,
-            nullable_direct_key: false,
+            key_valid: None,
         },
         true,
         |_, _| Ok(()),
@@ -388,7 +388,7 @@ fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
         hash_reg: Reg(1),
         active_mask: u64::MAX,
         tile_len: TILE_LANES,
-        nullable_direct_key: true,
+        key_valid: Some(regs.valid[0]),
     };
     for deny_table in [true, false] {
         let mut table = OpenAddrTable64::with_slot_capacity(64);

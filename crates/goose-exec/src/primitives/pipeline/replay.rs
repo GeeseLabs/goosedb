@@ -111,7 +111,7 @@ impl PackedPartition<'_> {
                 ));
             }
             let hashes = &regs.lo[hr][..len];
-            let valid_mask = replay.keys.nullable_direct.then_some(regs.valid[kr]);
+            let valid_mask = replay.keys.validity(regs, outcome.active_mask);
             let gids = &mut groups[..len];
             let admit = |bytes, capacity| charge.try_resize(plan.grouped_bytes(bytes, capacity));
             let accs = match self.inner.mode.as_mut() {

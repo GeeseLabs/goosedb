@@ -39,12 +39,23 @@ pub(in crate::primitives) enum KeySource<'a, 'b> {
 pub(in crate::primitives) struct KeyRegisters {
     pub key: Reg,
     pub hash: Reg,
-    pub nullable_direct: bool,
+    direct: bool,
     non_null: Vec<Reg>,
 }
 
 impl KeyRegisters {
-    /// An untagged NULL would otherwise alias the zero payload.
+    /// Direct keys keep the whole word. Pass a separate validity mask
+    /// only when this tile actually contains a live NULL.
+    pub(in crate::primitives) fn validity(
+        &self,
+        regs: &TileRegisterFile,
+        active: u64,
+    ) -> Option<u64> {
+        let valid = regs.valid[self.key.0 as usize];
+        (self.direct && active & !valid != 0).then_some(valid)
+    }
+
+    /// An untagged NULL in a composite key would alias the zero payload.
     pub(in crate::primitives) fn fits(&self, regs: &TileRegisterFile, active: u64) -> bool {
         self.non_null
             .iter()
@@ -82,7 +93,7 @@ impl LaneLowerer {
                 }
                 KeySource::Partial => self.lower_str_column(i, field.inline_str_max_bytes)?,
             };
-            if !field.has_null_bit {
+            if !layout.kind.is_direct() && !field.has_null_bit {
                 non_null.push(value.reg);
             }
             values.push(value);
@@ -118,7 +129,7 @@ impl LaneLowerer {
         Some(KeyRegisters {
             key,
             hash,
-            nullable_direct: layout.kind.is_direct() && layout.fields[0].has_null_bit,
+            direct: layout.kind.is_direct(),
             non_null,
         })
     }
@@ -163,9 +174,8 @@ impl LaneLowerer {
             }
             parts[count] = self.key_word(val)?;
             shifts[count] = field.bit_offset - min_bit;
-            // Direct keys track NULL in the table. Inline strings already
-            // carry their tag from LoadStrPack64.
-            let bits = if layout.kind.is_direct() || field.inline_str_max_bytes > 0 {
+            // Inline strings already carry their tag from LoadStrPack64.
+            let bits = if field.inline_str_max_bytes > 0 {
                 field.bit_width
             } else {
                 field.payload_bits()

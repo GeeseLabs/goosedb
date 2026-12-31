@@ -107,17 +107,6 @@ pub(crate) fn build_nulls_from_u8(nulls: &[u8], has_null: bool) -> Option<Bitmap
     Some(bm.freeze())
 }
 
-fn null_group_bitmap(null_group: Option<u32>, start: usize, len: usize) -> Option<Bitmap> {
-    null_group
-        .map(|g| g as usize)
-        .filter(|g| (start..start + len).contains(g))
-        .map(|g| {
-            let mut bits = MutableBitmap::new_all_set(len);
-            bits.unset(g - start);
-            bits.freeze()
-        })
-}
-
 /// Slot entries hold `u32` group IDs and `u32::MAX` marks an empty slot, so one
 /// table assigns at most `u32::MAX` groups (IDs `0..u32::MAX`).
 pub const MAX_GROUPS: usize = EMPTY_SLOT as usize;

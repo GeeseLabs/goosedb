@@ -53,6 +53,7 @@ use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKey;
 use crate::primitives::key_pack::PackedKeyWidth;
+use crate::primitives::key_pack::null_group_bitmap;
 use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
@@ -550,11 +551,8 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
         let len = (ng - start).min(chunk_size);
-        let slice_null = table
-            .null_group
-            .filter(|&g| (start..start + len).contains(&(g as usize)))
-            .map(|g| g - start as u32);
-        let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], slice_null);
+        let nulls = null_group_bitmap(table.null_group, start, len);
+        let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], nulls);
         for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
             cols.extend(col.emit_slice(start, len, spec, mode.clone())?);
         }
@@ -870,7 +868,7 @@ impl FusedAggDriver {
                     hash_reg: group.keys.hash,
                     active_mask: active,
                     tile_len,
-                    nullable_direct_key: group.keys.nullable_direct,
+                    key_valid: group.keys.validity(&inner.regs, active),
                 };
                 let admit = |bytes, groups| {
                     self.reservation
@@ -882,7 +880,7 @@ impl FusedAggDriver {
                         global_reduce(accs, &self.plan.agg_arg_regs, &inner.regs, active, tile_len);
                         Ok(())
                     }
-                    // A late NULL needs the ordinary key store for this uncommitted tile.
+                    // A composite key with no spare tag needs the ordinary key store.
                     (Some(group), _) if !group.keys.fits(&inner.regs, active) => break,
                     (Some(group), PrimitiveMode::Grouped64 { table, accs }) => {
                         ingest_tile_grouped_64(
