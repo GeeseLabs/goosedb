@@ -341,42 +341,34 @@ impl IcebergRestClient {
                 continue;
             }
             if !(200..300).contains(&resp.status) {
-                let code = match resp.status {
-                    _ if rejected.is_some_and(|(_, r)| r != Rejection::Final) => {
-                        ErrorCode::AuthRequired
-                    }
-                    // Unsupported catalog operations are definite rejections.
-                    405 | 501 => ErrorCode::InvalidSql,
-                    status => crate::iceberg::s3_cas_catalog::store_kind_to_error_code(
-                        rest_protocol::classify_rest_http_status(status),
-                    ),
+                let sigv4_ref = rejected.as_ref().map(|(reason, kind)| {
+                    let mapped = match kind {
+                        Rejection::Credential => {
+                            rest_protocol::SigV4RejectionKind::ExpiredCredentials
+                        }
+                        Rejection::Clock => rest_protocol::SigV4RejectionKind::ClockSkew,
+                        Rejection::Final => rest_protocol::SigV4RejectionKind::Final,
+                    };
+                    (*reason, mapped)
+                });
+                let auth_kind = if token.is_none() && signer.is_none() {
+                    rest_protocol::RestAuthKind::None
+                } else {
+                    self.auth.kind()
                 };
-                let mut message = format!("Iceberg REST returned HTTP {}", resp.status);
-                if let Some((reason, _)) = rejected {
-                    message.push_str(&format!(" ({reason})"));
-                }
-                if let Some(detail) = (token.is_none() && signer.is_none())
-                    .then(|| rest_protocol::extract_safe_iceberg_error_detail(&resp.body))
-                    .flatten()
-                {
-                    let redacted = crate::redact_uri_in_text(&detail);
-                    message.push_str(": ");
-                    message.push_str(&redacted);
-                }
-                let error_type = rest_protocol::extract_iceberg_error_type(&resp.body);
-                if let Some(hint) = rest_protocol::rest_remediation_hint(
+                let err = rest_protocol::format_rest_http_error(
                     resp.status,
                     path,
-                    self.auth.kind(),
+                    &resp.body,
+                    auth_kind,
                     self.warehouse.as_deref(),
-                    error_type.as_deref(),
-                ) {
-                    message.push(' ');
-                    message.push_str(hint);
-                }
+                    sigv4_ref,
+                );
+                let code = crate::iceberg::s3_cas_catalog::store_kind_to_error_code(err.kind());
+                let message = crate::redact_uri_in_text(err.message());
                 let detail = RestErrorDetail {
                     status: resp.status,
-                    error_type,
+                    error_type: rest_protocol::extract_iceberg_error_type(&resp.body),
                 };
                 return Err(exn::Exn::new(detail).raise(IoError::new(code, message)));
             }
