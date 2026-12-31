@@ -23,7 +23,6 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::MorselBatchCursor;
-use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -604,44 +603,39 @@ fn adapted_window_rows(
     (max_bytes / width.max(1)).max(1).min(batch_size.max(1))
 }
 
-pub(crate) struct AdaptedIcebergCursor {
-    morsel: IcebergAdaptedMorsel,
+pub(crate) fn open_adapted_iceberg_cursor(
+    morsel: &IcebergAdaptedMorsel,
+    batch_size: usize,
     max_bytes: usize,
-    window_rows: usize,
-    offset: usize,
-}
-
-impl AdaptedIcebergCursor {
-    pub(crate) fn new(morsel: &IcebergAdaptedMorsel, batch_size: usize, max_bytes: usize) -> Self {
-        let empty = morsel
-            .runtime_filters
-            .iter()
-            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
-            || morsel.num_rows == 0;
-        let window_rows = adapted_window_rows(morsel, batch_size, max_bytes);
-        Self {
-            morsel: morsel.clone(),
-            max_bytes: max_bytes.max(1),
-            window_rows,
-            offset: if empty { morsel.num_rows } else { 0 },
-        }
+) -> Box<dyn MorselBatchCursor> {
+    let empty = morsel
+        .runtime_filters
+        .iter()
+        .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
+        || morsel.num_rows == 0;
+    if empty {
+        return Box::new(goose_io::table_source::EmptyCursor);
     }
-}
-
-impl MorselBatchCursor for AdaptedIcebergCursor {
-    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
-        while self.offset < self.morsel.num_rows {
-            let len = self.window_rows.min(self.morsel.num_rows - self.offset);
-            let mut window = self.morsel.clone();
-            window.start_row_in_rg = self.morsel.start_row_in_rg + self.offset;
-            window.num_rows = len;
-            self.offset += len;
-            if let Some(batch) = adapt_window(&window, self.max_bytes)? {
-                return Ok(MorselPoll::Batch(batch));
+    let window_rows = adapted_window_rows(morsel, batch_size, max_bytes);
+    let morsel = morsel.clone();
+    let max_bytes = max_bytes.max(1);
+    let mut offset = 0usize;
+    Box::new(goose_io::scan_cursor::GeneratorCursor::new(
+        move || {
+            while offset < morsel.num_rows {
+                let len = window_rows.min(morsel.num_rows - offset);
+                let mut window = morsel.clone();
+                window.start_row_in_rg = morsel.start_row_in_rg + offset;
+                window.num_rows = len;
+                offset += len;
+                if let Some(batch) = adapt_window(&window, max_bytes)? {
+                    return Ok(Some(batch));
+                }
             }
-        }
-        Ok(MorselPoll::Done)
-    }
+            Ok(None)
+        },
+        (),
+    ))
 }
 
 pub(crate) fn stream_adapted_iceberg_morsel(

@@ -493,13 +493,13 @@ impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
         if let Some(adapted) =
             morsel.downcast_custom::<crate::iceberg::reader::IcebergAdaptedMorsel>()
         {
-            return Ok(Some(Box::new(
-                crate::iceberg::reader::morsel::AdaptedIcebergCursor::new(
+            return Ok(Some(
+                crate::iceberg::reader::morsel::open_adapted_iceberg_cursor(
                     adapted,
                     batch_size,
                     max_window_bytes,
                 ),
-            )));
+            ));
         }
         crate::parquet_reader::open_parquet_morsel_cursor(
             &self.driver,

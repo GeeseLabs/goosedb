@@ -28,7 +28,6 @@ use goose_parquet::filter;
 use goose_vector::ConstantVector;
 use goose_vector::LocalScanPrefetcher;
 use goose_vector::MorselBatchCursor;
-use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::runtime_filter::RuntimeFilter;
@@ -260,26 +259,6 @@ impl BatchFilters {
     }
 }
 
-struct FilteredCursor {
-    inner: Box<dyn MorselBatchCursor>,
-    filters: Arc<BatchFilters>,
-}
-
-impl MorselBatchCursor for FilteredCursor {
-    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
-        loop {
-            match self.inner.poll_next_batch()? {
-                MorselPoll::Batch(batch) => {
-                    if let Some(batch) = self.filters.apply(batch)? {
-                        return Ok(MorselPoll::Batch(batch));
-                    }
-                }
-                other => return Ok(other),
-            }
-        }
-    }
-}
-
 #[cfg(feature = "test-utils")]
 pub(crate) fn open_scan_cursor(
     morsel: &IoMorsel,
@@ -314,10 +293,11 @@ pub(crate) fn open_scan_cursor_in(
     Ok(match filters {
         None => cursor,
         Some(filters) => cursor.map(|inner| {
-            Box::new(FilteredCursor {
+            let filters = Arc::clone(filters);
+            Box::new(crate::scan_cursor::MappingCursor::new(
                 inner,
-                filters: Arc::clone(filters),
-            }) as Box<dyn MorselBatchCursor>
+                move |batch| filters.apply(batch),
+            )) as Box<dyn MorselBatchCursor>
         }),
     })
 }

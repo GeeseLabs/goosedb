@@ -409,17 +409,32 @@ impl TableSource for RangeTableSource {
         } else {
             Schema::empty()
         });
-        Ok(Some(Box::new(RangeMorselCursor {
-            spec_start: self.spec.start,
-            is_timestamp: self.spec.unit.is_some(),
-            step: self.step,
-            schema,
-            base_offset: morsel.offset,
-            total_len: morsel.len,
-            project_value: morsel.project_value,
-            batch_size: size,
-            emitted: 0,
-        })))
+        let spec_start = self.spec.start;
+        let is_timestamp = self.spec.unit.is_some();
+        let step = self.step;
+        let base_offset = morsel.offset;
+        let total_len = morsel.len;
+        let project_value = morsel.project_value;
+        let mut emitted = 0usize;
+        Ok(Some(Box::new(crate::scan_cursor::GeneratorCursor::new(
+            move || {
+                if emitted >= total_len {
+                    return Ok(None);
+                }
+                let len = size.min(total_len - emitted);
+                let columns = if project_value {
+                    let start = base_offset + emitted as u64;
+                    vec![build_column(is_timestamp, spec_start, step, start, len)?]
+                } else {
+                    Vec::new()
+                };
+                emitted += len;
+                let batch = RowVector::new_with_rows(Arc::clone(&schema), columns, len)
+                    .map_err(IoError::from_vector)?;
+                Ok(Some(batch))
+            },
+            (),
+        ))))
     }
 
     fn read_morsel_streaming(
@@ -461,42 +476,5 @@ impl TableSource for RangeTableSource {
             }
         }
         Ok(())
-    }
-}
-
-struct RangeMorselCursor {
-    spec_start: i64,
-    is_timestamp: bool,
-    step: Step,
-    schema: Arc<Schema>,
-    base_offset: u64,
-    total_len: usize,
-    project_value: bool,
-    batch_size: usize,
-    emitted: usize,
-}
-
-impl goose_vector::MorselBatchCursor for RangeMorselCursor {
-    fn poll_next_batch(&mut self) -> Result<goose_vector::MorselPoll, IoError> {
-        if self.emitted >= self.total_len {
-            return Ok(goose_vector::MorselPoll::Done);
-        }
-        let len = self.batch_size.min(self.total_len - self.emitted);
-        let columns = if self.project_value {
-            let start = self.base_offset + self.emitted as u64;
-            vec![build_column(
-                self.is_timestamp,
-                self.spec_start,
-                self.step,
-                start,
-                len,
-            )?]
-        } else {
-            Vec::new()
-        };
-        self.emitted += len;
-        let batch = RowVector::new_with_rows(Arc::clone(&self.schema), columns, len)
-            .map_err(IoError::from_vector)?;
-        Ok(goose_vector::MorselPoll::Batch(batch))
     }
 }

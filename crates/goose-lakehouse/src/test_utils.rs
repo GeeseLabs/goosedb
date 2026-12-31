@@ -303,8 +303,8 @@ pub mod goose_db {
         pub use crate::goose_db::scan::prefetch::slice_coalesced_paged_col;
         pub use crate::goose_db::scan::with_goose_delete_positions;
         pub mod coalesce {
-            pub use crate::goose_db::scan::coalesce::CoalescePolicy;
-            pub use crate::goose_db::scan::coalesce::CoalescedReadPlan;
+            pub use goose_io::coalesce::CoalescePolicy;
+            pub use goose_io::coalesce::CoalescedReadPlan;
         }
         pub mod cursor {
             pub use crate::goose_db::scan::cursor::aggregate::WIDE_DECIMAL_RADIX;

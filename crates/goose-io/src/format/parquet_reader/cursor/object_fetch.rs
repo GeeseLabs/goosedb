@@ -115,19 +115,26 @@ pub(crate) enum FetchedPayloadCol {
     Sparse(usize, ColumnChunkSlice),
 }
 
-pub(crate) type PendingPayloadIo = AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>;
-
-pub(crate) enum PendingIndexedWindowIo {
-    Page {
+pub(crate) enum ParquetAsyncResult {
+    Offsets {
+        cols: Vec<usize>,
+        bytes: Vec<bytes::Bytes>,
+    },
+    Dict(ColumnChunkSlice),
+    Sparse {
+        bytes: Vec<bytes::Bytes>,
+        rows: Vec<Range<usize>>,
+    },
+    Whole(usize, ColumnChunkSlice),
+    Payload(Vec<FetchedPayloadCol>),
+    IndexedPage {
         col_idx: usize,
         page_start: u64,
-        slot: AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>,
-    },
-    Whole {
-        col_idx: usize,
-        slot: AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>,
+        chunk: ColumnChunkSlice,
     },
 }
+
+pub(crate) type ParquetAsyncSlot = AsyncIoFutureSlot<exn::Result<ParquetAsyncResult, IoError>>;
 
 impl ParquetMorselCursor {
     pub(crate) fn has_whole_chunk(&self, col_idx: usize) -> bool {
@@ -401,7 +408,8 @@ pub(crate) fn spawn_object_ranges_fetch(
     key: &str,
     ranges: Vec<ByteRange>,
     options: CoalesceOptions,
-) -> exn::Result<AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>, IoError> {
+    map: impl FnOnce(Vec<bytes::Bytes>) -> ParquetAsyncResult + Send + 'static,
+) -> exn::Result<ParquetAsyncSlot, IoError> {
     if ranges
         .iter()
         .any(|range| range.end().is_none_or(|end| end > ctx.file_len))
@@ -415,7 +423,8 @@ pub(crate) fn spawn_object_ranges_fetch(
     let ticket = ctx.prefetch_ticket.clone();
     let key = key.to_owned();
     Ok(AsyncIoFutureSlot::spawn(async move {
-        fetch_object_ranges_async(io, store, ticket, key, ranges, options).await
+        let bytes = fetch_object_ranges_async(io, store, ticket, key, ranges, options).await?;
+        Ok(map(bytes))
     }))
 }
 
@@ -425,7 +434,8 @@ pub(crate) fn spawn_object_chunk_fetch(
     key: &str,
     start: u64,
     len: usize,
-) -> exn::Result<AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>, IoError> {
+    map: impl FnOnce(ColumnChunkSlice) -> ParquetAsyncResult + Send + 'static,
+) -> exn::Result<ParquetAsyncSlot, IoError> {
     let range = ByteRange::new(start, len);
     if range.end().is_none_or(|end| end > ctx.file_len) {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
@@ -440,7 +450,7 @@ pub(crate) fn spawn_object_chunk_fetch(
     let coalesce = ctx.opts.coalesce;
     let key = key.to_owned();
     Ok(AsyncIoFutureSlot::spawn(async move {
-        fetch_object_chunk_async(ObjectChunkFetch {
+        let chunk = fetch_object_chunk_async(ObjectChunkFetch {
             io,
             store,
             ticket,
@@ -449,7 +459,8 @@ pub(crate) fn spawn_object_chunk_fetch(
             key,
             range,
         })
-        .await
+        .await?;
+        Ok(map(chunk))
     }))
 }
 
@@ -458,7 +469,7 @@ pub(crate) fn spawn_payload_fetch(
     ctx: &ObjectStoreMorselContext,
     key: &str,
     reqs: Vec<PayloadRequest>,
-) -> exn::Result<PendingPayloadIo, IoError> {
+) -> exn::Result<ParquetAsyncSlot, IoError> {
     let mut ranges = Vec::new();
     let mut sparse = false;
     for req in &reqs {
@@ -512,7 +523,7 @@ pub(crate) fn spawn_payload_fetch(
                 .await?;
                 out.push(FetchedPayloadCol::Whole(col_idx, chunk));
             }
-            return Ok(out);
+            return Ok(ParquetAsyncResult::Payload(out));
         }
 
         // Range validation guarantees one result per range in request order.
@@ -541,6 +552,6 @@ pub(crate) fn spawn_payload_fetch(
                 }
             }
         }
-        Ok(out)
+        Ok(ParquetAsyncResult::Payload(out))
     }))
 }

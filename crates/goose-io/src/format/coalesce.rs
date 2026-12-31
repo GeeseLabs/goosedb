@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cost-aware Gap-Bridged Byte-Span Coalescer for `.goose` local and remote scans.
+//! Cost-aware gap-bridged byte-span coalescer shared across local and remote scan cursors.
 //!
-//! Coalesces surviving page spans across one or multiple columns in a stripe into bounded
-//! sequential range reads, cutting object-store `GET` fanout by `5–10x` while bounding
-//! read amplification.
+//! Coalesces surviving page/column spans into bounded sequential range reads, cutting object-store
+//! `GET` fanout while bounding read amplification.
 
 use bytes::Bytes;
 use exn::Result;
@@ -44,7 +43,7 @@ impl CoalescePolicy {
         }
     }
 
-    pub(crate) fn local_nvme(split_morsel: bool) -> Self {
+    pub fn local_nvme(split_morsel: bool) -> Self {
         let gap = if split_morsel { 16 << 10 } else { 64 << 10 };
         Self {
             max_gap_bytes: gap,
@@ -114,8 +113,6 @@ impl CoalescedReadPlan {
         }
         indexed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
-        // Step 1: Collapse overlapping or directly touching requested spans into disjoint
-        // useful segments `[seg_start, seg_end)` while remembering member original spans.
         struct UsefulSeg {
             start: u64,
             end: u64,
@@ -146,7 +143,6 @@ impl CoalescedReadPlan {
         #[cfg(feature = "test-utils")]
         let total_useful: u64 = segs.iter().map(|seg| seg.end - seg.start).sum();
 
-        // Step 2: Greedily bridge gaps across disjoint useful segments under `policy`.
         let mut physical: Vec<ByteRange> = Vec::new();
         let mut total_physical = 0u64;
         let mut i = 0usize;
@@ -207,7 +203,7 @@ impl CoalescedReadPlan {
     }
 
     #[inline]
-    pub(crate) fn total_physical_bytes(&self) -> u64 {
+    pub fn total_physical_bytes(&self) -> u64 {
         self.total_physical
     }
 
